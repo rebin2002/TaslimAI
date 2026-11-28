@@ -102,7 +102,7 @@ public sealed class AutopilotCrossControllerAdmissionSerializationTests : IAsync
         Assert.Single(localActive);
         Assert.Equal(winner.RowId, localActive[0].Id);
         Assert.Equal("global_slot_reserved", localActive[0].ReasonCode);
-        var loserRow = await verify.AutopilotWaveLaunchTasks.SingleAsync(item => item.Id == controllerBRow);
+        var loserRow = await verify.AutopilotWaveLaunchTasks.SingleAsync(item => item.Id == loser.RowId);
         Assert.Equal(AutopilotWaveLaunchStatuses.Planned, loserRow.Status);
         // 19 externally observed workers + exactly 1 new local reservation = 20, never more.
         Assert.Equal(AutopilotGlobalTaskSlotAllocator.HardMaximum, ObservedExternalActiveWorkers + localActive.Count);
