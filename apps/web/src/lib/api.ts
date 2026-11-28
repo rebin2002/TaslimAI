@@ -1384,6 +1384,12 @@ export type MovieProductionCredit = { id: string; userId: string; displayName: s
 export type MovieCollaboration = { movieProjectId: string; team: MovieTeamMember[]; comments: MovieComment[]; reviews: MovieReview[]; assignments: MovieAssignment[]; credits: MovieProductionCredit[]; currentUserPermissions: string[] };
 
 export const api = {
+  musicMargin: (signal?: AbortSignal) => request<{ minimumMarginPercent: number }>(
+    "/api/admin/owner/music-margin", { cache: "no-store", signal }),
+  updateMusicMargin: (minimumMarginPercent: number, expectedMarginPercent: number) =>
+    request<{ minimumMarginPercent: number }>("/api/admin/owner/music-margin", {
+      method: "PUT", body: JSON.stringify({ minimumMarginPercent, expectedMarginPercent }),
+    }, true),
   me: () => request<AuthResponse>("/api/auth/me"),
   passwordPolicy: () => request<PasswordPolicy>("/api/auth/password-policy"),
   requestPasswordReset: (input: PasswordResetRequestInput) => request<{ message: string }>("/api/auth/password/forgot", { method: "POST", body: JSON.stringify(input) }, true),

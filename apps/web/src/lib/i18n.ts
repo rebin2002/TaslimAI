@@ -17,6 +17,14 @@ export const localeTags: Record<Locale, string> = {
 export const translations: Record<Locale, Record<string, string>> = {
   en: {
     "admin.center": "Admin Center",
+    "admin.musicMargin": "Music Studio pricing",
+    "admin.marginPercent": "Minimum margin (%)",
+    "admin.marginHelp": "Percentage of revenue after payment fees to retain on each paid music job. Provider costs, including fallback, must fit within the remainder.",
+    "admin.marginSave": "Save margin",
+    "admin.marginSaved": "Margin saved.",
+    "admin.marginConflict": "The margin changed since you opened this page. Reload the current value before editing.",
+    "admin.marginError": "The margin could not be confirmed. Reload the current value.",
+    "admin.marginReload": "Reload margin",
     "admin.centerUsage": "Usage & Costs",
     "admin.centerUsageDescription": "Review provider spend, customer charges, and usage by feature or workspace.",
     "admin.centerOperations": "Operations",
@@ -1145,6 +1153,14 @@ export const translations: Record<Locale, Record<string, string>> = {
 
   ar: {
     "admin.center": "مركز الإدارة",
+    "admin.musicMargin": "تسعير استوديو الموسيقى",
+    "admin.marginPercent": "الحد الأدنى للهامش (%)",
+    "admin.marginHelp": "نسبة الإيراد بعد رسوم الدفع التي يجب الاحتفاظ بها لكل طلب موسيقى مدفوع. يجب أن تغطي النسبة المتبقية تكاليف المزوّدين، بما فيها تكلفة المزوّد البديل.",
+    "admin.marginSave": "حفظ الهامش",
+    "admin.marginSaved": "تم حفظ الهامش.",
+    "admin.marginConflict": "تغيّر الهامش منذ فتح الصفحة. أعد تحميل القيمة الحالية قبل التعديل.",
+    "admin.marginError": "تعذّر تأكيد الهامش. أعد تحميل القيمة الحالية.",
+    "admin.marginReload": "إعادة تحميل الهامش",
     "admin.centerUsage": "الاستخدام والتكاليف",
     "admin.centerUsageDescription": "راجع تكاليف المزوّدين ورسوم العملاء والاستخدام حسب الميزة أو مساحة العمل.",
     "admin.centerOperations": "العمليات",
@@ -2107,6 +2123,14 @@ export const translations: Record<Locale, Record<string, string>> = {
 
   ku: {
     "admin.center": "ناوەندی بەڕێوەبردن",
+    "admin.musicMargin": "نرخی ستۆدیۆی مۆسیقا",
+    "admin.marginPercent": "کەمترین ڕێژەی قازانج (%)",
+    "admin.marginHelp": "ئەو ڕێژەی داهاتەی دوای کرێی پارەدان بۆ هەر داواکارییەکی مۆسیقای پارەدراو دەمێنێتەوە. تێچووی دابینکەران، لەگەڵ دابینکەری جێگرەوە، دەبێت لە بەشی ماوەدا بگونجێت.",
+    "admin.marginSave": "پاشەکەوتکردنی ڕێژە",
+    "admin.marginSaved": "ڕێژەکە پاشەکەوت کرا.",
+    "admin.marginConflict": "ڕێژەکە گۆڕاوە. پێش دەستکاری دووبارە بەهای ئێستا بار بکەرەوە.",
+    "admin.marginError": "پشتڕاستکردنەوەی ڕێژەکە سەرنەکەوت. دووبارە بەهای ئێستا بار بکەرەوە.",
+    "admin.marginReload": "بارکردنەوەی ڕێژە",
     "admin.centerUsage": "بەکارهێنان و تێچووەکان",
     "admin.centerUsageDescription": "تێچووی دابینکەران، پارەی وەرگیراو لە کڕیاران و بەکارهێنان بەپێی تایبەتمەندی یان شوێنی کار بپشکنە.",
     "admin.centerOperations": "کارگێڕی",

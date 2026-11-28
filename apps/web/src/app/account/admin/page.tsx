@@ -5,6 +5,9 @@ import { Activity, ArrowLeft, BarChart3 } from "lucide-react";
 import { AdminPage } from "@/components/AdminPage";
 import { useLocale } from "@/components/LocaleProvider";
 
+import { MusicMarginSetting } from "@/components/MusicMarginSetting";
+import { useAuth } from "@/components/AuthProvider";
+
 const tools = [
   { href: "/account/admin/usage", title: "admin.centerUsage", description: "admin.centerUsageDescription", icon: BarChart3 },
   { href: "/account/admin/operations", title: "admin.centerOperations", description: "admin.centerOperationsDescription", icon: Activity },
@@ -12,6 +15,7 @@ const tools = [
 
 export default function AdminCenterPage() {
   const { t } = useLocale();
+  const { user } = useAuth();
 
   return (
     <AdminPage>
@@ -34,6 +38,7 @@ export default function AdminCenterPage() {
             </div>
           ))}
         </nav>
+        {user?.isAdmin && <MusicMarginSetting key={user.id} />}
       </section>
     </AdminPage>
   );
