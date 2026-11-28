@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Music;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 
@@ -83,12 +84,27 @@ public interface IGenerationBudgetService
 public sealed class GenerationBudgetService(
     TaslimDbContext db,
     IOptions<GenerationBudgetOptions> options,
-    ILogger<GenerationBudgetService> logger) : IGenerationBudgetService
+    ILogger<GenerationBudgetService> logger,
+    IMusicOwnerMarginService? musicOwnerMargin = null) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
+        if (string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
+        {
+            var selectedProvider = !string.IsNullOrWhiteSpace(provider) ? provider : job.Provider;
+            if (MusicPaidProviderKeys.RequiresOwnerMargin(selectedProvider))
+            {
+                if (musicOwnerMargin is null)
+                    throw new GenerationBudgetRejectedException(
+                        "MUSIC_MARGIN_POLICY_UNAVAILABLE",
+                        "Paid Music dispatch is unavailable because the owner-margin policy is not configured.");
+
+                await musicOwnerMargin.EnsurePaidDispatchAllowedAsync(selectedProvider, job.Id, cancellationToken);
+            }
+        }
+
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
         var snapshot = new GenerationBudgetSnapshot(
             priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),

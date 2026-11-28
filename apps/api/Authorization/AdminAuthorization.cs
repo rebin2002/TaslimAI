@@ -9,6 +9,7 @@ public static class AdminPolicies
 {
     public const string Usage = "TaslimAdminUsage";
     public const string Role = "TaslimAdministrator";
+    public const string PlatformOwnerMusicMargin = "TaslimPlatformOwnerMusicMargin";
 }
 
 public sealed class AdminUsageRequirement : IAuthorizationRequirement;

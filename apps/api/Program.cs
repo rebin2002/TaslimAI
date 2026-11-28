@@ -131,8 +131,13 @@ builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy(AdminPolicies.Usage, policy =>
         policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement()));
+    options.AddPolicy(AdminPolicies.PlatformOwnerMusicMargin, policy =>
+        policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement(), new ConfiguredPlatformOwnerRequirement()));
 });
 builder.Services.AddScoped<IAuthorizationHandler, AdminUsageAuthorizationHandler>();
+builder.Services.AddScoped<IAuthorizationHandler, ConfiguredPlatformOwnerAuthorizationHandler>();
+builder.Services.Configure<ConfiguredPlatformOwnerOptions>(options =>
+    options.SubjectId = builder.Configuration["Security:PlatformOwnerSubjectId"]);
 builder.Services.AddRateLimiter(RateLimiting.Configure);
 
 builder.Services.ConfigureApplicationCookie(options =>
@@ -442,6 +447,8 @@ builder.Services.AddSingleton<IValidateOptions<PresentationGenerationOptions>, P
 builder.Services.Configure<ResearchGenerationOptions>(builder.Configuration.GetSection("ResearchGeneration"));
 builder.Services.Configure<SocialGenerationOptions>(builder.Configuration.GetSection("SocialGeneration"));
 builder.Services.Configure<MusicGenerationOptions>(builder.Configuration.GetSection("MusicGeneration"));
+builder.Services.AddScoped<IMusicOwnerMarginEvidenceSource, UnavailableMusicOwnerMarginEvidenceSource>();
+builder.Services.AddScoped<IMusicOwnerMarginService, MusicOwnerMarginService>();
 builder.Services.Configure<MovieSoundOptions>(builder.Configuration.GetSection("MovieSoundGeneration"));
 builder.Services.Configure<VoiceGenerationOptions>(builder.Configuration.GetSection("VoiceGeneration"));
 builder.Services.AddSingleton<AiModelCatalog>();

@@ -7,6 +7,7 @@ using Taslim.Api.Assets;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Music;
 
@@ -99,7 +100,8 @@ public interface IAcceptsMusicSubmissionEvidence
 public sealed class MusicGenerationJobHandler(
     IEnumerable<IMusicGenerationProvider> providers,
     IOptions<MusicGenerationOptions> options,
-    ILogger<MusicGenerationJobHandler> logger) : IGenerationJobHandler, IAcceptsMusicSubmissionEvidence
+    ILogger<MusicGenerationJobHandler> logger,
+    IMusicOwnerMarginService? ownerMargin = null) : IGenerationJobHandler, IAcceptsMusicSubmissionEvidence
 {
     private readonly MusicGenerationOptions settings = options.Value;
 
@@ -138,6 +140,15 @@ public sealed class MusicGenerationJobHandler(
 
         logger.LogInformation("Music generation started. JobId={JobId}; ProviderKey={ProviderKey}", job.Id, provider.Key);
         progress.Report(25);
+        if (MusicPaidProviderKeys.RequiresOwnerMargin(provider.Key))
+        {
+            if (ownerMargin is null)
+                throw new GenerationBudgetRejectedException(
+                    "MUSIC_MARGIN_POLICY_UNAVAILABLE",
+                    "Paid Music dispatch is unavailable because the owner-margin policy is not configured.");
+
+            await ownerMargin.EnsurePaidDispatchAllowedAsync(provider.Key, job.Id, cancellationToken);
+        }
         var generated = await provider.GenerateAsync(request, cancellationToken, AcceptedSubmissionSink, DispatchingSink);
         if (cancellationToken.IsCancellationRequested)
             throw new MusicProviderCancellationWithAcceptedSubmissionException(

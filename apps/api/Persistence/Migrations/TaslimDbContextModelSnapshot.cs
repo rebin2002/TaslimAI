@@ -3060,6 +3060,36 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("GenerationProviderAttempts");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Domain.MusicOwnerMarginSetting", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<decimal>("MinimumMarginPercent")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("numeric")
+                        .HasDefaultValue(30m);
+
+                    b.HasKey("Id");
+
+                    b.ToTable("MusicOwnerMarginSettings", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_MusicOwnerMarginSettings_MinimumMarginPercent", "\"MinimumMarginPercent\" >= 0 AND \"MinimumMarginPercent\" <= 100");
+
+                            t.HasCheckConstraint("CK_MusicOwnerMarginSettings_Singleton", "\"Id\" = 1");
+                        });
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            MinimumMarginPercent = 30m
+                        });
+                });
+
             modelBuilder.Entity("Taslim.Api.Domain.PaymentAttempt", b =>
                 {
                     b.Property<Guid>("Id")
