@@ -1,0 +1,138 @@
+name: PR 143 independent PG18 evidence
+
+on:
+  push:
+    branches:
+      - evidence/pr143-pg18-evidence-20261128
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: 46d134fa42938b761108ef39cb639d0406f4d895
+  PG18_IMAGE: postgres:18@sha256:c7fedce47eff6a78cb35dad6b627f0d684107f75ab15c0870e40c093766ba452
+  PG18_DB: taslim_pg18_pr143_migration
+  PG18_USER: taslim
+  PG18_PASSWORD: change-me
+
+jobs:
+  exact-script-and-recovery:
+    name: Exact candidate migration script and synthetic restore on PG18
+    runs-on: ubuntu-latest
+    services:
+      postgres18:
+        image: postgres:18@sha256:c7fedce47eff6a78cb35dad6b627f0d684107f75ab15c0870e40c093766ba452 # postgres:18 linux/amd64
+        env:
+          POSTGRES_USER: taslim
+          POSTGRES_PASSWORD: change-me
+          POSTGRES_DB: taslim_pg18_pr143_migration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U taslim -d taslim_pg18_pr143_migration"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout evidence branch workflow only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout exact PR 143 candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: rebin2002/TaslimAI
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Assert exact candidate attribution
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          actual="$(git -C candidate rev-parse HEAD)"
+          test "$actual" = "$CANDIDATE_SHA"
+          printf 'tested candidate SHA: %s\n' "$actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'evidence workflow branch commit: %s\n' "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Confirm pinned disposable server is PostgreSQL 18
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version_num="$(docker run --rm --network host -e PGPASSWORD="$PG18_PASSWORD" "$PG18_IMAGE" \
+            psql -h 127.0.0.1 -p 5432 -U "$PG18_USER" -d "$PG18_DB" -Atc 'SHOW server_version_num')"
+          [[ "$version_num" =~ ^18[0-9]{4}$ ]]
+          echo "Disposable PostgreSQL server_version_num: $version_num" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore EF tooling
+        working-directory: candidate
+        run: dotnet tool restore
+
+      - name: Restore API dependencies
+        working-directory: candidate
+        run: dotnet restore apps/api/Taslim.Api.csproj
+
+      - name: Build API for design-time migration checks
+        working-directory: candidate
+        run: dotnet build apps/api/Taslim.Api.csproj --configuration Release --no-restore
+
+      - name: Run exact PR 143 migration-safety script on disposable PG18
+        working-directory: candidate
+        env:
+          MIGRATION_DATABASE_URL: Host=localhost;Port=5432;Database=taslim_pg18_pr143_migration;Username=taslim;Password=change-me
+          MIGRATION_SCRIPT_PATH: ${{ runner.temp }}/pr143-pg18-idempotent.sql
+        run: bash scripts/migration-safety.sh
+
+      - name: Exercise synthetic logical backup and restore
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/pg18-synthetic-recovery.sh" <<'SCRIPT'
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U taslim -d taslim_pg18_pr143_migration <<'SQL'
+          CREATE SCHEMA recovery_fixture;
+          CREATE TABLE recovery_fixture.synthetic_items (id text PRIMARY KEY, marker text NOT NULL);
+          INSERT INTO recovery_fixture.synthetic_items VALUES ('fixture-1', 'synthetic-pr143-backup-restore-check');
+          SQL
+          pg_dump -h 127.0.0.1 -p 5432 -U taslim --format=custom --no-owner --no-acl \
+            --file=/evidence/pr143-pg18-synthetic.dump taslim_pg18_pr143_migration
+          createdb -h 127.0.0.1 -p 5432 -U taslim taslim_pg18_pr143_restore
+          pg_restore -h 127.0.0.1 -p 5432 -U taslim --no-owner --no-acl --exit-on-error \
+            --dbname=taslim_pg18_pr143_restore /evidence/pr143-pg18-synthetic.dump
+          observed="$(psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U taslim \
+            -d taslim_pg18_pr143_restore -Atc \
+            "SELECT count(*) || '|' || min(marker) FROM recovery_fixture.synthetic_items")"
+          expected='1|synthetic-pr143-backup-restore-check'
+          test "$observed" = "$expected"
+          server_version_num="$(psql -h 127.0.0.1 -p 5432 -U taslim -d taslim_pg18_pr143_restore -Atc 'SHOW server_version_num')"
+          [[ "$server_version_num" =~ ^18[0-9]{4}$ ]]
+          {
+            printf 'PG18 synthetic database backup/restore: PASS\n'
+            printf 'server_version_num: %s\n' "$server_version_num"
+            printf 'synthetic row round-trip: %s\n' "$observed"
+            sha256sum /evidence/pr143-pg18-synthetic.dump
+          } > /evidence/pr143-pg18-recovery-proof.txt
+          cat /evidence/pr143-pg18-recovery-proof.txt
+          SCRIPT
+          chmod 700 "$RUNNER_TEMP/pg18-synthetic-recovery.sh"
+          docker run --rm --network host \
+            -e PGPASSWORD="$PG18_PASSWORD" \
+            -v "$RUNNER_TEMP:/evidence" \
+            "$PG18_IMAGE" bash /evidence/pg18-synthetic-recovery.sh
+          cat "$RUNNER_TEMP/pr143-pg18-recovery-proof.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload migration digest input and recovery proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr143-pg18-exact-head-evidence
+          path: |
+            ${{ runner.temp }}/pr143-pg18-idempotent.sql
+            ${{ runner.temp }}/pr143-pg18-recovery-proof.txt
+          if-no-files-found: ignore
