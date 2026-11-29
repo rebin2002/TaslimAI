@@ -56,7 +56,7 @@ for (const transport of ["storage", "broadcast"] as const) {
   });
 }
 
-test("returning to Social after a temporary session check preserves the unfinished draft", async ({ context, page }) => {
+test("a focus recheck keeps an unfinished Social draft hidden through failure and restores it after retry", async ({ page }) => {
   test.setTimeout(90_000);
   const id = randomUUID();
   await registerInUi(page, {
@@ -67,33 +67,31 @@ test("returning to Social after a temporary session check preserves the unfinish
   await page.goto("/create/social");
   const prompt = page.locator("#social-prompt");
   await expect(prompt).toBeVisible();
+  await expect(page.locator(".profile-name")).toHaveText("Social draft owner");
   await prompt.fill("Unfinished synthetic draft");
-  const second = await context.newPage();
-  await second.goto("/");
-  await second.bringToFront();
-  await expect.poll(() => second.evaluate(() => document.hasFocus())).toBe(true);
 
   let release!: () => void;
-  let signal!: () => void;
-  const requested = new Promise<void>(resolve => { signal = resolve; });
   const paused = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/api/auth/me", async (route) => {
-    signal();
     await paused;
-    await route.continue();
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
   });
   try {
-    await page.bringToFront();
-    await Promise.race([
-      requested,
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Session was not revalidated on return")), 10_000)),
-    ]);
+    const recheck = page.waitForRequest("**/api/auth/me", { timeout: 10_000 });
+    // Headless Chromium can leave every target focused. Deliver the browser's
+    // focus event directly; the real AuthProvider, HTTP request and mask run.
+    await page.evaluate(() => window.dispatchEvent(new FocusEvent("focus")));
+    await recheck;
+    await expect(prompt).toBeHidden();
+    release();
+    await expect(page.getByText("Unable to verify your session. Please try again.")).toBeVisible();
     await expect(prompt).toBeHidden();
   } finally {
     release();
     await page.unrouteAll({ behavior: "wait" });
   }
+  // Retry reads the real signed-in identity from the API.
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(prompt).toBeVisible();
   await expect(prompt).toHaveValue("Unfinished synthetic draft");
-  await second.close();
 });
