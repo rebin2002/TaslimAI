@@ -108,7 +108,10 @@ public sealed class PasswordResetEmailWorker(
 
         entry.Status = PasswordResetDeliveryStates.Processing;
         var claimedLastRequestedAt = entry.LastRequestedAt;
-        entry.LeaseExpiresAt = now.AddSeconds(options.LeaseSeconds);
+        // The lease identifies its owner by exact equality after a database round trip.
+        // PostgreSQL stores whole microseconds; remove sub-microsecond ticks before claiming.
+        var expiry = now.AddSeconds(options.LeaseSeconds);
+        entry.LeaseExpiresAt = expiry.AddTicks(-(expiry.Ticks % TimeSpan.TicksPerMicrosecond));
         var claimedLeaseExpiresAt = entry.LeaseExpiresAt;
         entry.AttemptCount++;
         try

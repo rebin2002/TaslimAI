@@ -24,7 +24,7 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
     public async Task In_flight_sender_may_be_reclaimed_after_lease_expiry_but_stale_completion_cannot_overwrite_delivery()
     {
         using var factory = new WorkerLeaseTestApiFactory();
-        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch.AddTicks(7));
         var firstWorkerClock = new TrackingTimeProvider(clock);
         var recoveryWorkerClock = new TrackingTimeProvider(clock);
         var sender = new SlowAcceptingEmailSender();
@@ -44,7 +44,8 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
             var initialLease = await ReadEntryAsync(factory, userId);
             Assert.Equal(PasswordResetDeliveryStates.Processing, initialLease.Status);
             Assert.Equal(1, initialLease.AttemptCount);
-            Assert.True(initialLease.LeaseExpiresAt > clock.UtcNow.UtcDateTime);
+            Assert.Equal(DateTimeOffset.UnixEpoch.AddSeconds(PasswordRecoveryOptions.MinimumLeaseSeconds).UtcDateTime,
+                initialLease.LeaseExpiresAt);
 
             // Advance only this test's clock. The fake SMTP sender has already
             // accepted the first message but is still withholding its response.
