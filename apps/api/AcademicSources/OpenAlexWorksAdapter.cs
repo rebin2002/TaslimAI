@@ -133,6 +133,7 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         {
             ProviderKey = Key,
             ProviderWorkId = workId,
+            CatalogLicenseNote = AcademicCatalogLicense.Describe(ReadNested(work, ["primary_location", "license"])),
             FlaggedRetracted = work.TryGetProperty("is_retracted", out var retracted) && retracted.ValueKind == JsonValueKind.True,
             Doi = AcademicSourceIdentity.NormalizeDoi(ReadString(work, "doi")),
             Title = AcademicText.Trim(title, options.MaxTitleCharacters),

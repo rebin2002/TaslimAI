@@ -82,7 +82,11 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   }
   await page.getByLabel("Keywords", { exact: true }).fill(keywords);
 
+  const creation = page.waitForResponse(response =>
+    response.request().method() === "POST" && /\/workspaces\/[^/]+\/academic-projects$/.test(new URL(response.url()).pathname));
   await page.getByRole("button", { name: "Save and prepare plan", exact: true }).click();
+  const projectId: string = (await (await creation).json()).project.projectId;
+  expect(projectId).toMatch(/^[\da-f-]{36}$/i);
   await expect(page.getByRole("heading", { name: "Research plan for review", exact: true })).toBeVisible();
   const savedPlanArtifact = page.getByRole("heading", { name: "Research plan for review", exact: true }).locator("..");
   await expect(savedPlanArtifact.locator("p").filter({ hasText: researchQuestion })).toContainText(researchQuestion);
@@ -127,15 +131,13 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   const exportHref = await exportLink.getAttribute("href");
   const jobId = new URL(exportHref!, page.url()).searchParams.get("job");
   expect(jobId).toMatch(/^[\da-f-]{36}$/i);
-  const projectId = await page.getByLabel("Saved plans", { exact: true }).inputValue();
-  expect(projectId).toMatch(/^[\da-f-]{36}$/i);
   const report = page.getByRole("article").filter({ has: page.getByRole("heading", { name: "Research report", exact: true }) });
   await expect(report).toContainText(selectedTitle);
   const displayedReport = await report.innerText();
 
   await page.goto("/create/research");
   await page.getByRole("link", { name: /academic research/i }).click();
-  await page.getByLabel("Saved plans", { exact: true }).selectOption(projectId);
+  await page.getByRole("combobox", { name: /^Saved plans/i }).selectOption(projectId);
   await approve("Load saved plan").click();
   await expect(report).toHaveText(displayedReport, { useInnerText: true });
   await expect(exportLink).toHaveAttribute("href", exportHref!);
@@ -153,7 +155,7 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
 
   const disclosure = "Catalog abstracts were reviewed for this synthetic acceptance report.";
   await page.getByLabel("AI-use disclosure", { exact: true }).fill(disclosure);
-  await page.getByLabel("Direction", { exact: true }).selectOption("ltr");
+  await page.getByRole("combobox", { name: /^Direction/i }).selectOption("ltr");
   await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
   for (const format of ["docx", "pdf"] as const) {
     const downloadPromise = page.waitForEvent("download");
@@ -171,8 +173,12 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
     expect(text).toContain(normalize(selectedTitle));
     expect(text).toContain(normalize(disclosure));
     // At least one inline reference plus its matching bibliography entry.
-    expect(text.split(`[${citation!.citationId}]`).length - 1).toBeGreaterThanOrEqual(2);
-    expect(text).toContain(normalize(`[${citation!.citationId}] ${selectedTitle}`));
+    const marker = `[${citation!.citationId}]`;
+    const bibliographyStart = text.lastIndexOf(marker);
+    expect(text.slice(0, bibliographyStart)).toContain(marker);
+    const bibliographyEntry = text.slice(bibliographyStart + marker.length).split(/\[S[0-9a-f]+\]/i)[0];
+    expect(bibliographyEntry).toContain(normalize(selectedTitle));
+    if (!liveCatalogs) expect(bibliographyEntry).toContain("Author");
     if (!liveCatalogs) expect(text).toContain(normalize("Medicine availability varied across the surveyed clinics."));
   }
 

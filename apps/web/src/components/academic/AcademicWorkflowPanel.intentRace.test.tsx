@@ -364,6 +364,25 @@ describe("Academic discovery and evidence review", () => {
     expect(approve).toHaveBeenLastCalledWith("review", "SourceLibrary", "review:library", 6, "Approved", null, ["article"]);
   });
 
+  it("commits the saved report after final approval even when every stage is already complete", async () => {
+    const finalized = {
+      ...approved, stages: stages.map(stage => ({ ...stage, state: "Completed" })),
+      pendingApproval: null, verification: { reportPassed: true, findings: [], checksRun: [] },
+    };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue({
+      ...finalized, pendingApproval: { ...base.pendingApproval!, kind: "FinalVerification" },
+    });
+    vi.spyOn(api, "submitAcademicApproval").mockResolvedValue(finalized);
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue({
+      ...finalized, project: { ...base.project, state: "Completed" }, reportJobId: "saved-job",
+    });
+    const t = await mountPanel();
+    await act(async () => { buttonNamed(container, t("workflow.approveFinal")).click(); });
+    expect(run).toHaveBeenCalledWith(base.project.projectId);
+    expect(container.querySelector('a[href$="?job=saved-job"]')).not.toBeNull();
+  });
+
   it("reopens the persisted chapters and links the completed report to its own export", async () => {
     vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
     vi.spyOn(api, "getAcademicProject").mockResolvedValue({

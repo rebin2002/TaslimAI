@@ -398,6 +398,10 @@ public sealed record AcademicSourceRecord
     public required string DedupKey { get; init; }
     public AcademicIdentifierKind? IdentifierKind { get; init; }
     public string? IdentifierValue { get; init; }
+    public string? ContainerTitle { get; init; }
+    public string? Volume { get; init; }
+    public string? Issue { get; init; }
+    public string? PageRange { get; init; }
     public string? Publisher { get; init; }
     public int? PublicationYear { get; init; }
     public string? Url { get; init; }
@@ -407,6 +411,10 @@ public sealed record AcademicSourceRecord
 
     /// <summary>Retraction notices must be surfaced and never silently cited as evidence.</summary>
     public bool IsRetracted { get; init; }
+
+    public IReadOnlyList<AcademicEvidence.Domain.RetractionNotice> RegistryNotices { get; init; } = [];
+    public DateTimeOffset? RegistryCheckedAtUtc { get; init; }
+    public bool NeedsEditorialReview { get; init; }
 
     /// <summary>Free-text note about the licensed access, e.g. "publisher terms: metadata only".</summary>
     public string? AccessNote { get; init; }
@@ -430,6 +438,9 @@ public sealed record AcademicEvidenceItem
     public required string EvidenceId { get; init; }
     public required string SourceId { get; init; }
     public required string Topic { get; init; }
+
+    /// <summary>Rhetorical role of a reviewed abstract passage, kept separate from its research topic.</summary>
+    public string? AbstractSection { get; init; }
 
     /// <summary>Short text quoted or paraphrased from the source. Never invented content.</summary>
     public required string Content { get; init; }

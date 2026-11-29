@@ -99,6 +99,12 @@ public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFact
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.WorkspaceMembers.Add(new WorkspaceMember
+            {
+                Id = Guid.NewGuid(), WorkspaceId = owner.WorkspaceId, UserId = Guid.Parse(other.UserId),
+                Role = WorkspaceRole.Member, JoinedAt = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
             var store = new EfAcademicWorkflowStateStore(db, new AcademicWorkflowReport());
             Assert.True(await store.TryCreateAsync(snapshot, default));
             snapshot.State = AcademicProjectState.Completed;
@@ -110,6 +116,7 @@ public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFact
                 AccessLevel = AcademicAccessLevel.Abstract, DedupKey = "sample-edition",
                 IdentifierKind = AcademicIdentifierKind.Isbn, IdentifierValue = "9780306406157",
                 AbstractText = "The study compared evening library hours.",
+                AccessNote = "Retraction status unverified. Full-work reuse permission has not been established.",
             });
             snapshot.Screening.Add(new AcademicScreeningDecisionRecord { SourceId = "S7", Decision = AcademicScreeningDecision.Included, Reason = "Reviewed" });
             snapshot.Evidence.Add(new AcademicEvidenceItem { EvidenceId = "E7", SourceId = "S7", Topic = "Opening hours", Content = "The study compared evening library hours." });
@@ -138,9 +145,32 @@ public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFact
             using var download = await ExportFileAsync(owner, projectId, "classic-thesis.times.150.classic.center", format);
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
             var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
-            foreach (var expected in new[] { "The study compared evening library hours. [S7]", "A. Reader", "ISBN 9780306406157", "Abstract reviewed." })
+            foreach (var expected in new[] { "The study compared evening library hours. [S7]", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
                 Assert.Contains(Collapse(expected), text, StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData(AcademicCitationStyle.Apa7, "Reader, A. (2024).", "Library Research, 5(2), 20–31.")]
+    [InlineData(AcademicCitationStyle.Harvard, "Reader, A. (2024)", "Library Research, 5(2), 20–31.")]
+    [InlineData(AcademicCitationStyle.Chicago, "Amy Reader.", "Library Research, 5(2), 20–31, 2024.")]
+    [InlineData(AcademicCitationStyle.Ieee, "A. Reader,", "Library Research, vol. 5, no. 2, pp. 20–31, 2024.")]
+    [InlineData(AcademicCitationStyle.Mla9, "Amy Reader.", "Library Research, vol. 5, no. 2, 2024, pp. 20–31.")]
+    [InlineData(AcademicCitationStyle.Vancouver, "Reader A.", "Library Research. 2024;5(2):20–31.")]
+    public void Bibliography_uses_selected_style_and_only_catalogued_publication_details(
+        AcademicCitationStyle style, string expectedAuthors, string expectedPublication)
+    {
+        var source = new AcademicSourceRecord
+        {
+            SourceId = "SB", DedupKey = "sample", Title = "Library hours", Authors = ["Amy Reader"], SourceType = "journal_article",
+            ContainerTitle = "Library Research", Volume = "5", Issue = "2", PageRange = "20–31", PublicationYear = 2024,
+            AccessLevel = AcademicAccessLevel.Abstract,
+        };
+        var citation = AcademicScholarlyCitation.FromSource(source, style);
+        Assert.Contains(expectedAuthors, citation.ReferenceText);
+        Assert.Contains(expectedPublication, citation.ReferenceText);
+        Assert.Null(citation.Doi);
+        Assert.Null(citation.Isbn);
     }
 
     [Fact]

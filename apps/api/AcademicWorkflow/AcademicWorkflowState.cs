@@ -146,6 +146,7 @@ public sealed record AcademicPendingApproval
     public required long CheckpointRevision { get; init; }
     public required string ApprovalKey { get; init; }
     public required DateTime RequestedAtUtc { get; init; }
+    public bool RequiresSourceSelection { get; init; }
     public IReadOnlyList<string> ReviewerPrompts { get; init; } = [];
 }
 

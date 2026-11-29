@@ -99,7 +99,8 @@ public sealed class AcademicProjectsService(
     TimeProvider clock,
     IEnumerable<IAcademicStageHandler> stageHandlers,
     AcademicProjectionGate projectionGate,
-    ILogger<AcademicProjectsService> logger)
+    ILogger<AcademicProjectsService> logger,
+    IHostApplicationLifetime lifetime)
 {
     /// <summary>Intake ceilings enforced before validation, so a bad value aborts rather than shrinks.</summary>
     public const int AbsoluteMaxDiscoverySources = 400;
@@ -250,6 +251,12 @@ public sealed class AcademicProjectsService(
         if (snapshot is null) return AcademicProjectServiceResult.NotFound();
 
         var nextStage = FirstActionableStage(snapshot);
+        // The final approval and the completion transaction may arrive in different builds.
+        // Keep the verified project resumable if its report writer was disabled between them.
+        if (nextStage is null && snapshot.State == AcademicProjectState.Running && snapshot.ReportJobId is null
+            && snapshot.Approvals.Any(approval => approval.IncludedSourceIds is not null)
+            && !ConnectedStages.Contains(AcademicStage.Verify))
+            nextStage = AcademicStage.Verify;
         var hasRunningAttempt = snapshot.ActiveAttempt is not null
             || snapshot.Stages.Any(record => record.State == AcademicStageState.Running);
         if (snapshot.State == AcademicProjectState.Running
@@ -267,7 +274,13 @@ public sealed class AcademicProjectsService(
             };
         }
 
-        var run = await engine.ResumeAsync(projectId, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        // Once a bounded run is accepted, the server owns its reserved attempt. A tab can
+        // close while catalogs respond; finish the checkpoint so reopening is sufficient.
+        var runToken = ConnectedStages.Contains(AcademicStage.Discover)
+            && stageHandlers.Any(handler => handler is IAcademicSourceReviewHandler)
+            ? lifetime.ApplicationStopping : cancellationToken;
+        var run = await engine.ResumeAsync(projectId, runToken);
         if (run.Snapshot is null)
         {
             return new AcademicProjectServiceResult
@@ -298,7 +311,7 @@ public sealed class AcademicProjectsService(
         // durable store already rejected, so the conflict path never projects; the
         // winner's response projected the committed revision.
         var projected = run.Status != AcademicWorkflowRunStatus.RevisionConflict
-            && await ProjectEvidenceAsync(run.Snapshot, cancellationToken);
+            && await ProjectEvidenceAsync(run.Snapshot, runToken);
         return new AcademicProjectServiceResult
         {
             Status = AcademicProjectServiceStatus.Ok,

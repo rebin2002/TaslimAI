@@ -22,23 +22,32 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
 
         var evidence = new List<AcademicEvidenceItem>();
         var included = snapshot.IncludedSourceIds;
+        var checkpoint = snapshot.Stage(AcademicStage.Screen).OutputCheckpointRevision;
+        if (checkpoint is null || !snapshot.Approvals.Any(approval =>
+            approval.Kind == AcademicApprovalKind.SourceLibrary && approval.Decision == AcademicApprovalDecision.Approved &&
+            approval.CheckpointRevision == checkpoint && approval.IncludedSourceIds is { Count: > 0 } selection &&
+            selection.Count == included.Count && included.SetEquals(selection)))
+            return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_SOURCE_REVIEW_REQUIRED",
+                "Review and approve the selected evidence for the current source library before extracting it.", false));
         foreach (var source in snapshot.Sources.Where(s => included.Contains(s.SourceId)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (source.IsRetracted || !AcademicAccessRules.MayCarryContent(source.AccessLevel) ||
                 string.IsNullOrWhiteSpace(source.AbstractText)) continue;
 
-            var excerpt = SelectPassage(source.AbstractText, plan.Keywords);
-            if (excerpt.Length == 0) continue;
-            var topic = plan.Keywords.FirstOrDefault(keyword => MatchingPhrase(excerpt, keyword));
-            evidence.Add(new AcademicEvidenceItem
+            var index = 0;
+            foreach (var passage in SelectPassages(source.AbstractText, plan.Keywords, snapshot.Request.MaxEvidencePerSource))
             {
-                EvidenceId = "abstract-" + source.SourceId,
-                SourceId = source.SourceId,
-                Topic = topic ?? "Abstract",
-                Content = excerpt,
-                Verbatim = true,
-            });
+                evidence.Add(new AcademicEvidenceItem
+                {
+                    EvidenceId = $"abstract-{source.SourceId}-{++index}",
+                    SourceId = source.SourceId,
+                    Topic = plan.Keywords.FirstOrDefault(k => MatchingPhrase(passage.Text, k)) ?? "Research question",
+                    AbstractSection = passage.Role,
+                    Content = passage.Text,
+                    Verbatim = true,
+                });
+            }
         }
 
         return Task.FromResult(evidence.Count == 0
@@ -63,29 +72,85 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         return false;
     }
 
-    private static string SelectPassage(string abstractText, IReadOnlyList<string> keywords)
+    private sealed record Passage(string Role, string Text);
+
+    private static IReadOnlyList<Passage> SelectPassages(string abstractText, IReadOnlyList<string> keywords, int limit)
     {
         var text = AcademicAccessRules.NormalizeForContainment(abstractText);
-        if (text.Length == 0) return string.Empty;
-        var sentences = SentenceBreak().Split(text).Where(s => !string.IsNullOrWhiteSpace(s)).ToArray();
-        var ranked = sentences.OrderByDescending(s => keywords.Count(k => MatchingPhrase(s, k)))
-            .ThenByDescending(s => FindingLanguage().IsMatch(s));
-        // Prefer a complete sentence, keeping every qualification in the original wording.
-        var complete = ranked.FirstOrDefault(s => s.Length <= AcademicIntegrityGuard.MaxQuoteCharacters && s.Split(' ').Length <= 25);
-        if (complete is not null) return complete;
-
-        // The display explicitly labels this as an excerpt, including when a sentence is long.
-        var sentence = ranked.First();
-        var excerpt = string.Join(' ', sentence.Split(' ').Take(25));
-        if (excerpt.Length <= AcademicIntegrityGuard.MaxQuoteCharacters) return excerpt;
-        var end = excerpt.LastIndexOf(' ', AcademicIntegrityGuard.MaxQuoteCharacters - 1);
-        if (end <= 0)
+        if (text.Length == 0) return [];
+        var candidates = new List<Passage>();
+        var section = "Abstract";
+        var start = 0;
+        void Collect(string segment)
         {
-            end = AcademicIntegrityGuard.MaxQuoteCharacters;
-            if (char.IsHighSurrogate(excerpt[end - 1])) end--;
+            foreach (var sentence in SentenceBreak().Split(segment.Trim()).Where(s => s.Length > 0))
+            {
+                var role = section;
+                if (role == "Abstract")
+                {
+                    if (InterpretationLanguage().IsMatch(sentence)) role = "Interpretation";
+                    else if (LimitationLanguage().IsMatch(sentence)) role = "Limitations";
+                    else if (FindingLanguage().IsMatch(sentence)) role = "Results";
+                }
+                candidates.Add(new Passage(role, sentence));
+            }
         }
-        return excerpt[..end];
+        foreach (Match heading in SectionLabels().Matches(text))
+        {
+            Collect(text[start..heading.Index]);
+            section = heading.Groups[1].Value.ToUpperInvariant() switch
+            {
+                "CONCLUSION" or "CONCLUSIONS" or "INTERPRETATION" => "Interpretation",
+                "RESULT" or "RESULTS" or "FINDINGS" => "Results",
+                "LIMITATION" or "LIMITATIONS" => "Limitations",
+                "METHOD" or "METHODS" or "DESIGN" => "Methods",
+                _ => "Background",
+            };
+            start = heading.Index + heading.Length;
+        }
+        Collect(text[start..]);
+        if (candidates.Count == 0) return [];
+        int RoleRank(Passage p) => p.Role switch { "Interpretation" => 4, "Results" => 3, "Limitations" => 2, "Methods" => 1, _ => 0 };
+        var ranked = candidates.OrderByDescending(RoleRank)
+            .ThenByDescending(p => keywords.Count(k => MatchingPhrase(p.Text, k))).ToArray();
+        // Keep distinct author conclusions, results and limitations when they fit. Avoid
+        // reproducing a whole abstract across several claims, even when a source ranks highly.
+        var selected = new List<Passage>();
+        var wordsRemaining = 25;
+        foreach (var passage in ranked)
+        {
+            if (selected.Count == limit) break;
+            if (selected.Any(p => p.Role == passage.Role || p.Text == passage.Text)) continue;
+            if (selected.Count > 0 && RoleRank(passage) == 0) continue;
+            var words = passage.Text.Split(' ').Length;
+            if (words > wordsRemaining || passage.Text.Length > AcademicIntegrityGuard.MaxQuoteCharacters) continue;
+            selected.Add(passage);
+            wordsRemaining -= words;
+        }
+        if (selected.Count > 0) return selected;
+
+        // A long sentence may be shown as a partial excerpt. It cannot support an
+        // interpreted relationship or disagreement until its qualifying context is reviewed.
+        var sentence = ranked[0].Text;
+        var excerpt = string.Join(' ', sentence.Split(' ').Take(25));
+        if (excerpt.Length > AcademicIntegrityGuard.MaxQuoteCharacters)
+        {
+            var end = excerpt.LastIndexOf(' ', AcademicIntegrityGuard.MaxQuoteCharacters - 1);
+            if (end <= 0) end = char.IsHighSurrogate(excerpt[AcademicIntegrityGuard.MaxQuoteCharacters - 1])
+                ? AcademicIntegrityGuard.MaxQuoteCharacters - 1 : AcademicIntegrityGuard.MaxQuoteCharacters;
+            excerpt = excerpt[..end];
+        }
+        return [new Passage("Partial excerpt", excerpt)];
     }
+
+    [GeneratedRegex(@"(?:^|(?<=\s))(background|objective|objectives|design|method|methods|results?|findings|conclusions?|interpretation|limitations?)\s*[:：]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SectionLabels();
+
+    [GeneratedRegex(@"\b(we conclude|these (data|results|findings) (suggest|indicate|support)|we interpret|our findings (suggest|indicate))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex InterpretationLanguage();
+
+    [GeneratedRegex(@"\b(limitation|limited by|cannot (determine|exclude|infer)|could not (determine|exclude))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LimitationLanguage();
 
     [GeneratedRegex(@"(?<=[.!?؟。！？])\s+")]
     private static partial Regex SentenceBreak();
@@ -110,7 +175,7 @@ public sealed class AcademicSynthesizeStageHandler : IAcademicStageHandler
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_NO_REVIEWED_EVIDENCE",
                 "No reviewed source passages were available to synthesize.", false));
 
-        var themes = new List<AcademicTheme>();
+        var themes = AcademicOutcomeComparison.Compare(snapshot.Evidence, snapshot.Request.Language).ToList();
         var covered = new HashSet<string>(StringComparer.Ordinal);
         var keywords = snapshot.Plan.Keywords.Where(k => !string.IsNullOrWhiteSpace(k)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         foreach (var keyword in keywords)

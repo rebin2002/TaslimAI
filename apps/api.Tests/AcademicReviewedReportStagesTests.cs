@@ -28,7 +28,7 @@ public sealed class AcademicReviewedReportStagesTests
         var blocks = restored.Chapters.SelectMany(c => c.Blocks).ToArray();
         Assert.Contains(blocks, b => b.Text.Contains("Some requested pages"));
         Assert.Contains(blocks, b => b.Text.Contains("metadata only"));
-        var evidenceBlock = Assert.Single(blocks.Where(b => b.Quotes.Count > 0));
+        var evidenceBlock = Assert.Single(blocks, b => b.Quotes.Count > 0);
         Assert.Equal("S1", Assert.Single(evidenceBlock.CitationSourceIds));
         Assert.Contains(passage.Content, evidenceBlock.Text);
         Assert.DoesNotContain(blocks, b => b.CitationSourceIds.Any(id => id != "S1"));
@@ -55,7 +55,7 @@ public sealed class AcademicReviewedReportStagesTests
         snapshot.Plan = snapshot.Plan with { RequireFullText = false };
         snapshot.Screening.RemoveAll(x => x.SourceId == "S1");
         outcome = await Run(new AcademicExtractStageHandler(), snapshot);
-        Assert.Equal("ACADEMIC_NO_REVIEWED_EVIDENCE", outcome.ErrorCode);
+        Assert.Equal("ACADEMIC_SOURCE_REVIEW_REQUIRED", outcome.ErrorCode);
     }
 
     [Fact]
@@ -69,6 +69,69 @@ public sealed class AcademicReviewedReportStagesTests
         Assert.Equal(25, item.Content.Split(' ').Length);
         Assert.True(AcademicAccessRules.ContainsNormalized(snapshot.Sources[0].AbstractText, item.Content));
         Assert.Null(item.Locator);
+    }
+
+    [Fact]
+    public async Task Structured_studies_preserve_distinct_author_claims_and_compare_only_compatible_result_statements()
+    {
+        var snapshot = ReviewedSnapshot();
+        snapshot.Sources[0] = snapshot.Sources[0] with
+        {
+            AbstractText = "Methods: Clinics were followed prospectively. Results: Medicine availability increased in rural clinics. Conclusions: Follow-up is warranted.",
+        };
+        snapshot.Sources[2] = snapshot.Sources[2] with
+        {
+            AbstractText = "Results: Medicine availability decreased in rural clinics. Limitations: Follow-up was short.",
+        };
+        snapshot.Screening[2] = snapshot.Screening[2] with { Decision = AcademicScreeningDecision.Included };
+        snapshot.Approvals[0] = snapshot.Approvals[0] with { IncludedSourceIds = ["S1", "S3"] };
+        snapshot.Evidence = (await Run(new AcademicExtractStageHandler(), snapshot)).Output!.Evidence!.ToList();
+        Assert.Contains(snapshot.Evidence, e => e.AbstractSection == "Interpretation" && e.Content == "Follow-up is warranted.");
+        Assert.Contains(snapshot.Evidence, e => e.AbstractSection == "Limitations" && e.Content == "Follow-up was short.");
+        snapshot.Themes = (await Run(new AcademicSynthesizeStageHandler(), snapshot)).Output!.Themes!.ToList();
+        var comparison = Assert.Single(snapshot.Themes, t => t.ContradictingEvidenceIds.Any());
+        Assert.Contains("Medicine availability", comparison.Statement);
+        Assert.Contains(snapshot.Evidence, e => comparison.ContradictingEvidenceIds.Contains(e.EvidenceId) && e.SourceId == "S3");
+        snapshot.Chapters = (await Run(new AcademicDraftChapterStageHandler(), snapshot)).Output!.Chapters!.ToList();
+        var blocks = snapshot.Chapters.SelectMany(chapter => chapter.Blocks).ToArray();
+        var comparisonBlock = Assert.Single(blocks, b => b.Text == comparison.Statement);
+        Assert.Equal(new[] { "S1", "S3" }, comparisonBlock.CitationSourceIds);
+        Assert.Equal(snapshot.Evidence.Count, blocks.SelectMany(b => b.Quotes).Distinct().Count());
+        Assert.Equal(snapshot.Evidence.Count, blocks.Sum(b => b.Quotes.Count));
+        Assert.True((await Run(new AcademicVerifyStageHandler(), snapshot)).Output!.Verification!.Passed);
+
+        // Opposing verbs under different conditions are insufficient for a contradiction.
+        snapshot.Sources[2] = snapshot.Sources[2] with { AbstractText = "Results: Medicine availability decreased in urban clinics." };
+        snapshot.Evidence = (await Run(new AcademicExtractStageHandler(), snapshot)).Output!.Evidence!.ToList();
+        var revised = (await Run(new AcademicSynthesizeStageHandler(), snapshot)).Output!.Themes!;
+        Assert.DoesNotContain(revised, t => t.ContradictingEvidenceIds.Any());
+    }
+
+    [Fact]
+    public void Percentages_compare_with_matching_denominators_and_never_pool_different_groups()
+    {
+        AcademicEvidenceItem Result(string id, string text) => new()
+        {
+            EvidenceId = id, SourceId = id, Topic = "Access", AbstractSection = "Results", Content = text, Verbatim = true,
+        };
+        var evidence = new[] {
+            Result("a", "Medicine availability was 63.5% in rural clinics."),
+            Result("b", "Medicine availability was 82% in rural clinics."),
+            Result("c", "Medicine availability was 33% in urban clinics."),
+        };
+        var theme = Assert.Single(AcademicOutcomeComparison.Compare(evidence, "en"));
+        Assert.Equal(new[] { "a", "b" }, theme.SupportingEvidenceIds);
+        Assert.Contains("63.5% to 82%", theme.Statement);
+    }
+
+    [Fact]
+    public async Task Stale_or_implicit_source_approval_never_releases_the_selected_abstracts()
+    {
+        var snapshot = ReviewedSnapshot();
+        snapshot.Approvals[0] = snapshot.Approvals[0] with { CheckpointRevision = 1 };
+        Assert.Equal("ACADEMIC_SOURCE_REVIEW_REQUIRED", (await Run(new AcademicExtractStageHandler(), snapshot)).ErrorCode);
+        snapshot.Approvals[0] = snapshot.Approvals[0] with { CheckpointRevision = 2, IncludedSourceIds = null };
+        Assert.Equal("ACADEMIC_SOURCE_REVIEW_REQUIRED", (await Run(new AcademicExtractStageHandler(), snapshot)).ErrorCode);
     }
 
     private static async Task<AcademicStageOutcome> Run(IAcademicStageHandler handler, AcademicWorkflowSnapshot snapshot)
@@ -100,7 +163,7 @@ public sealed class AcademicReviewedReportStagesTests
             source with { SourceId = "S3", DedupKey = "doi:10.1001/excluded", IdentifierValue = "10.1001/excluded", AbstractText = "Excluded passage." },
             source with { SourceId = "S4", DedupKey = "doi:10.1001/retracted", IdentifierValue = "10.1001/retracted", IsRetracted = true, AbstractText = "Retracted passage." },
         };
-        return new AcademicWorkflowSnapshot
+        var snapshot = new AcademicWorkflowSnapshot
         {
             ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, Request = request,
             RequestKey = request.RequestKey, CreatedAtUtc = DateTime.UtcNow, Plan = plan, Sources = sources,
@@ -110,5 +173,13 @@ public sealed class AcademicReviewedReportStagesTests
                 Reason = "Student screening decision.",
             }).ToList(),
         };
+        snapshot.Stage(AcademicStage.Screen).OutputCheckpointRevision = 2;
+        snapshot.Approvals.Add(new AcademicApprovalRecord
+        {
+            ApprovalKey = AcademicWorkflowSerialization.BuildApprovalKey(snapshot.ProjectId, AcademicApprovalKind.SourceLibrary, 2),
+            Kind = AcademicApprovalKind.SourceLibrary, Decision = AcademicApprovalDecision.Approved, CheckpointRevision = 2,
+            IncludedSourceIds = ["S1"], DecidedByUserId = Guid.NewGuid(), DecidedAtUtc = DateTime.UtcNow,
+        });
+        return snapshot;
     }
 }

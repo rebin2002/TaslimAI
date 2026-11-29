@@ -115,6 +115,8 @@ public sealed record AcademicSourceRecord
     public DateTime RetrievedAtUtc { get; init; } = DateTime.UtcNow;
 
     /// <summary>Search relevance in provider units when the provider ranked the result.</summary>
+    public string? CatalogLicenseNote { get; init; }
+
     public bool FlaggedRetracted { get; init; }
 
     public double? RelevanceScore { get; init; }

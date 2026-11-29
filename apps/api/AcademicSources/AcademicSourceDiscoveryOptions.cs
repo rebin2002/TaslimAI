@@ -21,6 +21,9 @@ public sealed class AcademicSourceDiscoveryOptions
     /// <summary>Master switch. Off by default: absence of configuration must not activate egress.</summary>
     public bool Enabled { get; set; }
 
+    /// <summary>Optional absolute path to the operator-supplied, atomically refreshed official Retraction Watch CSV.</summary>
+    public string? RetractionWatchCsvPath { get; set; }
+
     public bool OpenAlexEnabled { get; set; }
 
     public bool CrossrefEnabled { get; set; }

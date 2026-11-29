@@ -442,6 +442,7 @@ public sealed partial class AcademicWorkflowOrchestrator
                 ApprovalKey = AcademicWorkflowSerialization.BuildApprovalKey(candidate.ProjectId, gateKind.Value, checkpointRevision),
                 RequestedAtUtc = clock.GetUtcNow().UtcDateTime,
                 ReviewerPrompts = ReviewerPromptsFor(gateKind.Value),
+                RequiresSourceSelection = reviewedWorkflow && gateKind == AcademicApprovalKind.SourceLibrary,
             };
             record.OutputCheckpointRevision = checkpointRevision;
             candidate.State = AcademicProjectState.AwaitingApproval;
@@ -738,6 +739,9 @@ public sealed partial class AcademicWorkflowOrchestrator
             || pending.CheckpointRevision != checkpointRevision)
             return new AcademicApprovalSubmissionResult { Status = AcademicApprovalSubmissionStatus.CheckpointMismatch, Snapshot = working };
 
+        if (reviewsSources && pending.RequiresSourceSelection && screen is null)
+            return new AcademicApprovalSubmissionResult { Status = AcademicApprovalSubmissionStatus.InvalidSelection,
+                Snapshot = loaded, Detail = "Scholarly review is temporarily unavailable. Your library is saved." };
         if (reviewsSources && screen is not null)
         {
             var error = includedSourceIds is null

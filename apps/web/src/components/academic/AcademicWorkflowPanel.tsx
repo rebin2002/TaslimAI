@@ -423,7 +423,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       remember(approved);
       const next = approved.stages.find(stage => stage.state !== "Completed");
       if (approved.project.state === "Running" && !approved.pendingApproval && !approved.activeAttemptId
-        && next && approved.connectedStages.includes(next.stage)) {
+        && (next ? approved.connectedStages.includes(next.stage) : kind === "FinalVerification")) {
         const resumed = await api.runAcademicProject(targetProjectId);
         if (!isCurrentOperation()) return;
         if (resumed.project.projectId === targetProjectId && resumed.project.workspaceId === operationWorkspaceId) remember(resumed);

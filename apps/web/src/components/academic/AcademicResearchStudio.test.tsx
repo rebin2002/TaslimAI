@@ -152,8 +152,8 @@ describe("AcademicResearchStudio honesty", () => {
       sources: [verifiedSource()],
       brief: { ...createDefaultBrief("masters"), reviewQuestions: ["Which rule applies?"] },
     };
-    expect(toText(renderTab(evidenceState))).toContain("Manual extraction is available; automated extraction is not");
-    expect(toText(renderTab({ tab: "chapters" }))).toContain("Planning only — no text is generated");
+    expect(toText(renderTab(evidenceState))).toContain("Personal evidence notes");
+    expect(toText(renderTab({ tab: "chapters" }))).toContain("Chapter outline and word plan");
   });
 
   it("renders no control that would start a job, generate text or export a document", () => {

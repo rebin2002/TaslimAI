@@ -36,6 +36,12 @@ public sealed class AcademicReviewedSelectionTests
         Assert.Equal(AcademicApprovalSubmissionStatus.InvalidSelection, (await Decide([AcademicWorkflowFixtures.S2, AcademicWorkflowFixtures.S2])).Status);
         Assert.Equal(screened.Revision, (await store.LoadAsync(plan.ProjectId, default))!.Revision);
 
+        var planOnly = new AcademicWorkflowOrchestrator(store, [new AcademicPlanStageHandler()]);
+        var disabled = await planOnly.SubmitApprovalDecisionAsync(plan.ProjectId, gate.Kind, gate.ApprovalKey,
+            gate.CheckpointRevision, AcademicApprovalDecision.Approved, null, student, default);
+        Assert.Equal(AcademicApprovalSubmissionStatus.InvalidSelection, disabled.Status);
+        Assert.Equal(screened.Revision, (await store.LoadAsync(plan.ProjectId, default))!.Revision);
+
         var chosen = new[] { AcademicWorkflowFixtures.S2 };
         Assert.Equal(AcademicApprovalSubmissionStatus.Applied, (await Decide(chosen)).Status);
         Assert.Equal(AcademicApprovalSubmissionStatus.AlreadyApplied, (await Decide(chosen)).Status);

@@ -58,14 +58,18 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
         var evidenceIds = snapshot.Evidence.Select(e => e.SourceId).Distinct(StringComparer.Ordinal).ToArray();
         var metadata = snapshot.Sources.Count(s => s.AccessLevel == AcademicAccessLevel.MetadataOnly);
         Add(method, string.Format(copy.Selection, snapshot.Sources.Count, snapshot.IncludedSourceIds.Count, evidenceIds.Length, metadata));
+        var retracted = snapshot.Sources.Count(s => s.IsRetracted);
+        if (retracted > 0) Add(method, string.Format(copy.Retractions, retracted));
         if (snapshot.DiscoveryPartial) Add(method, copy.Partial);
         var years = evidenceIds.Select(id => sources[id].PublicationYear).OfType<int>().ToArray();
         if (years.Length > 0) Add(literature, string.Format(copy.Years, years.Min(), years.Max(), years.Length), evidenceIds.Where(id => sources[id].PublicationYear.HasValue).ToArray());
 
         foreach (var theme in snapshot.Themes)
         {
-            var citationIds = theme.SupportingEvidenceIds.Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray();
-            Add(citationIds.Length == 0 ? discussion : literature, theme.Statement, citationIds);
+            var citationIds = theme.SupportingEvidenceIds.Concat(theme.ContradictingEvidenceIds).Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray();
+            var section = theme.ThemeId.StartsWith("outcome-comparison-", StringComparison.Ordinal) ? conclusion :
+                citationIds.Length == 0 ? discussion : literature;
+            Add(section, theme.Statement, citationIds);
         }
         foreach (var item in snapshot.Evidence)
         {
@@ -74,8 +78,13 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
             var home = headings.Select((h, i) => (h, i)).FirstOrDefault(entry =>
                 plan.Keywords.Any(k => AcademicExtractStageHandler.MatchingPhrase(entry.h, k) &&
                                       AcademicExtractStageHandler.MatchingPhrase(item.Content, k)));
-            var target = home.h is null ? findings : home.i;
-            Add(target, string.Format(copy.AbstractExcerpt, sources[item.SourceId].Title, item.Content), [item.SourceId],
+            var target = home.h is not null ? home.i : item.AbstractSection switch
+            {
+                "Methods" => method,
+                "Limitations" => discussion,
+                _ => findings,
+            };
+            Add(target, string.Format(copy.AbstractExcerpt, sources[item.SourceId].Title, item.Content, AcademicReportCopy.PassageRole(snapshot.Request.Language, item.AbstractSection ?? "Abstract")), [item.SourceId],
                 new AcademicInlineQuote { SourceId = item.SourceId, QuotedText = item.Content });
         }
 
@@ -94,7 +103,8 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
             Heading = h,
             Blocks = sections[i],
         }).ToArray();
-        if (chapters.Sum(c => c.Heading.Length + c.Blocks.Sum(b => b.Text.Length)) > MaxDraftCharacters)
+        if (chapters.Sum(c => c.Heading.Length + c.Blocks.Sum(b => b.Text.Length)) > MaxDraftCharacters
+            || AcademicReportPayload.Serialize(snapshot, chapters).Length > AcademicReportPayload.MaximumCharacters)
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_REPORT_TOO_LARGE",
                 "This evidence set exceeds the saved report size limit. Review a smaller selection of sources.", false));
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput { Chapters = chapters }));
@@ -132,7 +142,7 @@ public sealed class AcademicVerifyStageHandler : IAcademicStageHandler
         });
 
         var included = snapshot.IncludedSourceIds;
-        var credited = new HashSet<string>(StringComparer.Ordinal);
+        var credited = new HashSet<(string SourceId, string Text)>();
         var supported = new HashSet<(string SourceId, string Text)>();
         foreach (var evidence in snapshot.Evidence)
         {
@@ -164,10 +174,10 @@ public sealed class AcademicVerifyStageHandler : IAcademicStageHandler
                 if (quote.Locator is not null || !supported.Contains((quote.SourceId, quote.QuotedText)) ||
                     !block.CitationSourceIds.Contains(quote.SourceId) || !block.Text.Contains(quote.QuotedText, StringComparison.Ordinal))
                     Block("ACADEMIC_QUOTE_UNANCHORED", "A report quotation did not match its attributed source and reviewed passage.", quote.SourceId);
-                else credited.Add(quote.SourceId);
+                else credited.Add((quote.SourceId, quote.QuotedText));
             }
         }
-        if (credited.Count == 0 || snapshot.Evidence.Any(e => !credited.Contains(e.SourceId)))
+        if (credited.Count == 0 || snapshot.Evidence.Any(e => !credited.Contains((e.SourceId, e.Content))))
             Block("ACADEMIC_DRAFT_EVIDENCE_INCOMPLETE", "The report must cite a traceable passage from every work used as evidence.");
         var integrityIssues = AcademicIntegrityGuard.Validate(snapshot);
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput

@@ -10,7 +10,8 @@ namespace Taslim.Api.AcademicWorkflow;
 /// <summary>Runs approved searches once per distinct term. One shared allowance covers all catalog pages, retries and redirects.</summary>
 public sealed class AcademicDiscoverStageHandler(
     IAcademicSourceDiscoveryService discovery,
-    IOptions<AcademicSourceDiscoveryOptions> configured) : IAcademicStageHandler
+    IOptions<AcademicSourceDiscoveryOptions> configured,
+    AcademicRetractionRegistry? registry = null) : IAcademicStageHandler
 {
     private const int MaxQueries = 3;
     private const int MaxHttpCalls = 12;
@@ -86,9 +87,21 @@ public sealed class AcademicDiscoverStageHandler(
         if (matches.Length == 0)
             return AcademicStageOutcome.Failure("ACADEMIC_NO_SOURCES", "No eligible scholarly records were found for this plan. Revise the search terms or try again.", true, usage);
 
+        AcademicRetractionRegistry.RegistryIndex? index;
+        try
+        {
+            index = registry?.Current();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
+            or Microsoft.VisualBasic.FileIO.MalformedLineException)
+        {
+            return AcademicStageOutcome.Failure("ACADEMIC_STATUS_INDEX_UNAVAILABLE",
+                "Publication status could not be checked against the configured register. Your plan is saved.", true, usage);
+        }
+        var checkedAt = DateTimeOffset.UtcNow;
         return AcademicStageOutcome.Completed(new AcademicStageOutput
         {
-            Sources = matches.Take(limit).Select(ToWorkflowSource).ToArray(),
+            Sources = matches.Take(limit).Select(record => ToWorkflowSource(record, index, checkedAt)).ToArray(),
             DiscoveryPartial = partial || matches.Length > limit,
         }, usage);
     }
@@ -99,7 +112,7 @@ public sealed class AcademicDiscoverStageHandler(
     private static bool IsBook(CatalogRecord source) =>
         source.SourceType is AcademicSourceTypes.Book or AcademicSourceTypes.BookChapter;
 
-    private static AcademicSourceRecord ToWorkflowSource(CatalogRecord record)
+    private static AcademicSourceRecord ToWorkflowSource(CatalogRecord record, AcademicRetractionRegistry.RegistryIndex? registry, DateTimeOffset checkedAt)
     {
         var view = AcademicSourcePresentation.ToDto(record);
         string? value = null;
@@ -115,7 +128,22 @@ public sealed class AcademicDiscoverStageHandler(
             value = record.Isbn13 ?? record.Isbn10;
         }
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(record.DedupKey)));
+        var rows = registry?.For(record.Doi) ?? [];
+        var notices = rows.Select(row => row.ToNotice(checkedAt)).OfType<AcademicEvidence.Domain.RetractionNotice>().ToArray();
+        var complexStatus = rows.Any(row => row.Change is AcademicRetractionRegistry.RegistryChange.Reinstatement
+            or AcademicRetractionRegistry.RegistryChange.Other);
+        var withdrawn = !complexStatus && rows.Any(row => row.Change == AcademicRetractionRegistry.RegistryChange.Retraction);
         var status = record.FlaggedRetracted ? "The catalog flags a possible retraction; excluded pending verification." : "Retraction status unverified.";
+        if (registry is not null && kind == AcademicIdentifierKind.Doi)
+        {
+            var label = complexStatus ? "publication status requires editorial review"
+                : withdrawn ? "retraction recorded"
+                : notices.Any(n => n.Kind == AcademicEvidence.Domain.RetractionKind.ExpressionOfConcern) ? "expression of concern recorded"
+                : notices.Length > 0 ? "correction recorded" : "no matching notice; status remains unverified";
+            var catalogLead = record.FlaggedRetracted ? "Catalog retraction flag. " : "";
+            status = catalogLead + $"Retraction Watch (Crossref dataset) checked {checkedAt:yyyy-MM-dd}, snapshot file dated {registry.ModifiedAtUtc:yyyy-MM-dd}: {label}.";
+        }
+        var reuse = record.CatalogLicenseNote ?? "Reuse permission for the full work has not been established.";
         return new AcademicSourceRecord
         {
             SourceId = "S" + hash[..12],
@@ -134,8 +162,11 @@ public sealed class AcademicDiscoverStageHandler(
             PublicationYear = view.PublicationYear is >= 1000 and <= 2100 ? view.PublicationYear : null,
             AbstractText = string.IsNullOrWhiteSpace(view.Abstract) ? null : view.Abstract,
             AccessLevel = string.IsNullOrWhiteSpace(view.Abstract) ? AcademicAccessLevel.MetadataOnly : AcademicAccessLevel.Abstract,
-            IsRetracted = record.FlaggedRetracted,
-            AccessNote = $"{view.Provenance.AccessDescription} Catalog record retrieved {record.RetrievedAtUtc:yyyy-MM-dd}. {status} Reuse permission for the full work has not been established.",
+            IsRetracted = record.FlaggedRetracted || withdrawn,
+            NeedsEditorialReview = complexStatus,
+            RegistryNotices = notices,
+            RegistryCheckedAtUtc = registry is not null && kind == AcademicIdentifierKind.Doi ? checkedAt : null,
+            AccessNote = $"{view.Provenance.AccessDescription} Catalog record retrieved {record.RetrievedAtUtc:yyyy-MM-dd}. {status} {reuse}",
         };
     }
 }

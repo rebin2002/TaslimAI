@@ -52,6 +52,77 @@ public sealed class AcademicDiscoveryWorkflowTests
         Assert.Equal([article.SourceId], snapshot.IncludedSourceIds.ToArray());
     }
 
+    [Fact]
+    public async Task Independent_notices_match_only_the_original_doi_without_requiring_a_notice_doi()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            const string columns = "Record ID,OriginalPaperDOI,RetractionDOI,RetractionDate,RetractionNature";
+            File.WriteAllText(path, columns + "\n" + "11,10.5555/unrelated,unavailable,2026-01-02,Retraction");
+            var options = AcademicFixture.Wrapped(AcademicFixture.Defaults(o => o.RetractionWatchCsvPath = path));
+            var registry = new AcademicRetractionRegistry(options);
+            var catalog = new Catalog();
+            var discover = new AcademicDiscoverStageHandler(catalog, options, registry);
+            var request = AcademicWorkflowFixtures.Request("status-check") with { MaxDiscoverySources = 3 };
+            var snapshot = new AcademicWorkflowSnapshot
+            {
+                ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, Request = request,
+                RequestKey = request.RequestKey, CreatedAtUtc = DateTime.UtcNow,
+                Plan = AcademicWorkflowFixtures.Plan(),
+            };
+            snapshot.Stage(AcademicStage.Plan).OutputCheckpointRevision = 1;
+            snapshot.Approvals.Add(new AcademicApprovalRecord
+            {
+                ApprovalKey = "plan", Kind = AcademicApprovalKind.Plan, Decision = AcademicApprovalDecision.Approved,
+                CheckpointRevision = 1, DecidedAtUtc = DateTime.UtcNow, DecidedByUserId = Guid.NewGuid(),
+            });
+            var context = new AcademicStageContext { Snapshot = snapshot, Stage = AcademicStage.Discover, Attempt = 1, IdempotencyKey = "search" };
+            var before = (await discover.ExecuteAsync(context, default)).Output!;
+            var previouslyFound = Assert.Single(before.Sources!, s => s.IdentifierValue == "10.5555/article");
+            Assert.Empty(previouslyFound.RegistryNotices);
+            Assert.Contains("status remains unverified", previouslyFound.AccessNote);
+            File.AppendAllText(path, "\n12,https://doi.org/10.5555/ARTICLE,Unavailable,2026-02-03,Retraction" +
+                "\n13,10.5555/second,10.5555/notice,2026-02-05,Expression of concern");
+            snapshot.Sources = (await discover.ExecuteAsync(context, default)).Output!.Sources!.ToList();
+            // Reload the exact reviewed version. An older saved report was never rewritten.
+            var current = snapshot.Clone();
+            var withdrawn = Assert.Single(current.Sources, s => s.IdentifierValue == "10.5555/article");
+            Assert.True(withdrawn.IsRetracted);
+            Assert.Equal(previouslyFound.SourceId, withdrawn.SourceId);
+            Assert.False(previouslyFound.IsRetracted);
+            var notice = Assert.Single(withdrawn.RegistryNotices);
+            Assert.Null(notice.NoticeDoi);
+            Assert.Contains("Retraction Watch", notice.NotifiedBy);
+            Assert.Equal(Taslim.Api.AcademicEvidence.Domain.RetractionNoticeOrigin.Registry, notice.Origin);
+            Assert.NotNull(withdrawn.RegistryCheckedAtUtc);
+            var concern = Assert.Single(current.Sources, s => s.IdentifierValue == "10.5555/second");
+            Assert.False(concern.IsRetracted);
+            Assert.Contains("expression of concern", concern.AccessNote);
+            Assert.Equal("10.5555/notice", Assert.Single(concern.RegistryNotices).NoticeDoi);
+            var screener = new AcademicScreenStageHandler();
+            current.Screening = (await screener.ExecuteAsync(context with { Snapshot = current, Stage = AcademicStage.Screen }, default))
+                .Output!.Screening!.ToList();
+            Assert.NotNull(screener.ApplySelection(current, [withdrawn.SourceId]));
+            Assert.Null(screener.ApplySelection(current, [concern.SourceId]));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Only_a_declared_license_for_the_location_can_describe_reuse()
+    {
+        var note = AcademicCatalogLicense.Describe("https://creativecommons.org/licenses/by/4.0/");
+        Assert.Contains("CC BY 4.0", note);
+        Assert.Contains("indicate changes", note);
+        Assert.Contains("item-specific exclusions", note);
+        Assert.Null(AcademicCatalogLicense.Describe("public"));
+        Assert.Null(AcademicCatalogLicense.Describe("https://publisher.example.org/free.pdf"));
+    }
+
     private sealed class Catalog : IAcademicSourceDiscoveryService
     {
         public int Calls { get; private set; }

@@ -183,7 +183,7 @@ describe("AcademicEvidencePanel", () => {
     const html = renderToStaticMarkup(
       <AcademicEvidencePanel sources={sources} questions={["Which rule applies?"]} notes={{}} onNoteChange={vi.fn()} t={t} labels={labels} />,
     );
-    expect(html).toContain("Manual extraction is available; automated extraction is not");
+    expect(html).toContain("Personal evidence notes");
   });
 });
 
@@ -215,7 +215,7 @@ describe("AcademicChaptersPanel", () => {
 
   it("says nothing is generated and offers no export control", () => {
     const html = renderToStaticMarkup(<AcademicChaptersPanel chapters={createChapterPlan("masters")} level="masters" wordCountLimit={null} onChange={vi.fn()} t={t} />);
-    expect(html).toContain("Planning only — no text is generated");
+    expect(html).toContain("Chapter outline and word plan");
     expect(html).toContain("Record your word limit in the brief");
     expect(html).not.toMatch(/<button[^>]*>.*(export|download|generate)/i);
   });

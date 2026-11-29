@@ -25,6 +25,7 @@ public sealed class AcademicScreenStageHandler : IAcademicSourceReviewHandler
 
     private static string? ExclusionReason(AcademicWorkflowSnapshot snapshot, AcademicSourceRecord source)
     {
+        if (source.NeedsEditorialReview) return "A publication status update requires editorial review before this work can support evidence.";
         if (source.IsRetracted) return "Retraction flagged. Excluded from evidence.";
         if (snapshot.Request.AllowedSourceTypes.Count > 0 && !snapshot.Request.AllowedSourceTypes.Contains(source.SourceType))
             return "Outside the source types in the approved plan.";

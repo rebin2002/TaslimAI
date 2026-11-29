@@ -1,4 +1,3 @@
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using Taslim.Api.AcademicExport;
 using Taslim.Api.AcademicWorkflow;
@@ -10,9 +9,6 @@ namespace Taslim.Api.AcademicIntegration;
 /// <summary>Projects a verified checkpoint into the existing, creator-private research report format.</summary>
 public sealed class AcademicWorkflowReport
 {
-    // This JSON is persisted and decoded as data. No raw JSON is embedded into HTML.
-    private static readonly JsonSerializerOptions ReportJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-
     public static Guid? OwnerUserId(AcademicWorkflowSnapshot snapshot) =>
         snapshot.CreatedByUserId ?? snapshot.Approvals.LastOrDefault(approval =>
             approval.Kind == AcademicApprovalKind.Plan && approval.Decision == AcademicApprovalDecision.Approved)?.DecidedByUserId;
@@ -23,19 +19,8 @@ public sealed class AcademicWorkflowReport
             || snapshot.Chapters.Count == 0 || snapshot.PendingApproval is not null || OwnerUserId(snapshot) is not Guid owner)
             throw new InvalidOperationException("The academic report requires a completed, verified, approved project.");
 
-        var title = snapshot.Plan?.WorkingTitle ?? snapshot.Request.WorkingTitle ?? snapshot.Request.ResearchQuestion;
-        var sections = snapshot.Chapters.Select(chapter => new
-        {
-            heading = chapter.Heading,
-            blocks = chapter.Blocks.Select(block => new
-            {
-                type = block.Kind == AcademicBlockKind.Bullets ? "bullets" : "paragraph",
-                text = block.Text,
-                citationIds = block.CitationSourceIds,
-            }),
-        });
-        var result = JsonSerializer.Serialize(new { title, language = snapshot.Request.Language, sections }, ReportJson);
-        if (result.Length > 100_000)
+        var result = AcademicReportPayload.Serialize(snapshot, snapshot.Chapters);
+        if (result.Length > AcademicReportPayload.MaximumCharacters)
             throw new InvalidOperationException("The verified academic report exceeds the saved report size limit.");
 
         var job = new GenerationJob
@@ -46,7 +31,7 @@ public sealed class AcademicWorkflowReport
             CreatedByUserId = owner,
             JobType = GenerationJobTypes.ResearchGenerate,
             Status = GenerationJobStatus.Succeeded,
-            Title = Bounded(title, 160),
+            Title = Bounded(AcademicReportPayload.Title(snapshot), 160),
             RequestId = $"academic-project:{snapshot.ProjectId:N}",
             ResultJson = result,
             ProgressPercent = 100,
@@ -68,7 +53,7 @@ public sealed class AcademicWorkflowReport
                 throw new InvalidOperationException("The academic report citation does not match a reviewed scholarly abstract.");
 
             var url = source.Url?.Length <= 2_000 && ResearchCitationUrlPolicy.IsSafe(source.Url) ? source.Url : null;
-            var citation = AcademicScholarlyCitation.FromSource(source);
+            var citation = AcademicScholarlyCitation.FromSource(source, snapshot.Plan?.CitationStyle ?? snapshot.Request.CitationStyle);
             if (url is null && citation.Doi is null && citation.Isbn is null)
                 throw new InvalidOperationException("The academic report reference has no usable public identifier.");
             job.ResearchSources.Add(new ResearchSource
@@ -86,7 +71,7 @@ public sealed class AcademicWorkflowReport
                 RetrievedAt = snapshot.Stage(AcademicStage.Discover).CompletedAtUtc ?? snapshot.UpdatedAtUtc,
                 // Preserve the actual abstract as abstract content. Never mark it as a held source document.
                 ExtractedText = Bounded(source.AbstractText, 20_000),
-                MetadataJson = JsonSerializer.Serialize(citation, ReportJson),
+                MetadataJson = JsonSerializer.Serialize(citation, AcademicReportPayload.Json),
                 Rank = ++rank,
                 IsSelected = true,
             });
