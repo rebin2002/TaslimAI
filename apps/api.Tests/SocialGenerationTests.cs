@@ -329,7 +329,9 @@ internal sealed class DeterministicSocialProvider : ISocialGenerationProvider
             Title = "ڕۆژی کارگەی نوێ",
             Platform = prompt.Input.Platform,
             SocialType = prompt.Input.SocialType,
-            Language = prompt.Input.Prompt.Contains("[language mismatch]", StringComparison.Ordinal) ? "en" : "ku",
+            Language = prompt.Input.Prompt.Contains("[language mismatch]", StringComparison.Ordinal)
+                ? "en"
+                : string.Equals(prompt.Input.Language, "auto", StringComparison.OrdinalIgnoreCase) ? "ku" : prompt.Input.Language,
             Posts = [new SocialPost { Order = 1, Hook = "کارگەیەکی نوێ بۆ کاروبارە بچووکەکان", Body = "لەگەڵمان بەشدار بە بۆ گفتوگۆ و فێربوونی هەنگاوەکانی داهاتوو.", CallToAction = "ئێستا ناوت تۆمار بکە", Hashtags = ["#taslim", "#business"], AltText = "کۆبوونەوەیەکی فێرکاری", VisualDirection = "وێنەیەکی ڕوون و پیشەیی", AssetRefs = [] }]
         };
         return Task.FromResult(new SocialProviderResult(draft, new AiUsageMetadata("social-test", "social-test", 90, 40, 130, 0.001m, 0.001m, 7, "completed", false, PricingVersion: "social-test-v1", Currency: "USD", CostBasis: UsageCostBasis.Actual)));
