@@ -30,6 +30,7 @@ namespace Taslim.Api.Controllers;
 [ApiController]
 [Authorize]
 [Route("api/music-references")]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public sealed class MusicReferenceEligibilityController(
     IMusicReferenceEligibilityBoundary boundary,
     WorkspaceAccessService workspaceAccess) : ControllerBase
@@ -58,8 +59,10 @@ public sealed class MusicReferenceEligibilityController(
         [FromQuery] string? intent,
         CancellationToken cancellationToken)
     {
-        var userId = Guid.Parse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value
-            ?? throw new InvalidOperationException("Authenticated user identifier is missing."));
+        if (!Guid.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var userId) || userId == Guid.Empty)
+        {
+            return Unauthorized();
+        }
 
         if (!TryParseGuidList(assetId, out var assetIds))
         {
