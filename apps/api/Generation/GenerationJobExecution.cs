@@ -1520,7 +1520,9 @@ public sealed class GenerationJobWorker(
         try
         {
             using var document = JsonDocument.Parse(metadataJson);
-            return document.RootElement.TryGetProperty("durationSeconds", out var value)
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("durationSeconds", out var value)
+                && value.ValueKind == JsonValueKind.Number
                 && value.TryGetInt32(out var duration)
                 && duration is > 0 and <= 3_600
                 ? duration
