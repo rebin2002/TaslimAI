@@ -116,6 +116,23 @@ public sealed class MusicInvisibleTextAdmissionTests
         MusicGenerationRequestValidator.Validate(Draft(description, purpose), InstrumentalOptions());
     }
 
+    [Theory]
+    [InlineData("\u0651\u064e\u064f")]
+    [InlineData("\U000E0100\U000E0101\U000E0102")]
+    public void Combining_marks_alone_do_not_satisfy_visible_prompt_minimum(string invisible)
+    {
+        var exception = Assert.Throws<MusicRequestValidationException>(
+            () => MusicGenerationRequestValidator.Validate(Draft(invisible, VisibleSoraniPurpose), InstrumentalOptions()));
+        Assert.Equal(GenerationJobErrorCodes.MusicRequestInvalid, exception.Code);
+    }
+
+    [Fact]
+    public void Supplementary_symbols_and_arabic_combining_marks_keep_visible_text_valid()
+    {
+        MusicGenerationRequestValidator.Validate(
+            Draft("🎵🎶🎤", "بِسْمِ الله"), InstrumentalOptions());
+    }
+
     [Fact]
     public void Invisible_controls_wrapping_visible_lyrics_do_not_break_admission()
     {

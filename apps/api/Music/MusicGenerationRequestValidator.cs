@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 
@@ -169,50 +170,28 @@ public static class MusicGenerationRequestValidator
             throw new MusicRequestValidationException(code, $"The selected {field} is not supported.");
     }
 
-    // Counts only characters that render a visible glyph. Bidi format controls and other
-    // Unicode Cf/Cc characters (the zero-width space family, separators, private-use and
-    // unassigned code points) never count toward the minimum because char.IsWhiteSpace
-    // returns false and String.Trim leaves them untouched. Letters, digits, punctuation,
-    // symbols and combining marks always count, so valid Arabic/Sorani text such as
-    // "ئەم گۆرانییە بۆ منداڵانی کوردستان" keeps passing admission unchanged, including
-    // when bidi controls wrap genuine visible content.
+    // Count visible Unicode scalar values. Combining marks and format controls
+    // do not supply a visible character on their own; letters, digits, punctuation
+    // and emoji do. Original text is passed to the provider without normalization.
     private static bool HasMinimumVisibleCharacters(string? value, int minimumVisibleCharacters)
     {
-        if (string.IsNullOrEmpty(value))
-        {
-            return false;
-        }
+        if (string.IsNullOrEmpty(value)) return false;
 
         var visibleCharacters = 0;
-        foreach (var character in value)
+        foreach (var character in value.EnumerateRunes())
         {
-            if (IsInvisibleTextCharacter(character))
-            {
+            if (Rune.IsWhiteSpace(character)) continue;
+            var category = Rune.GetUnicodeCategory(character);
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format
+                or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned
+                or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
+                or UnicodeCategory.SpaceSeparator or UnicodeCategory.NonSpacingMark
+                or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
                 continue;
-            }
 
-            visibleCharacters++;
-            if (visibleCharacters >= minimumVisibleCharacters)
-            {
-                return true;
-            }
+            if (++visibleCharacters >= minimumVisibleCharacters) return true;
         }
 
         return false;
     }
-
-    // Classification is per-BMP-code-point and normalization-stable: NFC/NFD neither
-    // compose nor decompose Cc/Cf/Zs control and separator code points. Surrogate halves
-    // count as visible so astral characters (emoji included) are never rejected here.
-    private static bool IsInvisibleTextCharacter(char value) =>
-        value is '\u200B' or '\uFEFF'
-        || char.IsWhiteSpace(value)
-        || CharUnicodeInfo.GetUnicodeCategory(value)
-            is UnicodeCategory.Control
-            or UnicodeCategory.Format
-            or UnicodeCategory.PrivateUse
-            or UnicodeCategory.OtherNotAssigned
-            or UnicodeCategory.LineSeparator
-            or UnicodeCategory.ParagraphSeparator
-            or UnicodeCategory.SpaceSeparator;
 }
