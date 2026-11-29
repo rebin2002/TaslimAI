@@ -1611,6 +1611,13 @@ public sealed class GenerationJobWorker(
                 && !result.Outputs.Any(output => output.Asset is not null
                     && (output.StoredFileId.HasValue || output.FileArtifact is not null || output.StreamArtifact is not null)))
                 throw new MovieVideoProviderOutputException();
+            if (GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType)
+                && !string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase))
+            {
+                var movieOutput = result.Outputs.FirstOrDefault(output => output.Asset is not null);
+                if (ReadDurationSeconds(movieOutput?.MetadataJson) is null)
+                    throw new MovieVideoProviderOutputException();
+            }
             var current = await db.GenerationJobs.FirstOrDefaultAsync(item => item.Id == claimedJob.Id, stoppingToken);
             if (current is null || current.Status != GenerationJobStatus.Running || current.ConcurrencyToken != claimedJob.ConcurrencyToken || current.CancellationRequested || cancellation.IsCancellationRequested)
             {
