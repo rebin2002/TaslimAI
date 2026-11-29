@@ -94,6 +94,21 @@ describe("Movie Team permissions and async writes", () => {
     expect(container.textContent).not.toContain("Old project note");
   });
 
+  it("ignores a previous user's late response in the same project and workspace", async () => {
+    const previousUser = deferred<ReturnType<typeof snapshot>>();
+    harness.api.getMovieCollaboration.mockReturnValueOnce(previousUser.promise)
+      .mockResolvedValueOnce(snapshot("Current user note"));
+    await act(async () => root.render(<MovieTeamWorkspace project={project("movie-a")} />));
+    harness.user = { id: "user-b" };
+    await act(async () => root.render(<MovieTeamWorkspace project={project("movie-a")} />));
+    await flush();
+    expect(container.textContent).toContain("Current user note");
+
+    await act(async () => { previousUser.resolve(snapshot("Previous user's private note")); });
+    expect(container.textContent).toContain("Current user note");
+    expect(container.textContent).not.toContain("Previous user's private note");
+  });
+
   it("sends only one write when the note button is double-clicked before response", async () => {
     const pending = deferred<ReturnType<typeof snapshot>>();
     harness.api.getMovieCollaboration.mockResolvedValue(snapshot());
