@@ -105,7 +105,24 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   await expect(page.getByRole("button", { name: "Approve plan and search", exact: true })).toBeVisible();
 
   const approve = (name: string) => page.getByRole("button", { name, exact: true });
+  const discoveryResult = page.waitForResponse(response => response.request().method() === "POST"
+    && new URL(response.url()).pathname === `/api/academic-projects/${projectId}/run`, { timeout: 120_000 });
   await approve("Approve plan and search").click();
+  const discoveryResponse = await discoveryResult;
+  const outcome = await discoveryResponse.json();
+  const records: { sourceType: string; screening: string }[] = Array.isArray(outcome.sources) ? outcome.sources : [];
+  const code = typeof outcome.error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(outcome.error.code) ? outcome.error.code : null;
+  const discoveryEvidence = {
+    catalogMode: liveCatalogs ? "live" : "fixture",
+    httpStatus: discoveryResponse.status(), code,
+    partial: typeof outcome.discoveryPartial === "boolean" ? outcome.discoveryPartial : null,
+    books: records.filter(row => row.sourceType === "book").length,
+    journalArticles: records.filter(row => row.sourceType === "journal_article").length,
+    eligibleRecords: records.filter(row => row.screening === "Included").length,
+  };
+  console.info("Academy discovery", JSON.stringify(discoveryEvidence));
+  await testInfo.attach("discovery", { body: JSON.stringify(discoveryEvidence), contentType: "application/json" });
+  expect(discoveryResponse.status()).toBe(200);
   const reviews = page.getByRole("group", { name: "Review sources", exact: true });
   await expect(reviews).toBeVisible({ timeout: liveCatalogs ? 120_000 : 15_000 });
   await expect(approve("Approve sources and build evidence")).toBeDisabled();

@@ -48,7 +48,7 @@ public sealed class AcademicWorkflowReport
         var rank = 0;
         foreach (var source in snapshot.Sources.Where(source => cited.Contains(source.SourceId)))
         {
-            if (source.IsRetracted || source.AccessLevel != AcademicAccessLevel.Abstract || string.IsNullOrWhiteSpace(source.AbstractText)
+            if (source.IsRetracted || !AcademicAccessRules.MayCarryContent(source.AccessLevel) || string.IsNullOrWhiteSpace(source.AbstractText)
                 || string.IsNullOrWhiteSpace(source.SourceId) || source.SourceId.Length > 16)
                 throw new InvalidOperationException("The academic report citation does not match a reviewed scholarly abstract.");
 

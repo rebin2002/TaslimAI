@@ -42,7 +42,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
                 {
                     EvidenceId = $"abstract-{source.SourceId}-{++index}",
                     SourceId = source.SourceId,
-                    Topic = plan.Keywords.FirstOrDefault(k => MatchingPhrase(passage.Text, k)) ?? "Research question",
+                    Topic = plan.Keywords.FirstOrDefault(k => MatchingPhrase(passage.Text, k)) ?? "rq",
                     AbstractSection = passage.Role,
                     Content = passage.Text,
                     Verbatim = true,

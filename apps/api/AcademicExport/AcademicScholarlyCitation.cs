@@ -54,7 +54,8 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
                 ? source.IdentifierValue : null,
             source.IdentifierKind == AcademicIdentifierKind.Isbn && AcademicIdentifierValidator.IsValidIsbn(source.IdentifierValue)
                 ? source.IdentifierValue : null,
-            source.AccessNote);
+            // An older record may describe broader holdings, but this workflow reviewed only its abstract.
+            source.AccessLevel == AcademicAccessLevel.Abstract ? source.AccessNote : null);
     }
 
     private static string FormatName(string raw, AcademicCitationStyle style)
