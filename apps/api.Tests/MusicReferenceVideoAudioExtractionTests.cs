@@ -32,6 +32,22 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         return bytes;
     }
 
+    private static byte[] TailTruncatedMp4LikeVideoBytes()
+    {
+        const int ftypSize = 24;
+        const int truncatedPayloadSize = 64;
+        const int declaredMdatSize = 4096;
+        var bytes = new byte[ftypSize + 8 + truncatedPayloadSize];
+        Span<byte> ftyp = stackalloc byte[] { 0x00, 0x00, 0x00, ftypSize, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m' };
+        ftyp.CopyTo(bytes);
+        var mdatOffset = ftypSize;
+        bytes[mdatOffset + 2] = (byte)(declaredMdatSize >> 8);
+        bytes[mdatOffset + 3] = (byte)(declaredMdatSize & 0xff);
+        "mdat"u8.CopyTo(bytes.AsSpan(mdatOffset + 4));
+        Array.Fill(bytes, (byte)0xA5, mdatOffset + 8, truncatedPayloadSize);
+        return bytes;
+    }
+
     private static MusicReferenceVideoAudioSource AuthorizedMp4Source(int length = 4096)
         => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(new MemoryStream(Mp4LikeVideoBytes(length)), length, MusicReferenceVideoAudioSource.Mp4MediaType);
 
@@ -72,6 +88,7 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         Assert.Contains("-vn", plan.ArgumentList);
         Assert.Contains("-map", plan.ArgumentList);
         Assert.Contains("0:a:0", plan.ArgumentList);
+        Assert.Contains("-xerror", plan.ArgumentList);
         Assert.Contains("libmp3lame", plan.ArgumentList);
         Assert.Equal(1, plan.ArgumentList.Count(a => a == "-i"));
         Assert.True(plan.ProcessTimeout > TimeSpan.Zero);
@@ -296,6 +313,47 @@ public sealed class MusicReferenceVideoAudioExtractionTests
             () => extractor.ExtractAudioFromVideoAsync(AuthorizedMp4Source()));
 
         Assert.Equal(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed, error.Code);
+        AssertWorkspaceRemoved(fake);
+    }
+
+    [Fact]
+    public async Task TailTruncatedInputWithPartialAudioOutput_FailsClosedWhenDecodeErrorsAreFatal()
+    {
+        var truncatedInput = TailTruncatedMp4LikeVideoBytes();
+        var fatalDecodeErrorsEnabled = false;
+        var partialAudioWasWritten = false;
+        var fake = new FakeProcessor
+        {
+            ProbeResult = new MusicReferenceVideoProbeResult("mp4", 30, 1),
+            OnExtract = plan =>
+            {
+                fatalDecodeErrorsEnabled = plan.ArgumentList.Contains("-xerror", StringComparer.Ordinal);
+                var stagedInput = File.ReadAllBytes(plan.InputFilePath);
+                Assert.Equal(truncatedInput, stagedInput);
+                const int mdatOffset = 24;
+                var declaredMdatSize = ((long)stagedInput[mdatOffset] << 24)
+                    | ((long)stagedInput[mdatOffset + 1] << 16)
+                    | ((long)stagedInput[mdatOffset + 2] << 8)
+                    | stagedInput[mdatOffset + 3];
+                Assert.True(declaredMdatSize > stagedInput.Length - mdatOffset, "The synthetic MP4 must be truncated inside its declared mdat box.");
+
+                // Model FFmpeg's reported failure after it has already emitted partial audio.
+                WriteFile(plan.OutputFilePath, 128);
+                partialAudioWasWritten = new FileInfo(plan.OutputFilePath).Length > 0;
+                return Task.FromResult(fatalDecodeErrorsEnabled ? 1 : 0);
+            },
+        };
+        var extractor = new MusicReferenceVideoAudioExtractor(TestOptions(), fake);
+        var source = MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
+            new MemoryStream(truncatedInput), truncatedInput.Length, MusicReferenceVideoAudioSource.Mp4MediaType);
+
+        var error = await Assert.ThrowsAsync<MusicReferenceVideoAudioExtractionException>(
+            () => extractor.ExtractAudioFromVideoAsync(source));
+
+        Assert.Equal(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed, error.Code);
+        Assert.True(fatalDecodeErrorsEnabled);
+        Assert.True(partialAudioWasWritten);
+        Assert.Equal(1, fake.ExtractCallCount);
         AssertWorkspaceRemoved(fake);
     }
 

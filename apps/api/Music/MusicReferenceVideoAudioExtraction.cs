@@ -490,6 +490,7 @@ public sealed class MusicReferenceVideoAudioExtractor
         {
             "-hide_banner",
             "-loglevel", "error",
+            "-xerror",                    // Demux/decode errors are fatal; partial stdout is discarded on failure.
             "-nostdin",
             "-threads", "2",
             "-protocol_whitelist", "file,pipe",
