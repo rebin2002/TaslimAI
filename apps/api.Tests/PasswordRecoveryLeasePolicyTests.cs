@@ -86,6 +86,36 @@ public sealed class PasswordRecoveryLeasePolicyTests
         Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl("https://stage.example.test", true, ["https://stage.example.test"]));
     }
 
+    [Theory]
+    [InlineData("http://taslim.ai")]
+    [InlineData("https://taslim.ai")]
+    [InlineData("https://TASLIM.AI")]
+    [InlineData("https://taslim.ai.")]
+    public void Production_hostname_is_rejected_by_nonproduction_defaults(string origin)
+    {
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl(origin, isProduction: false));
+    }
+
+    [Theory]
+    [InlineData("https://taslim.ai", "https://taslim.ai")]
+    [InlineData("https://TASLIM.AI", "https://taslim.ai")]
+    [InlineData("https://taslim.ai.", "https://taslim.ai.")]
+    [InlineData("http://taslim.ai", "https://taslim.ai")]
+    public void Production_hostname_cannot_be_admitted_by_nonproduction_allowlist(string origin, string allowedOrigin)
+    {
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl(origin, isProduction: false, [allowedOrigin]));
+    }
+
+    [Theory]
+    [InlineData("http://localhost:3000")]
+    [InlineData("https://localhost:3000")]
+    [InlineData("http://127.0.0.1:3000")]
+    [InlineData("https://127.0.0.1:3000")]
+    public void Loopback_origins_remain_allowed_in_nonproduction(string origin)
+    {
+        Assert.True(PasswordResetLinkBuilder.IsAllowedBaseUrl(origin, isProduction: false));
+    }
+
     private static PasswordRecoveryOptions CreateReadyOptions() => new()
     {
         Enabled = true,

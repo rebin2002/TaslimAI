@@ -183,7 +183,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(item => item.LastRequestedAt).IsConcurrencyToken().IsRequired();
             entity.Property(item => item.NextAttemptAt).IsRequired();
             entity.Property(item => item.LeaseExpiresAt).IsConcurrencyToken();
-            entity.Property(item => item.Status).HasMaxLength(20).IsRequired();
+            entity.Property(item => item.Status).HasMaxLength(20).IsConcurrencyToken().IsRequired();
             entity.Property(item => item.AttemptCount).IsRequired();
             entity.Property(item => item.LastFailureCode).HasMaxLength(80);
             entity.HasIndex(item => new { item.Status, item.NextAttemptAt });

@@ -144,6 +144,8 @@ builder.Services.Configure<PasswordRecoveryOptions>(builder.Configuration.GetSec
 builder.Services.Configure<SmtpEmailOptions>(builder.Configuration.GetSection("Email"));
 builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
 builder.Services.AddScoped<PasswordResetOutboxService>();
+builder.Services.AddSingleton<IPasswordResetTokenIssuer, IdentityPasswordResetTokenIssuer>();
+builder.Services.AddSingleton<IPasswordResetWorkerInterlock, NoOpPasswordResetWorkerInterlock>();
 builder.Services.AddHostedService<PasswordResetEmailWorker>();
 
 builder.Services.ConfigureApplicationCookie(options =>

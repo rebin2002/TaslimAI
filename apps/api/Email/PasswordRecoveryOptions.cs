@@ -48,9 +48,13 @@ public static class PasswordResetLinkBuilder
                 && string.Equals(uri.Host, "taslim.ai", StringComparison.OrdinalIgnoreCase)
                 && uri.IsDefaultPort;
 
+        // The production site is never a staging or development destination,
+        // even when it is explicitly repeated in the nonproduction allowlist.
+        if (string.Equals(uri.IdnHost.TrimEnd('.'), "taslim.ai", StringComparison.OrdinalIgnoreCase))
+            return false;
+
         if ((uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
-            && (string.Equals(uri.Host, "taslim.ai", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)))
             return true;
 

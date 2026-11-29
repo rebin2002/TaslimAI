@@ -139,26 +139,64 @@ public sealed class PasswordRecoveryFaultInjectionTests
         var firstClaim = clock.GetUtcNow().UtcDateTime;
 
         // The claim owns the row while nothing has changed it.
-        Assert.False(await outbox.IsClaimSupersededAsync(userId, firstClaim, CancellationToken.None));
+        Assert.False(await outbox.IsClaimSupersededAsync(userId, firstClaim, null, CancellationToken.None));
 
         // A second request after the cooldown re-opens the row: the older claim is
         // obsolete, the newer epoch is authoritative.
         clock.Advance(TimeSpan.FromMinutes(2));
         Assert.True(await outbox.TryQueueAsync(userId, TimeSpan.FromMinutes(1), CancellationToken.None));
-        Assert.True(await outbox.IsClaimSupersededAsync(userId, firstClaim, CancellationToken.None));
+        Assert.True(await outbox.IsClaimSupersededAsync(userId, firstClaim, null, CancellationToken.None));
         var secondClaim = clock.GetUtcNow().UtcDateTime;
-        Assert.False(await outbox.IsClaimSupersededAsync(userId, secondClaim, CancellationToken.None));
+        Assert.False(await outbox.IsClaimSupersededAsync(userId, secondClaim, null, CancellationToken.None));
 
         // A completed reset retires the row even though the epoch still matches the
         // claim taken for it, so an in-flight delivery can no longer be mailed.
         Assert.True(await outbox.CancelForUserAsync(userId, CancellationToken.None));
-        Assert.True(await outbox.IsClaimSupersededAsync(userId, secondClaim, CancellationToken.None));
+        Assert.True(await outbox.IsClaimSupersededAsync(userId, secondClaim, null, CancellationToken.None));
 
         using var verify = new TaslimDbContext(
             new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(factory.ConnectionString).Options);
         var entry = await verify.PasswordResetEmailOutbox.SingleAsync(item => item.UserId == userId);
         Assert.Equal(PasswordResetDeliveryStates.Cancelled, entry.Status);
         Assert.Null(entry.LeaseExpiresAt);
+    }
+
+    [Fact]
+    public async Task Reclaimed_lease_supersedes_stale_claim_without_changing_request_epoch_or_status()
+    {
+        using var factory = new FaultInjectionApiFactory();
+        var email = await CreateActiveUserAsync(factory);
+        Guid userId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await userManager.FindByEmailAsync(email);
+            Assert.NotNull(user);
+            userId = user!.Id;
+        }
+
+        var clock = new MutableTimeProvider(DateTime.UtcNow);
+        using var context = new TaslimDbContext(
+            new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(factory.ConnectionString).Options);
+        var outbox = new PasswordResetOutboxService(context, clock);
+        Assert.True(await outbox.TryQueueAsync(userId, TimeSpan.FromMinutes(1), CancellationToken.None));
+        var entry = await context.PasswordResetEmailOutbox.SingleAsync(item => item.UserId == userId);
+        var requestEpoch = entry.LastRequestedAt;
+        entry.Status = PasswordResetDeliveryStates.Processing;
+        entry.LeaseExpiresAt = clock.GetUtcNow().AddSeconds(10).UtcDateTime;
+        await context.SaveChangesAsync();
+        var staleLease = entry.LeaseExpiresAt;
+        Assert.False(await outbox.IsClaimSupersededAsync(userId, requestEpoch, staleLease, CancellationToken.None));
+
+        // The old worker's lease expires and another worker reclaims the same request.
+        // Status and request epoch stay unchanged; only the lease generation moves.
+        clock.Advance(TimeSpan.FromSeconds(11));
+        entry.LeaseExpiresAt = clock.GetUtcNow().AddSeconds(60).UtcDateTime;
+        entry.AttemptCount++;
+        await context.SaveChangesAsync();
+
+        Assert.True(await outbox.IsClaimSupersededAsync(userId, requestEpoch, staleLease, CancellationToken.None));
+        Assert.False(await outbox.IsClaimSupersededAsync(userId, requestEpoch, entry.LeaseExpiresAt, CancellationToken.None));
     }
 
     [Fact]
@@ -181,7 +219,7 @@ public sealed class PasswordRecoveryFaultInjectionTests
 
         // Nothing queued, and a deleted account must never block a completed reset.
         Assert.False(await outbox.CancelForUserAsync(userId, CancellationToken.None));
-        Assert.True(await outbox.IsClaimSupersededAsync(userId, DateTime.UtcNow, CancellationToken.None));
+        Assert.True(await outbox.IsClaimSupersededAsync(userId, DateTime.UtcNow, null, CancellationToken.None));
 
         Assert.True(await outbox.TryQueueAsync(userId, TimeSpan.FromMinutes(1), CancellationToken.None));
         var claimed = context.PasswordResetEmailOutbox.Local.First().LastRequestedAt;
@@ -189,7 +227,55 @@ public sealed class PasswordRecoveryFaultInjectionTests
 
         // A second completion changes nothing and reports that it retired nothing.
         Assert.False(await outbox.CancelForUserAsync(userId, CancellationToken.None));
-        Assert.True(await outbox.IsClaimSupersededAsync(userId, claimed, CancellationToken.None));
+        Assert.True(await outbox.IsClaimSupersededAsync(userId, claimed, null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Stale_worker_state_update_cannot_overwrite_reset_cancellation_when_lease_is_unchanged()
+    {
+        using var factory = new FaultInjectionApiFactory();
+        var email = await CreateActiveUserAsync(factory);
+        Guid userId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await userManager.FindByEmailAsync(email);
+            Assert.NotNull(user);
+            userId = user!.Id;
+        }
+
+        var requestedAt = DateTime.UtcNow;
+        var options = new DbContextOptionsBuilder<TaslimDbContext>()
+            .UseSqlite(factory.ConnectionString)
+            .Options;
+        await using (var seed = new TaslimDbContext(options))
+        {
+            seed.PasswordResetEmailOutbox.Add(new PasswordResetEmailOutboxEntry
+            {
+                UserId = userId,
+                LastRequestedAt = requestedAt,
+                NextAttemptAt = requestedAt,
+                LeaseExpiresAt = null,
+                Status = PasswordResetDeliveryStates.Processing,
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        await using var staleWorkerContext = new TaslimDbContext(options);
+        var staleClaim = await staleWorkerContext.PasswordResetEmailOutbox.SingleAsync(item => item.UserId == userId);
+        await using (var resetContext = new TaslimDbContext(options))
+        {
+            var outbox = new PasswordResetOutboxService(resetContext, new MutableTimeProvider(DateTime.UtcNow));
+            Assert.True(await outbox.CancelForUserAsync(userId, CancellationToken.None));
+        }
+
+        staleClaim.Status = PasswordResetDeliveryStates.Delivered;
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => staleWorkerContext.SaveChangesAsync());
+
+        await using var verify = new TaslimDbContext(options);
+        var current = await verify.PasswordResetEmailOutbox.SingleAsync(item => item.UserId == userId);
+        Assert.Equal(PasswordResetDeliveryStates.Cancelled, current.Status);
+        Assert.Null(current.LeaseExpiresAt);
     }
 
     [Fact]

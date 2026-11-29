@@ -137,6 +137,10 @@ public sealed class AuthController(
         if (user is null || !user.IsActive)
             return InvalidPasswordReset();
 
+        // Keep the credential change and outbox retirement in one database commit.
+        // A worker may have passed its first claim check already, but it must never
+        // observe the new security stamp while the corresponding claim still appears live.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var result = await userManager.ResetPasswordAsync(user, request.Token, request.NewPassword);
         if (!result.Succeeded)
         {
@@ -147,15 +151,13 @@ public sealed class AuthController(
             return InvalidPasswordReset();
         }
 
-        // ResetPasswordAsync rotates the Identity security stamp. Expiring the
-        // CSRF cookie ensures this response never leaves a request token bound
-        // to the pre-reset browser session. The response deliberately issues no
-        // authentication cookie; users must sign in again with the new password.
+        // ResetPasswordAsync rotates the Identity security stamp. Retire any live
+        // outbox claim before committing that stamp change; a storage failure rolls
+        // back the reset so the account and delivery fence cannot diverge.
         try
         {
-            // The recovery is complete, so any still-queued or in-flight reset email
-            // for this account is obsolete and must not be delivered afterwards.
             await passwordResetOutbox.CancelForUserAsync(user.Id, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -163,16 +165,26 @@ public sealed class AuthController(
         }
         catch (Exception exception)
         {
-            // The password change already succeeded. Reporting a cancellation fault as
-            // a failed reset would mislead the user into retrying recovery, so it is
-            // logged as a classification only and the outcome of this request is not
-            // changed for any account, known or unknown.
             logger.LogError(
-                "Password reset outbox cancellation failed. TraceId={TraceId}; ErrorType={ErrorType}",
+                "Password reset transaction failed while fencing the recovery outbox. TraceId={TraceId}; ErrorType={ErrorType}",
                 HttpContext.TraceIdentifier,
                 exception.GetType().Name);
+            try
+            {
+                await transaction.RollbackAsync(CancellationToken.None);
+            }
+            catch (Exception rollbackException)
+            {
+                logger.LogError(
+                    "Password reset transaction rollback failed. TraceId={TraceId}; ErrorType={ErrorType}",
+                    HttpContext.TraceIdentifier,
+                    rollbackException.GetType().Name);
+            }
+            return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "PASSWORD_RECOVERY_UNAVAILABLE", "Password recovery is temporarily unavailable. Please request a new reset link later.");
         }
 
+        // Expiring the CSRF cookie ensures this response never leaves a request token
+        // bound to the pre-reset browser session. No authentication cookie is issued.
         ExpireCsrfCookie();
         return Ok(new { success = true });
     }
