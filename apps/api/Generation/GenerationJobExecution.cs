@@ -1514,6 +1514,26 @@ public sealed class GenerationJobWorker(
         catch (JsonException) { return null; }
     }
 
+    internal static AiUsageMetadata? NormalizeMovieOutputFailureUsage(AiUsageMetadata? usage)
+    {
+        if (usage is null) return null;
+
+        var isUsd = string.Equals(usage.Currency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase);
+        var actual = isUsd && usage.ActualCost is >= 0m
+            && string.Equals(usage.CostBasis, UsageCostBasis.Actual, StringComparison.OrdinalIgnoreCase)
+            ? usage.ActualCost : null;
+        var estimate = isUsd && usage.EstimatedCost is >= 0m ? usage.EstimatedCost : null;
+
+        return usage with
+        {
+            ActualCost = actual,
+            EstimatedCost = estimate,
+            Currency = isUsd ? UsageCurrencies.Usd : null,
+            CostBasis = actual.HasValue ? UsageCostBasis.Actual
+                : estimate.HasValue ? UsageCostBasis.Estimated : UsageCostBasis.Unknown,
+        };
+    }
+
     private static int? ReadDurationSeconds(string? metadataJson)
     {
         if (string.IsNullOrWhiteSpace(metadataJson)) return null;
@@ -1846,6 +1866,9 @@ public sealed class GenerationJobWorker(
             failureUsage ??= (exception as ResearchGenerationStageException)?.Usage;
             failureUsage ??= (exception as SocialGenerationStageException)?.Usage;
             failureUsage ??= ResolveMovieDialogueFailureUsage(exception);
+            if (exception is MovieVideoProviderOutputException
+                && GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType))
+                failureUsage = NormalizeMovieOutputFailureUsage(failureUsage);
 var qualityFailure = exception as GenerationQualityControlException ?? exception.InnerException as GenerationQualityControlException;
             if (qualityFailure is not null)
             {

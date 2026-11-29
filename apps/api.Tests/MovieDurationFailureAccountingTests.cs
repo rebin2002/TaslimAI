@@ -120,6 +120,78 @@ public sealed class MissingMeasuredDurationMovieProvider : IMovieVideoProvider
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
+public sealed class MovieFailureCostFactory(string currency, decimal? actual, decimal? estimate, string basis)
+    : MovieOperationalApiFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMovieVideoProvider>();
+            services.AddSingleton<IMovieVideoProvider>(
+                new MovieFailureCostProvider(currency, actual, estimate, basis));
+        });
+    }
+}
+
+public sealed class MovieFailureCostProvider(string currency, decimal? actual, decimal? estimate, string basis)
+    : IMovieVideoProvider
+{
+    public string Key => "fake-movie";
+    public bool IsAvailable => true;
+    public IReadOnlyCollection<string> SupportedOperations { get; } =
+        [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+
+    public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
+        Task.FromResult(new MovieVideoSubmission("failure-cost-synthetic"));
+    public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) =>
+        Task.FromResult(new MovieVideoProviderStatus(MovieVideoProviderJobStatus.Succeeded, 100));
+    public async Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken)
+    {
+        var media = await SyntheticMovieMedia.GetAsync();
+        return new MovieVideoProviderOutput("video/mp4", "synthetic.mp4", media.Bytes.LongLength,
+            _ => Task.FromResult<Stream>(new MemoryStream(media.Bytes, writable: false)),
+            null, null, estimate, actual, currency, basis, null);
+    }
+    public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+public sealed class MovieInvalidOutputCostAccountingTests
+{
+    [Theory]
+    [InlineData("EUR", 0.037, 0.05, "Actual", "Unknown", 0.0)]
+    [InlineData("USD", -0.01, 0.05, "Actual", "Estimated", 0.05)]
+    [InlineData("USD", null, 0.05, "Estimated", "Estimated", 0.05)]
+    public async Task Invalid_output_records_only_valid_usd_spend_without_customer_charge(
+        string currency, double? actual, double? estimate, string basis, string expectedBasis, double expectedCost)
+    {
+        using var factory = new MovieFailureCostFactory(currency, (decimal?)actual, (decimal?)estimate, basis);
+        using (var setup = factory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie failure cost fixture");
+        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
+            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+            new { title = "Synthetic invalid duration" }, idempotencyKey: $"invalid-cost-{Guid.NewGuid():N}");
+        var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Empty(terminal.Outputs);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        Assert.Equal(expectedBasis, usage.CostBasis);
+        Assert.Equal((decimal)expectedCost, usage.ProviderCostUsd);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
+        Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == generated.Job.Id));
+    }
+}
+
 public sealed class MalformedMetadataMovieFactory : MovieOperationalApiFactory
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
