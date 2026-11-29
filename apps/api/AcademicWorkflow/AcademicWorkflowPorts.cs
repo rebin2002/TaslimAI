@@ -79,6 +79,11 @@ public interface IAcademicStageHandler
     Task<AcademicStageOutcome> ExecuteAsync(AcademicStageContext context, CancellationToken cancellationToken);
 }
 
+public interface IAcademicSourceReviewHandler : IAcademicStageHandler
+{
+    string? ApplySelection(AcademicWorkflowSnapshot snapshot, IReadOnlyList<string> selected);
+}
+
 /// <summary>
 /// Everything a stage handler may see. The snapshot is a private clone: mutating it does
 /// not affect durable state, so only returned outputs can advance the workflow.
@@ -151,12 +156,15 @@ public enum AcademicApprovalSubmissionStatus
     RevisionConflict = 5,
     CheckpointMismatch = 6,
     DecisionConflict = 7,
+    InvalidSelection = 8,
 }
 
 public sealed record AcademicApprovalSubmissionResult
 {
     public required AcademicApprovalSubmissionStatus Status { get; init; }
     public AcademicWorkflowSnapshot? Snapshot { get; init; }
+
+    public string? Detail { get; init; }
 
     /// <summary>Set when status is ProjectNotRunning or the project is terminal.</summary>
     public string? Code { get; init; }
