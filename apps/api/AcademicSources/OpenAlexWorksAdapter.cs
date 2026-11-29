@@ -13,7 +13,7 @@ namespace Taslim.Api.AcademicSources;
 public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<AcademicSourceDiscoveryOptions> optionsAccessor, ILogger<OpenAlexWorksAdapter> logger) : IAcademicWorkSearchProvider
 {
     public const string Key = "openalex";
-    private const string SelectFields = "id,doi,title,display_name,authorships,publication_year,language,type,biblio,primary_location,best_oa_location,open_access,cited_by_count,referenced_by_count,abstract_inverted_index,relevance_score";
+    private const string SelectFields = "id,doi,title,display_name,authorships,publication_year,language,type,biblio,primary_location,best_oa_location,open_access,cited_by_count,referenced_works_count,abstract_inverted_index,relevance_score,is_retracted";
 
     private readonly AcademicSourceDiscoveryOptions options = optionsAccessor.Value.Normalize();
     private readonly AcademicHttpGateway gateway = new(httpClient, optionsAccessor.Value.Normalize());
@@ -34,20 +34,27 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
 
         for (var page = 1; page <= pages && results.Count < target; page++)
         {
-            var endpoint = AcademicEndpoint.Create(options.OpenAlexBaseUrl, "works", BuildQuery(query, page, perPage, target - results.Count));
-            var response = await gateway.GetJsonAsync(endpoint, cancellationToken);
-            if (!response.Root.TryGetProperty("results", out var items) || items.ValueKind != JsonValueKind.Array)
+            try
             {
-                logger.LogWarning("Academic catalog search returned an unusable page. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
-                throw new AcademicSourceMalformedException(new AcademicProviderErrorDetails(response.StatusCode, AcademicSourceFailureCategories.Malformed));
+                var endpoint = AcademicEndpoint.Create(options.OpenAlexBaseUrl, "works", BuildQuery(query, page, perPage, target - results.Count));
+                var response = await gateway.GetJsonAsync(endpoint, cancellationToken, allowance: query.Allowance);
+                if (!response.Root.TryGetProperty("results", out var items) || items.ValueKind != JsonValueKind.Array)
+                {
+                    logger.LogWarning("Academic catalog search returned an unusable page. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
+                    throw new AcademicSourceMalformedException(new AcademicProviderErrorDetails(response.StatusCode, AcademicSourceFailureCategories.Malformed));
+                }
+                foreach (var item in items.EnumerateArray())
+                {
+                    var record = MapWork(item);
+                    if (record is not null) results.Add(record);
+                    if (results.Count >= target) break;
+                }
+                if (items.GetArrayLength() < perPage) break;
             }
-            foreach (var item in items.EnumerateArray())
+            catch (Exception ex) when (results.Count > 0 && ex is AcademicSourceException or OperationCanceledException)
             {
-                var record = MapWork(item);
-                if (record is not null) results.Add(record);
-                if (results.Count >= target) break;
+                throw new AcademicPartialSearchException(results, ex);
             }
-            if (items.GetArrayLength() < perPage) break;
         }
         return results;
     }
@@ -120,12 +127,13 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
             ["openAccess"] = isOa,
             ["fullTextAdvertised"] = access >= AcademicAccessLevel.FullTextIndicated,
         };
-        if (work.TryGetProperty("referenced_by_count", out var referenced) && referenced.TryGetInt32(out var referencedCount)) safeMetadata["referencedByCount"] = referencedCount;
+        if (work.TryGetProperty("referenced_works_count", out var referenced) && referenced.TryGetInt32(out var referencedCount)) safeMetadata["referencedWorksCount"] = referencedCount;
 
         return new AcademicSourceRecord
         {
             ProviderKey = Key,
             ProviderWorkId = workId,
+            FlaggedRetracted = work.TryGetProperty("is_retracted", out var retracted) && retracted.ValueKind == JsonValueKind.True,
             Doi = AcademicSourceIdentity.NormalizeDoi(ReadString(work, "doi")),
             Title = AcademicText.Trim(title, options.MaxTitleCharacters),
             Authors = authors,

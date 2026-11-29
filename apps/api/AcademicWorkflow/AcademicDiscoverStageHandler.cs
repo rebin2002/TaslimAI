@@ -1,0 +1,141 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Extensions.Options;
+using Taslim.Api.AcademicSources;
+using CatalogRecord = Taslim.Api.AcademicSources.AcademicSourceRecord;
+
+namespace Taslim.Api.AcademicWorkflow;
+
+/// <summary>Runs approved searches once per distinct term. One shared allowance covers all catalog pages, retries and redirects.</summary>
+public sealed class AcademicDiscoverStageHandler(
+    IAcademicSourceDiscoveryService discovery,
+    IOptions<AcademicSourceDiscoveryOptions> configured) : IAcademicStageHandler
+{
+    private const int MaxQueries = 3;
+    private const int MaxHttpCalls = 12;
+    private readonly AcademicSourceDiscoveryOptions options = configured.Value.Normalize();
+
+    public AcademicStage Stage => AcademicStage.Discover;
+
+    public AcademicStageEstimate Estimate(AcademicStageContext context) => new()
+    {
+        EstimatedCostUsd = 0m,
+        EstimatedProviderCalls = Math.Min(MaxHttpCalls, context.Snapshot.Request.Budget.MaxStageProviderCalls),
+    };
+
+    public async Task<AcademicStageOutcome> ExecuteAsync(AcademicStageContext context, CancellationToken cancellationToken)
+    {
+        var snapshot = context.Snapshot;
+        if (snapshot.Plan is not { } plan || !snapshot.Approvals.Any(x =>
+            x.Kind == AcademicApprovalKind.Plan && x.Decision == AcademicApprovalDecision.Approved &&
+            x.CheckpointRevision == snapshot.Stage(AcademicStage.Plan).OutputCheckpointRevision))
+            return AcademicStageOutcome.Failure("ACADEMIC_PLAN_REQUIRED", "Approve the current research plan before searching.", false);
+        if (!options.Enabled)
+            return AcademicStageOutcome.Failure("ACADEMIC_SEARCH_UNAVAILABLE", "Scholarly search is unavailable. The plan is saved.", true);
+
+        var terms = plan.SearchStrategy.Select(spec => spec.Query.Trim())
+            .Where(term => term.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var limit = Math.Min(snapshot.Request.MaxDiscoverySources, options.MaxCombinedResults);
+        var allowance = new AcademicSearchAllowance(Estimate(context).EstimatedProviderCalls);
+        var records = new List<CatalogRecord>();
+        var partial = terms.Length > MaxQueries;
+        var answered = false;
+        var elapsed = Stopwatch.StartNew();
+        var timeLimit = TimeSpan.FromSeconds(Math.Min(options.DiscoveryBudgetSeconds, 20));
+        foreach (var term in terms.Take(MaxQueries))
+        {
+            var remainingTime = timeLimit - elapsed.Elapsed;
+            if (allowance.Remaining == 0 || remainingTime <= TimeSpan.Zero)
+            {
+                partial = true;
+                break;
+            }
+
+            var batch = await discovery.DiscoverAsync(new AcademicDiscoveryQuery
+            {
+                SearchTerm = term,
+                MaxResults = Math.Min(limit, options.MaxResultsPerProvider),
+                Allowance = allowance,
+                TimeBudget = remainingTime,
+            }, cancellationToken);
+            records.AddRange(batch.Sources);
+            answered |= batch.Sources.Count > 0 || batch.ProviderOutcomes.Any(outcome =>
+                outcome.Status is AcademicProviderOutcomeStatus.Empty or AcademicProviderOutcomeStatus.Ok);
+            partial |= batch.NoProvidersConfigured || batch.PartialResult || batch.ResultCapped;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var usage = new AcademicUsageRecord { ProviderCalls = allowance.Used, CostUsd = 0m };
+        if (!answered)
+            return AcademicStageOutcome.Failure("ACADEMIC_SEARCH_UNAVAILABLE", "Scholarly search could not complete. Your approved plan is saved.", true, usage);
+
+        var merged = AcademicSourceMerger.Merge(records, records.Count);
+        // At a small project limit a catalog visited first must not crowd every book out.
+        var books = merged.Where(IsBook).ToArray();
+        var others = merged.Where(record => !IsBook(record)).ToArray();
+        var ordered = new List<CatalogRecord>(merged.Count);
+        for (var i = 0; i < Math.Max(books.Length, others.Length); i++)
+        {
+            if (i < others.Length) ordered.Add(others[i]);
+            if (i < books.Length) ordered.Add(books[i]);
+        }
+
+        var matches = ordered.Where(record => plan.AllowedSourceTypes.Count == 0 ||
+            plan.AllowedSourceTypes.Contains(AcademicSourcePresentation.ToDto(record).SourceType)).ToArray();
+        if (matches.Length == 0)
+            return AcademicStageOutcome.Failure("ACADEMIC_NO_SOURCES", "No eligible scholarly records were found for this plan. Revise the search terms or try again.", true, usage);
+
+        return AcademicStageOutcome.Completed(new AcademicStageOutput
+        {
+            Sources = matches.Take(limit).Select(ToWorkflowSource).ToArray(),
+            DiscoveryPartial = partial || matches.Length > limit,
+        }, usage);
+    }
+
+    private static string? BoundedField(string? value, int length) =>
+        string.IsNullOrWhiteSpace(value) || value.Length > length ? null : value.Trim();
+
+    private static bool IsBook(CatalogRecord source) =>
+        source.SourceType is AcademicSourceTypes.Book or AcademicSourceTypes.BookChapter;
+
+    private static AcademicSourceRecord ToWorkflowSource(CatalogRecord record)
+    {
+        var view = AcademicSourcePresentation.ToDto(record);
+        string? value = null;
+        AcademicIdentifierKind? kind = null;
+        if (record.Doi is { Length: <= 512 } && AcademicIdentifierValidator.IsValidDoi(record.Doi))
+        {
+            kind = AcademicIdentifierKind.Doi;
+            value = record.Doi;
+        }
+        else if (AcademicIdentifierValidator.IsValidIsbn(record.Isbn13 ?? record.Isbn10))
+        {
+            kind = AcademicIdentifierKind.Isbn;
+            value = record.Isbn13 ?? record.Isbn10;
+        }
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(record.DedupKey)));
+        var status = record.FlaggedRetracted ? "The catalog flags a possible retraction; excluded pending verification." : "Retraction status unverified.";
+        return new AcademicSourceRecord
+        {
+            SourceId = "S" + hash[..12],
+            DedupKey = hash,
+            Title = AcademicText.Trim(view.Title, 600),
+            Authors = view.Authors,
+            SourceType = view.SourceType,
+            IdentifierKind = kind,
+            IdentifierValue = value,
+            Url = view.LandingUrl is { Length: <= 2000 } && Taslim.Api.Research.ResearchCitationUrlPolicy.IsSafe(view.LandingUrl) ? view.LandingUrl : null,
+            Publisher = view.Publisher,
+            ContainerTitle = BoundedField(view.ContainerTitle, 300),
+            Volume = BoundedField(view.Volume, 60),
+            Issue = BoundedField(view.Issue, 60),
+            PageRange = BoundedField(view.PageRange, 100),
+            PublicationYear = view.PublicationYear is >= 1000 and <= 2100 ? view.PublicationYear : null,
+            AbstractText = string.IsNullOrWhiteSpace(view.Abstract) ? null : view.Abstract,
+            AccessLevel = string.IsNullOrWhiteSpace(view.Abstract) ? AcademicAccessLevel.MetadataOnly : AcademicAccessLevel.Abstract,
+            IsRetracted = record.FlaggedRetracted,
+            AccessNote = $"{view.Provenance.AccessDescription} Catalog record retrieved {record.RetrievedAtUtc:yyyy-MM-dd}. {status} Reuse permission for the full work has not been established.",
+        };
+    }
+}

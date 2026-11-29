@@ -131,11 +131,10 @@ describe("AcademicResearchStudio tabs", () => {
     for (const tab of ["Plan", "Sources", "Evidence", "Chapters"]) expect(rendered).toContain(`>${tab}<`);
   });
 
-  it("opens on the Plan section with the staged workflow visible", () => {
+  it("opens on the Plan section with the workspace project controls", () => {
     expect(rendered).toContain('aria-selected="true"');
-    expect(text).toContain("Research plan");
-    expect(text).toContain("Scholarly discovery");
-    expect(text).toContain("Verification and delivery");
+    expect(text).toContain("Saved academic research");
+    expect(text).toContain("Save and prepare plan");
   });
 
   it("wires every tab to its own panel", () => {
@@ -146,9 +145,8 @@ describe("AcademicResearchStudio tabs", () => {
 });
 
 describe("AcademicResearchStudio honesty", () => {
-  it("offers only the saved Plan checkpoint while labeling downstream capabilities", () => {
-    expect(text).toContain("Coming in a later step");
-    expect(text).toContain("The first saved workflow step is available");
+  it("shows the workspace project workflow alongside the manual evidence and chapter planning tools", () => {
+    expect(text).toContain("Saved academic research");
     const evidenceState: Partial<AcademicWorkspaceState> = {
       tab: "evidence",
       sources: [verifiedSource()],
@@ -204,7 +202,7 @@ describe("AcademicResearchStudio honesty", () => {
   });
 
   it("says plainly that the saved plan is reviewed before source discovery begins", () => {
-    expect(text).toContain("saved and reviewed before source discovery begins");
+    expect(text).toContain("approve your plan to search for books and journal articles");
   });
 });
 

@@ -428,7 +428,9 @@ public sealed partial class AcademicWorkflowOrchestrator
         record.LastErrorDetail = null;
 
         var gateKind = AcademicStageOrder.ApprovalAfter(stage);
-        var gateRequired = gateKind is { } kind && loaded.Request.RequiredApprovals.Contains(kind);
+        var reviewedWorkflow = handlers.GetValueOrDefault(AcademicStage.Screen) is IAcademicSourceReviewHandler;
+        var gateRequired = gateKind is { } kind && (loaded.Request.RequiredApprovals.Contains(kind)
+            || (reviewedWorkflow && kind is (AcademicApprovalKind.SourceLibrary or AcademicApprovalKind.FinalVerification)));
         if (gateRequired)
         {
             var checkpointRevision = candidate.Revision + 1;
@@ -586,6 +588,7 @@ public sealed partial class AcademicWorkflowOrchestrator
                 return true;
             case AcademicStage.Discover:
                 snapshot.Sources = output.Sources!.ToList();
+                snapshot.DiscoveryPartial = output.DiscoveryPartial;
                 return true;
             case AcademicStage.Screen:
                 snapshot.Screening = output.Screening!.ToList();
@@ -666,7 +669,8 @@ public sealed partial class AcademicWorkflowOrchestrator
         AcademicApprovalDecision decision,
         string? notes,
         Guid decidedByUserId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? includedSourceIds = null)
     {
         if (!Enum.IsDefined(decision))
             throw new ArgumentOutOfRangeException(nameof(decision), decision, "Unknown academic approval decision.");
@@ -677,6 +681,17 @@ public sealed partial class AcademicWorkflowOrchestrator
 
         var working = loaded.Clone();
         var pending = working.PendingApproval;
+        var screen = handlers.GetValueOrDefault(AcademicStage.Screen) as IAcademicSourceReviewHandler;
+        var reviewsSources = kind == AcademicApprovalKind.SourceLibrary && decision == AcademicApprovalDecision.Approved;
+        if (includedSourceIds is not null && (!reviewsSources || screen is null))
+            return new AcademicApprovalSubmissionResult { Status = AcademicApprovalSubmissionStatus.InvalidSelection,
+                Snapshot = working, Detail = "A source selection applies only to approval of the screened library." };
+
+        bool SameDecision(AcademicApprovalRecord record) =>
+            record.Decision == decision && (record.IncludedSourceIds is null
+                ? includedSourceIds is null
+                : includedSourceIds is not null && record.IncludedSourceIds.Count == includedSourceIds.Count &&
+                    record.IncludedSourceIds.ToHashSet(StringComparer.Ordinal).SetEquals(includedSourceIds));
         if (pending is null)
         {
             // A replay is recognized only for the exact committed checkpoint and decision.
@@ -691,7 +706,7 @@ public sealed partial class AcademicWorkflowOrchestrator
 
                 return new AcademicApprovalSubmissionResult
                 {
-                    Status = recorded.Decision == decision
+                    Status = SameDecision(recorded)
                         ? AcademicApprovalSubmissionStatus.AlreadyApplied
                         : AcademicApprovalSubmissionStatus.DecisionConflict,
                     Snapshot = working,
@@ -723,6 +738,16 @@ public sealed partial class AcademicWorkflowOrchestrator
             || pending.CheckpointRevision != checkpointRevision)
             return new AcademicApprovalSubmissionResult { Status = AcademicApprovalSubmissionStatus.CheckpointMismatch, Snapshot = working };
 
+        if (reviewsSources && screen is not null)
+        {
+            var error = includedSourceIds is null
+                ? "Select at least one eligible source before approving the library."
+                : screen.ApplySelection(working, includedSourceIds);
+            if (error is not null)
+                return new AcademicApprovalSubmissionResult { Status = AcademicApprovalSubmissionStatus.InvalidSelection,
+                    Snapshot = loaded, Detail = error };
+        }
+
         working.Approvals.Add(new AcademicApprovalRecord
         {
             ApprovalKey = pending.ApprovalKey,
@@ -730,6 +755,7 @@ public sealed partial class AcademicWorkflowOrchestrator
             CheckpointRevision = pending.CheckpointRevision,
             Decision = decision,
             Notes = notes,
+            IncludedSourceIds = includedSourceIds?.Order(StringComparer.Ordinal).ToArray(),
             DecidedByUserId = decidedByUserId,
             DecidedAtUtc = clock.GetUtcNow().UtcDateTime,
         });
@@ -769,7 +795,7 @@ public sealed partial class AcademicWorkflowOrchestrator
         if (committedDecision is not null)
             return new AcademicApprovalSubmissionResult
             {
-                Status = committedDecision.Kind == kind && committedDecision.Decision == decision
+                Status = committedDecision.Kind == kind && SameDecision(committedDecision)
                     ? AcademicApprovalSubmissionStatus.AlreadyApplied
                     : AcademicApprovalSubmissionStatus.DecisionConflict,
                 Snapshot = committed,
@@ -810,7 +836,11 @@ public sealed partial class AcademicWorkflowOrchestrator
             record.ApprovalFeedback = target == stage ? feedback : null;
 
             if (target == AcademicStage.Plan) snapshot.Plan = null;
-            if (target == AcademicStage.Discover) snapshot.Sources.Clear();
+            if (target == AcademicStage.Discover)
+            {
+                snapshot.Sources.Clear();
+                snapshot.DiscoveryPartial = false;
+            }
             if (target == AcademicStage.Screen) snapshot.Screening.Clear();
             if (target == AcademicStage.Extract) snapshot.Evidence.Clear();
             if (target == AcademicStage.Synthesize) snapshot.Themes.Clear();

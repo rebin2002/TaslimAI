@@ -506,6 +506,7 @@ public sealed record AcademicVerificationReport
 public sealed record AcademicStageOutput
 {
     public AcademicResearchPlan? Plan { get; init; }
+    public bool DiscoveryPartial { get; init; }
     public IReadOnlyList<AcademicSourceRecord>? Sources { get; init; }
     public IReadOnlyList<AcademicScreeningDecisionRecord>? Screening { get; init; }
     public IReadOnlyList<AcademicEvidenceItem>? Evidence { get; init; }

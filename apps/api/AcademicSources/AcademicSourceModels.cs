@@ -115,6 +115,8 @@ public sealed record AcademicSourceRecord
     public DateTime RetrievedAtUtc { get; init; } = DateTime.UtcNow;
 
     /// <summary>Search relevance in provider units when the provider ranked the result.</summary>
+    public bool FlaggedRetracted { get; init; }
+
     public double? RelevanceScore { get; init; }
 
     /// <summary>Sanitized, bounded JSON of provider-reported extras (open-access status, identifiers,
@@ -128,6 +130,9 @@ public sealed record AcademicSourceRecord
 /// <summary>A discovery request against scholarly catalogs.</summary>
 public sealed record AcademicDiscoveryQuery
 {
+    internal TimeSpan? TimeBudget { get; init; }
+    internal AcademicSearchAllowance? Allowance { get; init; }
+
     /// <summary>Free-text scholarly search term. Required when searching; may be null for identifier-only lookups.</summary>
     public string? SearchTerm { get; init; }
 

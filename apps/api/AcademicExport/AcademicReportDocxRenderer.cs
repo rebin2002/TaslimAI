@@ -162,11 +162,15 @@ public static class AcademicReportDocxRenderer
 
     public static string BibliographyLine(AcademicReportSourceRow source)
     {
-        var parts = new List<string> { $"[{source.CitationId}] {source.Title}" };
+        var citation = source.ScholarlyCitation;
+        var authors = string.IsNullOrWhiteSpace(citation?.AuthorLine) ? string.Empty : citation.AuthorLine + ". ";
+        var parts = new List<string> { $"[{source.CitationId}] {authors}{source.Title}" };
         var tail = new List<string>();
         if (!string.IsNullOrWhiteSpace(source.Publisher)) tail.Add(source.Publisher!);
         if (!string.IsNullOrWhiteSpace(source.PublishedYear)) tail.Add($"({source.PublishedYear})");
         if (tail.Count > 0) parts.Add(string.Join(' ', tail));
+        if (citation?.Doi is { } doi) parts.Add("DOI " + doi);
+        if (citation?.Isbn is { } isbn) parts.Add("ISBN " + isbn);
         if (!string.IsNullOrWhiteSpace(source.Url)) parts.Add(source.Url!);
         return string.Join(". ", parts);
     }

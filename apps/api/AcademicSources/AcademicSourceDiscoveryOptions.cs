@@ -13,6 +13,9 @@ namespace Taslim.Api.AcademicSources;
 /// </summary>
 public sealed class AcademicSourceDiscoveryOptions
 {
+    // Shared by the catalog clients using these configuration settings. Keys are allow-listed authorities.
+    internal System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> RetryAfterByAuthority { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     public const string SectionName = "AcademicSourceDiscovery";
 
     /// <summary>Master switch. Off by default: absence of configuration must not activate egress.</summary>

@@ -118,7 +118,8 @@ public sealed class AcademicProjectsService(
     public async Task<AcademicProjectServiceResult> CreateAsync(
         Guid workspaceId,
         AcademicProjectCreateInput input,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? createdByUserId = null)
     {
         var request = new AcademicWorkflowRequest
         {
@@ -167,6 +168,7 @@ public sealed class AcademicProjectsService(
         var snapshot = new AcademicWorkflowSnapshot
         {
             ProjectId = AcademicWorkflowOrchestrator.DeriveProjectId(workspaceId, request.RequestKey),
+            CreatedByUserId = createdByUserId,
             WorkspaceId = workspaceId,
             RequestKey = request.RequestKey,
             Request = request,
@@ -358,17 +360,19 @@ public sealed class AcademicProjectsService(
         AcademicApprovalDecision decision,
         string? notes,
         Guid userId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? includedSourceIds = null)
     {
         var snapshot = await LoadFencedAsync(workspaceId, projectId, cancellationToken);
         if (snapshot is null) return AcademicProjectServiceResult.NotFound();
 
         var submission = await engine.SubmitApprovalDecisionAsync(
-            projectId, kind, approvalKey, checkpointRevision, decision, notes, userId, cancellationToken);
+            projectId, kind, approvalKey, checkpointRevision, decision, notes, userId, cancellationToken, includedSourceIds);
         var resulting = submission.Snapshot ?? snapshot;
 
         return submission.Status switch
         {
+            AcademicApprovalSubmissionStatus.InvalidSelection => AcademicProjectServiceResult.Invalid(submission.Detail!),
             AcademicApprovalSubmissionStatus.NotFound => AcademicProjectServiceResult.NotFound(),
             AcademicApprovalSubmissionStatus.RevisionConflict => new AcademicProjectServiceResult
             {

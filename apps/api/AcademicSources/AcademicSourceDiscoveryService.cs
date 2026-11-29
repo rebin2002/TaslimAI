@@ -67,7 +67,8 @@ public sealed class AcademicSourceDiscoveryService(
         // tracked separately from the caller's token, because a caller who navigated away must still
         // see cancellation propagate as cancellation, not as a partial result.
         using var deadline = new CancellationTokenSource();
-        deadline.CancelAfter(TimeSpan.FromSeconds(options.DiscoveryBudgetSeconds));
+        var budget = TimeSpan.FromSeconds(options.DiscoveryBudgetSeconds);
+        deadline.CancelAfter(query.TimeBudget is { } remaining && remaining < budget ? remaining : budget);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         var participantToken = linked.Token;
         var deadlineReached = false;
@@ -96,14 +97,15 @@ public sealed class AcademicSourceDiscoveryService(
 
         if (normalized.SearchTerm is not null)
         {
-            foreach (var provider in workSearchProviders.Where(provider => provider.IsConfigured))
+            var searched = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var provider in workSearchProviders.Where(provider => provider.IsConfigured && searched.Add(provider.ProviderKey)))
             {
                 if (BudgetGone(provider.ProviderKey)) continue;
                 var batch = await RunAsync(provider.ProviderKey, () => provider.SearchWorksAsync(normalized, participantToken), cancellationToken);
                 records.AddRange(batch.sources);
                 outcomes.Add(batch.outcome);
             }
-            foreach (var provider in bookCatalogProviders.Where(provider => provider.IsConfigured))
+            foreach (var provider in bookCatalogProviders.Where(provider => provider.IsConfigured && searched.Add(provider.ProviderKey)))
             {
                 if (BudgetGone(provider.ProviderKey)) continue;
                 var batch = await RunAsync(provider.ProviderKey, () => provider.SearchBooksAsync(normalized, participantToken), cancellationToken);
@@ -212,6 +214,17 @@ public sealed class AcademicSourceDiscoveryService(
             var sources = await action();
             var status = sources.Count == 0 ? AcademicProviderOutcomeStatus.Empty : AcademicProviderOutcomeStatus.Ok;
             return (sources, new AcademicProviderOutcome { ProviderKey = providerKey, Status = status, SourceCount = sources.Count });
+        }
+        catch (AcademicPartialSearchException partial)
+        {
+            callerToken.ThrowIfCancellationRequested();
+            var category = partial.InnerException is AcademicSourceException failure
+                ? CategoryOf(failure) : AcademicSourceFailureCategories.Timeout;
+            return (partial.Records, new AcademicProviderOutcome
+            {
+                ProviderKey = providerKey, Status = AcademicProviderOutcomeStatus.Partial, SourceCount = partial.Records.Count,
+                FailureCategory = category, Truncated = true,
+            });
         }
         catch (AcademicSourceException exception)
         {

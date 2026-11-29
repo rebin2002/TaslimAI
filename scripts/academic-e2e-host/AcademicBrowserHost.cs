@@ -1,0 +1,57 @@
+using System.Net;
+using System.Text;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Http;
+using Taslim.Api.AcademicSources;
+
+[assembly: HostingStartup(typeof(AcademicBrowserHost.CatalogStartup))]
+namespace AcademicBrowserHost;
+
+// Only the browser-test executable references these fixtures. The release Web/API
+// images never reference this project or carry a runtime switch for fake catalogs.
+internal static class TestHost
+{
+    public static async Task Main(string[] args)
+    {
+        var api = typeof(global::Program).Assembly;
+        Environment.SetEnvironmentVariable("ASPNETCORE_APPLICATIONNAME", api.GetName().Name);
+        Environment.SetEnvironmentVariable("ASPNETCORE_HOSTINGSTARTUPASSEMBLIES", typeof(TestHost).Assembly.GetName().Name);
+        var result = api.EntryPoint!.Invoke(null, new object[] { args });
+        if (result is Task started) await started;
+    }
+}
+
+public sealed class CatalogStartup : IHostingStartup
+{
+    public void Configure(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+    {
+        foreach (var name in new[] { nameof(OpenAlexWorksAdapter), nameof(OpenLibraryBooksAdapter) })
+        {
+            services.PostConfigure<HttpClientFactoryOptions>(name, options =>
+                options.HttpMessageHandlerBuilderActions.Add(handler => handler.PrimaryHandler = new CatalogTransport()));
+        }
+    });
+}
+
+internal sealed class CatalogTransport : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var json = (request.RequestUri?.Host, request.RequestUri?.AbsolutePath) switch
+        {
+            ("api.openalex.org", "/works") => """
+                {"results":[{"id":"https://openalex.org/W1000000000","doi":"10.5555/academy-e2e-journal","title":"Access to medicines in the study region","publication_year":2020,"type":"article","language":"en","authorships":[{"author":{"display_name":"Example Author"}}],"primary_location":{"landing_page_url":"https://doi.org/10.5555/academy-e2e-journal","source":{"display_name":"Synthetic Policy Journal"}},"abstract_inverted_index":{"Medicine":[0],"availability":[1],"varied":[2],"across":[3],"the":[4],"surveyed":[5],"clinics.":[6]}}]}
+                """,
+            ("openlibrary.org", "/search.json") => """
+                {"docs":[{"key":"/works/OL1000000W","title":"A catalogue guide to medicine access","author_name":["Example Editor"],"first_publish_year":2018,"publisher":["Example Press"],"isbn":["9780306406157"],"language":["eng"]}]}
+                """,
+            _ => throw new InvalidOperationException("Unexpected E2E catalog route.")
+        };
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        });
+    }
+}
