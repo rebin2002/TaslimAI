@@ -53,6 +53,29 @@ public sealed class MusicReferenceEligibilityApiTests : IClassFixture<Generation
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("invalid")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    public async Task Malformed_authenticated_subject_is_denied_before_any_workspace_or_asset_lookup(string? subject)
+    {
+        var identity = new System.Security.Claims.ClaimsIdentity("synthetic");
+        if (subject is not null)
+            identity.AddClaim(new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, subject));
+        var controller = new Taslim.Api.Controllers.MusicReferenceEligibilityController(null!, null!)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(identity)
+                }
+            }
+        };
+        Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedResult>(
+            await controller.Evaluate(Guid.NewGuid(), null, null, null, CancellationToken.None));
+    }
+
     [Fact]
     public async Task Authorized_audio_reference_reports_verified_facts_and_stays_blocked_on_rights_and_provider()
     {
@@ -361,6 +384,7 @@ public sealed class MusicReferenceEligibilityApiTests : IClassFixture<Generation
 
         var response = await client.GetAsync(path);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore == true);
         return await response.Content.ReadFromJsonAsync<JsonElement>();
     }
 

@@ -634,6 +634,29 @@ public sealed class MusicReferenceAssetAuthorizationPersistenceTests
         Assert.Equal("ASSET_FILE_UNAVAILABLE", download.Code);
     }
 
+    [Theory]
+    [InlineData("missing-bytes")]
+    [InlineData("not-ready")]
+    [InlineData("expired")]
+    [InlineData("deletion-recorded")]
+    public async Task Unreadable_backing_file_never_discloses_privately_recorded_lifecycle(string state)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var file = fixture.MakeFile(MemberId);
+        switch (state)
+        {
+            case "missing-bytes": file.SizeBytes = 0; break;
+            case "not-ready": file.Status = StoredFileStatus.Deleted; break;
+            case "expired": file.RetainUntil = DateTime.UtcNow.AddDays(-1); break;
+            case "deletion-recorded": file.DeletedAt = DateTime.UtcNow.AddDays(-1); break;
+        }
+        var asset = await fixture.AddOwnerAssetAsync(file);
+        var outcome = await fixture.Authorizer.AuthorizeAsync(fixture.OwnerId, fixture.WorkspaceId, [Audio(asset.Id)]);
+        Assert.False(outcome.AllAuthorized);
+        Assert.Empty(outcome.Assets);
+        Assert.Equal(MusicReferenceAssetAuthorizationCodes.FileNotReadable, Assert.Single(outcome.Denials).Code);
+    }
+
     [Fact]
     public async Task Creator_asset_backed_by_another_members_conversation_file_denies_too()
     {

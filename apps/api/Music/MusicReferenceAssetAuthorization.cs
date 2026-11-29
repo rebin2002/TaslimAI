@@ -140,7 +140,7 @@ public interface IMusicReferenceAssetAuthorizer
 /// visibility expression and workspace-membership check the asset library and every other studio
 /// already use — so this slice cannot invent a weaker rule, and it reads no bytes and calls no
 /// provider. Everything beyond the lookup (workspace fence, lifecycle state, storage lineage,
-/// recorded media kind) is then verified against the server's own rows. The last file-level gate
+/// recorded media kind) is then verified against the server's own rows. The file-level access gate
 /// re-applies <c>AssetService.CanReadStoredFile</c> — the exact predicate
 /// <c>AssetService.GetDownloadAsync</c> enforces with ASSET_FILE_UNAVAILABLE — so this path can
 /// never mark a reference verified while the server's own download rule refuses that file to the
@@ -227,7 +227,40 @@ public sealed class MusicReferenceAssetAuthorizer(IAssetService assets) : IMusic
             }
 
             var file = asset.StoredFile;
-            if (file is null || file.Status != StoredFileStatus.Ready || file.SizeBytes <= 0)
+            if (file is null)
+            {
+                denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileUnavailable,
+                    "A reference asset file is not ready for use."));
+                continue;
+            }
+
+            if (file.WorkspaceId != asset.WorkspaceId)
+            {
+                denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileLineageMismatch,
+                    "A reference asset's file does not belong to the asset's workspace."));
+                continue;
+            }
+
+            // Fail-closed readability parity (independent review of head 6aaf29c1, 2026-11-24).
+            // IAssetService.GetAsync routes visibility through AssetVisibility.ForWorkspaceMember,
+            // whose second clause admits an asset's own creator regardless of the backing file's
+            // user/project linkage, while AssetService.GetDownloadAsync additionally requires
+            // CanReadStoredFile: the file owned by the requester, or project-shared inside this
+            // workspace and not bound to a conversation. Without this gate the two server rules
+            // could contradict each other - "all authorized" here, ASSET_FILE_UNAVAILABLE there.
+            // No deployed creation path is known to produce such a row (GeneratedAssetPublisher
+            // binds a job's asset to a file the job itself stored), so this denies an integrity
+            // contradiction, not an observed leak, and it reuses the single download predicate
+            // instead of restating it, so the rules cannot drift apart.
+            if (!AssetService.CanReadStoredFile(file, userId, asset.WorkspaceId))
+            {
+                denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileNotReadable,
+                    "A reference asset's file is not readable by the requesting account."));
+                continue;
+            }
+
+            // File lifecycle is private metadata: only return lifecycle-specific reasons after file access.
+            if (file.Status != StoredFileStatus.Ready || file.SizeBytes <= 0)
             {
                 denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileUnavailable,
                     "A reference asset file is not ready for use."));
@@ -261,31 +294,6 @@ public sealed class MusicReferenceAssetAuthorizer(IAssetService assets) : IMusic
             {
                 denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileRetentionExpired,
                     "A reference asset file is past its recorded retention window."));
-                continue;
-            }
-
-            if (file.WorkspaceId != asset.WorkspaceId)
-            {
-                denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileLineageMismatch,
-                    "A reference asset's file does not belong to the asset's workspace."));
-                continue;
-            }
-
-            // Fail-closed readability parity (independent review of head 6aaf29c1, 2026-11-24).
-            // IAssetService.GetAsync routes visibility through AssetVisibility.ForWorkspaceMember,
-            // whose second clause admits an asset's own creator regardless of the backing file's
-            // user/project linkage, while AssetService.GetDownloadAsync additionally requires
-            // CanReadStoredFile: the file owned by the requester, or project-shared inside this
-            // workspace and not bound to a conversation. Without this gate the two server rules
-            // could contradict each other - "all authorized" here, ASSET_FILE_UNAVAILABLE there.
-            // No deployed creation path is known to produce such a row (GeneratedAssetPublisher
-            // binds a job's asset to a file the job itself stored), so this denies an integrity
-            // contradiction, not an observed leak, and it reuses the single download predicate
-            // instead of restating it, so the rules cannot drift apart.
-            if (!AssetService.CanReadStoredFile(file, userId, asset.WorkspaceId))
-            {
-                denials.Add(Deny(MusicReferenceAssetAuthorizationCodes.FileNotReadable,
-                    "A reference asset's file is not readable by the requesting account."));
                 continue;
             }
 
