@@ -86,7 +86,8 @@ public sealed class GenerationBudgetService(
     IOptions<GenerationBudgetOptions> options,
     ILogger<GenerationBudgetService> logger,
     IMusicOwnerMarginService? musicOwnerMargin = null,
-    IEnumerable<IMusicGenerationProvider>? musicProviders = null) : IGenerationBudgetService
+    IEnumerable<IMusicGenerationProvider>? musicProviders = null,
+    IOptions<MusicGenerationOptions>? musicOptions = null) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
 
@@ -94,9 +95,10 @@ public sealed class GenerationBudgetService(
     {
         if (string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
         {
-            var selectedProvider = !string.IsNullOrWhiteSpace(provider) ? provider : job.Provider;
-            // Use the same first provider selection as the Music handler. Unknown registrations
-            // are treated as billable, including missing providers and future paid adapters.
+            // The worker may pass the placeholder "selected" when the job has no provider yet.
+            // Classify the same configured provider the Music handler will actually invoke.
+            // Missing configuration and unknown registrations are treated as billable.
+            var selectedProvider = musicOptions?.Value.ProviderKey;
             var selected = musicProviders?.FirstOrDefault(item =>
                 string.Equals(item.Key, selectedProvider, StringComparison.OrdinalIgnoreCase));
             if (selected is not INonBillableMusicGenerationProvider)

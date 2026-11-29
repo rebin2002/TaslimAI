@@ -247,15 +247,22 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
 
             // Unknown future adapters must be guarded even before they are registered as known
             // billable vendors. Reject before an attempt is persisted or a provider can be called.
-            var unknownProviderFailure = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(
+            var futureProvider = new FuturePaidMusicProvider();
+            var futureBudget = new GenerationBudgetService(
+                db,
+                Options.Create(new GenerationBudgetOptions()),
+                NullLogger<GenerationBudgetService>.Instance,
+                scope.ServiceProvider.GetRequiredService<IMusicOwnerMarginService>(),
+                [futureProvider],
+                Options.Create(new MusicGenerationOptions { Enabled = true, ProviderKey = futureProvider.Key }));
+            var unknownProviderFailure = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => futureBudget.BeginAttemptAsync(
                 job,
-                "future-provider",
+                "selected",
                 "owner-margin-test-model",
                 new GenerationCostEstimate(true, 0.05m, UsageCurrencies.Usd, "test", DateTime.UtcNow, "test", [])));
             Assert.Equal("MUSIC_MARGIN_REVENUE_UNPROVEN", unknownProviderFailure.Code);
             Assert.False(await db.GenerationProviderAttempts.AnyAsync(item => item.GenerationJobId == job.Id));
 
-            var futureProvider = new FuturePaidMusicProvider();
             var futureHandler = new MusicGenerationJobHandler(
                 [futureProvider],
                 Options.Create(new MusicGenerationOptions { Enabled = true, ProviderKey = futureProvider.Key }),
