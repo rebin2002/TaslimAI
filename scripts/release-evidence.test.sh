@@ -145,7 +145,7 @@ assert manifest["productionSafetyDefaults"]["openAiEnabled"] is False
 assert manifest["productionSafetyDefaults"]["persistentStorageProvider"] == "S3Compatible"
 assert manifest["secretHygiene"] == {
     "status": "passed",
-    "policy": "high-confidence credential pattern scan of committed HEAD content",
+    "policy": "high-confidence credential pattern scan of committed HEAD content and filenames, including NUL-padded UTF-16/32 content",
 }
 for key in ("source", "buildInputs", "migrations", "baseImages", "productionSafetyDefaults", "secretHygiene"):
     assert manifest[key] == second[key], key

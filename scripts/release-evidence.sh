@@ -303,7 +303,7 @@ manifest = {
     "productionSafetyDefaults": safety_defaults,
     "secretHygiene": {
         "status": "passed",
-        "policy": "high-confidence credential pattern scan of committed HEAD content",
+        "policy": "high-confidence credential pattern scan of committed HEAD content and filenames, including NUL-padded UTF-16/32 content",
     },
 }
 
