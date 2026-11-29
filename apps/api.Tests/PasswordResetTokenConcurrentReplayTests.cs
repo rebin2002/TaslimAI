@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -6,6 +7,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -20,27 +22,12 @@ namespace Taslim.Api.Tests;
 /// <summary>
 /// Independent security evidence for draft #1121 release gate 2 ("reset token ... single-use").
 ///
-/// Every existing reset-token rejection test on this branch is strictly sequential, so the second
-/// request only ever observes state the first request already committed:
-/// - <c>PasswordResetTokenReusedBoundaryTests</c>: redeem, then replay.
-/// - <c>PasswordRecoveryTests.Reset_requires_csrf_rejects_invalid_tokens_and_consumes_valid_token_once_without_signing_in</c>:
-///   redeem, then replay.
-/// - <c>PasswordRecoveryTests.Reset_with_valid_identity_token_and_wrong_csrf_preserves_token_and_account_state</c>:
-///   CSRF reject, redeem, then replay.
-/// - <c>PasswordRecoveryEmailDeliveryEndToEndTests</c>: supersession and expiry by sequential redemption.
-/// Concurrency lanes exist for <c>/password/forgot</c>
-/// (<c>PasswordRecoveryRateLimitHttpAcceptanceTests.Forgot_concurrency_limit_is_two_and_rejects_without_queueing</c>)
-/// and for the delivery worker, but no test redeems one token twice SIMULTANEOUSLY - the state a
-/// double-submitted or stolen link actually produces, where two requests validate the same pre-reset
-/// security stamp before either one persists.
-///
-/// This lane pins that one replay invariant and nothing else. The double-spend window is forced with a
-/// test-only rendezvous inside the password-hashing step, which Identity reaches only after the reset
-/// token check has already passed, so the interleaving is reproduced on every run instead of being
-/// left to thread timing; the lane fails closed if the overlap was not actually reached. Synthetic
-/// account, ephemeral throwaway SQLite file, in-process transport, delivery worker removed: no email,
-/// no SMTP, no provider call, no migration, no secret, and no change to production auth code, schema
-/// or configuration.
+/// Two separate SQLite connections arrive at the credential transaction with the same
+/// pre-reset account state. SQLite serializes writers, so requiring both hash operations to
+/// run concurrently would deadlock until the test times out. Synchronize before acquiring
+/// the write transaction; the real controller and Identity decide which request succeeds.
+/// The PostgreSQL companion retains its independent post-validation overlap assertion.
+/// Uses only a synthetic account, in-process transport and an ephemeral database.
 /// </summary>
 public sealed class PasswordResetTokenConcurrentReplayTests
 {
@@ -87,7 +74,7 @@ public sealed class PasswordResetTokenConcurrentReplayTests
         var stampBeforeReset = await ReadSecurityStampAsync(factory, userId);
         Assert.False(string.IsNullOrWhiteSpace(stampBeforeReset));
 
-        factory.Hasher.ArmDoubleSpend(userId, alphaPassword, bravoPassword);
+        factory.Transactions.Arm(userId);
         using var alphaClient = factory.CreateClient();
         using var bravoClient = factory.CreateClient();
         HttpResponseMessage alpha;
@@ -101,24 +88,18 @@ public sealed class PasswordResetTokenConcurrentReplayTests
         }
         finally
         {
-            factory.Hasher.Disarm();
+            factory.Transactions.Disarm();
         }
 
         using (alpha)
         using (bravo)
         {
-            // Non-vacuity, by construction rather than by timing: Identity hashes the replacement
-            // password only after the reset token check passed, so two submissions that both carry the
-            // identical pre-reset security stamp were simultaneously inside the redemption window. Two
-            // independent signals refuse a green if that did not happen: a rendezvous that the partner
-            // never reached, and a second arrival reading a stamp the first submission already rotated.
-            Assert.False(
-                factory.Hasher.RendezvousTimedOut,
-                "The two reset submissions never met inside Identity; the double-spend window was not exercised.");
-            Assert.Equal(
-                2,
-                factory.Hasher.ObservedStamps.Count);
-            Assert.All(factory.Hasher.ObservedStamps, observed => Assert.Equal(stampBeforeReset, observed));
+            // Distinct connections reached the transaction boundary with the same tracked
+            // account and stamp before either writer could commit. Check this in addition
+            // to the HTTP responses so two sequential requests cannot make this test pass.
+            var arrivals = factory.Transactions.ObservedStamps;
+            Assert.Equal(2, arrivals.Count);
+            Assert.All(arrivals, observed => Assert.Equal(stampBeforeReset, observed));
 
             var statuses = new[] { alpha.StatusCode, bravo.StatusCode };
             Assert.Equal(1, statuses.Count(status => status == HttpStatusCode.OK));
@@ -235,11 +216,9 @@ public sealed class PasswordResetTokenConcurrentReplayTests
 
         private readonly string connectionString;
         private readonly RecordingEmailTransport sender = new();
-        private readonly DoubleSpendPasswordHasher hasher = new();
+        public ResetTransactionGate Transactions { get; } = new();
 
         public RecordingEmailTransport Sender => sender;
-
-        public DoubleSpendPasswordHasher Hasher => hasher;
 
         public ConcurrentReplayApiFactory()
         {
@@ -273,19 +252,9 @@ public sealed class PasswordResetTokenConcurrentReplayTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<DbContextOptions<TaslimDbContext>>();
-                services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connectionString));
+                services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connectionString).AddInterceptors(Transactions));
                 services.RemoveAll<IEmailSender>();
                 services.AddSingleton<IEmailSender>(sender);
-                services.AddSingleton(hasher);
-
-                // Decorate, never replace behaviour: the inner hasher is the application's own
-                // PasswordHasher<TUser> built from the application's own registered options, so hash
-                // format, iteration parameters and verification results are unchanged. The wrapper only
-                // synchronizes and records while armed, and is a pure delegation otherwise.
-                services.RemoveAll<IPasswordHasher<ApplicationUser>>();
-                services.AddSingleton<IPasswordHasher<ApplicationUser>>(provider => hasher.WithInner(
-                    ActivatorUtilities.CreateInstance<PasswordHasher<ApplicationUser>>(provider)));
-
                 var worker = services.SingleOrDefault(descriptor =>
                     descriptor.ServiceType == typeof(IHostedService)
                     && descriptor.ImplementationType == typeof(PasswordResetEmailWorker));
@@ -300,136 +269,56 @@ public sealed class PasswordResetTokenConcurrentReplayTests
         }
     }
 
-    /// <summary>
-    /// Pass-through <see cref="IPasswordHasher{TUser}"/>. While armed for one synthetic account it makes
-    /// the two reset submissions meet at the point Identity reaches only after a successful reset-token
-    /// check, records the security stamp each was working from, and releases them together so both
-    /// persist against the same pre-reset state.
-    /// </summary>
-    private sealed class DoubleSpendPasswordHasher : IPasswordHasher<ApplicationUser>
+    private sealed class ResetTransactionGate : DbTransactionInterceptor
     {
-        private readonly object syncRoot = new();
-        private IPasswordHasher<ApplicationUser>? inner;
-        private Guid armedUserId;
-        private string? firstPassword;
-        private string? secondPassword;
-        private int arrivals;
-        private TaskCompletionSource<bool>? released;
-        private List<string?>? observedStamps;
-        private bool rendezvousTimedOut;
+        private readonly object sync = new();
+        private readonly Dictionary<Guid, string?> observed = new();
+        private readonly TaskCompletionSource<bool> bothArrived =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Guid? account;
 
         public IReadOnlyList<string?> ObservedStamps
         {
-            get
-            {
-                lock (syncRoot)
-                {
-                    return observedStamps ?? (IReadOnlyList<string?>)Array.Empty<string?>();
-                }
-            }
+            get { lock (sync) return observed.Values.ToArray(); }
         }
 
-        public bool RendezvousTimedOut
+        public void Arm(Guid accountId)
         {
-            get
-            {
-                lock (syncRoot)
-                {
-                    return rendezvousTimedOut;
-                }
-            }
-        }
-
-        public DoubleSpendPasswordHasher WithInner(IPasswordHasher<ApplicationUser> inner)
-        {
-            lock (syncRoot)
-            {
-                this.inner = inner;
-            }
-
-            return this;
-        }
-
-        public void ArmDoubleSpend(Guid userId, string firstPassword, string secondPassword)
-        {
-            lock (syncRoot)
-            {
-                arrivals = 0;
-                observedStamps = new List<string?>();
-                rendezvousTimedOut = false;
-                released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                armedUserId = userId;
-                this.firstPassword = firstPassword;
-                this.secondPassword = secondPassword;
-            }
+            lock (sync) account = accountId;
         }
 
         public void Disarm()
         {
-            lock (syncRoot)
+            lock (sync)
             {
-                armedUserId = Guid.Empty;
-                firstPassword = null;
-                secondPassword = null;
-                released?.TrySetResult(true);
+                account = null;
+                bothArrived.TrySetResult(true);
             }
         }
 
-        public string HashPassword(ApplicationUser user, string password)
+        public override async ValueTask<InterceptionResult<DbTransaction>> TransactionStartingAsync(
+            DbConnection connection,
+            TransactionStartingEventData eventData,
+            InterceptionResult<DbTransaction> result,
+            CancellationToken cancellationToken = default)
         {
-            bool race;
-            lock (syncRoot)
+            lock (sync)
             {
-                race = inner is not null
-                    && armedUserId != Guid.Empty
-                    && user.Id == armedUserId
-                    && (string.Equals(firstPassword, password, StringComparison.Ordinal)
-                        || string.Equals(secondPassword, password, StringComparison.Ordinal));
+                if (account is not Guid accountId || observed.Count == 2 || eventData.Context is null)
+                    return result;
+
+                var user = eventData.Context.ChangeTracker.Entries<ApplicationUser>()
+                    .SingleOrDefault(entry => entry.Entity.Id == accountId)?.Entity;
+                if (user is null) return result;
+
+                if (!observed.TryAdd(eventData.ConnectionId, user.SecurityStamp))
+                    throw new InvalidOperationException("Expected two independent SQLite connections.");
+                if (observed.Count == 2) bothArrived.TrySetResult(true);
             }
 
-            if (!race)
-            {
-                return RequireInner().HashPassword(user, password);
-            }
-
-            Task rendezvous;
-            lock (syncRoot)
-            {
-                observedStamps!.Add(user.SecurityStamp);
-                arrivals++;
-                if (arrivals == 2)
-                {
-                    released!.TrySetResult(true);
-                }
-
-                rendezvous = released!.Task;
-            }
-
-            // Both submissions now hold the identical pre-reset stamp; releasing them together is what
-            // turns this into a genuine double-spend rather than an accidental sequential replay.
-            var met = rendezvous.Wait(RendezvousTimeout);
-            if (!met)
-            {
-                lock (syncRoot)
-                {
-                    rendezvousTimedOut = true;
-                }
-            }
-
-            return RequireInner().HashPassword(user, password);
+            await bothArrived.Task.WaitAsync(RendezvousTimeout, cancellationToken);
+            return result;
         }
-
-        public PasswordVerificationResult VerifyHashedPassword(
-            ApplicationUser user,
-            string hashedPassword,
-            string password)
-        {
-            return RequireInner().VerifyHashedPassword(user, hashedPassword, password);
-        }
-
-        private IPasswordHasher<ApplicationUser> RequireInner() =>
-            inner ?? throw new InvalidOperationException(
-                "The observing hasher is not attached to the application password hasher.");
     }
 
     private sealed class RecordingEmailTransport : IEmailSender
