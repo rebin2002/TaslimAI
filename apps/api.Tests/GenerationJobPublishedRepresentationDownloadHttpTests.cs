@@ -206,6 +206,72 @@ public sealed class GenerationJobPublishedRepresentationDownloadHttpTests : ICla
         Assert.NotEqual(HttpStatusCode.Conflict, readyRoute.StatusCode);
     }
 
+    [Theory]
+    [InlineData(AssetTypes.Document, GenerationJobTypes.DocumentGenerate)]
+    [InlineData(AssetTypes.Presentation, GenerationJobTypes.PresentationGenerate)]
+    public async Task Pruning_a_previously_downloadable_export_withdraws_only_that_export(
+        string assetType, string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Studio retention");
+        var export = assetType == AssetTypes.Presentation ? ReadyPptx : ReadyDocx;
+        var seeded = await SeedPublication(client, auth, "post-publication", [ReadyPdf, export],
+            assetType: assetType, jobType: jobType);
+        using var snapshot = JsonDocument.Parse(seeded.StoredResultJson);
+        var representations = snapshot.RootElement.GetProperty("representations");
+        Assert.Equal(2, representations.GetArrayLength());
+        foreach (var entry in representations.EnumerateArray())
+            Assert.Equal(["contentType", "fileName", "id", "type"],
+                entry.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal).ToArray());
+
+        var siblingId = seeded.RepresentationIds[0];
+        var exportId = seeded.RepresentationIds[1];
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var storage = Assert.IsType<LocalFileStorageService>(scope.ServiceProvider.GetRequiredService<IFileStorageService>());
+        var files = await db.AssetRepresentations.Include(row => row.StoredFile).Where(row => row.AssetId == seeded.AssetId)
+            .ToDictionaryAsync(row => row.Id, row => row.StoredFile!);
+        var bytes = new byte[4096];
+        bytes[0] = 42;
+        try
+        {
+            foreach (var file in files.Values)
+            {
+                using var content = new MemoryStream(bytes);
+                await storage.StoreAsync(file.StorageKey, content);
+            }
+
+            var (_, before, _) = await ReadJob(client, seeded.JobId);
+            Assert.True(CanDownload(before, exportId));
+            Assert.True(CanDownload(before, siblingId));
+            var route = $"/api/assets/{seeded.AssetId}/representations";
+            using var initial = await client.GetAsync($"{route}/{exportId}/download");
+            Assert.Equal(HttpStatusCode.OK, initial.StatusCode);
+            Assert.Equal(bytes, await initial.Content.ReadAsByteArrayAsync());
+
+            files[exportId].Status = StoredFileStatus.Deleted;
+            files[exportId].DeletedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+
+            var (_, after, _) = await ReadJob(client, seeded.JobId);
+            Assert.False(CanDownload(after, exportId));
+            Assert.True(CanDownload(after, siblingId));
+            using var pruned = await client.GetAsync($"{route}/{exportId}/download");
+            Assert.Equal(HttpStatusCode.Conflict, pruned.StatusCode);
+            Assert.Contains("ASSET_FILE_UNAVAILABLE", await pruned.Content.ReadAsStringAsync());
+            using var sibling = await client.GetAsync($"{route}/{siblingId}/download");
+            Assert.Equal(HttpStatusCode.OK, sibling.StatusCode);
+            Assert.Equal(bytes, await sibling.Content.ReadAsByteArrayAsync());
+            Assert.Equal(seeded.StoredResultJson, await ReadStoredSnapshot(seeded.JobId));
+            Assert.Equal(seeded.StoredResultJson, after.GetProperty("resultJson").GetString());
+        }
+        finally
+        {
+            foreach (var file in files.Values)
+                await storage.DeleteAsync(file.StorageKey);
+        }
+    }
+
     [Fact]
     public async Task Http_Read_Leaves_The_Persisted_Snapshot_Byte_For_Byte_Identical()
     {
@@ -511,7 +577,8 @@ public sealed class GenerationJobPublishedRepresentationDownloadHttpTests : ICla
         string name,
         RenditionPlan[] plans,
         bool advertise = true,
-        string assetType = AssetTypes.Document)
+        string assetType = AssetTypes.Document,
+        string jobType = GenerationJobTypes.DocumentGenerate)
     {
         var now = DateTime.UtcNow;
         var jobId = Guid.NewGuid();
@@ -623,7 +690,7 @@ public sealed class GenerationJobPublishedRepresentationDownloadHttpTests : ICla
         var baseResultJson = JsonSerializer.Serialize(new
         {
             title = $"Issue 1049 HTTP fixture {name}",
-            jobType = GenerationJobTypes.DocumentGenerate,
+            jobType,
         });
 
         // Bake through the production builder rather than hand-writing the shape, so the snapshot
@@ -641,7 +708,7 @@ public sealed class GenerationJobPublishedRepresentationDownloadHttpTests : ICla
             Id = jobId,
             WorkspaceId = workspaceId,
             CreatedByUserId = userId,
-            JobType = GenerationJobTypes.DocumentGenerate,
+            JobType = jobType,
             Status = GenerationJobStatus.Succeeded,
             Title = $"Issue 1049 HTTP fixture {name}",
             ProgressPercent = 100,
