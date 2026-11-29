@@ -58,7 +58,7 @@ const COPY: Record<AcademicExportCopyLocale, Record<AcademicExportCopyKey, strin
   en: {
     panelTitle: "Export a saved report with a template design",
     panelIntro:
-      "Pick one of the saved research reports below, choose any of the {count} layout designs, and download the same report text as DOCX or PDF. The content is not rewritten and no new research is started.",
+      "Pick one of the saved research reports below, choose any of the {count} layout designs, and download the same report text as DOCX or PDF. The content is not rewritten and no new research is started. Exporting or changing the design is free.",
     reportLabel: "Saved report",
     reportPlaceholder: "Select a saved research report",
     reportsLoading: "Loading your saved reports…",
@@ -112,7 +112,7 @@ const COPY: Record<AcademicExportCopyLocale, Record<AcademicExportCopyKey, strin
   ckb: {
     panelTitle: "هەناردەکردنی ڕاپۆرتی پاشەکەوتکراو بە دیزاینی داڕشتەوە",
     panelIntro:
-      "یەکێک لە ڕاپۆرتە توێژینەوە پاشەکەوتکراوەکان هەڵبژێرە، دیزاینی ڕازاندنەوەت لە نێو {count} داڕشتەدا هەڵبژێرە، و ڕاپۆرتەکە بە هەمان دەق وەکوو DOCX یان PDF دابەزێنە. دەق نوێنابێتەوە و توێژینەوەی نوێ دەست پێناکات.",
+      "یەکێک لە ڕاپۆرتە توێژینەوە پاشەکەوتکراوەکان هەڵبژێرە، دیزاینی ڕازاندنەوەت لە نێو {count} داڕشتەدا هەڵبژێرە، و ڕاپۆرتەکە بە هەمان دەق وەکوو DOCX یان PDF دابەزێنە. دەق نوێنابێتەوە و توێژینەوەی نوێ دەست پێناکات. هەناردەکردن یان گۆڕینی دیزاین بەخۆڕاییە.",
     reportLabel: "ڕاپۆرتی پاشەکەوتکراو",
     reportPlaceholder: "ڕاپۆرتی توێژینەوەی پاشەکەوتکراو هەڵبژێرە",
     reportsLoading: "بارکردنی ڕاپۆرتە پاشەکەوتکراوەکان…",
@@ -162,7 +162,7 @@ const COPY: Record<AcademicExportCopyLocale, Record<AcademicExportCopyKey, strin
   ar: {
     panelTitle: "تصدير تقرير محفوظ بتصميم قالب",
     panelIntro:
-      "اختر أحد تقارير البحث المحفوظة أدناه، ثم اختر واحدًا من {count} تصميمًا للصفحة، وحمّل نص التقرير نفسه بصيغة DOCX أو PDF. لا يُعاد كتابة المحتوى ولا يبدأ بحثٌ جديد.",
+      "اختر أحد تقارير البحث المحفوظة أدناه، ثم اختر واحدًا من {count} تصميمًا للصفحة، وحمّل نص التقرير نفسه بصيغة DOCX أو PDF. لا يُعاد كتابة المحتوى ولا يبدأ بحثٌ جديد. التصدير وتغيير التصميم مجانيان.",
     reportLabel: "التقرير المحفوظ",
     reportPlaceholder: "اختر تقرير بحث محفوظًا",
     reportsLoading: "جارٍ تحميل تقاريرك المحفوظة…",
