@@ -10,16 +10,18 @@ namespace Taslim.Api.Tests;
 public sealed class MusicReferenceVideoAudioExtractionTests
 {
     private const int MaxInputBytes = 1024 * 1024;      // 1 MiB
-    private const int MaxOutputBytes = 64 * 1024;       // 64 KiB
-    private const double MaxDurationSeconds = 600;
+    private const int MaxOutputBytes = 2 * 1024 * 1024; // 2 MiB
+    private const double MaxDurationSeconds = 60;
 
-    private static MusicReferenceVideoAudioExtractionOptions TestOptions() => new()
+    private static MusicReferenceVideoAudioExtractionOptions TestOptions(int stagingTimeoutSeconds = 30) => new()
     {
         MaxInputBytes = MaxInputBytes,
         MaxOutputBytes = MaxOutputBytes,
         MinDurationSeconds = 0.5,
         MaxDurationSeconds = MaxDurationSeconds,
         ProcessTimeoutSeconds = 5,
+        StagingTimeoutSeconds = stagingTimeoutSeconds,
+        AudioBitrateKbps = 128,
     };
 
     private static byte[] Mp4LikeVideoBytes(int length = 4096)
@@ -88,7 +90,8 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         Assert.Equal("audio.mp3", Path.GetFileName(plan.OutputFilePath));
         Assert.StartsWith("taslim-ref-", Path.GetFileName(Path.GetDirectoryName(plan.InputFilePath)!));
         var inputArgs = plan.ArgumentList.TakeWhile(arg => arg != "-i").ToArray();
-        Assert.Contains("-protocol_whitelist file -f mov -enable_drefs 0 -use_absolute_path 0", string.Join(" ", inputArgs));
+        Assert.Contains("-protocol_whitelist file,pipe -f mov -enable_drefs 0 -use_absolute_path 0", string.Join(" ", inputArgs));
+        Assert.Equal("pipe:1", plan.ArgumentList[^1]);
 
         // The private workspace (staged source + output) is fully removed on success too.
         Assert.False(File.Exists(plan.InputFilePath));
@@ -170,8 +173,9 @@ public sealed class MusicReferenceVideoAudioExtractionTests
             ProbeResult = new MusicReferenceVideoProbeResult("mp4", 30, 1),
         };
         var extractor = new MusicReferenceVideoAudioExtractor(TestOptions(), fake);
+        var stream = new TrackingMemoryStream(Mp4LikeVideoBytes(16));
         var source = MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
-            new MemoryStream(Mp4LikeVideoBytes(16)), MaxInputBytes + 1, MusicReferenceVideoAudioSource.Mp4MediaType);
+            stream, MaxInputBytes + 1, MusicReferenceVideoAudioSource.Mp4MediaType);
 
         var error = await Assert.ThrowsAsync<MusicReferenceVideoAudioExtractionException>(
             () => extractor.ExtractAudioFromVideoAsync(source));
@@ -179,6 +183,7 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         Assert.Equal(MusicReferenceVideoAudioExtractionCodes.InputTooLarge, error.Code);
         Assert.Equal(0, fake.ProbeCallCount);
         Assert.Equal(0, fake.ExtractCallCount);
+        Assert.True(stream.WasDisposed);
     }
 
     [Fact]
@@ -347,19 +352,207 @@ public sealed class MusicReferenceVideoAudioExtractionTests
     }
 
     [Fact]
+    public void OptionsRejectValuesAboveHardMaximaAndInconsistentOutputBudgets()
+    {
+        var fake = new FakeProcessor();
+        var invalid = new[]
+        {
+            new MusicReferenceVideoAudioExtractionOptions { MaxInputBytes = MusicReferenceVideoAudioExtractionOptions.HardMaxInputBytes + 1 },
+            new MusicReferenceVideoAudioExtractionOptions { MaxOutputBytes = MusicReferenceVideoAudioExtractionOptions.HardMaxOutputBytes + 1 },
+            new MusicReferenceVideoAudioExtractionOptions { MaxDurationSeconds = MusicReferenceVideoAudioExtractionOptions.HardMaxDurationSeconds + 1 },
+            new MusicReferenceVideoAudioExtractionOptions { ProcessTimeoutSeconds = MusicReferenceVideoAudioExtractionOptions.HardMaxProcessTimeoutSeconds + 1 },
+            new MusicReferenceVideoAudioExtractionOptions { StagingTimeoutSeconds = MusicReferenceVideoAudioExtractionOptions.HardMaxStagingTimeoutSeconds + 1 },
+            new MusicReferenceVideoAudioExtractionOptions { AudioBitrateKbps = 321 },
+            InconsistentOutputBudgetOptions(maxOutputBytes: 900 * 1024),
+        };
+
+        Assert.All(invalid, options => Assert.Throws<InvalidOperationException>(() => new MusicReferenceVideoAudioExtractor(options, fake)));
+
+        static MusicReferenceVideoAudioExtractionOptions InconsistentOutputBudgetOptions(long maxOutputBytes) => new()
+        {
+            MaxInputBytes = MaxInputBytes,
+            MaxOutputBytes = maxOutputBytes,
+            MinDurationSeconds = 0.5,
+            MaxDurationSeconds = 60,
+            ProcessTimeoutSeconds = 5,
+            StagingTimeoutSeconds = 5,
+            AudioBitrateKbps = 128,
+        };
+    }
+
+    [Fact]
+    public void ProbeParserAcceptsBoundedMetadataAndSanitizesMalformedJson()
+    {
+        var parsed = FfmpegMusicReferenceVideoAudioProcessor.ParseProbeJson(
+            "{\"format\":{\"format_name\":\"mov,mp4\",\"duration\":\"12.5\"},\"streams\":[{\"codec_type\":\"video\"},{\"codec_type\":\"audio\"}]} ");
+
+        Assert.Equal("mov,mp4", parsed.ContainerName);
+        Assert.Equal(12.5, parsed.DurationSeconds);
+        Assert.Equal(1, parsed.DecodableAudioTrackCount);
+        var error = Assert.Throws<MusicReferenceVideoAudioExtractionException>(
+            () => FfmpegMusicReferenceVideoAudioProcessor.ParseProbeJson("{not-json-secret}"));
+        Assert.Equal(MusicReferenceVideoAudioExtractionCodes.MalformedContainer, error.Code);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("not-json-secret", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConcreteProcessRunnerCapsOutputBeforeWritingAnyOvershoot()
+    {
+        var workspace = Directory.CreateTempSubdirectory("taslim-local-process-").FullName;
+        var outputPath = Path.Combine(workspace, "bounded.bin");
+        const int byteLimit = 32 * 1024;
+        try
+        {
+            var helper = "import os\nchunk = b'x' * 8192\nfor _ in range(512):\n os.write(1, chunk)\n";
+            var error = await Assert.ThrowsAsync<MusicReferenceVideoAudioExtractionException>(() =>
+                FfmpegMusicReferenceVideoAudioProcessor.RunAsync(
+                    PythonExecutable(),
+                    ["-c", helper],
+                    FfmpegMusicReferenceVideoAudioProcessor.StandardOutputMode.WriteBoundedFile,
+                    outputPath,
+                    byteLimit,
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None));
+
+            Assert.Equal(MusicReferenceVideoAudioExtractionCodes.OutputTooLarge, error.Code);
+            Assert.Equal(byteLimit, new FileInfo(outputPath).Length);
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ConcreteProcessRunnerCancelsKillsAndReapsTheSyntheticChild()
+    {
+        var workspace = Directory.CreateTempSubdirectory("taslim-local-process-").FullName;
+        var pidPath = Path.Combine(workspace, "pid.txt");
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            var helper = $"import os, time\nopen({System.Text.Json.JsonSerializer.Serialize(pidPath)}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n";
+            var run = FfmpegMusicReferenceVideoAudioProcessor.RunAsync(
+                PythonExecutable(),
+                ["-c", helper],
+                FfmpegMusicReferenceVideoAudioProcessor.StandardOutputMode.CaptureText,
+                outputFilePath: null,
+                maxOutputBytes: FfmpegMusicReferenceVideoAudioProcessor.ProbeStandardOutputLimitBytes,
+                timeout: TimeSpan.FromSeconds(10),
+                cancellationToken: cancellation.Token);
+            await WaitForFileAsync(pidPath, TimeSpan.FromSeconds(3));
+            var processId = int.Parse(await File.ReadAllTextAsync(pidPath));
+            cancellation.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run).WaitAsync(TimeSpan.FromSeconds(8));
+            await AssertProcessStoppedAsync(processId, TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ConcreteProcessRunnerTimeoutKillsAndReapsTheSyntheticChild()
+    {
+        var workspace = Directory.CreateTempSubdirectory("taslim-local-process-").FullName;
+        var pidPath = Path.Combine(workspace, "pid.txt");
+        try
+        {
+            var helper = $"import os, time\nopen({System.Text.Json.JsonSerializer.Serialize(pidPath)}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n";
+            var run = FfmpegMusicReferenceVideoAudioProcessor.RunAsync(
+                PythonExecutable(),
+                ["-c", helper],
+                FfmpegMusicReferenceVideoAudioProcessor.StandardOutputMode.CaptureText,
+                outputFilePath: null,
+                maxOutputBytes: FfmpegMusicReferenceVideoAudioProcessor.ProbeStandardOutputLimitBytes,
+                timeout: TimeSpan.FromSeconds(1),
+                cancellationToken: CancellationToken.None);
+            await WaitForFileAsync(pidPath, TimeSpan.FromSeconds(3));
+            var processId = int.Parse(await File.ReadAllTextAsync(pidPath));
+
+            var error = await Assert.ThrowsAsync<MusicReferenceVideoAudioExtractionException>(() => run).WaitAsync(TimeSpan.FromSeconds(8));
+
+            Assert.Equal(MusicReferenceVideoAudioExtractionCodes.ProcessorTimeout, error.Code);
+            await AssertProcessStoppedAsync(processId, TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ConcreteProcessRunnerDrainsOversizedStdoutAndStderrWithoutDeadlock()
+    {
+        var helper = "import os\nchunk = b'x' * 8192\nfor _ in range(256):\n os.write(1, chunk)\n os.write(2, chunk)\n";
+        var run = FfmpegMusicReferenceVideoAudioProcessor.RunAsync(
+            PythonExecutable(),
+            ["-c", helper],
+            FfmpegMusicReferenceVideoAudioProcessor.StandardOutputMode.Discard,
+            outputFilePath: null,
+            maxOutputBytes: 1,
+            timeout: TimeSpan.FromSeconds(10),
+            CancellationToken.None);
+
+        var (exitCode, stdout) = await run.WaitAsync(TimeSpan.FromSeconds(12));
+
+        Assert.Equal(0, exitCode);
+        Assert.Empty(stdout);
+    }
+
+    [Fact]
+    public async Task CancellationDuringAsyncStagingDisposesTheOneShotSource()
+    {
+        var stream = new BlockingReadStream();
+        var source = MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
+            stream, 16, MusicReferenceVideoAudioSource.Mp4MediaType);
+        var extractor = new MusicReferenceVideoAudioExtractor(TestOptions(), new FakeProcessor());
+        using var cancellation = new CancellationTokenSource();
+        var extraction = extractor.ExtractAudioFromVideoAsync(source, cancellation.Token);
+
+        await stream.ReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extraction);
+        Assert.True(stream.WasDisposed);
+    }
+
+    [Fact]
+    public async Task StagingDeadlineIsBoundedAndDisposesTheOneShotSource()
+    {
+        var stream = new BlockingReadStream();
+        var source = MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
+            stream, 16, MusicReferenceVideoAudioSource.Mp4MediaType);
+        var extractor = new MusicReferenceVideoAudioExtractor(TestOptions(stagingTimeoutSeconds: 1), new FakeProcessor());
+
+        var error = await Assert.ThrowsAsync<MusicReferenceVideoAudioExtractionException>(
+            () => extractor.ExtractAudioFromVideoAsync(source));
+
+        Assert.Equal(MusicReferenceVideoAudioExtractionCodes.StagingTimeout, error.Code);
+        Assert.True(stream.WasDisposed);
+    }
+
+    [Fact]
     public void SourceAcceptsOnlyAnAlreadyOpenedAuthorizedStream()
     {
         var factory = Assert.Single(typeof(MusicReferenceVideoAudioSource).GetMethods(
             System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly));
         Assert.Equal(typeof(Stream), factory.GetParameters()[0].ParameterType);
+        var unsupportedTypeStream = new TrackingMemoryStream(Mp4LikeVideoBytes());
         Assert.Equal(
             MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType,
             ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
-                new MemoryStream(Mp4LikeVideoBytes()), 4096, "video/webm")));
+                unsupportedTypeStream, 4096, "video/webm")));
+        Assert.True(unsupportedTypeStream.WasDisposed);
+        var invalidSizeStream = new TrackingMemoryStream(Array.Empty<byte>());
         Assert.Equal(
             MusicReferenceVideoAudioExtractionCodes.InvalidSource,
             ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
-                new MemoryStream(Array.Empty<byte>()), 0, MusicReferenceVideoAudioSource.Mp4MediaType)));
+                invalidSizeStream, 0, MusicReferenceVideoAudioSource.Mp4MediaType)));
+        Assert.True(invalidSizeStream.WasDisposed);
     }
 
     [Fact]
@@ -433,6 +626,77 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         var workspace = WorkspaceOf(fake);
         Assert.NotNull(workspace);
         Assert.False(Directory.Exists(workspace));
+    }
+
+    private static string PythonExecutable()
+        => File.Exists("/usr/bin/python3") ? "/usr/bin/python3" : File.Exists("/usr/local/bin/python3") ? "/usr/local/bin/python3" : "python3";
+
+    private static async Task WaitForFileAsync(string path, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!File.Exists(path) && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+        Assert.True(File.Exists(path), "The synthetic process did not publish its PID marker in time.");
+    }
+
+    private static async Task AssertProcessStoppedAsync(int processId, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                using var process = System.Diagnostics.Process.GetProcessById(processId);
+                if (process.HasExited)
+                    return;
+            }
+            catch (ArgumentException)
+            {
+                return;
+            }
+            await Task.Delay(20);
+        }
+        Assert.Fail($"Synthetic process {processId} was still alive after bounded cancellation/reap.");
+    }
+
+    private sealed class TrackingMemoryStream : MemoryStream
+    {
+        public TrackingMemoryStream(byte[] content) : base(content) { }
+        public bool WasDisposed { get; private set; }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class BlockingReadStream : Stream
+    {
+        public TaskCompletionSource<bool> ReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool WasDisposed { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException("Staging must use cancellable async reads.");
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadStarted.TrySetResult(true);
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                WasDisposed = true;
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class FakeProcessor : IMusicReferenceVideoAudioProcessor

@@ -24,8 +24,9 @@ namespace Taslim.Api.Music;
 //   are server-generated, never caller data.
 // - Processor failures surface only fixed sanitized codes; raw stderr, temp paths and any
 //   nested exception content are dropped so content and secrets cannot leak.
-// - The private temp workspace is always removed (finally path) on success, validation
-//   failure, processor failure and cancellation.
+// - The private temp workspace is removed on ordinary success/failure. If process-tree
+//   termination or pipe draining cannot be confirmed, cleanup fails observably and the
+//   workspace is preserved rather than removed while a child may still write to it.
 
 public static class MusicReferenceVideoAudioExtractionCodes
 {
@@ -40,6 +41,9 @@ public static class MusicReferenceVideoAudioExtractionCodes
     public const string ProcessorFailed = "reference_video_processor_failed";
     public const string OutputTooLarge = "reference_video_output_too_large";
     public const string OutputEmpty = "reference_video_output_empty";
+    public const string StagingTimeout = "reference_video_staging_timeout";
+    public const string ProcessorCleanupFailed = "reference_video_processor_cleanup_failed";
+    public const string CleanupFailed = "reference_video_cleanup_failed";
 }
 
 /// <summary>Fail-closed extraction failure carrying only a stable public code and a fixed
@@ -47,6 +51,11 @@ public static class MusicReferenceVideoAudioExtractionCodes
 public sealed class MusicReferenceVideoAudioExtractionException : Exception
 {
     public MusicReferenceVideoAudioExtractionException(string code)
+        : this(code, preservePrivateWorkspace: false)
+    {
+    }
+
+    internal MusicReferenceVideoAudioExtractionException(string code, bool preservePrivateWorkspace)
         : base(code switch
         {
             MusicReferenceVideoAudioExtractionCodes.InvalidSource => "The reference video source is not valid.",
@@ -60,13 +69,18 @@ public sealed class MusicReferenceVideoAudioExtractionException : Exception
             MusicReferenceVideoAudioExtractionCodes.ProcessorFailed => "The reference video audio extraction failed.",
             MusicReferenceVideoAudioExtractionCodes.OutputTooLarge => "The extracted audio exceeds the allowed size.",
             MusicReferenceVideoAudioExtractionCodes.OutputEmpty => "The extracted audio is empty.",
+            MusicReferenceVideoAudioExtractionCodes.StagingTimeout => "Staging the reference video timed out.",
+            MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed => "The reference video processor could not be safely stopped.",
+            MusicReferenceVideoAudioExtractionCodes.CleanupFailed => "The reference video extraction resources could not be cleaned up.",
             _ => "The reference video audio extraction could not be completed."
         })
     {
         Code = code;
+        PreservePrivateWorkspace = preservePrivateWorkspace;
     }
 
     public string Code { get; }
+    internal bool PreservePrivateWorkspace { get; }
 }
 
 /// <summary>A caller-authorized reference video that already lives in private storage.
@@ -94,14 +108,29 @@ public sealed class MusicReferenceVideoAudioSource
     /// must be positive and the media type must be an allowed reference video type.</summary>
     public static MusicReferenceVideoAudioSource FromAuthorizedPrivateStream(Stream content, long declaredSizeBytes, string mediaContentType)
     {
-        if (content is null || !content.CanRead)
+        if (content is null)
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
-        if (declaredSizeBytes <= 0)
+        try
+        {
+            if (!content.CanRead)
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
+            if (declaredSizeBytes <= 0)
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
+            var normalized = NormalizeMediaType(mediaContentType);
+            if (normalized is null)
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType);
+            return new MusicReferenceVideoAudioSource(content, normalized, declaredSizeBytes);
+        }
+        catch (MusicReferenceVideoAudioExtractionException)
+        {
+            DisposeRejectedStream(content);
+            throw;
+        }
+        catch
+        {
+            DisposeRejectedStream(content);
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
-        var normalized = NormalizeMediaType(mediaContentType);
-        if (normalized is null)
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType);
-        return new MusicReferenceVideoAudioSource(content, normalized, declaredSizeBytes);
+        }
     }
 
     internal Stream OpenStream()
@@ -109,22 +138,47 @@ public sealed class MusicReferenceVideoAudioSource
         return Interlocked.Exchange(ref content, null) ?? throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
     }
 
-    internal long CopyTo(Stream target, long hardLimitBytes, ProbeHeaderCapture header, CancellationToken cancellationToken)
+    internal void DisposeOwnedStream()
     {
-        using var source = OpenStream();
-        var buffer = new byte[64 * 1024];
-        long total = 0;
-        int read;
-        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        Interlocked.Exchange(ref content, null)?.Dispose();
+    }
+
+    internal async Task<long> CopyToAsync(Stream target, long hardLimitBytes, ProbeHeaderCapture header, CancellationToken cancellationToken)
+    {
+        var source = OpenStream();
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            total += read;
-            if (total > hardLimitBytes)
-                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InputTooLarge);
-            target.Write(buffer, 0, read);
-            header.Offer(buffer, read);
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            while (true)
+            {
+                var read = await source.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                if (read > hardLimitBytes - total)
+                    throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InputTooLarge);
+                await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                total += read;
+                header.Offer(buffer, read);
+            }
+            return total;
         }
-        return total;
+        finally
+        {
+            await source.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static void DisposeRejectedStream(Stream content)
+    {
+        try
+        {
+            content.Dispose();
+        }
+        catch
+        {
+            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.CleanupFailed);
+        }
     }
 
     /// <summary>Retains only the first fixed number of bytes of the staged file for the
@@ -197,24 +251,43 @@ public sealed record MusicReferenceVideoAudioExtractionResult(
 
 public sealed class MusicReferenceVideoAudioExtractionOptions
 {
+    internal const long HardMaxInputBytes = 200L * 1024 * 1024;
+    internal const long HardMaxOutputBytes = 64L * 1024 * 1024;
+    internal const double HardMaxDurationSeconds = 600;
+    internal const int HardMaxProcessTimeoutSeconds = 120;
+    internal const int HardMaxStagingTimeoutSeconds = 120;
+    private const long EncodedAudioOverheadAllowanceBytes = 64 * 1024;
+
     public long MaxInputBytes { get; init; } = 200L * 1024 * 1024;
     public long MaxOutputBytes { get; init; } = 64L * 1024 * 1024;
     public double MinDurationSeconds { get; init; } = 0.5;
     public double MaxDurationSeconds { get; init; } = 600;
     public int ProcessTimeoutSeconds { get; init; } = 120;
+    public int StagingTimeoutSeconds { get; init; } = 30;
     public int AudioBitrateKbps { get; init; } = 192;
 
     internal void Validate()
     {
-        if (MaxInputBytes <= 0 || MaxOutputBytes <= 0 || MinDurationSeconds <= 0
-            || MaxDurationSeconds < MinDurationSeconds || ProcessTimeoutSeconds <= 0 || AudioBitrateKbps is <= 0 or > 640)
+        if (MaxInputBytes <= 0 || MaxInputBytes > HardMaxInputBytes
+            || MaxOutputBytes <= 0 || MaxOutputBytes > HardMaxOutputBytes
+            || !double.IsFinite(MinDurationSeconds) || MinDurationSeconds <= 0
+            || !double.IsFinite(MaxDurationSeconds) || MaxDurationSeconds < MinDurationSeconds
+            || MaxDurationSeconds > HardMaxDurationSeconds
+            || ProcessTimeoutSeconds is <= 0 or > HardMaxProcessTimeoutSeconds
+            || StagingTimeoutSeconds is <= 0 or > HardMaxStagingTimeoutSeconds
+            || AudioBitrateKbps is < 32 or > 320)
             throw new InvalidOperationException("The reference video audio extraction options are invalid.");
+
+        var encodedAudioBudget = Math.Ceiling(MaxDurationSeconds * AudioBitrateKbps * 1000d / 8d);
+        if (!double.IsFinite(encodedAudioBudget)
+            || encodedAudioBudget + EncodedAudioOverheadAllowanceBytes > MaxOutputBytes)
+            throw new InvalidOperationException("The reference video audio extraction limits are inconsistent.");
     }
 }
 
 /// <summary>Validates an authorized private reference video and extracts only its audio track.
-/// Deterministic and side-effect free apart from a private temp workspace that is always
-/// removed before returning (success, failure or cancellation).</summary>
+/// Deterministic and side-effect free apart from a private temp workspace, removed after normal
+/// completion and preserved only if process termination cannot be confirmed.</summary>
 public sealed class MusicReferenceVideoAudioExtractor
 {
     // ISO base media file format: four size bytes followed by the 'ftyp' box at offset 4.
@@ -240,20 +313,20 @@ public sealed class MusicReferenceVideoAudioExtractor
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
-
-        // Cheap gate first: a declared size beyond the hard limit never touches the disk.
-        if (source.DeclaredSizeBytes > options.MaxInputBytes)
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InputTooLarge);
-
-        // Atomically allocate a non-shared private directory; Unix creates it owner-only.
-        var workspace = Directory.CreateTempSubdirectory("taslim-ref-").FullName;
-        var extension = source.MediaContentType == MusicReferenceVideoAudioSource.QuickTimeMediaType ? ".mov" : ".mp4";
-        var inputPath = Path.Combine(workspace, "reference" + extension);
-        var outputPath = Path.Combine(workspace, "audio.mp3");
-
+        string? workspace = null;
+        var preservePrivateWorkspace = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // Cheap gate first: a declared size beyond the hard limit never touches the disk.
+            if (source.DeclaredSizeBytes > options.MaxInputBytes)
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InputTooLarge);
+
+            // Atomically allocate a non-shared private directory; Unix creates it owner-only.
+            workspace = Directory.CreateTempSubdirectory("taslim-ref-").FullName;
+            var extension = source.MediaContentType == MusicReferenceVideoAudioSource.QuickTimeMediaType ? ".mov" : ".mp4";
+            var inputPath = Path.Combine(workspace, "reference" + extension);
+            var outputPath = Path.Combine(workspace, "audio.mp3");
 
             // Stage 1: bounded copy of the authorized private source into the temp workspace.
             // Actual byte count is re-checked, so a lying declared size cannot exceed the cap.
@@ -261,9 +334,36 @@ public sealed class MusicReferenceVideoAudioExtractor
             // whole file.
             var header = new MusicReferenceVideoAudioSource.ProbeHeaderCapture((int)Math.Min(ProbeReadBytes, Math.Max(16, source.DeclaredSizeBytes)));
             long actualBytes;
-            using (var file = new FileStream(inputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+            using (var stagingTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                actualBytes = source.CopyTo(file, options.MaxInputBytes, header, cancellationToken);
+                stagingTimeout.CancelAfter(TimeSpan.FromSeconds(options.StagingTimeoutSeconds));
+                try
+                {
+                    await using var file = new FileStream(
+                        inputPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        64 * 1024,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    actualBytes = await source.CopyToAsync(file, options.MaxInputBytes, header, stagingTimeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.StagingTimeout);
+                }
+                catch (MusicReferenceVideoAudioExtractionException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed);
+                }
             }
             if (actualBytes <= 0)
                 throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.MalformedContainer);
@@ -279,6 +379,10 @@ public sealed class MusicReferenceVideoAudioExtractor
                 probe = await processor.ProbeAsync(inputPath, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (MusicReferenceVideoAudioExtractionException)
             {
                 throw;
             }
@@ -344,11 +448,39 @@ public sealed class MusicReferenceVideoAudioExtractor
 
             return new MusicReferenceVideoAudioExtractionResult(audioBytes, "audio/mpeg", TimeSpan.FromSeconds(probe.DurationSeconds), plan);
         }
+        catch (MusicReferenceVideoAudioExtractionException error) when (error.PreservePrivateWorkspace)
+        {
+            preservePrivateWorkspace = true;
+            throw;
+        }
         finally
         {
-            // Guarantee: the private workspace (staged source + any partial output) is removed
-            // on success, validation failure, processor failure and cancellation.
-            TryDeleteWorkspace(workspace);
+            // The source is one-shot and owned from construction, including rejection before
+            // staging. Do not remove files while a processor might still be alive writing them.
+            MusicReferenceVideoAudioExtractionException? cleanupFailure = null;
+            try
+            {
+                source.DisposeOwnedStream();
+            }
+            catch
+            {
+                cleanupFailure = new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.CleanupFailed);
+            }
+
+            if (workspace is not null && !preservePrivateWorkspace)
+            {
+                try
+                {
+                    DeleteWorkspace(workspace);
+                }
+                catch
+                {
+                    cleanupFailure = new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.CleanupFailed);
+                }
+            }
+
+            if (cleanupFailure is not null)
+                throw cleanupFailure;
         }
     }
 
@@ -360,7 +492,7 @@ public sealed class MusicReferenceVideoAudioExtractor
             "-loglevel", "error",
             "-nostdin",
             "-threads", "2",
-            "-protocol_whitelist", "file",
+            "-protocol_whitelist", "file,pipe",
             "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
             "-i", inputPath,
             "-vn",                       // drop video entirely: only the audio track is read
@@ -372,7 +504,7 @@ public sealed class MusicReferenceVideoAudioExtractor
             "-t", options.MaxDurationSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-f", "mp3",
             "-y",
-            outputPath,
+            "pipe:1",
         };
         foreach (var argument in arguments)
             if (argument.Contains('\0'))
@@ -381,7 +513,7 @@ public sealed class MusicReferenceVideoAudioExtractor
             inputPath,
             outputPath,
             arguments,
-            TimeSpan.FromSeconds(Math.Clamp(options.ProcessTimeoutSeconds, 1, 86_400)),
+            TimeSpan.FromSeconds(options.ProcessTimeoutSeconds),
             options.MaxOutputBytes);
     }
 
@@ -396,29 +528,32 @@ public sealed class MusicReferenceVideoAudioExtractor
         return header.AsSpan(4, 4).SequenceEqual(FtypMagic);
     }
 
-    private static void TryDeleteWorkspace(string workspace)
+    private static void DeleteWorkspace(string workspace)
     {
-        try
-        {
-            if (Directory.Exists(workspace))
-                Directory.Delete(workspace, recursive: true);
-        }
-        catch
-        {
-            // Best-effort hygiene only; never leak cleanup failure details to the caller.
-        }
+        if (Directory.Exists(workspace))
+            Directory.Delete(workspace, recursive: true);
     }
 }
 
 /// <summary>Default local implementation of the processor seam using ffmpeg/ffprobe with a
-/// typed argument list (never shell string execution), bounded stderr capture and a hard
+/// typed argument list (never shell string execution), bounded pipe drains and a hard
 /// process timeout. NOT registered in dependency injection by this change; it exists so the
 /// contract above has a real, reviewable execution path for a later wiring slice.</summary>
 public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVideoAudioProcessor
 {
-    private const int StderrLimitBytes = 16 * 1024;
+    internal const int ProbeStandardOutputLimitBytes = 64 * 1024;
+    private const int StderrDrainBufferBytes = 8 * 1024;
+    private static readonly TimeSpan TerminationGracePeriod = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan PipeDrainGracePeriod = TimeSpan.FromSeconds(3);
     private readonly string ffmpegPath;
     private readonly string ffprobePath;
+
+    internal enum StandardOutputMode
+    {
+        CaptureText,
+        WriteBoundedFile,
+        Discard,
+    }
 
     public FfmpegMusicReferenceVideoAudioProcessor(string ffmpegPath = "ffmpeg", string ffprobePath = "ffprobe")
     {
@@ -438,7 +573,14 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
             "-show_entries", "format=format_name,duration:stream=codec_type,duration",
             "--", inputFilePath,
         };
-        var (exitCode, stdout) = await RunAsync(ffprobePath, arguments, readStandardOutput: true, TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+        var (exitCode, stdout) = await RunAsync(
+            ffprobePath,
+            arguments,
+            StandardOutputMode.CaptureText,
+            outputFilePath: null,
+            maxOutputBytes: ProbeStandardOutputLimitBytes,
+            TimeSpan.FromSeconds(30),
+            cancellationToken).ConfigureAwait(false);
         if (exitCode != 0)
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.MalformedContainer);
         return ParseProbeJson(stdout);
@@ -447,11 +589,18 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
     public async Task<int> ExtractAudioAsync(MusicReferenceVideoExtractionPlan plan, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        var (exitCode, _) = await RunAsync(ffmpegPath, plan.ArgumentList, readStandardOutput: false, plan.ProcessTimeout, cancellationToken).ConfigureAwait(false);
+        var (exitCode, _) = await RunAsync(
+            ffmpegPath,
+            plan.ArgumentList,
+            StandardOutputMode.WriteBoundedFile,
+            plan.OutputFilePath,
+            plan.MaxOutputBytes,
+            plan.ProcessTimeout,
+            cancellationToken).ConfigureAwait(false);
         return exitCode;
     }
 
-    private static MusicReferenceVideoProbeResult ParseProbeJson(string json)
+    internal static MusicReferenceVideoProbeResult ParseProbeJson(string json)
     {
         try
         {
@@ -487,20 +636,30 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
         }
     }
 
-    private static async Task<(int ExitCode, string StandardOutput)> RunAsync(
+    private sealed record ProcessOutputResult(string StandardOutput, bool Overflowed);
+
+    internal static async Task<(int ExitCode, string StandardOutput)> RunAsync(
         string fileName,
         IReadOnlyList<string> arguments,
-        bool readStandardOutput,
+        StandardOutputMode standardOutputMode,
+        string? outputFilePath,
+        long maxOutputBytes,
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
+        if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromSeconds(MusicReferenceVideoAudioExtractionOptions.HardMaxProcessTimeoutSeconds)
+            || maxOutputBytes <= 0 || maxOutputBytes > MusicReferenceVideoAudioExtractionOptions.HardMaxOutputBytes
+            || (standardOutputMode == StandardOutputMode.WriteBoundedFile) != (outputFilePath is not null))
+            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed);
+        cancellationToken.ThrowIfCancellationRequested();
+
         var startInfo = new ProcessStartInfo
         {
             FileName = fileName,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
-            RedirectStandardOutput = readStandardOutput,
+            RedirectStandardOutput = true,
             RedirectStandardInput = false,
         };
         foreach (var argument in arguments)
@@ -521,70 +680,181 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed);
         }
 
-        // Stderr is drained up to a bounded tail and then intentionally discarded; it is never
-        // attached to any exception so file paths and provider-side content cannot leak.
-        var errorTask = DrainBoundedAsync(process.StandardError, cancellationToken);
-        var outputTask = readStandardOutput
-            ? ReadBoundedAsync(process.StandardOutput, StderrLimitBytes * 4, cancellationToken)
-            : Task.FromResult(string.Empty);
+        var overflowSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drainFailureSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<ProcessOutputResult> DrainStandardOutputAsync()
+        {
+            try
+            {
+                return await DrainOutputAsync(
+                    process.StandardOutput.BaseStream,
+                    standardOutputMode,
+                    outputFilePath,
+                    maxOutputBytes,
+                    overflowSignal,
+                    drainFailureSignal).ConfigureAwait(false);
+            }
+            catch
+            {
+                drainFailureSignal.TrySetResult(true);
+                throw;
+            }
+        }
+        async Task DrainStandardErrorAsync()
+        {
+            try
+            {
+                await DrainAndDiscardAsync(process.StandardError.BaseStream).ConfigureAwait(false);
+            }
+            catch
+            {
+                drainFailureSignal.TrySetResult(true);
+                throw;
+            }
+        }
+
+        var stdoutTask = DrainStandardOutputAsync();
+        var stderrTask = DrainStandardErrorAsync();
+        var exitTask = process.WaitForExitAsync();
+        var timeoutTask = Task.Delay(timeout);
+        var cancellationTask = Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        var winner = await Task.WhenAny(exitTask, overflowSignal.Task, drainFailureSignal.Task, timeoutTask, cancellationTask).ConfigureAwait(false);
+
+        if (cancellationToken.IsCancellationRequested || winner == cancellationTask)
+        {
+            if (!await TerminateReapAndDrainAsync(process, stdoutTask, stderrTask).ConfigureAwait(false))
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed, preservePrivateWorkspace: true);
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        if (winner == timeoutTask)
+        {
+            if (!await TerminateReapAndDrainAsync(process, stdoutTask, stderrTask).ConfigureAwait(false))
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed, preservePrivateWorkspace: true);
+            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorTimeout);
+        }
+
+        if (winner == overflowSignal.Task || overflowSignal.Task.IsCompleted)
+        {
+            if (!await TerminateReapAndDrainAsync(process, stdoutTask, stderrTask).ConfigureAwait(false))
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed, preservePrivateWorkspace: true);
+            throw new MusicReferenceVideoAudioExtractionException(
+                standardOutputMode == StandardOutputMode.WriteBoundedFile
+                    ? MusicReferenceVideoAudioExtractionCodes.OutputTooLarge
+                    : MusicReferenceVideoAudioExtractionCodes.MalformedContainer);
+        }
+
+        if (winner == drainFailureSignal.Task)
+        {
+            if (!await TerminateReapAndDrainAsync(process, stdoutTask, stderrTask).ConfigureAwait(false))
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed, preservePrivateWorkspace: true);
+            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed);
+        }
 
         try
         {
-            await process.WaitForExitAsync(cancellationToken).WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            await exitTask.ConfigureAwait(false);
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(PipeDrainGracePeriod).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
-            TryKill(process);
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorTimeout);
+            if (!await TerminateReapAndDrainAsync(process, stdoutTask, stderrTask).ConfigureAwait(false))
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed, preservePrivateWorkspace: true);
+            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed);
         }
-        catch (OperationCanceledException)
+        catch
         {
-            TryKill(process);
-            throw;
+            // Task.WhenAll faults only after both drains are complete; the child has exited, so
+            // cleanup is safe even though the runner itself failed.
+            if (!process.HasExited || !stdoutTask.IsCompleted || !stderrTask.IsCompleted)
+                throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorCleanupFailed, preservePrivateWorkspace: true);
+            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.ProcessorFailed);
         }
 
-        var stderr = await errorTask.ConfigureAwait(false);
-        _ = stderr; // examined only in debug sessions; never propagated
-        var stdout = await outputTask.ConfigureAwait(false);
-        return (process.ExitCode, stdout);
+        var stdout = await stdoutTask.ConfigureAwait(false);
+        if (stdout.Overflowed)
+            throw new MusicReferenceVideoAudioExtractionException(
+                standardOutputMode == StandardOutputMode.WriteBoundedFile
+                    ? MusicReferenceVideoAudioExtractionCodes.OutputTooLarge
+                    : MusicReferenceVideoAudioExtractionCodes.MalformedContainer);
+        return (process.ExitCode, stdout.StandardOutput);
     }
 
-    private static async Task<string> DrainBoundedAsync(System.IO.StreamReader reader, CancellationToken cancellationToken)
+    private static async Task<ProcessOutputResult> DrainOutputAsync(
+        Stream stream,
+        StandardOutputMode mode,
+        string? outputFilePath,
+        long maxOutputBytes,
+        TaskCompletionSource<bool> overflowSignal,
+        TaskCompletionSource<bool> drainFailureSignal)
     {
-        var builder = new System.Text.StringBuilder();
-        try
-        {
-            char[] buffer = new char[4096];
-            int read;
-            while ((read = await reader.ReadBlockAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
-            {
-                if (builder.Length < StderrLimitBytes)
-                    builder.Append(buffer, 0, Math.Min(read, StderrLimitBytes - builder.Length));
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        return builder.ToString();
-    }
-
-    private static async Task<string> ReadBoundedAsync(System.IO.StreamReader reader, int limitChars, CancellationToken cancellationToken)
-    {
-        var builder = new System.Text.StringBuilder();
-        char[] buffer = new char[4096];
+        await using var outputFile = mode == StandardOutputMode.WriteBoundedFile
+            ? new FileStream(outputFilePath!, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan)
+            : null;
+        using var captured = mode == StandardOutputMode.CaptureText
+            ? new MemoryStream((int)maxOutputBytes)
+            : null;
+        var buffer = new byte[8 * 1024];
+        long total = 0;
+        var overflowed = false;
+        var outputWriteFailed = false;
         int read;
-        bool overflow = false;
-        while ((read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
+        while ((read = await stream.ReadAsync(buffer.AsMemory()).ConfigureAwait(false)) > 0)
         {
-            var keep = Math.Min(read, limitChars - builder.Length);
-            if (keep != read) overflow = true;
-            builder.Append(buffer, 0, keep);
+            if (mode == StandardOutputMode.Discard)
+                continue;
+
+            var remaining = Math.Max(0, maxOutputBytes - total);
+            var keep = (int)Math.Min(read, remaining);
+            if (keep > 0)
+            {
+                if (outputFile is not null)
+                {
+                    if (!outputWriteFailed)
+                    {
+                        try
+                        {
+                            await outputFile.WriteAsync(buffer.AsMemory(0, keep), CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            outputWriteFailed = true;
+                            drainFailureSignal.TrySetResult(true);
+                        }
+                    }
+                }
+                else
+                    captured!.Write(buffer, 0, keep);
+                total += keep;
+            }
+            if (keep < read && !overflowed)
+            {
+                overflowed = true;
+                overflowSignal.TrySetResult(true);
+            }
+            // Once capped, keep draining into this fixed buffer while the coordinator stops and
+            // reaps the process. No additional bytes are written to disk or retained in memory.
         }
-        // Drain to EOF so a verbose probe cannot deadlock on a full pipe. Never parse truncated JSON.
-        return overflow ? string.Empty : builder.ToString();
+
+        if (outputWriteFailed)
+            throw new IOException("Bounded output sink write failed.");
+        var text = mode == StandardOutputMode.CaptureText && !overflowed
+            ? System.Text.Encoding.UTF8.GetString(captured!.GetBuffer(), 0, checked((int)captured.Length))
+            : string.Empty;
+        return new ProcessOutputResult(text, overflowed);
     }
 
-    private static void TryKill(Process process)
+    private static async Task DrainAndDiscardAsync(Stream stream)
+    {
+        var buffer = new byte[StderrDrainBufferBytes];
+        while (await stream.ReadAsync(buffer.AsMemory()).ConfigureAwait(false) > 0)
+        {
+            // Stderr is deliberately discarded; fixed-size reads keep memory bounded and the
+            // pipe is still drained to EOF so the child cannot deadlock on a full pipe.
+        }
+    }
+
+    private static async Task<bool> TerminateReapAndDrainAsync(Process process, Task stdoutTask, Task stderrTask)
     {
         try
         {
@@ -593,6 +863,34 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
         }
         catch
         {
+            // A failed kill is never silently accepted: the bounded exit wait below must still
+            // prove that the process exited before the workspace can be removed.
         }
+
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TerminationGracePeriod).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(PipeDrainGracePeriod).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        catch
+        {
+            // Both tasks are terminal when WhenAll faults; process exit and completed readers
+            // are sufficient to establish that no task can continue touching the workspace.
+            if (!stdoutTask.IsCompleted || !stderrTask.IsCompleted)
+                return false;
+        }
+        return true;
     }
 }
