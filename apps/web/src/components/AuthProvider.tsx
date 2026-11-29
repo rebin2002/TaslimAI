@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useRouter } from "next/navigation";
 import { api, type AuthResponse, type LoginInput, type OnboardingInput, type ProfileInput, type RegisterInput, type User } from "@/lib/api";
 import { useLocale } from "@/components/LocaleProvider";
+import { purgeSocialDraftsOnAccountBoundary } from "@/lib/socialStudioState";
 import { accountLocaleStorageKey, anonymousLocaleStorageKey, readStoredLocale, writeStoredLocale } from "@/lib/localePersistence";
 import { accountLanguagePackStorageKey, anonymousLanguagePackStorageKey, readStoredLanguagePack, writeStoredLanguagePack } from "@/lib/languagePackPersistence";
 import { defaultLanguagePackRegistry, legacyLocaleForLanguagePack } from "@/lib/languagePackRegistry";
@@ -154,6 +155,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     const request = ++authRequestGeneration.current;
     await api.logout();
     if (request !== authRequestGeneration.current) return;
+    purgeSocialDraftsOnAccountBoundary(session?.user.id);
     setSession(null);
     sessionLanguagePackInitialized.current = null;
     setLanguagePack("en", { persist: false, source: "default" });
@@ -164,7 +166,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       // Storage can be unavailable; signing out and resetting in-memory state still succeeds.
     }
     router.push("/");
-  }, [router, setLanguagePack]);
+  }, [router, session?.user.id, setLanguagePack]);
 
   const updateProfile = useCallback(async (input: ProfileInput) => {
     const next = await api.updateProfile(input);
