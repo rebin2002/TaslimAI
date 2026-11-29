@@ -120,7 +120,18 @@ public sealed class MovieSoundGenerationJobHandler(
         }
         catch (MovieSoundOutputInvalidException exception)
         {
-            throw new MovieSoundOutputInvalidException(usage, exception);
+            // A rejected result must not turn an estimate, invalid amount or
+            // non-USD value into an actual USD charge in the attempt or ledger.
+            var hasActualUsd = usage.ActualCost is >= 0m
+                && string.Equals(usage.Currency?.Trim(), "USD", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(usage.CostBasis, UsageCostBasis.Actual, StringComparison.OrdinalIgnoreCase);
+            var failureUsage = hasActualUsd ? usage : usage with
+            {
+                ActualCost = null,
+                EstimatedCost = null,
+                CostBasis = UsageCostBasis.Unknown,
+            };
+            throw new MovieSoundOutputInvalidException(failureUsage, exception);
         }
         var metadata = JsonSerializer.Serialize(new
         {

@@ -114,21 +114,21 @@ public sealed class MovieSoundDurationIntegrityTests
     }
 }
 
-public sealed class MovieSoundFailureSettlementTests : IClassFixture<MovieSoundFailureSettlementFactory>
+public sealed class MovieSoundFailureSettlementTests
 {
-    private readonly MovieSoundFailureSettlementFactory factory;
-
-    public MovieSoundFailureSettlementTests(MovieSoundFailureSettlementFactory factory)
+    [Theory]
+    [InlineData("USD", 0.037, UsageCostBasis.Actual, true)]
+    [InlineData("EUR", 0.037, UsageCostBasis.Actual, false)]
+    [InlineData("USD", -0.037, UsageCostBasis.Actual, false)]
+    [InlineData("USD", 0.037, UsageCostBasis.Estimated, false)]
+    [InlineData("USD", 0.037, UsageCostBasis.Unknown, false)]
+    public async Task Invalid_reported_duration_records_only_valid_actual_usd_cost_without_charge_or_publication(
+        string currency, double reportedCost, string basis, bool costKnown)
     {
-        this.factory = factory;
-        using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
-    }
-
-    [Fact]
-    public async Task Invalid_reported_duration_settles_actual_provider_cost_without_charge_or_publication()
-    {
+        using var factory = new MovieSoundFailureSettlementFactory(currency, (decimal)reportedCost, basis);
         using var client = factory.CreateClient();
+        using (var setup = factory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
         var auth = await RegisterAsync(client);
         var project = await PostAsync(client, "/api/movie-studio/projects", new
         {
@@ -179,9 +179,9 @@ public sealed class MovieSoundFailureSettlementTests : IClassFixture<MovieSoundF
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
         Assert.Equal(GenerationJobErrorCodes.MovieSoundOutputInvalid, usage.FailureCode);
-        Assert.Equal(BillableInvalidDurationMovieSoundProvider.ActualCostUsd, usage.ProviderCostUsd);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        Assert.Equal(costKnown ? (decimal)reportedCost : 0m, usage.ProviderCostUsd);
+        Assert.Equal(costKnown, usage.ProviderCostKnown);
+        Assert.Equal(costKnown ? UsageCostBasis.Actual : UsageCostBasis.Unknown, usage.CostBasis);
         Assert.Equal("synthetic-settlement-model", usage.Model);
         Assert.Equal(23, usage.LatencyMs);
         Assert.True(usage.ActualRecordedAt.HasValue);
@@ -194,8 +194,8 @@ public sealed class MovieSoundFailureSettlementTests : IClassFixture<MovieSoundF
         var providerAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         Assert.Equal(GenerationProviderAttemptStatus.Failed, providerAttempt.Status);
         Assert.Equal(GenerationJobErrorCodes.MovieSoundOutputInvalid, providerAttempt.FailureCode);
-        Assert.Equal(BillableInvalidDurationMovieSoundProvider.ActualCostUsd, providerAttempt.ActualProviderCostUsd);
-        Assert.True(providerAttempt.ActualProviderCostKnown);
+        Assert.Equal(costKnown ? (decimal)reportedCost : null, providerAttempt.ActualProviderCostUsd);
+        Assert.Equal(costKnown, providerAttempt.ActualProviderCostKnown);
     }
 
     private static async Task<AuthResponse> RegisterAsync(HttpClient client)
@@ -234,9 +234,9 @@ public sealed class MovieSoundFailureSettlementTests : IClassFixture<MovieSoundF
     }
 }
 
-public sealed class MovieSoundFailureSettlementFactory : GenerationJobsApiFactory
+public sealed class MovieSoundFailureSettlementFactory(string currency, decimal reportedCost, string basis) : GenerationJobsApiFactory
 {
-    public BillableInvalidDurationMovieSoundProvider Provider { get; } = new();
+    public BillableInvalidDurationMovieSoundProvider Provider { get; } = new(reportedCost, basis);
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -244,6 +244,7 @@ public sealed class MovieSoundFailureSettlementFactory : GenerationJobsApiFactor
         builder.UseSetting("MovieSoundGeneration:Enabled", "true");
         builder.UseSetting("MovieSoundGeneration:ProviderKey", Provider.Key);
         builder.UseSetting("MovieSoundGeneration:Model", "synthetic-settlement-model");
+        builder.UseSetting("MovieSoundGeneration:Currency", currency);
         builder.UseSetting("MovieSoundGeneration:MaxDurationMilliseconds", "750");
         builder.ConfigureServices(services =>
         {
@@ -253,11 +254,10 @@ public sealed class MovieSoundFailureSettlementFactory : GenerationJobsApiFactor
     }
 }
 
-public sealed class BillableInvalidDurationMovieSoundProvider : IMovieSoundProvider
+public sealed class BillableInvalidDurationMovieSoundProvider(decimal reportedCost, string basis) : IMovieSoundProvider
 {
     private int calls;
 
-    public const decimal ActualCostUsd = 0.037m;
     public string Key => "synthetic-settlement-provider";
     public int CallCount => Volatile.Read(ref calls);
 
@@ -272,6 +272,6 @@ public sealed class BillableInvalidDurationMovieSoundProvider : IMovieSoundProvi
             "audio/wav",
             "wav",
             request.DurationMilliseconds + 1,
-            new MovieSoundProviderUsage(23, 0.05m, ActualCostUsd, "completed", UsageCostBasis.Actual, "{\"synthetic\":true}")));
+            new MovieSoundProviderUsage(23, 0.05m, reportedCost, "completed", basis, "{\"synthetic\":true}")));
     }
 }
