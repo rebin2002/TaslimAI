@@ -37,6 +37,55 @@ public sealed class PasswordRecoveryLeasePolicyTests
         Assert.True(options.IsReady(isProduction: false, new ConfiguredEmailSender()));
     }
 
+    [Fact]
+    public void Configured_staging_origin_is_accepted_only_outside_production()
+    {
+        var options = CreateReadyOptions();
+        options.PublicBaseUrl = "https://stage.example.test";
+        options.AllowedNonProductionOrigins = ["https://stage.example.test"];
+
+        Assert.True(options.IsReady(isProduction: false, new ConfiguredEmailSender()));
+        Assert.False(options.IsReady(isProduction: true, new ConfiguredEmailSender()));
+        Assert.StartsWith("https://stage.example.test/reset-password#",
+            PasswordResetLinkBuilder.Build(options.PublicBaseUrl, "owner@example.test", "token", "en"));
+    }
+
+    [Theory]
+    [InlineData("https://other.example.test")]
+    [InlineData("https://stage.example.test.attacker.test")]
+    [InlineData("https://stage.example.test:444")]
+    [InlineData("http://stage.example.test")]
+    [InlineData("https://user@stage.example.test")]
+    [InlineData("https://stage.example.test/path")]
+    [InlineData("https://stage.example.test/?x=1")]
+    [InlineData("https://stage.example.test/#fragment")]
+    public void Staging_origin_requires_an_exact_configured_https_origin(string origin)
+    {
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl(
+            origin, isProduction: false, ["https://stage.example.test"]));
+    }
+
+    [Theory]
+    [InlineData("https://stage.example.test/path")]
+    [InlineData("https://user@stage.example.test")]
+    [InlineData("http://stage.example.test")]
+    [InlineData("https://*.example.test")]
+    public void A_malformed_allowlist_entry_never_authorizes_the_staging_origin(string allowedOrigin)
+    {
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl(
+            "https://stage.example.test", isProduction: false, [allowedOrigin]));
+    }
+
+    [Fact]
+    public void Staging_origin_requires_explicit_configuration_and_production_stays_pinned()
+    {
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl("https://stage.example.test", false));
+        Assert.True(PasswordResetLinkBuilder.IsAllowedBaseUrl("https://taslim.ai", true));
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl("http://taslim.ai", true));
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl("https://taslim.ai:444", true));
+        Assert.False(PasswordResetLinkBuilder.IsAllowedBaseUrl("https://stage.example.test", true, ["https://stage.example.test"]));
+    }
+
     private static PasswordRecoveryOptions CreateReadyOptions() => new()
     {
         Enabled = true,

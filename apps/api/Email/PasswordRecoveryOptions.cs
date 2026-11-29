@@ -12,6 +12,9 @@ public sealed class PasswordRecoveryOptions
 
     public bool Enabled { get; set; }
     public string PublicBaseUrl { get; set; } = string.Empty;
+    // Only explicitly configured nonproduction origins may extend the built-in
+    // local development addresses. Production remains pinned to taslim.ai.
+    public string[] AllowedNonProductionOrigins { get; set; } = [];
     public int RequestCooldownMinutes { get; set; } = 5;
     public int WorkerPollSeconds { get; set; } = 5;
     public int MaxDeliveryAttempts { get; set; } = 5;
@@ -24,12 +27,12 @@ public sealed class PasswordRecoveryOptions
         && WorkerPollSeconds is >= 1 and <= 60
         && MaxDeliveryAttempts is >= 1 and <= 10
         && LeaseSeconds is >= MinimumLeaseSeconds and <= 300
-        && PasswordResetLinkBuilder.IsAllowedBaseUrl(PublicBaseUrl, isProduction);
+        && PasswordResetLinkBuilder.IsAllowedBaseUrl(PublicBaseUrl, isProduction, AllowedNonProductionOrigins);
 }
 
 public static class PasswordResetLinkBuilder
 {
-    public static bool IsAllowedBaseUrl(string? value, bool isProduction)
+    public static bool IsAllowedBaseUrl(string? value, bool isProduction, IEnumerable<string>? allowedNonProductionOrigins = null)
     {
         if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
             || !string.IsNullOrEmpty(uri.UserInfo)
@@ -45,10 +48,26 @@ public static class PasswordResetLinkBuilder
                 && string.Equals(uri.Host, "taslim.ai", StringComparison.OrdinalIgnoreCase)
                 && uri.IsDefaultPort;
 
-        return (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
+        if ((uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
             && (string.Equals(uri.Host, "taslim.ai", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
+                || string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        // Match the complete explicitly configured HTTPS origin, including port.
+        // Uri comparison normalizes host casing and the default HTTPS port.
+        if (uri.Scheme != Uri.UriSchemeHttps || uri.HostNameType != UriHostNameType.Dns)
+            return false;
+
+        return (allowedNonProductionOrigins ?? []).Any(candidate =>
+            Uri.TryCreate(candidate, UriKind.Absolute, out var allowed)
+            && allowed.Scheme == Uri.UriSchemeHttps
+            && allowed.HostNameType == UriHostNameType.Dns
+            && string.IsNullOrEmpty(allowed.UserInfo)
+            && string.IsNullOrEmpty(allowed.Query)
+            && string.IsNullOrEmpty(allowed.Fragment)
+            && allowed.AbsolutePath is "/" or ""
+            && string.Equals(uri.GetLeftPart(UriPartial.Authority), allowed.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase));
     }
 
     public static string Build(string publicBaseUrl, string email, string token, string language)
