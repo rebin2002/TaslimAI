@@ -356,7 +356,7 @@ describe("Social Studio same-tab account switch, rendered through the studio (#6
     expect(promptBox()?.value ?? "").toBe("");
   });
 
-  it("refuses to show or keep a pre-#688 workspace-only draft", async () => {
+  it("does not show or attribute an ownerless pre-#688 workspace-only draft", async () => {
     // Seed what an older build left in this tab: no owner attribution at all.
     storage.set(legacySocialDraftStorageKey(SHARED_WORKSPACE.id), JSON.stringify({ prompt: PRIVATE_A, brandVoice: PRIVATE_A_VOICE, selectedAssets: [PRIVATE_A_ASSET] }));
     await signInAs(ACCOUNT_B);
@@ -365,8 +365,8 @@ describe("Social Studio same-tab account switch, rendered through the studio (#6
     expect(promptBox()?.value ?? "").toBe("");
     expect(renderedText()).not.toContain(PRIVATE_A);
     expect(renderedText()).not.toContain(PRIVATE_A_VOICE);
-    expect(storage.has(legacySocialDraftStorageKey(SHARED_WORKSPACE.id))).toBe(false);
-    expect(storedText()).not.toContain(PRIVATE_A);
+    expect(storage.has(legacySocialDraftStorageKey(SHARED_WORKSPACE.id))).toBe(true);
+    expect(renderedText()).not.toContain(PRIVATE_A);
   });
 
   it("signing out leaves no persisted draft behind for the next occupant of the tab", async () => {

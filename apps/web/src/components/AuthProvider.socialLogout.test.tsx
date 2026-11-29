@@ -19,7 +19,7 @@
 import { act } from "react";
 import * as React from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AuthResponse } from "@/lib/api";
 
 const { meMock, updateProfileMock, logoutMock } = vi.hoisted(() => ({ meMock: vi.fn(), updateProfileMock: vi.fn(), logoutMock: vi.fn() }));
@@ -40,8 +40,6 @@ vi.mock("next/navigation", () => ({
 import { AuthProvider } from "./AuthProvider";
 import { useAuth } from "./AuthProvider";
 import { LocaleProvider, useLocale } from "./LocaleProvider";
-import { accountLocaleStorageKey, anonymousLocaleStorageKey } from "@/lib/localePersistence";
-import type { Locale } from "@/lib/i18n";
 import { persistSocialActiveJobId, persistSocialDraft, readSocialActiveJobId, readSocialDraft } from "@/lib/socialStudioState";
 
 /* Deterministic synthetic DOM sufficient for react-dom/client rendering. */
@@ -144,28 +142,33 @@ function authResponse(userId: string, preferredLanguage: AuthResponse["user"]["p
 let storage: Storage;
 let socialStorage: Storage;
 let signOutSocial: (() => Promise<void>) | null;
+let currentAccount: string | null;
+let authLoading: boolean;
+let setUnsaved: ((value: string) => void) | null;
+let currentUnsaved: string;
+let windowListeners: Map<string, Set<(event: unknown) => void>>;
 let refreshSession: (() => Promise<void>) | null;
+let updateCurrentProfile: (() => Promise<void>) | null;
 let document: TestDocument;
 let container: TestNode;
 let root: Root;
-let latestLocale: Locale;
-let selector: ((locale: Locale) => void) | null;
-let saveProfile: ((preferredLanguage: Locale) => Promise<void>) | null;
 
 // Records the live locale and exposes a selector-equivalent interaction: the
 // header select calls setLocale(next) with no options, i.e. source "user".
 // The recording runs in an effect so the probe stays a pure render function.
 function LocaleProbe() {
-  const { locale, setLocale } = useLocale();
-  const { updateProfile, signOut, refresh } = useAuth();
+  const { locale } = useLocale();
+  const { signOut, refresh, user, loading, updateProfile } = useAuth();
+  const [unsaved, updateUnsaved] = React.useState("");
   React.useEffect(() => {
+    currentUnsaved = unsaved;
+    setUnsaved = updateUnsaved;
+    currentAccount = user?.id ?? null;
+    authLoading = loading;
     signOutSocial = signOut;
     refreshSession = refresh;
-    latestLocale = locale;
-    selector = (next: Locale) => setLocale(next);
-    saveProfile = (preferredLanguage: Locale) =>
-      updateProfile({ displayName: "Fixture Author", preferredLanguage });
-  });
+    updateCurrentProfile = () => updateProfile({ displayName: "Old user", preferredLanguage: "en" });
+  }, [loading, refresh, signOut, unsaved, updateProfile, user?.id]);
   return <div className="locale-probe">{locale}</div>;
 }
 
@@ -184,9 +187,6 @@ async function drain() {
 }
 
 async function mount(): Promise<void> {
-  latestLocale = "en";
-  selector = null;
-  saveProfile = null;
   await act(async () => {
     root = createRoot(container as unknown as Element);
     root.render(<Host />);
@@ -194,16 +194,10 @@ async function mount(): Promise<void> {
   });
 }
 
-async function interact(mutation: () => void) {
-  await act(async () => {
-    mutation();
-    await drain();
-  });
-}
-
 beforeEach(() => {
   storage = memoryStorage();
   socialStorage = memoryStorage();
+  windowListeners = new Map();
   logoutMock.mockReset();
   logoutMock.mockResolvedValue({});
   document = new TestDocument();
@@ -216,8 +210,12 @@ beforeEach(() => {
     sessionStorage: socialStorage,
     HTMLElement: TestNode,
     HTMLIFrameElement: TestNode,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
+    addEventListener: (type: string, listener: (event: unknown) => void) => {
+      const listeners = windowListeners.get(type) ?? new Set();
+      listeners.add(listener);
+      windowListeners.set(type, listeners);
+    },
+    removeEventListener: (type: string, listener: (event: unknown) => void) => windowListeners.get(type)?.delete(listener),
   };
   document.defaultView = window;
   vi.stubGlobal("window", window);
@@ -265,7 +263,7 @@ it("preserves the active user's draft when logout fails", async () => {
 });
 
 
-it("does not scrub any identity if a newer authenticated session wins while logout is in flight", async () => {
+it("preserves the new identity if its session wins while an older logout is in flight", async () => {
   meMock.mockResolvedValue(authResponse("user/a", "en"));
   await mount();
   expect(persistSocialDraft(a, draft)).toBe(true);
@@ -276,7 +274,107 @@ it("does not scrub any identity if a newer authenticated session wins while logo
   await act(async () => { pendingLogout = signOutSocial!(); await drain(); });
   meMock.mockResolvedValueOnce(authResponse("user/b", "en"));
   await act(async () => { await refreshSession!(); await drain(); });
+  meMock.mockResolvedValue(authResponse("user/b", "en"));
   await act(async () => { finishLogout({}); await pendingLogout; await drain(); });
-  expect(readSocialDraft(a)?.prompt).toBe("private draft");
+  expect(readSocialDraft(a)).toBeNull();
   expect(readSocialDraft(b)?.prompt).toBe("private draft");
+});
+
+
+it("hides the old principal while a cross-tab cookie change is checked", async () => {
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await mount();
+  expect(currentAccount).toBe("user/a");
+
+  let finishMe!: (value: AuthResponse) => void;
+  meMock.mockReturnValueOnce(new Promise(resolve => { finishMe = resolve; }));
+  await act(async () => {
+    for (const listener of windowListeners.get("storage") ?? [])
+      listener({ key: "taslim:auth-session-change", newValue: "tab-b-sign-in" });
+    await drain();
+  });
+  expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
+  expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
+  expect(currentAccount).toBe("user/a");
+
+  await act(async () => { finishMe(authResponse("user/b", "en")); await drain(); });
+  expect(currentAccount).toBe("user/b");
+  expect(authLoading).toBe(false);
+});
+
+it("revalidates on focus even if storage notifications are unavailable", async () => {
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await mount();
+  let finishMe!: (value: AuthResponse) => void;
+  meMock.mockReturnValueOnce(new Promise(resolve => { finishMe = resolve; }));
+  await act(async () => {
+    for (const listener of windowListeners.get("focus") ?? []) listener({});
+    await drain();
+  });
+  expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
+  expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
+  expect(currentAccount).toBe("user/a");
+  await act(async () => { finishMe(authResponse("user/b", "en")); await drain(); });
+  expect(currentAccount).toBe("user/b");
+});
+
+
+it("ignores an old profile response after another tab changes the shared session", async () => {
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await mount();
+  let finishProfile!: (value: AuthResponse) => void;
+  updateProfileMock.mockReturnValueOnce(new Promise(resolve => { finishProfile = resolve; }));
+  let pending!: Promise<void>;
+  await act(async () => { pending = updateCurrentProfile!(); await drain(); });
+  meMock.mockResolvedValue(authResponse("user/b", "en"));
+  await act(async () => {
+    for (const listener of windowListeners.get("storage") ?? [])
+      listener({ key: "taslim:auth-session-change", newValue: "new-session" });
+    await drain();
+  });
+  expect(currentAccount).toBe("user/b");
+  await act(async () => { finishProfile(authResponse("user/a", "en")); await pending; await drain(); });
+  expect(currentAccount).toBe("user/b");
+});
+
+
+it("keeps the mounted form masked and intact during a transient session check failure", async () => {
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await mount();
+  await act(async () => { setUnsaved!("unfinished text"); await drain(); });
+  meMock.mockRejectedValueOnce(Object.assign(new Error("offline"), { status: 503 }));
+  await act(async () => {
+    for (const listener of windowListeners.get("focus") ?? []) listener({});
+    await drain();
+  });
+  expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
+  expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
+  expect(currentUnsaved).toBe("unfinished text");
+  expect(currentAccount).toBe("user/a");
+
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await act(async () => {
+    for (const listener of windowListeners.get("focus") ?? []) listener({});
+    await drain();
+  });
+  expect(container.firstChild?.getAttribute("hidden")).toBeNull();
+  expect(currentUnsaved).toBe("unfinished text");
+  expect(currentAccount).toBe("user/a");
+});
+
+it("retains the user's saved draft across session expiry and restores it for the same account", async () => {
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await mount();
+  expect(persistSocialDraft(a, draft)).toBe(true);
+  meMock.mockRejectedValueOnce(Object.assign(new Error("expired"), { status: 401 }));
+  await act(async () => {
+    for (const listener of windowListeners.get("focus") ?? []) listener({});
+    await drain();
+  });
+  expect(currentAccount).toBeNull();
+  expect(readSocialDraft(a)?.prompt).toBe("private draft");
+  meMock.mockResolvedValue(authResponse("user/a", "en"));
+  await act(async () => { await refreshSession!(); await drain(); });
+  expect(currentAccount).toBe("user/a");
+  expect(readSocialDraft(a)?.prompt).toBe("private draft");
 });

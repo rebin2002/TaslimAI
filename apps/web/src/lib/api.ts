@@ -1485,7 +1485,12 @@ export const api = {
   createDocumentGenerationJob: (input: DocumentGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/document-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
   createPresentationGenerationJob: (input: PresentationGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/presentation-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
   createResearchGenerationJob: (input: ResearchGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/research-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
-  createSocialGenerationJob: (input: SocialGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/social-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
+  createSocialGenerationJob: (input: SocialGenerationInput, idempotencyKey = requestId(), expectedUserId?: string) =>
+    request<{ job: GenerationJob }>("/api/social-generation/jobs", generationInit({
+      method: "POST",
+      headers: expectedUserId ? { "X-Taslim-Expected-User": expectedUserId } : undefined,
+      body: JSON.stringify(input),
+    }, idempotencyKey), true).then((response) => response.job),
   getMovieProvider: () => request<{ provider: MovieProviderReadiness }>("/api/movie-studio/provider"),
   getCinematographyPresets: () => request<CinematographyPreset[]>("/api/movie-studio/cinematography/presets"),
   getCinematographyPlanningValues: () => request<{ shotSizes: string[]; framings: string[]; cameraAngles: string[]; cameraPositions: string[]; cameraMovements: string[]; compositionIntents: string[]; lensLookIntents: string[]; focalLengthIntents: string[]; depths: string[]; focusIntents: string[]; lightingIntents: string[]; subjectEmphases: string[]; visualTransitionIntents: string[]; exposureLooks: string[] }>("/api/movie-studio/cinematography/planning-values"),

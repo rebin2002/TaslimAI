@@ -22,6 +22,7 @@ type AuthContextValue = {
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+const AUTH_SESSION_CHANGE_KEY = "taslim:auth-session-change";
 
 // #992 compatibility: the pack key represents every installed language, while
 // the legacy account key must still record explicit EN/AR/Sorani choices.
@@ -38,29 +39,114 @@ function saveExplicitAccountLanguagePack(storage: Storage, userId: string, packI
 export function AuthProvider({ children }: Readonly<{ children: React.ReactNode }>) {
   const [session, setSession] = useState<AuthResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const { getLocaleSource, languagePackId, setLanguagePack } = useLocale();
+  const [revalidation, setRevalidation] = useState<"checking" | "unavailable" | null>(null);
+  const { getLocaleSource, languagePackId, setLanguagePack, t } = useLocale();
   const router = useRouter();
   const sessionLanguagePackInitialized = useRef<string | null>(null);
   const authRequestGeneration = useRef(0);
+  const authenticatedUserId = useRef<string | null>(null);
+  const sessionIsAuthenticated = useRef(false);
+  const authChannel = useRef<BroadcastChannel | null>(null);
+  const lastAuthEvent = useRef<string | null>(null);
+
+  const notifyOtherTabs = useCallback(() => {
+    const event = `${Date.now()}-${Math.random()}`;
+    try { window.localStorage.setItem(AUTH_SESSION_CHANGE_KEY, event); } catch { /* Storage may be unavailable. */ }
+    try { authChannel.current?.postMessage(event); } catch { /* Focus revalidation remains available. */ }
+  }, []);
+
+  const adoptSession = useCallback((next: AuthResponse) => {
+    const previousId = authenticatedUserId.current;
+    if (previousId && previousId !== next.user.id) purgeSocialDraftsOnAccountBoundary(previousId);
+    authenticatedUserId.current = next.user.id;
+    sessionIsAuthenticated.current = true;
+    setSession(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     const request = ++authRequestGeneration.current;
     try {
       const next = await api.me();
       if (request !== authRequestGeneration.current) return;
-      setSession(next);
-    } catch {
+      adoptSession(next);
+      setRevalidation(null);
+    } catch (error) {
       if (request !== authRequestGeneration.current) return;
+      const unauthorized = typeof error === "object" && error !== null && "status" in error && error.status === 401;
+      if (sessionIsAuthenticated.current && !unauthorized) {
+        setRevalidation("unavailable");
+        return;
+      }
+      if (unauthorized) sessionIsAuthenticated.current = false;
       setSession(null);
+      setRevalidation(null);
       sessionLanguagePackInitialized.current = null;
     } finally {
       if (request === authRequestGeneration.current) setLoading(false);
     }
-  }, []);
+  }, [adoptSession]);
+
+  const invalidateSession = useCallback(async () => {
+    if (!sessionIsAuthenticated.current) {
+      await refresh();
+      return;
+    }
+    const request = ++authRequestGeneration.current;
+    setRevalidation("checking");
+    try {
+      const next = await api.me();
+      if (request !== authRequestGeneration.current) return;
+      adoptSession(next);
+      setRevalidation(null);
+    } catch (error) {
+      if (request !== authRequestGeneration.current) return;
+      if (typeof error === "object" && error !== null && "status" in error && error.status === 401) {
+        sessionIsAuthenticated.current = false;
+        setSession(null);
+        setLoading(false);
+        setRevalidation(null);
+      } else {
+        setRevalidation("unavailable");
+      }
+    }
+  }, [adoptSession, refresh]);
 
   // The refresh synchronizes React state with the server session after mount.
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    const revalidate = () => { void invalidateSession(); };
+    const receive = (event: string | null) => {
+      if (!event || lastAuthEvent.current === event) return;
+      lastAuthEvent.current = event;
+      revalidate();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === AUTH_SESSION_CHANGE_KEY) receive(event.newValue);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") revalidate();
+    };
+    const onFocus = () => revalidate();
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof window.BroadcastChannel === "function") {
+        channel = new window.BroadcastChannel(AUTH_SESSION_CHANGE_KEY);
+        channel.onmessage = (event: MessageEvent<unknown>) => receive(typeof event.data === "string" ? event.data : null);
+        authChannel.current = channel;
+      }
+    } catch { /* Storage notifications and focus revalidation remain available. */ }
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+      authChannel.current = null;
+      channel?.close();
+    };
+  }, [invalidateSession]);
   useEffect(() => {
     const user = session?.user;
     if (!user) {
@@ -136,26 +222,36 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
 
   const signIn = useCallback(async (input: LoginInput, redirectTo?: string) => {
     const request = ++authRequestGeneration.current;
-    const next = await api.login(input);
-    if (request !== authRequestGeneration.current) return;
-    setSession(next);
+    let next: AuthResponse;
+    try { next = await api.login(input); }
+    catch (error) { notifyOtherTabs(); await invalidateSession(); throw error; }
+    notifyOtherTabs();
+    if (request !== authRequestGeneration.current) { void invalidateSession(); return; }
+    adoptSession(next);
     if (redirectTo) router.replace(redirectTo);
     else router.push("/projects");
-  }, [router]);
+  }, [adoptSession, invalidateSession, notifyOtherTabs, router]);
 
   const register = useCallback(async (input: RegisterInput) => {
     const request = ++authRequestGeneration.current;
-    const next = await api.register(input);
-    if (request !== authRequestGeneration.current) return;
-    setSession(next);
+    let next: AuthResponse;
+    try { next = await api.register(input); }
+    catch (error) { notifyOtherTabs(); await invalidateSession(); throw error; }
+    notifyOtherTabs();
+    if (request !== authRequestGeneration.current) { void invalidateSession(); return; }
+    adoptSession(next);
     router.push("/projects");
-  }, [router]);
+  }, [adoptSession, invalidateSession, notifyOtherTabs, router]);
 
   const signOut = useCallback(async () => {
     const request = ++authRequestGeneration.current;
-    await api.logout();
-    if (request !== authRequestGeneration.current) return;
+    try { await api.logout(); }
+    catch (error) { notifyOtherTabs(); await invalidateSession(); throw error; }
+    notifyOtherTabs();
+    if (request !== authRequestGeneration.current) { void invalidateSession(); return; }
     purgeSocialDraftsOnAccountBoundary(session?.user.id);
+    authenticatedUserId.current = null;
+    sessionIsAuthenticated.current = false;
     setSession(null);
     sessionLanguagePackInitialized.current = null;
     setLanguagePack("en", { persist: false, source: "default" });
@@ -166,11 +262,13 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       // Storage can be unavailable; signing out and resetting in-memory state still succeeds.
     }
     router.push("/");
-  }, [router, session?.user.id, setLanguagePack]);
+  }, [invalidateSession, notifyOtherTabs, router, session?.user.id, setLanguagePack]);
 
   const updateProfile = useCallback(async (input: ProfileInput) => {
+    const request = authRequestGeneration.current;
     const next = await api.updateProfile(input);
-    setSession(next);
+    if (request !== authRequestGeneration.current) return;
+    adoptSession(next);
     // The profile endpoint persists the interface language. Apply the same
     // choice immediately so Account does not require a reload to switch copy,
     // document language, or direction.
@@ -183,14 +281,16 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         // The saved server preference and in-memory choice remain authoritative.
       }
     }
-  }, [setLanguagePack]);
+  }, [adoptSession, setLanguagePack]);
 
   const completeOnboarding = useCallback(async (input: OnboardingInput) => {
+    const request = authRequestGeneration.current;
     const next = await api.completeOnboarding(input);
+    if (request !== authRequestGeneration.current) return;
     // The picker only marks the locale source as a user choice when the reader actually
     // changed it, so read that before adoption rewrites the source.
     const selectionWasMade = getLocaleSource() === "user";
-    setSession(next);
+    adoptSession(next);
     if (defaultLanguagePackRegistry.has(input.preferredLanguage)) {
       setLanguagePack(input.preferredLanguage, { persist: false, source: "account" });
       // First-login selection becomes durable only after onboarding succeeds, and only
@@ -206,10 +306,18 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         }
       }
     }
-  }, [getLocaleSource, setLanguagePack]);
+  }, [adoptSession, getLocaleSource, setLanguagePack]);
 
   const value = useMemo(() => ({ user: session?.user ?? null, workspace: session?.personalWorkspace ?? null, loading, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, refresh, register, session, signIn, signOut, updateProfile]);
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={value}>
+    <div hidden={revalidation !== null} inert={revalidation !== null}>{children}</div>
+    {revalidation && <div className="loading-state" role="status" aria-live="polite">
+      {revalidation === "checking" ? t("auth.sessionChecking") : <>
+        <p>{t("auth.sessionCheckUnavailable")}</p>
+        <button type="button" onClick={() => { void invalidateSession(); }}>{t("chat.retry")}</button>
+      </>}
+    </div>}
+  </AuthContext.Provider>;
 }
 
 export function useAuth() {

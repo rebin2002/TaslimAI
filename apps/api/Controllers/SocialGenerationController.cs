@@ -29,6 +29,9 @@ public sealed class SocialGenerationController(
     {
         try
         {
+            var expectedUser = Request.Headers["X-Taslim-Expected-User"].FirstOrDefault();
+            if (expectedUser is not null && (!Guid.TryParse(expectedUser, out var expectedUserId) || expectedUserId != GetUserId()))
+                return ApiResults.Error(this, StatusCodes.Status409Conflict, "AUTHENTICATED_USER_CHANGED", "Your session changed. Please review your request and try again.");
             if (!options.Value.Enabled) return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "SOCIAL_STUDIO_UNAVAILABLE", "Social content generation is not available right now.");
             var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
             if (string.IsNullOrWhiteSpace(idempotencyKey)) return ApiResults.Error(this, StatusCodes.Status400BadRequest, "IDEMPOTENCY_KEY_REQUIRED", "A unique Idempotency-Key header is required for social generation.");

@@ -237,11 +237,9 @@ describe("Social Studio persisted draft: same-tab account switch (#688)", () => 
     // Left behind by an older build: no owner attribution, so ownership cannot be proven.
     tab.store.set(legacySocialDraftStorageKey(SHARED_WORKSPACE_ID), JSON.stringify(draftA()));
     expect(readSocialDraft(bAtShared())).toBeNull();
-    expect(retireLegacySocialDraft(bAtShared())).toBe("quarantined-removed");
-    expect(tab.store.has(legacySocialDraftStorageKey(SHARED_WORKSPACE_ID))).toBe(false);
-    expect(tab.dump()).not.toContain(PRIVATE_A.prompt);
-    expect(tab.dump()).not.toContain(PRIVATE_A.selectedFile);
-    // A's own later visit finds nothing either: the entry was removed, not migrated to a stranger.
+    expect(retireLegacySocialDraft(bAtShared())).toBe("quarantined-retained");
+    expect(tab.store.has(legacySocialDraftStorageKey(SHARED_WORKSPACE_ID))).toBe(true);
+    // The original bytes remain, but neither arriving identity can access them through the draft API.
     expect(readSocialDraft(aAtShared())).toBeNull();
   });
 

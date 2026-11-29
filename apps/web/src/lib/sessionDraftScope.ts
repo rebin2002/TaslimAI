@@ -311,21 +311,21 @@ function safeDecode(value: string | undefined): string | null {
   }
 }
 
-export type LegacyDraftDisposition = "promoted" | "superseded-removed" | "quarantined-removed" | "absent" | "storage-unavailable";
+export type LegacyDraftDisposition = "promoted" | "superseded-removed" | "quarantined-removed" | "quarantined-retained" | "absent" | "storage-unavailable";
 
 /**
  * Workspace-only legacy draft handling. The pre-#688 key format stored drafts with NO
  * owner attribution, so ownership cannot be proven for the current identity:
- * - unattributed payloads are quarantined: the legacy entry is removed and its
- *   content is NEVER returned or copied to any identity-scoped key. This guarantees a
- *   workspace-only legacy draft can never migrate across identities;
+ * - unattributed payloads are quarantined: their content is never returned or copied
+ *   to an identity-scoped key. The default removes the legacy entry. Callers can
+ *   explicitly retain it while keeping it inaccessible through the draft API;
  * - a legacy value that already carries a valid owner envelope is promoted only when
  *   the envelope owner exactly matches the caller, or superseded (legacy removed, the
  *   newer scoped entry kept) when the scoped key already exists;
  * - any other owner, or an anonymous/invalid caller, results in quarantine.
  * The return value is a disposition only; draft content is never exposed.
  */
-export function retireLegacyWorkspaceDraft(store: SessionDraftStore | null | undefined, legacyKey: string, namespace: string, principal: DraftPrincipal | null | undefined): LegacyDraftDisposition {
+export function retireLegacyWorkspaceDraft(store: SessionDraftStore | null | undefined, legacyKey: string, namespace: string, principal: DraftPrincipal | null | undefined, preserveUnattributed = false): LegacyDraftDisposition {
   const resolvedStore = safeStorage(store);
   if (!resolvedStore) return "storage-unavailable";
   const key = typeof legacyKey === "string" ? legacyKey : "";
@@ -346,7 +346,8 @@ export function retireLegacyWorkspaceDraft(store: SessionDraftStore | null | und
     }
     return "storage-unavailable";
   }
-  // Unattributed or foreign: quarantine. The payload is dropped, never surfaced.
+  // Unattributed or foreign data cannot be safely assigned to the arriving account.
+  if (preserveUnattributed) return "quarantined-retained";
   removeItem(resolvedStore, key);
   return "quarantined-removed";
 }

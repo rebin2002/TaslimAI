@@ -243,8 +243,7 @@ export function SocialStudioView() {
     initializedDraftWorkspace.current = workspaceId;
     skipNextDraftSave.current = true;
     restoreJobId.current = null;
-    // Retire any pre-#688 workspace-only entry before this identity could be shown its content:
-    // its owner cannot be proven, so it is removed rather than migrated (#688 criterion 5).
+    // Keep any ownerless old draft quarantined without displaying or attributing it.
     retireLegacySocialDraft({ userId: accountId, workspaceId });
     // Job ids from older builds were also workspace-only and could restore another identity's
     // generated preview from a cloned tab. Quarantine that unattributed pointer before restoring.
@@ -356,7 +355,7 @@ export function SocialStudioView() {
   async function create(event: React.FormEvent) {
     event.preventDefault();
     const requestScopeToken = activeDraftScopeToken;
-    if (!workspace || !requestScopeToken || !isSocialDraftScopeActive(hydratedDraftScope, requestScopeToken)) return;
+    if (!workspace || !accountId || !requestScopeToken || !isSocialDraftScopeActive(hydratedDraftScope, requestScopeToken)) return;
     if (prompt.trim().length < 3) { setError(t("social.required")); return; }
     const requestWorkspaceId = workspace.id;
     const requestAccountId = accountId;
@@ -368,7 +367,7 @@ export function SocialStudioView() {
     restoreJobId.current = null;
     setWorking(true); setError(""); setRestoreError(""); setCopyState("");
     try {
-      const job = await api.createSocialGenerationJob({ workspaceId: requestWorkspaceId, projectId: projectId || null, prompt: prompt.trim(), socialType, platform, tone, language, audience: audience.trim() || null, brandVoice: brandVoice.trim() || null, callToAction: callToAction.trim() || null, includeHashtags, includeEmojis, generateVariants, assetIds: selectedAssets, attachmentIds: selectedFiles });
+      const job = await api.createSocialGenerationJob({ workspaceId: requestWorkspaceId, projectId: projectId || null, prompt: prompt.trim(), socialType, platform, tone, language, audience: audience.trim() || null, brandVoice: brandVoice.trim() || null, callToAction: callToAction.trim() || null, includeHashtags, includeEmojis, generateVariants, assetIds: selectedAssets, attachmentIds: selectedFiles }, undefined, requestAccountId);
       if (!isSocialJobForWorkspace(job, requestWorkspaceId)) {
         if (settledInIssuingSession()) setError(t("social.createError"));
         return;

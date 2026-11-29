@@ -109,11 +109,11 @@ describe("socialStudioState", () => {
     vi.stubGlobal("window", { sessionStorage: { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) } });
     const legacyKey = legacySocialDraftStorageKey("workspace-1");
     values.set(legacyKey, JSON.stringify({ prompt: "SYNTHETIC pre-688 private draft", selectedAssets: ["synthetic-asset-688"] }));
-    // The identity that happens to arrive next cannot obtain the payload, and the entry leaves the tab.
+    // The arriving identity cannot obtain the ownerless payload; original bytes remain in the tab.
     expect(readSocialDraft({ userId: "user-1", workspaceId: "workspace-1" })).toBeNull();
-    expect(retireLegacySocialDraft({ userId: "user-1", workspaceId: "workspace-1" })).toBe("quarantined-removed");
-    expect(values.has(legacyKey)).toBe(false);
-    expect([...values.values()].join(" ")).not.toContain("SYNTHETIC pre-688 private draft");
+    expect(retireLegacySocialDraft({ userId: "user-1", workspaceId: "workspace-1" })).toBe("quarantined-retained");
+    expect(values.has(legacyKey)).toBe(true);
+    expect(readSocialDraft({ userId: "user-1", workspaceId: "workspace-1" })).toBeNull();
   });
   it("scrubs only the proven signing-out identity's drafts at the account boundary", () => {
     const values = new Map<string, string>();

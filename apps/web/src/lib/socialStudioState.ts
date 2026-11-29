@@ -155,9 +155,9 @@ export function isSocialDraftScopeActive(ownerToken: string | null | undefined, 
 }
 
 /**
- * Removes a pre-#688 workspace-only draft from this tab WITHOUT ever surfacing its content to the
+ * Quarantines a pre-#688 workspace-only draft in this tab without surfacing its content to the
  * identity that happens to arrive first: ownership of those entries cannot be proven, so they are
- * quarantined (removed) rather than migrated. The one exception the policy makes is an entry that
+ * retained without being loaded or attributed. The one exception the policy makes is an entry that
  * already carries this exact owner's envelope, which is promoted to the scoped address. The return
  * value is a disposition label only; it never contains draft content.
  */
@@ -165,7 +165,7 @@ export function retireLegacySocialDraft(target: SocialDraftTarget): LegacySocial
   const scope = resolveSocialDraftScope(target);
   const store = defaultSessionDraftStore();
   if (!scope || !store) return "storage-unavailable";
-  return retireLegacyWorkspaceDraft(store, legacySocialDraftStorageKey(scope.workspaceId), socialDraftNamespace, scope);
+  return retireLegacyWorkspaceDraft(store, legacySocialDraftStorageKey(scope.workspaceId), socialDraftNamespace, scope, true);
 }
 
 /**
