@@ -1491,6 +1491,35 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
 
     public Task<MovieProviderReadinessDto> ProviderReadinessAsync() => Task.FromResult(new MovieProviderReadinessDto(provider.IsAvailable, provider.SupportedOperations.ToArray()));
 
+    /// <summary>
+    /// Concurrent clip retries can read the same next continuity-snapshot version.
+    /// Retry only this queue caller's version allocation after the unique-version
+    /// constraint rejects the losing insert; the snapshot service contract is unchanged.
+    /// </summary>
+    private async Task<MovieCharacterContinuitySnapshotDto> BuildClipSnapshotAsync(
+        Guid movieProjectId, Guid sceneId, Guid? shotId, CancellationToken cancellationToken,
+        int? maximumPromptCharacters)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await continuity.BuildSnapshotForTargetAsync(
+                    movieProjectId, sceneId, shotId, persist: true,
+                    cancellationToken: cancellationToken,
+                    maximumPromptCharacters: maximumPromptCharacters);
+            }
+            catch (DbUpdateException) when (attempt < maxAttempts)
+            {
+                foreach (var entry in db.ChangeTracker.Entries<MovieCharacterContinuitySnapshot>()
+                             .Where(item => item.State == EntityState.Added).ToArray())
+                    entry.State = EntityState.Detached;
+                await Task.Delay(TimeSpan.FromMilliseconds(10 * attempt), cancellationToken);
+            }
+        }
+    }
+
     private async Task<MovieStudioGenerationResponse> QueueClipAsync(Guid userId, MovieProject movie, MovieScene scene, MovieShot? shot, MovieStudioGenerationRequest request, CancellationToken cancellationToken, string? idempotencyKey)
     {
         // Reject malformed replay keys before writing a speculative MovieClip or
@@ -1760,11 +1789,10 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             MovieCharacterContinuitySnapshotDto continuitySnapshot;
             try
             {
-                continuitySnapshot = await continuity.BuildSnapshotForTargetAsync(
+                continuitySnapshot = await BuildClipSnapshotAsync(
                     movie.Id,
                     scene.Id,
                     shot?.Id,
-                    persist: true,
                     cancellationToken: cancellationToken,
                     maximumPromptCharacters: maximumContinuityPromptCharacters);
             }
@@ -1870,7 +1898,16 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         {
             // CreateAsync commits the job, usage reservation, and queue entry in
             // one transaction. Any failure leaves this speculative clip unused.
-            await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+            try
+            {
+                if (await DetachRolledBackMovieJobAttemptAsync(userId, idempotencyKey))
+                    await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+            }
+            catch (Exception cleanupException)
+            {
+                logger.LogError(cleanupException,
+                    "Failed to reconcile a speculative Movie clip after job creation failed.");
+            }
             throw;
         }
         // The clip is persisted before the job because the job validator needs a
@@ -1935,6 +1972,41 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             .ToListAsync(cancellationToken);
         foreach (var clip in pendingClips)
             await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+    }
+
+    private async Task<bool> DetachRolledBackMovieJobAttemptAsync(Guid userId, string? idempotencyKey)
+    {
+        if (string.IsNullOrWhiteSpace(idempotencyKey))
+            return true;
+
+        var normalizedKey = idempotencyKey.Trim();
+        db.ChangeTracker.DetectChanges();
+        var trackedJobs = db.ChangeTracker.Entries<GenerationJob>()
+            .Where(entry => entry.Entity.CreatedByUserId == userId
+                && string.Equals(entry.Entity.IdempotencyKey, normalizedKey, StringComparison.Ordinal))
+            .ToArray();
+        if (trackedJobs.Length == 0)
+            return true;
+
+        var trackedJobIds = trackedJobs.Select(entry => entry.Entity.Id).ToHashSet();
+        var durableJobExists = await db.GenerationJobs.AsNoTracking().AnyAsync(
+            item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey,
+            CancellationToken.None);
+        if (durableJobExists)
+            return false;
+
+        // Commit may fail after SaveChanges has accepted the pending reservation
+        // and queue transition into the tracker. Detach only this request's rows,
+        // and only after confirming the idempotent job did not commit, so the
+        // speculative clip cleanup cannot replay stale transaction writes.
+        foreach (var reservation in db.ChangeTracker.Entries<UsageTransaction>()
+                     .Where(entry => entry.Entity.GenerationJobId is { } jobId && trackedJobIds.Contains(jobId))
+                     .ToArray())
+            reservation.State = EntityState.Detached;
+        foreach (var trackedJob in trackedJobs)
+            trackedJob.State = EntityState.Detached;
+
+        return true;
     }
 
     private async Task TryDiscardSpeculativeClipAsync(MovieClip clip, CancellationToken cancellationToken)
