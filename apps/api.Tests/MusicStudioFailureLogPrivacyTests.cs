@@ -51,7 +51,7 @@ public sealed class MusicStudioFailureLogPrivacyFactory : GenerationJobsApiFacto
 /// quoting the customer's words into its own exception text. The failure log must
 /// still describe only the failure.
 /// </summary>
-internal sealed class MusicStudioFailureLogProbeProvider : IMusicGenerationProvider
+internal sealed class MusicStudioFailureLogProbeProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     public string Key => "test";
 

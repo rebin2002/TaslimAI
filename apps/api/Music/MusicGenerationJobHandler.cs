@@ -11,6 +11,12 @@ using Taslim.Api.Usage;
 
 namespace Taslim.Api.Music;
 
+/// <summary>
+/// Explicit contract for in-process providers that never call a paid external service.
+/// Production adapters must use the margin guard unless they implement this contract.
+/// </summary>
+public interface INonBillableMusicGenerationProvider;
+
 public interface IMusicGenerationProvider
 {
     string Key { get; }
@@ -140,7 +146,7 @@ public sealed class MusicGenerationJobHandler(
 
         logger.LogInformation("Music generation started. JobId={JobId}; ProviderKey={ProviderKey}", job.Id, provider.Key);
         progress.Report(25);
-        if (MusicPaidProviderKeys.RequiresOwnerMargin(provider.Key))
+        if (provider is not INonBillableMusicGenerationProvider)
         {
             if (ownerMargin is null)
                 throw new GenerationBudgetRejectedException(

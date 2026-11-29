@@ -222,7 +222,7 @@ Assert.True((await playback.Content.ReadAsByteArrayAsync()).Length > 0);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 }
 
-internal sealed class DeterministicMusicProvider : IMusicGenerationProvider
+internal sealed class DeterministicMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     private static readonly byte[] Mp3 = CreateMinimalMp3();
 

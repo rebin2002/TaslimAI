@@ -85,7 +85,8 @@ public sealed class GenerationBudgetService(
     TaslimDbContext db,
     IOptions<GenerationBudgetOptions> options,
     ILogger<GenerationBudgetService> logger,
-    IMusicOwnerMarginService? musicOwnerMargin = null) : IGenerationBudgetService
+    IMusicOwnerMarginService? musicOwnerMargin = null,
+    IEnumerable<IMusicGenerationProvider>? musicProviders = null) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
 
@@ -94,7 +95,11 @@ public sealed class GenerationBudgetService(
         if (string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
         {
             var selectedProvider = !string.IsNullOrWhiteSpace(provider) ? provider : job.Provider;
-            if (MusicPaidProviderKeys.RequiresOwnerMargin(selectedProvider))
+            // Use the same first provider selection as the Music handler. Unknown registrations
+            // are treated as billable, including missing providers and future paid adapters.
+            var selected = musicProviders?.FirstOrDefault(item =>
+                string.Equals(item.Key, selectedProvider, StringComparison.OrdinalIgnoreCase));
+            if (selected is not INonBillableMusicGenerationProvider)
             {
                 if (musicOwnerMargin is null)
                     throw new GenerationBudgetRejectedException(

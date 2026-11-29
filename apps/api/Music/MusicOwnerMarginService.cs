@@ -96,15 +96,6 @@ public static class MusicOwnerMarginPolicy
     }
 }
 
-public static class MusicPaidProviderKeys
-{
-    // These are the only production Music providers currently registered by the API. Test providers
-    // use separate keys and remain available to exercise the no-charge integration path.
-    public static bool RequiresOwnerMargin(string? providerKey) =>
-        string.Equals(providerKey?.Trim(), "mubert", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(providerKey?.Trim(), "stable-audio", StringComparison.OrdinalIgnoreCase);
-}
-
 public sealed record MusicOwnerMarginUpdateResult(bool Updated, decimal MinimumMarginPercent);
 
 public interface IMusicOwnerMarginService
@@ -206,8 +197,6 @@ public sealed class MusicOwnerMarginService(
         Guid generationJobId,
         CancellationToken cancellationToken = default)
     {
-        if (!MusicPaidProviderKeys.RequiresOwnerMargin(providerKey)) return;
-
         var minimumMarginPercent = await GetMinimumMarginPercentAsync(cancellationToken);
         var evidence = await evidenceSource.GetDispatchEvidenceAsync(generationJobId, cancellationToken);
         var decision = MusicOwnerMarginPolicy.Evaluate(minimumMarginPercent, evidence);

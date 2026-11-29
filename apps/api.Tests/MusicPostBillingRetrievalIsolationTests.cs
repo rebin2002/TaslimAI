@@ -317,7 +317,7 @@ public sealed class MusicOutageApiFactory : GenerationJobsApiFactory
 /// could not be transported after the bounded GET re-fetches (the Stable Audio and Mubert
 /// exhaustion paths, asserted separately in their own provider tests).
 /// </summary>
-internal sealed class RetrievalFailedMusicProvider : IMusicGenerationProvider
+internal sealed class RetrievalFailedMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     public string Key => "test";
 
@@ -325,7 +325,7 @@ internal sealed class RetrievalFailedMusicProvider : IMusicGenerationProvider
         => throw new MusicOutputRetrievalFailedException();
 }
 
-internal sealed class OutageMusicProvider : IMusicGenerationProvider
+internal sealed class OutageMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     public string Key => "test";
 
@@ -658,7 +658,7 @@ public sealed class MusicUnconfirmedSubmissionApiFactory : GenerationJobsApiFact
 /// then lost contact: the polling path exhausted its bounded retries without ever observing completion.
 /// The submission counter is the test-side measure of "a second billable generation was created".
 /// </summary>
-internal sealed class UnconfirmedSubmissionMusicProvider : IMusicGenerationProvider
+internal sealed class UnconfirmedSubmissionMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     private int submissions;
     public string Key => "test";
@@ -678,7 +678,7 @@ internal sealed class UnconfirmedSubmissionMusicProvider : IMusicGenerationProvi
 /// provider accepted the paid generation, which the real providers signal with
 /// MusicProviderCancellationWithAcceptedSubmissionException and which the retry endpoint must refuse.
 /// </summary>
-internal sealed class PostureMusicProvider : IMusicGenerationProvider
+internal sealed class PostureMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     private int submissions;
     public string Key => "test";

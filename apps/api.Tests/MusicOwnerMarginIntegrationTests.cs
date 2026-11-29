@@ -245,6 +245,29 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
             Assert.Equal("MUSIC_MARGIN_REVENUE_UNPROVEN", reserveFailure.Code);
             Assert.False(await db.GenerationProviderAttempts.AnyAsync(item => item.GenerationJobId == job.Id));
 
+            // Unknown future adapters must be guarded even before they are registered as known
+            // billable vendors. Reject before an attempt is persisted or a provider can be called.
+            var unknownProviderFailure = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(
+                job,
+                "future-provider",
+                "owner-margin-test-model",
+                new GenerationCostEstimate(true, 0.05m, UsageCurrencies.Usd, "test", DateTime.UtcNow, "test", [])));
+            Assert.Equal("MUSIC_MARGIN_REVENUE_UNPROVEN", unknownProviderFailure.Code);
+            Assert.False(await db.GenerationProviderAttempts.AnyAsync(item => item.GenerationJobId == job.Id));
+
+            var futureProvider = new FuturePaidMusicProvider();
+            var futureHandler = new MusicGenerationJobHandler(
+                [futureProvider],
+                Options.Create(new MusicGenerationOptions { Enabled = true, ProviderKey = futureProvider.Key }),
+                NullLogger<MusicGenerationJobHandler>.Instance,
+                scope.ServiceProvider.GetRequiredService<IMusicOwnerMarginService>());
+            var unknownDispatchFailure = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => futureHandler.ExecuteAsync(
+                job,
+                new Progress<int>(),
+                CancellationToken.None));
+            Assert.Equal("MUSIC_MARGIN_REVENUE_UNPROVEN", unknownDispatchFailure.Code);
+            Assert.Equal(0, futureProvider.Calls);
+
             var unwiredBudget = new GenerationBudgetService(
                 db,
                 Options.Create(new GenerationBudgetOptions()),
@@ -316,5 +339,18 @@ public sealed class MusicOwnerMarginPolicyTests
         var unknownPending = MusicOwnerMarginPolicy.Evaluate(30m, missingMaximum);
         Assert.False(unknownPending.Allowed);
         Assert.Equal("MUSIC_MARGIN_MAXIMUM_UNPROVEN", unknownPending.RejectionCode);
+    }
+}
+
+
+internal sealed class FuturePaidMusicProvider : IMusicGenerationProvider
+{
+    public string Key => "future-provider";
+    public int Calls { get; private set; }
+
+    public Task<MusicProviderResult> GenerateAsync(MusicGenerationInput request, CancellationToken cancellationToken = default)
+    {
+        Calls++;
+        throw new InvalidOperationException("A future paid provider was dispatched without evidence.");
     }
 }

@@ -558,7 +558,7 @@ public sealed class MusicLeaseRecoveryApiFactory : GenerationJobsApiFactory
 /// for "a second billable generation was created". It produces the same minimal MP3 the deterministic
 /// provider uses so that a deliberate customer retry behaves like a normal successful generation.
 /// </summary>
-internal sealed class CountingMusicProvider : IMusicGenerationProvider
+internal sealed class CountingMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     private static readonly byte[] Mp3 = CreateMinimalMp3();
 
@@ -1663,7 +1663,7 @@ internal enum AcceptedCancellationMode
 /// through the sink the worker attaches, and its submission counter is the ground truth for "was a second
 /// generation paid for". No real provider is ever approached.
 /// </summary>
-internal sealed class AcceptedCancellationMusicProvider : IMusicGenerationProvider
+internal sealed class AcceptedCancellationMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     public const string AcceptedOperationId = "op-accepted-before-the-crash";
 
