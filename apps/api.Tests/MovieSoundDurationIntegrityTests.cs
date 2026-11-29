@@ -190,6 +190,12 @@ public sealed class MovieSoundFailureSettlementTests : IClassFixture<MovieSoundF
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
         Assert.Equal("{\"synthetic\":true}", usage.SafeMetadataJson);
+
+        var providerAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(GenerationProviderAttemptStatus.Failed, providerAttempt.Status);
+        Assert.Equal(GenerationJobErrorCodes.MovieSoundOutputInvalid, providerAttempt.FailureCode);
+        Assert.Equal(BillableInvalidDurationMovieSoundProvider.ActualCostUsd, providerAttempt.ActualProviderCostUsd);
+        Assert.True(providerAttempt.ActualProviderCostKnown);
     }
 
     private static async Task<AuthResponse> RegisterAsync(HttpClient client)
