@@ -68,6 +68,8 @@ public sealed class OpenAlexWorksAdapterTests
         Assert.Equal("test", query["search"]);
         Assert.Equal("discovery@taslim.test", query["mailto"]);
         Assert.Contains("abstract_inverted_index", query["select"]);
+        Assert.Contains("referenced_works_count", query["select"]);
+        Assert.DoesNotContain("referenced_by_count", query["select"]);
         Assert.Equal("5", query["per-page"]);
         Assert.Equal("1", query["page"]);
         Assert.Equal("https", handler.LastRequest.RequestUri!.Scheme);
