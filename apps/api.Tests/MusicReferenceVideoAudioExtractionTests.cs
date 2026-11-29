@@ -86,7 +86,9 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         });
         Assert.Equal("reference.mp4", Path.GetFileName(plan.InputFilePath));
         Assert.Equal("audio.mp3", Path.GetFileName(plan.OutputFilePath));
-        Assert.Matches("^[0-9a-f]{32}$", Path.GetFileName(Path.GetDirectoryName(plan.InputFilePath)!));
+        Assert.StartsWith("taslim-ref-", Path.GetFileName(Path.GetDirectoryName(plan.InputFilePath)!));
+        var inputArgs = plan.ArgumentList.TakeWhile(arg => arg != "-i").ToArray();
+        Assert.Contains("-protocol_whitelist file -f mov -enable_drefs 0 -use_absolute_path 0", string.Join(" ", inputArgs));
 
         // The private workspace (staged source + output) is fully removed on success too.
         Assert.False(File.Exists(plan.InputFilePath));
@@ -345,50 +347,19 @@ public sealed class MusicReferenceVideoAudioExtractionTests
     }
 
     [Fact]
-    public void SourceAcceptsOnlyAuthorizedPrivateVideoHandles_NeverUrlsWorkspacesOrTraversals()
+    public void SourceAcceptsOnlyAnAlreadyOpenedAuthorizedStream()
     {
-        // Arbitrary URL strings are not rooted paths and are rejected outright.
+        var factory = Assert.Single(typeof(MusicReferenceVideoAudioSource).GetMethods(
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly));
+        Assert.Equal(typeof(Stream), factory.GetParameters()[0].ParameterType);
+        Assert.Equal(
+            MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType,
+            ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
+                new MemoryStream(Mp4LikeVideoBytes()), 4096, "video/webm")));
         Assert.Equal(
             MusicReferenceVideoAudioExtractionCodes.InvalidSource,
-            ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateFile(
-                "https://evil.example/private.mp4", Path.GetTempPath(), MusicReferenceVideoAudioSource.Mp4MediaType)));
-
-        // Traversal outside the authorized private root is rejected before any open.
-        var root = Path.Combine(Path.GetTempPath(), "taslim-refroot-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            Assert.Equal(
-                MusicReferenceVideoAudioExtractionCodes.InvalidSource,
-                ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateFile(
-                    Path.Combine(root, "..", "..", "escape.mp4"), root, MusicReferenceVideoAudioSource.Mp4MediaType)));
-
-            // Only the whitelisted video extensions and media types are accepted.
-            Assert.Equal(
-                MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType,
-                ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateFile(
-                    Path.Combine(root, "clip.mkv"), root, MusicReferenceVideoAudioSource.Mp4MediaType)));
-            Assert.Equal(
-                MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType,
-                ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
-                    new MemoryStream(Mp4LikeVideoBytes()), 4096, "video/webm")));
-            Assert.Equal(
-                MusicReferenceVideoAudioExtractionCodes.InvalidSource,
-                ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
-                    new MemoryStream(Array.Empty<byte>()), 0, MusicReferenceVideoAudioSource.Mp4MediaType)));
-
-            // A real file inside the root is accepted.
-            var inside = Path.Combine(root, "clip.mp4");
-            File.WriteAllBytes(inside, Mp4LikeVideoBytes());
-            var handle = MusicReferenceVideoAudioSource.FromAuthorizedPrivateFile(
-                inside, root, MusicReferenceVideoAudioSource.Mp4MediaType);
-            Assert.Equal(MusicReferenceVideoAudioSource.Mp4MediaType, handle.MediaContentType);
-            Assert.Equal(new FileInfo(inside).Length, handle.DeclaredSizeBytes);
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
+            ThrowsCode(() => MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
+                new MemoryStream(Array.Empty<byte>()), 0, MusicReferenceVideoAudioSource.Mp4MediaType)));
     }
 
     [Fact]
@@ -399,9 +370,11 @@ public sealed class MusicReferenceVideoAudioExtractionTests
         try
         {
             var inside = Path.Combine(root, "authorized.mp4");
-            File.WriteAllBytes(inside, Mp4LikeVideoBytes(8192));
-            var handle = MusicReferenceVideoAudioSource.FromAuthorizedPrivateFile(
-                inside, root, MusicReferenceVideoAudioSource.Mp4MediaType);
+            var expected = Mp4LikeVideoBytes(8192);
+            File.WriteAllBytes(inside, expected);
+            using var stream = File.OpenRead(inside);
+            var handle = MusicReferenceVideoAudioSource.FromAuthorizedPrivateStream(
+                stream, stream.Length, MusicReferenceVideoAudioSource.Mp4MediaType);
 
             var fake = new FakeProcessor
             {
@@ -418,7 +391,7 @@ public sealed class MusicReferenceVideoAudioExtractionTests
 
             Assert.Equal(1024, result.AudioBytes.Length);
             // The authorized source file itself is untouched (private storage not mutated).
-            Assert.Equal(new FileInfo(inside).Length, new FileInfo(inside).Length);
+            Assert.Equal(expected, File.ReadAllBytes(inside));
             // Two audio tracks is still a valid reference: extraction proceeds.
             Assert.Equal(1, fake.ExtractCallCount);
         }

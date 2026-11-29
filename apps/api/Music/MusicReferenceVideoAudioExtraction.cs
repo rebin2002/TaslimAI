@@ -13,16 +13,15 @@ namespace Taslim.Api.Music;
 //
 // Security posture:
 // - Only a caller-authorized private source handle is accepted. The handle can be created
-//   from an already-opened stream or from an absolute path proven to live inside a caller
-//   supplied authorized private-storage root (path-traversal guarded via full-path resolution
-//   and ordinal prefix containment). No URL, workspace id, asset id, or name-controlled file
+//   only from the exact already-opened stream returned by the authorized storage layer;
+//   the extractor never resolves or re-opens a source by name. No URL or name-controlled file
 //   path ever reaches this API.
 // - Type (ISO-BMFF video only), declared size, actual size, container, duration and the
 //   presence of at least one decodable audio track are all validated before extraction is
 //   attempted, so a silent or malformed video never reaches the encoder.
 // - Media work runs through a typed argument list (ProcessStartInfo.ArgumentList with
 //   UseShellExecute=false); no command string is ever handed to a shell. Temporary file names
-//   are server-generated GUIDs, never caller data.
+//   are server-generated, never caller data.
 // - Processor failures surface only fixed sanitized codes; raw stderr, temp paths and any
 //   nested exception content are dropped so content and secrets cannot leak.
 // - The private temp workspace is always removed (finally path) on success, validation
@@ -72,17 +71,17 @@ public sealed class MusicReferenceVideoAudioExtractionException : Exception
 
 /// <summary>A caller-authorized reference video that already lives in private storage.
 /// Deliberately exposes no Url, WorkspaceId, AssetId, original name or host-controllable file
-/// path; construction is only possible through the two guarded factories below.</summary>
+/// path; construction requires an already-opened, authorized stream.</summary>
 public sealed class MusicReferenceVideoAudioSource
 {
     public const string Mp4MediaType = "video/mp4";
     public const string QuickTimeMediaType = "video/quicktime";
 
-    private readonly Func<Stream> openStream;
+    private Stream? content;
 
-    private MusicReferenceVideoAudioSource(Func<Stream> openStream, string mediaType, long declaredSizeBytes)
+    private MusicReferenceVideoAudioSource(Stream content, string mediaType, long declaredSizeBytes)
     {
-        this.openStream = openStream;
+        this.content = content;
         MediaContentType = mediaType;
         DeclaredSizeBytes = declaredSizeBytes;
     }
@@ -97,48 +96,17 @@ public sealed class MusicReferenceVideoAudioSource
     {
         if (content is null || !content.CanRead)
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
-        if (declaredSizeBytes <= 0 || declaredSizeBytes > long.MaxValue)
+        if (declaredSizeBytes <= 0)
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
         var normalized = NormalizeMediaType(mediaContentType);
         if (normalized is null)
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType);
-        return new MusicReferenceVideoAudioSource(() => content, normalized, declaredSizeBytes);
-    }
-
-    /// <summary>Opens an absolute file that lives inside the caller-provided authorized
-    /// private-storage root. The path is fully resolved and must still be contained in the
-    /// root after resolution, so "..\..\" traversal (or any escape) is rejected without the
-    /// file ever being opened. The path must additionally carry an allowed video extension.</summary>
-    public static MusicReferenceVideoAudioSource FromAuthorizedPrivateFile(string absoluteFilePath, string authorizedRootDirectory, string mediaContentType, CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(absoluteFilePath) || string.IsNullOrWhiteSpace(authorizedRootDirectory) || !Path.IsPathRooted(absoluteFilePath))
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
-        var normalized = NormalizeMediaType(mediaContentType);
-        if (normalized is null)
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType);
-
-        var extension = Path.GetExtension(absoluteFilePath);
-        if (!string.Equals(extension, ".mp4", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(extension, ".mov", StringComparison.OrdinalIgnoreCase))
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.UnsupportedMediaType);
-
-        var resolvedFile = Path.GetFullPath(absoluteFilePath);
-        var resolvedRoot = Path.GetFullPath(authorizedRootDirectory);
-        if (!resolvedRoot.EndsWith(Path.DirectorySeparatorChar))
-            resolvedRoot += Path.DirectorySeparatorChar;
-        if (!resolvedFile.StartsWith(resolvedRoot, StringComparison.Ordinal))
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
-
-        var info = new FileInfo(resolvedFile);
-        if (!info.Exists || info.Length <= 0)
-            throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
-
-        return new MusicReferenceVideoAudioSource(() => OpenReadShared(resolvedFile), normalized, info.Length);
+        return new MusicReferenceVideoAudioSource(content, normalized, declaredSizeBytes);
     }
 
     internal Stream OpenStream()
     {
-        return openStream() ?? throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
+        return Interlocked.Exchange(ref content, null) ?? throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InvalidSource);
     }
 
     internal long CopyTo(Stream target, long hardLimitBytes, ProbeHeaderCapture header, CancellationToken cancellationToken)
@@ -184,11 +152,6 @@ public sealed class MusicReferenceVideoAudioSource
         {
             return buffer.AsSpan(0, filled).ToArray();
         }
-    }
-
-    private static Stream OpenReadShared(string path)
-    {
-        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
     }
 
     private static string? NormalizeMediaType(string? mediaContentType)
@@ -282,10 +245,8 @@ public sealed class MusicReferenceVideoAudioExtractor
         if (source.DeclaredSizeBytes > options.MaxInputBytes)
             throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.InputTooLarge);
 
-        var workspaceRoot = Path.Combine(Path.GetTempPath(), "taslim-music-reference-audio");
-        Directory.CreateDirectory(workspaceRoot);
-        var workspace = Path.Combine(workspaceRoot, Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(workspace);
+        // Atomically allocate a non-shared private directory; Unix creates it owner-only.
+        var workspace = Directory.CreateTempSubdirectory("taslim-ref-").FullName;
         var extension = source.MediaContentType == MusicReferenceVideoAudioSource.QuickTimeMediaType ? ".mov" : ".mp4";
         var inputPath = Path.Combine(workspace, "reference" + extension);
         var outputPath = Path.Combine(workspace, "audio.mp3");
@@ -345,7 +306,7 @@ public sealed class MusicReferenceVideoAudioExtractor
                 throw new MusicReferenceVideoAudioExtractionException(MusicReferenceVideoAudioExtractionCodes.MissingAudioTrack);
 
             // Stage 5: build the audio-only plan as a typed argument vector. No shell string,
-            // no caller-controlled names (workspace file names are server-generated GUIDs).
+            // no caller-controlled names (workspace names are server-generated).
             var plan = BuildExtractionPlan(inputPath, outputPath);
 
             // Stage 6: run extraction through the injected processor and enforce output bounds.
@@ -399,6 +360,8 @@ public sealed class MusicReferenceVideoAudioExtractor
             "-loglevel", "error",
             "-nostdin",
             "-threads", "2",
+            "-protocol_whitelist", "file",
+            "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
             "-i", inputPath,
             "-vn",                       // drop video entirely: only the audio track is read
             "-map", "0:a:0",             // first audio stream of the single authorized input
@@ -470,8 +433,9 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
             "-v", "error",
             "-hide_banner",
             "-print_format", "json",
-            "-show_format",
-            "-show_streams",
+            "-protocol_whitelist", "file",
+            "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
+            "-show_entries", "format=format_name,duration:stream=codec_type,duration",
             "--", inputFilePath,
         };
         var (exitCode, stdout) = await RunAsync(ffprobePath, arguments, readStandardOutput: true, TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
@@ -609,13 +573,15 @@ public sealed class FfmpegMusicReferenceVideoAudioProcessor : IMusicReferenceVid
         var builder = new System.Text.StringBuilder();
         char[] buffer = new char[4096];
         int read;
-        while ((read = await reader.ReadBlockAsync(buffer, 0, Math.Min(buffer.Length, limitChars - builder.Length)).ConfigureAwait(false)) > 0)
+        bool overflow = false;
+        while ((read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
         {
-            builder.Append(buffer, 0, read);
-            if (builder.Length >= limitChars)
-                break;
+            var keep = Math.Min(read, limitChars - builder.Length);
+            if (keep != read) overflow = true;
+            builder.Append(buffer, 0, keep);
         }
-        return builder.ToString();
+        // Drain to EOF so a verbose probe cannot deadlock on a full pipe. Never parse truncated JSON.
+        return overflow ? string.Empty : builder.ToString();
     }
 
     private static void TryKill(Process process)
