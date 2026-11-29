@@ -50,8 +50,9 @@ public sealed class MovieMissingInsertDecisionAuthorizationApiTests : IClassFixt
             new MovieMissingInsertMaterializeRequest());
 
         Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
-        Assert.Equal(await ErrorIdentityAsync(foreign), await ErrorIdentityAsync(missing));
-        Assert.Equal("MOVIE_PROJECT_NOT_FOUND", (await ErrorIdentityAsync(foreign)).Code);
+        var identity = await ErrorIdentityAsync(foreign);
+        Assert.Equal(identity, await ErrorIdentityAsync(missing));
+        Assert.Equal("MOVIE_PROJECT_NOT_FOUND", identity.Code);
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
