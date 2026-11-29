@@ -64,7 +64,8 @@ public sealed class PasswordResetEmailWorker(
             .AsNoTracking()
             .Where(item =>
                 (item.Status == PasswordResetDeliveryStates.Pending && item.NextAttemptAt <= now)
-                || (item.Status == PasswordResetDeliveryStates.Processing && item.LeaseExpiresAt <= now))
+                || (item.Status == PasswordResetDeliveryStates.Processing
+                    && (item.LeaseExpiresAt == null || item.LeaseExpiresAt <= now)))
             .OrderBy(item => item.NextAttemptAt)
             .Select(item => item.UserId)
             .Take(BatchSize)
