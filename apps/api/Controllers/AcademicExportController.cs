@@ -249,6 +249,9 @@ public sealed class AcademicExportController(
     private IActionResult? ValidateBibliography(AcademicSavedReport report)
     {
         var violations = new List<string>();
+        var bibliographyIds = report.Sources.Select(source => source.CitationId).ToHashSet(StringComparer.Ordinal);
+        if (report.CitedCitationIds.Any(id => !bibliographyIds.Contains(id)))
+            violations.Add("a citation has no matching saved source");
         var gateEntries = new List<AcademicBibliographyEntry>();
         foreach (var source in report.Sources)
         {
@@ -261,8 +264,8 @@ public sealed class AcademicExportController(
             }
             gateEntries.Add(new AcademicBibliographyEntry(
                 AcademicReportDocxRenderer.BibliographyLine(source),
-                Doi: null,
-                Isbn: null,
+                Doi: source.ScholarlyCitation?.Doi,
+                Isbn: source.ScholarlyCitation?.Isbn,
                 Url: source.Url,
                 MarkedSyntheticPlaceholder: AcademicReportDocxRenderer.BibliographyLine(source).Contains("format sample", StringComparison.OrdinalIgnoreCase)));
         }
