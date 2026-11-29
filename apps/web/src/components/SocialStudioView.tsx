@@ -7,7 +7,7 @@ import { Check, CheckCircle2, Copy, FileText, Image as ImageIcon, LoaderCircle, 
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import { ApiError, api, type Asset, type GenerationJob, type Project, type SocialJobResult, type SocialPost, type StoredFile } from "@/lib/api";
-import { canCancelSocialJob, clearSocialActiveJobId, clearSocialDraft, displaySocialProgress, formatSocialPostForCopy, isSocialAssetSelectable, isSocialDraftScopeActive, isSocialJobForWorkspace, isSocialSourceReady, nextSocialPollDelay, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, purgeSocialDraftsOnAccountBoundary, readSocialActiveJobId, readSocialDraft, retireLegacySocialActiveJobId, retireLegacySocialDraft, shouldPollSocialJob, socialDraftScopeToken, socialStudioState, type SocialPreviewPlatform } from "@/lib/socialStudioState";
+import { canCancelSocialJob, clearSocialActiveJobId, clearSocialDraft, displaySocialProgress, formatSocialPostForCopy, isSocialAssetSelectable, isSocialDraftScopeActive, isSocialJobForWorkspace, isSocialSourceReady, nextSocialPollDelay, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, purgeSocialDraftsOnAccountBoundary, readSocialActiveJobId, readSocialDraft, retireLegacySocialDraft, shouldPollSocialJob, socialDraftScopeToken, socialStudioState, type SocialPreviewPlatform } from "@/lib/socialStudioState";
 
 const extensions = [".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"];
 type Language = "auto" | "en" | "ar" | "ku";
@@ -245,9 +245,8 @@ export function SocialStudioView() {
     restoreJobId.current = null;
     // Keep any ownerless old draft quarantined without displaying or attributing it.
     retireLegacySocialDraft({ userId: accountId, workspaceId });
-    // Job ids from older builds were also workspace-only and could restore another identity's
-    // generated preview from a cloned tab. Quarantine that unattributed pointer before restoring.
-    retireLegacySocialActiveJobId({ userId: accountId, workspaceId });
+    // Older workspace-only job pointers remain untouched for possible recovery. Only the
+    // identity-scoped pointer is read below, so an unknown owner is never attributed here.
     const draft = readSocialDraft({ userId: accountId, workspaceId });
     setCurrent(null);
     setCurrentScopeToken(null);

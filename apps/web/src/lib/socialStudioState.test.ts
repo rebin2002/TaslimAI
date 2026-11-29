@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GenerationJob } from "./api";
-import { clearSocialActiveJobId, clearSocialDraft, displaySocialProgress, formatSocialPostForCopy, isSocialDraftScopeActive, isSocialJobForWorkspace, isSocialSourceReady, legacySocialActiveJobStorageKey, legacySocialDraftStorageKey, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, purgeSocialDraftsOnAccountBoundary, readSocialActiveJobId, readSocialDraft, resolveSocialDraftScope, retireLegacySocialActiveJobId, retireLegacySocialDraft, socialActiveJobStorageKey, socialDraftScopeToken, socialDraftStorageKey, socialStudioState } from "./socialStudioState";
+import { clearSocialActiveJobId, clearSocialDraft, displaySocialProgress, formatSocialPostForCopy, isSocialDraftScopeActive, isSocialJobForWorkspace, isSocialSourceReady, legacySocialActiveJobStorageKey, legacySocialDraftStorageKey, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, purgeSocialDraftsOnAccountBoundary, readSocialActiveJobId, readSocialDraft, resolveSocialDraftScope, retireLegacySocialDraft, socialActiveJobStorageKey, socialDraftScopeToken, socialDraftStorageKey, socialStudioState } from "./socialStudioState";
 
 const job = (overrides: Partial<GenerationJob> = {}): GenerationJob => ({ id: "job-1", workspaceId: "workspace-1", projectId: null, jobType: "social.generate", status: "Running", title: null, progressPercent: 100, resultJson: null, errorCode: null, errorMessage: null, cancellationRequested: false, createdAt: "2026-01-01T00:00:00Z", queuedAt: null, startedAt: null, completedAt: null, failedAt: null, cancelledAt: null, outputs: [], ...overrides });
 
@@ -57,10 +57,12 @@ describe("socialStudioState", () => {
     expect(readSocialActiveJobId({ userId: "user-1", workspaceId: "workspace-2" })).toBeNull();
     const legacyKey = legacySocialActiveJobStorageKey("workspace-1");
     values.set(legacyKey, "unattributed-old-job");
-    expect(retireLegacySocialActiveJobId({ userId: "user-2", workspaceId: "workspace-1" })).toBe(true);
-    expect(values.has(legacyKey)).toBe(false);
+    expect(readSocialActiveJobId({ userId: "user-2", workspaceId: "workspace-1" })).toBeNull();
+    expect(values.get(legacyKey)).toBe("unattributed-old-job");
     clearSocialActiveJobId(owner);
     expect(readSocialActiveJobId(owner)).toBeNull();
+    purgeSocialDraftsOnAccountBoundary("user-1");
+    expect(values.get(legacyKey)).toBe("unattributed-old-job");
   });
   it("persists drafts for an identity + workspace pair and bounds values restored from session storage", () => {
     const values = new Map<string, string>();

@@ -55,19 +55,6 @@ export function persistSocialActiveJobId(target: SocialDraftTarget, jobId: strin
 export function clearSocialActiveJobId(target: SocialDraftTarget): boolean {
   return clearSessionDraft(defaultSessionDraftStore(), socialActiveJobNamespace, toSocialDraftPrincipal(target));
 }
-/** Remove an unattributed pre-#688 pointer without ever reading or restoring its job id. */
-export function retireLegacySocialActiveJobId(target: SocialDraftTarget): boolean {
-  const scope = resolveSocialDraftScope(target);
-  const store = defaultSessionDraftStore();
-  if (!scope || !store) return false;
-  try {
-    store.removeItem(legacySocialActiveJobStorageKey(scope.workspaceId));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function isSocialJobForWorkspace(job: GenerationJob | null, workspaceId: string | null | undefined) {
   return !!job && !!workspaceId && job.workspaceId === workspaceId && typeof job.jobType === "string" && job.jobType.trim().toLowerCase() === "social.generate";
 }

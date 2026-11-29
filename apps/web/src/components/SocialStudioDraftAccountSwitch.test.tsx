@@ -18,7 +18,7 @@
  *   4. Navigating back to A restores A's draft (within-account navigation is preserved), and B's
  *      private copy stays unreachable from A.
  *   5. The departing identity's persisted drafts are scrubbed at the account boundary, and a
- *      pre-#688 workspace-only entry is removed without ever being shown.
+ *      pre-#688 workspace-only entries are retained without ever being shown.
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -150,7 +150,7 @@ vi.mock("lucide-react", () => {
 });
 
 import { SocialStudioView } from "./SocialStudioView";
-import { legacySocialDraftStorageKey, persistSocialDraft, readSocialActiveJobId, socialDraftStorageKey, type SocialStudioDraft } from "@/lib/socialStudioState";
+import { legacySocialActiveJobStorageKey, legacySocialDraftStorageKey, persistSocialDraft, readSocialActiveJobId, socialDraftStorageKey, type SocialStudioDraft } from "@/lib/socialStudioState";
 
 /** Synthetic identities sharing ONE workspace id — the condition #688 turns on. */
 const ACCOUNT_A = "synthetic-account-a-688";
@@ -358,15 +358,33 @@ describe("Social Studio same-tab account switch, rendered through the studio (#6
 
   it("does not show or attribute an ownerless pre-#688 workspace-only draft", async () => {
     // Seed what an older build left in this tab: no owner attribution at all.
-    storage.set(legacySocialDraftStorageKey(SHARED_WORKSPACE.id), JSON.stringify({ prompt: PRIVATE_A, brandVoice: PRIVATE_A_VOICE, selectedAssets: [PRIVATE_A_ASSET] }));
+    const legacyDraftKey = legacySocialDraftStorageKey(SHARED_WORKSPACE.id);
+    const legacyJobKey = legacySocialActiveJobStorageKey(SHARED_WORKSPACE.id);
+    const oldDraft = JSON.stringify({ prompt: PRIVATE_A, brandVoice: PRIVATE_A_VOICE, selectedAssets: [PRIVATE_A_ASSET] });
+    storage.set(legacyDraftKey, oldDraft);
+    storage.set(legacyJobKey, "synthetic-unowned-job");
     await signInAs(ACCOUNT_B);
     await mount();
     await flushAutosave();
     expect(promptBox()?.value ?? "").toBe("");
     expect(renderedText()).not.toContain(PRIVATE_A);
     expect(renderedText()).not.toContain(PRIVATE_A_VOICE);
-    expect(storage.has(legacySocialDraftStorageKey(SHARED_WORKSPACE.id))).toBe(true);
+    expect(storage.get(legacyDraftKey)).toBe(oldDraft);
+    expect(storage.get(legacyJobKey)).toBe("synthetic-unowned-job");
+    expect(harness.api.getGenerationJob).not.toHaveBeenCalledWith("synthetic-unowned-job");
+    harness.auth.user = null;
+    harness.auth.workspace = null;
+    await rerender();
+    await flushAutosave();
+    expect(storage.get(legacyDraftKey)).toBe(oldDraft);
+    expect(storage.get(legacyJobKey)).toBe("synthetic-unowned-job");
+    await signInAs(ACCOUNT_A);
+    await reloadTab();
+    await flushAutosave();
     expect(renderedText()).not.toContain(PRIVATE_A);
+    expect(storage.get(legacyDraftKey)).toBe(oldDraft);
+    expect(storage.get(legacyJobKey)).toBe("synthetic-unowned-job");
+    expect(harness.api.getGenerationJob).not.toHaveBeenCalledWith("synthetic-unowned-job");
   });
 
   it("signing out leaves no persisted draft behind for the next occupant of the tab", async () => {
