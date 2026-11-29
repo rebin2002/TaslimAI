@@ -93,6 +93,9 @@ public sealed class SocialGenerationJobHandler(
         if (generated.Draft.Posts.SelectMany(post => post.AssetRefs).Any(reference => !selectedAssetNames.Contains(reference)))
             throw new SocialGenerationStageException(SocialGenerationStages.DraftValidation, GenerationJobErrorCodes.SocialOutputInvalid, "The social result referenced an unselected Asset.", generated.Usage);
 
+        if (SocialOutputLanguagePolicy.HasExplicitLanguageMismatch(generated.Draft.Language, input.Language))
+            throw new SocialGenerationStageException(SocialGenerationStages.DraftValidation, GenerationJobErrorCodes.SocialOutputInvalid, "The social response did not preserve the requested settings.", generated.Usage);
+
         var language = SocialOutputLanguagePolicy.Normalize(generated.Draft.Language, input.Language);
         generated.Draft.Language = language;
         var metadata = JsonSerializer.Serialize(new
