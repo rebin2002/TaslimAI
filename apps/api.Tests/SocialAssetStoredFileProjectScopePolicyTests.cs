@@ -12,27 +12,21 @@ using Xunit;
 namespace Taslim.Api.Tests;
 
 /// <summary>
-/// Issue #667 acceptance criterion 2, independent companion lane.
+/// Issue #667 residual visibility-policy coverage, after the released #1128/#1131 tests.
 ///
-/// Synthetic, provider-free, two-user/two-project API regressions for the Social
-/// asset-selection scope invariant <c>asset.ProjectId == asset.StoredFile.ProjectId</c>.
+/// Synthetic, provider-free, two-user/two-project API regressions for the Social asset
+/// visibility contract. Project IDs may differ when both rows remain visible in one workspace;
+/// conversation-backed StoredFiles remain private to their uploader.
 ///
-/// This file deliberately does NOT duplicate the scenarios already pinned elsewhere:
-/// - <c>SocialAssetSelectionTests</c> (main) pins unsupported type and creator-private
-///   asset selected by another workspace member.
-/// - <c>SocialAssetProjectScopeMismatchTests</c> (draft PR #766) pins the mismatched pair
-///   and the matching pair requested by a NON-creator workspace member.
+/// Released controls in main cover project-shared cross-project use, personal backing-file
+/// denial for a noncreator, same-project sharing, and creator personal-asset success
+/// (<c>SocialAssetFileProjectPairingTests</c>, #1128, and
+/// <c>SocialAssetProjectScopeHttpTests</c>, #1131). This file keeps the two residual cases not
+/// equivalent to those live controls: a creator selecting a project asset backed by a file in
+/// a sibling project, and a noncreator selecting a project asset backed by a conversation file.
 ///
-/// The lanes here cover the remaining, previously unclaimed policy surface:
-/// 1. the same project mismatch requested BY THE ASSET CREATOR, which shows the invariant
-///    is a data-integrity requirement and not merely a cross-user authorization fence;
-/// 2. the project-scoped asset whose backing file is personal (no project scope);
-/// 3. the project-scoped asset whose backing file is conversation-backed;
-/// 4. same-project pairs for both the project-shared and creator-private paths, which must
-///    keep working after any fix.
-///
-/// Test-only: no production source is modified, no real records, no provider calls, no
-/// object storage, no migrations.
+/// Test-only: synthetic rows, deterministic provider fixture, no live data, external provider,
+/// storage service, production source, or migrations.
 /// </summary>
 public sealed class SocialAssetStoredFileProjectScopePolicyTests : IClassFixture<SocialGenerationApiFactory>
 {
@@ -46,38 +40,17 @@ public sealed class SocialAssetStoredFileProjectScopePolicyTests : IClassFixture
     }
 
     [Fact]
-    public async Task Social_job_rejects_creator_selected_asset_whose_backing_file_is_in_a_sibling_project()
+    public async Task Social_job_allows_creator_selected_asset_with_sibling_project_backing_file_in_same_workspace()
     {
-        // Requester IS the asset creator. Two sibling projects in one workspace:
-        // Asset -> Project B, backing StoredFile -> Project A.
-        // Selection-side rejection and any reassignment reconciliation must both enforce
-        // the pairing regardless of who is requesting, so this must not be admitted.
+        // Requester IS the asset creator. Asset -> Project B and backing StoredFile ->
+        // Project A, both in the same workspace and neither conversation-scoped. The
+        // released visibility contract does not require project-ID equality.
         var fixture = await SeedAsync(assetInProject: ProjectSlot.B, fileInProject: ProjectSlot.A, fileConversationBacked: false);
 
         var terminal = await RunJobAsync(fixture.CreatorClient, fixture.WorkspaceId, fixture.AssetId);
 
-        Assert.Equal("Failed", terminal.Status);
-        Assert.Equal(GenerationJobErrorCodes.SocialContextUnavailable, terminal.ErrorCode);
-        Assert.Empty(terminal.Outputs);
-    }
-
-    [Fact]
-    public async Task Social_job_rejects_project_shared_asset_whose_backing_file_has_no_project_scope()
-    {
-        // Asset is project-scoped, the backing StoredFile stayed personal (ProjectId null).
-        // The existing non-creator fence already rejects this class; pinned so a fix that
-        // only compares non-null project ids cannot silently widen it.
-        var fixture = await SeedAsync(
-            assetInProject: ProjectSlot.A,
-            fileInProject: ProjectSlot.None,
-            fileConversationBacked: false,
-            requester: RequesterKind.NonCreatorMember);
-
-        var terminal = await RunJobAsync(fixture.MemberClient, fixture.WorkspaceId, fixture.AssetId);
-
-        Assert.Equal("Failed", terminal.Status);
-        Assert.Equal(GenerationJobErrorCodes.SocialContextUnavailable, terminal.ErrorCode);
-        Assert.Empty(terminal.Outputs);
+        Assert.Equal("Succeeded", terminal.Status);
+        Assert.NotEmpty(terminal.Outputs);
     }
 
     [Fact]
@@ -97,39 +70,6 @@ public sealed class SocialAssetStoredFileProjectScopePolicyTests : IClassFixture
         Assert.Equal("Failed", terminal.Status);
         Assert.Equal(GenerationJobErrorCodes.SocialContextUnavailable, terminal.ErrorCode);
         Assert.Empty(terminal.Outputs);
-    }
-
-    [Fact]
-    public async Task Social_job_allows_project_shared_asset_with_matching_backing_file_for_non_creator_member()
-    {
-        // Positive control for the sharing policy: a correctly paired project asset must
-        // remain selectable by another member of the same workspace after any fix.
-        var fixture = await SeedAsync(
-            assetInProject: ProjectSlot.A,
-            fileInProject: ProjectSlot.A,
-            fileConversationBacked: false,
-            requester: RequesterKind.NonCreatorMember);
-
-        var terminal = await RunJobAsync(fixture.MemberClient, fixture.WorkspaceId, fixture.AssetId);
-
-        Assert.Equal("Succeeded", terminal.Status);
-        Assert.NotEmpty(terminal.Outputs);
-    }
-
-    [Fact]
-    public async Task Social_job_allows_creator_private_asset_with_matching_personal_backing_file()
-    {
-        // Positive control for the creator-private policy: no project scope anywhere.
-        // The creator's own unscoped asset must keep working untouched by any fix.
-        var fixture = await SeedAsync(
-            assetInProject: ProjectSlot.None,
-            fileInProject: ProjectSlot.None,
-            fileConversationBacked: false);
-
-        var terminal = await RunJobAsync(fixture.CreatorClient, fixture.WorkspaceId, fixture.AssetId);
-
-        Assert.Equal("Succeeded", terminal.Status);
-        Assert.NotEmpty(terminal.Outputs);
     }
 
     private enum ProjectSlot
