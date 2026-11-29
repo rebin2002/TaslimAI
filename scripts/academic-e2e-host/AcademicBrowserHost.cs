@@ -41,7 +41,7 @@ internal sealed class CatalogTransport : HttpMessageHandler
     {
         cancellationToken.ThrowIfCancellationRequested();
         var uri = request.RequestUri!;
-        var filters = QueryHelpers.ParseQuery(uri.Query)["filter"].ToString().Split(',');
+        var filters = QueryHelpers.ParseQuery(uri.Query).GetValueOrDefault("filter").ToString().Split(',');
         var types = filters.Where(filter => filter.StartsWith("type:", StringComparison.Ordinal))
             .SelectMany(filter => filter[5..].Split('|')).ToHashSet(StringComparer.Ordinal);
         var json = (uri.Host, uri.AbsolutePath) switch
