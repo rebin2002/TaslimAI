@@ -151,6 +151,7 @@ public sealed class MusicReferenceEligibilityCrossWorkspaceBoundaryApiTests : IC
         // not its stored names, not its container or recorded duration.
         AssertNoSentinelLeak(json, forbiddenAssetId: foreignVideoId);
         Assert.DoesNotContain("mp4", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("77.5", json, StringComparison.Ordinal);
         var mismatchBlocker = body.GetProperty("blockers").EnumerateArray()
             .First(item => item.GetProperty("code").GetString() == AuthWorkspaceMismatch);
         AssertRefusalNamesNoAsset(mismatchBlocker);
