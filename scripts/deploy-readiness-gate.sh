@@ -36,10 +36,11 @@
 #       to the Taslim API, not to any other JSON endpoint that happens to answer
 #       at the path. Enforced on the 2xx path as well as the 5xx path.
 #   GATE_EXPECT_REVISION (default empty)        demand proof of which revision is
-#       serving, matched against a readiness body field (revision, buildSha,
-#       gitCommit, version) or a response header (x-taslim-revision, x-revision,
-#       x-build-sha, x-git-sha, x-commit-sha). The value must be the exact full
-#       40-character hexadecimal commit SHA; prefixes are never accepted. Unset means identity is NOT
+#       serving, matched against readiness body fields (revision, buildSha,
+#       gitCommit, version) or response headers (x-taslim-revision, x-revision,
+#       x-build-sha, x-git-sha, x-commit-sha). Every supplied value must match
+#       the exact full 40-character hexadecimal commit SHA; conflicts fail closed.
+#       Prefixes are never accepted. Unset means identity is NOT
 #       verified and the PASS line says so out loud. The shipped API exposes no
 #       such field or header today, so setting this against production yields
 #       identity-unavailable rather than a false green.
@@ -161,7 +162,7 @@ try:
     for line in open(header_file, "r", errors="replace"):
         m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line.rstrip("\r\n"))
         if m:
-            headers[m.group(1).lower()] = m.group(2).strip()
+            headers.setdefault(m.group(1).lower(), []).append(m.group(2).strip())
 except OSError:
     pass
 
@@ -175,7 +176,7 @@ def doc():
 
 
 def valid_readiness(payload):
-    """Validate the current API wire shape before trusting a 503 as a dependency verdict."""
+    """Validate the complete current API wire shape before trusting readiness claims."""
     if not isinstance(payload, dict):
         return False
     if payload.get("status") not in ("ready", "not_ready"):
@@ -199,12 +200,19 @@ def valid_readiness(payload):
     return True
 
 
-def revision_from(payload):
+def revision_sources(payload):
+    """Collect every non-empty body and header field that can identify a revision."""
+    sources = []
     for key in ("revision", "buildSha", "build_sha", "gitCommit", "version"):
         value = payload.get(key) if isinstance(payload, dict) else None
         if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+            sources.append(value.strip())
+    for key in ("x-taslim-revision", "x-revision", "x-build-sha",
+                "x-git-sha", "x-commit-sha"):
+        for value in headers.get(key, []):
+            if value.strip():
+                sources.append(value.strip())
+    return sources
 
 
 def identity(payload, verdict_if_ok):
@@ -212,19 +220,13 @@ def identity(payload, verdict_if_ok):
     revision it is. Only ever called on a would-be GREEN, so the failure modes
     are red verdicts rather than a silently promoted wrong answer."""
     if expect_revision:
-        found = revision_from(payload) if payload else ""
-        if not found:
-            for key in ("x-taslim-revision", "x-revision", "x-build-sha",
-                        "x-git-sha", "x-commit-sha"):
-                if headers.get(key):
-                    found = headers[key]
-                    break
-        if not found:
+        sources = revision_sources(payload)
+        if not sources:
             # The operator asked for proof and the responder cannot supply it.
             # Refuse rather than guess: an unprovable identity is not a green.
             print("identity-unavailable")
             return
-        if found.lower() != expect_revision.lower():
+        if any(value.lower() != expect_revision.lower() for value in sources):
             print("identity-mismatch")
             return
     print(verdict_if_ok)
@@ -291,6 +293,11 @@ if 200 <= code < 300:
             # nothing is not the same as proving "not ready", but it is equally
             # unpromotable, and this is the clause the review found unpinned.
             print("not-ready")
+            sys.exit(0)
+        if not valid_readiness(payload):
+            # The readiness contract is incomplete (for example, requestId or a
+            # check name is missing), so a 2xx cannot prove the expected schema.
+            print("bad-body")
             sys.exit(0)
         if payload.get("status") != "ready":
             print("not-ready")
@@ -411,7 +418,7 @@ run_gate() {
         conflict-5xx)         printf '[cutover-gate] %s: a 5xx carrying a document that claims ready. Self-contradictory response; a non-2xx is never promotable. Do not promote.\n' "$label" >&2 ;;
         identity-mismatch)    printf '[cutover-gate] %s: the responder identifies a revision other than the expected one. The replacement is NOT serving. Do not promote.\n' "$label" >&2 ;;
         identity-unavailable) printf '[cutover-gate] %s: identity was demanded but the responder exposes no revision field or header, so it cannot be proven. Do not treat this as green. There is no per-deployment URL to fall back on: Railway domains attach to a service within an environment, not to a deployment (https://docs.railway.com/environments), so prove identity either by ISOLATION - point this gate at an isolated staging or PR environment whose service domain has exactly one candidate - or by DISCLOSURE - land the revision field/header first. See docs/DEPLOYMENT_CUTOVER.md section 2.1.\n' "$label" >&2 ;;
-        bad-body)             printf '[cutover-gate] %s: a 2xx readiness document that is not shaped like one (no checks array). Contract drift or a responder that is not this API. Do not promote.\n' "$label" >&2 ;;
+        bad-body)             printf '[cutover-gate] %s: a 2xx readiness document is missing required fields or is not shaped like one (complete readiness schema required). Contract drift or a responder that is not this API. Do not promote.\n' "$label" >&2 ;;
         *)                    printf '[cutover-gate] %s: unexpected verdict %s.\n' "$label" "$last" >&2 ;;
     esac
     return 1

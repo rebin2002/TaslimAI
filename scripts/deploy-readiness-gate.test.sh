@@ -44,6 +44,8 @@ request_count = 0
 READY = {"status": "ready", "service": "Taslim API", "requestId": "r1",
          "checks": [{"name": "database", "status": "available", "required": True},
                     {"name": "storage", "status": "available", "required": True}]}
+MISSING_REQUEST_ID = {key: value for key, value in READY.items() if key != "requestId"}
+MISSING_REQUIRED_NAME = dict(READY, checks=[{"status": "available", "required": True}])
 NOT_READY = {"status": "not_ready", "service": "Taslim API", "requestId": "r2",
              "checks": [{"name": "database", "status": "available", "required": True},
                         {"name": "storage", "status": "unavailable", "required": True}]}
@@ -115,6 +117,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, json.dumps(READY))
         if scenario == "revision-body":
             return self._send(200, json.dumps(REVISION))
+        if scenario == "revision-body-header-conflict":
+            return self._send(200, json.dumps(REVISION),
+                              extra_headers={"X-Taslim-Revision": HEADER_SHA})
         if scenario == "revision-header":
             return self._send(200, json.dumps(READY),
                               extra_headers={"X-Taslim-Revision": HEADER_SHA})
@@ -147,6 +152,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, json.dumps(EMPTY_CHECKS))
         if scenario == "no-checks-key":
             return self._send(200, json.dumps(NO_CHECKS_KEY))
+        if scenario == "missing-request-id":
+            return self._send(200, json.dumps(MISSING_REQUEST_ID))
+        if scenario == "missing-required-name":
+            return self._send(200, json.dumps(MISSING_REQUIRED_NAME))
         if scenario == "advisory-only":
             return self._send(200, json.dumps(ADVISORY_ONLY))
         if scenario == "foreign-service":
@@ -415,6 +424,14 @@ expect_out "empty checks array" "not-ready"
 api_case no-checks-key
 run_case "absent checks key blocks promotion" 1
 expect_out "absent checks key" "not shaped like one"
+api_case missing-request-id
+run_case "2xx readiness without requestId blocks promotion" 1
+expect_out "missing requestId" "complete readiness schema required"
+expect_absent "missing requestId" "PASS"
+api_case missing-required-name
+run_case "2xx readiness without a required-check name blocks promotion" 1
+expect_out "missing required-check name" "complete readiness schema required"
+expect_absent "missing required-check name" "PASS"
 # Advisory-only is the case that pins the required-check clause on its own. The
 # document is well formed and non-empty, so no other guard can catch it: an
 # empty-list-only suite stayed red even with the clause deleted, which is why the
@@ -480,6 +497,11 @@ api_only_case revision-body GATE_EXPECT_REVISION=0123456789abcdef0123456789abcde
 run_case "exact full commit SHA verifies body identity" 0
 expect_out "exact SHA body identity" "revision identity verified"
 expect_absent "exact SHA body identity" "IDENTITY UNVERIFIED"
+api_only_case revision-body-header-conflict GATE_EXPECT_REVISION=0123456789abcdef0123456789abcdef01234567
+run_case "conflicting revision header rejects matching body SHA" 1
+expect_out "body/header revision conflict" "replacement is NOT serving"
+expect_absent "body/header revision conflict" "revision identity verified"
+expect_absent "body/header revision conflict" "PASS"
 api_only_case revision-body GATE_EXPECT_REVISION=0123456789abcdef0123456789abcdef01234568
 run_case "revision mismatch blocks promotion" 1
 expect_out "revision mismatch" "replacement is NOT serving"
