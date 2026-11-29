@@ -93,6 +93,7 @@ public sealed class GenerationBudgetService(
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
+        var musicProviderBound = false;
         if (string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
         {
             // The worker may pass the placeholder "selected" when the job has no provider yet.
@@ -109,6 +110,14 @@ public sealed class GenerationBudgetService(
                         "Paid Music dispatch is unavailable because the owner-margin policy is not configured.");
 
                 await musicOwnerMargin.EnsurePaidDispatchAllowedAsync(selectedProvider, job.Id, cancellationToken);
+            }
+
+            if (selected is not null)
+            {
+                // Recovery must reconcile against the actual selected adapter, even if the
+                // incoming job row contains an old provider or the worker uses a placeholder.
+                provider = selected.Key;
+                musicProviderBound = true;
             }
         }
 
@@ -141,7 +150,9 @@ public sealed class GenerationBudgetService(
             EstimatedProviderCostKnown = estimate.IsKnown && estimate.AmountUsd.HasValue,
             CostEstimateJson = estimate.ToJson(),
             SafeMetadataJson = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-                ? "{\"musicDispatchProtocol\":\"durable_marker_v1\"}"
+                ? (musicProviderBound
+                    ? "{\"musicDispatchProtocol\":\"durable_marker_v1\",\"musicProviderBound\":true}"
+                    : "{\"musicDispatchProtocol\":\"durable_marker_v1\"}")
                 : null,
             PricingVersion = estimate.PricingVersion,
             Currency = estimate.Currency,

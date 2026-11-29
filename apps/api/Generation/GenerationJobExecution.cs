@@ -2616,7 +2616,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
     /// Legacy or malformed attempt evidence is ambiguous and stays closed. Evidence is scoped to the
     /// claim concurrency token so a superseded attempt cannot hold this recovery's cancellation closed.
     /// </summary>
-    private static async Task<(bool DispatchMarkerOnly, string? OperationId, string? Provider, bool AmbiguousAttempt)> ReadMusicSubmissionEvidenceAsync(
+    internal static async Task<(bool DispatchMarkerOnly, string? OperationId, string? Provider, bool AmbiguousAttempt)> ReadMusicSubmissionEvidenceAsync(
         TaslimDbContext db,
         GenerationJob job,
         Guid claimConcurrencyToken,
@@ -2638,7 +2638,13 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         if (markerRows.Count > 0 || operationRows.Count > 1)
             return (true, null, null, true);
         if (operationRows.Count == 1 && unmarkedRows.Count == 0)
+        {
+            // Older attempts stored an unverified placeholder or a stale job provider. Their
+            // operation IDs cannot safely be sent to any provider without a durable binding.
+            if (!HasBoundMusicProvider(operationRows[0].SafeMetadataJson))
+                return (true, null, null, true);
             return (false, operationRows[0].ProviderExecutionId, operationRows[0].Provider, false);
+        }
         if (operationRows.Count == 0 && markerRows.Count == 0)
             return (false, null, null, unmarkedRows.Any(item => !HasMusicDispatchProtocol(item.SafeMetadataJson)));
         return (true, null, null, true);
@@ -2664,6 +2670,19 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         // protocol (or one whose metadata was lost) is ambiguous and must fail closed.
         return string.IsNullOrWhiteSpace(providerExecutionId)
             && HasMusicDispatchProtocol(safeMetadataJson);
+    }
+
+    private static bool HasBoundMusicProvider(string? safeMetadataJson)
+    {
+        if (string.IsNullOrWhiteSpace(safeMetadataJson)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(safeMetadataJson);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("musicProviderBound", out var bound)
+                && bound.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
     }
 
     private static bool HasMusicDispatchProtocol(string? safeMetadataJson)
@@ -2705,7 +2724,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         catch (JsonException) { return false; }
     }
 
-    private static IMusicGenerationProvider? MatchMusicProvider(
+    internal static IMusicGenerationProvider? MatchMusicProvider(
         IReadOnlyList<IMusicGenerationProvider> candidates,
         string? providerKey)
         => string.IsNullOrWhiteSpace(providerKey)
@@ -2731,14 +2750,10 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
     {
         try
         {
-            // The durable record names the provider the attempt was opened against, which is the only
-            // answer that can be trusted after the process that made the submission is gone. A job created
-            // without a provider column carries the guardrail placeholder instead, so the configured key is
-            // the second candidate: it is the same key the handler selected when the request went out.
-            // Still no match, still no answer: Unknown, which the ladder keeps closed.
+            // Only the provider bound to this exact attempt may interpret its operation ID.
+            // A changed deployment configuration must never be used as a fallback.
             var candidates = services.GetServices<IMusicGenerationProvider>().ToList();
-            var provider = MatchMusicProvider(candidates, providerKey)
-                ?? MatchMusicProvider(candidates, services.GetService<IOptions<MusicGenerationOptions>>()?.Value?.ProviderKey);
+            var provider = MatchMusicProvider(candidates, providerKey);
             if (provider is null)
                 return MusicSubmissionReconciliation.Unknown;
             var result = await provider.ReconcileAcceptedSubmissionAsync(providerOperationId, cancellationToken);

@@ -305,6 +305,40 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
                 new Progress<int>(),
                 CancellationToken.None));
             Assert.Equal("MUSIC_MARGIN_POLICY_UNAVAILABLE", unwiredDispatchFailure.Code);
+
+            // A stale job provider must never be written as the provider that received a
+            // new submission. Recovery may only query the adapter bound at attempt creation.
+            var fake = new NonBillableMusicProbe();
+            var safeBudget = new GenerationBudgetService(
+                db,
+                Options.Create(new GenerationBudgetOptions()),
+                NullLogger<GenerationBudgetService>.Instance,
+                scope.ServiceProvider.GetRequiredService<IMusicOwnerMarginService>(),
+                [fake],
+                Options.Create(new MusicGenerationOptions { Enabled = true, ProviderKey = fake.Key }));
+            var boundAttempt = await safeBudget.BeginAttemptAsync(
+                job, "stale-provider", "test-model",
+                new GenerationCostEstimate(true, 0.05m, UsageCurrencies.Usd, "test", DateTime.UtcNow, "test", []));
+            Assert.Equal(fake.Key, boundAttempt.Provider);
+            Assert.Contains("\"musicProviderBound\":true", boundAttempt.SafeMetadataJson);
+            boundAttempt.ProviderExecutionId = "opaque-operation-id";
+            await db.SaveChangesAsync();
+
+            var bound = await GenerationJobWorker.ReadMusicSubmissionEvidenceAsync(db, job, job.ConcurrencyToken, CancellationToken.None);
+            Assert.Equal(fake.Key, bound.Provider);
+            Assert.Equal("opaque-operation-id", bound.OperationId);
+            var other = new FuturePaidMusicProvider();
+            Assert.Same(fake, GenerationJobWorker.MatchMusicProvider([fake, other], bound.Provider));
+            Assert.Null(GenerationJobWorker.MatchMusicProvider([other], bound.Provider));
+
+            // Even a legacy row with a plausible provider name was not reliably bound.
+            // It must remain unconfirmed instead of querying today's configured vendor.
+            boundAttempt.SafeMetadataJson = "{\"musicDispatchProtocol\":\"durable_marker_v1\"}";
+            await db.SaveChangesAsync();
+            var legacy = await GenerationJobWorker.ReadMusicSubmissionEvidenceAsync(db, job, job.ConcurrencyToken, CancellationToken.None);
+            Assert.True(legacy.DispatchMarkerOnly);
+            Assert.Null(legacy.OperationId);
+            Assert.Null(legacy.Provider);
         }
     }
 }
@@ -360,4 +394,13 @@ internal sealed class FuturePaidMusicProvider : IMusicGenerationProvider
         Calls++;
         throw new InvalidOperationException("A future paid provider was dispatched without evidence.");
     }
+}
+
+
+internal sealed class NonBillableMusicProbe : IMusicGenerationProvider, INonBillableMusicGenerationProvider
+{
+    public string Key => "nonbillable-probe";
+
+    public Task<MusicProviderResult> GenerateAsync(MusicGenerationInput request, CancellationToken cancellationToken = default)
+        => throw new InvalidOperationException("The nonbillable probe should not dispatch in this test.");
 }
