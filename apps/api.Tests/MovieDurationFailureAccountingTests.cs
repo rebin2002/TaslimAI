@@ -163,6 +163,7 @@ public sealed class MovieInvalidOutputCostAccountingTests
     [InlineData("EUR", 0.037, 0.05, "Actual", "Unknown", 0.0)]
     [InlineData("USD", -0.01, 0.05, "Actual", "Estimated", 0.05)]
     [InlineData("USD", null, 0.05, "Estimated", "Estimated", 0.05)]
+    [InlineData("USD", 0.037, 0.05, "Estimated", "Estimated", 0.05)]
     public async Task Invalid_output_records_only_valid_usd_spend_without_customer_charge(
         string currency, double? actual, double? estimate, string basis, string expectedBasis, double expectedCost)
     {
