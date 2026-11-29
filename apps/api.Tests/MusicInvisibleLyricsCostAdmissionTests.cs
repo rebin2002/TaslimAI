@@ -89,6 +89,30 @@ public sealed class MusicInvisibleLyricsCostAdmissionTests : IClassFixture<Music
         await AssertRejectedBeforeAdmission(response, auth);
     }
 
+    [Theory]
+    [InlineData("\u2800\u2800\u2800")]
+    [InlineData("\u3164\u3164\u3164")]
+    [InlineData("\u115f\u1160\uffa0")]
+    public async Task Blank_filler_description_is_rejected_before_cost_reservation(string blank)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"music-blank-filler-{Guid.NewGuid():N}@example.com");
+        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/music-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            title = "Blank description probe",
+            description = blank,
+            purpose = "A visible purpose for a background song.",
+            genre = "ambient",
+            mood = "calm",
+            durationSeconds = 30,
+            vocalPreference = "instrumental",
+            language = "ku",
+        });
+
+        await AssertRejectedBeforeAdmission(response, auth);
+    }
+
     [Fact]
     public async Task Zero_width_only_purpose_is_rejected_before_cost_reservation()
     {

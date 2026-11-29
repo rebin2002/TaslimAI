@@ -180,7 +180,10 @@ public static class MusicGenerationRequestValidator
         var visibleCharacters = 0;
         foreach (var character in value.EnumerateRunes())
         {
-            if (Rune.IsWhiteSpace(character)) continue;
+            // Unicode assigns these blank filler characters letter or symbol
+            // categories, so the general category check alone cannot reject them.
+            if (Rune.IsWhiteSpace(character) || character.Value is 0x115F or 0x1160 or 0x2800 or 0x3164 or 0xFFA0)
+                continue;
             var category = Rune.GetUnicodeCategory(character);
             if (category is UnicodeCategory.Control or UnicodeCategory.Format
                 or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned
