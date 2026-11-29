@@ -19,6 +19,28 @@ export interface AcademicTemplateGalleryContainerProps {
  * to the registry, so the two paths render the same 230 designs. The request carries
  * only cookies; no provider, model, routing or backend data is ever requested or shown.
  */
+type CatalogSummary = Pick<AcademicTemplateCatalog,
+  "catalogVersion" | "definitionVersion" | "distinctConfigurationCount" | "templates" |
+  "documentKinds" | "citationStyles" | "languages" | "paperFormats">;
+
+export function catalogForSummary(summary: CatalogSummary): AcademicTemplateCatalog {
+  if (summary.catalogVersion !== bundledCatalog.catalogVersion ||
+      summary.definitionVersion !== bundledCatalog.definitionVersion ||
+      summary.distinctConfigurationCount !== bundledCatalog.configurations.length ||
+      !Array.isArray(summary.templates) || summary.templates.length !== bundledCatalog.templates.length)
+    return bundledCatalog;
+  // GET /academic-templates returns the index. The matching versioned snapshot
+  // supplies the actual designs, fonts and previews required to render the gallery.
+  return {
+    ...bundledCatalog,
+    templates: summary.templates,
+    documentKinds: summary.documentKinds,
+    citationStyles: summary.citationStyles,
+    languages: summary.languages,
+    paperFormats: summary.paperFormats,
+  };
+}
+
 export function AcademicTemplateGalleryContainer({ locale = "en", onConfigurationSelected }: AcademicTemplateGalleryContainerProps) {
   const [catalog, setCatalog] = useState<AcademicTemplateCatalog>(bundledCatalog);
   const [source, setSource] = useState<"bundled" | "api" | "loading">("loading");
@@ -35,14 +57,11 @@ export function AcademicTemplateGalleryContainer({ locale = "en", onConfiguratio
           headers: { accept: "application/json" },
         });
         if (!response.ok) throw new Error(`catalog request failed: ${response.status}`);
-        const live = (await response.json()) as AcademicTemplateCatalog;
-        // Only trust a live catalog that still guarantees the distinct-design floor.
-        if (live.distinctConfigurationCount < 150 || live.definitionVersion !== bundledCatalog.definitionVersion) {
-          throw new Error("live catalog rejected");
-        }
+        const summary = (await response.json()) as CatalogSummary;
+        const resolved = catalogForSummary(summary);
         if (!cancelled) {
-          setCatalog(live);
-          setSource("api");
+          setCatalog(resolved);
+          setSource(resolved === bundledCatalog ? "bundled" : "api");
         }
       } catch {
         if (!cancelled) {
