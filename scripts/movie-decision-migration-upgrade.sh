@@ -15,7 +15,11 @@ if git cat-file -e "$base:$path" 2>/dev/null || ! git cat-file -e "$head:$path" 
 fi
 
 # Every connection below points at the local, digest-pinned service container in this job.
-db=taslim_movie_upgrade
+db="${MOVIE_UPGRADE_DATABASE:-taslim_movie_upgrade}"
+case "$db" in
+  taslim_movie_upgrade | taslim_pg18_movie_upgrade) ;;
+  *) echo "Refusing a non-disposable Movie migration rehearsal database name." >&2; exit 1 ;;
+esac
 connection="Host=127.0.0.1;Port=5432;Database=$db;Username=taslim;Password=change-me"
 export ConnectionStrings__Postgres="$connection" Database__ApplyMigrations=false
 psql_in() {

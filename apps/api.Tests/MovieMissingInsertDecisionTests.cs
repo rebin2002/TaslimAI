@@ -104,6 +104,81 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Decision_service_denies_an_outsider_at_each_mutation_boundary_without_changing_records()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var fixture = await SeedProjectAsync(db);
+        var outsiderId = Guid.NewGuid();
+        db.Users.Add(new ApplicationUser
+        {
+            Id = outsiderId,
+            UserName = $"outsider-{outsiderId:N}",
+            NormalizedUserName = $"OUTSIDER-{outsiderId:N}".ToUpperInvariant(),
+            DisplayName = "Unrelated outsider",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        });
+        var pending = NewDecision(MovieMissingInsertDecisionStatuses.PendingReview);
+        var approved = NewDecision(MovieMissingInsertDecisionStatuses.Approved);
+        db.MovieMissingInsertDecisions.AddRange(pending, approved);
+        await db.SaveChangesAsync();
+
+        var access = new MovieCollaborationAccess(db, new WorkspaceAccessService(db));
+        var service = new MovieMissingInsertDecisionService(db, access, null!, null!, null!);
+
+        Assert.Null(await service.MaterializeAsync(outsiderId, fixture.MovieId, new MovieMissingInsertMaterializeRequest(), CancellationToken.None));
+        Assert.Null(await service.ReviewAsync(outsiderId, pending.Id, new MovieMissingInsertReviewRequest { Decision = MovieMissingInsertDecisionStatuses.Rejected }, CancellationToken.None));
+        Assert.Null(await service.ApplyAsync(outsiderId, approved.Id, CancellationToken.None));
+
+        db.ChangeTracker.Clear();
+        var persisted = await db.MovieMissingInsertDecisions.AsNoTracking().OrderBy(item => item.Id).ToListAsync();
+        Assert.Equal(2, persisted.Count);
+        var persistedPending = persisted.Single(item => item.Id == pending.Id);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.PendingReview, persistedPending.Status);
+        Assert.Null(persistedPending.ReviewedByUserId);
+        Assert.Null(persistedPending.ReviewedAt);
+        var persistedApproved = persisted.Single(item => item.Id == approved.Id);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, persistedApproved.Status);
+        Assert.Null(persistedApproved.AppliedByUserId);
+        Assert.Null(persistedApproved.AppliedAt);
+
+        MovieMissingInsertDecision NewDecision(string status)
+        {
+            var now = DateTime.UtcNow;
+            var anchorTakeId = Guid.NewGuid();
+            return new MovieMissingInsertDecision
+            {
+                Id = Guid.NewGuid(),
+                MovieProjectId = fixture.MovieId,
+                ProposalId = Guid.NewGuid(),
+                GapId = Guid.NewGuid(),
+                TimelineRevisionId = Guid.NewGuid(),
+                TimelineRevisionNumber = 1,
+                TrackId = Guid.NewGuid(),
+                TimelineInMilliseconds = 0,
+                TimelineOutMilliseconds = 1_000,
+                AnchorShotId = Guid.NewGuid(),
+                AnchorTakeId = anchorTakeId,
+                SelectedTakeId = status == MovieMissingInsertDecisionStatuses.Approved ? anchorTakeId : null,
+                ProductionKitHash = "unit-test-kit-hash",
+                ContractVersion = MovieMissingInsertPlanner.ContractVersion,
+                InsertType = MovieMissingInsertProposalTypes.Detail,
+                DurationMilliseconds = 1_000,
+                Description = "Bounded unit-test proposal",
+                Purpose = "Outsider denial regression",
+                ProposalGroundingJson = "{}",
+                ContinuityAnchorJson = "{}",
+                ScreenDirectionAnchorJson = "{}",
+                Status = status,
+                CreatedByUserId = fixture.UserId,
+                CreatedAt = now,
+            };
+        }
+    }
+
+    [Fact]
     public async Task Apply_rejects_a_stale_current_revision_before_any_provider_or_charge_path()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");

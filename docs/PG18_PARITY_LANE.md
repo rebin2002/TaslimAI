@@ -32,11 +32,12 @@ without waiting for it.
   `ci/postgres18-parity-harness-20261113`. There is no `pull_request` or
   `schedule`/`cron` trigger. A push to that PR branch without a marker runs
   `guards-only`; a commit message containing an explicit marker such as
-  `[pg18-lane=schema-diff]` or `[pg18-lane=all]` opts that push into its named
-  database-backed leg(s). The marker path is real for this PR head, not limited
-  to `workflow_dispatch`; review the commit message before pushing to the
-  lane-prefixed branch. `workflow_dispatch` is separately available once the
-  workflow exists on the default branch.
+  `[pg18-lane=schema-diff]`, `[pg18-lane=movie-migration]`, or
+  `[pg18-lane=all]` opts that push into its named database-backed leg(s). The
+  marker path is real for this PR head, not limited to `workflow_dispatch`;
+  review the commit message before pushing to the lane-prefixed branch.
+  `workflow_dispatch` is separately available once the workflow exists on the
+  default branch.
 * `legs` defaults to `guards-only`, which runs the offline guard contracts and
   touches no database at all.
 * `candidate_ref` lets the lane qualify an **exact composed candidate** (for
@@ -78,6 +79,14 @@ bash scripts/pg18-parity-gate.sh autopilot-control   # PG15 control, same filter
 bash scripts/pg18-parity-gate.sh billing-control     # PG15 control, same filter
 bash scripts/pg18-parity-gate.sh schema-diff         # PG15 vs PG18 schema parity
 ```
+
+The opt-in `movie-migration` workflow leg reuses
+`scripts/movie-decision-migration-upgrade.sh` on a separate, digest-pinned PG18
+service. It applies current `main` to an empty disposable database, seeds only
+synthetic workspace and academic-audit rows, upgrades that same database to the
+candidate, and repeats the upgrade while checking row retention, migration
+history, and decision-table identity. The ordinary PG15 rehearsal remains the
+control; this leg adds only the previously unproven PG18 seeded/repeat dimension.
 
 A local run requires the typed switch `PG18_PARITY_LOCAL_OPT_IN=1`; without it
 the harness refuses. The migration ladder and the test run always use separate
