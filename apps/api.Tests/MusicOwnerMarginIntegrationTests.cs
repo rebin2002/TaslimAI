@@ -339,6 +339,24 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
             Assert.True(legacy.DispatchMarkerOnly);
             Assert.Null(legacy.OperationId);
             Assert.Null(legacy.Provider);
+
+            // A vendor ID may share its first 240 characters with a different operation. Never
+            // persist or later query that prefix as if it were the submitted operation.
+            boundAttempt.ProviderExecutionId = "taslim:dispatch-pending";
+            boundAttempt.SafeMetadataJson = "{\"musicDispatchProtocol\":\"durable_marker_v1\",\"musicProviderBound\":true}";
+            await db.SaveChangesAsync();
+            var worker = new GenerationJobWorker(
+                scope.ServiceProvider.GetRequiredService<IServiceScopeFactory>(),
+                Options.Create(new GenerationJobOptions()),
+                NullLogger<GenerationJobWorker>.Instance);
+            await Assert.ThrowsAsync<MusicProviderSubmissionUnconfirmedException>(() =>
+                worker.StampAcceptedSubmissionAsync(db, boundAttempt.Id, job.ConcurrencyToken, new string('x', 241), CancellationToken.None));
+            await db.Entry(boundAttempt).ReloadAsync();
+            Assert.Equal("taslim:dispatch-pending", boundAttempt.ProviderExecutionId);
+            Assert.False(GenerationJobWorker.IsSafeMusicRetryEvidence(boundAttempt.ProviderExecutionId, boundAttempt.SafeMetadataJson));
+            var tooLong = await GenerationJobWorker.ReadMusicSubmissionEvidenceAsync(db, job, job.ConcurrencyToken, CancellationToken.None);
+            Assert.True(tooLong.DispatchMarkerOnly);
+            Assert.Null(tooLong.OperationId);
         }
     }
 }

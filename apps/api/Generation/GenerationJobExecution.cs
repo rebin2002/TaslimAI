@@ -2914,28 +2914,23 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
     /// submission-unconfirmed signal instead of letting acceptance be read as "nothing was submitted",
     /// and that class is already terminal with automatic re-dispatch suppressed.
     /// </summary>
-    private async Task StampAcceptedSubmissionAsync(
+    internal async Task StampAcceptedSubmissionAsync(
         TaslimDbContext db,
         Guid attemptId,
         Guid jobConcurrencyToken,
         string providerOperationId,
         CancellationToken cancellationToken)
     {
-        var operationId = (providerOperationId ?? string.Empty).Trim();
-        if (operationId.Length == 0)
+        var operationId = providerOperationId ?? string.Empty;
+        const int ProviderExecutionIdLimit = 240;
+        // An opaque ID cannot safely be truncated or normalized: the resulting value may identify a
+        // different paid operation. Keep the dispatch marker and make recovery remain unconfirmed.
+        if (operationId.Length == 0 || operationId.Length > ProviderExecutionIdLimit
+            || !string.Equals(operationId, operationId.Trim(), StringComparison.Ordinal)
+            || string.Equals(operationId, MusicDispatchMarker, StringComparison.Ordinal))
         {
             logger.LogWarning("Music provider reported acceptance without a usable operation id; treating the submission as unconfirmed. AttemptId={AttemptId}", attemptId);
             throw new MusicProviderSubmissionUnconfirmedException();
-        }
-
-        const int ProviderExecutionIdLimit = 240;
-        if (operationId.Length > ProviderExecutionIdLimit)
-        {
-            // The value is the provider's own opaque identifier, bounded at 240 characters by the
-            // model. Keeping a prefix still records the fact recovery needs - a paid submission was
-            // accepted - without inventing an identifier; a later provider-status reconciliation simply
-            // will not match a truncated value and stays on the same fail-closed path.
-            operationId = operationId[..ProviderExecutionIdLimit];
         }
 
         try
