@@ -23,6 +23,9 @@ jobs:
           bash -n scripts/api-health-smoke.sh scripts/api-health-smoke.test.sh
           bash scripts/api-health-smoke.test.sh
 
+      - name: Validate Autopilot staging/rollback contract
+        run: bash scripts/autopilot-staging-rollback-contract.test.sh
+
   frontend:
     name: Frontend checks
     runs-on: ubuntu-latest
