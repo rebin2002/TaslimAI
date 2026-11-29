@@ -94,15 +94,15 @@ internal static partial class AcademicOutcomeComparison
         // sense of an apparent finding. Keep the passage but decline the comparison.
         if (Qualifier().IsMatch(outcome + " " + tail) || statement.IndexOfAny([';', ':', ',']) >= 0) return null;
         var verb = match.Groups["verb"].Value.ToLowerInvariant();
-        var relation = verb.Contains("associated", StringComparison.Ordinal) ? "association" : "change";
-        var direction = verb is "increased" or "rose" or "improved" or "was associated with" or "were associated with" ? 1 : -1;
+        var relation = "change";
+        var direction = verb is "increased" or "rose" or "improved" ? 1 : -1;
         // Improved/worsened are ordinal judgments. Never equate improvement with an
         // increase in a raw metric: improvement in mortality usually means a decrease.
         if (verb is "improved" or "worsened") relation = "assessment";
         return new(evidence, outcome, relation + "|" + outcome + "|" + tail, direction);
     }
 
-    [GeneratedRegex(@"^(?:we (?:found|observed|reported) (?:that )?|the (?:authors|study) (?:found|observed|reported) (?:that )?)?(?<outcome>[\p{L}\p{N}\-]+(?: [\p{L}\p{N}\-]+){0,7}?)\s+(?<verb>increased|decreased|rose|declined|improved|worsened|was (?:not )?associated with|were (?:not )?associated with)\b(?<tail>.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:we (?:found|observed|reported) (?:that )?|the (?:authors|study) (?:found|observed|reported) (?:that )?)?(?<outcome>[\p{L}\p{N}\-]+(?: [\p{L}\p{N}\-]+){0,7}?)\s+(?<verb>increased|decreased|rose|declined|improved|worsened)\b(?<tail>.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ExplicitOutcome();
 
     [GeneratedRegex(@"^(?<outcome>[\p{L}\p{N}\-]+(?: [\p{L}\p{N}\-]+){0,7}?) (?:was|were|reached) (?<value>\d{1,3}(?:\.\d+)?)\s*%(?<tail>.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

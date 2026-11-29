@@ -122,6 +122,11 @@ public sealed class AcademicReviewedReportStagesTests
         var theme = Assert.Single(AcademicOutcomeComparison.Compare(evidence, "en"));
         Assert.Equal(new[] { "a", "b" }, theme.SupportingEvidenceIds);
         Assert.Contains("63.5% to 82%", theme.Statement);
+        // Absence of a detected association is not a finding in the opposite direction.
+        Assert.Empty(AcademicOutcomeComparison.Compare([
+            Result("a", "Medicine access was associated with distance."),
+            Result("b", "Medicine access was not associated with distance."),
+        ], "en"));
     }
 
     [Fact]

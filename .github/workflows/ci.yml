@@ -271,7 +271,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb
+        image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb # postgres:15 linux/amd64
         env:
           POSTGRES_USER: taslim
           POSTGRES_PASSWORD: acceptance-only
@@ -286,15 +286,15 @@ jobs:
       NEXT_PUBLIC_ACADEMIC_RESEARCH_ENABLED: "true"
       DOTNET_NOLOGO: true
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
       - run: npm ci
@@ -348,7 +348,7 @@ jobs:
           E2E_API_URL: http://localhost:3000
         run: npm run test:e2e --workspace @taslim/web -- --project=chromium --retries=0 --workers=1 e2e/academic-plan-vertical-slice.spec.ts
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: academy-staging-${{ github.event.pull_request.head.sha }}
           path: |

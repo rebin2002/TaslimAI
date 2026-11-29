@@ -9,7 +9,7 @@ public static class AcademicReportPayload
 {
     public const int MaximumCharacters = 100_000;
     // This JSON is stored and decoded as data. It is never embedded verbatim into HTML.
-    public static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    internal static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public static string Title(AcademicWorkflowSnapshot snapshot) =>
         snapshot.Plan?.WorkingTitle ?? snapshot.Request.WorkingTitle ?? snapshot.Request.ResearchQuestion;

@@ -83,10 +83,16 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
 
         var resourceLinks = message.TryGetProperty("link", out var links) && links.ValueKind == JsonValueKind.Array ? links.GetArrayLength() : 0;
         var licenseCount = message.TryGetProperty("license", out var licenses) && licenses.ValueKind == JsonValueKind.Array ? licenses.GetArrayLength() : 0;
-        var publicationLicense = licenseCount == 0 ? null : licenses.EnumerateArray()
-            .Where(license => ReadString(license, "content-version") == "vor")
-            .Select(license => AcademicCatalogLicense.Describe(ReadString(license, "URL")))
-            .FirstOrDefault(note => note is not null);
+        var versionTerms = licenseCount == 0 ? [] : licenses.EnumerateArray()
+            .Where(license => ReadString(license, "content-version") == "vor").ToArray();
+        string? publicationLicense = null;
+        if (versionTerms.Length == 1)
+        {
+            var term = versionTerms[0];
+            var effective = term.TryGetProperty("start", out var start) ? ReadString(start, "date-time") : null;
+            if (effective is null || DateTimeOffset.TryParse(effective, out var date) && date <= DateTimeOffset.UtcNow)
+                publicationLicense = AcademicCatalogLicense.Describe(ReadString(term, "URL"));
+        }
         var safeMetadata = new Dictionary<string, object?>
         {
             ["registeredDoi"] = registeredDoi,

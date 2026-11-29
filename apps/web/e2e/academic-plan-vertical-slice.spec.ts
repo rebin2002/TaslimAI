@@ -117,6 +117,9 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   await expect(source).toBeEnabled();
   const selectedTitle = (await source.locator("..").innerText()).trim();
   expect(selectedTitle).toBeTruthy();
+  const sourceRow = source.locator("..").locator("..");
+  await sourceRow.getByText("Read abstract", { exact: true }).click();
+  await expect(sourceRow.locator("details[open] p")).toHaveText(/\S/);
   await source.check();
   await approve("Approve sources and build evidence").click();
   await approve("Approve evidence and draft report").click();
@@ -146,6 +149,7 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   const summaryPath = `/api/academic-export/jobs/${jobId}/report`;
   const saved = await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath);
   expect(saved.jobId).toBe(jobId);
+  expect(saved.title).toBe(workingTitle);
   expect(saved.sectionCount).toBeGreaterThan(0);
   expect(saved.sourceContentHash).toBeTruthy();
   const citation = saved.sources.find(row => row.title === selectedTitle);
@@ -153,6 +157,14 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   expect(citation?.fullTextAccessed).toBe(false);
   expect(saved.fullTextSourceCount).toBe(0);
 
+  async function exportAccounting() {
+    const jobs = await apiJson<{ totalCount: number }>(page.request, "GET",
+      `/api/generation/jobs?workspaceId=${auth.personalWorkspace.id}&jobType=research.generate&pageSize=1`);
+    const account = await apiJson<{ credits: { totalRemaining: number }; transactions: { id: string }[] }>(
+      page.request, "GET", `/api/workspaces/${auth.personalWorkspace.id}/billing`);
+    return { reports: jobs.totalCount, remaining: account.credits.totalRemaining, ledger: account.transactions.map(entry => entry.id) };
+  }
+  const beforeExport = await exportAccounting();
   const disclosure = "Catalog abstracts were reviewed for this synthetic acceptance report.";
   await page.getByLabel("AI-use disclosure", { exact: true }).fill(disclosure);
   await page.getByRole("combobox", { name: /^Direction/i }).selectOption("ltr");
@@ -185,6 +197,7 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   // Compare the server's persisted fingerprint and source provenance after both
   // renderings. A download must not modify the report it just rendered.
   expect(await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath)).toEqual(saved);
+  expect(await exportAccounting()).toEqual(beforeExport);
   const invalidExport = await page.request.post(`${E2E_API_URL}/api/academic-export/jobs/${jobId}/export`, {
     data: { format: "pdf", configurationId: "missing-token" },
   });

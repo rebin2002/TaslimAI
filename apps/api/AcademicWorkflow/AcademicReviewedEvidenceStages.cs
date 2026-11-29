@@ -100,10 +100,10 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
             Collect(text[start..heading.Index]);
             section = heading.Groups[1].Value.ToUpperInvariant() switch
             {
-                "CONCLUSION" or "CONCLUSIONS" or "INTERPRETATION" => "Interpretation",
-                "RESULT" or "RESULTS" or "FINDINGS" => "Results",
-                "LIMITATION" or "LIMITATIONS" => "Limitations",
-                "METHOD" or "METHODS" or "DESIGN" => "Methods",
+                "CONCLUSION" or "CONCLUSIONS" or "INTERPRETATION" or "الخلاصة" or "الاستنتاجات" or "دەرئەنجام" or "结论" => "Interpretation",
+                "RESULT" or "RESULTS" or "FINDINGS" or "النتائج" or "ئەنجامەکان" or "结果" => "Results",
+                "LIMITATION" or "LIMITATIONS" or "القيود" or "سنووردارییەکان" or "局限性" => "Limitations",
+                "METHOD" or "METHODS" or "DESIGN" or "المنهجية" or "الطرق" or "میتۆد" or "方法" => "Methods",
                 _ => "Background",
             };
             start = heading.Index + heading.Length;
@@ -143,7 +143,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         return [new Passage("Partial excerpt", excerpt)];
     }
 
-    [GeneratedRegex(@"(?:^|(?<=\s))(background|objective|objectives|design|method|methods|results?|findings|conclusions?|interpretation|limitations?)\s*[:：]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:^|(?<=[\s。！？]))(background|objective|objectives|design|method|methods|results?|findings|conclusions?|interpretation|limitations?|الخلاصة|الاستنتاجات|النتائج|القيود|المنهجية|الطرق|دەرئەنجام|ئەنجامەکان|سنووردارییەکان|میتۆد|结论|结果|局限性|方法)\s*[:：]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SectionLabels();
 
     [GeneratedRegex(@"\b(we conclude|these (data|results|findings) (suggest|indicate|support)|we interpret|our findings (suggest|indicate))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -152,7 +152,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
     [GeneratedRegex(@"\b(limitation|limited by|cannot (determine|exclude|infer)|could not (determine|exclude))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex LimitationLanguage();
 
-    [GeneratedRegex(@"(?<=[.!?؟。！？])\s+")]
+    [GeneratedRegex(@"(?<=[.!?؟。！？])\s+|(?<=[。！？])(?=\S)")]
     private static partial Regex SentenceBreak();
 
     [GeneratedRegex(@"\b(result(s)?|finding(s)?|conclusion(s)?|observed|found|associated|reported|estimated|increased|decreased|suggest(s|ed)?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
