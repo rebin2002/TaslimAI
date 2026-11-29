@@ -18,7 +18,7 @@ public static class SocialOutputLanguagePolicy
     {
         var requested = NormalizeValue(requestedLanguage);
         var provider = NormalizeValue(providerLanguage);
-        return ExplicitLanguages.Contains(requested) && ExplicitLanguages.Contains(provider) && requested != provider;
+        return ExplicitLanguages.Contains(requested) && requested != provider;
     }
 
     public static string Normalize(string? providerLanguage, string? requestedLanguage)

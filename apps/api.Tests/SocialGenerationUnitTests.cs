@@ -53,7 +53,9 @@ public sealed class SocialGenerationUnitTests
     [InlineData("en", "ar")]
     [InlineData("ku", "en")]
     [InlineData("ar", "ku")]
-    public void Explicit_provider_language_mismatch_is_rejected(string providerLanguage, string requestedLanguage)
+    [InlineData("auto", "ar")]
+    [InlineData(null, "ar")]
+    public void Explicit_provider_language_mismatch_is_rejected(string? providerLanguage, string requestedLanguage)
     {
         Assert.True(SocialOutputLanguagePolicy.HasExplicitLanguageMismatch(providerLanguage, requestedLanguage));
     }
@@ -61,7 +63,6 @@ public sealed class SocialGenerationUnitTests
     [Theory]
     [InlineData(" AR ", "ar")]
     [InlineData("ku", "auto")]
-    [InlineData(null, "ar")]
     public void Matching_or_unspecified_provider_language_is_not_a_mismatch(string? providerLanguage, string requestedLanguage)
     {
         Assert.False(SocialOutputLanguagePolicy.HasExplicitLanguageMismatch(providerLanguage, requestedLanguage));
