@@ -70,6 +70,8 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
             new("sort", "relevance_score:desc"),
         };
         var filters = new List<string>();
+        if (query.Scope == AcademicCatalogSearchScope.OpenAlexBooks) filters.Add("type:book");
+        if (query.Scope == AcademicCatalogSearchScope.OpenAlexBookChapters) filters.Add("type:book-chapter");
         if (query.YearFrom is { } from) filters.Add($"from_publication_date:{from}-01-01");
         if (query.YearTo is { } to) filters.Add($"to_publication_date:{to}-12-31");
         if (!string.IsNullOrWhiteSpace(query.Language)) filters.Add($"language:{query.Language}");

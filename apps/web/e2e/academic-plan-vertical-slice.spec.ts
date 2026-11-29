@@ -128,7 +128,10 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   await expect(approve("Approve sources and build evidence")).toBeDisabled();
   await expect(reviews.getByText(/^Book · /).first()).toBeVisible();
   await expect(reviews.getByText(/^Journal article · /i).first()).toBeVisible();
-  if (!liveCatalogs) await expect(reviews.getByRole("checkbox", { name: bookTitle, exact: true })).toBeDisabled();
+  if (!liveCatalogs) {
+    await expect(reviews.getByRole("checkbox", { name: bookTitle, exact: true })).toBeDisabled();
+    await expect(reviews.getByRole("checkbox", { name: "Essential medicines policy handbook", exact: true })).toBeDisabled();
+  }
   const source = liveCatalogs ? reviews.locator('input[type="checkbox"]:enabled').first()
     : reviews.getByRole("checkbox", { name: journalTitle, exact: true });
   await expect(source).toBeEnabled();

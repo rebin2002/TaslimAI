@@ -13,7 +13,7 @@ public sealed class AcademicDiscoveryWorkflowTests
     [Fact]
     public async Task No_search_without_current_plan_approval_then_both_catalog_types_reach_human_selection()
     {
-        var request = AcademicWorkflowFixtures.Request("search-slice") with { MaxDiscoverySources = 2 };
+        var request = AcademicWorkflowFixtures.Request("search-slice") with { MaxDiscoverySources = 2, AllowedSourceTypes = ["book", "journal_article"] };
         var snapshot = new AcademicWorkflowSnapshot
         {
             ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, Request = request,
@@ -33,8 +33,8 @@ public sealed class AcademicDiscoveryWorkflowTests
             CheckpointRevision = 2, DecidedAtUtc = DateTime.UtcNow, DecidedByUserId = Guid.NewGuid(),
         });
         var outcome = await discover.ExecuteAsync(context, default);
-        Assert.Equal(1, catalog.Calls); // The three catalog specifications share a term.
-        Assert.Equal(1, outcome.Usage.ProviderCalls);
+        Assert.Equal(2, catalog.Calls); // One book-specific query and one ordinary search; catalog specifications share a term.
+        Assert.Equal(2, outcome.Usage.ProviderCalls);
         Assert.True(outcome.Output!.DiscoveryPartial);
         snapshot.Sources = outcome.Output.Sources!.ToList();
         Assert.Equal(2, snapshot.Sources.Count);
@@ -50,6 +50,74 @@ public sealed class AcademicDiscoveryWorkflowTests
         Assert.NotNull(screen.ApplySelection(snapshot, [article.SourceId, article.SourceId]));
         Assert.Null(screen.ApplySelection(snapshot, [article.SourceId]));
         Assert.Equal([article.SourceId], snapshot.IncludedSourceIds.ToArray());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Approved_subject_returns_an_actual_monograph_even_when_the_book_catalog_is_unavailable(bool includeBooks)
+    {
+        var options = AcademicFixture.Wrapped(AcademicFixture.Defaults(o => o.MaxAttempts = 1));
+        var requests = new List<(string search, string? filter)>();
+        var http = new ScriptedHandler((req, _) =>
+        {
+            var query = AcademicFixture.Query(req);
+            var filter = query.GetValueOrDefault("filter");
+            requests.Add((query["search"], filter));
+            return AcademicFixture.Json(filter switch
+            {
+                "type:book" => """
+                    {"results":[{"id":"https://openalex.org/W10","title":"A scholarly monograph","type":"book","doi":"https://doi.org/10.5555/monograph","publication_year":2021}]}
+                    """,
+                "type:book-chapter" => """
+                    {"results":[{"id":"https://openalex.org/W11","title":"A review chapter","type":"book-chapter","doi":"https://doi.org/10.5555/chapter"}]}
+                    """,
+                _ => """
+                    {"results":[{"id":"https://openalex.org/W12","title":"A journal study","type":"article","doi":"https://doi.org/10.5555/journal","abstract_inverted_index":{"Study":[0],"findings":[1]}}]}
+                    """,
+            });
+        });
+        var bookHttp = new ScriptedHandler((_, _) => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        var works = new OpenAlexWorksAdapter(AcademicFixture.Client(http), options, AcademicFixture.Logger<OpenAlexWorksAdapter>());
+        var books = new OpenLibraryBooksAdapter(AcademicFixture.Client(bookHttp), options, AcademicFixture.Logger<OpenLibraryBooksAdapter>());
+        var service = new AcademicSourceDiscoveryService([works], [books], [], options, AcademicFixture.Logger<AcademicSourceDiscoveryService>());
+        var request = AcademicWorkflowFixtures.Request("focused") with
+        {
+            Keywords = ["essential medicines"], AllowedSourceTypes = includeBooks ? ["journal_article", "book", "book_chapter"] : ["journal_article"],
+        };
+        var snapshot = new AcademicWorkflowSnapshot
+        {
+            ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, Request = request, RequestKey = request.RequestKey, CreatedAtUtc = DateTime.UtcNow,
+        };
+        var context = new AcademicStageContext { Snapshot = snapshot, Stage = AcademicStage.Plan, Attempt = 1, IdempotencyKey = "test" };
+        snapshot.Plan = (await new AcademicPlanStageHandler().ExecuteAsync(context, default)).Output!.Plan;
+        snapshot.Stage(AcademicStage.Plan).OutputCheckpointRevision = 1;
+        snapshot.Approvals.Add(new AcademicApprovalRecord
+        {
+            ApprovalKey = "approved", Kind = AcademicApprovalKind.Plan, Decision = AcademicApprovalDecision.Approved,
+            CheckpointRevision = 1, DecidedAtUtc = DateTime.UtcNow, DecidedByUserId = Guid.NewGuid(),
+        });
+        var result = await new AcademicDiscoverStageHandler(service, options).ExecuteAsync(context with { Stage = AcademicStage.Discover }, default);
+        Assert.True(result.Succeeded);
+        Assert.Equal(http.RequestCount + bookHttp.RequestCount, result.Usage.ProviderCalls);
+        Assert.InRange(result.Usage.ProviderCalls, 1, 12);
+        var sources = result.Output!.Sources!;
+        Assert.Contains(sources, source => source.SourceType == "journal_article" && source.AbstractText == "Study findings");
+        if (includeBooks)
+        {
+            Assert.Equal(("essential medicines", "type:book"), requests[0]);
+            Assert.Equal(("essential medicines", "type:book-chapter"), requests[1]);
+            Assert.Contains(sources, source => source.SourceType == "book" && source.IdentifierValue == "10.5555/monograph" &&
+                source.AccessLevel == WorkflowAccess.MetadataOnly);
+            Assert.Contains(sources, source => source.SourceType == "book_chapter");
+            Assert.True(result.Output.DiscoveryPartial);
+        }
+        else
+        {
+            Assert.All(requests, req => Assert.Null(req.filter));
+            Assert.Equal(0, bookHttp.RequestCount);
+            Assert.Single(sources);
+        }
     }
 
     [Fact]

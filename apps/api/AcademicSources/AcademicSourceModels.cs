@@ -129,9 +129,13 @@ public sealed record AcademicSourceRecord
     public string DedupKey => AcademicSourceIdentity.BuildDedupKey(this);
 }
 
+internal enum AcademicCatalogSearchScope { All, NonBookCatalogs, OpenAlexBooks, OpenAlexBookChapters }
+
 /// <summary>A discovery request against scholarly catalogs.</summary>
 public sealed record AcademicDiscoveryQuery
 {
+    // A workflow may reserve an early, focused catalog page for a source type in the approved plan.
+    internal AcademicCatalogSearchScope Scope { get; init; }
     internal TimeSpan? TimeBudget { get; init; }
     internal AcademicSearchAllowance? Allowance { get; init; }
 

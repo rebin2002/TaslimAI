@@ -44,27 +44,61 @@ public sealed class AcademicDiscoverStageHandler(
         var answered = false;
         var elapsed = Stopwatch.StartNew();
         var timeLimit = TimeSpan.FromSeconds(Math.Min(options.DiscoveryBudgetSeconds, 20));
-        foreach (var term in terms.Take(MaxQueries))
+        var wantsBooks = plan.AllowedSourceTypes.Count == 0 || plan.AllowedSourceTypes.Contains("book");
+        var wantsChapters = plan.AllowedSourceTypes.Count == 0 || plan.AllowedSourceTypes.Contains("book_chapter");
+        var broadScope = wantsBooks || wantsChapters ? AcademicCatalogSearchScope.All : AcademicCatalogSearchScope.NonBookCatalogs;
+        var subject = plan.SearchStrategy.Where(spec => spec.Catalog == AcademicCatalog.OpenAlex)
+            .Select(spec => spec.Query.Trim()).Where(query => query.Length > 0).MinBy(query => query.Length);
+
+        var focusedSubject = subject is not null && options.OpenAlexEnabled && (wantsBooks || wantsChapters);
+        var approvedTerms = focusedSubject ? terms.Prepend(subject!).Distinct(StringComparer.OrdinalIgnoreCase) : terms;
+        var reserveForGeneral = plan.AllowedSourceTypes.Count == 0 ||
+            plan.AllowedSourceTypes.Any(type => type is not ("book" or "book_chapter"));
+
+        async Task Search(string term, AcademicCatalogSearchScope scope, bool focused)
         {
-            var remainingTime = timeLimit - elapsed.Elapsed;
-            if (allowance.Remaining == 0 || remainingTime <= TimeSpan.Zero)
+            var remaining = timeLimit - elapsed.Elapsed;
+            if (allowance.Remaining == 0 || remaining <= TimeSpan.Zero)
             {
                 partial = true;
-                break;
+                return;
             }
 
+            // A broad catalog request can consume the whole discovery timeout. Run focused
+            // searches first, giving them at most one page and two HTTP sends apiece, while
+            // reserving at least one send and most of the stage deadline for the general search.
+            var maxFocusedCalls = Math.Min(2, allowance.Remaining - (reserveForGeneral ? 1 : 0));
+            if (focused && maxFocusedCalls <= 0)
+            {
+                partial = true;
+                return;
+            }
             var batch = await discovery.DiscoverAsync(new AcademicDiscoveryQuery
             {
                 SearchTerm = term,
-                MaxResults = Math.Min(limit, options.MaxResultsPerProvider),
-                Allowance = allowance,
-                TimeBudget = remainingTime,
+                Scope = scope,
+                MaxResults = focused ? Math.Min(limit, Math.Min(8, options.MaxPerPage)) : Math.Min(limit, options.MaxResultsPerProvider),
+                Allowance = focused ? new AcademicSearchAllowance(maxFocusedCalls, allowance) : allowance,
+                TimeBudget = focused ? TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, timeLimit.TotalMilliseconds / 4)) : remaining,
             }, cancellationToken);
-            records.AddRange(batch.Sources);
+            records.AddRange(batch.Sources.Where(record => scope switch
+            {
+                AcademicCatalogSearchScope.OpenAlexBooks => record.SourceType == AcademicSourceTypes.Book,
+                AcademicCatalogSearchScope.OpenAlexBookChapters => record.SourceType == AcademicSourceTypes.BookChapter,
+                _ => true,
+            }));
             answered |= batch.Sources.Count > 0 || batch.ProviderOutcomes.Any(outcome =>
                 outcome.Status is AcademicProviderOutcomeStatus.Empty or AcademicProviderOutcomeStatus.Ok);
             partial |= batch.NoProvidersConfigured || batch.PartialResult || batch.ResultCapped;
         }
+
+        if (focusedSubject)
+        {
+            if (wantsBooks) await Search(subject!, AcademicCatalogSearchScope.OpenAlexBooks, true);
+            if (wantsChapters) await Search(subject!, AcademicCatalogSearchScope.OpenAlexBookChapters, true);
+        }
+        foreach (var term in approvedTerms.Take(MaxQueries))
+            await Search(term, broadScope, false);
 
         cancellationToken.ThrowIfCancellationRequested();
         var usage = new AcademicUsageRecord { ProviderCalls = allowance.Used, CostUsd = 0m };

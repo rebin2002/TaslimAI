@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
 using Taslim.Api.AcademicSources;
@@ -39,8 +40,16 @@ internal sealed class CatalogTransport : HttpMessageHandler
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var json = (request.RequestUri?.Host, request.RequestUri?.AbsolutePath) switch
+        var uri = request.RequestUri!;
+        var filters = QueryHelpers.ParseQuery(uri.Query)["filter"].ToString().Split(',');
+        var types = filters.Where(filter => filter.StartsWith("type:", StringComparison.Ordinal))
+            .SelectMany(filter => filter[5..].Split('|')).ToHashSet(StringComparer.Ordinal);
+        var json = (uri.Host, uri.AbsolutePath) switch
         {
+            ("api.openalex.org", "/works") when types.Contains("book") => """
+                {"results":[{"id":"https://openalex.org/W1000000001","doi":"10.5555/academy-e2e-book","title":"Essential medicines policy handbook","publication_year":2019,"type":"book","language":"en","authorships":[{"author":{"display_name":"Example Editor"}}],"primary_location":{"landing_page_url":"https://doi.org/10.5555/academy-e2e-book"}}]}
+                """,
+            ("api.openalex.org", "/works") when types.Contains("book-chapter") => """{"results":[]}""",
             ("api.openalex.org", "/works") => """
                 {"results":[{"id":"https://openalex.org/W1000000000","doi":"10.5555/academy-e2e-journal","title":"Access to medicines in the study region","publication_year":2020,"type":"article","language":"en","authorships":[{"author":{"display_name":"Example Author"}}],"primary_location":{"landing_page_url":"https://doi.org/10.5555/academy-e2e-journal","source":{"display_name":"Synthetic Policy Journal"}},"abstract_inverted_index":{"Medicine":[0],"availability":[1],"varied":[2],"across":[3],"the":[4],"surveyed":[5],"clinics.":[6]}}]}
                 """,

@@ -48,8 +48,16 @@ public sealed class AcademicSourceDiscoveryService(
         // this query at all, and an ordinary empty batch would let the studio say "no records
         // matched" about a deployment that has no records to match against. Say what is true: there
         // is no capable source, and the caller turns that into an unavailable response.
+        var textWorkProviders = workSearchProviders.Where(provider => provider.IsConfigured && (normalized.Scope switch
+        {
+            AcademicCatalogSearchScope.OpenAlexBooks or AcademicCatalogSearchScope.OpenAlexBookChapters => provider.ProviderKey == OpenAlexWorksAdapter.Key,
+            AcademicCatalogSearchScope.NonBookCatalogs => provider.ProviderKey != GoogleBooksAdapter.Key,
+            _ => true,
+        })).ToArray();
+        var textBookProviders = normalized.Scope == AcademicCatalogSearchScope.All
+            ? bookCatalogProviders.Where(provider => provider.IsConfigured).ToArray() : [];
         var canAnswerTerm = normalized.SearchTerm is not null
-            && (workSearchProviders.Any(provider => provider.IsConfigured) || bookCatalogProviders.Any(provider => provider.IsConfigured));
+            && (textWorkProviders.Length > 0 || textBookProviders.Length > 0);
         var canAnswerIsbn = normalized.Isbns.Count > 0 && bookCatalogProviders.Any(provider => provider.IsConfigured);
         var canAnswerDoi = normalized.Dois.Count > 0 && validator is not null;
         if (!canAnswerTerm && !canAnswerIsbn && !canAnswerDoi)
@@ -98,14 +106,14 @@ public sealed class AcademicSourceDiscoveryService(
         if (normalized.SearchTerm is not null)
         {
             var searched = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var provider in workSearchProviders.Where(provider => provider.IsConfigured && searched.Add(provider.ProviderKey)))
+            foreach (var provider in textWorkProviders.Where(provider => searched.Add(provider.ProviderKey)))
             {
                 if (BudgetGone(provider.ProviderKey)) continue;
                 var batch = await RunAsync(provider.ProviderKey, () => provider.SearchWorksAsync(normalized, participantToken), cancellationToken);
                 records.AddRange(batch.sources);
                 outcomes.Add(batch.outcome);
             }
-            foreach (var provider in bookCatalogProviders.Where(provider => provider.IsConfigured && searched.Add(provider.ProviderKey)))
+            foreach (var provider in textBookProviders.Where(provider => searched.Add(provider.ProviderKey)))
             {
                 if (BudgetGone(provider.ProviderKey)) continue;
                 var batch = await RunAsync(provider.ProviderKey, () => provider.SearchBooksAsync(normalized, participantToken), cancellationToken);
@@ -193,6 +201,9 @@ public sealed class AcademicSourceDiscoveryService(
             || deadlineReached
             || outcomes.Any(outcome => outcome.Status == AcademicProviderOutcomeStatus.Ok && outcome.SourceCount >= normalized.MaxResults);
 
+        foreach (var outcome in outcomes)
+            logger.LogDebug("Academic catalog outcome. Catalog={Catalog} Status={Status} Records={Records}",
+                outcome.ProviderKey, outcome.Status, outcome.SourceCount);
         if (outcomes.Count == 0)
             logger.LogWarning("Academic discovery requested but no provider is configured.");
         return new AcademicDiscoveryBatch
