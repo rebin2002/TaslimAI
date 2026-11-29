@@ -24,6 +24,7 @@ for (const transport of ["storage", "broadcast"] as const) {
     await page.goto("/create/social");
     const prompt = page.locator("#social-prompt");
     await expect(prompt).toBeVisible();
+    await expect(page.locator(".profile-name")).toHaveText(userA.displayName);
     await prompt.fill("Synthetic private draft belonging to account A");
 
     let release!: () => void;
@@ -44,9 +45,11 @@ for (const transport of ["storage", "broadcast"] as const) {
       await expect(prompt).toBeHidden();
     } finally {
       release();
-      await page.unroute("**/api/auth/me");
+      await page.unrouteAll({ behavior: "wait" });
     }
 
+    await expect(page.locator(".profile-name")).toHaveText(userB.displayName);
+    await expect(prompt).toBeVisible();
     await expect(page.locator("body")).not.toContainText("Synthetic private draft belonging to account A");
     await expect(page.locator("#social-prompt")).not.toHaveValue("Synthetic private draft belonging to account A");
     await second.close();
@@ -67,6 +70,8 @@ test("returning to Social after a temporary session check preserves the unfinish
   await prompt.fill("Unfinished synthetic draft");
   const second = await context.newPage();
   await second.goto("/");
+  await second.bringToFront();
+  await expect.poll(() => second.evaluate(() => document.hasFocus())).toBe(true);
 
   let release!: () => void;
   let signal!: () => void;
@@ -86,7 +91,7 @@ test("returning to Social after a temporary session check preserves the unfinish
     await expect(prompt).toBeHidden();
   } finally {
     release();
-    await page.unroute("**/api/auth/me");
+    await page.unrouteAll({ behavior: "wait" });
   }
   await expect(prompt).toBeVisible();
   await expect(prompt).toHaveValue("Unfinished synthetic draft");
