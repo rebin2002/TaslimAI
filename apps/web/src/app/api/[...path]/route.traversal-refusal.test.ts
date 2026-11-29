@@ -81,4 +81,29 @@ describe("proxy route validation and accepted request fidelity", () => {
     expect(target).toBe(origin + "/api/catalog/" + encoded + "?tag=one&tag=two");
     expect(new Headers(init.headers).get("cookie")).toBe(session.cookie);
   });
+
+  // Preserve the exact legitimate-path controls from #1107 without restoring
+  // its unsafe relative-segment rewrite expectations.
+  it.each<{ path: string[]; expected: string }>([
+    { path: ["v1", "documents", "doc-1", "download"], expected: "v1/documents/doc-1/download" },
+    { path: ["v1", "...", "admin"], expected: "v1/.../admin" },
+    { path: ["v1", "..admin"], expected: "v1/..admin" },
+    { path: ["a.dot.com", "x"], expected: "a.dot.com/x" },
+    { path: ["%zz", "health"], expected: "%25zz/health" },
+  ])("forwards exact legitimate path $expected without rewriting", async ({ path, expected }) => {
+    const upstream = vi.fn<(target: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", upstream);
+    const query = "?tag=one&tag=two";
+    const result = await GET(new Request(sample + query, { headers: session }), context(path));
+
+    expect(result.status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const [target, init] = upstream.mock.calls[0];
+    const exactTarget = origin + "/api/" + expected + query;
+    expect(target).toBe(exactTarget);
+    expect(new Request(target).url).toBe(new Request(exactTarget).url);
+    expect(init.method).toBe("GET");
+    expect(new Headers(init.headers).get("cookie")).toBe(session.cookie);
+  });
 });
