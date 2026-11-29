@@ -695,9 +695,12 @@ public sealed class BillingDebitLotAttributionTests
                 SearchPath = schema,
                 Pooling = false,
             };
-            var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedBuilder.ConnectionString).Options;
+            var options = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(scopedBuilder.ConnectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+                .Options;
             await using var db = new TaslimDbContext(options);
             await db.Database.GetService<IMigrator>().MigrateAsync(previousMigration);
+            Assert.Contains(previousMigration, await db.Database.GetAppliedMigrationsAsync());
 
             var now = DateTime.UtcNow;
             var workspace = new Workspace

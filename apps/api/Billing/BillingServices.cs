@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 
@@ -203,7 +204,14 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         }
     }
 
-    public async Task<CreditMovementResult?> RecordUsageDebitAsync(
+    public Task<CreditMovementResult?> RecordUsageDebitAsync(
+        Guid workspaceId, Guid usageTransactionId, long credits, string idempotencyKey, string reason,
+        Guid? actorUserId = null, CancellationToken cancellationToken = default) =>
+        ExecuteWithSerializationRetryAsync(
+            () => RecordUsageDebitAttemptAsync(workspaceId, usageTransactionId, credits, idempotencyKey, reason,
+                actorUserId, cancellationToken), cancellationToken);
+
+    private async Task<CreditMovementResult?> RecordUsageDebitAttemptAsync(
         Guid workspaceId, Guid usageTransactionId, long credits, string idempotencyKey, string reason,
         Guid? actorUserId = null, CancellationToken cancellationToken = default)
     {
@@ -272,7 +280,15 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
             return new(entry, true);
         }
-        catch (Exception exception) when (exception is DbUpdateException or DbException)
+        catch (Exception exception) when (IsSerializationFailure(exception))
+        {
+            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            foreach (var allocation in ledgerAllocations)
+                db.Entry(allocation).State = EntityState.Detached;
+            db.Entry(entry).State = EntityState.Detached;
+            throw;
+        }
+        catch (Exception exception) when ((exception is DbUpdateException or DbException) && !IsSerializationFailure(exception))
         {
             if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
             db.Entry(entry).State = EntityState.Detached;
@@ -309,7 +325,14 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         Guid? actorUserId = null, CancellationToken cancellationToken = default)
         => await RefundUndeliveredUsageInternalAsync(workspaceId, originalDebitEntryId, idempotencyKey, reason, actorUserId, cancellationToken);
 
-    private async Task<CreditMovementResult> RefundUndeliveredUsageInternalAsync(
+    private Task<CreditMovementResult> RefundUndeliveredUsageInternalAsync(
+        Guid workspaceId, Guid originalDebitEntryId, string idempotencyKey, string reason,
+        Guid? actorUserId, CancellationToken cancellationToken) =>
+        ExecuteWithSerializationRetryAsync(
+            () => RefundUndeliveredUsageAttemptAsync(workspaceId, originalDebitEntryId, idempotencyKey, reason,
+                actorUserId, cancellationToken), cancellationToken);
+
+    private async Task<CreditMovementResult> RefundUndeliveredUsageAttemptAsync(
         Guid workspaceId, Guid originalDebitEntryId, string idempotencyKey, string reason,
         Guid? actorUserId, CancellationToken cancellationToken)
     {
@@ -412,7 +435,17 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
             return new(refundEntry, true);
         }
-        catch (Exception exception) when (exception is DbUpdateException or DbException)
+        catch (Exception exception) when (IsSerializationFailure(exception))
+        {
+            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            foreach (var allocation in refundAllocations)
+                db.Entry(allocation).State = EntityState.Detached;
+            db.Entry(refundEntry).State = EntityState.Detached;
+            foreach (var entitlement in replacementEntitlements)
+                db.Entry(entitlement).State = EntityState.Detached;
+            throw;
+        }
+        catch (Exception exception) when ((exception is DbUpdateException or DbException) && !IsSerializationFailure(exception))
         {
             if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
             db.Entry(refundEntry).State = EntityState.Detached;
@@ -435,7 +468,14 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         }
     }
 
-    private async Task<CreditMovementResult> ReverseInternalAsync(
+    private Task<CreditMovementResult> ReverseInternalAsync(
+        Guid workspaceId, Guid originalEntryId, string idempotencyKey, string reason,
+        CreditLedgerEntryType entryType, Guid? actorUserId, CancellationToken cancellationToken) =>
+        ExecuteWithSerializationRetryAsync(
+            () => ReverseInternalAttemptAsync(workspaceId, originalEntryId, idempotencyKey, reason, entryType,
+                actorUserId, cancellationToken), cancellationToken);
+
+    private async Task<CreditMovementResult> ReverseInternalAttemptAsync(
         Guid workspaceId, Guid originalEntryId, string idempotencyKey, string reason,
         CreditLedgerEntryType entryType, Guid? actorUserId, CancellationToken cancellationToken)
     {
@@ -490,7 +530,15 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
             return new(entry, true);
         }
-        catch (Exception exception) when (exception is DbUpdateException or DbException)
+        catch (Exception exception) when (IsSerializationFailure(exception))
+        {
+            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            foreach (var allocation in compensationAllocations)
+                db.Entry(allocation).State = EntityState.Detached;
+            db.Entry(entry).State = EntityState.Detached;
+            throw;
+        }
+        catch (Exception exception) when ((exception is DbUpdateException or DbException) && !IsSerializationFailure(exception))
         {
             if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
             db.Entry(entry).State = EntityState.Detached;
@@ -508,6 +556,34 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
                 throw new InvalidOperationException("The credit ledger entry has already been reversed.");
             throw;
         }
+    }
+
+    private async Task<T> ExecuteWithSerializationRetryAsync<T>(Func<Task<T>> operation, CancellationToken cancellationToken)
+    {
+        const int maximumRetries = 3;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await operation();
+            }
+            catch (Exception exception) when (attempt < maximumRetries
+                && db.Database.CurrentTransaction is null
+                && IsSerializationFailure(exception))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(25 * (attempt + 1)), cancellationToken);
+            }
+        }
+    }
+
+    private static bool IsSerializationFailure(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is PostgresException { SqlState: "40001" }) return true;
+        }
+
+        return false;
     }
 
     private async Task<List<CreditLotBalance>> GetActiveLotBalancesAsync(Guid workspaceId, DateTime now, CancellationToken cancellationToken)
