@@ -2600,6 +2600,34 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("CreditEntitlements");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Domain.CreditLedgerAllocation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Amount")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid>("CreditEntitlementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("CreditLedgerEntryId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreditEntitlementId", "CreditLedgerEntryId");
+
+                    b.HasIndex("CreditLedgerEntryId", "CreditEntitlementId")
+                        .IsUnique();
+
+                    b.ToTable("CreditLedgerAllocations", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_CreditLedgerAllocations_NonZeroAmount", "\"Amount\" <> 0");
+                        });
+                });
+
             modelBuilder.Entity("Taslim.Api.Domain.CreditLedgerEntry", b =>
                 {
                     b.Property<Guid>("Id")
@@ -10385,6 +10413,25 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Navigation("Workspace");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Domain.CreditLedgerAllocation", b =>
+                {
+                    b.HasOne("Taslim.Api.Domain.CreditEntitlement", "CreditEntitlement")
+                        .WithMany("Allocations")
+                        .HasForeignKey("CreditEntitlementId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Taslim.Api.Domain.CreditLedgerEntry", "CreditLedgerEntry")
+                        .WithMany("Allocations")
+                        .HasForeignKey("CreditLedgerEntryId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("CreditEntitlement");
+
+                    b.Navigation("CreditLedgerEntry");
+                });
+
             modelBuilder.Entity("Taslim.Api.Domain.CreditLedgerEntry", b =>
                 {
                     b.HasOne("Taslim.Api.Domain.CreditEntitlement", "CreditEntitlement")
@@ -13150,7 +13197,14 @@ namespace Taslim.Api.Persistence.Migrations
 
             modelBuilder.Entity("Taslim.Api.Domain.CreditEntitlement", b =>
                 {
+                    b.Navigation("Allocations");
+
                     b.Navigation("LedgerEntries");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Domain.CreditLedgerEntry", b =>
+                {
+                    b.Navigation("Allocations");
                 });
 
             modelBuilder.Entity("Taslim.Api.Domain.GenerationJob", b =>

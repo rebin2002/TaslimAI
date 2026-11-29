@@ -1,5 +1,9 @@
 using System.Data;
+using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
@@ -47,6 +51,14 @@ public interface ICreditLedgerService
     Task<CreditMovementResult> RefundAsync(
         Guid workspaceId,
         Guid originalEntryId,
+        string idempotencyKey,
+        string reason,
+        Guid? actorUserId = null,
+        CancellationToken cancellationToken = default);
+
+    Task<CreditMovementResult> RefundUndeliveredUsageAsync(
+        Guid workspaceId,
+        Guid originalDebitEntryId,
         string idempotencyKey,
         string reason,
         Guid? actorUserId = null,
@@ -200,6 +212,8 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         var normalizedReason = NormalizeReason(reason);
         if (!settings.CustomerChargingEnabled) return null;
         var ownsTransaction = db.Database.CurrentTransaction is null;
+        if (!ownsTransaction && db.Database.CurrentTransaction!.GetDbTransaction().IsolationLevel != IsolationLevel.Serializable)
+            throw new InvalidOperationException("Credit debit admission requires a Serializable transaction.");
         await using var transaction = ownsTransaction
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
             : null;
@@ -221,55 +235,49 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             throw new InvalidOperationException("The usage transaction already has a credit debit.");
 
         var now = DateTime.UtcNow;
-        var availableCredits = await db.CreditLedgerEntries
-            .Where(item => item.WorkspaceId == workspaceId &&
-                (!item.CreditEntitlementId.HasValue || db.CreditEntitlements.Any(entitlement =>
-                    entitlement.Id == item.CreditEntitlementId.Value &&
-                    (!entitlement.ExpiresAt.HasValue || entitlement.ExpiresAt > now))))
-            .Select(item => (long?)item.Amount)
-            .SumAsync(cancellationToken) ?? 0;
+        var lots = await GetActiveLotBalancesAsync(workspaceId, now, cancellationToken);
+        var unallocatedCredits = await GetUnallocatedMovementsAsync(workspaceId, cancellationToken);
+        var identifiableCredits = lots.Sum(item => item.Balance);
+        // Unknown positive history is not an eligible source for a new debit.
+        // Unknown negative history can reduce the pooled net, but does not gain
+        // an entitlement attribution of its own.
+        var availableCredits = Math.Min(identifiableCredits, checked(identifiableCredits + unallocatedCredits));
         if (availableCredits < credits)
             throw new InvalidOperationException("The workspace does not have enough credits for this usage debit.");
 
-        // Issue #330: a debit written without an entitlement link silently charged
-        // every later grant, so a debit that belonged to a since-expired period
-        // kept rejecting valid new-period usage. Bind the debit to the lot it
-        // consumed whenever attribution is unambiguous: exactly one active lot
-        // can cover the full amount. When no single lot covers it (a split) or
-        // more than one could (spend order is the deferred lot-priority policy),
-        // the row stays unallocated instead of guessing, and the serializable
-        // admission sum above still forbids overdrawing eligible grants. The
-        // ledger remains append-only; existing unallocated rows are never
-        // reattributed from timestamps, per the deferred backfill decision.
-        var lotBalances = await db.CreditLedgerEntries.AsNoTracking()
-            .Where(item => item.WorkspaceId == workspaceId && item.CreditEntitlementId != null)
-            .GroupBy(item => item.CreditEntitlementId!.Value)
-            .Select(group => new { EntitlementId = group.Key, Balance = group.Sum(item => item.Amount) })
-            .ToListAsync(cancellationToken);
-        var activeLotIds = await db.CreditEntitlements.AsNoTracking()
-            .Where(entitlement => entitlement.WorkspaceId == workspaceId &&
-                (!entitlement.ExpiresAt.HasValue || entitlement.ExpiresAt > now))
-            .Select(entitlement => entitlement.Id)
-            .ToListAsync(cancellationToken);
-        var coveringLotIds = lotBalances
-            .Where(item => activeLotIds.Contains(item.EntitlementId) && item.Balance >= credits)
-            .Select(item => item.EntitlementId)
-            .ToArray();
-        var attributedEntitlementId = coveringLotIds.Length == 1 ? coveringLotIds[0] : (Guid?)null;
-
-        var entry = NewEntry(workspaceId, attributedEntitlementId, CreditLedgerEntryType.Debit, -credits, normalizedKey, normalizedReason, actorUserId, now);
+        // Owner decisions 5, 6, and 10 set the prospective spend order: included,
+        // separate administrative-courtesy grants, then purchased; FEFO within
+        // each category, perpetual grants last, and issue-time/ID as stable ties.
+        // Older unallocated movements remain untouched. They can remain part of
+        // the pooled signed total, but cannot be used as a source for a new debit.
+        var spend = AllocateByPolicy(lots, credits);
+        var split = spend.Count > 1;
+        var entry = NewEntry(workspaceId, split ? null : spend[0].EntitlementId,
+            CreditLedgerEntryType.Debit, -credits, normalizedKey, normalizedReason, actorUserId, now);
         entry.UsageTransactionId = usageTransactionId;
+        var ledgerAllocations = split
+            ? spend.Select(item => new CreditLedgerAllocation
+            {
+                Id = Guid.NewGuid(),
+                CreditLedgerEntryId = entry.Id,
+                CreditEntitlementId = item.EntitlementId,
+                Amount = -item.Credits,
+            }).ToList()
+            : [];
         db.CreditLedgerEntries.Add(entry);
+        db.CreditLedgerAllocations.AddRange(ledgerAllocations);
         try
         {
             await db.SaveChangesAsync(cancellationToken);
             if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
             return new(entry, true);
         }
-        catch (DbUpdateException)
+        catch (Exception exception) when (exception is DbUpdateException or DbException)
         {
             if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
             db.Entry(entry).State = EntityState.Detached;
+            foreach (var allocation in ledgerAllocations)
+                db.Entry(allocation).State = EntityState.Detached;
             var concurrent = await FindEntryAsync(workspaceId, normalizedKey, cancellationToken);
             if (concurrent is not null)
             {
@@ -296,6 +304,137 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         Guid? actorUserId = null, CancellationToken cancellationToken = default)
         => await ReverseInternalAsync(workspaceId, originalEntryId, idempotencyKey, reason, CreditLedgerEntryType.Refund, actorUserId, cancellationToken);
 
+    public async Task<CreditMovementResult> RefundUndeliveredUsageAsync(
+        Guid workspaceId, Guid originalDebitEntryId, string idempotencyKey, string reason,
+        Guid? actorUserId = null, CancellationToken cancellationToken = default)
+        => await RefundUndeliveredUsageInternalAsync(workspaceId, originalDebitEntryId, idempotencyKey, reason, actorUserId, cancellationToken);
+
+    private async Task<CreditMovementResult> RefundUndeliveredUsageInternalAsync(
+        Guid workspaceId, Guid originalDebitEntryId, string idempotencyKey, string reason,
+        Guid? actorUserId, CancellationToken cancellationToken)
+    {
+        var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
+        var normalizedReason = NormalizeReason(reason);
+        var ownsTransaction = db.Database.CurrentTransaction is null;
+        await using var transaction = ownsTransaction
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
+            : null;
+        var original = await db.CreditLedgerEntries.AsNoTracking()
+            .SingleOrDefaultAsync(entry => entry.Id == originalDebitEntryId && entry.WorkspaceId == workspaceId, cancellationToken)
+            ?? throw new InvalidOperationException("The usage debit to refund was not found in the requested workspace.");
+        if (original.Type != CreditLedgerEntryType.Debit || original.Amount >= 0 || original.Amount == long.MinValue || !original.UsageTransactionId.HasValue)
+            throw new InvalidOperationException("An undelivered-job refund requires an attributable usage debit.");
+        var usage = await db.UsageTransactions.AsNoTracking()
+            .Include(item => item.GenerationJob)
+            .SingleOrDefaultAsync(item => item.Id == original.UsageTransactionId.Value && item.WorkspaceId == workspaceId, cancellationToken);
+        if (usage?.GenerationJob is null || usage.GenerationJob.Status != GenerationJobStatus.Failed)
+            throw new InvalidOperationException("An undelivered-job refund requires a linked generation job in the failed state.");
+
+        var existing = await FindEntryAsync(workspaceId, normalizedKey, cancellationToken);
+        if (existing is not null)
+        {
+            EnsureReversalReplayMatches(existing, CreditLedgerEntryType.Refund, originalDebitEntryId,
+                -original.Amount, normalizedReason, actorUserId);
+            return new(existing, false);
+        }
+        var priorReversal = await db.CreditLedgerEntries.AsNoTracking()
+            .SingleOrDefaultAsync(entry => entry.ReversesEntryId == original.Id, cancellationToken);
+        if (priorReversal is not null)
+            throw new InvalidOperationException("The credit ledger entry has already been reversed.");
+
+        var sourceAllocations = await db.CreditLedgerAllocations.AsNoTracking()
+            .Where(allocation => allocation.CreditLedgerEntryId == original.Id)
+            .OrderBy(allocation => allocation.CreditEntitlementId)
+            .ToListAsync(cancellationToken);
+        if (sourceAllocations.Count > 0 && original.CreditEntitlementId.HasValue)
+            throw new InvalidOperationException("The usage debit has conflicting direct and split lot ownership.");
+        var sourceParts = sourceAllocations.Count > 0
+            ? sourceAllocations.Select(allocation => (allocation.CreditEntitlementId, allocation.Amount)).ToList()
+            : original.CreditEntitlementId.HasValue
+                ? [(original.CreditEntitlementId.Value, original.Amount)]
+                : [];
+        if (sourceParts.Count == 0 || sourceParts.Any(part => part.Amount >= 0) || sourceParts.Sum(part => part.Amount) != original.Amount)
+            throw new InvalidOperationException("The usage debit has unknown or inconsistent historical lot ownership; no replacement balance was inferred.");
+
+        var sourceIds = sourceParts.Select(part => part.CreditEntitlementId).Distinct().ToArray();
+        var sourceEntitlements = await db.CreditEntitlements.AsNoTracking()
+            .Where(entitlement => entitlement.WorkspaceId == workspaceId && sourceIds.Contains(entitlement.Id))
+            .ToDictionaryAsync(entitlement => entitlement.Id, cancellationToken);
+        if (sourceEntitlements.Count != sourceIds.Length)
+            throw new InvalidOperationException("A source entitlement for the usage debit was not found in the requested workspace.");
+
+        var now = DateTime.UtcNow;
+        var refundEntry = NewEntry(workspaceId, null, CreditLedgerEntryType.Refund, -original.Amount,
+            normalizedKey, normalizedReason, actorUserId, now);
+        refundEntry.ReversesEntryId = original.Id;
+        refundEntry.UsageTransactionId = original.UsageTransactionId;
+        var replacementEntitlements = new List<CreditEntitlement>();
+        var refundAllocations = new List<CreditLedgerAllocation>();
+        foreach (var part in sourceParts)
+        {
+            var source = sourceEntitlements[part.CreditEntitlementId];
+            var amount = -part.Amount;
+            var destination = source;
+            if (source.ExpiresAt.HasValue && source.ExpiresAt.Value <= now)
+            {
+                destination = new CreditEntitlement
+                {
+                    Id = Guid.NewGuid(),
+                    WorkspaceId = workspaceId,
+                    BillingPeriodId = source.BillingPeriodId,
+                    Type = source.Type,
+                    GrantedCredits = amount,
+                    GrantedAt = now,
+                    ExpiresAt = null,
+                    IdempotencyKey = ReplacementEntitlementKey(normalizedKey, source.Id),
+                    SourceReference = $"undelivered-refund:{refundEntry.Id}:{original.Id}",
+                    CreatedAt = now,
+                };
+                replacementEntitlements.Add(destination);
+            }
+            refundAllocations.Add(new CreditLedgerAllocation
+            {
+                Id = Guid.NewGuid(),
+                CreditLedgerEntryId = refundEntry.Id,
+                CreditEntitlementId = destination.Id,
+                Amount = amount,
+            });
+        }
+        if (refundAllocations.Sum(allocation => allocation.Amount) != refundEntry.Amount)
+            throw new InvalidOperationException("The refund allocation does not reconcile to the original debit.");
+
+        db.CreditEntitlements.AddRange(replacementEntitlements);
+        db.CreditLedgerEntries.Add(refundEntry);
+        db.CreditLedgerAllocations.AddRange(refundAllocations);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
+            return new(refundEntry, true);
+        }
+        catch (Exception exception) when (exception is DbUpdateException or DbException)
+        {
+            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            db.Entry(refundEntry).State = EntityState.Detached;
+            foreach (var entitlement in replacementEntitlements)
+                db.Entry(entitlement).State = EntityState.Detached;
+            foreach (var allocation in refundAllocations)
+                db.Entry(allocation).State = EntityState.Detached;
+            var concurrent = await FindEntryAsync(workspaceId, normalizedKey, cancellationToken);
+            if (concurrent is not null)
+            {
+                EnsureReversalReplayMatches(concurrent, CreditLedgerEntryType.Refund, originalDebitEntryId,
+                    -original.Amount, normalizedReason, actorUserId);
+                return new(concurrent, false);
+            }
+            var concurrentRefund = await db.CreditLedgerEntries.AsNoTracking()
+                .SingleOrDefaultAsync(item => item.ReversesEntryId == originalDebitEntryId, cancellationToken);
+            if (concurrentRefund is not null)
+                throw new InvalidOperationException("The credit ledger entry has already been reversed.");
+            throw;
+        }
+    }
+
     private async Task<CreditMovementResult> ReverseInternalAsync(
         Guid workspaceId, Guid originalEntryId, string idempotencyKey, string reason,
         CreditLedgerEntryType entryType, Guid? actorUserId, CancellationToken cancellationToken)
@@ -310,6 +449,7 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             .SingleOrDefaultAsync(entry => entry.Id == originalEntryId && entry.WorkspaceId == workspaceId, cancellationToken)
             ?? throw new InvalidOperationException("The credit ledger entry to reverse was not found.");
         if (original.Amount == 0) throw new InvalidOperationException("A zero-value credit entry cannot be reversed.");
+        if (original.Amount == long.MinValue) throw new InvalidOperationException("The credit ledger entry amount cannot be safely reversed.");
         var existing = await FindEntryAsync(workspaceId, normalizedKey, cancellationToken);
         if (existing is not null)
         {
@@ -322,20 +462,40 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             .SingleOrDefaultAsync(entry => entry.ReversesEntryId == original.Id, cancellationToken);
         if (priorReversal is not null)
             throw new InvalidOperationException("The credit ledger entry has already been reversed.");
-        var entry = NewEntry(workspaceId, original.CreditEntitlementId, entryType, -original.Amount, normalizedKey, normalizedReason, actorUserId, DateTime.UtcNow);
+        var sourceAllocations = await db.CreditLedgerAllocations.AsNoTracking()
+            .Where(allocation => allocation.CreditLedgerEntryId == original.Id)
+            .OrderBy(allocation => allocation.CreditEntitlementId)
+            .ToListAsync(cancellationToken);
+        if (sourceAllocations.Count > 0 && (original.CreditEntitlementId.HasValue ||
+            sourceAllocations.Sum(allocation => allocation.Amount) != original.Amount ||
+            sourceAllocations.Any(allocation => Math.Sign(allocation.Amount) != Math.Sign(original.Amount))))
+            throw new InvalidOperationException("The source credit movement has incomplete lot-allocation records.");
+
+        var entry = NewEntry(workspaceId, sourceAllocations.Count > 0 ? null : original.CreditEntitlementId,
+            entryType, -original.Amount, normalizedKey, normalizedReason, actorUserId, DateTime.UtcNow);
         entry.ReversesEntryId = original.Id;
         entry.UsageTransactionId = original.UsageTransactionId;
+        var compensationAllocations = sourceAllocations.Select(allocation => new CreditLedgerAllocation
+        {
+            Id = Guid.NewGuid(),
+            CreditLedgerEntryId = entry.Id,
+            CreditEntitlementId = allocation.CreditEntitlementId,
+            Amount = -allocation.Amount,
+        }).ToList();
         db.CreditLedgerEntries.Add(entry);
+        db.CreditLedgerAllocations.AddRange(compensationAllocations);
         try
         {
             await db.SaveChangesAsync(cancellationToken);
             if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
             return new(entry, true);
         }
-        catch (DbUpdateException)
+        catch (Exception exception) when (exception is DbUpdateException or DbException)
         {
             if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
             db.Entry(entry).State = EntityState.Detached;
+            foreach (var allocation in compensationAllocations)
+                db.Entry(allocation).State = EntityState.Detached;
             var concurrent = await FindEntryAsync(workspaceId, normalizedKey, cancellationToken);
             if (concurrent is not null)
             {
@@ -350,9 +510,88 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         }
     }
 
+    private async Task<List<CreditLotBalance>> GetActiveLotBalancesAsync(Guid workspaceId, DateTime now, CancellationToken cancellationToken)
+    {
+        var entitlements = await db.CreditEntitlements.AsNoTracking()
+            .Where(item => item.WorkspaceId == workspaceId && (!item.ExpiresAt.HasValue || item.ExpiresAt > now))
+            .ToListAsync(cancellationToken);
+        if (entitlements.Count == 0) return [];
+
+        var activeIds = entitlements.Select(item => item.Id).ToArray();
+        var directBalances = await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.WorkspaceId == workspaceId && item.CreditEntitlementId.HasValue && activeIds.Contains(item.CreditEntitlementId.Value))
+            .GroupBy(item => item.CreditEntitlementId!.Value)
+            .Select(group => new { EntitlementId = group.Key, Balance = group.Sum(item => item.Amount) })
+            .ToListAsync(cancellationToken);
+        var allocatedBalances = await db.CreditLedgerAllocations.AsNoTracking()
+            .Where(item => activeIds.Contains(item.CreditEntitlementId) &&
+                item.CreditLedgerEntry.WorkspaceId == workspaceId && item.CreditEntitlement.WorkspaceId == workspaceId)
+            .GroupBy(item => item.CreditEntitlementId)
+            .Select(group => new { EntitlementId = group.Key, Balance = group.Sum(item => item.Amount) })
+            .ToListAsync(cancellationToken);
+
+        var balances = new Dictionary<Guid, long>();
+        foreach (var item in directBalances) balances[item.EntitlementId] = item.Balance;
+        foreach (var item in allocatedBalances)
+            balances[item.EntitlementId] = checked(balances.GetValueOrDefault(item.EntitlementId) + item.Balance);
+
+        return entitlements.Select(item => new CreditLotBalance(
+            item.Id, item.Type, item.ExpiresAt, item.GrantedAt, balances.GetValueOrDefault(item.Id))).ToList();
+    }
+
+    private async Task<long> GetUnallocatedMovementsAsync(Guid workspaceId, CancellationToken cancellationToken)
+    {
+        return await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.WorkspaceId == workspaceId && !item.CreditEntitlementId.HasValue &&
+                !db.CreditLedgerAllocations.Any(allocation => allocation.CreditLedgerEntryId == item.Id))
+            .Select(item => (long?)item.Amount)
+            .SumAsync(cancellationToken) ?? 0L;
+    }
+
+    private static List<CreditLotSpend> AllocateByPolicy(IReadOnlyCollection<CreditLotBalance> lots, long credits)
+    {
+        var remaining = credits;
+        var allocations = new List<CreditLotSpend>();
+        foreach (var lot in lots
+            .Where(item => item.Balance > 0 && item.Type is CreditEntitlementType.IncludedMonthly or CreditEntitlementType.AdministrativeCorrection or CreditEntitlementType.Purchased)
+            .OrderBy(item => EntitlementPriority(item.Type))
+            .ThenBy(item => item.ExpiresAt ?? DateTime.MaxValue)
+            .ThenBy(item => item.GrantedAt)
+            .ThenBy(item => item.EntitlementId))
+        {
+            if (remaining == 0) break;
+            var used = Math.Min(remaining, lot.Balance);
+            allocations.Add(new(lot.EntitlementId, used));
+            remaining -= used;
+        }
+
+        if (remaining > 0)
+            throw new InvalidOperationException("The workspace does not have enough credits with unambiguous active-lot attribution for this usage debit.");
+        return allocations;
+    }
+
+    private static int EntitlementPriority(CreditEntitlementType type) => type switch
+    {
+        CreditEntitlementType.IncludedMonthly => 0,
+        CreditEntitlementType.AdministrativeCorrection => 1,
+        CreditEntitlementType.Purchased => 2,
+        _ => int.MaxValue,
+    };
+
+    private static string ReplacementEntitlementKey(string refundKey, Guid sourceEntitlementId)
+    {
+        var input = Encoding.UTF8.GetBytes($"{refundKey}|{sourceEntitlementId:N}");
+        var hash = Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
+        return $"undelivered-replacement:{hash}";
+    }
+
+    private sealed record CreditLotBalance(Guid EntitlementId, CreditEntitlementType Type, DateTime? ExpiresAt, DateTime GrantedAt, long Balance);
+    private sealed record CreditLotSpend(Guid EntitlementId, long Credits);
+
     private Task<CreditLedgerEntry?> FindEntryAsync(Guid workspaceId, string idempotencyKey, CancellationToken cancellationToken) =>
         db.CreditLedgerEntries
             .Include(entry => entry.CreditEntitlement)
+            .Include(entry => entry.Allocations)
             .SingleOrDefaultAsync(entry => entry.WorkspaceId == workspaceId && entry.IdempotencyKey == idempotencyKey, cancellationToken);
 
     private static void EnsureGrantReplayMatches(

@@ -49,28 +49,42 @@ public sealed class BillingAccountService(TaslimDbContext db, IBillingProvisioni
         // look empty after its ledger grew past 100 entries.
         // Balances do honour expiry: credits whose entitlement has aged out are
         // no longer spendable, whether or not they remain visible in history.
-        var balanceByEntitlement = await db.CreditLedgerEntries.AsNoTracking()
-            .Where(item => item.WorkspaceId == workspaceId && (!item.CreditEntitlementId.HasValue || entitlementIds.Contains(item.CreditEntitlementId.Value)))
+        var directBalances = await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.WorkspaceId == workspaceId && item.CreditEntitlementId.HasValue && entitlementIds.Contains(item.CreditEntitlementId.Value))
+            .GroupBy(item => item.CreditEntitlementId!.Value)
+            .Select(group => new { EntitlementId = group.Key, Amount = group.Sum(item => item.Amount) })
+            .ToListAsync(cancellationToken);
+        var allocatedBalances = await db.CreditLedgerAllocations.AsNoTracking()
+            .Where(item => entitlementIds.Contains(item.CreditEntitlementId) &&
+                item.CreditLedgerEntry.WorkspaceId == workspaceId && item.CreditEntitlement.WorkspaceId == workspaceId)
             .GroupBy(item => item.CreditEntitlementId)
             .Select(group => new { EntitlementId = group.Key, Amount = group.Sum(item => item.Amount) })
             .ToListAsync(cancellationToken);
+        var amountByEntitlement = new Dictionary<Guid, long>();
+        foreach (var item in directBalances) amountByEntitlement[item.EntitlementId] = item.Amount;
+        foreach (var item in allocatedBalances)
+            amountByEntitlement[item.EntitlementId] = amountByEntitlement.GetValueOrDefault(item.EntitlementId) + item.Amount;
+        var balanceByEntitlement = entitlements
+            .Select(item => new EntitlementBalance(item.Id, amountByEntitlement.GetValueOrDefault(item.Id)))
+            .ToList();
+        var unallocatedMovements = await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.WorkspaceId == workspaceId && !item.CreditEntitlementId.HasValue &&
+                !db.CreditLedgerAllocations.Any(allocation => allocation.CreditLedgerEntryId == item.Id))
+            .Select(item => (long?)item.Amount)
+            .SumAsync(cancellationToken) ?? 0L;
         var includedIds = entitlements.Where(item => item.Type == CreditEntitlementType.IncludedMonthly).Select(item => item.Id).ToHashSet();
         var purchasedIds = entitlements.Where(item => item.Type == CreditEntitlementType.Purchased).Select(item => item.Id).ToHashSet();
         var adjustmentIds = entitlements.Where(item => item.Type == CreditEntitlementType.AdministrativeCorrection).Select(item => item.Id).ToHashSet();
         var includedRemaining = balanceByEntitlement.Where(item => item.EntitlementId.HasValue && includedIds.Contains(item.EntitlementId.Value)).Sum(item => item.Amount);
         var purchasedRemaining = balanceByEntitlement.Where(item => item.EntitlementId.HasValue && purchasedIds.Contains(item.EntitlementId.Value)).Sum(item => item.Amount);
         var adjustmentBalance = balanceByEntitlement.Where(item => item.EntitlementId.HasValue && adjustmentIds.Contains(item.EntitlementId.Value)).Sum(item => item.Amount);
-        var unallocatedMovements = balanceByEntitlement.Where(item => !item.EntitlementId.HasValue).Sum(item => item.Amount);
-        // Issue #330 reconciliation: a negative unallocated aggregate (a debit
-        // admitted against the pooled balance without a single covering lot, or
-        // a row written before lot attribution existed) must not leave the
-        // category projections overstating what that aggregate allows. Charge
-        // it against the active spendable lots in a deterministic display
-        // order (earliest expiry, then identifier). This only moves amounts
-        // between the category rows and the unallocated row: the total is
-        // arithmetically unchanged, the spendable pool used by admission is
-        // untouched, no ledger row is rewritten, and no lot-priority policy is
-        // encoded, because the projection reconciles for any allocation order.
+        // Legacy unallocated movements are not written back or attributed to a
+        // source grant. Keep the existing display-only reconciliation for a
+        // negative aggregate (expiry then identifier), but do not let positive
+        // unidentified history inflate the amount advertised as spendable.
+        // The DTO has no explicit unallocated/review bucket, so residual display
+        // interpretation remains a finance-review item; this is not historical
+        // attribution evidence.
         var includedDisplay = includedRemaining;
         var purchasedDisplay = purchasedRemaining;
         var unallocatedDisplay = unallocatedMovements;
@@ -93,6 +107,9 @@ public sealed class BillingAccountService(TaslimDbContext db, IBillingProvisioni
             }
             unallocatedDisplay = -outstandingSpend;
         }
+        var identifiedDisplayTotal = checked(Math.Max(0, includedDisplay) + Math.Max(0, purchasedDisplay) + adjustmentBalance);
+        var signedDisplayTotal = checked(identifiedDisplayTotal + Math.Min(0, unallocatedDisplay));
+        var totalRemaining = Math.Max(0, Math.Min(identifiedDisplayTotal, signedDisplayTotal));
         var plans = await db.Plans.AsNoTracking()
             .Where(item => item.IsActive)
             .OrderBy(item => item.SortOrder)
@@ -113,12 +130,14 @@ public sealed class BillingAccountService(TaslimDbContext db, IBillingProvisioni
             new(subscription.Plan.Code, subscription.Plan.Name, subscription.Plan.MonthlyPriceUsd, subscription.Plan.MonthlyCreditAllowance, subscription.Plan.Currency),
             new(subscription.Status.ToString(), subscription.CurrentPeriodStart, subscription.CurrentPeriodEnd, subscription.NextRenewalAt, subscription.CancelAtPeriodEnd),
             new(period.Id, period.Status.ToString(), period.StartsAt, period.EndsAt, period.IncludedCredits),
-            new(period.IncludedCredits, Math.Max(0, includedDisplay), Math.Max(0, purchasedDisplay), adjustmentBalance, Math.Max(0, includedDisplay + purchasedDisplay + adjustmentBalance + unallocatedDisplay)),
+            new(period.IncludedCredits, Math.Max(0, includedDisplay), Math.Max(0, purchasedDisplay), adjustmentBalance, totalRemaining),
             entries.Select(item => new CreditLedgerEntryDto(item.Id, item.Type.ToString(), item.Amount, item.Reason, item.CreatedAt)).ToArray(),
             plans,
             paymentStatus,
             actions);
     }
+
+    private sealed record EntitlementBalance(Guid? EntitlementId, long Amount);
 
     private static BillingPaymentStatusDto GetPaymentStatus(Subscription subscription, PaymentAttempt? lastAttempt, BillingOptions settings)
     {
