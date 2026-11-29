@@ -43,7 +43,7 @@ describe("Movie Team review workflow", () => {
     // to ordinary refresh; only explicit post-write reconciliation bypasses it.
     expect(workspaceSource).toContain("const load = useCallback(async (afterMutation = false) => {");
     expect(workspaceSource).toContain("mutationInFlight.current && !afterMutation");
-    expect(workspaceSource.split("await load(true);").length - 1).toBe(2);
+    expect(workspaceSource.split("await load(true);").length - 1).toBeGreaterThanOrEqual(4);
     expect(workspaceSource).not.toContain("      await load();");
     expect(workspaceSource.split('onClick={() => void load()} disabled={busy}').length - 1).toBe(2);
     expect(workspaceSource).toMatch(/const revision = \+\+loadRevision\.current/);

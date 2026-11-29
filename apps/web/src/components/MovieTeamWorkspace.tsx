@@ -6,7 +6,7 @@ import { api, type MovieCollaboration, type MovieProject } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 
-const projectTarget = "MovieProject";
+const projectTarget = "project";
 
 /**
  * The collaboration room. Roles, review requests, comments and assignments are
@@ -103,17 +103,17 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
     setError("");
     setMessage("");
     try {
-      setCollaboration(
-        await api.addMovieComment(project.id, {
-          targetType: projectTarget,
-          targetId: project.id,
-          body: commentBody.trim(),
-        }),
-      );
+      await api.addMovieComment(project.id, {
+        targetType: projectTarget,
+        targetId: project.id,
+        body: commentBody.trim(),
+      });
+      await load(true);
       setCommentBody("");
       setMessage("Note saved against this project.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The note could not be saved.");
+      await load(true);
     } finally {
       endMutation();
     }
@@ -123,10 +123,12 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
     if (!canComment || !beginMutation()) return;
     setError("");
     try {
-      setCollaboration(await api.resolveMovieComment(project.id, commentId));
+      await api.resolveMovieComment(project.id, commentId);
+      await load(true);
       setMessage("Note resolved.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The note could not be resolved.");
+      await load(true);
     } finally {
       endMutation();
     }
@@ -151,6 +153,7 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
       setMessage("Review request saved.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The review request could not be saved.");
+      await load(true);
     } finally {
       endMutation();
     }
@@ -168,6 +171,7 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
       setMessage(status === "Approved" ? "Review approved." : status === "ChangesRequested" ? "Changes requested." : "Review rejected.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The review decision could not be saved.");
+      await load(true);
     } finally {
       endMutation();
     }
