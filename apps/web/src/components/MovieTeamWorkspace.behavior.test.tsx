@@ -130,6 +130,68 @@ describe("Movie Team permissions and async writes", () => {
     expect(container.textContent).toContain("Note saved");
   });
 
+  it("offers decisions only for pending reviews assigned to the signed-in reviewer", async () => {
+    const data = snapshot();
+    data.currentUserPermissions.push("Approve");
+    const review = {
+      reviewerUserId: "user-a", reviewerDisplayName: "Current reviewer",
+      requestedByDisplayName: "Owner", isFinal: false, targetType: "project",
+      requestNote: null, decisionNote: null,
+    };
+    const result = {
+      ...data,
+      reviews: [
+        { ...review, id: "pending", status: "Pending" },
+        { ...review, id: "changes", status: "ChangesRequested" },
+      ],
+    };
+    harness.api.getMovieCollaboration.mockResolvedValueOnce(result);
+    await act(async () => root.render(<MovieTeamWorkspace project={project("movie-a")} />));
+    await flush();
+    expect(container.textContent).toContain("1 awaiting decision");
+    expect(container.querySelector("#movie-team-decision-note-pending")).not.toBeNull();
+    expect(container.querySelector("#movie-team-decision-note-changes")).toBeNull();
+    expect([...container.querySelectorAll("button")].filter(item => item.textContent?.trim() === "Approve")).toHaveLength(1);
+  });
+
+  it("offers only eligible reviewers for the chosen ordinary or final review", async () => {
+    const data = snapshot();
+    data.currentUserPermissions.push("FinalApproval");
+    const result = {
+      ...data,
+      team: [
+        { id: "ordinary", userId: "ordinary", displayName: "Ordinary reviewer", role: "Editor", isProjectOwner: false, permissions: ["Approve"] },
+        { id: "final", userId: "final", displayName: "Final reviewer", role: "Producer", isProjectOwner: false, permissions: ["FinalApproval"] },
+        { id: "viewer", userId: "viewer", displayName: "Viewer", role: "Viewer", isProjectOwner: false, permissions: ["View"] },
+      ],
+    };
+    harness.api.getMovieCollaboration.mockResolvedValueOnce(result);
+    await act(async () => root.render(<MovieTeamWorkspace project={project("movie-a")} />));
+    await flush();
+    const reviewer = container.querySelector<HTMLSelectElement>("#movie-team-reviewer")!;
+    expect([...reviewer.options].map(option => option.value)).toEqual(["", "ordinary"]);
+    await act(async () => {
+      reviewer.value = "ordinary";
+      reviewer.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const final = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][0];
+    await act(async () => { final.click(); });
+    expect([...reviewer.options].map(option => option.value)).toEqual(["", "final"]);
+    expect(reviewer.value).toBe("");
+    expect(button(container, "Request review").disabled).toBe(true);
+    harness.api.requestMovieReview.mockResolvedValueOnce({ id: "review" });
+    harness.api.getMovieCollaboration.mockResolvedValueOnce(result);
+    await act(async () => {
+      reviewer.value = "final";
+      reviewer.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => { button(container, "Request review").click(); });
+    expect(harness.api.requestMovieReview).toHaveBeenCalledWith("movie-a", expect.objectContaining({
+      targetType: "project", targetId: "movie-a", reviewerUserId: "final", isFinal: true,
+    }));
+  });
+
   it("reconciles a resolved comment from the authoritative collaboration read", async () => {
     harness.api.getMovieCollaboration.mockResolvedValueOnce(snapshot()).mockResolvedValueOnce(snapshot("Resolved note"));
     harness.api.resolveMovieComment.mockResolvedValueOnce({ id: "note", resolvedAt: "2026-01-01T00:00:01Z" });

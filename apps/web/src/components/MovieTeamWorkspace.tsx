@@ -161,7 +161,7 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
 
   async function decideReview(reviewId: string, status: "Approved" | "ChangesRequested" | "Rejected") {
     const review = collaboration?.reviews.find((item) => item.id === reviewId);
-    if (!review || !canDecide(review) || !beginMutation()) return;
+    if (!review || review.status !== "Pending" || !canDecide(review) || !beginMutation()) return;
     setError("");
     setMessage("");
     try {
@@ -182,11 +182,13 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
   const reviews = collaboration?.reviews ?? [];
   const assignments = collaboration?.assignments ?? [];
   const openComments = comments.filter((comment) => !comment.resolvedAt);
-  const pendingReviews = reviews.filter((review) => review.status !== "Approved" && review.status !== "Rejected");
+  const pendingReviews = reviews.filter((review) => review.status === "Pending");
   const canComment = (collaboration?.currentUserPermissions ?? []).includes("Comment");
   const canRequestReviews = Boolean(user && canComment);
   const canRequestFinalReview = (collaboration?.currentUserPermissions ?? []).includes("FinalApproval");
-  const reviewerOptions = user ? team.filter((member) => member.userId !== user.id) : [];
+  const otherTeamMembers = user ? team.filter((member) => member.userId !== user.id) : [];
+  const requiredReviewPermission = reviewIsFinal && canRequestFinalReview ? "FinalApproval" : "Approve";
+  const reviewerOptions = otherTeamMembers.filter((member) => member.permissions.includes(requiredReviewPermission));
   const canDecide = (review: MovieCollaboration["reviews"][number]) => Boolean(
     user
       && review.reviewerUserId === user.id
@@ -385,7 +387,7 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
           </div>
           <UserCheck size={18} />
         </div>
-        {canRequestReviews && reviewerOptions.length > 0 && (
+        {canRequestReviews && otherTeamMembers.length > 0 && (
           <div className="movie-team-compose">
             <label htmlFor="movie-team-reviewer">Request project sign-off</label>
             <select id="movie-team-reviewer" value={reviewerUserId} onChange={(event) => setReviewerUserId(event.target.value)} disabled={busy}>
@@ -393,14 +395,18 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
               {reviewerOptions.map((member) => <option key={member.userId} value={member.userId}>{member.displayName} · {member.role}</option>)}
             </select>
             <textarea id="movie-team-review-note" value={reviewNote} rows={2} maxLength={4000} placeholder="What should the reviewer check?" onChange={(event) => setReviewNote(event.target.value)} disabled={busy} />
-            <label><input type="checkbox" checked={reviewIsFinal && canRequestFinalReview} onChange={(event) => setReviewIsFinal(event.target.checked)} disabled={busy || !canRequestFinalReview} /> <span>Mark this as a final gate request</span></label>
+            <label><input type="checkbox" checked={reviewIsFinal && canRequestFinalReview} onChange={(event) => {
+              setReviewIsFinal(event.target.checked);
+              setReviewerUserId("");
+            }} disabled={busy || !canRequestFinalReview} /> <span>Mark this as a final gate request</span></label>
             <div className="movie-team-compose-actions">
-              <button type="button" className="movie-workspace-button is-primary" onClick={() => void requestReview()} disabled={busy || !reviewerUserId}>{busy ? "Saving…" : "Request review"}</button>
+              <button type="button" className="movie-workspace-button is-primary" onClick={() => void requestReview()} disabled={busy || !reviewerOptions.some((member) => member.userId === reviewerUserId)}>{busy ? "Saving…" : "Request review"}</button>
               {!canRequestFinalReview && <span>Final gate requests require FinalApproval authority.</span>}
+              {reviewerOptions.length === 0 && <span>No other team member has the required review permission.</span>}
             </div>
           </div>
         )}
-        {canRequestReviews && reviewerOptions.length === 0 && <div className="movie-team-compose-actions"><span>Add another current team member before requesting a review.</span></div>}
+        {canRequestReviews && otherTeamMembers.length === 0 && <div className="movie-team-compose-actions"><span>Add another current team member before requesting a review.</span></div>}
         {reviews.length === 0 ? (
           <div className="movie-team-empty">
             <UserCheck size={20} />
@@ -424,7 +430,7 @@ function IdentityScopedMovieTeamWorkspace({ project }: { project: MovieProject }
                 </div>
                 <div className="movie-team-compose-actions">
                   <span className={`movie-team-review-status is-${review.status.toLowerCase()}`}>{review.status}</span>
-                  {canDecide(review) && review.status !== "Approved" && review.status !== "Rejected" && (
+                  {canDecide(review) && review.status === "Pending" && (
                     <div className="movie-team-compose">
                       <label htmlFor={`movie-team-decision-note-${review.id}`}>Decision note (optional)</label>
                       <textarea
