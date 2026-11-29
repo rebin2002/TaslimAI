@@ -89,8 +89,7 @@ export function socialDraftStorageKey(target: SocialDraftTarget): string | null 
 }
 
 /**
- * The pre-#688 workspace-only address. Exported so the quarantine path can FIND and REMOVE entries
- * left by older builds; nothing may read their payload into any identity.
+ * Old workspace-only address, retired only after a verified copy to quarantine or a proven owner.
  */
 export function legacySocialDraftStorageKey(workspaceId: string) { return `${draftStoragePrefix}${workspaceId}`; }
 
@@ -153,6 +152,13 @@ export function retireLegacySocialDraft(target: SocialDraftTarget): LegacySocial
   const store = defaultSessionDraftStore();
   if (!scope || !store) return "storage-unavailable";
   return retireLegacyWorkspaceDraft(store, legacySocialDraftStorageKey(scope.workspaceId), socialDraftNamespace, scope, true);
+}
+
+export function retireLegacySocialActiveJob(target: SocialDraftTarget): LegacySocialDraftDisposition {
+  const scope = resolveSocialDraftScope(target);
+  const store = defaultSessionDraftStore();
+  if (!scope || !store) return "storage-unavailable";
+  return retireLegacyWorkspaceDraft(store, legacySocialActiveJobStorageKey(scope.workspaceId), socialActiveJobNamespace, scope, true);
 }
 
 /**

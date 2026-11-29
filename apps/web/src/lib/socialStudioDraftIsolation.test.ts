@@ -238,7 +238,8 @@ describe("Social Studio persisted draft: same-tab account switch (#688)", () => 
     tab.store.set(legacySocialDraftStorageKey(SHARED_WORKSPACE_ID), JSON.stringify(draftA()));
     expect(readSocialDraft(bAtShared())).toBeNull();
     expect(retireLegacySocialDraft(bAtShared())).toBe("quarantined-retained");
-    expect(tab.store.has(legacySocialDraftStorageKey(SHARED_WORKSPACE_ID))).toBe(true);
+    expect(tab.store.has(legacySocialDraftStorageKey(SHARED_WORKSPACE_ID))).toBe(false);
+    expect([...tab.store.values()]).toContain(JSON.stringify(draftA()));
     // The original bytes remain, but neither arriving identity can access them through the draft API.
     expect(readSocialDraft(aAtShared())).toBeNull();
   });
