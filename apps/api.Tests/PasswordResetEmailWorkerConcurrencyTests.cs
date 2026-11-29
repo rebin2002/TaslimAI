@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Net.Http.Json;
 using System.Net.Mail;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -9,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Domain;
 using Taslim.Api.Email;
@@ -80,6 +83,70 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
             sender.ReleaseFirstAttempt.TrySetResult(true);
             if (firstStarted) await StopWorkerAsync(first);
             if (secondStarted) await StopWorkerAsync(second);
+        }
+    }
+
+    [Fact]
+    public async Task Reset_after_claim_validation_prevents_post_reset_token_generation_and_delivery()
+    {
+        var interlock = new BlockingWorkerInterlock();
+        var tokenIssuer = new CountingTokenIssuer();
+        using var factory = new WorkerTestApiFactory(tokenIssuer, interlock);
+        factory.SetBackgroundSenderConfigured(true);
+        var email = $"worker-reset-fence-{Guid.NewGuid():N}@example.test";
+        var userId = await CreateUserAndQueueAsync(factory, email);
+        string resetToken;
+        string originalStamp;
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await userManager.FindByIdAsync(userId.ToString());
+            Assert.NotNull(user);
+            resetToken = await userManager.GeneratePasswordResetTokenAsync(user!);
+            originalStamp = user!.SecurityStamp!;
+        }
+
+        var sender = new ControlledEmailSender((controlled, _, _, _) =>
+        {
+            controlled.RecordAcceptedDelivery();
+            return Task.CompletedTask;
+        });
+        var logger = new CapturingWorkerLogger();
+        var worker = CreateWorker(factory, sender, logger);
+        var workerStarted = false;
+
+        try
+        {
+            await worker.StartAsync(CancellationToken.None);
+            workerStarted = true;
+            await interlock.ClaimValidated.Task.WaitAsync(WaitLimit);
+
+            // The worker has passed its first claim check but has not loaded the
+            // account. Commit a real reset and its cancellation before it resumes.
+            using var resetClient = factory.CreateClient();
+            using var reset = await ResetAsync(resetClient, email, resetToken, "RecoveredWorker!456");
+            Assert.True(reset.IsSuccessStatusCode, await reset.Content.ReadAsStringAsync());
+            var cancelled = await ReadEntryAsync(factory, userId);
+            Assert.Equal(PasswordResetDeliveryStates.Cancelled, cancelled.Status);
+            Assert.Null(cancelled.LeaseExpiresAt);
+
+            interlock.Release.TrySetResult(true);
+            await logger.SupersededBeforeTokenGeneration.Task.WaitAsync(WaitLimit);
+            await StopWorkerAsync(worker);
+            workerStarted = false;
+
+            Assert.Equal(0, tokenIssuer.Calls);
+            Assert.Equal(0, sender.Attempts);
+            Assert.Equal(0, sender.AcceptedDeliveries);
+            var afterReset = await ReadUserAsync(factory, userId);
+            Assert.NotEqual(originalStamp, afterReset.SecurityStamp);
+            Assert.True(afterReset.PasswordChanged);
+            Assert.Equal(PasswordResetDeliveryStates.Cancelled, (await ReadEntryAsync(factory, userId)).Status);
+        }
+        finally
+        {
+            interlock.Release.TrySetResult(true);
+            if (workerStarted) await StopWorkerAsync(worker);
         }
     }
 
@@ -229,6 +296,8 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
             services.GetRequiredService<IServiceScopeFactory>(),
             services.GetRequiredService<IOptionsMonitor<PasswordRecoveryOptions>>(),
             sender,
+            services.GetRequiredService<IPasswordResetTokenIssuer>(),
+            services.GetRequiredService<IPasswordResetWorkerInterlock>(),
             services.GetRequiredService<IWebHostEnvironment>(),
             TimeProvider.System,
             logger);
@@ -284,6 +353,17 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
         return await db.PasswordResetEmailOutbox.AsNoTracking().SingleAsync(entry => entry.UserId == userId);
     }
 
+    private static async Task<(string SecurityStamp, bool PasswordChanged)> ReadUserAsync(
+        WorkerTestApiFactory factory,
+        Guid userId)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await userManager.FindByIdAsync(userId.ToString());
+        Assert.NotNull(user);
+        return (user!.SecurityStamp!, await userManager.CheckPasswordAsync(user, "RecoveredWorker!456"));
+    }
+
     private static async Task MakeRetryDueAsync(WorkerTestApiFactory factory, Guid userId)
     {
         await using var scope = factory.Services.CreateAsyncScope();
@@ -308,6 +388,21 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
         await worker.StopAsync(timeout.Token);
     }
 
+    private static async Task<HttpResponseMessage> ResetAsync(
+        HttpClient client,
+        string email,
+        string token,
+        string newPassword)
+    {
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/password/reset")
+        {
+            Content = System.Net.Http.Json.JsonContent.Create(new { email, token, newPassword }),
+        };
+        request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
+        return await client.SendAsync(request).WaitAsync(WaitLimit);
+    }
+
     private sealed class WorkerTestApiFactory : WebApplicationFactory<Program>
     {
         private readonly string databasePath = Path.Combine(
@@ -315,9 +410,15 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
             $"taslim-password-reset-worker-{Guid.NewGuid():N}.sqlite");
         private readonly string connectionString;
         private readonly RecordingEmailSender backgroundEmailSender = new();
+        private readonly IPasswordResetTokenIssuer tokenIssuer;
+        private readonly IPasswordResetWorkerInterlock workerInterlock;
 
-        public WorkerTestApiFactory()
+        public WorkerTestApiFactory(
+            IPasswordResetTokenIssuer? tokenIssuer = null,
+            IPasswordResetWorkerInterlock? workerInterlock = null)
         {
+            this.tokenIssuer = tokenIssuer ?? new IdentityPasswordResetTokenIssuer();
+            this.workerInterlock = workerInterlock ?? new NoOpPasswordResetWorkerInterlock();
             backgroundEmailSender.SetConfigured(false);
             connectionString = new SqliteConnectionStringBuilder
             {
@@ -353,8 +454,18 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
                 services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connectionString));
                 services.RemoveAll<IEmailSender>();
                 services.AddSingleton<IEmailSender>(backgroundEmailSender);
+                services.RemoveAll<IPasswordResetTokenIssuer>();
+                services.AddSingleton<IPasswordResetTokenIssuer>(tokenIssuer);
+                services.RemoveAll<IPasswordResetWorkerInterlock>();
+                services.AddSingleton<IPasswordResetWorkerInterlock>(workerInterlock);
+                var worker = services.SingleOrDefault(descriptor =>
+                    descriptor.ServiceType == typeof(IHostedService)
+                    && descriptor.ImplementationType == typeof(PasswordResetEmailWorker));
+                if (worker is not null) services.Remove(worker);
             });
         }
+
+        public void SetBackgroundSenderConfigured(bool value) => backgroundEmailSender.SetConfigured(value);
 
         protected override void Dispose(bool disposing)
         {
@@ -419,10 +530,35 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
         }
     }
 
+    private sealed class BlockingWorkerInterlock : IPasswordResetWorkerInterlock
+    {
+        public TaskCompletionSource<bool> ClaimValidated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task AfterClaimValidatedAsync(Guid userId, CancellationToken cancellationToken)
+        {
+            ClaimValidated.TrySetResult(true);
+            await Release.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    private sealed class CountingTokenIssuer : IPasswordResetTokenIssuer
+    {
+        private int calls;
+        public int Calls => Volatile.Read(ref calls);
+
+        public async Task<string> GenerateAsync(UserManager<ApplicationUser> userManager, ApplicationUser user)
+        {
+            Interlocked.Increment(ref calls);
+            return await userManager.GeneratePasswordResetTokenAsync(user);
+        }
+    }
+
     private sealed class CapturingWorkerLogger : ILogger<PasswordResetEmailWorker>
     {
         public ConcurrentQueue<string> Messages { get; } = new();
         public TaskCompletionSource<bool> FirstMessageLogged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> SupersededBeforeTokenGeneration { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -435,8 +571,11 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            Messages.Enqueue(formatter(state, exception));
+            var message = formatter(state, exception);
+            Messages.Enqueue(message);
             FirstMessageLogged.TrySetResult(true);
+            if (message.Contains("superseded before token generation", StringComparison.OrdinalIgnoreCase))
+                SupersededBeforeTokenGeneration.TrySetResult(true);
         }
     }
 }

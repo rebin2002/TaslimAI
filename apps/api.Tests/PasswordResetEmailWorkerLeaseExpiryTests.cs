@@ -160,6 +160,8 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
             factory.Services.GetRequiredService<IServiceScopeFactory>(),
             factory.Services.GetRequiredService<IOptionsMonitor<PasswordRecoveryOptions>>(),
             sender,
+            factory.Services.GetRequiredService<IPasswordResetTokenIssuer>(),
+            factory.Services.GetRequiredService<IPasswordResetWorkerInterlock>(),
             factory.Services.GetRequiredService<IWebHostEnvironment>(),
             clock,
             logger);

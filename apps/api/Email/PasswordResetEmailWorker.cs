@@ -11,6 +11,8 @@ public sealed class PasswordResetEmailWorker(
     IServiceScopeFactory scopeFactory,
     IOptionsMonitor<PasswordRecoveryOptions> recoveryOptions,
     IEmailSender emailSender,
+    IPasswordResetTokenIssuer tokenIssuer,
+    IPasswordResetWorkerInterlock workerInterlock,
     IWebHostEnvironment environment,
     TimeProvider timeProvider,
     ILogger<PasswordResetEmailWorker> logger) : BackgroundService
@@ -56,6 +58,7 @@ public sealed class PasswordResetEmailWorker(
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var outbox = scope.ServiceProvider.GetRequiredService<PasswordResetOutboxService>();
         var now = timeProvider.GetUtcNow().UtcDateTime;
         var userIds = await db.PasswordResetEmailOutbox
             .AsNoTracking()
@@ -70,13 +73,16 @@ public sealed class PasswordResetEmailWorker(
         foreach (var userId in userIds)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await ProcessEntryAsync(db, userManager, options, userId, cancellationToken);
+            await ProcessEntryAsync(db, userManager, outbox, tokenIssuer, workerInterlock, options, userId, cancellationToken);
         }
     }
 
     private async Task ProcessEntryAsync(
         TaslimDbContext db,
         UserManager<ApplicationUser> userManager,
+        PasswordResetOutboxService outbox,
+        IPasswordResetTokenIssuer tokenIssuer,
+        IPasswordResetWorkerInterlock workerInterlock,
         PasswordRecoveryOptions options,
         Guid userId,
         CancellationToken cancellationToken)
@@ -101,7 +107,9 @@ public sealed class PasswordResetEmailWorker(
         }
 
         entry.Status = PasswordResetDeliveryStates.Processing;
+        var claimedLastRequestedAt = entry.LastRequestedAt;
         entry.LeaseExpiresAt = now.AddSeconds(options.LeaseSeconds);
+        var claimedLeaseExpiresAt = entry.LeaseExpiresAt;
         entry.AttemptCount++;
         try
         {
@@ -112,6 +120,23 @@ public sealed class PasswordResetEmailWorker(
             db.Entry(entry).State = EntityState.Detached;
             return;
         }
+
+        // Supersede check, before any token is minted or mailed. A newer forgot
+        // request or a completed reset has already rewritten the row, so this claim
+        // describes an obsolete request: the newer request owns the row and will be
+        // claimed on its own schedule, and nothing is delivered for the old one.
+        // Without this rule a token minted for a superseded request could still be
+        // mailed, and reported as Delivered, after the account had moved on.
+        if (await outbox.IsClaimSupersededAsync(userId, claimedLastRequestedAt, claimedLeaseExpiresAt, cancellationToken))
+        {
+            logger.LogInformation(
+                "Password reset delivery claim superseded before send; message not sent. RequestedAt={ClaimedRequestedAt:o}",
+                claimedLastRequestedAt);
+            db.Entry(entry).State = EntityState.Detached;
+            return;
+        }
+
+        await workerInterlock.AfterClaimValidatedAsync(userId, cancellationToken);
 
         try
         {
@@ -125,7 +150,28 @@ public sealed class PasswordResetEmailWorker(
                 return;
             }
 
-            var token = await userManager.GeneratePasswordResetTokenAsync(user);
+            // Reset and cancellation commit atomically. Recheck after account lookup
+            // so a claim that resumed after that commit cannot use the new security
+            // stamp to mint a valid post-reset token.
+            if (await outbox.IsClaimSupersededAsync(userId, claimedLastRequestedAt, claimedLeaseExpiresAt, cancellationToken))
+            {
+                logger.LogInformation(
+                    "Password reset delivery claim superseded before token generation; message not sent. RequestedAt={ClaimedRequestedAt:o}",
+                    claimedLastRequestedAt);
+                db.Entry(entry).State = EntityState.Detached;
+                return;
+            }
+
+            var token = await tokenIssuer.GenerateAsync(userManager, user);
+            if (await outbox.IsClaimSupersededAsync(userId, claimedLastRequestedAt, claimedLeaseExpiresAt, cancellationToken))
+            {
+                logger.LogInformation(
+                    "Password reset delivery claim superseded after token generation; message not sent. RequestedAt={ClaimedRequestedAt:o}",
+                    claimedLastRequestedAt);
+                db.Entry(entry).State = EntityState.Detached;
+                return;
+            }
+
             var resetUrl = PasswordResetLinkBuilder.Build(options.PublicBaseUrl, user.Email, token, user.PreferredLanguage);
             var email = PasswordResetEmailTemplate.Create(user.PreferredLanguage, resetUrl);
             await emailSender.SendAsync(user.Email, email.Subject, email.Body, cancellationToken);

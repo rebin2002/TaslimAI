@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
+using Taslim.Api.AcademicEvidence.Persistence;
+using Taslim.Api.AcademicIntegration.Persistence;
 using Taslim.Api.Autopilot;
 using Taslim.Api.Benchmarking;
 using Taslim.Api.Domain;
@@ -181,7 +183,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(item => item.LastRequestedAt).IsConcurrencyToken().IsRequired();
             entity.Property(item => item.NextAttemptAt).IsRequired();
             entity.Property(item => item.LeaseExpiresAt).IsConcurrencyToken();
-            entity.Property(item => item.Status).HasMaxLength(20).IsRequired();
+            entity.Property(item => item.Status).HasMaxLength(20).IsConcurrencyToken().IsRequired();
             entity.Property(item => item.AttemptCount).IsRequired();
             entity.Property(item => item.LastFailureCode).HasMaxLength(80);
             entity.HasIndex(item => new { item.Status, item.NextAttemptAt });
@@ -1748,6 +1750,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasKey(finalization => finalization.Id);
             entity.Property(finalization => finalization.IdempotencyKey).HasMaxLength(180).IsRequired();
             entity.Property(finalization => finalization.State).HasMaxLength(20).IsRequired();
+            entity.Property(finalization => finalization.ResultCategory).HasMaxLength(40);
+            entity.Property(finalization => finalization.ResultCode).HasMaxLength(100);
             entity.Property(finalization => finalization.ClaimedAt).IsRequired();
             entity.HasIndex(finalization => new { finalization.GenerationJobId, finalization.IdempotencyKey }).IsUnique();
             entity.HasIndex(finalization => new { finalization.State, finalization.ClaimExpiresAt });
@@ -2361,5 +2365,11 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasIndex(item => item.ItemKey).IsUnique();
             entity.HasIndex(item => new { item.Approved, item.Kind, item.ConsumedByWaveKey });
         });
+
+        // Academic Research Studio (integration commit for #1267): the Phase B evidence
+        // lane and this lane's workflow tables keep their schema inside their own folders
+        // behind Apply*Model extensions, so a later lane change never edits this body.
+        builder.ApplyAcademicEvidenceModel();
+        builder.ApplyAcademicIntegrationModel();
     }
 }
