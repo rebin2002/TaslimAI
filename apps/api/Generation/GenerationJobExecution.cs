@@ -1849,7 +1849,7 @@ public sealed class GenerationJobWorker(
         {
             // The old claim may have lost the job without losing its own provider attempt.
             // Presentation cancellation continues to settle inside the lease-owner transaction.
-            if (!presentation && providerAttempt is not null && (tracksProviderReceipts || error is not null))
+            if (!presentation && providerAttempt is not null)
                 await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
                     GenerationJobErrorCodes.Cancelled, CancellationToken.None);
             var attempt = presentation ? providerAttempt : null;
