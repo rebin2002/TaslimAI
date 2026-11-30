@@ -56,6 +56,7 @@ public sealed record CheckoutSessionResult(
 public interface ICheckoutSessionService
 {
     Task<CheckoutSessionResult> CreateAsync(
+        Guid userId,
         Guid workspaceId,
         string planCode,
         string idempotencyKey,

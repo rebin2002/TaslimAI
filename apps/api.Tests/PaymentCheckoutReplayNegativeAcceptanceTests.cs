@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Authorization;
 using Taslim.Api.Domain;
 using Taslim.Api.Payments;
 using Taslim.Api.Persistence;
@@ -17,6 +18,7 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
     private const string IdempotencyKey = "checkout-replay-contract-key";
     private const string SuccessUrl = "https://example.test/success";
     private const string CancelUrl = "https://example.test/cancel";
+    private static readonly Guid TestOwnerUserId = Guid.Parse("11111111-1111-4111-8111-111111111111");
 
     [Fact]
     public async Task First_checkout_returns_a_usable_synthetic_destination()
@@ -129,7 +131,29 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
     }
 
     [Fact]
-    public async Task Same_idempotency_key_in_another_workspace_is_isolated()
+    public async Task Caller_without_workspace_billing_role_is_rejected_before_persistence_or_provider_call()
+    {
+        var callerWorkspace = NewWorkspace();
+        var workspace = NewWorkspace();
+        await using var store = await SqliteCheckoutTestStore.CreateAsync(callerWorkspace, workspace);
+        await store.RemoveMembershipAsync(TestOwnerUserId, workspace.Id);
+        var ordinaryMemberId = await store.AddMemberAsync(workspace.Id, WorkspaceRole.Member);
+        var provider = new FakeCheckoutProvider("fake");
+
+        var outsiderResult = await CreateCheckoutAsAsync(store, Guid.NewGuid(), workspace.Id, "pro", IdempotencyKey, "fake", provider);
+        var memberResult = await CreateCheckoutAsAsync(store, ordinaryMemberId, workspace.Id, "pro", IdempotencyKey, "fake", provider);
+        var crossWorkspaceOwnerResult = await CreateCheckoutAsync(store, workspace.Id, "pro", IdempotencyKey, "fake", provider);
+
+        AssertWorkspaceAccessDenied(outsiderResult);
+        AssertWorkspaceAccessDenied(memberResult);
+        AssertWorkspaceAccessDenied(crossWorkspaceOwnerResult);
+        Assert.Equal(0, provider.CheckoutCreateCallCount);
+        await using var db = store.CreateDbContext();
+        Assert.Empty(await db.CheckoutSessions.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Same_idempotency_key_in_another_workspace_is_isolated_at_the_provider()
     {
         var workspaceA = NewWorkspace();
         var workspaceB = NewWorkspace();
@@ -139,26 +163,72 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
         var checkoutA = await CreateCheckoutAsync(store, workspaceA.Id, "pro", IdempotencyKey, "fake", provider);
         var checkoutB = await CreateCheckoutAsync(store, workspaceB.Id, "pro", IdempotencyKey, "fake", provider);
 
-        var failures = new List<string>();
-        if (!IsUsableDestination(checkoutA)) failures.Add("Workspace A should receive its own usable synthetic checkout.");
-        if (!IsUsableDestination(checkoutB)) failures.Add("Workspace B should receive its own usable synthetic checkout.");
-        if (checkoutA.CheckoutSessionId == checkoutB.CheckoutSessionId)
-            failures.Add("A workspace-B replay must not reuse workspace A's checkout session.");
-        if (provider.CheckoutCreateCallCount != 2)
-            failures.Add($"Separate workspaces should create separate fake sessions; observed {provider.CheckoutCreateCallCount} provider calls.");
+        Assert.True(IsUsableDestination(checkoutA), "Workspace A should receive its own usable synthetic checkout.");
+        Assert.True(IsUsableDestination(checkoutB), "Workspace B should receive its own usable synthetic checkout.");
+        Assert.NotEqual(checkoutA.CheckoutSessionId, checkoutB.CheckoutSessionId);
+        Assert.Equal(2, provider.CheckoutCreateCallCount);
+        Assert.Equal(2, provider.DistinctSessionsCreated);
+        var providerKeys = provider.Requests.Select(request => request.IdempotencyKey).ToArray();
+        Assert.Equal(2, providerKeys.Distinct(StringComparer.Ordinal).Count());
+        Assert.All(providerKeys, key => Assert.Matches("^[0-9a-f]{64}$", key));
+        Assert.DoesNotContain(IdempotencyKey, providerKeys);
 
         await using var db = store.CreateDbContext();
         var persistedSessions = await db.CheckoutSessions
             .Where(item => item.IdempotencyKey == IdempotencyKey)
             .ToListAsync();
-        if (persistedSessions.Count != 2 || persistedSessions.Select(item => item.WorkspaceId).Distinct().Count() != 2)
-            failures.Add("SQLite must contain one isolated checkout session per workspace for the shared key.");
+        Assert.Equal(2, persistedSessions.Count);
+        Assert.Equal(2, persistedSessions.Select(item => item.WorkspaceId).Distinct().Count());
+        Assert.Equal(2, persistedSessions.Select(item => item.ProviderSessionReference).Distinct().Count());
+    }
 
-        Assert.True(failures.Count == 0, string.Join(" ", failures));
+    [Fact]
+    public async Task Provider_key_is_stable_for_a_retry_of_the_same_workspace_intent()
+    {
+        var workspace = NewWorkspace();
+        var provider = new FakeCheckoutProvider("fake");
+        string? firstProviderReference;
+        await using (var firstStore = await SqliteCheckoutTestStore.CreateAsync(workspace))
+        {
+            var first = await CreateCheckoutAsync(firstStore, workspace.Id, "pro", "  stable-retry-key  ", "fake", provider);
+            Assert.True(IsUsableDestination(first));
+            await using var db = firstStore.CreateDbContext();
+            firstProviderReference = await db.CheckoutSessions
+                .Where(item => item.Id == first.CheckoutSessionId)
+                .Select(item => item.ProviderSessionReference)
+                .SingleAsync();
+        }
+
+        // A fresh empty local store simulates a retry after an uncertain persistence boundary;
+        // the provider-faithful fake must map the same workspace/client intent to the same session.
+        await using (var retryStore = await SqliteCheckoutTestStore.CreateAsync(CopyWorkspace(workspace)))
+        {
+            var retry = await CreateCheckoutAsync(retryStore, workspace.Id, "pro", "stable-retry-key", "fake", provider);
+            Assert.True(IsUsableDestination(retry));
+            Assert.Equal(provider.Requests[0].IdempotencyKey, provider.Requests[1].IdempotencyKey);
+            Assert.Equal(1, provider.DistinctSessionsCreated);
+            Assert.Equal(2, provider.CheckoutCreateCallCount);
+            await using var db = retryStore.CreateDbContext();
+            var retryProviderReference = await db.CheckoutSessions
+                .Where(item => item.Id == retry.CheckoutSessionId)
+                .Select(item => item.ProviderSessionReference)
+                .SingleAsync();
+            Assert.Equal(firstProviderReference, retryProviderReference);
+        }
     }
 
     private static async Task<CheckoutSessionResult> CreateCheckoutAsync(
         SqliteCheckoutTestStore store,
+        Guid workspaceId,
+        string planCode,
+        string idempotencyKey,
+        string selectedProvider,
+        params IPaymentProvider[] providers) =>
+        await CreateCheckoutAsAsync(store, TestOwnerUserId, workspaceId, planCode, idempotencyKey, selectedProvider, providers);
+
+    private static async Task<CheckoutSessionResult> CreateCheckoutAsAsync(
+        SqliteCheckoutTestStore store,
+        Guid userId,
         Guid workspaceId,
         string planCode,
         string idempotencyKey,
@@ -168,6 +238,7 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
         await using var db = store.CreateDbContext();
         var service = new CheckoutSessionService(
             db,
+            new WorkspaceAccessService(db),
             Options.Create(new BillingOptions
             {
                 // Enabled only in this synthetic, local test fixture so the service path can be exercised.
@@ -178,7 +249,15 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
             providers,
             NullLogger<CheckoutSessionService>.Instance);
 
-        return await service.CreateAsync(workspaceId, planCode, idempotencyKey, SuccessUrl, CancelUrl);
+        return await service.CreateAsync(userId, workspaceId, planCode, idempotencyKey, SuccessUrl, CancelUrl);
+    }
+
+    private static void AssertWorkspaceAccessDenied(CheckoutSessionResult result)
+    {
+        Assert.False(result.Available);
+        Assert.Equal("CHECKOUT_WORKSPACE_ACCESS_DENIED", result.Code);
+        Assert.Null(result.CheckoutSessionId);
+        Assert.Null(result.CheckoutUrl);
     }
 
     private static void AssertUsableFirstCheckout(CheckoutSessionResult result, FakeCheckoutProvider provider)
@@ -236,6 +315,17 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
         UpdatedAt = DateTime.UtcNow,
     };
 
+    private static Workspace CopyWorkspace(Workspace workspace) => new()
+    {
+        Id = workspace.Id,
+        Name = workspace.Name,
+        Slug = workspace.Slug,
+        Type = workspace.Type,
+        CreatedAt = workspace.CreatedAt,
+        UpdatedAt = workspace.UpdatedAt,
+        IsArchived = workspace.IsArchived,
+    };
+
     private sealed class SqliteCheckoutTestStore(SqliteConnection connection, DbContextOptions<TaslimDbContext> options) : IAsyncDisposable
     {
         public static async Task<SqliteCheckoutTestStore> CreateAsync(params Workspace[] workspaces)
@@ -249,7 +339,25 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
             {
                 await using var db = store.CreateDbContext();
                 await db.Database.EnsureCreatedAsync();
+                var now = DateTime.UtcNow;
+                db.Users.Add(new ApplicationUser
+                {
+                    Id = TestOwnerUserId,
+                    UserName = "checkout-test-owner",
+                    NormalizedUserName = "CHECKOUT-TEST-OWNER",
+                    DisplayName = "Synthetic checkout owner",
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                });
                 db.Workspaces.AddRange(workspaces);
+                db.WorkspaceMembers.AddRange(workspaces.Select(workspace => new WorkspaceMember
+                {
+                    Id = Guid.NewGuid(),
+                    WorkspaceId = workspace.Id,
+                    UserId = TestOwnerUserId,
+                    Role = WorkspaceRole.Owner,
+                    JoinedAt = now,
+                }));
                 await db.SaveChangesAsync();
                 return store;
             }
@@ -260,6 +368,39 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
             }
         }
 
+        public async Task<Guid> AddMemberAsync(Guid workspaceId, WorkspaceRole role)
+        {
+            var now = DateTime.UtcNow;
+            var member = new ApplicationUser
+            {
+                Id = Guid.NewGuid(),
+                UserName = $"checkout-test-member-{Guid.NewGuid():N}",
+                DisplayName = "Synthetic checkout member",
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            await using var db = CreateDbContext();
+            db.Users.Add(member);
+            db.WorkspaceMembers.Add(new WorkspaceMember
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                UserId = member.Id,
+                Role = role,
+                JoinedAt = now,
+            });
+            await db.SaveChangesAsync();
+            return member.Id;
+        }
+
+        public async Task RemoveMembershipAsync(Guid userId, Guid workspaceId)
+        {
+            await using var db = CreateDbContext();
+            var membership = await db.WorkspaceMembers.SingleAsync(item => item.UserId == userId && item.WorkspaceId == workspaceId);
+            db.WorkspaceMembers.Remove(membership);
+            await db.SaveChangesAsync();
+        }
+
         public TaslimDbContext CreateDbContext() => new(options);
 
         public ValueTask DisposeAsync() => connection.DisposeAsync();
@@ -267,10 +408,27 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
 
     private sealed class FakeCheckoutProvider(string key) : IPaymentProvider
     {
+        private readonly object sync = new();
+        private readonly Dictionary<string, ProviderCheckoutSessionResult> sessionsByIdempotencyKey = new(StringComparer.Ordinal);
+        private readonly List<ProviderCheckoutRequest> requests = [];
         private int checkoutCreateCallCount;
 
         public string Key { get; } = key;
         public int CheckoutCreateCallCount => Volatile.Read(ref checkoutCreateCallCount);
+        public int DistinctSessionsCreated
+        {
+            get
+            {
+                lock (sync) return sessionsByIdempotencyKey.Count;
+            }
+        }
+        public IReadOnlyList<ProviderCheckoutRequest> Requests
+        {
+            get
+            {
+                lock (sync) return requests.ToArray();
+            }
+        }
         public IWebhookSignatureVerifier WebhookSignatureVerifier { get; } = new RejectingSignatureVerifier();
 
         public static string UrlForCall(int callNumber) => $"https://checkout.example.test/synthetic/session/{callNumber}";
@@ -280,11 +438,22 @@ public sealed class PaymentCheckoutReplayNegativeAcceptanceTests
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var callNumber = Interlocked.Increment(ref checkoutCreateCallCount);
-            return Task.FromResult(new ProviderCheckoutSessionResult(
-                $"synthetic-session-{callNumber}",
-                UrlForCall(callNumber),
-                DateTime.UtcNow.AddMinutes(30)));
+            lock (sync)
+            {
+                requests.Add(request);
+                Interlocked.Increment(ref checkoutCreateCallCount);
+                if (!sessionsByIdempotencyKey.TryGetValue(request.IdempotencyKey, out var result))
+                {
+                    var sessionNumber = sessionsByIdempotencyKey.Count + 1;
+                    result = new ProviderCheckoutSessionResult(
+                        $"synthetic-session-{sessionNumber}",
+                        UrlForCall(sessionNumber),
+                        DateTime.UtcNow.AddMinutes(30));
+                    sessionsByIdempotencyKey.Add(request.IdempotencyKey, result);
+                }
+
+                return Task.FromResult(result);
+            }
         }
 
         public ProviderPaymentEvent ParseWebhook(string rawPayload) =>

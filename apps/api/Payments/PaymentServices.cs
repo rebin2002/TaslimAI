@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Authorization;
 using Taslim.Api.Billing;
 using Taslim.Api.Domain;
 using Taslim.Api.Notifications;
@@ -13,6 +14,7 @@ namespace Taslim.Api.Payments;
 
 public sealed class CheckoutSessionService(
     TaslimDbContext db,
+    WorkspaceAccessService access,
     IOptions<BillingOptions> options,
     IEnumerable<IPaymentProvider> providers,
     ILogger<CheckoutSessionService> logger) : ICheckoutSessionService
@@ -20,6 +22,7 @@ public sealed class CheckoutSessionService(
     private readonly BillingOptions settings = options.Value;
 
     public async Task<CheckoutSessionResult> CreateAsync(
+        Guid userId,
         Guid workspaceId,
         string planCode,
         string idempotencyKey,
@@ -27,6 +30,13 @@ public sealed class CheckoutSessionService(
         string cancelUrl,
         CancellationToken cancellationToken = default)
     {
+        var membership = await access.GetMembershipAsync(userId, workspaceId, cancellationToken);
+        if (membership is null || membership.Role is not (WorkspaceRole.Owner or WorkspaceRole.Admin))
+        {
+            logger.LogWarning("Checkout request rejected because the caller is not authorized for workspace billing. WorkspaceId={WorkspaceId}; UserId={UserId}", workspaceId, userId);
+            return new(false, null, null, "CHECKOUT_WORKSPACE_ACCESS_DENIED", "The caller is not authorized to manage billing for this workspace.");
+        }
+
         if (!settings.CustomerChargingEnabled)
         {
             logger.LogInformation("Checkout request rejected because customer charging is disabled. WorkspaceId={WorkspaceId}; PlanCode={PlanCode}; ChargingEnabled={ChargingEnabled}", workspaceId, planCode, false);
@@ -93,7 +103,7 @@ public sealed class CheckoutSessionService(
                 .Select(item => item.ProviderCustomerReferenceValue)
                 .FirstOrDefaultAsync(cancellationToken);
             var result = await provider.CreateCheckoutSessionAsync(
-                new(normalizedIdempotencyKey, plan.Code, plan.MonthlyPriceUsd, plan.Currency, customerReference, successUrl, cancelUrl),
+                new(BuildProviderIdempotencyKey(workspaceId, normalizedIdempotencyKey), plan.Code, plan.MonthlyPriceUsd, plan.Currency, customerReference, successUrl, cancelUrl),
                 cancellationToken);
             session.ProviderSessionReference = result.ProviderSessionReference;
             session.Status = CheckoutSessionStatus.Open;
@@ -110,6 +120,14 @@ public sealed class CheckoutSessionService(
             logger.LogError(exception, "Checkout provider request failed. CheckoutSessionId={CheckoutSessionId}; WorkspaceId={WorkspaceId}; ProviderKey={ProviderKey}; ChargingEnabled={ChargingEnabled}", session.Id, workspaceId, provider.Key, settings.CustomerChargingEnabled);
             throw new InvalidOperationException(session.FailureReason, exception);
         }
+    }
+
+    private static string BuildProviderIdempotencyKey(Guid workspaceId, string normalizedClientKey)
+    {
+        // Domain-separate and hash the outbound value to keep it stable across retries,
+        // isolated across workspaces, and bounded independently of client key length.
+        var material = Encoding.UTF8.GetBytes($"taslim.checkout.v1\0{workspaceId:N}\0{normalizedClientKey}");
+        return Convert.ToHexString(SHA256.HashData(material)).ToLowerInvariant();
     }
 }
 
