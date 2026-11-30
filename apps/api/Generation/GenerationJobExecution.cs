@@ -2538,8 +2538,9 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
     {
         var now = DateTime.UtcNow;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
-        var failed = await db.GenerationJobs.Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running
-                && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt > now)
+        var failed = await db.GenerationJobs
+            .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)
+            .Where(item => !item.CancellationRequested && item.ClaimExpiresAt > now)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, GenerationJobStatus.Failed)
                 .SetProperty(item => item.ErrorCode, code)

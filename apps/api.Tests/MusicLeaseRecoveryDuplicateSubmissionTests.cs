@@ -618,16 +618,13 @@ internal sealed class CountingMusicProvider : IMusicGenerationProvider, INonBill
 /// cancellation with no evidence behind it keeps the ordinary code and its retry, which is what every
 /// provider double predating F-36.1 still gets through the interface default.
 /// </summary>
-public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IClassFixture<AcceptedCancellationMusicApiFactory>
+public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
 {
-    private readonly AcceptedCancellationMusicApiFactory factory;
+    // Recovery sweeps every expired job. Each scenario needs its own database
+    // and provider so it cannot reclaim another scenario's intentionally lost job.
+    private readonly AcceptedCancellationMusicApiFactory factory = new();
 
-    public MusicAcceptedCancellationLeaseRecoveryTests(AcceptedCancellationMusicApiFactory factory)
-    {
-        this.factory = factory;
-        using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
-    }
+    public void Dispose() => factory.Dispose();
 
     [Fact]
     public async Task Durable_acceptance_survives_the_lost_worker_and_recovery_refuses_the_second_paid_submission()
