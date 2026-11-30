@@ -307,6 +307,17 @@ public sealed class FileProcessingService(
             await db.SaveChangesAsync(cancellationToken);
             return file;
         }
+        catch (PdfExtractionBusyException)
+        {
+            // This attempt never reached a parser. Hide its temporary upload record
+            // before deleting the object so a retry only exposes the accepted file.
+            file.Status = StoredFileStatus.Deleted;
+            file.DeletedAt = DateTime.UtcNow;
+            file.TextExtractionStatus = FileExtractionStatus.NotStarted;
+            await db.SaveChangesAsync(CancellationToken.None);
+            await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
+            throw;
+        }
         catch (OperationCanceledException)
         {
             file.Status = StoredFileStatus.Failed;

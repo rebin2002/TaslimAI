@@ -65,7 +65,17 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
         var queryParts = new[] { question }
             .Concat(request.Keywords.Select(keyword => keyword.Trim()))
             .Concat(scopeContextAndTime);
-        var queries = BoundedQueries(string.Join(" ", queryParts));
+        var completeQueries = BoundedQueries(string.Join(" ", queryParts));
+        var queries = completeQueries.ToList();
+        if (request.Keywords.FirstOrDefault() is { } leadTerm)
+        {
+            // A conversational question can be too specific for a book catalog.
+            // Show the shorter subject query in the Plan before it can run.
+            var subjectQuery = string.Join(" ", new[] { leadTerm.Trim(), request.GeographicScope?.Trim() }
+                .Where(value => !string.IsNullOrWhiteSpace(value)));
+            if (!queries.Contains(subjectQuery, StringComparer.OrdinalIgnoreCase))
+                queries.Insert(1, subjectQuery);
+        }
         var filters = new List<string>
         {
             "Verify source type, publication details, and access level before citing.",
@@ -76,9 +86,12 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             filters.Add("Prefer relevant scholarly books and journal articles; no programme source-type restrictions were recorded.");
 
         var searchStrategy = new List<AcademicSearchSpecification>();
-        foreach (var catalog in new[] { AcademicCatalog.OpenAlex, AcademicCatalog.Crossref, AcademicCatalog.OpenLibrary })
+        var catalogs = new[] { AcademicCatalog.OpenAlex, AcademicCatalog.Crossref, AcademicCatalog.OpenLibrary };
+        foreach (var (query, index) in queries.Select((text, index) => (text, index)))
         {
-            foreach (var query in queries)
+            // Cover every approved term even for long briefs, inside the 40-specification contract.
+            var catalogCount = Math.Clamp(40 - searchStrategy.Count - (queries.Count - index - 1), 1, catalogs.Length);
+            foreach (var catalog in catalogs.Take(catalogCount))
             {
                 searchStrategy.Add(new AcademicSearchSpecification
                 {
