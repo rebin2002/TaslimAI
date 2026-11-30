@@ -1,5 +1,11 @@
 using System.Text.Json;
+using System.Data;
+using System.Data.Common;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
@@ -84,6 +90,8 @@ public sealed class MovieShotExecutionService(
 {
     private const int MaximumTakes = 8;
     private const int MaximumReferencePackageCharacters = 50_000;
+    private static readonly TimeSpan BatchIdempotencyLockTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan BatchIdempotencyLockPollInterval = TimeSpan.FromMilliseconds(25);
 
     public async Task<MovieShotExecutionResponse?> QueueAsync(
         Guid userId,
@@ -133,16 +141,26 @@ public sealed class MovieShotExecutionService(
         if (takeCount is < 1 or > MaximumTakes)
             throw new MovieShotExecutionValidationException("SHOT_EXECUTION_TAKE_COUNT_INVALID", $"Choose between 1 and {MaximumTakes} takes.");
         var normalizedIdempotencyKey = NormalizeIdempotencyKey(idempotencyKey);
+        var normalizedLabel = string.IsNullOrWhiteSpace(request.Label) ? null : request.Label.Trim();
         var candidateKeys = Enumerable.Range(1, takeCount).Select(index => CandidateIdempotencyKey(normalizedIdempotencyKey, index)).ToArray();
         var movie = shot.Scene.MovieProject;
+        // A session-level lock on this request-scoped DbContext connection spans
+        // the shared job service's per-job transactions without leasing a second
+        // pooled connection that could starve the job writer under contention.
+        await using var idempotencyLock = await AcquireBatchIdempotencyLockAsync(
+            userId, normalizedIdempotencyKey, cancellationToken);
         if (normalizedIdempotencyKey is not null)
         {
             var existing = await db.MovieTakes
                 .Include(item => item.GenerationJob)
-                .Where(item => item.MovieShotId == shotId && item.GenerationJob != null && candidateKeys.Contains(item.GenerationJob.IdempotencyKey!))
+                .Where(item => item.MovieShotId == shotId
+                    && item.GenerationJob != null
+                    && item.GenerationJob.CreatedByUserId == userId
+                    && candidateKeys.Contains(item.GenerationJob.IdempotencyKey!))
                 .ToListAsync(cancellationToken);
             if (existing.Count > 0)
-                EnsureIdempotencyRequestMatches(existing, normalizedIdempotencyKey, shot, keyframe, durationSeconds.Value, resolution, qualityLevel, takeCount, request.Title);
+                EnsureIdempotencyRequestMatches(existing, normalizedIdempotencyKey, shot, keyframe,
+                    durationSeconds.Value, resolution, qualityLevel, takeCount, request.Title, normalizedLabel);
             if (existing.Count == takeCount && existing.All(item => item.GenerationJob is not null))
                 return ToResponse(shot, keyframe.Id, durationSeconds.Value, resolution, existing.OrderBy(item => item.VersionNumber).ToArray());
             if (existing.Count > 0)
@@ -226,7 +244,7 @@ public sealed class MovieShotExecutionService(
                 Id = Guid.NewGuid(),
                 MovieShotId = shot.Id,
                 VersionNumber = versionNumber,
-                Label = string.IsNullOrWhiteSpace(request.Label) ? $"Take {versionNumber}" : $"{request.Label.Trim()} {versionNumber}",
+                Label = normalizedLabel is null ? $"Take {versionNumber}" : $"{normalizedLabel} {versionNumber}",
                 Status = MovieTakeStatuses.Queued,
                 QualityLevel = qualityLevel,
                 AutoDirectorEnabled = movie.AutoDirectorEnabled,
@@ -239,6 +257,7 @@ public sealed class MovieShotExecutionService(
                     takeNumber = index,
                     takeCount,
                     resolution,
+                    idempotencyLabel = normalizedLabel,
                     automaticUpscale = false,
                 }),
                 StatusChangedAt = now,
@@ -376,7 +395,8 @@ public sealed class MovieShotExecutionService(
         MovieShotExecutionResolutionDto resolution,
         string qualityLevel,
         int takeCount,
-        string? requestedTitle)
+        string? requestedTitle,
+        string? requestedLabel)
     {
         foreach (var take in existing)
         {
@@ -404,10 +424,32 @@ public sealed class MovieShotExecutionService(
                 || input.TakeCount != takeCount
                 || input.TakeNumber != candidateIndex
                 || input.QualityTier is not null && !string.Equals(input.QualityTier, qualityLevel, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(job.Title, expectedTitle, StringComparison.Ordinal))
+                || !string.Equals(job.Title, expectedTitle, StringComparison.Ordinal)
+                || !IdempotencyLabelMatches(take.MetadataJson, requestedLabel))
                 throw new MovieShotExecutionValidationException(
                     "SHOT_EXECUTION_IDEMPOTENCY_REUSED",
                     "This idempotency key was already used for a different shot-execution request.");
+        }
+    }
+
+    private static bool IdempotencyLabelMatches(string? metadataJson, string? requestedLabel)
+    {
+        if (string.IsNullOrWhiteSpace(metadataJson)) return true;
+        try
+        {
+            using var metadata = JsonDocument.Parse(metadataJson);
+            if (metadata.RootElement.ValueKind != JsonValueKind.Object) return true;
+            // Rows created before this field existed retain the prior replay
+            // contract; their mutable display label is not evidence of intent.
+            if (!metadata.RootElement.TryGetProperty("idempotencyLabel", out var storedLabel)) return true;
+            if (storedLabel.ValueKind == JsonValueKind.Null) return requestedLabel is null;
+            return storedLabel.ValueKind == JsonValueKind.String
+                && string.Equals(storedLabel.GetString(), requestedLabel, StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            // Malformed legacy metadata follows the pre-field comparison path.
+            return true;
         }
     }
 
@@ -416,6 +458,71 @@ public sealed class MovieShotExecutionService(
         var prefix = idempotencyKey + ":";
         if (candidateKey is null || !candidateKey.StartsWith(prefix, StringComparison.Ordinal)) return null;
         return int.TryParse(candidateKey[prefix.Length..], out var index) && index > 0 ? index : null;
+    }
+
+    private async Task<MovieShotExecutionIdempotencyLock?> AcquireBatchIdempotencyLockAsync(
+        Guid userId,
+        string? idempotencyKey,
+        CancellationToken cancellationToken)
+    {
+        if (idempotencyKey is null || !db.Database.IsNpgsql()) return null;
+
+        var connection = db.Database.GetDbConnection();
+        var lockKey = BatchIdempotencyLockKey(userId, idempotencyKey);
+        var connectionOpened = false;
+        var lockCommandAttempted = false;
+        using var acquisitionTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        acquisitionTimeout.CancelAfter(BatchIdempotencyLockTimeout);
+        try
+        {
+            await db.Database.OpenConnectionAsync(acquisitionTimeout.Token);
+            connectionOpened = true;
+            while (true)
+            {
+                acquisitionTimeout.Token.ThrowIfCancellationRequested();
+                lockCommandAttempted = true;
+                var acquired = await db.Database.SqlQueryRaw<bool>(
+                    "SELECT pg_try_advisory_lock({0}) AS \"Value\"", lockKey)
+                    .SingleAsync(acquisitionTimeout.Token);
+                if (acquired)
+                    return new MovieShotExecutionIdempotencyLock(db, connection, lockKey);
+                await Task.Delay(BatchIdempotencyLockPollInterval, acquisitionTimeout.Token);
+            }
+        }
+        catch
+        {
+            if (connectionOpened || connection.State == ConnectionState.Open)
+            {
+                if (lockCommandAttempted)
+                {
+                    try
+                    {
+                        _ = await db.Database.SqlQueryRaw<bool>(
+                            "SELECT pg_advisory_unlock({0}) AS \"Value\"", lockKey)
+                            .SingleAsync(CancellationToken.None);
+                    }
+                    catch
+                    {
+                        ClearNpgsqlConnectionPool(connection);
+                    }
+                }
+                try { await db.Database.CloseConnectionAsync(); }
+                catch { ClearNpgsqlConnectionPool(connection); }
+            }
+            throw;
+        }
+    }
+
+    private static void ClearNpgsqlConnectionPool(DbConnection connection)
+    {
+        if (connection is NpgsqlConnection postgresConnection)
+            NpgsqlConnection.ClearPool(postgresConnection);
+    }
+
+    private static long BatchIdempotencyLockKey(Guid userId, string idempotencyKey)
+    {
+        var scope = Encoding.UTF8.GetBytes($"movie-shot-execution-batch:v1:{userId:N}:{idempotencyKey}");
+        return BinaryPrimitives.ReadInt64BigEndian(SHA256.HashData(scope));
     }
 
     private static string SceneSnapshot(MovieScene scene) => JsonSerializer.Serialize(new
@@ -462,6 +569,35 @@ public sealed class MovieShotExecutionService(
         string? LastFrameNotes,
         IReadOnlyList<MovieShotExecutionAssetReference> References,
         string? ScreenDirectionJson = null);
+
+    private sealed class MovieShotExecutionIdempotencyLock(
+        TaslimDbContext dbContext,
+        DbConnection connection,
+        long lockKey) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                var released = await dbContext.Database.SqlQueryRaw<bool>(
+                    "SELECT pg_advisory_unlock({0}) AS \"Value\"", lockKey)
+                    .SingleAsync(CancellationToken.None);
+                if (!released) ClearNpgsqlConnectionPool(connection);
+            }
+            catch
+            {
+                // If the unlock result is uncertain, discard this physical
+                // session rather than returning a possibly locked one to Npgsql.
+                ClearNpgsqlConnectionPool(connection);
+            }
+            try { await dbContext.Database.CloseConnectionAsync(); }
+            catch
+            {
+                ClearNpgsqlConnectionPool(connection);
+                throw;
+            }
+        }
+    }
 }
 
 public sealed class MovieShotExecutionValidationException(string code, string message) : Exception(message)
