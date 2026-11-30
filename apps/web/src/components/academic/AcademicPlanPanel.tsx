@@ -4,18 +4,11 @@
  *
  * Turns the brief into something a student can check before committing to it:
  * a review summary, a readiness list, the validation issues that still block
- * progress, and the staged academic workflow with each stage's real status.
+ * progress, and the saved project with its current server checkpoints.
  *
- * The stage list is the honesty surface of the product: a stage that needs the
- * academic backend is rendered as a labelled status with the reason, never as a
- * button that would appear to start work.
  */
 import { summarizeBrief, type AcademicBrief, type BriefIssue } from "./academicBrief";
-import {
-  academicWorkflowViews,
-  availableWorkflowStageCount,
-} from "./academicCapabilities";
-import { AcademicNotice, AcademicStatusBadge } from "./AcademicPrimitives";
+import { AcademicWorkflowPanel } from "./AcademicWorkflowPanel";
 import { asKey, type AcademicLabelers, type AcademicTranslate } from "./academicStrings";
 import styles from "./AcademicResearchStudio.module.css";
 
@@ -28,14 +21,15 @@ export type AcademicPlanPanelProps = {
   t: AcademicTranslate;
   labels: AcademicLabelers;
   onJumpToField: (field: string) => void;
+  workspaceId?: string | null;
+  chapterHeadings?: readonly string[];
+  language?: string;
 };
 
-export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, peerReviewedCount, t, labels, onJumpToField }: AcademicPlanPanelProps) {
+export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, peerReviewedCount, t, labels, onJumpToField, workspaceId = null, chapterHeadings = [], language = "en" }: AcademicPlanPanelProps) {
   const blocking = issues.filter((issue) => issue.severity === "error");
   const advisories = issues.filter((issue) => issue.severity === "warning");
   const rows = summarizeBrief(brief, labels);
-  const stages = academicWorkflowViews();
-  const readyStages = availableWorkflowStageCount(stages);
   const minimumSources = brief.requirements.minimumSources;
   const minimumPeerReviewed = brief.requirements.minimumPeerReviewed;
 
@@ -113,32 +107,16 @@ export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, p
         </dl>
       </section>
 
-      <section className={styles.section} aria-labelledby="academic-stages-heading">
-        <h3 id="academic-stages-heading" className={styles.sectionHeading}>
-          {t("plan.stages")}
-          <span className={styles.sectionCount}>{t("plan.stagesCount", { ready: String(readyStages), total: String(stages.length) })}</span>
-        </h3>
-        <p className={styles.sectionIntro}>{t("plan.stagesIntro")}</p>
-        <ol className={styles.stageList}>
-          {stages.map((stage) => {
-            return (
-              <li key={stage.id} className={styles.stageItem} data-status={stage.status}>
-                <div className={styles.stageHead}>
-                  <span className={styles.stageIndex} aria-hidden="true">
-                    {stages.indexOf(stage) + 1}
-                  </span>
-                  <strong>{t(asKey(stage.labelKey))}</strong>
-                  <AcademicStatusBadge status={stage.status} t={t} phase={stage.phase} />
-                </div>
-                <p className={styles.stageDetail}>{t(asKey(stage.descriptionKey))}</p>
-              </li>
-            );
-          })}
-        </ol>
-        <AcademicNotice tone="warning" title={t("plan.jobTitle")}>
-          {t("plan.jobBody")}
-        </AcademicNotice>
-      </section>
+      <AcademicWorkflowPanel
+        key={workspaceId ?? "no-workspace"}
+        workspaceId={workspaceId}
+        brief={brief}
+        chapterHeadings={chapterHeadings}
+        language={language}
+        canStart={blocking.length === 0}
+        t={t}
+        labels={labels}
+      />
     </div>
   );
 }
