@@ -162,13 +162,13 @@ public sealed class MovieShotExecutionConcurrencyPostgresTests
 
     [DisposablePostgresFact]
     public async Task Idempotency_lookup_is_scoped_to_the_generation_job_creator()
-{
-    await using var schema = await DisposableSchema.CreateAsync();
-    var probe = new ShotExecutionRaceProbe();
-    probe.ReleaseFirstJobSave();
-    using var factory = new ConcurrentMovieOperationalApiFactory(schema.ScopedConnectionString, probe);
-    using var ownerClient = factory.CreateClient();
-    var fixture = await CreateApprovedShotAsync(ownerClient);
+    {
+        await using var schema = await DisposableSchema.CreateAsync();
+        var probe = new ShotExecutionRaceProbe();
+        probe.ReleaseFirstJobSave();
+        using var factory = new ConcurrentMovieOperationalApiFactory(schema.ScopedConnectionString, probe);
+        using var ownerClient = factory.CreateClient();
+        var fixture = await CreateApprovedShotAsync(ownerClient);
         using var collaboratorClient = factory.CreateClient();
         var collaborator = await MovieOperationalFixtures.RegisterAsync(collaboratorClient, "Synthetic shot collaborator");
 
@@ -185,7 +185,7 @@ public sealed class MovieShotExecutionConcurrencyPostgresTests
             });
             await db.SaveChangesAsync();
         }
-        _ = await MovieOperationalFixtures.PostAsync<MovieTeamMemberDto>(ownerClient,
+        var member = await MovieOperationalFixtures.PostAsync<MovieTeamMemberDto>(ownerClient,
             $"/api/movie-studio/projects/{fixture.ProjectId}/collaboration/team",
             new { userId = collaborator.User.Id, role = MovieTeamRoles.Editor, permissions = Array.Empty<string>() });
 
@@ -214,6 +214,26 @@ public sealed class MovieShotExecutionConcurrencyPostgresTests
             factory, fixture.Shot.Id,
             [ownerCandidate.GenerationJobId, collaboratorCandidate.GenerationJobId],
             expectedCount: 2);
+
+        // The caller's idempotency namespace does not confer ongoing access to Movie jobs.
+        var listPath = $"/api/generation/jobs?workspaceId={fixture.Owner.PersonalWorkspace.Id}&jobType={GenerationJobTypes.MovieClipGenerate}";
+        var jobPath = $"/api/generation/jobs/{collaboratorCandidate.GenerationJobId}";
+        var before = (await collaboratorClient.GetFromJsonAsync<GenerationJobListDto>(listPath))!;
+        Assert.Equal(2, before.TotalCount);
+        Assert.Contains(before.Items, job => job.Id == ownerCandidate.GenerationJobId);
+        Assert.Contains(before.Items, job => job.Id == collaboratorCandidate.GenerationJobId);
+        using var removed = await MovieOperationalFixtures.SendWithCsrfAsync(ownerClient, HttpMethod.Delete,
+            $"/api/movie-studio/projects/{fixture.ProjectId}/collaboration/team/{member.Id}", null);
+        removed.EnsureSuccessStatusCode();
+        var after = (await collaboratorClient.GetFromJsonAsync<GenerationJobListDto>(listPath))!;
+        Assert.Equal(0, after.TotalCount);
+        Assert.Empty(after.Items);
+        using var hidden = await collaboratorClient.GetAsync(jobPath);
+        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        using var denied = await MovieOperationalFixtures.SendWithCsrfAsync(collaboratorClient, HttpMethod.Post, $"{jobPath}/cancel", null);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        using var cancelled = await MovieOperationalFixtures.SendWithCsrfAsync(ownerClient, HttpMethod.Post, $"{jobPath}/cancel", null);
+        Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
     }
 
     private static async Task AssertConcurrentReplayAsync(

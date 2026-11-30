@@ -106,11 +106,8 @@ public sealed class ProjectsController(TaslimDbContext db, WorkspaceAccessServic
         var conversations = db.Conversations.AsNoTracking()
             .Where(conversation => conversation.ProjectId == projectId && conversation.WorkspaceId == project.WorkspaceId && conversation.UserId == userId);
         // Counts and recent rows share the same creator-private policy as the Activity Center.
-        var activity = CreatorPrivacyFence.VisibleToMember(
-            db.GenerationJobs.AsNoTracking()
-                .Where(job => job.ProjectId == projectId && job.WorkspaceId == project.WorkspaceId),
-            userId,
-            db.Database.ProviderName);
+        var activity = await CreatorPrivacyFence.VisibleJobsAsync(db, db.GenerationJobs.AsNoTracking()
+            .Where(job => job.ProjectId == projectId && job.WorkspaceId == project.WorkspaceId), userId, cancellationToken);
 
         var counts = new ProjectOverviewCountsDto(
             await files.CountAsync(cancellationToken),

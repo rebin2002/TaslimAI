@@ -507,6 +507,24 @@ public sealed class GenerationJobService(
     {
         var source = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
         if (source is null || !await access.IsMemberAsync(userId, source.WorkspaceId, cancellationToken) || IsPrivateExecutionRecord(source, userId)) return null;
+        var retryProjectId = source.ProjectId;
+        if (MovieJobAccess.IsMovie(source.JobType))
+        {
+            var candidate = db.GenerationJobs.Where(item => item.Id == jobId);
+            var permitted = await MovieJobAccess.WithPermissionAsync(db, candidate,
+                userId, MovieJobAccess.ControlPermission(source.JobType), cancellationToken, source);
+            if (!await permitted.AnyAsync(cancellationToken))
+            {
+                var visible = await MovieJobAccess.WithPermissionAsync(db, candidate, userId, MoviePermissions.View, cancellationToken, source);
+                if (await visible.AnyAsync(cancellationToken)) throw new GenerationJobForbiddenException();
+                return null;
+            }
+            // Historical jobs may omit the regular project FK. Admission still validates
+            // the immutable input against the actual Movie sidecar and current permissions.
+            if (!retryProjectId.HasValue && MovieJobAccess.ReadMovieId(source.InputJson) is Guid movieId)
+                retryProjectId = await db.MovieProjects.Where(movie => movie.Id == movieId && movie.WorkspaceId == source.WorkspaceId)
+                    .Select(movie => movie.ProjectId).SingleOrDefaultAsync(cancellationToken);
+        }
         if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
             throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
         if (string.IsNullOrWhiteSpace(idempotencyKey))
@@ -591,7 +609,7 @@ public sealed class GenerationJobService(
             retry = await CreateAsync(userId, new CreateGenerationJobRequest
             {
                 WorkspaceId = source.WorkspaceId,
-                ProjectId = source.ProjectId,
+                ProjectId = retryProjectId,
                 JobType = source.JobType,
                 Title = source.Title,
                 InputJson = retryInputJson,
@@ -953,6 +971,12 @@ public sealed class GenerationJobService(
     {
         var job = await db.GenerationJobs.AsNoTracking().Include(item => item.Outputs).FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
         if (job is null || !await access.IsMemberAsync(userId, job.WorkspaceId, cancellationToken) || IsPrivateExecutionRecord(job, userId)) return null;
+        if (MovieJobAccess.IsMovie(job.JobType))
+        {
+            var visible = await MovieJobAccess.WithPermissionAsync(db, db.GenerationJobs.Where(item => item.Id == jobId),
+                userId, MoviePermissions.View, cancellationToken, job);
+            if (!await visible.AnyAsync(cancellationToken)) return null;
+        }
         return job;
     }
 
@@ -1075,13 +1099,13 @@ public sealed class GenerationJobService(
         var pageSize = ApiPagination.NormalizePageSize(filter.PageSize);
         // Keep list visibility on the same SQL-translatable policy as the Activity Center and
         // project overview, including provider-specific deterministic JobType folding.
-        var query = CreatorPrivacyFence.VisibleToMember(
-            db.GenerationJobs.AsNoTracking().Where(job => job.WorkspaceId == filter.WorkspaceId),
-            userId,
-            db.Database.ProviderName);
+        var query = db.GenerationJobs.AsNoTracking().Where(job => job.WorkspaceId == filter.WorkspaceId);
         if (filter.Status.HasValue) query = query.Where(job => job.Status == filter.Status.Value);
         if (filter.ProjectId.HasValue) query = query.Where(job => job.ProjectId == filter.ProjectId.Value);
         if (!string.IsNullOrWhiteSpace(filter.JobType)) query = query.Where(job => job.JobType == filter.JobType);
+        query = !string.IsNullOrWhiteSpace(filter.JobType) && !MovieJobAccess.IsMovie(filter.JobType)
+            ? CreatorPrivacyFence.VisibleToMember(query, userId, db.Database.ProviderName)
+            : await CreatorPrivacyFence.VisibleJobsAsync(db, query, userId, cancellationToken);
         var totalCount = await query.CountAsync(cancellationToken);
         var jobs = await query.Include(job => job.Outputs)
             .OrderByDescending(job => job.CreatedAt)
@@ -1097,9 +1121,16 @@ public sealed class GenerationJobService(
         var job = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
         if (job is null) return GenerationJobCancelResult.NotFound;
         if (!await access.IsMemberAsync(userId, job.WorkspaceId, cancellationToken) || IsPrivateExecutionRecord(job, userId)) return GenerationJobCancelResult.Forbidden;
+        var cancellable = db.GenerationJobs.Where(item => item.Id == jobId);
+        if (MovieJobAccess.IsMovie(job.JobType))
+        {
+            cancellable = await MovieJobAccess.WithPermissionAsync(db, cancellable, userId,
+                MovieJobAccess.ControlPermission(job.JobType), cancellationToken, job);
+            if (!await cancellable.AnyAsync(cancellationToken)) return GenerationJobCancelResult.Forbidden;
+        }
         var now = DateTime.UtcNow;
-        var immediate = await db.GenerationJobs
-            .Where(item => item.Id == jobId && (item.Status == GenerationJobStatus.Pending || item.Status == GenerationJobStatus.Queued))
+        var immediate = await cancellable
+            .Where(item => item.Status == GenerationJobStatus.Pending || item.Status == GenerationJobStatus.Queued)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, GenerationJobStatus.Cancelled)
                 .SetProperty(item => item.ErrorCode, CancellationCode(job))
@@ -1127,8 +1158,8 @@ public sealed class GenerationJobService(
             return GenerationJobCancelResult.Cancelled;
         }
 
-        var running = await db.GenerationJobs
-            .Where(item => item.Id == jobId && item.Status == GenerationJobStatus.Running)
+        var running = await cancellable
+            .Where(item => item.Status == GenerationJobStatus.Running)
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.CancellationRequested, true), cancellationToken);
         return running > 0 ? GenerationJobCancelResult.CancellationRequested : GenerationJobCancelResult.Conflict;
     }
