@@ -46,6 +46,7 @@ public sealed class CheckoutSessionService(
             return new(false, null, null, "CHECKOUT_IDEMPOTENCY_KEY_REQUIRED", "An idempotency key is required to keep checkout requests replay-safe.");
         }
 
+        var selectedProviderKey = settings.Provider?.Trim();
         var plan = await db.Plans.SingleOrDefaultAsync(item => item.Code == planCode && item.IsActive, cancellationToken)
             ?? throw new InvalidOperationException("The requested billing plan is not available.");
         var existing = await db.CheckoutSessions.SingleOrDefaultAsync(
@@ -53,11 +54,20 @@ public sealed class CheckoutSessionService(
             cancellationToken);
         if (existing is not null)
         {
-            return new(existing.Status is CheckoutSessionStatus.Created or CheckoutSessionStatus.Open,
-                existing.Id, existing.ProviderSessionReference is null ? null : null, "IDEMPOTENT_REPLAY", existing.FailureReason);
+            if (existing.PlanId != plan.Id
+                || existing.Amount != plan.MonthlyPriceUsd
+                || !string.Equals(existing.Currency, plan.Currency, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(existing.Provider, selectedProviderKey, StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning("Checkout idempotency key conflicts with an existing request. WorkspaceId={WorkspaceId}; CheckoutSessionId={CheckoutSessionId}", workspaceId, existing.Id);
+                return new(false, null, null, "CHECKOUT_IDEMPOTENCY_KEY_CONFLICT", "The idempotency key is already bound to a different checkout request.");
+            }
+
+            logger.LogInformation("Checkout replay rejected because the original destination is not persisted for safe replay. WorkspaceId={WorkspaceId}; CheckoutSessionId={CheckoutSessionId}", workspaceId, existing.Id);
+            return new(false, existing.Id, null, "CHECKOUT_REPLAY_DESTINATION_UNAVAILABLE", "The original checkout destination is not available for safe replay.");
         }
 
-        var provider = providers.SingleOrDefault(item => item.Key.Equals(settings.Provider, StringComparison.OrdinalIgnoreCase));
+        var provider = providers.SingleOrDefault(item => item.Key.Equals(selectedProviderKey, StringComparison.OrdinalIgnoreCase));
         if (provider is null)
         {
             logger.LogWarning("Checkout request could not find a configured payment provider. WorkspaceId={WorkspaceId}; ProviderKey={ProviderKey}", workspaceId, settings.Provider);

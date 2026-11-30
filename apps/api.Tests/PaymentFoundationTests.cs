@@ -56,8 +56,10 @@ public sealed class PaymentFoundationTests
         var failures = new List<string>();
         if (thrown is not null)
             failures.Add($"A replay that only differs by surrounding whitespace threw {thrown.GetType().Name} instead of replaying the recorded session.");
-        if (replay is null || replay.Code != "IDEMPOTENT_REPLAY")
-            failures.Add($"The whitespace-variant replay must return IDEMPOTENT_REPLAY; observed '{replay?.Code ?? "<no result>"}'.");
+        if (replay is null || replay.Code != "CHECKOUT_REPLAY_DESTINATION_UNAVAILABLE")
+            failures.Add($"The whitespace-variant replay must explicitly fail closed when its original destination is unavailable; observed '{replay?.Code ?? "<no result>"}'.");
+        if (replay is null || replay.Available || replay.CheckoutUrl is not null)
+            failures.Add("A replay without a persisted original destination must not report availability or return a checkout URL.");
         if (replay?.CheckoutSessionId != first.CheckoutSessionId)
             failures.Add("The whitespace-variant replay must return the original checkout session.");
         if (provider.CheckoutCallCount != 1)
