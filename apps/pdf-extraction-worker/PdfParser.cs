@@ -10,23 +10,9 @@ internal static class PdfParser
     {
         try
         {
-            string text;
-            using (var content = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan))
-            {
-                using var document = OpenPdfDocument(content);
-                text = RenderPdfPageText(document);
-            }
-
-            var normalized = NormalizeAndBound(text, maximumCharacters);
-            if (string.IsNullOrWhiteSpace(normalized))
-                return PdfExtractionResult.Failed("EXTRACTION_EMPTY", "{\"kind\":\"pdf\"}");
-
-            var bounded = text.Length > normalized.Length;
-            return new PdfExtractionResult(
-                PdfExtractionStatus.Ready,
-                normalized,
-                normalized.Length,
-                $"{{\"kind\":\"pdf\",\"bounded\":{(bounded ? "true" : "false")} }}");
+            using var content = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
+            using var document = OpenPdfDocument(content);
+            return RenderPdfPageText(document, maximumCharacters);
         }
         // Keep the current extraction boundary's generic error contract; never return parser
         // messages because they can quote source tokens from the uploaded document.
@@ -38,14 +24,6 @@ internal static class PdfParser
         {
             return PdfExtractionResult.Failed();
         }
-    }
-
-    private static string NormalizeAndBound(string text, int maximumCharacters)
-    {
-        var normalized = string.Join('\n', text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n').Select(line => line.TrimEnd()));
-        return normalized.Length <= maximumCharacters
-            ? normalized
-            : normalized[..Math.Max(0, maximumCharacters - 80)] + "\n\n[Document content truncated for context safety.]";
     }
 
     private static PdfDocument OpenPdfDocument(Stream content)
@@ -62,14 +40,47 @@ internal static class PdfParser
         }
     }
 
-    private static string RenderPdfPageText(PdfDocument document)
+    private static PdfExtractionResult RenderPdfPageText(PdfDocument document, int maximumCharacters)
     {
-        var builder = new StringBuilder();
+        var text = new StringBuilder();
+        long rawLength = 0;
         foreach (var page in document.GetPages())
         {
-            builder.AppendLine($"[Page {page.Number}]");
-            builder.AppendLine(page.Text);
+            var heading = $"[Page {page.Number}]";
+            rawLength += heading.Length + Environment.NewLine.Length;
+            if (!AppendLine(heading)) break;
+
+            var remaining = page.Text.AsSpan();
+            rawLength += remaining.Length + Environment.NewLine.Length;
+            while (true)
+            {
+                var separator = remaining.IndexOfAny('\r', '\n');
+                var line = separator < 0 ? remaining : remaining[..separator];
+                if (!AppendLine(line)) return Ready();
+                if (separator < 0) break;
+                var separatorLength = remaining[separator..].StartsWith("\r\n", StringComparison.Ordinal) ? 2 : 1;
+                remaining = remaining[(separator + separatorLength)..];
+            }
         }
-        return builder.ToString();
+        return text.Length == 0 ? PdfExtractionResult.Failed("EXTRACTION_EMPTY", "{\"kind\":\"pdf\"}") : Ready();
+
+        bool AppendLine(ReadOnlySpan<char> line)
+        {
+            var normalized = line.TrimEnd();
+            var available = maximumCharacters - text.Length;
+            if (normalized.Length < available)
+            {
+                text.Append(normalized).Append('\n');
+                return true;
+            }
+
+            text.Append(normalized[..available]);
+            text.Length = Math.Max(0, maximumCharacters - 80);
+            text.Append("\n\n[Document content truncated for context safety.]");
+            return false;
+        }
+
+        PdfExtractionResult Ready() => new(PdfExtractionStatus.Ready, text.ToString(), text.Length,
+            $"{{\"kind\":\"pdf\",\"bounded\":{(rawLength > text.Length ? "true" : "false")} }}");
     }
 }

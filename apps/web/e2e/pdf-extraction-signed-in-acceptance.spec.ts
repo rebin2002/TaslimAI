@@ -115,59 +115,43 @@ function makeTimeoutFixture(): Buffer {
   return makePdf(`${timeoutSentinel}_${randomUUID().replace(/-/g, "").toUpperCase()}`, timeoutFixtureSizeBytes);
 }
 
-function parseDockerBytes(value: string): number {
-  const match = value.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB|TB|TiB)$/i);
-  if (!match) throw new Error(`Unrecognized docker-stats memory value: ${value}`);
-  const factors: Record<string, number> = {
-    b: 1,
-    kb: 1_000,
-    kib: 1_024,
-    mb: 1_000_000,
-    mib: 1_048_576,
-    gb: 1_000_000_000,
-    gib: 1_073_741_824,
-    tb: 1_000_000_000_000,
-    tib: 1_099_511_627_776,
-  };
-  return Math.round(Number(match[1]) * factors[match[2].toLowerCase()]);
-}
-
 async function measureUpload<T>(fixture: string, sizeBytes: number, containerId: string, action: () => Promise<T>): Promise<T> {
   let peakSampledBytes = 0;
   let sampleCount = 0;
-  let sampleInFlight = false;
+  let pending: Promise<void> | undefined;
   let sampleError: unknown;
   const sample = async () => {
-    if (sampleInFlight || sampleError) return;
-    sampleInFlight = true;
-    try {
-      const { stdout } = await execFileAsync("docker", ["stats", "--no-stream", "--format", "{{.MemUsage}}", containerId], { timeout: 5_000 });
-      const usage = stdout.trim().split("/")[0];
-      peakSampledBytes = Math.max(peakSampledBytes, parseDockerBytes(usage));
-      sampleCount += 1;
-    } catch (error) {
-      sampleError = error;
-    } finally {
-      sampleInFlight = false;
-    }
+    const readUsage = "if [ -r /sys/fs/cgroup/memory.current ]; then cat /sys/fs/cgroup/memory.current; else cat /sys/fs/cgroup/memory/memory.usage_in_bytes; fi";
+    const { stdout } = await execFileAsync("docker", ["exec", containerId, "sh", "-c", readUsage], { timeout: 5_000 });
+    const bytes = Number(stdout.trim());
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new Error("Worker cgroup returned invalid memory usage.");
+    peakSampledBytes = Math.max(peakSampledBytes, bytes);
+    sampleCount += 1;
   };
 
   await sample();
-  const sampler = setInterval(() => { void sample(); }, 100);
+  const sampler = setInterval(() => {
+    if (!pending && !sampleError) {
+      pending = sample().catch(error => { sampleError = error; }).finally(() => { pending = undefined; });
+    }
+  }, 100);
   const startedAt = performance.now();
+  let result: T;
+  let durationMs: number;
   try {
-    return await action();
+    result = await action();
+    durationMs = Math.round(performance.now() - startedAt);
   } finally {
-    const durationMs = Math.round(performance.now() - startedAt);
     clearInterval(sampler);
-    await sample();
-    if (sampleError) throw new Error(`Could not sample isolated worker memory: ${String(sampleError)}`);
-    const observedMarginBytes = workerMemoryLimitBytes - peakSampledBytes;
-    expect(sampleCount, "Worker cgroup memory sampling must produce measurements during the upload.").toBeGreaterThan(1);
-    expect(peakSampledBytes, "Worker cgroup memory usage must remain below its finite limit.").toBeGreaterThan(0);
-    expect(observedMarginBytes, "Worker must retain positive observed memory headroom.").toBeGreaterThan(0);
-    console.log(`[PDF_ACCEPTANCE_METRIC] fixture=${fixture} size_bytes=${sizeBytes} duration_ms=${durationMs} memory_limit_bytes=${workerMemoryLimitBytes} peak_sampled_bytes=${peakSampledBytes} observed_margin_bytes=${observedMarginBytes} samples=${sampleCount} sample_interval_ms=100 source=docker-stats`);
+    await pending;
   }
+  if (sampleError) throw sampleError;
+  await sample();
+  const observedMarginBytes = workerMemoryLimitBytes - peakSampledBytes;
+  expect(sampleCount, "Worker cgroup memory sampling must cover the upload.").toBeGreaterThan(1);
+  expect(observedMarginBytes, "Worker must retain positive observed memory headroom.").toBeGreaterThan(0);
+  console.log(`[PDF_ACCEPTANCE_METRIC] fixture=${fixture} size_bytes=${sizeBytes} duration_ms=${durationMs} memory_limit_bytes=${workerMemoryLimitBytes} peak_sampled_bytes=${peakSampledBytes} observed_margin_bytes=${observedMarginBytes} samples=${sampleCount} sample_interval_ms=100 source=cgroup-usage`);
+  return result;
 }
 
 async function uploadThroughComposer(

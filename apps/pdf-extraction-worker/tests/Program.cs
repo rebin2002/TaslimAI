@@ -26,6 +26,7 @@ internal static class Program
             await RunAsync("cgroup limit parser distinguishes finite from unlimited", TestCgroupLimitParsingAsync);
             await RunAsync("valid 1.33 MiB PDF extracts through a fresh parser process", () => TestValidPdfAsync(fixtureRoot, 1_394_606));
             await RunAsync("valid PDF near 25 MiB remains supported", () => TestValidPdfAsync(fixtureRoot, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024));
+            await RunAsync("long PDF text preserves its normalized prefix at the output limit", () => TestBoundedPdfAsync(fixtureRoot));
             await RunAsync("benign malformed synthetic PDF maps to generic extraction failure", () => TestMalformedPdfAsync(fixtureRoot));
             await RunAsync("slow staging times out and releases capacity", () => TestStagingTimeoutAsync(fixtureRoot));
             await RunAsync("timeout kills process tree, releases capacity, and permits next success", () => TestTimeoutAndRecoveryAsync(fixtureRoot));
@@ -96,6 +97,19 @@ internal static class Program
         Assert(result.ExtractedTextLength == result.ExtractedText?.Length, "reported extracted-text length did not match output");
         Assert(result.MetadataJson?.Contains("\"kind\":\"pdf\"", StringComparison.Ordinal) == true, "PDF metadata kind was not preserved");
         Assert(supervisor.ActiveWorkers == 0, "capacity remained held after successful extraction");
+    }
+
+    private static async Task TestBoundedPdfAsync(string fixtureRoot)
+    {
+        var path = Path.Combine(fixtureRoot, "field-notes.pdf");
+        var fieldNotes = string.Concat(Enumerable.Repeat("The eastern station reported a light wind. ", 30));
+        await SyntheticPdf.WriteAsync(path, 4_096, fieldNotes);
+        var expected = $"[Page 1]\n{fieldNotes.TrimEnd()}\n";
+        var full = PdfParser.ExtractFile(path, expected.Length);
+        Assert(full.ExtractedText == expected, "Text exactly at the limit must retain its last newline.");
+        var bounded = PdfParser.ExtractFile(path, 1_000);
+        Assert(bounded.ExtractedText == expected[..920] + "\n\n[Document content truncated for context safety.]", "Bounded PDF text changed its prefix or truncation marker.");
+        Assert(bounded.ExtractedTextLength == bounded.ExtractedText?.Length && bounded.MetadataJson?.Contains("\"bounded\":true", StringComparison.Ordinal) == true, "Bounded PDF result metadata did not match the text.");
     }
 
     private static async Task TestMalformedPdfAsync(string fixtureRoot)
