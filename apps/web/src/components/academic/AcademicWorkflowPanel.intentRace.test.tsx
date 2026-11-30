@@ -1,0 +1,401 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, api, type AcademicProjectDto, type AcademicProjectSummary } from "@/lib/api";
+import { createDefaultBrief } from "./academicBrief";
+import { createAcademicLabels, createAcademicTranslator } from "./academicStrings";
+import { AcademicWorkflowPanel } from "./AcademicWorkflowPanel";
+
+const workspaceId = "synthetic-workspace";
+const now = "2026-11-25T00:00:00Z";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
+  return { promise, resolve };
+}
+
+function summary(projectId: string): AcademicProjectSummary {
+  return {
+    projectId,
+    workspaceId,
+    requestKey: `request-${projectId}`,
+    researchQuestion: `Synthetic market-access question ${projectId}`,
+    discipline: "pharmacy_and_pharmacotherapy",
+    level: "Masters",
+    state: "PlanApprovalPending",
+    stateCode: null,
+    revision: 1,
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+}
+
+function project(projectId: string): AcademicProjectDto {
+  return {
+    project: summary(projectId),
+    stages: [{
+      stage: "Plan",
+      state: "Completed",
+      attemptCount: 1,
+      outputCheckpointRevision: 1,
+      lastErrorCode: null,
+      lastErrorDetail: null,
+      startedAtUtc: now,
+      completedAtUtc: now,
+    }],
+    activeAttemptId: null,
+    pendingApproval: {
+      kind: "Plan",
+      approvalKey: `${projectId}:Plan:1`,
+      checkpointRevision: 1,
+      requestedAtUtc: now,
+      reviewerPrompts: [`Review the synthetic Plan ${projectId}`],
+    },
+    approvals: [],
+    usage: { spentUsd: 0, ceilingUsd: 0, remainingUsd: 0, callsUsed: 0, callCeiling: 0, callsRemaining: 0 },
+    connectedStages: ["Plan"],
+    missingStages: ["Discover"],
+    evidenceCurrent: true,
+    planVersion: 1,
+    sourceCount: 0,
+    includedCount: 0,
+    excludedCount: 0,
+    undeterminedCount: 0,
+    evidenceCount: 0,
+    themeCount: 0,
+    chapterCount: 0,
+    verification: null,
+    plan: {
+      planVersion: 1,
+      researchQuestion: `Synthetic market-access question ${projectId}`,
+      workingTitle: `Plan ${projectId}`,
+      level: "Masters",
+      method: "NarrativeReview",
+      methodologies: ["NarrativeReview"],
+      citationStyle: "Harvard",
+      objectives: [],
+      inclusionCriteria: [],
+      exclusionCriteria: [],
+      searchStrategy: [],
+      chapterOutline: [],
+      geographicScope: "Kurdistan Region of Iraq",
+      populationOrContext: null,
+      timePeriod: "2015-2026",
+      subQuestions: [],
+      keywords: [],
+      minimumSources: 60,
+      minimumPeerReviewed: 40,
+      allowedSourceTypes: ["journal_article", "book"],
+      requireFullText: true,
+      programmeRequirements: null,
+    },
+    code: null,
+  };
+}
+
+function approvedProject(projectId: string, state: string): AcademicProjectDto {
+  const pending = project(projectId);
+  return {
+    ...pending,
+    project: { ...pending.project, state, revision: 2 },
+    pendingApproval: null,
+    approvals: [{
+      kind: "Plan",
+      checkpointRevision: 1,
+      decision: "Approved",
+      notes: null,
+      decidedAtUtc: now,
+    }],
+  };
+}
+
+function buttonNamed(container: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll("button")).find((candidate) => candidate.textContent?.trim() === label);
+  if (!button) throw new Error(`Expected a button named "${label}"`);
+  return button;
+}
+
+async function mountPanel() {
+  const translate = createAcademicTranslator("en");
+  await act(async () => {
+    root.render(
+      <AcademicWorkflowPanel
+        workspaceId={workspaceId}
+        brief={createDefaultBrief("masters")}
+        chapterHeadings={[]}
+        language="en"
+        canStart={true}
+        t={translate}
+        labels={createAcademicLabels(translate)}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  return translate;
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("Academic workflow latest-intent guard", () => {
+  it("keeps Plan B selected and approves B when the automatic get(A) resolves late", async () => {
+    const initialProjectA = deferred<AcademicProjectDto>();
+    const projects = [summary("project-a"), summary("project-b")];
+    const getProject = vi.spyOn(api, "getAcademicProject").mockImplementation((projectId) => {
+      if (projectId === "project-a") return initialProjectA.promise;
+      if (projectId === "project-b") return Promise.resolve(project("project-b"));
+      return Promise.reject(new Error(`Unexpected project ${projectId}`));
+    });
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue(projects);
+    const submitApproval = vi.spyOn(api, "submitAcademicApproval").mockResolvedValue(project("project-b"));
+
+    const translate = createAcademicTranslator("en");
+    await act(async () => {
+      root.render(
+        <AcademicWorkflowPanel
+          workspaceId={workspaceId}
+          brief={createDefaultBrief("masters")}
+          chapterHeadings={[]}
+          language="en"
+          canStart={true}
+          t={translate}
+          labels={createAcademicLabels(translate)}
+        />,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const select = container.querySelector("select");
+    expect(select).not.toBeNull();
+    expect(select?.value).toBe("project-a");
+    expect(getProject).toHaveBeenCalledWith("project-a");
+
+    await act(async () => {
+      select!.value = "project-b";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(select!.value).toBe("project-b");
+
+    await act(async () => {
+      buttonNamed(container, translate("workflow.loadAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain("Plan project-b");
+
+    await act(async () => {
+      initialProjectA.resolve(project("project-a"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(select!.value).toBe("project-b");
+    expect(container.textContent).toContain("Plan project-b");
+    expect(container.textContent).not.toContain("Plan project-a");
+
+    await act(async () => {
+      buttonNamed(container, translate("workflow.approveAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(submitApproval).toHaveBeenCalledTimes(1);
+    expect(submitApproval).toHaveBeenCalledWith(
+      "project-b",
+      "Plan",
+      "project-b:Plan:1",
+      1,
+      "Approved",
+    );
+  });
+});
+
+describe("Academic workflow create idempotency and conflict refresh", () => {
+  it("uses a fresh key for each successful logical Create", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([]);
+    let createCount = 0;
+    const create = vi.spyOn(api, "createAcademicProject").mockImplementation(async () => {
+      createCount += 1;
+      return project(`created-${createCount}`);
+    });
+    vi.spyOn(api, "runAcademicProject").mockImplementation(async (projectId) => project(projectId));
+
+    const translate = await mountPanel();
+    await act(async () => {
+      buttonNamed(container, translate("workflow.createAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      buttonNamed(container, translate("workflow.createAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(create).toHaveBeenCalledTimes(2);
+    const firstKey = create.mock.calls[0][1].requestKey;
+    const secondKey = create.mock.calls[1][1].requestKey;
+    expect(firstKey).toBeTruthy();
+    expect(secondKey).toBeTruthy();
+    expect(secondKey).not.toBe(firstKey);
+  });
+
+  it("retains the same key when retrying a Create whose response failed", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([]);
+    const create = vi.spyOn(api, "createAcademicProject")
+      .mockRejectedValueOnce(new Error("request interrupted"))
+      .mockResolvedValueOnce(project("created-after-retry"));
+    vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("created-after-retry"));
+
+    const translate = await mountPanel();
+    await act(async () => {
+      buttonNamed(container, translate("workflow.createAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      buttonNamed(container, translate("workflow.createAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1][1].requestKey).toBe(create.mock.calls[0][1].requestKey);
+  });
+
+  it("reloads after an approval 409 and replaces the stale approval action", async () => {
+    const latest = deferred<AcademicProjectDto>();
+    const getProject = vi.spyOn(api, "getAcademicProject")
+      .mockResolvedValueOnce(project("approval-conflict"))
+      .mockReturnValueOnce(latest.promise);
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([summary("approval-conflict")]);
+    vi.spyOn(api, "submitAcademicApproval").mockRejectedValue(new ApiError(409, "checkpoint changed"));
+
+    const translate = await mountPanel();
+    expect(container.textContent).toContain(translate("workflow.approveAction"));
+    await act(async () => {
+      buttonNamed(container, translate("workflow.approveAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(getProject).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain(translate("workflow.conflictReloading"));
+    expect(container.textContent).not.toContain(translate("workflow.approveAction"));
+    await act(async () => {
+      latest.resolve(approvedProject("approval-conflict", "Running"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain(translate("workflow.conflictReloaded"));
+    expect(container.textContent).not.toContain(translate("workflow.approveAction"));
+    expect(container.textContent).toContain(translate("workflow.resumeAction"));
+  });
+
+  it("does not offer Resume after a 409 refresh finds a Running project with an active attempt", async () => {
+    const latest = deferred<AcademicProjectDto>();
+    const getProject = vi.spyOn(api, "getAcademicProject")
+      .mockResolvedValueOnce(approvedProject("resume-conflict", "Running"))
+      .mockReturnValueOnce(latest.promise);
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([summary("resume-conflict")]);
+    vi.spyOn(api, "runAcademicProject").mockRejectedValue(new ApiError(409, "checkpoint changed"));
+
+    const translate = await mountPanel();
+    expect(container.textContent).toContain(translate("workflow.resumeAction"));
+    await act(async () => {
+      buttonNamed(container, translate("workflow.resumeAction")).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(getProject).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain(translate("workflow.conflictReloading"));
+    expect(container.textContent).not.toContain(translate("workflow.resumeAction"));
+    await act(async () => {
+      latest.resolve({ ...approvedProject("resume-conflict", "Running"), activeAttemptId: "active-attempt-1" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain(translate("workflow.conflictReloaded"));
+    expect(container.textContent).toContain("Running");
+    expect(container.textContent).not.toContain(translate("workflow.resumeAction"));
+    expect(api.runAcademicProject).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Academic discovery and evidence review", () => {
+  const base = project("review");
+  const stages = [
+    base.stages[0],
+    { ...base.stages[0], stage: "Discover", state: "NotStarted", completedAtUtc: null },
+    { ...base.stages[0], stage: "Screen", state: "NotStarted", completedAtUtc: null },
+  ];
+  const prepared: AcademicProjectDto = { ...base, stages, connectedStages: ["Plan", "Discover", "Screen"], missingStages: [] };
+  const approved = { ...approvedProject("review", "Running"), stages, connectedStages: prepared.connectedStages };
+  const reviewing: AcademicProjectDto = {
+    ...prepared,
+    pendingApproval: { ...base.pendingApproval!, kind: "SourceLibrary", approvalKey: "review:library", checkpointRevision: 6 },
+    discoveryPartial: true,
+    sources: [
+      { sourceId: "article", title: "Article with reviewed abstract", abstract: "Abstract retained.", sourceType: "journal_article", screening: "Included", accessLevel: "Abstract", doi: "10.1234/review", url: null },
+      { sourceId: "book", title: "Catalogue entry", abstract: null, sourceType: "book", screening: "Excluded", accessLevel: "MetadataOnly", doi: null, url: "javascript:alert(0)" },
+    ],
+  };
+
+  it("runs discovery after Plan approval and submits only the explicitly selected eligible sources", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue(prepared);
+    const approve = vi.spyOn(api, "submitAcademicApproval").mockResolvedValueOnce(approved).mockResolvedValueOnce(reviewing);
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue(reviewing);
+    const t = await mountPanel();
+    await act(async () => { buttonNamed(container, t("workflow.approveAndSearch")).click(); });
+    expect(run).toHaveBeenCalledWith("review");
+    expect(container.textContent).toContain(t("workflow.partialDiscovery"));
+    const [article, book] = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    expect(book.disabled).toBe(true);
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(buttonNamed(container, t("workflow.approveSources")).disabled).toBe(true);
+    await act(async () => { article.click(); });
+    await act(async () => { buttonNamed(container, t("workflow.approveSources")).click(); });
+    expect(approve).toHaveBeenLastCalledWith("review", "SourceLibrary", "review:library", 6, "Approved", null, ["article"]);
+  });
+
+  it("commits the saved report after final approval even when every stage is already complete", async () => {
+    const finalized = {
+      ...approved, stages: stages.map(stage => ({ ...stage, state: "Completed" })),
+      pendingApproval: null, verification: { reportPassed: true, findings: [], checksRun: [] },
+    };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue({
+      ...finalized, pendingApproval: { ...base.pendingApproval!, kind: "FinalVerification" },
+    });
+    vi.spyOn(api, "submitAcademicApproval").mockResolvedValue(finalized);
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue({
+      ...finalized, project: { ...base.project, state: "Completed" }, reportJobId: "saved-job",
+    });
+    const t = await mountPanel();
+    await act(async () => { buttonNamed(container, t("workflow.approveFinal")).click(); });
+    expect(run).toHaveBeenCalledWith(base.project.projectId);
+    expect(container.querySelector('a[href$="?job=saved-job"]')).not.toBeNull();
+  });
+
+  it("reopens the persisted chapters and links the completed report to its own export", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue({
+      ...reviewing, project: { ...base.project, state: "Completed" }, pendingApproval: null,
+      chapters: [{ chapterId: "c1", heading: "Reviewed studies", blocks: [{text: "Saved evidence from the abstract.", citationSourceIds: ["article"]}] }],
+      reportJobId: "8e2ea012-f29b-42a7-8294-95df50fe685d",
+    });
+    const t = await mountPanel();
+    const report = container.querySelector("article");
+    expect(report?.textContent).toContain(t("workflow.reportTitle"));
+    expect(report?.textContent).toContain("Saved evidence from the abstract.");
+    expect(report?.textContent).toContain("Article with reviewed abstract");
+    expect(container.querySelector('a[href*="?job="]')?.getAttribute("href"))
+      .toBe("/create/research/academic/export?job=8e2ea012-f29b-42a7-8294-95df50fe685d");
+  });
+});
