@@ -28,6 +28,7 @@ public static class AcademicSourceServiceCollectionExtensions
         var section = configuration.GetSection(AcademicSourceDiscoveryOptions.SectionName);
         services.Configure<AcademicSourceDiscoveryOptions>(section);
         services.AddSingleton<IValidateOptions<AcademicSourceDiscoveryOptions>, AcademicSourceDiscoveryOptionsValidator>();
+        services.AddSingleton<AcademicRetractionRegistry>();
         services.AddSingleton<IAcademicHostResolver, SystemAcademicHostResolver>();
 
         RegisterProviderClient<OpenAlexWorksAdapter>(services);
