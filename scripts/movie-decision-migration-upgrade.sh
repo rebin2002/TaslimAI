@@ -54,7 +54,14 @@ migrate "$work/base"
 before=$(history)
 grep -Fxq '20261124065935_AddAcademicResearchIntegration' <<<"$before"
 grep -Fxq "$retained_migration" <<<"$before"
-echo "Verified PR base migration history retains $retained_migration"
+grep -Fxq '20261130081500_EnforceMovieFinalMasterActiveRequest' <<<"$before"
+# Record the live predecessor index identity and definition on this disposable database.
+final_master_index() {
+  sql -c 'SELECT indexrelid::text || $$|$$ || pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = to_regclass($$public."UX_MovieFinalMasters_ActiveTakeProfile"$$) AND indisvalid AND indisready AND indisunique'
+}
+master_index_before=$(final_master_index)
+[[ -n $master_index_before ]]
+echo "Verified PR base migration history retains $retained_migration and the #306 active final-master index"
 if grep -Fxq "$migration" <<<"$before"; then exit 1; fi
 [[ $(sql -c "SELECT to_regclass('public.\"MovieMissingInsertDecisions\"') IS NULL") == t ]]
 sql <<'SQL'
@@ -71,13 +78,13 @@ seed=$(fixture)
 echo "Upgrade the same database to $head"
 migrate "$work/candidate"
 expected=$(printf '%s\n' "$before" "$migration" | LC_ALL=C sort)
-[[ $(history) == "$expected" && $(fixture) == "$seed" ]]
+[[ $(history) == "$expected" && $(fixture) == "$seed" && $(final_master_index) == "$master_index_before" ]]
 table_oid=$(sql -c "SELECT 'public.\"MovieMissingInsertDecisions\"'::regclass::oid")
 [[ $table_oid =~ ^[0-9]+$ ]]
 [[ $(sql -c "SELECT count(*) FROM pg_constraint WHERE conrelid='$table_oid'::oid AND contype='f'") == 4 ]]
 
 echo "Repeat the upgrade and verify the migration history, table identity and original rows"
 migrate "$work/candidate"
-[[ $(history) == "$expected" && $(fixture) == "$seed" ]]
+[[ $(history) == "$expected" && $(fixture) == "$seed" && $(final_master_index) == "$master_index_before" ]]
 [[ $(sql -c "SELECT 'public.\"MovieMissingInsertDecisions\"'::regclass::oid") == "$table_oid" ]]
 echo "PASS: base and academic rows survived, the Movie decision table was added once, and the repeat was a no-op."
