@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 
@@ -6,6 +8,8 @@ namespace Taslim.Api.Music;
 public static class MusicGenerationRequestValidator
 {
     private const int MaxReferenceAssets = 10;
+    private const int MinimumVisiblePromptCharacters = 3;
+    private const int MinimumVisibleLyricsLineCharacters = 1;
     private const int MaxLyricsSections = 24;
     private const int MaxLyricsLinesPerSection = 30;
     private const int MaxLyricsLineCharacters = 200;
@@ -13,9 +17,13 @@ public static class MusicGenerationRequestValidator
 
     public static void Validate(MusicGenerationInput request, MusicGenerationOptions options)
     {
-        if (string.IsNullOrWhiteSpace(request.Description) || request.Description.Trim().Length < 3 || request.Description.Length > options.MaxPromptCharacters)
+        // Issue #708 / PR #773: String.Trim() only removes white_space-classed code points, so a
+        // minimum-length gate measured with Trim lets visually empty bidi format controls (Cc/Cf such
+        // as RLM, ALM, LRE/RLE/PDF, ZWSP and ZWNJ) satisfy the gate and reach the billable
+        // cost-preflight path. Admission requires a minimum number of visible-glyph characters.
+        if (!HasMinimumVisibleCharacters(request.Description, MinimumVisiblePromptCharacters) || request.Description.Length > options.MaxPromptCharacters)
             throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "Describe the music in 3 to 4,000 characters.");
-        if (string.IsNullOrWhiteSpace(request.Purpose) || request.Purpose.Trim().Length < 3 || request.Purpose.Length > options.MaxPurposeCharacters)
+        if (!HasMinimumVisibleCharacters(request.Purpose, MinimumVisiblePromptCharacters) || request.Purpose.Length > options.MaxPurposeCharacters)
             throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "Describe the purpose in 3 to 1,000 characters.");
         if (string.IsNullOrWhiteSpace(request.Genre) || request.Genre.Length > 40 || !MusicGenerationValues.Genres.Contains(request.Genre.Trim()))
             throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicGenreUnsupported, "The selected genre is not supported.");
@@ -149,7 +157,7 @@ public static class MusicGenerationRequestValidator
 
             foreach (var line in section.Lines)
             {
-                if (string.IsNullOrWhiteSpace(line) || line.Length > MaxLyricsLineCharacters || line.Length > MaxTotalLyricsCharacters - totalCharacters)
+                if (line is null || !HasMinimumVisibleCharacters(line, MinimumVisibleLyricsLineCharacters) || line.Length > MaxLyricsLineCharacters || line.Length > MaxTotalLyricsCharacters - totalCharacters)
                     throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "Lyrics contain an empty or over-limit line.");
                 totalCharacters += line.Length;
             }
@@ -160,5 +168,33 @@ public static class MusicGenerationRequestValidator
     {
         if (string.IsNullOrWhiteSpace(value) || !supported.Contains(value.Trim()))
             throw new MusicRequestValidationException(code, $"The selected {field} is not supported.");
+    }
+
+    // Count visible Unicode scalar values. Combining marks and format controls
+    // do not supply a visible character on their own; letters, digits, punctuation
+    // and emoji do. Original text is passed to the provider without normalization.
+    private static bool HasMinimumVisibleCharacters(string? value, int minimumVisibleCharacters)
+    {
+        if (string.IsNullOrEmpty(value)) return false;
+
+        var visibleCharacters = 0;
+        foreach (var character in value.EnumerateRunes())
+        {
+            // Unicode assigns these blank filler characters letter or symbol
+            // categories, so the general category check alone cannot reject them.
+            if (Rune.IsWhiteSpace(character) || character.Value is 0x115F or 0x1160 or 0x2800 or 0x3164 or 0xFFA0)
+                continue;
+            var category = Rune.GetUnicodeCategory(character);
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format
+                or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned
+                or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
+                or UnicodeCategory.SpaceSeparator or UnicodeCategory.NonSpacingMark
+                or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
+                continue;
+
+            if (++visibleCharacters >= minimumVisibleCharacters) return true;
+        }
+
+        return false;
     }
 }

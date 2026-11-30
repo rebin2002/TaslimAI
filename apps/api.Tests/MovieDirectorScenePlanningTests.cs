@@ -161,6 +161,40 @@ public sealed class MovieDirectorScenePlanningTests : IClassFixture<ScenePlanApi
     }
 
     [Fact]
+    public async Task Interrupted_action_recovery_can_retry_after_its_history_write_fails()
+    {
+        using var client = factory.CreateClient();
+        var actionId = await CreateApprovedScenePlanActionAsync(client, "Director Recovery History Owner");
+        var now = DateTime.UtcNow;
+        var startedAt = now - MovieDirectorService.RunningActionGrace - TimeSpan.FromMinutes(1);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.True(await MovieDirectorService.TryClaimReadyActionAsync(db, actionId, startedAt, CancellationToken.None));
+            var writeFailure = new InvalidOperationException("Simulated failure persisting the recovery records.");
+            db.SavingChanges += (_, _) => throw writeFailure;
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                MovieDirectorService.TryRecoverStaleRunningActionAsync(db, actionId, now, CancellationToken.None));
+            Assert.Same(writeFailure, error);
+        }
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verify = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var action = await verify.DirectorActions.AsNoTracking().SingleAsync(item => item.Id == actionId);
+        Assert.Equal(DirectorActionStatuses.Running, action.Status);
+        Assert.Null(action.CompletedAt);
+        Assert.Null(action.FailureCode);
+        var results = verify.DirectorActionResults.Where(item => item.DirectorActionId == actionId);
+        var failures = verify.DirectorHistoryEvents.Where(item => item.DirectorActionId == actionId && item.EventType == DirectorHistoryEventTypes.ActionFailed);
+        Assert.False(await results.AnyAsync());
+        Assert.False(await failures.AnyAsync());
+
+        Assert.True(await MovieDirectorService.TryRecoverStaleRunningActionAsync(verify, actionId, now, CancellationToken.None));
+        Assert.Equal(1, await results.CountAsync());
+        Assert.Equal(1, await failures.CountAsync());
+    }
+
+    [Fact]
     public async Task A_running_director_action_owned_by_a_live_claim_is_never_reconciled()
     {
         using var client = factory.CreateClient();

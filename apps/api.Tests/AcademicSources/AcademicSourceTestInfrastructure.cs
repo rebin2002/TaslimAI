@@ -137,7 +137,7 @@ internal static class OpenAlexFixtures
        "language":"en",
        "type":"article",
        "cited_by_count":14,
-       "referenced_by_count":2,
+       "referenced_works_count":2,
        "relevance_score":412.7,
        "authorships":[
          {"author":{"display_name":"D. Rahman"}},
