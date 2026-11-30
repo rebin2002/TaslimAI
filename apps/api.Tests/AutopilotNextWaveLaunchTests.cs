@@ -3143,10 +3143,17 @@ public sealed class AutopilotNextWaveLaunchTests
                 Interlocked.Increment(ref fencingToken),
                 true,
                 heldBy,
-                DateTime.UtcNow.AddSeconds(-1)));
+                string.Equals(resourceKey, AutopilotCompletionLaunchFence.ResourceKey, StringComparison.Ordinal)
+                    ? DateTime.UtcNow.AddSeconds(-1)
+                    : DateTime.UtcNow.AddMinutes(5)));
 
-        public Task<AutopilotLockHandle> RenewAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default) =>
-            Task.FromResult(AutopilotLockHandle.NotAcquired(handle.ResourceKey, null, handle.ExpiresAt));
+        public Task<AutopilotLockHandle> RenewAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default)
+        {
+            if (string.Equals(handle.ResourceKey, AutopilotCompletionLaunchFence.ResourceKey, StringComparison.Ordinal))
+                return Task.FromResult(AutopilotLockHandle.NotAcquired(handle.ResourceKey, null, handle.ExpiresAt));
+
+            return Task.FromResult(handle with { ExpiresAt = DateTime.UtcNow.AddMinutes(5) });
+        }
 
         public Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default) =>
             Task.FromResult(!string.Equals(handle.ResourceKey, AutopilotCompletionLaunchFence.ResourceKey, StringComparison.Ordinal));
