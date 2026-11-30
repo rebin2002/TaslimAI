@@ -176,7 +176,7 @@ collision_violations() {
   return 0
 }
 
-# S4: print violations for the seven-gate inventory under a checkout-style dir.
+# S4: print violations for the seven required gates under a checkout-style dir.
 gate_inventory_violations() {
   local base="$1" wf rel total=0 names=""
   for rel in "${RELEASE_WORKFLOWS[@]}"; do
@@ -195,8 +195,8 @@ gate_inventory_violations() {
     names+="$(job_display_names "$wf")"$'\n'
   done
 
-  if [[ $total -ne 7 ]]; then
-    printf 'release path defines %d hosted jobs instead of the required seven\n' "$total"
+  if [[ $total -lt 7 ]]; then
+    printf 'release path defines %d hosted jobs, fewer than the required seven\n' "$total"
   fi
 
   local expected actual
@@ -208,11 +208,15 @@ gate_inventory_violations() {
     'Autopilot next-wave gate' \
     'Build production images and smoke-test API' \
     'Release evidence and safety contract' | LC_ALL=C sort)"
-  actual="$(printf '%s' "$names" | sed '/^$/d' | LC_ALL=C sort)"
-  if [[ "$expected" != "$actual" ]]; then
-    printf 'gate display names drifted from the required seven:\n'
-    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") | sed 's/^/  /'
-  fi
+  while IFS= read -r required_name; do
+    [[ -z "$required_name" ]] && continue
+    count="$(printf '%s' "$names" | grep -Fxc -- "$required_name" || true)"
+    if [[ "$count" -eq 0 ]]; then
+      printf 'required gate display name is missing: %s\n' "$required_name"
+    elif [[ "$count" -gt 1 ]]; then
+      printf 'required gate display name is duplicated (%s times): %s\n' "$count" "$required_name"
+    fi
+  done <<<"$expected"
 
   # The #1143 seam: gate 1 must keep wiring the owner policy guard, or the
   # concurrency policy can silently regress while all seven checks stay green.

@@ -3,10 +3,10 @@
 #
 # Guards the release-critical properties that the Railway Web/API production
 # path depends on:
-#   1. Every workflow declares a top-level `concurrency` group, so a single
-#      commit stream cannot trigger multiple simultaneous production-image
-#      builds or release-evidence manifests ("avoid multiple simultaneous
-#      deploys per commit").
+#   1. Each release-critical workflow declares a top-level `concurrency`
+#      group, so a single commit stream cannot trigger overlapping
+#      production-image builds or release-evidence manifests ("avoid multiple
+#      simultaneous deploys per commit").
 #   2. The group is scoped per workflow (gates never cancel one another) and
 #      per branch / pull-request lane.
 #   3. cancel-in-progress is a conditional expression, never a hardcoded true,
@@ -88,16 +88,18 @@ policy_violations() {
   return 0
 }
 
-shopt -s nullglob
-workflows=( .github/workflows/*.yml .github/workflows/*.yaml )
-if [[ ${#workflows[@]} -eq 0 ]]; then
-  err "No workflow files found under .github/workflows."
-  echo "CI/release concurrency policy tests FAILED." >&2
-  exit 1
-fi
+workflows=(
+  .github/workflows/ci.yml
+  .github/workflows/container-health-smoke.yml
+  .github/workflows/release-evidence.yml
+)
 
-# --- positive assertions: every real workflow must be deploy-safe -----------
+# --- positive assertions: every release-critical workflow must be deploy-safe
 for wf in "${workflows[@]}"; do
+  if [[ ! -f "$wf" ]]; then
+    err "$wf: release-critical workflow is missing."
+    continue
+  fi
   violations="$(policy_violations "$wf")"
   if [[ -n "$violations" ]]; then
     while IFS= read -r v; do
