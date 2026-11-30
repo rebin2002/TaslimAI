@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -659,7 +660,7 @@ public sealed class BillingDebitLotAttributionTests
     [DisposablePostgresFact]
     public async Task Postgres_concurrent_undelivered_refunds_replace_expired_split_credits_only_once()
     {
-        await using var scenario = await PostgresBillingScenario.CreateAsync(includedCredits: 30, purchasedCredits: 10);
+        await using var scenario = await PostgresBillingScenario.CreateAsync(includedCredits: 30, purchasedCredits: 10, migrate: true);
         var debit = await scenario.RecordDebitAsync(scenario.FirstUsageId, 40,
             "pg-undelivered:debit", "Split debit for a failed generation");
         Guid purchasedId;
@@ -757,6 +758,204 @@ public sealed class BillingDebitLotAttributionTests
         Assert.Same(transaction, db.Database.CurrentTransaction);
         Assert.Empty(await db.CreditLedgerEntries.Where(entry => entry.ReversesEntryId == debit.Id).ToListAsync());
         Assert.Equal(2, await db.CreditLedgerEntries.CountAsync(entry => entry.WorkspaceId == scenario.WorkspaceId));
+    }
+
+    [DisposablePostgresFact]
+    public async Task Postgres_validates_the_final_split_and_rejects_inconsistent_database_writes()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(30, 100, migrate: true);
+        var debit = await scenario.RecordDebitAsync(scenario.FirstUsageId, 40, "integrity:debit", "Split debit");
+        var includedId = scenario.IncludedEntitlementId;
+        var otherWorkspaceId = Guid.NewGuid();
+        await using var verify = new TaslimDbContext(scenario.ContextOptions());
+        var purchasedId = await verify.CreditEntitlements.Where(item =>
+            item.WorkspaceId == scenario.WorkspaceId && item.Type == CreditEntitlementType.Purchased)
+            .Select(item => item.Id).SingleAsync();
+        verify.Workspaces.Add(new Workspace
+        {
+            Id = otherWorkspaceId, Name = "Independent test workspace", Slug = $"allocation-{otherWorkspaceId:N}",
+            Type = WorkspaceType.Personal, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        });
+        await verify.SaveChangesAsync();
+        var ledger = new CreditLedgerService(verify, Options.Create(new BillingOptions { CustomerChargingEnabled = true }));
+        var foreignGrant = await ledger.GrantAsync(otherWorkspaceId, CreditEntitlementType.Purchased, 10,
+            "integrity:other-workspace", "Separate workspace grant");
+        var foreignLotId = foreignGrant.Entry.CreditEntitlementId!.Value;
+
+        IQueryable<CreditLedgerAllocation> Parts(TaslimDbContext db) =>
+            db.CreditLedgerAllocations.Where(item => item.CreditLedgerEntryId == debit.Id);
+        async Task RejectAtCommitAsync(Func<TaslimDbContext, Task> change)
+        {
+            await using var db = new TaslimDbContext(scenario.ContextOptions());
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await change(db);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => transaction.CommitAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+            Assert.Equal("CK_CreditLedgerAllocations_Integrity", error.ConstraintName);
+        }
+
+        await RejectAtCommitAsync(db => Parts(db).Where(a => a.CreditEntitlementId == includedId)
+            .ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, -29L)));
+        await RejectAtCommitAsync(async db =>
+        {
+            await Parts(db).Where(a => a.CreditEntitlementId == includedId)
+                .ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, -50L));
+            await Parts(db).Where(a => a.CreditEntitlementId == purchasedId)
+                .ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, 10L));
+        });
+        await RejectAtCommitAsync(db => Parts(db).Where(a => a.CreditEntitlementId == purchasedId)
+            .ExecuteUpdateAsync(set => set.SetProperty(a => a.CreditEntitlementId, foreignLotId)));
+        await RejectAtCommitAsync(db => db.CreditEntitlements.Where(e => e.Id == includedId)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.WorkspaceId, otherWorkspaceId)));
+        await RejectAtCommitAsync(db => db.CreditLedgerEntries.Where(e => e.Id == debit.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.WorkspaceId, otherWorkspaceId)));
+        await RejectAtCommitAsync(db => db.CreditLedgerEntries.Where(e => e.Id == debit.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.Amount, -41L)));
+        await RejectAtCommitAsync(db => db.CreditLedgerEntries.Where(e => e.Id == debit.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.CreditEntitlementId, includedId)));
+        await RejectAtCommitAsync(db => Parts(db).ExecuteDeleteAsync());
+
+        // The interim -35 total is legal inside the transaction; only the final -40 is committed.
+        await using (var staged = await verify.Database.BeginTransactionAsync())
+        {
+            var lot = verify.CreditEntitlements.Where(e => e.Id == includedId);
+            await lot.ExecuteUpdateAsync(set => set.SetProperty(e => e.WorkspaceId, otherWorkspaceId));
+            await lot.ExecuteUpdateAsync(set => set.SetProperty(e => e.WorkspaceId, scenario.WorkspaceId));
+            await Parts(verify).Where(a => a.CreditEntitlementId == includedId)
+                .ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, -25L));
+            await Parts(verify).Where(a => a.CreditEntitlementId == purchasedId)
+                .ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, -15L));
+            await staged.CommitAsync();
+        }
+        Assert.Equal(-40L, await Parts(verify).SumAsync(a => a.Amount));
+        Assert.Equal(2, await Parts(verify).CountAsync());
+        var beforeRollback = await Parts(verify).AsNoTracking().OrderBy(a => a.Id)
+            .Select(a => new { a.Id, a.CreditEntitlementId, a.Amount }).ToListAsync();
+        var migrator = verify.Database.GetService<IMigrator>();
+        const string allocationTable = "20261129155309_AddCreditLedgerSplitAllocations";
+        const string integrityMigration = "20261130063500_EnforceCreditAllocationIntegrity";
+        await migrator.MigrateAsync(allocationTable);
+        var includedPart = Parts(verify).Where(a => a.CreditEntitlementId == includedId);
+        await includedPart.ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, -24L));
+        var preflight = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(integrityMigration));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, preflight.SqlState);
+        Assert.Equal("CK_CreditLedgerAllocations_Integrity", preflight.ConstraintName);
+        Assert.Equal(-24L, await includedPart.Select(a => a.Amount).SingleAsync());
+        Assert.DoesNotContain(integrityMigration, await verify.Database.GetAppliedMigrationsAsync());
+        await includedPart.ExecuteUpdateAsync(set => set.SetProperty(a => a.Amount, -25L));
+        var install = migrator.GenerateScript(allocationTable, integrityMigration, MigrationsSqlGenerationOptions.Idempotent);
+        await verify.Database.ExecuteSqlRawAsync(install);
+        await verify.Database.ExecuteSqlRawAsync(install);
+        var afterReapply = await Parts(verify).AsNoTracking().OrderBy(a => a.Id)
+            .Select(a => new { a.Id, a.CreditEntitlementId, a.Amount }).ToListAsync();
+        Assert.Equal(beforeRollback, afterReapply);
+        await RejectAtCommitAsync(db => Parts(db).ExecuteDeleteAsync());
+    }
+
+    [DisposablePostgresFact]
+    public async Task Postgres_concurrent_allocation_sets_conserve_amount_at_read_committed_and_repeatable_read()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(30, 100, migrate: true);
+        await AssertConcurrentAllocationSetsAsync(scenario, IsolationLevel.ReadCommitted, PostgresErrorCodes.CheckViolation);
+        await AssertConcurrentAllocationSetsAsync(scenario, IsolationLevel.RepeatableRead, PostgresErrorCodes.SerializationFailure);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Postgres_concurrent_allocation_and_entitlement_move_preserve_workspace_ownership()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(30, 0, migrate: true);
+        await using var verify = new TaslimDbContext(scenario.ContextOptions());
+        var otherWorkspaceId = Guid.NewGuid();
+        verify.Workspaces.Add(new Workspace
+        {
+            Id = otherWorkspaceId, Name = "Other test workspace", Slug = $"move-{otherWorkspaceId:N}",
+            Type = WorkspaceType.Personal, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        });
+        var movement = new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(), WorkspaceId = scenario.WorkspaceId, Amount = -10, Type = CreditLedgerEntryType.Debit,
+            IdempotencyKey = "allocation-workspace:debit", Reason = "Synthetic movement", CreatedAt = DateTime.UtcNow,
+        };
+        verify.CreditLedgerEntries.Add(movement);
+        await verify.SaveChangesAsync();
+
+        await using var move = new TaslimDbContext(scenario.ContextOptions());
+        await using var attach = new TaslimDbContext(scenario.ContextOptions());
+        await using var moveTransaction = await move.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        await using var attachTransaction = await attach.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        await move.CreditEntitlements.Where(e => e.Id == scenario.IncludedEntitlementId)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.WorkspaceId, otherWorkspaceId));
+        attach.CreditLedgerAllocations.Add(new CreditLedgerAllocation
+        {
+            Id = Guid.NewGuid(), CreditLedgerEntryId = movement.Id, CreditEntitlementId = scenario.IncludedEntitlementId,
+            Amount = movement.Amount,
+        });
+        var insertion = attach.SaveChangesAsync();
+        var moverPid = ((NpgsqlConnection)move.Database.GetDbConnection()).ProcessID;
+        var writerPid = ((NpgsqlConnection)attach.Database.GetDbConnection()).ProcessID;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (!await verify.Database.SqlQuery<bool>(
+            $"SELECT {moverPid} = ANY(pg_catalog.pg_blocking_pids({writerPid})) AS \"Value\"").SingleAsync(timeout.Token))
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+        await moveTransaction.CommitAsync();
+        await insertion;
+        Assert.Equal(PostgresErrorCodes.CheckViolation, await CommitSqlStateAsync(attachTransaction));
+        var lotWorkspace = await verify.CreditEntitlements.Where(e => e.Id == scenario.IncludedEntitlementId)
+            .Select(e => e.WorkspaceId).SingleAsync();
+        Assert.Equal(otherWorkspaceId, lotWorkspace);
+        Assert.False(await verify.CreditLedgerAllocations.AnyAsync(a => a.CreditLedgerEntryId == movement.Id));
+    }
+
+    private static async Task AssertConcurrentAllocationSetsAsync(
+        PostgresBillingScenario scenario, IsolationLevel isolation, string expectedRejection)
+    {
+        await using var verify = new TaslimDbContext(scenario.ContextOptions());
+        var entry = new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(), WorkspaceId = scenario.WorkspaceId, Amount = -10, Type = CreditLedgerEntryType.Debit,
+            IdempotencyKey = $"allocation-race:{isolation}", Reason = "Synthetic movement", CreatedAt = DateTime.UtcNow,
+        };
+        verify.CreditLedgerEntries.Add(entry);
+        await verify.SaveChangesAsync();
+        var entitlementIds = await verify.CreditEntitlements.Where(e => e.WorkspaceId == scenario.WorkspaceId)
+            .Select(e => e.Id).ToArrayAsync();
+        Assert.Equal(2, entitlementIds.Length);
+        var bothStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrivals = 0;
+        async Task<string?> AttemptAsync(Guid lotId)
+        {
+            await using var db = new TaslimDbContext(scenario.ContextOptions());
+            await using var transaction = await db.Database.BeginTransactionAsync(isolation);
+            db.CreditLedgerAllocations.Add(new CreditLedgerAllocation
+            {
+                Id = Guid.NewGuid(), CreditLedgerEntryId = entry.Id, CreditEntitlementId = lotId, Amount = -10,
+            });
+            await db.SaveChangesAsync();
+            if (Interlocked.Increment(ref arrivals) == 2) bothStaged.SetResult();
+            await bothStaged.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            return await CommitSqlStateAsync(transaction);
+        }
+
+        var outcomes = await Task.WhenAll(AttemptAsync(entitlementIds[0]), AttemptAsync(entitlementIds[1]));
+        Assert.Single(outcomes, result => result is null);
+        Assert.Single(outcomes, result => result == expectedRejection);
+        var only = await verify.CreditLedgerAllocations.SingleAsync(a => a.CreditLedgerEntryId == entry.Id);
+        Assert.Equal(entry.Amount, only.Amount);
+    }
+
+    private static async Task<string?> CommitSqlStateAsync(IDbContextTransaction transaction)
+    {
+        try
+        {
+            await transaction.CommitAsync();
+            return null;
+        }
+        catch (PostgresException error)
+        {
+            return error.SqlState;
+        }
     }
 
     [DisposablePostgresFact]
@@ -1144,7 +1343,7 @@ public sealed class BillingDebitLotAttributionTests
         public Guid IncludedEntitlementId { get; private set; }
         public Guid FirstUsageId { get; private set; }
 
-        public static async Task<PostgresBillingScenario> CreateAsync(long includedCredits, long purchasedCredits)
+        public static async Task<PostgresBillingScenario> CreateAsync(long includedCredits, long purchasedCredits, bool migrate = false)
         {
             var rawConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")
                 ?? throw new InvalidOperationException("The disposable PostgreSQL connection string is unavailable.");
@@ -1168,7 +1367,7 @@ public sealed class BillingDebitLotAttributionTests
                 Guid.NewGuid(), Guid.NewGuid());
             try
             {
-                await scenario.InitializeAsync(includedCredits, purchasedCredits);
+                await scenario.InitializeAsync(includedCredits, purchasedCredits, migrate);
                 return scenario;
             }
             catch
@@ -1180,7 +1379,8 @@ public sealed class BillingDebitLotAttributionTests
 
         public DbContextOptions<TaslimDbContext> ContextOptions(params IInterceptor[] interceptors)
         {
-            var builder = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnectionString);
+            var builder = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnectionString, postgres =>
+                postgres.MigrationsHistoryTable("__EFMigrationsHistory", schema));
             if (interceptors.Length > 0) builder.AddInterceptors(interceptors);
             return builder.Options;
         }
@@ -1203,10 +1403,11 @@ public sealed class BillingDebitLotAttributionTests
             return result.Entry;
         }
 
-        private async Task InitializeAsync(long includedCredits, long purchasedCredits)
+        private async Task InitializeAsync(long includedCredits, long purchasedCredits, bool migrate)
         {
             await using var db = new TaslimDbContext(ContextOptions());
-            await db.Database.EnsureCreatedAsync();
+            if (migrate) await db.Database.MigrateAsync();
+            else await db.Database.EnsureCreatedAsync();
             var now = DateTime.UtcNow;
             db.Workspaces.Add(new Workspace
             {
