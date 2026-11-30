@@ -42,7 +42,10 @@ public sealed record AcademicProjectCreateRequest(
     int? MinimumPeerReviewed,
     IReadOnlyList<string>? AllowedSourceTypes,
     bool? RequireFullText,
-    string? ProgrammeRequirements);
+    string? ProgrammeRequirements,
+    string? Deliverable = null,
+    string? PlannedMethods = null,
+    string? ResearchRationale = null);
 
 public sealed record AcademicBudgetRequestDto(
     decimal? MaxTotalUsd,
@@ -140,13 +143,20 @@ public sealed record AcademicProjectDto(
     string WritingMode = "original",
     bool CanEditSources = false,
     int MaxDiscoverySources = 120,
-    bool CanStartRevision = false);
+    bool CanStartRevision = false,
+    string Deliverable = nameof(AcademicDeliverable.EvidenceReview),
+    string? PlannedMethods = null,
+    string? ResearchRationale = null,
+    AcademicReportAssessmentDto? Assessment = null);
+
+public sealed record AcademicReportAssessmentDto(string Kind, bool IsPreliminary, int ReviewedSourceCount,
+    int ReviewedPdfSourceCount, bool HasCrossSourceComparison);
 
 public sealed record AcademicWorkflowSourceDto(
     string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
     string SourceType, string AccessLevel, string? Abstract, string? Doi, string? Isbn,
     string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote,
-    bool UserProvided = false, AcademicReviewedPdfDto? ReviewedPdf = null, bool NeedsEditorialReview = false);
+    bool UserProvided = false, AcademicReviewedPdfDto? ReviewedPdf = null, bool NeedsEditorialReview = false, bool HasAuthorByline = false);
 
 public sealed record AcademicReviewedPdfDto(string FileName, int PageNumber, string Passage);
 
@@ -172,7 +182,10 @@ public sealed record AcademicResearchPlanDto(
     int? MinimumPeerReviewed,
     IReadOnlyList<string> AllowedSourceTypes,
     bool RequireFullText,
-    string? ProgrammeRequirements);
+    string? ProgrammeRequirements,
+    string Deliverable = nameof(AcademicDeliverable.EvidenceReview),
+    string? PlannedMethods = null,
+    string? ResearchRationale = null);
 
 public sealed record AcademicSearchSpecificationDto(
     string Collection,
@@ -624,12 +637,22 @@ public sealed partial class AcademicProjectsController(
                     AcademicSources.AcademicProviderLinkPolicy.Project(source.Url),
                     review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote,
                     source.UserProvided, source.ReviewedPdf is { } pdf
-                        ? new AcademicReviewedPdfDto(pdf.FileName, pdf.PageNumber, pdf.Passage) : null, source.NeedsEditorialReview);
+                        ? new AcademicReviewedPdfDto(pdf.FileName, pdf.PageNumber, pdf.Passage) : null, source.NeedsEditorialReview, source.AuthorByline is { Count: > 0 });
             })],
             snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
             ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original",
             service.CanEditSources(snapshot, GetUserId()), snapshot.Request.MaxDiscoverySources,
-            AcademicWorkflowReport.HasVerifiedReport(snapshot) && service.ConnectedStages.Contains(AcademicStage.Plan));
+            AcademicWorkflowReport.HasVerifiedReport(snapshot) && service.ConnectedStages.Contains(AcademicStage.Plan),
+            snapshot.Request.Deliverable.ToString(), snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale,
+            Assessment(snapshot));
+    }
+
+    private static AcademicReportAssessmentDto? Assessment(AcademicWorkflowSnapshot snapshot)
+    {
+        if (snapshot.Evidence.Count == 0) return null;
+        var quality = AcademicReportQuality.Assess(snapshot);
+        return new(quality.Kind.ToString(), quality.IsPreliminary, quality.ReviewedSourceCount, quality.ReviewedPdfSourceCount,
+            quality.HasCrossSourceComparison);
     }
 
     private static AcademicResearchPlanDto ToPlan(AcademicResearchPlan plan) => new(
@@ -665,7 +688,7 @@ public sealed partial class AcademicProjectsController(
         plan.MinimumPeerReviewed,
         plan.AllowedSourceTypes,
         plan.RequireFullText,
-        plan.ProgrammeRequirements);
+        plan.ProgrammeRequirements, plan.Deliverable.ToString(), plan.PlannedMethods, plan.ResearchRationale);
 
     private static AcademicVerificationDto ToVerification(AcademicWorkflowSnapshot snapshot) => new(
         snapshot.Verification!.Passed,
@@ -747,6 +770,16 @@ public sealed partial class AcademicProjectsController(
     private Guid GetUserId() => Guid.Parse(
         User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? throw new InvalidOperationException("Authenticated user identifier is missing."));
 
+    private static bool TryReadDeliverable(string? value, out AcademicDeliverable? deliverable)
+    {
+        deliverable = null;
+        if (value is null) return true;
+        if (!Enum.TryParse<AcademicDeliverable>(value, true, out var parsed)
+            || !string.Equals(value.Trim(), Enum.GetName(parsed), StringComparison.OrdinalIgnoreCase)) return false;
+        deliverable = parsed;
+        return true;
+    }
+
     private static (AcademicProjectCreateInput? Input, string? Error) ParseCreateInput(
         AcademicProjectCreateRequest request,
         string? idempotencyKey)
@@ -761,6 +794,8 @@ public sealed partial class AcademicProjectsController(
         if (string.IsNullOrWhiteSpace(request.Discipline))
             return (null, "The discipline is required.");
 
+        if (!TryReadDeliverable(request.Deliverable, out var deliverable))
+            return (null, "Choose an evidence review or a research proposal.");
         var level = ParseEnum<AcademicResearchLevel>(request.Level, AcademicResearchLevel.Masters);
         var method = ParseEnum<AcademicMethod>(request.Method, AcademicMethod.SystematicReview);
         var methods = new List<AcademicMethod>();
@@ -820,6 +855,9 @@ public sealed partial class AcademicProjectsController(
                 .Where(h => !string.IsNullOrWhiteSpace(h))
                 .Select(h => h.Trim())
                 .ToArray(),
+            Deliverable = deliverable ?? AcademicDeliverable.EvidenceReview,
+            PlannedMethods = request.PlannedMethods,
+            ResearchRationale = request.ResearchRationale,
             WorkingTitle = request.WorkingTitle?.Trim(),
             GeographicScope = request.GeographicScope?.Trim(),
             PopulationOrContext = request.PopulationOrContext?.Trim(),

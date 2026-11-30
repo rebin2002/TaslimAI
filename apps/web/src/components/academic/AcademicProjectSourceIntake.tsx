@@ -17,9 +17,14 @@ function savedSource(project: AcademicProjectDto, candidate: AcademicCatalogCand
     (candidate.isbn && candidate.isbn === source.isbn));
 }
 
+function addsPublisherByline(saved: AcademicWorkflowSource | undefined, candidate: AcademicCatalogCandidate) {
+  return Boolean(saved && !saved.hasAuthorByline && candidate.hasAuthorByline && candidate.doi &&
+    saved.doi?.toLowerCase() === candidate.doi.toLowerCase());
+}
+
 function canUpdate(saved: AcademicWorkflowSource | undefined, candidate: AcademicCatalogCandidate) {
   if (!saved) return false;
-  return Boolean((candidate.isRetracted && !saved.isRetracted) || (candidate.needsEditorialReview && !saved.needsEditorialReview) ||
+  return Boolean(addsPublisherByline(saved, candidate) || (candidate.isRetracted && !saved.isRetracted) || (candidate.needsEditorialReview && !saved.needsEditorialReview) ||
     (saved.accessLevel.toLowerCase() === "metadataonly" && !saved.abstract?.trim() && !saved.reviewedPdf &&
       candidate.accessLevel.toLowerCase() === "abstract"));
 }
@@ -171,7 +176,8 @@ export function AcademicProjectSourceIntake({ project, busy, commit, onConflict,
               <p role="status">{t("intake.limitForAdd")}</p>
               <a className={styles.textLink} href={revising ? "#academic-reopen-sources" : "#academic-review-sources"}>{t("intake.manageSources")}</a>
             </> : error ? <p className={styles.workflowError} role="alert">{t(error)}</p>
-              : needsLookup ? <p>{t("intake.staleAdd")}</p> : upgrade ? <p>{t(source.isRetracted || source.needsEditorialReview ? "intake.updateWarning" : "intake.updateHint")}</p> : null}
+              : needsLookup ? <p>{t("intake.staleAdd")}</p> : upgrade ? <p>{t(source.isRetracted || source.needsEditorialReview ? "intake.updateWarning" :
+                addsPublisherByline(saved, source) ? "intake.updateByline" : "intake.updateHint")}</p> : null}
           </article>;
         })}
       </> : null}

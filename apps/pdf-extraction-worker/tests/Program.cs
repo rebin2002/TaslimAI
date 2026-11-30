@@ -26,6 +26,7 @@ internal static class Program
             await RunAsync("cgroup limit parser distinguishes finite from unlimited", TestCgroupLimitParsingAsync);
             await RunAsync("valid 1.33 MiB PDF extracts through a fresh parser process", () => TestValidPdfAsync(fixtureRoot, 1_394_606));
             await RunAsync("valid PDF near 25 MiB remains supported", () => TestValidPdfAsync(fixtureRoot, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024));
+            await RunAsync("positioned PDF glyphs preserve readable word boundaries on the physical page", () => TestPositionedWordsAsync(fixtureRoot));
             await RunAsync("source text resembling a page heading stays within its own page", () => TestPrintedPageLabelAsync(fixtureRoot));
             await RunAsync("long PDF text preserves its normalized prefix at the output limit", () => TestBoundedPdfAsync(fixtureRoot));
             await RunAsync("benign malformed synthetic PDF maps to generic extraction failure", () => TestMalformedPdfAsync(fixtureRoot));
@@ -123,6 +124,18 @@ internal static class Program
         var result = await supervisor.ExtractAsync(input);
         Assert(result.Status == PdfExtractionStatus.Ready && result.ExtractedText?.TrimEnd() == "[Page 1]\n [Page 2]",
             "The printed page label failed to retain the physical PDF page boundary.");
+    }
+
+    private static async Task TestPositionedWordsAsync(string fixtureRoot)
+    {
+        var path = Path.Combine(fixtureRoot, "positioned-words.pdf");
+        // TJ offsets advance the cursor between words without encoding space characters.
+        var content = "BT /F1 12 Tf 20 250 Td [(Early) -300 (consultation) -300 (informed) -300 (planning.)] TJ ET\n";
+        await SyntheticPdf.WriteContentAsync(path, 2_048, content);
+        var result = PdfParser.ExtractFile(path, 1_000);
+        Assert(result.Status == PdfExtractionStatus.Ready &&
+            result.ExtractedText?.TrimEnd() == "[Page 1]\nEarly consultation informed planning.",
+            "Word offsets must yield a readable, contiguous passage within its physical page.");
     }
 
     private static async Task TestBoundedPdfAsync(string fixtureRoot)
@@ -357,9 +370,11 @@ internal static class Program
 
     private static class SyntheticPdf
     {
-        public static async Task WriteAsync(string path, long targetSizeBytes, string marker)
+        public static Task WriteAsync(string path, long targetSizeBytes, string marker) =>
+            WriteContentAsync(path, targetSizeBytes, $"BT /F1 12 Tf 20 250 Td ({marker}) Tj ET\n");
+
+        public static async Task WriteContentAsync(string path, long targetSizeBytes, string content)
         {
-            var content = $"BT /F1 12 Tf 20 250 Td ({marker}) Tj ET\n";
             var contentLength = Encoding.ASCII.GetByteCount(content);
             var objects = new[]
             {

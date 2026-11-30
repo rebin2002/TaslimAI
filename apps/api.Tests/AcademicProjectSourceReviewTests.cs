@@ -25,7 +25,8 @@ public partial class AcademicProjectsApiTests
         const string doi = "10.1108/jwam-10-2022-0074";
         var catalog = new SingleLookupCatalog(new CatalogRecord
         {
-            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Sinniah"],
+            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Tamilarasu Sinnaiah"],
+            AuthorByline = [new("Tamilarasu Sinnaiah", "Sinnaiah", "Tamilarasu")],
             SourceType = AcademicSourceTypes.JournalArticle, AccessLevel = Taslim.Api.AcademicSources.AcademicAccessLevel.Abstract,
             PublicationYear = 2023, Abstract = "Synthetic abstract for this test.", LandingUrl = "https://doi.org/" + doi, FlaggedRetracted = flagged,
         });
@@ -74,6 +75,8 @@ public partial class AcademicProjectsApiTests
         Assert.True(source.UserProvided);
         Assert.Equal(flagged, source.IsRetracted);
         Assert.Equal(flagged, reopened.Screening.Single().Decision == AcademicScreeningDecision.Excluded);
+        Assert.Equal("Sinnaiah", Assert.Single(source.AuthorByline!).Family);
+        Assert.Equal("Tamilarasu Sinnaiah", Assert.Single(source.Authors));
         Assert.Equal(WorkflowAccessLevel.Abstract, source.AccessLevel);
         Assert.Equal("Synthetic abstract for this test.", source.AbstractText);
         Assert.Equal("https://doi.org/" + doi, source.Url);
@@ -266,6 +269,18 @@ public partial class AcademicProjectsApiTests
         var replay = await PostJsonAsync(client, path, request);
         Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
         Assert.Equal(id, (await replay.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid());
+        var proposalRequest = new { requestKey = Guid.NewGuid(), expectedRevision = state.Revision,
+            deliverable = "ResearchProposal", plannedMethods = "Interview market access teams.", researchRationale = "Investigate a local evidence gap." };
+        var proposalReply = await PostJsonAsync(client, path, proposalRequest);
+        Assert.Equal(HttpStatusCode.Created, proposalReply.StatusCode);
+        var proposalId = (await proposalReply.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid();
+        var proposalPath = $"/api/academic-projects/{proposalId}";
+        Assert.Equal(HttpStatusCode.OK, (await PostJsonAsync(client, proposalPath + "/run", new { })).StatusCode);
+        var proposal = await client.GetFromJsonAsync<JsonElement>(proposalPath);
+        Assert.Equal("ResearchProposal", proposal.GetProperty("plan").GetProperty("deliverable").GetString());
+        Assert.Equal(proposalRequest.researchRationale, proposal.GetProperty("researchRationale").GetString());
+        Assert.Equal(proposalRequest.plannedMethods, proposal.GetProperty("plannedMethods").GetString());
+        Assert.Equal(HttpStatusCode.Conflict, (await PostJsonAsync(client, path, proposalRequest with { deliverable = "EvidenceReview" })).StatusCode);
         Assert.Equal(original, AcademicWorkflowSerialization.Serialize((await store.LoadAsync(state.ProjectId, default))!));
         Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
     }

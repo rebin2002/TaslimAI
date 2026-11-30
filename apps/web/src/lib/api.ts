@@ -803,7 +803,25 @@ export type AcademicProjectStage = {
 };
 export type AcademicProjectApproval = { kind: string; checkpointRevision: number; requestedAtUtc?: string; decision?: string; notes?: string | null; decidedAtUtc?: string };
 export type AcademicSearchSpecification = { collection: string; query: string; filters: string[] };
-export type AcademicResearchPlan = {
+export type AcademicDeliverable = "EvidenceReview" | "ResearchProposal";
+export type AcademicDeliverableSettings = {
+  deliverable: AcademicDeliverable;
+  researchRationale: string;
+  plannedMethods: string;
+};
+export type AcademicReportAssessment = {
+  kind: AcademicDeliverable | "PreliminaryEvidenceBrief";
+  isPreliminary: boolean;
+  reviewedSourceCount: number;
+  reviewedPdfSourceCount: number;
+  hasCrossSourceComparison: boolean;
+};
+type AcademicSavedDeliverable = {
+  deliverable?: AcademicDeliverable | null;
+  researchRationale?: string | null;
+  plannedMethods?: string | null;
+};
+export type AcademicResearchPlan = AcademicSavedDeliverable & {
   planVersion: number;
   researchQuestion: string;
   workingTitle: string | null;
@@ -828,6 +846,7 @@ export type AcademicResearchPlan = {
   programmeRequirements: string | null;
 };
 export type AcademicCatalogCandidate = {
+  hasAuthorByline?: boolean;
   confirmationToken?: string;
   isRetracted?: boolean;
   needsEditorialReview?: boolean;
@@ -861,6 +880,7 @@ export type AcademicPdfCitation = {
   sourceType?: string;
 };
 export type AcademicWorkflowSource = {
+  hasAuthorByline?: boolean;
   userProvided?: boolean;
   reviewedPdf?: { fileName: string; pageNumber: number; passage: string } | null;
   sourceId: string;
@@ -895,7 +915,8 @@ export type AcademicWritingPreview = {
     citationIds: string[];
   }[];
 };
-export type AcademicProjectDto = {
+export type AcademicProjectDto = AcademicSavedDeliverable & {
+  assessment?: AcademicReportAssessment | null;
   canEditSources?: boolean;
   canStartRevision?: boolean;
   maxDiscoverySources?: number;
@@ -927,7 +948,7 @@ export type AcademicProjectDto = {
   plan?: AcademicResearchPlan | null;
   code: string | null;
 };
-export type AcademicProjectCreateInput = {
+export type AcademicProjectCreateInput = AcademicSavedDeliverable & {
   requestKey: string;
   researchQuestion: string;
   discipline: string;
@@ -1815,9 +1836,9 @@ export const api = {
     true,
   ),
   getAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}`),
-  startAcademicRevision: (id: string, expectedRevision: number, requestKey: string) =>
+  startAcademicRevision: (id: string, expectedRevision: number, requestKey: string, settings?: AcademicDeliverableSettings) =>
     request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/revision`,
-      generationInit({ method: "POST", body: JSON.stringify({ expectedRevision, requestKey }) }, requestKey), true),
+      generationInit({ method: "POST", body: JSON.stringify({ expectedRevision, requestKey, ...settings }) }, requestKey), true),
   lookupAcademicSource: (id: string, query: string, expectedRevision: number, signal?: AbortSignal) =>
     request<AcademicCatalogLookup>(`/api/academic-projects/${encodeURIComponent(id)}/sources/lookup`,
       { method: "POST", body: JSON.stringify({ query, expectedRevision }), signal }, true),

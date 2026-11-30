@@ -28,6 +28,9 @@ import {
   type AcademicReportSummary,
   type SavedReportOption,
 } from "@/lib/academicExportApi";
+import Link from "next/link";
+import { academicRoute } from "../academicRoutes";
+import { AcademicAssessment, deliverableLabel } from "../AcademicDeliverableFields";
 import { AcademicWritingReview } from "../AcademicWritingReview";
 import { createAcademicTranslator } from "../academicStrings";
 import { AcademicTemplateGalleryContainer } from "./AcademicTemplateGalleryContainer";
@@ -182,6 +185,7 @@ export function AcademicReportExportView({
   onExport,
 }: AcademicReportExportViewProps) {
   const copy = (key: AcademicExportCopyKey, vars?: Record<string, string | number>) => academicExportCopy(locale, key, vars);
+  const t = createAcademicTranslator(locale === "ckb" ? "ku" : locale);
   const canExport = Boolean(summary && configuration && !busy && !writingBusy);
   return (
     <section className="academic-export-panel" aria-labelledby="academic-export-title">
@@ -212,6 +216,14 @@ export function AcademicReportExportView({
         <div className="academic-export-summary">
           <h3>{copy("summaryTitle")}</h3>
           <strong>{summary.title}</strong>
+          {summary.deliverable ? <p>{t("report.deliverable")} · {deliverableLabel(summary.deliverable, t)}</p> : null}
+          {summary.assessment ? <AcademicAssessment assessment={summary.assessment} t={t} /> : null}
+          {summary.academicProjectId ? <div>
+            <p>{t("report.exportHint")}</p>
+            <Link href={`${academicRoute}?project=${encodeURIComponent(summary.academicProjectId)}#academic-workflow-heading`}>
+              {t("report.reopenProject")}
+            </Link>
+          </div> : null}
           <ul>
             <li>{copy("savedAt", { date: formatSavedDate(summary.savedAtUtc, locale) ?? summary.savedAtUtc })}</li>
             <li>{copy("sectionsCount", { count: summary.sectionCount })}</li>
@@ -227,6 +239,11 @@ export function AcademicReportExportView({
           </ul>
           {summary.metadataOnlySourceCount > 0 ? <p className="academic-export-warning">{copy("metadataWarning")}</p> : null}
 
+          {summary.sources.some(source => source.referenceText) ? <details>
+            <summary>{t("report.references")}</summary>
+            <ul>{summary.sources.filter(source => source.referenceText).map(source =>
+              <li key={source.citationId} dir="auto">{source.referenceText}</li>)}</ul>
+          </details> : null}
           {writingControls}
           <div className="academic-export-disclosure">
             <h3>{copy("disclosureHeading")}</h3>

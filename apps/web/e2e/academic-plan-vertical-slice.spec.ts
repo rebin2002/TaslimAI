@@ -19,7 +19,15 @@ function normalize(text: string) {
 }
 
 async function documentText(path: string, format: "docx" | "pdf") {
-  if (format === "pdf") return (await run("pdftotext", ["-raw", path, "-"])).stdout;
+  if (format === "pdf") {
+    const { stdout } = await run("pdftotext", ["-raw", path, "-"]);
+    return stdout.split("\f").map((page, index) => {
+      const lines = page.trimEnd().split("\n");
+      // A page footer may fall between two lines of the same paragraph.
+      if (lines.at(-1)?.trim() === String(index + 1)) lines.pop();
+      return lines.join("\n");
+    }).join("\n");
+  }
   const script = [
     "import sys, zipfile, xml.etree.ElementTree as ET",
     "with zipfile.ZipFile(sys.argv[1]) as archive:",
@@ -197,6 +205,9 @@ test("signed-in Academy research saves, revises and restores the same report wit
   expect(citation?.citationId).toBeTruthy();
   expect(citation?.fullTextAccessed).toBe(false);
   expect(saved.fullTextSourceCount).toBe(0);
+  expect(saved.assessment?.kind).toBe("PreliminaryEvidenceBrief");
+  expect(saved.assessment?.reviewedSourceCount).toBe(1);
+  expect(displayedReport).not.toMatch(/exact (?:keyword |wording|phrase)|relationship to the research question remains open/i);
 
   async function exportAccounting() {
     const jobs = await apiJson<{ totalCount: number }>(page.request, "GET",
@@ -230,11 +241,13 @@ test("signed-in Academy research saves, revises and restores the same report wit
       expect(text).toContain(normalize(quotedPassage!));
       expect(text).toContain(normalize(selectedTitle));
       expect(text).toContain(normalize(disclosure));
-      // At least one inline reference plus its matching bibliography entry.
-      const marker = `[${citation!.citationId}]`;
-      const bibliographyStart = text.lastIndexOf(marker);
-      expect(text.slice(0, bibliographyStart)).toContain(marker);
-      const bibliographyEntry = text.slice(bibliographyStart + marker.length).split(/\[S[0-9a-f]+\]/i)[0];
+      const bibliographyStart = text.lastIndexOf("References");
+      expect(bibliographyStart).toBeGreaterThan(0);
+      expect(citation!.inTextCitation).toBeTruthy();
+      expect(text.slice(0, bibliographyStart)).toContain(normalize(citation!.inTextCitation!));
+      expect(text).not.toContain(`[${citation!.citationId}]`);
+      expect(text).toContain(normalize(saved.subtitle!));
+      const bibliographyEntry = text.slice(bibliographyStart);
       expect(bibliographyEntry).toContain(normalize(selectedTitle));
       if (reviewedSource?.doi) expect(bibliographyEntry).toContain(normalize(reviewedSource.doi));
       else if (reviewedSource?.isbn) expect(bibliographyEntry).toContain(normalize(reviewedSource.isbn));
@@ -312,10 +325,15 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   const pdfTitle = "Synthetic market-access interview exercise";
   const passage = "In this synthetic example, regulatory affairs staff reviewed the launch timeline.";
   const unrelated = "This unrelated cover-page sentence was never selected as evidence.";
+  const rationale = "The proposed study will examine when regulatory advice changes a company's market-access decision.";
+  const methods = "The proposed study will use purposive sampling, semi-structured interviews and thematic analysis.";
 
   await page.goto("/create/research");
   await page.getByRole("link", { name: /academic research/i }).click();
   await page.getByLabel(/discipline/i).selectOption("business_and_management");
+  await page.getByLabel("Research deliverable", { exact: true }).selectOption("ResearchProposal");
+  await page.getByLabel("Research rationale and expected contribution", { exact: true }).fill(rationale);
+  await page.getByLabel("Planned methods", { exact: true }).fill(methods);
   await page.getByRole("checkbox", { name: "Qualitative", exact: false }).check();
   await page.getByLabel("Working title", { exact: true }).fill(workingTitle);
   await page.getByLabel(/research question/i).fill(
@@ -370,9 +388,11 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   const card = (name: string) => page.getByRole("article", { name, exact: true });
   await lookup(title, title, doi);
   const original = await lookup(doi, title, doi);
+  if (liveCatalogs) expect(original.hasAuthorByline, "Registered publisher byline for the exact DOI").toBe(true);
   const existing = firstReview.sources?.find(source => source.sourceId === original.sourceId ||
     source.doi?.toLowerCase() === doi.toLowerCase());
-  if (existing && (existing.abstract || existing.reviewedPdf || original.accessLevel !== "Abstract")) {
+  if (existing && (!original.hasAuthorByline || existing.hasAuthorByline) &&
+      (existing.abstract || existing.reviewedPdf || original.accessLevel !== "Abstract")) {
     await expect(card(original.title).getByRole("button", { name: "Already in project", exact: true })).toBeDisabled();
   } else {
     const added = post("/sources/catalog");
@@ -415,9 +435,23 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   await button("Find by title or DOI").click();
   const repeated = await lookup(managementDoi, managementTitle, managementDoi);
   expect(repeated.sourceId).toBe(target.sourceId);
+  let savedRevision = afterAdd.project.revision;
+  if (repeated.hasAuthorByline && !savedTarget(afterAdd)?.[0]?.hasAuthorByline) {
+    const pendingUpdate = post("/sources/catalog");
+    await targetCard.getByRole("button", { name: "Update source", exact: true }).click();
+    const updatedResponse = await pendingUpdate;
+    expect(updatedResponse.status()).toBe(200);
+    const updated = await updatedResponse.json() as AcademicProjectDto;
+    expect(updated.sourceCount).toBe(afterAdd.sourceCount);
+    expect(savedTarget(updated)?.[0]?.hasAuthorByline).toBe(true);
+    savedRevision = updated.project.revision;
+    await reopen();
+    await button("Find by title or DOI").click();
+    await lookup(managementDoi, managementTitle, managementDoi);
+  }
   await expect(targetCard.getByRole("button", { name: "Already in project", exact: true })).toBeDisabled();
   const reloaded = await apiJson<AcademicProjectDto>(page.request, "GET", projectPath);
-  expect(reloaded.project.revision).toBe(afterAdd.project.revision);
+  expect(reloaded.project.revision).toBe(savedRevision);
   expect(savedTarget(reloaded)?.map(source => source.sourceId)).toEqual([target.sourceId]);
   await writeFile(testInfo.outputPath("catalog-add-receipt.json"), JSON.stringify({
     catalog: liveCatalogs ? "live" : "fixture", title: target.title, doi: target.doi, projectId: id,
@@ -483,6 +517,8 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   const saved = await apiJson<AcademicReportSummary>(page.request, "GET", `/api/academic-export/jobs/${id}/report`);
   expect(saved.sources.map(s => s.citationId).sort()).toEqual(selectedIds);
   expect(saved.sources.find(s => s.citationId === pdfSource!.sourceId)?.fullTextAccessed).toBe(true);
+  expect(saved.assessment?.kind).toBe("ResearchProposal");
+  expect(saved.assessment?.reviewedSourceCount).toBe(2);
   await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
   for (const format of ["docx", "pdf"] as const) {
     const downloaded = page.waitForEvent("download");
@@ -492,9 +528,21 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
     const output = normalize(await documentText(file, format));
     expect(output).toContain(normalize(passage));
     expect(output).not.toContain(normalize(unrelated));
-    expect(output).toContain(normalize(`${pdfTitle} (PDF p. 2)`));
+    expect(output).toContain(normalize(pdfTitle));
+    expect(output).toMatch(/(?:PDFp\.|p\.)2/);
     expect(output.toLowerCase()).toContain(normalize(doi).toLowerCase());
-    for (const sourceId of selectedIds) expect(output.split(`[${sourceId}]`).length).toBeGreaterThanOrEqual(3);
+    expect(output).toContain(normalize(rationale));
+    expect(output).toContain(normalize(methods));
+    expect(output).toContain(normalize(saved.subtitle!));
+    expect(output).not.toMatch(/Findings\/Results|theexactwording|noneoftheselectedpassagesusestheexactphrase/i);
+    const bibliographyStart = output.lastIndexOf("References");
+    expect(bibliographyStart).toBeGreaterThan(0);
+    for (const source of saved.sources) {
+      expect(output).not.toContain(`[${source.citationId}]`);
+      expect(source.inTextCitation).toBeTruthy();
+      expect(output.slice(0, bibliographyStart)).toContain(normalize(source.inTextCitation!));
+      expect(output.slice(bibliographyStart)).toContain(normalize(source.title));
+    }
   }
 
   await page.goto("/create/research/academic");
