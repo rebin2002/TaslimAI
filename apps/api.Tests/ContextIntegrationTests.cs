@@ -219,6 +219,42 @@ public sealed class ContextIntegrationTests : IClassFixture<ContextRecordingFact
     }
 
     [Fact]
+    public async Task Replaying_an_attachment_list_preserves_its_original_order_after_deduplication()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Attachment Replay Order");
+        var workspaceId = auth.PersonalWorkspace.Id;
+        using var uploadA = await UploadFile(client, workspaceId, "first.txt", "First document");
+        using var uploadB = await UploadFile(client, workspaceId, "second.txt", "Second document");
+        uploadA.EnsureSuccessStatusCode();
+        uploadB.EnsureSuccessStatusCode();
+        var fileA = (await uploadA.Content.ReadFromJsonAsync<StoredFileDto>())!.Id;
+        var fileB = (await uploadB.Content.ReadFromJsonAsync<StoredFileDto>())!.Id;
+        var conversation = await CreateConversation(client, workspaceId, null);
+        var path = $"/api/conversations/{conversation.Id}/messages";
+        var requestId = Guid.NewGuid().ToString("N");
+        Task<HttpResponseMessage> Send(params Guid[] attachmentIds) =>
+            SendWithCsrf(client, HttpMethod.Post, path, new { content = "Compare these documents", requestId, attachmentIds });
+
+        using var original = await Send(fileA, fileB, fileA);
+        Assert.Equal(HttpStatusCode.OK, original.StatusCode);
+        var originalResult = await original.Content.ReadFromJsonAsync<SendMessageResponse>();
+        var recorder = factory.Services.GetRequiredService<RecordingChatCompletionService>();
+        var callsAfterOriginal = recorder.CallCount;
+
+        using var reordered = await Send(fileB, fileA);
+        Assert.Equal(HttpStatusCode.Conflict, reordered.StatusCode);
+        var error = await reordered.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("REQUEST_ID_REUSED", error.GetProperty("error").GetProperty("code").GetString());
+
+        using var same = await Send(fileA, fileA, fileB);
+        Assert.Equal(HttpStatusCode.OK, same.StatusCode);
+        var replay = await same.Content.ReadFromJsonAsync<SendMessageResponse>();
+        Assert.Equal(originalResult!.AssistantMessage.Id, replay!.AssistantMessage.Id);
+        Assert.Equal(callsAfterOriginal, recorder.CallCount);
+    }
+
+    [Fact]
     public async Task Attachment_from_another_workspace_is_rejected_before_provider_execution()
     {
         using var owner = factory.CreateClient();
