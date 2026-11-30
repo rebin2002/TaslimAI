@@ -8,6 +8,7 @@ using Taslim.Api.Documents;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
+using Taslim.Api.Movies;
 
 namespace Taslim.Api.Controllers;
 
@@ -16,7 +17,8 @@ namespace Taslim.Api.Controllers;
 public sealed class GenerationJobsController(
     IGenerationJobService jobs,
     IOptions<ImageGenerationOptions> imageOptions,
-    IOptions<DocumentGenerationOptions> documentOptions) : ControllerBase
+    IOptions<DocumentGenerationOptions> documentOptions,
+    IMovieProductionGenerationOrchestrator? movieProduction = null) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -76,7 +78,16 @@ public sealed class GenerationJobsController(
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
         try
         {
-            var job = await jobs.RetryAsync(GetUserId(), id, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);
+            var retryKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
+            var marker = source is null ? (HasMarker: false, IsApprovedMovieProduction: false)
+                : GenerationJobPublicationContract.ReadMarker(source.InputJson);
+            var job = source is not null
+                && string.Equals(source.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase)
+                && marker.HasMarker
+                    ? movieProduction is null
+                        ? await jobs.RetryAsync(GetUserId(), id, cancellationToken, retryKey, HttpContext.TraceIdentifier)
+                        : await movieProduction.RetryAsync(GetUserId(), id, retryKey ?? string.Empty, cancellationToken)
+                    : await jobs.RetryAsync(GetUserId(), id, cancellationToken, retryKey, HttpContext.TraceIdentifier);
             return job is null
                 ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
                 : Accepted(GenerationJobContractMapper.ToDto(job));
@@ -118,7 +129,17 @@ public sealed class GenerationJobsController(
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Cancel(Guid id, CancellationToken cancellationToken)
     {
-        return await jobs.CancelAsync(GetUserId(), id, cancellationToken) switch
+        var source = await jobs.GetAsync(GetUserId(), id, cancellationToken);
+        var marker = source is null ? (HasMarker: false, IsApprovedMovieProduction: false)
+            : GenerationJobPublicationContract.ReadMarker(source.InputJson);
+        var result = source is not null
+            && string.Equals(source.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase)
+            && marker.HasMarker
+            ? movieProduction is null
+                ? await jobs.CancelAsync(GetUserId(), id, cancellationToken)
+                : await movieProduction.RequestCancellationAsync(GetUserId(), id, cancellationToken)
+            : await jobs.CancelAsync(GetUserId(), id, cancellationToken);
+        return result switch
         {
             GenerationJobCancelResult.Cancelled => Ok(new { status = GenerationJobStatus.Cancelled.ToString() }),
             GenerationJobCancelResult.CancellationRequested => Accepted(new { status = GenerationJobStatus.Running.ToString(), cancellationRequested = true }),

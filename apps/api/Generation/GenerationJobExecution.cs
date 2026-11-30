@@ -170,6 +170,8 @@ public interface IGenerationJobService
 {
     Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null);
     Task<GenerationJob> CreatePendingMovieProductionAsync(Guid userId, CreateGenerationJobRequest request, string idempotencyKey, CancellationToken cancellationToken = default, string? requestId = null);
+    Task<GenerationJob> CreatePendingMovieProductionAsync(Guid userId, CreateGenerationJobRequest request, string idempotencyKey, CancellationToken cancellationToken, string? requestId, Guid? retryOfJobId) =>
+        CreatePendingMovieProductionAsync(userId, request, idempotencyKey, cancellationToken, requestId);
     Task<GenerationJob?> PublishPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<bool> AbortPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null);
@@ -1243,12 +1245,21 @@ public sealed class GenerationJobService(
                 ? GenerationJobErrorCodes.VoiceCancelled
                 : GenerationJobErrorCodes.Cancelled;
 
-    public async Task<GenerationJob> CreatePendingMovieProductionAsync(
+    public Task<GenerationJob> CreatePendingMovieProductionAsync(
         Guid userId,
         CreateGenerationJobRequest request,
         string idempotencyKey,
         CancellationToken cancellationToken = default,
-        string? requestId = null)
+        string? requestId = null) =>
+        CreatePendingMovieProductionAsync(userId, request, idempotencyKey, cancellationToken, requestId, retryOfJobId: null);
+
+    public async Task<GenerationJob> CreatePendingMovieProductionAsync(
+        Guid userId,
+        CreateGenerationJobRequest request,
+        string idempotencyKey,
+        CancellationToken cancellationToken,
+        string? requestId,
+        Guid? retryOfJobId)
     {
         var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
         if (normalizedKey is null)
@@ -1290,10 +1301,21 @@ public sealed class GenerationJobService(
 
         var normalizedJobType = GenerationJobTypes.Supported.First(type => string.Equals(type, requestedJobType, StringComparison.OrdinalIgnoreCase));
         var normalizedTitle = string.IsNullOrWhiteSpace(request.Title) ? null : request.Title.Trim();
+        GenerationJob? retryOf = null;
+        if (retryOfJobId.HasValue)
+        {
+            retryOf = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == retryOfJobId.Value, cancellationToken);
+            var retryMarker = retryOf is null ? (HasMarker: false, IsApprovedMovieProduction: false)
+                : GenerationJobPublicationContract.ReadMarker(retryOf.InputJson);
+            if (retryOf is null || retryOf.WorkspaceId != request.WorkspaceId || retryOf.JobType != normalizedJobType
+                || retryOf.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled)
+                || !retryMarker.HasMarker || !retryMarker.IsApprovedMovieProduction)
+                throw new GenerationJobValidationException("RETRY_SOURCE_NOT_FOUND", "The approved movie production retry source is not available.");
+        }
         var inputJson = GenerationJobPublicationContract.AddApprovedMovieProductionMarker(request.InputJson, normalizeMovieClipId: false);
         var fingerprintInputJson = GenerationJobPublicationContract.AddApprovedMovieProductionMarker(request.InputJson, normalizeMovieClipId: true);
         var requestFingerprint = ComputePendingMovieProductionFingerprint(
-            request, normalizedJobType, normalizedTitle, fingerprintInputJson);
+            request, normalizedJobType, normalizedTitle, fingerprintInputJson, retryOfJobId);
 
         var existing = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(
             item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey,
@@ -1339,6 +1361,8 @@ public sealed class GenerationJobService(
             IdempotencyKey = normalizedKey,
             RequestFingerprint = requestFingerprint,
             RequestId = requestId,
+            RetryOfJobId = retryOfJobId,
+            RetryCount = retryOf is null ? 0 : retryOf.RetryCount + 1,
             EstimatedProviderCostUsd = request.EstimatedProviderCostUsd,
             EstimatedProviderCostKnown = request.EstimatedProviderCostUsd.HasValue,
             CostEstimateJson = request.InternalCostEstimateJson ?? request.InternalCostEstimate?.ToJson(),
@@ -1468,7 +1492,8 @@ public sealed class GenerationJobService(
         CreateGenerationJobRequest request,
         string jobType,
         string? title,
-        string normalizedInputJson)
+        string normalizedInputJson,
+        Guid? retryOfJobId)
     {
         var baseFingerprint = ComputeRequestFingerprint(
             request.WorkspaceId,
@@ -1477,7 +1502,7 @@ public sealed class GenerationJobService(
             title,
             normalizedInputJson,
             request.EstimatedProviderCostUsd,
-            retryOfJobId: null);
+            retryOfJobId);
         var trustedEstimateJson = request.InternalCostEstimateJson ?? request.InternalCostEstimate?.ToJson();
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
         {

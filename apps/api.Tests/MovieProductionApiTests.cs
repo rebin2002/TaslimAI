@@ -349,6 +349,32 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         {
             var seedDb = seedScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var now = DateTime.UtcNow;
+            seedDb.ProviderCapabilityPricings.Add(new ProviderCapabilityPricing
+            {
+                Id = Guid.NewGuid(),
+                CapabilityKey = "movie.video",
+                ProviderKey = "fake-movie",
+                ModelKey = "synthetic-test-route",
+                SourceResolution = string.Empty,
+                TargetResolution = string.Empty,
+                QualityTier = string.Empty,
+                ProcessingPath = string.Empty,
+                SupportsUpscaling = true,
+                MaxDurationSeconds = 3_600,
+                MaxRetryAttempts = 8,
+                MaxUpscalePasses = 3,
+                BasePriceUsdPerSecondMin = 0.0001m,
+                BasePriceUsdPerSecondMax = 0.0002m,
+                UpscalePriceUsdPerSecondMin = 0.00001m,
+                UpscalePriceUsdPerSecondMax = 0.00002m,
+                Currency = "USD",
+                PricingVersion = "movie-production-api-test-v1",
+                EffectiveAtUtc = now,
+                Source = "synthetic-provider-free-test",
+                IsActive = true,
+                CreatedAt = now,
+                UpdatedAt = now,
+            });
             seedDb.StoredFiles.Add(new StoredFile
             {
                 Id = referenceFileId,
