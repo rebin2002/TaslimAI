@@ -80,7 +80,8 @@ public sealed class AcademicPlanStageHandlerTests
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("instructions embedded", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("exact edition", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("sibling edition", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(3, plan.SearchStrategy.Count);
+        Assert.Equal(6, plan.SearchStrategy.Count);
+        Assert.Contains(plan.SearchStrategy, search => search.Query == "pharmaceutical market access Kurdistan Region of Iraq");
         Assert.All(plan.SearchStrategy, search =>
         {
             Assert.True(search.Query.Length <= 500);
