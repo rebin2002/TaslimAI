@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, api, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { ApiError, api, type AcademicDeliverableSettings, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { AcademicRevisionForm, deliverableLabel } from "./AcademicDeliverableFields";
 import { AcademicProjectSourceIntake, type SourceChange } from "./AcademicProjectSourceIntake";
 import { AcademicWritingReview } from "./AcademicWritingReview";
 import { AcademicWorkflowReview, AcademicWorkflowOutputs } from "./AcademicWorkflowReview";
@@ -91,6 +92,9 @@ export function toCreateInput(brief: AcademicBrief, chapterHeadings: readonly st
   const methods = brief.methodologies.map((method) => methodologyCode[method]);
   return {
     requestKey: key,
+    deliverable: brief.deliverable,
+    researchRationale: brief.deliverable === "ResearchProposal" ? brief.researchRationale.trim() || null : null,
+    plannedMethods: brief.deliverable === "ResearchProposal" ? brief.plannedMethods.trim() || null : null,
     researchQuestion: brief.researchQuestion.trim(),
     discipline: brief.discipline,
     level: brief.level === "doctoral" ? "Doctoral" : "Masters",
@@ -131,6 +135,7 @@ export function formatPlanKeywords(plan: AcademicResearchPlan): string | null {
 
 export type AcademicWorkflowPanelProps = {
   workspaceId: string | null;
+  initialProjectId?: string;
   brief: AcademicBrief;
   chapterHeadings: readonly string[];
   language: string;
@@ -139,7 +144,7 @@ export type AcademicWorkflowPanelProps = {
   labels: AcademicLabelers;
 };
 
-export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, language, canStart, t, labels }: AcademicWorkflowPanelProps) {
+export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, chapterHeadings, language, canStart, t, labels }: AcademicWorkflowPanelProps) {
   const [projects, setProjects] = useState<AcademicProjectSummary[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [project, setProject] = useState<AcademicProjectDto | null>(null);
@@ -199,16 +204,16 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       setHasMoreProjects(saved.length === ACADEMIC_PROJECT_PAGE_SIZE);
       setNextProjectPage(2);
       setListing(false);
-      const latest = saved[0];
-      if (!latest) return;
-      selectedIdRef.current = latest.projectId;
-      setSelectedId(latest.projectId);
+      const target = initialProjectId ?? saved[0]?.projectId;
+      if (!target) return;
+      selectedIdRef.current = target;
+      setSelectedId(target);
       setProject(null);
-      const loaded = await api.getAcademicProject(latest.projectId);
-      if (isCurrentOperation() && selectedIdRef.current === latest.projectId
-        && loaded.project.projectId === latest.projectId && loaded.project.workspaceId === workspaceId) {
-        setProject(loaded);
-      }
+      const loaded = await api.getAcademicProject(target);
+      if (!isCurrentOperation() || selectedIdRef.current !== target) return;
+      if (loaded.project.projectId === target && loaded.project.workspaceId === workspaceId) {
+        remember(loaded);
+      } else setError(translateRef.current("workflow.accessChanged"));
     }).catch(() => {
       if (isCurrentOperation()) {
         setListing(false);
@@ -216,7 +221,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       }
     });
     return () => { active = false; };
-  }, [workspaceId]);
+  }, [workspaceId, initialProjectId]);
 
   async function loadMoreProjects() {
     if (!workspaceId || !hasMoreProjects || listing || busy) return;
@@ -252,7 +257,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       .sort((left, right) => right.updatedAtUtc.localeCompare(left.updatedAtUtc)));
   }
 
-  async function createAndRun(original?: AcademicProjectDto) {
+  async function createAndRun(original?: AcademicProjectDto, settings?: AcademicDeliverableSettings) {
     if (!workspaceId || busy || listing || writingBusy) return;
     if (original ? !original.canStartRevision || original.project.projectId !== selectedIdRef.current : !canStart) return;
     const operationWorkspaceGeneration = workspaceGenerationRef.current;
@@ -267,7 +272,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       workspaceIdRef.current, workspaceGenerationRef.current, intentGenerationRef.current,
     );
     const signature = original
-      ? JSON.stringify(["revision", original.project.projectId, original.project.revision])
+      ? JSON.stringify(["revision", original.project.projectId, original.project.revision, settings])
       : JSON.stringify(toCreateInput(brief, chapterHeadings, language, ""));
     if (!requestKeyRef.current || requestKeyRef.current.signature !== signature) {
       requestKeyRef.current = { signature, key: requestKey() };
@@ -277,7 +282,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
     setError("");
     try {
       const created = original
-        ? await api.startAcademicRevision(original.project.projectId, original.project.revision, operationRequestKey)
+        ? await api.startAcademicRevision(original.project.projectId, original.project.revision, operationRequestKey, settings)
         : await api.createAcademicProject(workspaceId, toCreateInput(brief, chapterHeadings, language, operationRequestKey));
       // The server accepted this logical Create. A later click is a new project,
       // while failures before this response keep the key available for a retry.
@@ -358,11 +363,13 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
     targetProjectId: string,
     operationWorkspaceId: string,
     isCurrentOperation: () => boolean,
+    keepSourceCard = false,
   ) {
     if (!isCurrentOperation()) return;
-    // Hide stale approval/resume controls before asking the server for the new head.
-    setProject(null);
-    setError(t("workflow.conflictReloading"));
+    if (!keepSourceCard) {
+      setProject(null);
+      setError(t("workflow.conflictReloading"));
+    }
     try {
       const latest = await api.getAcademicProject(targetProjectId);
       if (!isCurrentOperation()) return;
@@ -372,7 +379,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
         return;
       }
       remember(latest);
-      setError(t("workflow.conflictReloaded"));
+      if (!keepSourceCard || !latest.canEditSources) setError(t("workflow.conflictReloaded"));
     } catch {
       if (isCurrentOperation()) {
         setProject(null);
@@ -381,7 +388,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
     }
   }
 
-  const changeSources: SourceChange = async submit => {
+  const changeSources: SourceChange = async (submit, onFailure) => {
     const target = project?.project.projectId;
     if (!workspaceId || !target || busy || selectedIdRef.current !== target) return;
     const generation = ++intentGenerationRef.current;
@@ -395,12 +402,19 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       if (!current()) return;
       if (next.project.projectId === target && next.project.workspaceId === workspaceId) {
         remember(next);
-        setSourceNotice({ projectId: target, revision: next.project.revision });
+        if (!onFailure) setSourceNotice({ projectId: target, revision: next.project.revision });
+        return next;
       }
-      else setError(t("workflow.accessChanged"));
+      setError(t("workflow.accessChanged"));
     } catch (cause) {
       if (!current()) return;
-      if (cause instanceof ApiError && cause.status === 409) await refreshAfterConflict(target, workspaceId, current);
+      if (onFailure) {
+        onFailure(cause);
+        if (cause instanceof ApiError && cause.status === 409 &&
+          (cause.code === "ACADEMIC_SOURCE_REVIEW_CONFLICT" || cause.code === "ACADEMIC_SOURCE_REVIEW_UNAVAILABLE" || cause.code === "ACADEMIC_SOURCE_LIMIT")) {
+          await refreshAfterConflict(target, workspaceId, current, true);
+        }
+      } else if (cause instanceof ApiError && cause.status === 409) await refreshAfterConflict(target, workspaceId, current);
       else setError(cause instanceof ApiError && (cause.status === 400 || cause.status === 422)
         ? t("intake.addFailed") : safeAcademicError(cause, t));
     } finally {
@@ -558,15 +572,9 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                 <span className={styles.workflowState}>{displayedProject.project.state}</span>
               </div>
 
-              {displayedProject.canStartRevision ? (
-                <div>
-                  <p id="academic-revision-hint" className={styles.workflowSubtle}>{t("intake.revisionHint")}</p>
-                  <button type="button" className={styles.secondaryButton} aria-describedby="academic-revision-hint"
-                    disabled={listing || busy || writingBusy} onClick={() => void createAndRun(displayedProject)}>
-                    {t("intake.startRevision")}
-                  </button>
-                </div>
-              ) : null}
+              {displayedProject.canStartRevision ? <AcademicRevisionForm
+                key={displayedProject.project.projectId} project={displayedProject} disabled={listing || busy || writingBusy}
+                onStart={settings => void createAndRun(displayedProject, settings)} t={t} /> : null}
               {plan ? <PlanArtifact plan={plan} t={t} labels={labels} /> : (
                 <p className={styles.workflowNotice} role="status">{t("workflow.planNotPrepared")}</p>
               )}
@@ -584,7 +592,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
               </div>
 
               {displayedProject.canEditSources ? (
-                <AcademicProjectSourceIntake key={JSON.stringify([workspaceId, displayedProject.project.projectId, displayedProject.project.revision])}
+                <AcademicProjectSourceIntake key={displayedProject.project.projectId}
                   project={displayedProject} busy={busy || writingBusy} commit={changeSources} onConflict={() => loadSelected("stale")} t={t} />
               ) : null}
               {sourceNotice?.projectId === displayedProject.project.projectId && sourceNotice.revision === displayedProject.project.revision
@@ -597,12 +605,14 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
               ) : null}
               {displayedProject.pendingApproval ? (
                 <AcademicWorkflowReview
-                  key={displayedProject.pendingApproval.approvalKey}
+                  key={displayedProject.pendingApproval.kind === "SourceLibrary" ? `sources-${displayedProject.project.projectId}` : displayedProject.pendingApproval.approvalKey}
                   project={displayedProject}
                   busy={busy}
                   onApprove={approveCheckpoint}
-                  onRemove={sourceId => changeSources(() => api.reviewAcademicSources(
-                    displayedProject.project.projectId, displayedProject.project.revision, sourceId))}
+                  onRemove={async sourceId => {
+                    await changeSources(() => api.reviewAcademicSources(
+                      displayedProject.project.projectId, displayedProject.project.revision, sourceId));
+                  }}
                   t={t}
                 />
               ) : null}
@@ -631,8 +641,11 @@ function PlanArtifact({ plan, t, labels }: { plan: AcademicResearchPlan; t: Acad
   return (
     <div className={styles.workflowArtifact}>
       <h5 className={styles.workflowSubheading}>{t("workflow.planArtifact")}</h5>
+      {plan.deliverable ? <p><strong>{t("report.deliverable")}</strong> {deliverableLabel(plan.deliverable, t)}</p> : null}
       <p><strong>{t("workflow.question")}</strong> {plan.researchQuestion}</p>
       <p><strong>{t("workflow.methodAndStyle")}</strong> {methodologies || labels.methodology("narrative_review")} · {citationStyle}</p>
+      {plan.deliverable === "ResearchProposal" && plan.researchRationale ? <p><strong>{t("report.rationale")}</strong> {plan.researchRationale}</p> : null}
+      {plan.deliverable === "ResearchProposal" && plan.plannedMethods ? <p><strong>{t("report.methods")}</strong> {plan.plannedMethods}</p> : null}
       {keywords ? <p><strong>{t("summary.keywords")}</strong> {keywords}</p> : null}
       {plan.geographicScope ? <p><strong>{t("summary.scope")}</strong> {plan.geographicScope}</p> : null}
       {plan.populationOrContext ? <p><strong>{t("summary.population")}</strong> {plan.populationOrContext}</p> : null}

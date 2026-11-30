@@ -30,6 +30,7 @@ import {
 import type { BriefIssue } from "./academicBrief";
 import type { CitationStyleId } from "./academicSourceLibrary";
 import { AcademicField, fieldDescribedBy, fieldHasError, fieldHintId, useFieldId } from "./AcademicPrimitives";
+import { AcademicDeliverableFields } from "./AcademicDeliverableFields";
 import { AcademicRequirementsEditor } from "./AcademicRequirementsEditor";
 import { asKey, type AcademicLabelers, type AcademicTranslate } from "./academicStrings";
 import styles from "./AcademicResearchStudio.module.css";
@@ -79,6 +80,7 @@ export function AcademicBriefForm({ brief, issues, onChange, onRequirementsChang
 
   return (
     <form className={styles.form} onSubmit={(event) => event.preventDefault()} noValidate>
+      <AcademicDeliverableFields values={brief} onChange={onChange} t={t} />
       <AcademicField controlId={levelId} fieldName="level" label={t("field.level")} as="group" t={t}>
         <div className={styles.radioRow}>
           {(["masters", "doctoral"] as AcademicLevel[]).map((level) => (

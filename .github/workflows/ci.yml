@@ -426,7 +426,7 @@ jobs:
         run: bash scripts/autopilot-next-wave-gate.sh
 
   academy-staging:
-    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || github.head_ref == 'academy/humanize-writing' || github.head_ref == 'academy/project-source-intake') && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || github.head_ref == 'academy/humanize-writing' || github.head_ref == 'academy/project-source-intake' || github.head_ref == 'academy/catalog-add-confirmation' || github.head_ref == 'academy/report-quality') && github.event.pull_request.head.repo.full_name == github.repository }}
     concurrency:
       group: academy-staging-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -494,6 +494,7 @@ jobs:
           AcademicSourceDiscovery__Enabled: "true"
           AcademicSourceDiscovery__OpenAlexEnabled: "true"
           AcademicSourceDiscovery__OpenLibraryEnabled: "true"
+          AcademicSourceDiscovery__CrossrefEnabled: "true"
           AcademicSourceDiscovery__MaxPages: "1"
           AcademicSourceDiscovery__MaxResultsPerProvider: "10"
           AcademicSourceDiscovery__MaxPerPage: "10"

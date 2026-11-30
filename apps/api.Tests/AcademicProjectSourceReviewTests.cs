@@ -6,6 +6,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.AcademicIntegration;
 using Taslim.Api.AcademicWorkflow;
+using Taslim.Api.AcademicSources;
+using WorkflowAccessLevel = Taslim.Api.AcademicWorkflow.AcademicAccessLevel;
+using CatalogRecord = Taslim.Api.AcademicSources.AcademicSourceRecord;
 using Taslim.Api.Persistence;
 using Xunit;
 
@@ -13,6 +16,91 @@ namespace Taslim.Api.Tests.AcademicIntegration;
 
 public partial class AcademicProjectsApiTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Confirming_the_displayed_title_uses_the_lookup_record_and_upgrades_an_existing_doi(bool flagged)
+    {
+        const string title = "A strategic management process: the role of decision-making style and organisational performance";
+        const string doi = "10.1108/jwam-10-2022-0074";
+        var catalog = new SingleLookupCatalog(new CatalogRecord
+        {
+            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Tamilarasu Sinnaiah"],
+            AuthorByline = [new("Tamilarasu Sinnaiah", "Sinnaiah", "Tamilarasu")],
+            SourceType = AcademicSourceTypes.JournalArticle, AccessLevel = Taslim.Api.AcademicSources.AcademicAccessLevel.Abstract,
+            PublicationYear = 2023, Abstract = "Synthetic abstract for this test.", LandingUrl = "https://doi.org/" + doi, FlaggedRetracted = flagged,
+        });
+        using var factory = _factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddSingleton<IAcademicStageHandler, AcademicScreenStageHandler>();
+            services.AddSingleton<IAcademicSourceDiscoveryService>(catalog);
+            services.PostConfigure<AcademicSourceDiscoveryOptions>(options => options.Enabled = true);
+        }));
+        using var client = factory.CreateClient();
+        var (_, workspaceId) = await RegisterAsync(client);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var member = await db.WorkspaceMembers.SingleAsync(m => m.WorkspaceId == workspaceId);
+        var state = SourceReviewFixture(workspaceId, member.UserId);
+        var original = state.Sources[0] with
+        {
+            Title = title, IdentifierValue = doi, AccessLevel = WorkflowAccessLevel.MetadataOnly,
+            AccessNote = "Metadata only.", AbstractText = null, Url = null,
+        };
+        state.Sources = [original];
+        var store = scope.ServiceProvider.GetRequiredService<IAcademicWorkflowStateStore>();
+        Assert.True(await store.TryCreateAsync(state, default));
+
+        var path = $"/api/academic-projects/{state.ProjectId}/sources";
+        var lookup = await PostJsonAsync(client, path + "/lookup", new { query = title, expectedRevision = state.Revision });
+        Assert.True(lookup.IsSuccessStatusCode, await lookup.Content.ReadAsStringAsync());
+        var candidate = (await lookup.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("candidates")[0];
+        Assert.Equal(flagged, candidate.GetProperty("isRetracted").GetBoolean());
+        Assert.False(candidate.GetProperty("needsEditorialReview").GetBoolean());
+        var id = candidate.GetProperty("sourceId").GetString();
+        var token = candidate.GetProperty("confirmationToken").GetString();
+        Assert.NotEqual(original.SourceId, id);
+        var rejected = await PostJsonAsync(client, path + "/catalog", new { query = title, sourceId = id,
+            expectedRevision = state.Revision, confirmationToken = "invalid" });
+        Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+        Assert.Equal(state.Revision, (await store.LoadAsync(state.ProjectId, default))!.Revision);
+
+        var saved = await PostJsonAsync(client, path + "/catalog", new { query = title, sourceId = id,
+            expectedRevision = state.Revision, confirmationToken = token });
+        Assert.True(saved.IsSuccessStatusCode, await saved.Content.ReadAsStringAsync());
+        var reopened = (await store.LoadAsync(state.ProjectId, default))!;
+        var source = Assert.Single(reopened.Sources);
+        Assert.Equal(original.SourceId, source.SourceId);
+        Assert.Equal(doi, source.IdentifierValue);
+        Assert.True(source.UserProvided);
+        Assert.Equal(flagged, source.IsRetracted);
+        Assert.Equal(flagged, reopened.Screening.Single().Decision == AcademicScreeningDecision.Excluded);
+        Assert.Equal("Sinnaiah", Assert.Single(source.AuthorByline!).Family);
+        Assert.Equal("Tamilarasu Sinnaiah", Assert.Single(source.Authors));
+        Assert.Equal(WorkflowAccessLevel.Abstract, source.AccessLevel);
+        Assert.Equal("Synthetic abstract for this test.", source.AbstractText);
+        Assert.Equal("https://doi.org/" + doi, source.Url);
+        Assert.Contains("catalog abstract found", source.AccessNote);
+        Assert.DoesNotContain("Metadata only.", source.AccessNote);
+        Assert.Equal(AcademicApprovalKind.SourceLibrary, reopened.PendingApproval!.Kind);
+        Assert.Equal(1, catalog.Requests);
+    }
+
+    private sealed class SingleLookupCatalog(CatalogRecord source) : IAcademicSourceDiscoveryService
+    {
+        public int Requests { get; private set; }
+        public Task<AcademicDiscoveryBatch> DiscoverAsync(AcademicDiscoveryQuery query, CancellationToken cancellationToken = default)
+        {
+            Requests++;
+            return Task.FromResult(new AcademicDiscoveryBatch
+            {
+                Sources = Requests == 1 ? [source] : [],
+                ProviderOutcomes = [new() { ProviderKey = source.ProviderKey, Status = Requests == 1
+                    ? AcademicProviderOutcomeStatus.Ok : AcademicProviderOutcomeStatus.Failed }],
+            });
+        }
+    }
+
     [Fact]
     public async Task Source_review_reopens_evidence_replaces_full_library_and_requires_a_new_selection()
     {
@@ -128,11 +216,11 @@ public partial class AcademicProjectsApiTests
             Id = Guid.NewGuid(), WorkspaceId = workspaceId, UserId = peerId, Role = Taslim.Api.Domain.WorkspaceRole.Member, JoinedAt = DateTime.UtcNow,
         });
         var state = SourceReviewFixture(workspaceId, owner, 2);
-        var citation = state.Sources[0] with { SourceId = "S000000000001", AccessLevel = AcademicAccessLevel.Abstract };
+        var citation = state.Sources[0] with { SourceId = "S000000000001", AccessLevel = WorkflowAccessLevel.Abstract };
         state.Sources = [citation, AcademicWorkflowFixtures.Sources()[1] with
         {
             ReviewedPdf = new(Guid.NewGuid(), "private-paper.pdf", 2, "A private passage."),
-            AccessLevel = AcademicAccessLevel.FullText,
+            AccessLevel = WorkflowAccessLevel.FullText,
         }];
         state.Screening = [state.Screening[0] with { SourceId = citation.SourceId }];
         state.Evidence = [state.Evidence[0] with { SourceId = citation.SourceId, Locator = null }];
@@ -181,6 +269,18 @@ public partial class AcademicProjectsApiTests
         var replay = await PostJsonAsync(client, path, request);
         Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
         Assert.Equal(id, (await replay.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid());
+        var proposalRequest = new { requestKey = Guid.NewGuid(), expectedRevision = state.Revision,
+            deliverable = "ResearchProposal", plannedMethods = "Interview market access teams.", researchRationale = "Investigate a local evidence gap." };
+        var proposalReply = await PostJsonAsync(client, path, proposalRequest);
+        Assert.Equal(HttpStatusCode.Created, proposalReply.StatusCode);
+        var proposalId = (await proposalReply.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid();
+        var proposalPath = $"/api/academic-projects/{proposalId}";
+        Assert.Equal(HttpStatusCode.OK, (await PostJsonAsync(client, proposalPath + "/run", new { })).StatusCode);
+        var proposal = await client.GetFromJsonAsync<JsonElement>(proposalPath);
+        Assert.Equal("ResearchProposal", proposal.GetProperty("plan").GetProperty("deliverable").GetString());
+        Assert.Equal(proposalRequest.researchRationale, proposal.GetProperty("researchRationale").GetString());
+        Assert.Equal(proposalRequest.plannedMethods, proposal.GetProperty("plannedMethods").GetString());
+        Assert.Equal(HttpStatusCode.Conflict, (await PostJsonAsync(client, path, proposalRequest with { deliverable = "EvidenceReview" })).StatusCode);
         Assert.Equal(original, AcademicWorkflowSerialization.Serialize((await store.LoadAsync(state.ProjectId, default))!));
         Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
     }

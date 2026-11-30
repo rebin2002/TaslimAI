@@ -45,14 +45,20 @@ internal sealed class CatalogTransport : HttpMessageHandler
         var filters = query.GetValueOrDefault("filter").ToString().Split(',');
         const string suppliedTitle = "Industry decisions about pharmaceutical market access";
         const string suppliedDoi = "10.5555/academy-supplied-source";
-        bool suppliedRecord = string.Equals(query.GetValueOrDefault("search"), suppliedTitle, StringComparison.OrdinalIgnoreCase)
-            || filters.Any(filter => filter.StartsWith("doi:", StringComparison.OrdinalIgnoreCase)
-                && filter.EndsWith(suppliedDoi, StringComparison.OrdinalIgnoreCase));
+        const string managementTitle = "A strategic management process: the role of decision-making style and organisational performance";
+        const string managementDoi = "10.1108/jwam-10-2022-0074";
+        bool Requested(string title, string doi) =>
+            string.Equals(query.GetValueOrDefault("search"), title, StringComparison.OrdinalIgnoreCase) ||
+            filters.Any(filter => filter.StartsWith("doi:", StringComparison.OrdinalIgnoreCase)
+                && filter.EndsWith(doi, StringComparison.OrdinalIgnoreCase));
         var types = filters.Where(filter => filter.StartsWith("type:", StringComparison.Ordinal))
             .SelectMany(filter => filter[5..].Split('|')).ToHashSet(StringComparer.Ordinal);
         var json = (uri.Host, uri.AbsolutePath) switch
         {
-            ("api.openalex.org", "/works") when suppliedRecord => """
+            ("api.openalex.org", "/works") when Requested(managementTitle, managementDoi) => """
+                {"results":[{"id":"https://openalex.org/W1000000003","doi":"10.1108/jwam-10-2022-0074","title":"A strategic management process: the role of decision-making style and organisational performance","type":"article","primary_location":{"landing_page_url":"https://doi.org/10.1108/jwam-10-2022-0074"},"abstract_inverted_index":{"Synthetic":[0],"abstract":[1],"for":[2],"browser":[3],"acceptance":[4],"only.":[5]}}]}
+                """,
+            ("api.openalex.org", "/works") when Requested(suppliedTitle, suppliedDoi) => """
                 {"results":[{"id":"https://openalex.org/W1000000002","doi":"10.5555/academy-supplied-source","title":"Industry decisions about pharmaceutical market access","publication_year":2021,"type":"article","language":"en","authorships":[{"author":{"display_name":"Fixture Researcher"}}],"primary_location":{"landing_page_url":"https://doi.org/10.5555/academy-supplied-source","source":{"display_name":"Synthetic Management Journal"}},"abstract_inverted_index":{"Market":[0],"access":[1],"teams":[2],"described":[3],"how":[4],"regulatory":[5],"advice":[6],"changed":[7],"their":[8],"launch":[9],"plans.":[10]}}]}
                 """,
             ("api.openalex.org", "/works") when types.Contains("book") => """

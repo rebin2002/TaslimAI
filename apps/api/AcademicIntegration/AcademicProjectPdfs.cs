@@ -119,10 +119,13 @@ public sealed partial class AcademicProjectsController
             (!string.IsNullOrWhiteSpace(input.Doi) && (doi is null || doi.Length > 512 || !AcademicIdentifierValidator.IsValidDoi(doi))) ||
             (url is not null && (url.Length > 2000 || !ResearchCitationUrlPolicy.IsSafe(url))))
             return ApiResults.Validation(this, "Check the title, authors, year, source type, DOI and source link.");
+        var enteredNames = authors.Select(AcademicSources.AcademicByline.FromEnteredName).ToArray();
         var identity = new CatalogRecord
         {
             ProviderKey = "private-pdf", ProviderWorkId = metadata.Sha256, Title = title,
-            Authors = authors.Select(a => a.Trim()).ToArray(), PublicationYear = input.PublicationYear,
+            Authors = enteredNames.Select(name => name.Display).ToArray(),
+            AuthorByline = enteredNames.Any(name => name.Family is not null) ? enteredNames : null,
+            PublicationYear = input.PublicationYear,
             SourceType = sourceType, Doi = doi, LandingUrl = url, AccessLevel = AcademicSources.AcademicAccessLevel.Metadata,
         };
         CatalogRegistry.RegistryIndex? index;
