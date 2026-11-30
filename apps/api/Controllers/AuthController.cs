@@ -85,6 +85,13 @@ public sealed class AuthController(
             return ApiResults.Validation(this, "Please enter a valid email address.");
 
         var requestTimer = PasswordRecoveryAdmissionFilter.GetRequestTimer(HttpContext) ?? Stopwatch.StartNew();
+        var lookupFault = PasswordRecoveryAdmissionFilter.GetLookupFault(HttpContext);
+        if (lookupFault is not null)
+        {
+            LogPasswordRecoveryRequestFailure(lookupFault);
+            return await PasswordResetRequestAcceptedAsync(requestTimer, cancellationToken);
+        }
+
         if (PasswordRecoveryAdmissionFilter.IsRateLimited(HttpContext))
             return await PasswordResetRequestAcceptedAsync(requestTimer, cancellationToken);
 
@@ -112,10 +119,7 @@ public sealed class AuthController(
             // during an outage. The response is the same masked 202 as the unknown
             // path; the fault is recorded server-side as a stable classification only,
             // never an address, token or provider message.
-            logger.LogError(
-                "Password reset request queueing failed. TraceId={TraceId}; ErrorType={ErrorType}",
-                HttpContext.TraceIdentifier,
-                exception.GetType().Name);
+            LogPasswordRecoveryRequestFailure(exception);
         }
 
         return await PasswordResetRequestAcceptedAsync(requestTimer, cancellationToken);
@@ -137,6 +141,10 @@ public sealed class AuthController(
         }
         if (!ModelState.IsValid)
             return ApiResults.Validation(this, "Please provide the reset link and a new password.");
+
+        var lookupFault = PasswordRecoveryAdmissionFilter.GetLookupFault(HttpContext);
+        if (lookupFault is not null)
+            LogPasswordRecoveryRequestFailure(lookupFault);
 
         if (PasswordRecoveryAdmissionFilter.IsRateLimited(HttpContext))
             return InvalidPasswordReset();
@@ -205,6 +213,12 @@ public sealed class AuthController(
             await Task.Delay(remaining, cancellationToken);
         return Accepted(new { message = "If an account matches that email, password reset instructions will be sent." });
     }
+
+    private void LogPasswordRecoveryRequestFailure(Exception exception) =>
+        logger.LogError(
+            "Password reset request processing failed. TraceId={TraceId}; ErrorType={ErrorType}",
+            HttpContext.TraceIdentifier,
+            exception.GetType().Name);
 
     private IActionResult InvalidPasswordReset() =>
         ApiResults.Error(this, StatusCodes.Status400BadRequest, "PASSWORD_RESET_INVALID", "This reset link is invalid or expired. Request a new one.");

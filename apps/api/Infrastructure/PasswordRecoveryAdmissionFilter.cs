@@ -22,6 +22,7 @@ public sealed class PasswordRecoveryAdmissionFilter(
     IWebHostEnvironment environment) : IAsyncActionFilter
 {
     private static readonly object ResolvedUserKey = new();
+    private static readonly object LookupFaultKey = new();
     private static readonly object RateLimitedKey = new();
     private static readonly object RequestTimerKey = new();
 
@@ -50,7 +51,24 @@ public sealed class PasswordRecoveryAdmissionFilter(
         }
 
         context.HttpContext.Items[RequestTimerKey] = Stopwatch.StartNew();
-        var resolvedUser = await userManager.FindByEmailAsync(email.Trim());
+        ApplicationUser? resolvedUser;
+        try
+        {
+            resolvedUser = await userManager.FindByEmailAsync(email.Trim());
+        }
+        catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // A failed lookup follows the same anonymous-account path as a miss.
+            // The controller records only the exception type while preserving the
+            // endpoint's generic response; request cancellation still propagates.
+            context.HttpContext.Items[LookupFaultKey] = exception;
+            resolvedUser = null;
+        }
+
         if (resolvedUser is not { IsActive: true })
             resolvedUser = null;
 
@@ -64,6 +82,9 @@ public sealed class PasswordRecoveryAdmissionFilter(
 
     public static ApplicationUser? GetResolvedUser(HttpContext context) =>
         context.Items.TryGetValue(ResolvedUserKey, out var user) ? user as ApplicationUser : null;
+
+    public static Exception? GetLookupFault(HttpContext context) =>
+        context.Items.TryGetValue(LookupFaultKey, out var exception) ? exception as Exception : null;
 
     public static bool IsRateLimited(HttpContext context) =>
         context.Items.TryGetValue(RateLimitedKey, out var limited) && limited is true;

@@ -151,6 +151,52 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
     }
 
     [Fact]
+    public async Task Newer_request_during_token_generation_is_rechecked_before_fake_smtp_handoff()
+    {
+        var tokenIssuer = new BlockingTokenIssuer();
+        using var factory = new WorkerTestApiFactory(tokenIssuer);
+        var sender = new ControlledEmailSender((controlled, _, _, _) =>
+        {
+            controlled.RecordAcceptedDelivery();
+            return Task.CompletedTask;
+        });
+        var logger = new CapturingWorkerLogger();
+        var userId = await CreateUserAndQueueAsync(factory);
+        var worker = CreateWorker(factory, sender, logger);
+        var workerStarted = false;
+
+        try
+        {
+            await worker.StartAsync(CancellationToken.None);
+            workerStarted = true;
+            await tokenIssuer.GenerationStarted.Task.WaitAsync(WaitLimit);
+
+            await using (var scope = factory.Services.CreateAsyncScope())
+            {
+                var outbox = scope.ServiceProvider.GetRequiredService<PasswordResetOutboxService>();
+                Assert.True(await outbox.TryQueueAsync(userId, TimeSpan.Zero, CancellationToken.None));
+            }
+
+            tokenIssuer.ReleaseGeneration.TrySetResult(true);
+            await logger.SupersededAfterTokenGeneration.Task.WaitAsync(WaitLimit);
+            await StopWorkerAsync(worker);
+            workerStarted = false;
+
+            var current = await ReadEntryAsync(factory, userId);
+            Assert.Equal(PasswordResetDeliveryStates.Pending, current.Status);
+            Assert.Equal(0, current.AttemptCount);
+            Assert.Null(current.LeaseExpiresAt);
+            Assert.Equal(0, sender.Attempts);
+            Assert.Equal(0, sender.AcceptedDeliveries);
+        }
+        finally
+        {
+            tokenIssuer.ReleaseGeneration.TrySetResult(true);
+            if (workerStarted) await StopWorkerAsync(worker);
+        }
+    }
+
+    [Fact]
     public async Task Transient_smtp_failure_is_sanitized_and_a_due_retry_delivers_once()
     {
         using var factory = CreateFactoryWithDefaultWorkerDisabled();
@@ -554,11 +600,25 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
         }
     }
 
+    private sealed class BlockingTokenIssuer : IPasswordResetTokenIssuer
+    {
+        public TaskCompletionSource<bool> GenerationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> ReleaseGeneration { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<string> GenerateAsync(UserManager<ApplicationUser> userManager, ApplicationUser user)
+        {
+            GenerationStarted.TrySetResult(true);
+            await ReleaseGeneration.Task;
+            return "synthetic-reset-token";
+        }
+    }
+
     private sealed class CapturingWorkerLogger : ILogger<PasswordResetEmailWorker>
     {
         public ConcurrentQueue<string> Messages { get; } = new();
         public TaskCompletionSource<bool> FirstMessageLogged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<bool> SupersededBeforeTokenGeneration { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> SupersededAfterTokenGeneration { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -576,6 +636,8 @@ public sealed class PasswordResetEmailWorkerConcurrencyTests
             FirstMessageLogged.TrySetResult(true);
             if (message.Contains("superseded before token generation", StringComparison.OrdinalIgnoreCase))
                 SupersededBeforeTokenGeneration.TrySetResult(true);
+            if (message.Contains("superseded after token generation", StringComparison.OrdinalIgnoreCase))
+                SupersededAfterTokenGeneration.TrySetResult(true);
         }
     }
 }
