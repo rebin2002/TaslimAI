@@ -175,7 +175,9 @@ public sealed class MovieFinalMasteringTests
         try
         {
             connection.SearchPath = schema;
-            var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(connection.ConnectionString).Options;
+            var options = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(connection.ConnectionString, provider => provider.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+                .Options;
             await using var migration = new TaslimDbContext(options);
             await migration.Database.MigrateAsync();
             await migration.Database.MigrateAsync();
