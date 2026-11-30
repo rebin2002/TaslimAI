@@ -81,6 +81,7 @@ public static class AcademicSourceMerger
         var best = primary with
         {
             Doi = doi,
+            FlaggedRetracted = bucket.Any(record => record.FlaggedRetracted),
             Isbn13 = isbn13,
             Isbn10 = isbn10,
             ContainerTitle = FirstNonBlank(primary.ContainerTitle, record => record.ContainerTitle),

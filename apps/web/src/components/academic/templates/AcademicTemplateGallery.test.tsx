@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { bundledCatalog as catalog } from "./academicTemplateCatalog";
 import { AcademicTemplateGallery } from "./AcademicTemplateGallery";
-import { AcademicTemplateGalleryContainer } from "./AcademicTemplateGalleryContainer";
+import { AcademicTemplateGalleryContainer, catalogForSummary } from "./AcademicTemplateGalleryContainer";
 import { AcademicTemplatePreviewCard } from "./AcademicTemplatePreviewCard";
 import { getConfiguration } from "./academicTemplateCatalog";
 
@@ -60,6 +60,18 @@ describe("AcademicTemplateGallery", () => {
     expect(html).toContain("Selected");
     expect(html).toContain("academic-variant-chip");
     expect(html).toContain("Design fingerprint");
+  });
+
+  it("renders selectable designs when the authenticated catalog endpoint returns just its index", () => {
+    const { catalogVersion, definitionVersion, distinctConfigurationCount, templates,
+      documentKinds, citationStyles, languages, paperFormats } = catalog;
+    const summary = { catalogVersion, definitionVersion, distinctConfigurationCount, templates,
+      documentKinds, citationStyles, languages, paperFormats };
+    const resolved = catalogForSummary(summary);
+    expect(resolved.configurations).toBe(catalog.configurations);
+    expect(resolved.fontTokens).toBe(catalog.fontTokens);
+    expect(renderToStaticMarkup(<AcademicTemplateGallery catalog={resolved} />)).toContain("Show more designs");
+    expect(catalogForSummary({ ...summary, definitionVersion: -1 })).toBe(catalog);
   });
 
   it("container falls back to the bundled snapshot while loading without any network", () => {

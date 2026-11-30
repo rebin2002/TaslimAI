@@ -32,14 +32,21 @@ public sealed class OpenLibraryBooksAdapter(HttpClient httpClient, IOptions<Acad
         var results = new List<AcademicSourceRecord>();
         for (var page = 0; page < pages && results.Count < target; page++)
         {
-            var docs = await SearchAsync(("q", query.SearchTerm), page * perPage, Math.Min(perPage, target - results.Count), query, cancellationToken);
-            foreach (var doc in docs)
+            try
             {
-                var record = MapDocument(doc);
-                if (record is not null) results.Add(record);
-                if (results.Count >= target) break;
+                var docs = await SearchAsync(("q", query.SearchTerm), page * perPage, Math.Min(perPage, target - results.Count), query, cancellationToken);
+                foreach (var doc in docs)
+                {
+                    var record = MapDocument(doc);
+                    if (record is not null) results.Add(record);
+                    if (results.Count >= target) break;
+                }
+                if (docs.Length < perPage) break;
             }
-            if (docs.Length < perPage) break;
+            catch (Exception ex) when (results.Count > 0 && ex is AcademicSourceException or OperationCanceledException)
+            {
+                throw new AcademicPartialSearchException(results, ex);
+            }
         }
         return results;
     }
@@ -58,7 +65,7 @@ public sealed class OpenLibraryBooksAdapter(HttpClient httpClient, IOptions<Acad
             foreach (var doc in docs)
             {
                 var record = MapDocument(doc);
-                if (record is not null) results.Add(record);
+                if (record?.Isbn13 == isbn) results.Add(record);
             }
         }
         return results;
@@ -77,7 +84,7 @@ public sealed class OpenLibraryBooksAdapter(HttpClient httpClient, IOptions<Acad
         if (filters?.YearTo is { } to) pairs.Add(new("published_end", to.ToString()));
         if (filters is not null && filters.OpenAccessOnly) pairs.Add(new("ebook_access", "public"));
         var endpoint = AcademicEndpoint.Create(options.OpenLibraryBaseUrl, "search.json", pairs);
-        var response = await gateway.GetJsonAsync(endpoint, cancellationToken);
+        var response = await gateway.GetJsonAsync(endpoint, cancellationToken, allowance: filters?.Allowance);
         if (!response.Root.TryGetProperty("docs", out var docs) || docs.ValueKind != JsonValueKind.Array)
         {
             logger.LogWarning("Book catalog search returned an unusable page. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
@@ -96,9 +103,14 @@ public sealed class OpenLibraryBooksAdapter(HttpClient httpClient, IOptions<Acad
         var authors = ReadStringArray(doc, "author_name");
         var publishers = ReadStringArray(doc, "publisher");
         var archiveIds = ReadStringArray(doc, "ia");
-        var isbn = ReadIsbn(doc);
+        var editions = ReadStringArray(doc, "isbn")
+            .Select(AcademicSourceIdentity.ToIsbn13).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        // A work-level catalog row can combine many editions. The first ISBN, earliest year,
+        // median pages and access facet do not jointly identify one of those editions.
+        var multipleEditions = editions.Length > 1;
+        var isbn13 = editions.Length == 1 ? editions[0] : null;
         var ebookAccess = ReadString(doc, "ebook_access");
-        var isPubliclyReadable = string.Equals(ebookAccess, "public", StringComparison.OrdinalIgnoreCase);
+        var isPubliclyReadable = !multipleEditions && string.Equals(ebookAccess, "public", StringComparison.OrdinalIgnoreCase);
         var hasLendingCopy = archiveIds.Count > 0 || doc.TryGetProperty("lending_edition", out var lending) && lending.ValueKind == JsonValueKind.String;
 
         string? language = null;
@@ -118,14 +130,14 @@ public sealed class OpenLibraryBooksAdapter(HttpClient httpClient, IOptions<Acad
             ProviderKey = Key,
             ProviderWorkId = key,
             Title = AcademicText.Trim(title, options.MaxTitleCharacters),
-            Isbn13 = isbn.Isbn13,
-            Isbn10 = isbn.Isbn10,
+            Isbn13 = isbn13,
+            Isbn10 = AcademicSourceIdentity.ToIsbn10(isbn13),
             Authors = authors.Take(50).ToArray(),
-            Publisher = publishers.Count > 0 ? AcademicText.Trim(publishers[0], 300) : null,
-            PublicationYear = TryInt(doc, "first_publish_year"),
+            Publisher = !multipleEditions && publishers.Count > 0 ? AcademicText.Trim(publishers[0], 300) : null,
+            PublicationYear = multipleEditions ? null : TryInt(doc, "first_publish_year"),
             SourceType = AcademicSourceTypes.Book,
             Language = language,
-            PageCount = TryInt(doc, "number_of_pages_median"),
+            PageCount = multipleEditions ? null : TryInt(doc, "number_of_pages_median"),
             // A lending copy is borrowable text behind controlled digital lending, not an open
             // full-text marker; only an explicit "public" access facet advertises readable text.
             AccessLevel = isPubliclyReadable ? AcademicAccessLevel.FullTextIndicated : AcademicAccessLevel.Metadata,
@@ -133,20 +145,6 @@ public sealed class OpenLibraryBooksAdapter(HttpClient httpClient, IOptions<Acad
             LandingUrl = AcademicEndpoint.Create(options.OpenLibraryBaseUrl, key).ToString(),
             SafeMetadataJson = AcademicText.BoundedSerialize(safeMetadata),
         };
-    }
-
-    private (string? Isbn13, string? Isbn10) ReadIsbn(JsonElement doc)
-    {
-        string? isbn13 = null, isbn10 = null;
-        if (!doc.TryGetProperty("isbn", out var list) || list.ValueKind != JsonValueKind.Array) return (null, null);
-        foreach (var element in list.EnumerateArray())
-        {
-            if (element.ValueKind != JsonValueKind.String) continue;
-            var candidate = element.GetString();
-            isbn13 ??= AcademicSourceIdentity.ToIsbn13(candidate);
-            isbn10 ??= AcademicSourceIdentity.NormalizeIsbn(candidate)?.Length == 10 ? AcademicSourceIdentity.NormalizeIsbn(candidate) : AcademicSourceIdentity.ToIsbn10(candidate);
-        }
-        return (isbn13, isbn10 ?? (isbn13 is null ? null : AcademicSourceIdentity.ToIsbn10(isbn13)));
     }
 
     private static string? ReadString(JsonElement element, string property) =>

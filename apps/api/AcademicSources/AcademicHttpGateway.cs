@@ -41,7 +41,8 @@ public sealed class AcademicHttpGateway(HttpClient httpClient, AcademicSourceDis
     public async Task<AcademicJsonResponse> GetJsonAsync(
         Uri endpoint,
         CancellationToken cancellationToken,
-        IReadOnlySet<int>? passThroughStatusCodes = null)
+        IReadOnlySet<int>? passThroughStatusCodes = null,
+        AcademicSearchAllowance? allowance = null)
     {
         if (!options.Enabled)
             throw new AcademicSourceUnavailableException(new AcademicProviderErrorDetails(null, AcademicSourceFailureCategories.Configuration));
@@ -63,7 +64,18 @@ public sealed class AcademicHttpGateway(HttpClient httpClient, AcademicSourceDis
                 using var request = new HttpRequestMessage(HttpMethod.Get, current);
                 using var requestDeadline = CancellationTokenSource.CreateLinkedTokenSource(operationTimeout.Token);
                 requestDeadline.CancelAfter(TimeSpan.FromSeconds(options.RequestTimeoutSeconds));
+                if (options.RetryAfterByAuthority.TryGetValue(current.Authority, out var until) && until > DateTimeOffset.UtcNow)
+                    throw new AcademicSourceRateLimitedException(Details(429, AcademicSourceFailureCategories.RateLimited));
+                allowance?.Take();
                 response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestDeadline.Token);
+
+                var cooldown = await ProviderCooldownAsync(current, response, requestDeadline.Token);
+                if (cooldown is { } resume)
+                {
+                    options.RetryAfterByAuthority.AddOrUpdate(current.Authority, resume, (_, old) => old > resume ? old : resume);
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                        throw new AcademicSourceRateLimitedException(Details(429, AcademicSourceFailureCategories.RateLimited));
+                }
 
                 if ((int)response.StatusCode is >= 301 and <= 308)
                 {
@@ -327,6 +339,44 @@ public sealed class AcademicHttpGateway(HttpClient httpClient, AcademicSourceDis
         >= HttpStatusCode.InternalServerError => AcademicSourceFailureCategories.Transient,
         _ => AcademicSourceFailureCategories.Unknown,
     };
+
+    private async Task<DateTimeOffset?> ProviderCooldownAsync(Uri endpoint, HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var limited = response.StatusCode == HttpStatusCode.TooManyRequests;
+        var retry = response.Headers.RetryAfter;
+        var until = retry?.Date ?? (retry?.Delta is { } delay ? now + delay : (DateTimeOffset?)null);
+        if (limited && until > now.AddSeconds(options.MaxRetryDelaySeconds)) return until;
+        if (!string.Equals(endpoint.Authority, new Uri(options.OpenAlexBaseUrl).Authority, StringComparison.OrdinalIgnoreCase)) return null;
+
+        // OpenAlex reports daily budget in its response headers, including on the final successful page.
+        var exhausted = response.Headers.TryGetValues("X-RateLimit-Remaining", out var values) &&
+            decimal.TryParse(values.FirstOrDefault(), System.Globalization.NumberStyles.Number,
+                System.Globalization.CultureInfo.InvariantCulture, out var remaining) && remaining <= 0;
+        if (!exhausted && limited && response.Content.Headers.ContentType?.MediaType == "application/json")
+        {
+            // Only inspect a short error envelope; never log a response body or hold a large error payload.
+            var bytes = new byte[4097];
+            using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            var size = await stream.ReadAtLeastAsync(bytes.AsMemory(), bytes.Length, throwOnEndOfStream: false, cancellationToken);
+            if (size is > 0 and <= 4096)
+            {
+                try
+                {
+                    using var body = JsonDocument.Parse(bytes.AsMemory(0, size));
+                    exhausted = body.RootElement.ValueKind == JsonValueKind.Object &&
+                        body.RootElement.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String &&
+                        reason.GetString() == "daily_budget";
+                }
+                catch (JsonException) { }
+            }
+        }
+        if (!exhausted) return null;
+        if (response.Headers.TryGetValues("X-RateLimit-Reset", out var resets) &&
+            int.TryParse(resets.FirstOrDefault(), out var seconds) && seconds is > 0 and <= 86400)
+            return now.AddSeconds(seconds);
+        return new DateTimeOffset(now.UtcDateTime.Date.AddDays(1));
+    }
 
     private int RetryDelaySeconds(int attempt, HttpResponseMessage? response)
     {

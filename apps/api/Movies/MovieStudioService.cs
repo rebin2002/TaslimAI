@@ -1469,6 +1469,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 sceneJson,
                 shotJson,
                 WorldContextJson: await WorldContextSnapshotAsync(movie.Id, scene.Id, shot?.Id, cancellationToken))),
+            InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, null),
         };
         // The job, its cost reservation and its queue entry commit in one transaction. A
         // clip that never received a job must not survive the failure, otherwise the
@@ -1494,8 +1495,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             throw;
         }
 
-        // CreateAsync queues immediately; the worker may claim the job before this
-        // context links the clip. Do not keep a stale tracked job row in this save.
+        // CreateAsync links this validated clip before its queue transition. Detach the
+        // returned job so this context cannot overwrite a worker claim with stale state.
         db.Entry(job).State = EntityState.Detached;
         if (normalizedKey is not null && !MovieStudioClipIdempotency.JobTargetsClip(job, clip.Id))
         {
@@ -1509,8 +1510,6 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             return replay;
         }
 
-        clip.GenerationJobId = job.Id;
-        await db.SaveChangesAsync(cancellationToken);
         return new MovieStudioGenerationResponse(await GetAsync(userId, movie.Id, cancellationToken) ?? throw new InvalidOperationException("Movie project disappeared."), GenerationJobContractMapper.ToMovieDto(job), clip.Id);
     }
 
@@ -1602,12 +1601,12 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     /// </summary>
     private async Task<bool> TryDiscardSpeculativeClipAsync(MovieClip clip)
     {
-        if (clip.GenerationJobId is not null) return false;
-        db.MovieClips.Remove(clip);
         try
         {
-            await db.SaveChangesAsync(CancellationToken.None);
-            return true;
+            var removed = await db.MovieClips.Where(item => item.Id == clip.Id && item.GenerationJobId == null)
+                .ExecuteDeleteAsync(CancellationToken.None);
+            db.Entry(clip).State = EntityState.Detached;
+            return removed == 1;
         }
         catch (DbUpdateException)
         {
