@@ -100,7 +100,7 @@ write_public_asset() {
 # Existing root-chain cases retain coverage for terminal-block parsing.
 if [[ "$path" == '/' ]]; then
     case "$mode" in
-        happy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-not-cacheable|public-asset-private|probe-no-private|probe-no-nostore|probe-cc-absent|probe-smaxage|probe-public|probe-positive-maxage|probe-unparseable-maxage|probe-robots-missing|probe-404|probe-unreachable|probe-compliant-mixedcase)
+        happy|anonymous-configured-404|anonymous-configured-missing-policy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-not-cacheable|public-asset-private|probe-no-private|probe-no-nostore|probe-cc-absent|probe-smaxage|probe-public|probe-positive-maxage|probe-unparseable-maxage|probe-robots-missing|probe-404|probe-unreachable|probe-compliant-mixedcase)
             write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers"
             ;;
         compatible-smaxage)
@@ -152,6 +152,24 @@ if [[ "$path" == '/' ]]; then
         *) echo "unknown SMOKE_MODE: $mode" >&2; exit 2 ;;
     esac
     printf '<!doctype html><html><head><title>Taslim.ai</title></head><body><script src="/_next/static/chunks/smoke.js"></script>Taslim</body></html>\n' > "$body"
+    printf '%s' "$status"
+    exit 0
+fi
+
+if [[ ( "$path" == /projects || "$path" == /account/billing ) && -z "$cookie" ]]; then
+    if [[ "$follow" == 1 ]]; then
+        echo 'The anonymous configured route must be checked before following a redirect.' >&2
+        exit 1
+    fi
+    status='307'
+    [[ "$path" == /account/billing ]] && status='200'
+    [[ "$mode" == anonymous-configured-404 ]] && status='404'
+    if [[ "$mode" == anonymous-configured-missing-policy ]]; then
+        write_private_block "$status" 'text/html' '' missing > "$headers"
+    else
+        write_private_block "$status" 'text/html' > "$headers"
+    fi
+    printf '<html>synthetic</html>\n' > "$body"
     printf '%s' "$status"
     exit 0
 fi
@@ -336,6 +354,10 @@ expect_rejected() {
     }
 }
 
+expect_rejected 'anonymous-configured-404' \
+    'anonymous-configured-route (/projects): terminal HTTP status is 404, expected a document or redirect'
+expect_rejected 'anonymous-configured-missing-policy' \
+    'anonymous-configured-route (/projects): Cache-Control is missing required directive(s)'
 expect_rejected 'redirect-headers' \
     'web root: terminal response is missing X-Content-Type-Options: nosniff'
 expect_rejected 'redirect-headerless-terminal' \
@@ -440,6 +462,11 @@ grep -F 'http://127.0.0.1:3000/account/billing' "$override_log" >/dev/null || {
     cat "$override_log" >&2
     exit 1
 }
+
+if ! grep -F 'http://127.0.0.1:3000/account/billing' "$override_log" | grep -Fv 'Cookie:' | grep -Fv -- '--location' > /dev/null; then
+    echo 'The configured route was not checked anonymously without following redirects.' >&2
+    exit 1
+fi
 
 # A relative strict probe path is a configuration error and must fail before
 # any container or HTTP command can run.

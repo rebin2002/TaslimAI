@@ -137,7 +137,10 @@ for position, line in enumerate(blocks[-1]):
 
 if terminal_status != int(observed_status):
     raise SystemExit(f"{label}: curl observed status {observed_status}, but terminal header block says {terminal_status}")
-if terminal_status != int(expected_status):
+if expected_status == "2xx/3xx":
+    if not 200 <= terminal_status < 400:
+        raise SystemExit(f"{label}: terminal HTTP status is {terminal_status}, expected a document or redirect")
+elif terminal_status != int(expected_status):
     raise SystemExit(f"{label}: terminal HTTP status is {terminal_status}, expected {expected_status}")
 
 if expect_html == "1":
@@ -325,6 +328,9 @@ PY
     private_conversation="/chat/550e8400-e29b-41d4-a716-446655440000"
     check_response anonymous-private-redirect "$private_conversation" 307 "" 0 0 "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$private_conversation")"
     check_response authenticated-private-200 "$fence_probe_path" 200 "$smoke_cookie" 0 0 "" 1 private
+    # The anonymous response from this same route must carry the fence itself.
+    # A redirect target's headers cannot satisfy the configured route's policy.
+    check_response anonymous-configured-route "$fence_probe_path" "2xx/3xx"
     check_response unknown-route-404 "/__web_container_smoke_private_cache_not_found__" 404
     check_response private-rsc-200 "/projects.rsc" 200 "$smoke_cookie"
 
