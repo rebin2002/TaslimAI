@@ -533,7 +533,7 @@ builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new Movie
     services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
     services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
 builder.Services.AddScoped<FileValidationService>();
-builder.Services.AddSingleton<IFileContentExtractor, FileContentExtractor>();
+builder.Services.AddPdfExtractionWorker(builder.Configuration);
 builder.Services.AddScoped<FileProcessingService>();
 builder.Services.AddSingleton<IFileStorageService>(services =>
 {
