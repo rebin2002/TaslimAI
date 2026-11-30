@@ -52,6 +52,28 @@ public sealed class ChatRequestIdentityTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task A_send_and_a_regeneration_have_distinct_request_identities()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Regeneration Request Identity");
+        var conversation = await CreateConversation(client, auth.PersonalWorkspace.Id);
+        using var initial = await SendMessage(client, conversation.Id, "Summarize this", Guid.NewGuid().ToString("N"));
+        initial.EnsureSuccessStatusCode();
+        var turn = (await initial.Content.ReadFromJsonAsync<SendMessageResponse>())!;
+        var requestId = Guid.NewGuid().ToString("N");
+        var path = $"/api/conversations/{conversation.Id}/messages";
+        using var regenerate = await SendWithCsrf(client, HttpMethod.Post, $"{path}/{turn.AssistantMessage.Id}/regenerate", new { requestId });
+        Assert.Contains("event: message.completed", await regenerate.Content.ReadAsStringAsync());
+        var messages = (await client.GetFromJsonAsync<List<ChatMessageDto>>(path))!;
+        var regenerated = messages.Single(message => message.Sequence == 3);
+
+        using var reused = await SendMessage(client, conversation.Id, regenerated.Content, requestId);
+        Assert.Equal(HttpStatusCode.Conflict, reused.StatusCode);
+        var error = await reused.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("REQUEST_ID_REUSED", error.GetProperty("error").GetProperty("code").GetString());
+    }
+
+    [Fact]
     public async Task Failed_request_id_cannot_retry_with_different_attachments()
     {
         using var client = factory.CreateClient();

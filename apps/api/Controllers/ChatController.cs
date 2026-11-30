@@ -695,6 +695,8 @@ public sealed class ChatController(
 
     private async Task<IActionResult?> CheckRetryIdentityAsync(ChatMessage original, string content, IReadOnlyCollection<Guid>? requestedIds, CancellationToken cancellationToken)
     {
+        if (original.Role != ChatMessageRole.User)
+            return ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That request identifier belongs to a different operation.");
         if (!string.Equals(original.Content, content, StringComparison.Ordinal))
             return ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That message request cannot be reused with different content.");
 
