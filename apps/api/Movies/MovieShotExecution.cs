@@ -222,24 +222,8 @@ public sealed class MovieShotExecutionService(
                 UpscalingRequested: false,
                 TakeNumber: index,
                 TakeCount: takeCount);
-            var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
-            {
-                WorkspaceId = movie.WorkspaceId,
-                ProjectId = movie.ProjectId,
-                JobType = GenerationJobTypes.MovieClipGenerate,
-                Title = string.IsNullOrWhiteSpace(request.Title) ? $"{movie.Title} — Take {index}" : request.Title.Trim(),
-                EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
-                InternalCostEstimate = estimate.ToGenerationCostEstimate(),
-                InternalCostEstimateJson = estimate.ToJson(),
-                InputJson = JsonSerializer.Serialize(input),
-            }, cancellationToken, candidateKeys[index - 1]);
-
-            // The worker may claim immediately after CreateAsync. Detaching prevents
-            // a stale tracked job from overwriting its concurrency state when the
-            // clip and take links are persisted.
-            db.Entry(job).State = EntityState.Detached;
-            clip.GenerationJobId = job.Id;
-            var versionNumber = (await db.MovieTakes.Where(item => item.MovieShotId == shot.Id).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
+            var versionNumber = (await db.MovieTakes.Where(item => item.MovieShotId == shot.Id)
+                .MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
             var take = new MovieTake
             {
                 Id = Guid.NewGuid(),
@@ -250,7 +234,6 @@ public sealed class MovieShotExecutionService(
                 QualityLevel = qualityLevel,
                 AutoDirectorEnabled = movie.AutoDirectorEnabled,
                 MovieClipId = clip.Id,
-                GenerationJobId = job.Id,
                 MetadataJson = JsonSerializer.Serialize(new
                 {
                     schemaVersion = 1,
@@ -266,9 +249,40 @@ public sealed class MovieShotExecutionService(
                 CreatedAt = now,
                 UpdatedAt = now,
             };
-            db.MovieTakes.Add(take);
+
+            GenerationJob job;
+            try
+            {
+                job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
+                {
+                    WorkspaceId = movie.WorkspaceId,
+                    ProjectId = movie.ProjectId,
+                    JobType = GenerationJobTypes.MovieClipGenerate,
+                    Title = string.IsNullOrWhiteSpace(request.Title) ? $"{movie.Title} — Take {index}" : request.Title.Trim(),
+                    EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
+                    InternalCostEstimate = estimate.ToGenerationCostEstimate(),
+                    InternalCostEstimateJson = estimate.ToJson(),
+                    InputJson = JsonSerializer.Serialize(input),
+                    InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, take),
+                }, cancellationToken, candidateKeys[index - 1]);
+            }
+            catch
+            {
+                try
+                {
+                    await db.MovieClips.Where(item => item.Id == clip.Id && item.GenerationJobId == null)
+                        .ExecuteDeleteAsync(CancellationToken.None);
+                }
+                catch (DbUpdateException) { }
+                db.Entry(clip).State = EntityState.Detached;
+                throw;
+            }
+
+            // CreateAsync persisted the clip and take links before enqueue. Detaching
+            // prevents a stale tracked job from overwriting a worker claim.
+            db.Entry(job).State = EntityState.Detached;
+            take.GenerationJobId = job.Id;
             candidates.Add(take);
-            await db.SaveChangesAsync(cancellationToken);
             // Attach only after persistence; otherwise EF treats the detached
             // job returned by the shared job service as a new graph node.
             take.GenerationJob = job;
