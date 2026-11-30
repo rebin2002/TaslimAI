@@ -92,6 +92,11 @@ type RequestRow = {
   bodyReadStatus?: "pending" | "read" | "timeout" | "error";
   bodyCaptureSource?: "response-body-api" | "route-fetch" | "test-fixture";
   bodyReadError?: string;
+  browserResponseBodyReadStatus?: "pending" | "read" | "timeout" | "error";
+  browserResponseBodyReadError?: string;
+  browserResponseBodyBytes?: number;
+  browserResponseBodyText?: string;
+  browserResponseBodyCapture?: Promise<void>;
   failure?: string;
   noResponseProof?: "route-aborted-before-upstream";
   requestCompletion?: Promise<void>;
@@ -228,6 +233,62 @@ function beginResponseBodyCapture(row: RequestRow) {
   );
 }
 
+function beginBrowserResponseBodyCapture(row: RequestRow, response: import("@playwright/test").Response) {
+  if (row.browserResponseBodyCapture || row.browserResponseBodyReadStatus !== undefined) return;
+  row.browserResponseBodyReadStatus = "pending";
+  row.browserResponseBodyComplete = false;
+  const contentLength = Number(response.headers()["content-length"]);
+  if (Number.isFinite(contentLength) && contentLength > maxCapturedResponseBodyBytes) {
+    row.browserResponseBodyReadStatus = "error";
+    row.browserResponseBodyReadError = `browser response body content-length ${contentLength} exceeds ${maxCapturedResponseBodyBytes} byte capture limit`;
+    return;
+  }
+
+  let bodyPromise: Promise<Buffer>;
+  try {
+    bodyPromise = response.body();
+  } catch (error) {
+    row.browserResponseBodyReadStatus = "error";
+    row.browserResponseBodyReadError = `browser response.body start: ${(error instanceof Error ? error.message : String(error)).slice(0, 180)}`;
+    return;
+  }
+
+  const timer: { handle?: ReturnType<typeof setTimeout> } = {};
+  const bodyResult = bodyPromise.then(
+    bytes => ({ kind: "body" as const, bytes }),
+    error => ({ kind: "error" as const, error }),
+  );
+  row.browserResponseBodyCapture = Promise.race([
+    bodyResult,
+    new Promise<{ kind: "timeout" }>(resolve => {
+      timer.handle = setTimeout(() => resolve({ kind: "timeout" }), responseBodyReadTimeoutMs);
+    }),
+  ]).then(result => {
+    if (timer.handle) clearTimeout(timer.handle);
+    if (result.kind === "timeout") {
+      row.browserResponseBodyReadStatus = "timeout";
+      row.browserResponseBodyReadError = `browser response.body exceeded ${responseBodyReadTimeoutMs}ms`;
+      row.browserResponseBodyComplete = false;
+    } else if (result.kind === "error") {
+      const detail = result.error instanceof Error ? result.error.message : String(result.error);
+      row.browserResponseBodyReadStatus = "error";
+      row.browserResponseBodyReadError = `browser response.body: ${detail}`.slice(0, 180);
+      row.browserResponseBodyComplete = false;
+    } else if (result.bytes.byteLength > maxCapturedResponseBodyBytes) {
+      row.browserResponseBodyBytes = result.bytes.byteLength;
+      row.browserResponseBodyReadStatus = "error";
+      row.browserResponseBodyReadError = `browser response body ${result.bytes.byteLength} bytes exceeds ${maxCapturedResponseBodyBytes} byte capture limit`;
+      row.browserResponseBodyComplete = false;
+    } else {
+      row.browserResponseBodyReadStatus = "read";
+      row.browserResponseBodyReadError = undefined;
+      row.browserResponseBodyBytes = result.bytes.byteLength;
+      row.browserResponseBodyText = result.bytes.toString("utf8");
+      row.browserResponseBodyComplete = true;
+    }
+  });
+}
+
 function settleResponseBodyCapture(row: RequestRow, status: "read" | "timeout" | "error", body: string, error?: string, bodyBytes?: number) {
   if (row.bodyReadStatus !== undefined && row.bodyReadStatus !== "pending") return;
   if (row.completeBodyRead) {
@@ -284,6 +345,7 @@ async function collectResponseBodies(rows: RequestRow[]) {
     if (!row.body) {
       settleResponseBodyCapture(row, "error", "<unreadable-response-body>", "no response body or request-failure event was captured");
     }
+    if (row.browserResponseBodyCapture) await row.browserResponseBodyCapture;
     return { row, body: await row.body! };
   }));
 }
@@ -371,7 +433,13 @@ function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => Acco
     row.responseUrl = response.url();
     row.responseTime = performance.now();
     row.contentType = response.headers()["content-type"];
-    if (isResponseBodyCandidate(row)) beginResponseBodyCapture(row);
+    if (isResponseBodyCandidate(row)) {
+      if (row.bodyCaptureSource === "route-fetch" || row.bodyCaptureSource === "test-fixture") {
+        beginBrowserResponseBodyCapture(row, response);
+      } else {
+        beginResponseBodyCapture(row);
+      }
+    }
   };
   page.on("response", response => captureResponse(response.request(), response));
   page.on("requestfinished", async request => {
@@ -386,6 +454,7 @@ function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => Acco
     }
     if (response) {
       captureResponse(request, response);
+      if (row.browserResponseBodyCapture) await row.browserResponseBodyCapture;
       if (isResponseBodyCandidate(row) && row.bodyReadStatus === "pending") {
         const contentLength = Number(response.headers()["content-length"]);
         if (Number.isFinite(contentLength) && contentLength > maxCapturedResponseBodyBytes) {
@@ -419,7 +488,13 @@ function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => Acco
           }
         }
       }
-      if (isResponseBodyCandidate(row) && row.bodyReadStatus === "read") row.browserResponseBodyComplete = true;
+      if (isResponseBodyCandidate(row)) {
+        if (row.bodyCaptureSource === "route-fetch" || row.bodyCaptureSource === "test-fixture") {
+          row.browserResponseBodyComplete = row.browserResponseBodyReadStatus === "read";
+        } else if (row.bodyReadStatus === "read") {
+          row.browserResponseBodyComplete = true;
+        }
+      }
     } else if (isResponseBodyCandidate(row)) {
       settleResponseBodyCapture(row, "error", "<unreadable-response-body>", "requestfinished event had no readable response");
     }
@@ -428,7 +503,9 @@ function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => Acco
   page.on("requestfailed", request => {
     const row = findObservedRequest(monitor, request);
     if (!row) return;
-    row.browserResponseBodyComplete = false;
+    const browserBodyWasFullyRead = row.browserResponseBodyReadStatus === "read"
+      || (row.bodyCaptureSource === "response-body-api" && row.bodyReadStatus === "read");
+    row.browserResponseBodyComplete = browserBodyWasFullyRead;
     row.failure = request.failure()?.errorText ?? "request failed";
     row.settledAt = performance.now();
     if (isResponseBodyCandidate(row)) {
@@ -1089,7 +1166,7 @@ for (const studio of studios) {
         : [];
       const capturedResponseBodies = await collectResponseBodies(afterRevokeResponseRows);
       const privateResponseBodies = capturedResponseBodies.flatMap(({ row, body }) => {
-        const markers = privateMarkers.filter(marker => body.includes(marker));
+        const markers = privateMarkers.filter(marker => body.includes(marker) || (row.browserResponseBodyText?.includes(marker) ?? false));
         return markers.length > 0 ? [{ path: row.path, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), markers }] : [];
       });
       const responseBodyCaptureAudit = capturedResponseBodies.map(({ row, body }) => ({
@@ -1105,15 +1182,19 @@ for (const studio of studios) {
         bodyReadStatus: row.bodyReadStatus,
         bodyCaptureSource: row.bodyCaptureSource,
         bodyBytes: row.bodyBytes,
-        privateMarker: row.bodyReadStatus === "read" ? privateMarkers.some(marker => body.includes(marker)) : null,
+        browserResponseBodyReadStatus: row.browserResponseBodyReadStatus,
+        browserResponseBodyReadError: row.browserResponseBodyReadError,
+        browserResponseBodyBytes: row.browserResponseBodyBytes,
+        browserResponseBodyComplete: row.browserResponseBodyComplete,
+        privateMarker: row.bodyReadStatus === "read" ? privateMarkers.some(marker => body.includes(marker) || (row.browserResponseBodyText?.includes(marker) ?? false)) : null,
         networkFailure: row.failure,
       }));
       const responseBodyReadFailures = capturedResponseBodies
-        .filter(({ row }) => row.bodyReadStatus !== "read")
-        .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), contentType: row.contentType, bodyReadStatus: row.bodyReadStatus, bodyCaptureSource: row.bodyCaptureSource, bodyBytes: row.bodyBytes, error: row.bodyReadError, failure: row.failure }));
+        .filter(({ row }) => row.bodyReadStatus !== "read" || ((row.bodyCaptureSource === "route-fetch" || row.bodyCaptureSource === "test-fixture") && row.browserResponseBodyReadStatus !== "read"))
+        .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), contentType: row.contentType, bodyReadStatus: row.bodyReadStatus, bodyCaptureSource: row.bodyCaptureSource, bodyBytes: row.bodyBytes, browserResponseBodyReadStatus: row.browserResponseBodyReadStatus, browserResponseBodyReadError: row.browserResponseBodyReadError, browserResponseBodyBytes: row.browserResponseBodyBytes, error: row.bodyReadError, failure: row.failure }));
       const incompleteResponseCaptures = capturedResponseBodies
         .filter(({ row }) => responseCaptureOutcome(row) === "incomplete")
-        .map(({ row }) => ({ path: row.path, requestUrl: row.url, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, error: row.bodyReadError, failure: row.failure }));
+        .map(({ row }) => ({ path: row.path, requestUrl: row.url, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, browserResponseBodyReadStatus: row.browserResponseBodyReadStatus, browserResponseBodyReadError: row.browserResponseBodyReadError, browserResponseBodyBytes: row.browserResponseBodyBytes, browserResponseBodyComplete: row.browserResponseBodyComplete, error: row.bodyReadError, failure: row.failure }));
       const browserCancelledWithoutResponse = capturedResponseBodies
         .filter(({ row }) => responseCaptureOutcome(row) === "browser-cancelled-no-response")
         .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseSource: row.responseSource, failure: row.failure, noResponseReceived: row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined }));
@@ -1553,7 +1634,7 @@ for (const studio of studios) {
       ));
       const capturedResponseBodies = await collectResponseBodies(afterLogoutResponseRows);
       const privateResponseLeaks = capturedResponseBodies.flatMap(({ row, body }) => {
-        const markers = aMarkers.filter(marker => body.includes(marker));
+        const markers = aMarkers.filter(marker => body.includes(marker) || (row.browserResponseBodyText?.includes(marker) ?? false));
         return markers.length > 0 ? [{ path: row.path, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), responseTime: row.responseTime, settledAt: row.settledAt, markers }] : [];
       });
       const responseBodyCaptureAudit = capturedResponseBodies.map(({ row, body }) => ({
@@ -1571,15 +1652,19 @@ for (const studio of studios) {
         bodyCaptureSource: row.bodyCaptureSource,
         bodyBytes: row.bodyBytes,
         accountAtRequest: row.accountAtRequest,
-        privateAMarker: row.bodyReadStatus === "read" ? aMarkers.some(marker => body.includes(marker)) : null,
+        browserResponseBodyReadStatus: row.browserResponseBodyReadStatus,
+        browserResponseBodyReadError: row.browserResponseBodyReadError,
+        browserResponseBodyBytes: row.browserResponseBodyBytes,
+        browserResponseBodyComplete: row.browserResponseBodyComplete,
+        privateAMarker: row.bodyReadStatus === "read" ? aMarkers.some(marker => body.includes(marker) || (row.browserResponseBodyText?.includes(marker) ?? false)) : null,
         networkFailure: row.failure,
       }));
       const privateResponseBodyReadFailures = capturedResponseBodies
-        .filter(({ row }) => row.bodyReadStatus !== "read")
-        .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), responseTime: row.responseTime, settledAt: row.settledAt, contentType: row.contentType, bodyBytes: row.bodyBytes, bodyReadStatus: row.bodyReadStatus, bodyCaptureSource: row.bodyCaptureSource, error: row.bodyReadError, failure: row.failure }));
+        .filter(({ row }) => row.bodyReadStatus !== "read" || ((row.bodyCaptureSource === "route-fetch" || row.bodyCaptureSource === "test-fixture") && row.browserResponseBodyReadStatus !== "read"))
+        .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), responseTime: row.responseTime, settledAt: row.settledAt, contentType: row.contentType, bodyBytes: row.bodyBytes, bodyReadStatus: row.bodyReadStatus, bodyCaptureSource: row.bodyCaptureSource, browserResponseBodyReadStatus: row.browserResponseBodyReadStatus, browserResponseBodyReadError: row.browserResponseBodyReadError, browserResponseBodyBytes: row.browserResponseBodyBytes, error: row.bodyReadError, failure: row.failure }));
       const incompleteResponseCaptures = capturedResponseBodies
         .filter(({ row }) => responseCaptureOutcome(row) === "incomplete")
-        .map(({ row }) => ({ path: row.path, requestUrl: row.url, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, error: row.bodyReadError, failure: row.failure }));
+        .map(({ row }) => ({ path: row.path, requestUrl: row.url, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, browserResponseBodyReadStatus: row.browserResponseBodyReadStatus, browserResponseBodyReadError: row.browserResponseBodyReadError, browserResponseBodyBytes: row.browserResponseBodyBytes, browserResponseBodyComplete: row.browserResponseBodyComplete, error: row.bodyReadError, failure: row.failure }));
       const browserCancelledWithoutResponse = capturedResponseBodies
         .filter(({ row }) => responseCaptureOutcome(row) === "browser-cancelled-no-response")
         .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseSource: row.responseSource, noResponseProof: row.noResponseProof ?? null, failure: row.failure, noResponseReceived: row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined }));
@@ -1631,6 +1716,7 @@ for (const studio of studios) {
         malformedBrowserCancellations,
         responseBodyCandidateCount: capturedResponseBodies.length,
         readableResponseBodyCount: capturedResponseBodies.filter(({ row }) => row.bodyReadStatus === "read").length,
+        browserReadableResponseBodyCount: capturedResponseBodies.filter(({ row }) => row.browserResponseBodyReadStatus === "read" || (row.bodyCaptureSource === "response-body-api" && row.bodyReadStatus === "read")).length,
         exactChargeableChatPaths: chargeableChatPostPaths,
         chargeableChatOrProviderPostsAfterLogout: chargeablePostsAfterLogout,
         allChargeableChatOrProviderPosts: monitor.generationPosts,
@@ -1709,7 +1795,7 @@ for (const studio of studios) {
       const postSignalTargetPrefetches = afterSignalRequestRows.filter(row => row.path === studio.path && row.rsc && row.prefetch);
       const capturedResponseBodies = await collectResponseBodies(afterSignalResponseRows);
       const privateResponseBodies = capturedResponseBodies.flatMap(({ row, body }) => {
-        const markers = privateMarkers.filter(marker => body.includes(marker));
+        const markers = privateMarkers.filter(marker => body.includes(marker) || (row.browserResponseBodyText?.includes(marker) ?? false));
         return markers.length > 0 ? [{ path: row.path, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), markers }] : [];
       });
       const responseBodyCaptureAudit = capturedResponseBodies.map(({ row, body }) => ({
@@ -1725,11 +1811,15 @@ for (const studio of studios) {
         bodyReadStatus: row.bodyReadStatus,
         bodyCaptureSource: row.bodyCaptureSource,
         bodyBytes: row.bodyBytes,
-        privateMarker: row.bodyReadStatus === "read" ? privateMarkers.some(marker => body.includes(marker)) : null,
+        browserResponseBodyReadStatus: row.browserResponseBodyReadStatus,
+        browserResponseBodyReadError: row.browserResponseBodyReadError,
+        browserResponseBodyBytes: row.browserResponseBodyBytes,
+        browserResponseBodyComplete: row.browserResponseBodyComplete,
+        privateMarker: row.bodyReadStatus === "read" ? privateMarkers.some(marker => body.includes(marker) || (row.browserResponseBodyText?.includes(marker) ?? false)) : null,
         networkFailure: row.failure,
       }));
       const incompleteResponseCaptures = capturedResponseBodies.filter(({ row }) => responseCaptureOutcome(row) === "incomplete")
-        .map(({ row }) => ({ path: row.path, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, error: row.bodyReadError, failure: row.failure }));
+        .map(({ row }) => ({ path: row.path, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, browserResponseBodyReadStatus: row.browserResponseBodyReadStatus, browserResponseBodyReadError: row.browserResponseBodyReadError, browserResponseBodyBytes: row.browserResponseBodyBytes, browserResponseBodyComplete: row.browserResponseBodyComplete, error: row.bodyReadError, failure: row.failure }));
       const browserCancelledWithoutResponse = capturedResponseBodies.filter(({ row }) => responseCaptureOutcome(row) === "browser-cancelled-no-response")
         .map(({ row }) => ({ path: row.path, responseSource: row.responseSource, failure: row.failure, noResponseReceived: row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined }));
       const malformedBrowserCancellations = browserCancelledWithoutResponse.filter(row => !row.noResponseReceived || !row.failure?.includes("ERR_ABORTED"));
@@ -1914,6 +2004,9 @@ test("response-capture controls detect late private bytes and fail closed on una
     const [routeCaptureResults, fixtureCaptureResult] = await Promise.all([repeatedRouteCapture, lateFixtureCapture]);
     await expect.poll(() => routeCaptureRows.length === 2 && routeCaptureRows.every(row => row.browserResponseBodyComplete === true)).toBe(true);
     await expect.poll(() => fixtureCaptureRow.browserResponseBodyComplete === true).toBe(true);
+    expect(routeCaptureRows.every(row => row.browserResponseBodyReadStatus === "read" && row.browserResponseBodyBytes === row.bodyBytes)).toBe(true);
+    expect(fixtureCaptureRow.browserResponseBodyReadStatus).toBe("read");
+    expect(fixtureCaptureRow.browserResponseBodyBytes).toBe(fixtureCaptureRow.bodyBytes);
     expect(routeCaptureResults).toHaveLength(2);
     expect(routeCaptureResults.every(result => result.status === 200 && result.body.includes(routeCaptureMarker))).toBe(true);
     expect(new Set(routeCaptureRows.map(row => row.request)).size).toBe(2);
