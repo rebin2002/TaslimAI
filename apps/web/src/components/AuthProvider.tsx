@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { api, type AuthResponse, type LoginInput, type OnboardingInput, type ProfileInput, type RegisterInput, type User } from "@/lib/api";
 import { useLocale } from "@/components/LocaleProvider";
 import { accountLocaleStorageKey, anonymousLocaleStorageKey, readStoredLocale, writeStoredLocale } from "@/lib/localePersistence";
@@ -47,12 +47,17 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const [loading, setLoading] = useState(true);
   const { getLocaleSource, languagePackId, setLanguagePack } = useLocale();
   const router = useRouter();
+  const pathname = usePathname();
+  const [validatedPathname, setValidatedPathname] = useState(pathname);
   const sessionLanguagePackInitialized = useRef<string | null>(null);
   const authRequestGeneration = useRef(0);
   const authSessionIdentity = useRef<string | null>(null);
+  const privateViewRevalidationRequired = useRef(false);
+  const lifecycleRefresh = useRef<Promise<void> | null>(null);
   const authSessionChannel = useRef<BroadcastChannel | null>(null);
 
   const commitSession = useCallback((next: AuthResponse | null) => {
+    privateViewRevalidationRequired.current = false;
     const nextIdentity = next?.user?.id ?? null;
     if (authSessionIdentity.current !== nextIdentity) {
       abortSessionReads();
@@ -67,6 +72,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const clearSession = useCallback(() => {
     pausePrivateReads();
     authSessionIdentity.current = null;
+    privateViewRevalidationRequired.current = false;
     sessionLanguagePackInitialized.current = null;
     setSession(null);
   }, []);
@@ -84,24 +90,50 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     }
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (hidePrivateView = false) => {
     const request = ++authRequestGeneration.current;
+    if (hidePrivateView && authSessionIdentity.current !== null) {
+      // Hide and unmount private client state before asking whether a stale
+      // browser session is still accepted. Keep the last-known identity until
+      // the response settles so a 401 can still be announced to peer tabs.
+      privateViewRevalidationRequired.current = true;
+      pausePrivateReads();
+      setSession(null);
+      setLoading(true);
+    }
     try {
       const next = await api.me();
       if (request !== authRequestGeneration.current) return;
       commitSession(next);
     } catch (error) {
       if (request !== authRequestGeneration.current) return;
-      if (isNetworkError(error) && authSessionIdentity.current !== null) return;
+      if (isNetworkError(error) && authSessionIdentity.current !== null) {
+        // An unavailable probe is not proof of continued authorization: keep
+        // private UI unmounted and reads paused until a successful probe. The
+        // existing visible-tab interval and lifecycle events provide retries.
+        return;
+      }
       const wasAuthenticated = authSessionIdentity.current !== null;
       clearSession();
       if (wasAuthenticated && error && typeof error === "object" && "status" in error && error.status === 401) {
         announceSessionChange();
       }
     } finally {
-      if (request === authRequestGeneration.current) setLoading(false);
+      if (request === authRequestGeneration.current && !privateViewRevalidationRequired.current) setLoading(false);
     }
   }, [announceSessionChange, clearSession, commitSession]);
+
+  const refreshForLifecycle = useCallback((force = false) => {
+    if (typeof document === "undefined" || (!force && document.visibilityState !== "visible") || authSessionIdentity.current === null) {
+      return Promise.resolve();
+    }
+    if (lifecycleRefresh.current) return lifecycleRefresh.current;
+    const pending = refresh(true).finally(() => {
+      if (lifecycleRefresh.current === pending) lifecycleRefresh.current = null;
+    });
+    lifecycleRefresh.current = pending;
+    return pending;
+  }, [refresh]);
 
   const invalidateAndRefresh = useCallback(() => {
     // Supersede an older /me result before hiding and remounting private UI.
@@ -116,8 +148,11 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const revalidateWhenVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
+    const revalidateBeforeShowing = () => {
+      void refreshForLifecycle();
+    };
+    const revalidateWhileVisible = () => {
+      if (document.visibilityState === "visible" && authSessionIdentity.current !== null) void refresh();
     };
     const onSessionMessage = (event: MessageEvent<unknown>) => {
       if (typeof event.data === "object" && event.data !== null
@@ -147,16 +182,20 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       channel.addEventListener("message", onSessionMessage);
     }
     window.addEventListener(AUTH_SESSION_ROTATED_EVENT, onSessionRotated);
-    window.addEventListener("focus", revalidateWhenVisible);
-    document.addEventListener("visibilitychange", revalidateWhenVisible);
+    window.addEventListener("focus", revalidateBeforeShowing);
+    window.addEventListener("pageshow", revalidateBeforeShowing);
+    window.addEventListener("popstate", revalidateBeforeShowing);
+    document.addEventListener("visibilitychange", revalidateBeforeShowing);
     window.addEventListener("storage", onStorageChange);
     window.addEventListener(AUTH_SESSION_INVALIDATED_EVENT, onSessionInvalidated);
-    const interval = globalThis.setInterval(revalidateWhenVisible, AUTH_SESSION_REVALIDATION_INTERVAL_MS);
+    const interval = globalThis.setInterval(revalidateWhileVisible, AUTH_SESSION_REVALIDATION_INTERVAL_MS);
     return () => {
       globalThis.clearInterval(interval);
       window.removeEventListener(AUTH_SESSION_ROTATED_EVENT, onSessionRotated);
-      window.removeEventListener("focus", revalidateWhenVisible);
-      document.removeEventListener("visibilitychange", revalidateWhenVisible);
+      window.removeEventListener("focus", revalidateBeforeShowing);
+      window.removeEventListener("pageshow", revalidateBeforeShowing);
+      window.removeEventListener("popstate", revalidateBeforeShowing);
+      document.removeEventListener("visibilitychange", revalidateBeforeShowing);
       window.removeEventListener("storage", onStorageChange);
       window.removeEventListener(AUTH_SESSION_INVALIDATED_EVENT, onSessionInvalidated);
       if (channel) {
@@ -165,7 +204,15 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         if (authSessionChannel.current === channel) authSessionChannel.current = null;
       }
     };
-  }, [announceSessionChange, clearSession, invalidateAndRefresh, refresh]);
+  }, [announceSessionChange, clearSession, invalidateAndRefresh, refresh, refreshForLifecycle]);
+  useEffect(() => {
+    if (pathname === validatedPathname) return;
+    let current = true;
+    void refreshForLifecycle(true).finally(() => {
+      if (current) setValidatedPathname(pathname);
+    });
+    return () => { current = false; };
+  }, [pathname, refreshForLifecycle, validatedPathname]);
   useEffect(() => {
     const user = session?.user;
     if (!user) {
@@ -323,7 +370,8 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const value = useMemo(() => ({ user: session?.user ?? null, workspace: session?.personalWorkspace ?? null, loading, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, refresh, register, session, signIn, signOut, updateProfile]);
   // A shared cookie can change outside this tab. Remount private client state
   // whenever the resolved identity changes, including the signed-out boundary.
-  return <AuthContext.Provider value={value}><Fragment key={session?.user?.id ?? "signed-out"}>{children}</Fragment></AuthContext.Provider>;
+  const navigationRevalidationPending = pathname !== validatedPathname;
+  return <AuthContext.Provider value={value}>{navigationRevalidationPending ? null : <Fragment key={session?.user?.id ?? "signed-out"}>{children}</Fragment>}</AuthContext.Provider>;
 }
 
 export function useAuth() {

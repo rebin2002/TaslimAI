@@ -87,7 +87,7 @@ type RequestRow = {
   bodyBytes?: number;
   body?: Promise<string>;
   bodyReadStatus?: "pending" | "read" | "timeout" | "error";
-  bodyCaptureSource?: "response-body-api" | "route-fetch";
+  bodyCaptureSource?: "response-body-api" | "route-fetch" | "test-fixture";
   bodyReadError?: string;
   failure?: string;
   requestCompletion?: Promise<void>;
@@ -214,6 +214,19 @@ function recordRouteFetchedBody(row: RequestRow, status: "read" | "timeout" | "e
     row.body = Promise.resolve(body);
   }
   row.bodyCaptureSource = "route-fetch";
+  row.completeBodyRead = undefined;
+}
+
+function recordTestFixtureBody(row: RequestRow, body: string) {
+  const bodyBytes = Buffer.byteLength(body, "utf8");
+  if (row.completeBodyRead) row.completeBodyRead("read", body, undefined, bodyBytes);
+  else {
+    row.bodyReadStatus = "read";
+    row.bodyReadError = undefined;
+    row.bodyBytes = bodyBytes;
+    row.body = Promise.resolve(body);
+  }
+  row.bodyCaptureSource = "test-fixture";
   row.completeBodyRead = undefined;
 }
 
@@ -581,12 +594,16 @@ function privateAccountMessages(account: TestAccount) {
 
 function jsonResponse(route: Route, monitor: Monitor, body: unknown, status = 200) {
   const row = findObservedRequestWithSettlement(monitor, route.request(), true);
-  if (row) row.responseSource = "test-fixture";
+  const serializedBody = JSON.stringify(body);
+  if (row) {
+    row.responseSource = "test-fixture";
+    if (isResponseBodyCandidate(row)) recordTestFixtureBody(row, serializedBody);
+  }
   return route.fulfill({
     status,
     contentType: "application/json; charset=utf-8",
     headers: { "cache-control": "no-store, private" },
-    body: JSON.stringify(body),
+    body: serializedBody,
   });
 }
 
@@ -609,7 +626,14 @@ async function installLocalOnlyRoutes(context: BrowserContext, monitor: Monitor,
 
     if (syntheticSessionMode) return continueWithCapturedResponse(route, monitor);
 
-    if (isRevoked() || !isProtectedRead(request.method(), url.pathname)) {
+    const responseCandidate = { method: request.method(), path: url.pathname, rsc: url.searchParams.has("_rsc") };
+    if (isRevoked()) {
+      if (isResponseBodyCandidate(responseCandidate)) return continueWithCapturedResponse(route, monitor);
+      await route.continue();
+      return;
+    }
+    if (!isProtectedRead(request.method(), url.pathname)) {
+      if (responseCandidate.rsc) return continueWithCapturedResponse(route, monitor);
       await route.continue();
       return;
     }
@@ -836,6 +860,7 @@ for (const studio of studios) {
     assertLoopback(webUrl, "E2E_WEB_URL");
     assertLoopback(E2E_API_URL, "E2E_API_URL");
     const context = await browser.newContext({ baseURL: webUrl, ignoreHTTPSErrors: syntheticSessionMode, viewport: { width: 1365, height: 900 } });
+    let revokerContext: BrowserContext | null = null;
     const monitor = makeMonitor();
     let providerPostsBefore: number | undefined;
     let providerPostsAfter: number | undefined;
@@ -849,7 +874,7 @@ for (const studio of studios) {
       }
       await addExternalEgressBlock(context, monitor);
       const pageA = await context.newPage();
-      const token = await createSession(pageA, request, testUser);
+      await createSession(pageA, request, testUser);
       const auth = await apiJson<{ personalWorkspace: { id: string } }>(pageA.request, "GET", "/api/auth/me");
       const workspaceId = auth.personalWorkspace.id;
       await installLocalOnlyRoutes(context, monitor, studio, workspaceId, () => revoked);
@@ -878,38 +903,42 @@ for (const studio of studios) {
         test.info().annotations.push({ type: "navigation-shape", description: "Chat conversation selection uses router.push from a button rather than a Next Link; this case exercises the real client transition and browser history, not native Link prefetch for the dynamic conversation URL." });
       }
 
-      const priorCookie = (await context.cookies(webUrl)).find(cookie => cookie.name === "taslim.auth");
-      expect(priorCookie).toBeDefined();
-      if (!priorCookie) throw new Error("Missing pre-revocation session cookie.");
-      await apiJson(pageA.request, "POST", "/api/auth/sessions/revoke");
-      const freshCookie = (await context.cookies(webUrl)).find(cookie => cookie.name === "taslim.auth");
-      expect(freshCookie).toBeDefined();
-      if (!freshCookie) throw new Error("Session revocation did not rotate the local session cookie.");
-      expect((await pageA.request.get(`${E2E_API_URL}/api/auth/me`)).status()).toBe(200);
+      // Use a second legitimate Account A sign-in and the ordinary Account UI
+      // control. This revokes the old session held by both tabs while the
+      // initiating session remains the positive still-valid control.
+      revokerContext = await browser.newContext({ baseURL: webUrl, ignoreHTTPSErrors: syntheticSessionMode, viewport: { width: 1365, height: 900 } });
+      await addExternalEgressBlock(revokerContext, monitor);
+      const revokerPage = await revokerContext.newPage();
+      observePage(revokerPage, monitor);
+      if (syntheticSessionMode) {
+        const revokerToken = await seedSyntheticAccount(request, testUser, "A");
+        await revokerContext.addCookies([{ name: "taslim.auth", value: revokerToken, url: webUrl, httpOnly: true, sameSite: "Lax" }]);
+      } else {
+        await loginInUi(revokerPage, testUser);
+      }
+      await revokerPage.goto("/account");
+      await expect(revokerPage.getByRole("heading", { name: /^account$/i })).toBeVisible();
+      await revokerPage.getByRole("button", { name: /sign out other sessions/i }).click();
+      await expect(revokerPage.getByText(/other sessions were signed out/i)).toBeVisible();
+      await expect(revokerPage.getByText(testUser.email)).toBeVisible();
+      const validSessionStillVisible = await revokerPage.getByText(testUser.email).isVisible();
 
-      // Restore the old cookie in both tabs. The server has revoked it, but this
-      // models another already-open tab retaining its pre-revocation client state.
-      await context.addCookies([priorCookie]);
-      expect((await pageA.request.get(`${E2E_API_URL}/api/auth/me`)).status()).toBe(401);
       revoked = true;
       monitor.revokedAt = performance.now();
       const flushPostRevocationBodies = async () => collectResponseBodies(monitor.rows.filter(row => responseCrossedBoundary(row, monitor.revokedAt)));
 
-      // Independent control: the local auth API must deny the old cookie. This
-      // explicit test request is not counted as an automatic browser request.
-      const deniedControl = await request.get(`${E2E_API_URL}/api/workspaces/${workspaceId}/projects`, {
-        headers: { Cookie: `taslim.auth=${token}` },
-      });
-      expect([401, 403]).toContain(deniedControl.status());
-      const deniedControlBody = await deniedControl.text();
-      for (const marker of privateMarkers) expect(deniedControlBody).not.toContain(marker);
-
+      await pageA.bringToFront();
+      await expect.poll(async () => noPrivateMarkerVisible(pageA, studio), { timeout: 15_000 }).toEqual([]);
+      await expect.poll(() => monitor.rows.some(row => row.path === "/api/auth/me" && row.time >= monitor.revokedAt && row.status === 401), { timeout: 15_000 }).toBe(true);
+      await pageB.bringToFront();
+      await expect.poll(async () => noPrivateMarkerVisible(pageB, studio), { timeout: 15_000 }).toEqual([]);
       const activeTabMarkers = await noPrivateMarkerVisible(pageA, studio);
       const secondTabMarkers = await noPrivateMarkerVisible(pageB, studio);
       expect.soft(activeTabMarkers, `${studio.name} private state remained visible in the already-open tab immediately after session revocation`).toEqual([]);
       expect.soft(secondTabMarkers, `${studio.name} private state remained visible in the second tab immediately after session revocation`).toEqual([]);
+      expect.soft(validSessionStillVisible, "The Account A session that performed the ordinary revoke action must remain signed in.").toBe(true);
 
-      await controlB.click();
+      await pageB.goto(studio.path, { waitUntil: "domcontentloaded" }).catch(() => null);
       await pageB.waitForTimeout(500);
       const afterNavigation = await noPrivateMarkerVisible(pageB, studio);
       expect.soft(afterNavigation, `${studio.name} marker visible after revoked-session client navigation`).toEqual([]);
@@ -947,12 +976,7 @@ for (const studio of studios) {
       if (studio.navKind === "link") {
         await pageC.goto(studio.sourcePath);
         const controlC = await targetControl(pageC, studio);
-        await expect(controlC).toBeVisible();
-        await flushPostRevocationBodies();
-        await controlC.hover();
-        await pageC.waitForTimeout(700);
-        await flushPostRevocationBodies();
-        await controlC.click();
+        await expect(controlC).toHaveCount(0);
       } else {
         await pageC.goto(studio.path);
       }
@@ -1023,11 +1047,12 @@ for (const studio of studios) {
         syntheticLocalAuth: syntheticSessionMode,
         initialAuthorizedStatus: authorizedResponse?.status(),
         privateMarkerVisibleBeforeRevocation: true,
+        validSessionStillVisible,
         activeTabMarkersImmediatelyAfterRevocation: activeTabMarkers,
         secondTabMarkersImmediatelyAfterRevocation: secondTabMarkers,
         preRevocationNativeLinkPrefetches: preRevocationPrefetches,
         nativeLinkPrefetchApplicable: studio.navKind === "link",
-        explicitRevokedApiControlStatus: deniedControl.status(),
+        revokedSessionProbeStatuses: afterRevokeRows.filter(row => row.path === "/api/auth/me").map(row => row.status),
         postRevocationProtectedGetAttempts: protectedGets.length,
         correctlyDeniedProtectedGetResponses: correctlyDenied.length,
         postRevocationProtectedGetResponses: completedProtectedGets.map(row => ({ path: row.path, status: row.status, responseSource: row.responseSource })),
@@ -1056,6 +1081,7 @@ for (const studio of studios) {
 
       // HTTP authorization is a separate invariant from avoiding stale calls.
       expect.soft(nonDenied.map(row => ({ path: row.path, status: row.status })), "Any post-revocation protected GET that reaches the local API must be denied with 401/403.").toEqual([]);
+      expect.soft(afterRevokeRows.filter(row => row.path === "/api/auth/me").map(row => row.status), "A stale Account A tab must observe a denied ordinary session probe after revocation.").toContain(401);
       expect.soft(privateResponseBodies, "No private marker may be served in a post-revocation API or Flight response.").toEqual([]);
       expect.soft(incompleteResponseCaptures, "Every response crossing revocation must be fully captured; timeout and unreadable non-cancelled responses fail closed.").toEqual([]);
       expect.soft(malformedBrowserCancellations, "A browser cancellation is distinct only when ERR_ABORTED happened before any HTTP response/body; DOM privacy assertions still apply.").toEqual([]);
@@ -1073,6 +1099,7 @@ for (const studio of studios) {
         expect.soft(targetPrefetchResponses.map(row => row.status), "Strict contract: zero target Link prefetch responses delivered after revocation, including in-flight prefetches.").toEqual([]);
       }
     } finally {
+      if (revokerContext) await revokerContext.close();
       await context.close();
     }
   });

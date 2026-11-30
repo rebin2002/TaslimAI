@@ -29,7 +29,7 @@ const localeHarness = vi.hoisted(() => ({
   languagePackId: "en",
   setLanguagePack: vi.fn(),
 }));
-const routerHarness = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
+const routerHarness = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), pathname: "/projects" }));
 
 vi.mock("@/lib/api", () => ({
   ApiError: harness.TestApiError,
@@ -43,7 +43,7 @@ vi.mock("@/lib/api", () => ({
   },
 }));
 vi.mock("@/components/LocaleProvider", () => ({ useLocale: () => localeHarness }));
-vi.mock("next/navigation", () => ({ useRouter: () => routerHarness }));
+vi.mock("next/navigation", () => ({ useRouter: () => routerHarness, usePathname: () => routerHarness.pathname }));
 
 import { AuthProvider, useAuth } from "./AuthProvider";
 
@@ -103,17 +103,17 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const probes = new Map<string, { signIn: (input: LoginInput) => Promise<void>; signOut: () => Promise<void> }>();
+const probes = new Map<string, { signIn: (input: LoginInput) => Promise<void>; signOut: () => Promise<void>; refresh: () => Promise<void> }>();
 const readControllers: Array<{ userId: string | null; controller: AbortController }> = [];
 function PrivateProbe({ tab }: Readonly<{ tab: string }>) {
-  const { user, signIn, signOut } = useAuth();
+  const { user, signIn, signOut, refresh } = useAuth();
   const [privateMarker] = useState(() => user ? `PRIVATE_${user.id}` : "SIGNED_OUT");
   useEffect(() => {
     const controller = new AbortController();
     readControllers.push({ userId: user?.id ?? null, controller });
     return () => controller.abort();
   }, [user?.id]);
-  probes.set(tab, { signIn, signOut });
+  probes.set(tab, { signIn, signOut, refresh });
   return <div data-testid={tab}>{privateMarker}</div>;
 }
 
@@ -132,6 +132,7 @@ async function mountTab(tab: string) {
     root.render(<AuthProvider><PrivateProbe tab={tab} /></AuthProvider>);
     await flushMicrotasks();
   });
+  return root;
 }
 function tabText(tab: string) {
   return containers.get(tab)?.textContent ?? "";
@@ -157,6 +158,7 @@ beforeEach(() => {
   localeHarness.setLanguagePack.mockReset();
   routerHarness.push.mockReset();
   routerHarness.replace.mockReset();
+  routerHarness.pathname = "/projects";
   roots.length = 0;
   containers.clear();
   probes.clear();
@@ -175,6 +177,67 @@ afterEach(() => {
 });
 
 describe("AuthProvider session propagation", () => {
+  it("keeps private children gated across client navigation until the session is revalidated", async () => {
+    const validSessionProbe = deferred<AuthResponse>();
+    const root = await mountTab("tab-a");
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    harness.me.mockReset().mockReturnValue(validSessionProbe.promise);
+    routerHarness.pathname = "/chat/previous-conversation";
+
+    await act(async () => {
+      root.render(<AuthProvider><PrivateProbe tab="tab-a" /></AuthProvider>);
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("");
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      validSessionProbe.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+  });
+
+  it("hides private component state while focus revalidation is pending, then restores a still-valid session", async () => {
+    const validSessionProbe = deferred<AuthResponse>();
+    await mountTab("tab-a");
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    harness.me.mockReset().mockReturnValue(validSessionProbe.promise);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      validSessionProbe.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+  });
+
+  it("clears both open private views when one tab observes a revoked server session", async () => {
+    await mountTab("tab-a");
+    await mountTab("tab-b");
+    harness.serverUserId = null;
+    harness.me.mockReset().mockImplementation(async () => { throw new harness.TestApiError(401, "UNAUTHORIZED"); });
+
+    await act(async () => {
+      await probes.get("tab-a")!.refresh();
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(tabText("tab-b")).toBe("SIGNED_OUT");
+    expect(readControllers.filter((read) => read.userId === "account-a").every((read) => read.controller.signal.aborted)).toBe(true);
+  });
+
   it("removes Account A's retained component state in both tabs on logout, then mounts only Account B state", async () => {
     await mountTab("tab-a");
     await mountTab("tab-b");
@@ -235,12 +298,20 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-b")).toBe("PRIVATE_account-a");
   });
 
-  it("preserves the current private view when revalidation fails at the network layer", async () => {
+  it("keeps private state neutral after a network failure until a successful session retry", async () => {
     await mountTab("tab-a");
     harness.me.mockRejectedValueOnce(new harness.TestApiError(503, "NETWORK_ERROR"));
 
     await act(async () => {
       window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      await probes.get("tab-a")!.refresh();
       await flushMicrotasks();
     });
 
