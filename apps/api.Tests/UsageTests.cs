@@ -107,6 +107,8 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
         await Register(other, "Usage Other Owner");
         var forbidden = await other.GetAsync($"/api/workspaces/{auth.PersonalWorkspace.Id}/usage/summary");
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        var forbiddenHistory = await other.GetAsync($"/api/workspaces/{auth.PersonalWorkspace.Id}/usage?page=1&pageSize=2");
+        Assert.Equal(HttpStatusCode.Forbidden, forbiddenHistory.StatusCode);
     }
 
     [Fact]
@@ -217,10 +219,21 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
         Assert.Equal(summary.CustomerChargedAmount, items.Values.Sum(item => item.ChargedAmount));
 
         using var readScope = factory.Services.CreateScope();
-        var stored = await readScope.ServiceProvider.GetRequiredService<TaslimDbContext>().UsageTransactions.FindAsync(overReversed.Id);
-        Assert.NotNull(stored);
-        Assert.Equal(1m, stored.ChargedAmount);
-        Assert.Equal(2m, stored.ReversedAmount);
+        var readDb = readScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        foreach (var (transaction, chargedAmount, reversedAmount, signedNetAmount) in new[]
+        {
+            (overReversed, 1m, 2m, -1m),
+            (fullyRefunded, 2m, 2m, 0m),
+            (partialRefund, 1m, 0.99999999m, 0.00000001m),
+            (paid, 3m, 0m, 3m),
+        })
+        {
+            var stored = await readDb.UsageTransactions.FindAsync(transaction.Id);
+            Assert.NotNull(stored);
+            Assert.Equal(chargedAmount, stored.ChargedAmount);
+            Assert.Equal(reversedAmount, stored.ReversedAmount);
+            Assert.Equal(signedNetAmount, stored.ChargedAmount - stored.ReversedAmount);
+        }
     }
 
     private static UsageTransaction CreateTransaction(
