@@ -13,10 +13,9 @@ namespace Taslim.Api.Movies;
 /// the process failed between the two commits. These rules decide whether the claimed
 /// job is the same generation request, which is the only case in which an existing clip
 /// may be reused. Comparison is limited to values this path actually persists in the job
-/// row and its <see cref="MovieGenerationInput"/>, so no legitimate replay can be refused
-/// over a value the queue never recorded. Provider selection, pricing quotes and
-/// continuity projection equality are deliberately out of scope: each belongs to its own
-/// lane and none of them is part of duplicate-clip reconciliation.
+/// row and its <see cref="MovieGenerationInput"/>, including normalized priced intent and
+/// provider/model quote identity for new jobs. Missing intent on historical jobs resolves
+/// to the legacy defaults instead of making those jobs unreadable.
 /// </summary>
 internal static class MovieStudioClipIdempotency
 {
@@ -126,6 +125,42 @@ internal static class MovieStudioClipIdempotency
             WithoutWorkflowState(input.ShotJson),
             WithoutWorkflowState(shotJson),
             StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A replay must resolve to the job priced for the same normalized intent. New jobs
+    /// also require the exact selected provider/model and quoted amount. Historical inputs
+    /// without those fields are compared using the legacy defaults and keep their old
+    /// replay behavior.
+    /// </summary>
+    internal static bool MatchesPricedIntent(
+        GenerationJob job,
+        MovieProject movie,
+        MovieStudioGenerationRequest request,
+        string providerKey,
+        string? providerModelKey)
+    {
+        if (!TryReadClipRequest(job, out var input)) return false;
+        if (MovieClipPricedIntent.FromInput(input, movie.QualityLevel)
+            != MovieClipPricedIntent.FromRequest(request, movie.QualityLevel))
+            return false;
+
+        var hasPinnedQuote = !string.IsNullOrWhiteSpace(input.SelectedProviderKey)
+            || !string.IsNullOrWhiteSpace(input.SelectedProviderModelKey);
+        if (!hasPinnedQuote) return true;
+        if (string.IsNullOrWhiteSpace(input.SelectedProviderKey)
+            || string.IsNullOrWhiteSpace(input.SelectedProviderModelKey)
+            || !string.Equals(input.SelectedProviderKey, providerKey, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(input.SelectedProviderModelKey, providerModelKey, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
+            && !string.Equals(input.SelectedProviderKey, request.ExpectedProviderKey.Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrWhiteSpace(request.ExpectedProviderModelKey)
+            && !string.Equals(input.SelectedProviderModelKey, request.ExpectedProviderModelKey.Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+        return !request.ExpectedProviderCostUsd.HasValue
+            || request.ExpectedProviderCostUsd.Value == job.EstimatedProviderCostUsd;
     }
 
     /// <summary>

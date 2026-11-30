@@ -32,6 +32,20 @@ public sealed class RunwayMovieVideoProvider(
     private readonly MovieVideoOptions settings = options.Value;
 
     public string Key => "runway";
+    public string? SceneClipPricingModelKey => string.IsNullOrWhiteSpace(settings.Model) ? null : settings.Model.Trim();
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(sourceResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier.Trim(), "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath.Trim(), "native", StringComparison.OrdinalIgnoreCase)
+        && (string.Equals(aspectRatio.Trim(), "16:9", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(aspectRatio.Trim(), "9:16", StringComparison.OrdinalIgnoreCase));
     public bool IsAvailable => settings.Enabled
         && string.Equals(settings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
         && !string.IsNullOrWhiteSpace(settings.ApiKey)
@@ -201,6 +215,21 @@ public sealed class RunwayMovieVideoProvider(
     {
         if (request.Operation is not (MovieStudioOperations.QuickMovie or MovieStudioOperations.SceneClip))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(request)
+            && (!MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request)
+                || !MovieClipPricedIntent.HasCompletePricedProfile(request)
+                || !string.Equals(request.SelectedProviderKey, Key, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(request.SelectedProviderModelKey?.Trim(), SceneClipPricingModelKey, StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrWhiteSpace(request.MasterResolution)
+                || request.UpscalingRequested
+                || !SupportsSceneClipCostIntent(
+                    request.SourceResolution ?? string.Empty,
+                    request.TargetResolution ?? string.Empty,
+                    request.QualityTier ?? string.Empty,
+                    request.ProcessingPath ?? string.Empty,
+                    request.AspectRatio)))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (!string.IsNullOrWhiteSpace(request.ContinuationProviderJobId))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         // The shared Movie contract carries approved keyframe/reference inputs, but this

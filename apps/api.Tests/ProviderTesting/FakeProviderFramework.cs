@@ -229,9 +229,33 @@ public sealed class FakeMovieVideoProvider(
     FakeProviderCallLog calls) : FakeProviderBase(FakeProviderKind.Movie, scenarios, calls), IMovieVideoProvider
 {
     private readonly ConcurrentDictionary<string, int> polls = new();
+    private readonly ConcurrentQueue<MovieVideoGenerationRequest> capturedRequests = new();
     public string Key => "fake-movie";
+    public string? SceneClipPricingModelKey { get; set; } = "fake-model";
     public bool IsAvailable => Scenarios[FakeProviderKind.Movie] != FakeProviderScenario.AllProvidersUnavailable;
     public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public bool SceneClipCostIntentSupported { get; set; } = true;
+    public string? RequiredSceneClipSourceResolution { get; set; }
+    public string? RequiredSceneClipTargetResolution { get; set; }
+    public string? RequiredSceneClipQualityTier { get; set; }
+    public string? RequiredSceneClipProcessingPath { get; set; }
+    public string? RequiredSceneClipAspectRatio { get; set; }
+    public IReadOnlyList<MovieVideoGenerationRequest> CapturedRequests => capturedRequests.ToArray();
+    public int SubmitCalls => capturedRequests.Count;
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) => SceneClipCostIntentSupported
+        && Matches(RequiredSceneClipSourceResolution, sourceResolution)
+        && Matches(RequiredSceneClipTargetResolution, targetResolution)
+        && Matches(RequiredSceneClipQualityTier, qualityTier)
+        && Matches(RequiredSceneClipProcessingPath, processingPath)
+        && Matches(RequiredSceneClipAspectRatio, aspectRatio);
+
+    private static bool Matches(string? required, string actual) => required is null
+        || string.Equals(required, actual, StringComparison.OrdinalIgnoreCase);
 
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
     {
@@ -245,6 +269,7 @@ public sealed class FakeMovieVideoProvider(
             throw;
         }
 
+        capturedRequests.Enqueue(request);
         var providerJobId = $"fake-movie-{Guid.NewGuid():N}";
         polls[providerJobId] = 0;
         return new MovieVideoSubmission(providerJobId);

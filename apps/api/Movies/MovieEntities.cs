@@ -755,7 +755,11 @@ public sealed record MovieVideoGenerationRequest(
     bool UpscalingRequested = false,
     string? FirstFrameImageUri = null,
     string? LastFrameImageUri = null,
-    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null);
+    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null,
+    string? TargetResolution = null,
+    string? QualityTier = null,
+    string? SelectedProviderKey = null,
+    string? SelectedProviderModelKey = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -792,6 +796,15 @@ public interface IMovieVideoProvider
     string Key { get; }
     bool IsAvailable { get; }
     IReadOnlyCollection<string> SupportedOperations { get; }
+    // Priced scene-clip admissions bind one configured model and require an
+    // explicit capability declaration. Existing unpriced jobs remain compatible.
+    string? SceneClipPricingModelKey => null;
+    bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) => false;
     Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken);
     Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken);
     Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken);
@@ -872,7 +885,9 @@ public sealed record MovieGenerationInput(
     int? TakeCount = null,
     string? FirstFrameImageUri = null,
     string? LastFrameImageUri = null,
-    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null);
+    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null,
+    string? SelectedProviderKey = null,
+    string? SelectedProviderModelKey = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -1013,7 +1028,12 @@ public sealed record MovieStudioGenerationRequest(
     // Movie generation is a paid operation. The server evaluates the same cost
     // guardrail as the production orchestrator and refuses to queue when the
     // estimate is unavailable or an expensive estimate was not confirmed.
-    bool ConfirmationAccepted = false);
+    bool ConfirmationAccepted = false,
+    // Fresh scene/shot jobs are pinned to the provider/model/maximum quoted by
+    // the server. Nullable defaults keep historical requests deserializable.
+    string? ExpectedProviderKey = null,
+    string? ExpectedProviderModelKey = null,
+    decimal? ExpectedProviderCostUsd = null);
 
 
 public static class MovieStudioValidation

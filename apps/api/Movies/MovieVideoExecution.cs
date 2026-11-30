@@ -494,6 +494,45 @@ public sealed class MovieVideoGenerationJobHandler(
         var input = Deserialize(job.InputJson);
         var clip = await db.MovieClips.Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == input.MovieClipId && item.MovieProjectId == input.MovieProjectId, cancellationToken)
             ?? throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false, "The movie clip could not be found.");
+        if (MovieClipPricedIntent.HasSelectedPricingProvider(input)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                false,
+                "The selected video provider and model must be bound together.");
+        if (!string.IsNullOrWhiteSpace(input.SelectedProviderKey)
+            && !string.Equals(input.SelectedProviderKey, provider.Key, StringComparison.OrdinalIgnoreCase))
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnavailable,
+                false,
+                "The selected video provider changed since this job was queued.");
+        if (!string.IsNullOrWhiteSpace(input.SelectedProviderModelKey)
+            && !string.Equals(
+                MovieStudioHelpers.Clean(input.SelectedProviderModelKey),
+                MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey),
+                StringComparison.OrdinalIgnoreCase))
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                false,
+                "The selected video model changed since this job was queued.");
+        if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(input))
+        {
+            var intent = MovieClipPricedIntent.FromInput(input, clip.MovieProject.QualityLevel);
+            if (!MovieClipPricedIntent.HasCompletePricedProfile(input)
+                || !string.IsNullOrWhiteSpace(input.MasterResolution)
+                || intent.UpscalingRequested
+                || !provider.SupportsSceneClipCostIntent(
+                    intent.SourceResolution,
+                    intent.TargetResolution,
+                    intent.QualityTier,
+                    intent.ProcessingPath,
+                    input.AspectRatio))
+                throw new MovieVideoProviderException(
+                    GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                    false,
+                    "The selected video provider cannot honor the priced scene-clip profile.");
+        }
         if (!provider.IsAvailable || !provider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
             throw new MovieProviderUnavailableException();
 
@@ -523,7 +562,11 @@ public sealed class MovieVideoGenerationJobHandler(
             input.UpscalingRequested,
             input.FirstFrameImageUri,
             input.LastFrameImageUri,
-            input.ReferenceImages);
+            input.ReferenceImages,
+            input.TargetResolution,
+            input.QualityTier,
+            input.SelectedProviderKey,
+            input.SelectedProviderModelKey);
         var execution = await executions.GetOrCreateAsync(job, clip.Id, provider.Key, cancellationToken);
         var started = Stopwatch.GetTimestamp();
         var providerOperationMayBeActive = !string.IsNullOrWhiteSpace(execution.ProviderJobId);

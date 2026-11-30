@@ -90,7 +90,15 @@ public sealed class MovieVideoExecutionTests
             null,
             null,
             null,
-            null);
+            null) with
+        {
+            // Approved ProductionRender inputs may carry planning dimensions without
+            // the new quote-bound provider/model identity.
+            SourceResolution = "1080p",
+            TargetResolution = "1080p",
+            ProcessingPath = "native",
+            QualityTier = "Standard",
+        };
         job.InputJson = System.Text.Json.JsonSerializer.Serialize(input);
 
         db.AddRange(

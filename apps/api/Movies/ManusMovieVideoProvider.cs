@@ -32,6 +32,14 @@ public sealed class ManusMovieVideoProvider(
     private ManusMovieVideoOptions Manus => settings.Manus;
 
     public string Key => "manus";
+    // No priced output profile is verified for this adapter.
+    public string? SceneClipPricingModelKey => null;
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) => false;
 
     public bool IsAvailable => settings.Enabled
         && string.Equals(settings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
@@ -45,6 +53,9 @@ public sealed class ManusMovieVideoProvider(
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
     {
         EnsureAvailable();
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(request))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (!string.IsNullOrWhiteSpace(request.SourceImageUri)
             && !request.SourceImageUri.TrimStart().StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
         {

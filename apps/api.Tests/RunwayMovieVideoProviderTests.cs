@@ -53,6 +53,91 @@ public sealed class RunwayMovieVideoProviderTests
     }
 
     [Fact]
+    public async Task Priced_scene_clip_supports_only_the_configured_720p_native_standard_profile()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "16:9"));
+        Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "standard", "native", "9:16"));
+        Assert.False(provider.SupportsSceneClipCostIntent("1080p", "1080p", "Standard", "native", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "2160p", "Studio", "native", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "source-to-master", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "1:1"));
+
+        var supported = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+        await provider.SubmitAsync(supported, CancellationToken.None);
+        var payload = JsonDocument.Parse(handler.RequestBodies.Single()).RootElement;
+        Assert.Equal("gen4.5", payload.GetProperty("model").GetString());
+        Assert.Equal("1280:720", payload.GetProperty("ratio").GetString());
+        Assert.Equal(5, payload.GetProperty("duration").GetInt32());
+    }
+
+    [Fact]
+    public async Task Unsupported_priced_scene_clip_and_unrepresented_master_resolution_are_rejected_before_Runway_HTTP_submission()
+    {
+        var handler = new RecordingHandler(_ => throw new InvalidOperationException("unsupported profile must not call Runway"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "2160p",
+            QualityTier = "Studio",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+
+        var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(request, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
+        Assert.Empty(handler.Requests);
+
+        var masterResolutionRequest = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            MasterResolution = "1080p",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+        var masterResolutionException = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(masterResolutionRequest, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, masterResolutionException.Code);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Unbound_legacy_scene_clip_resolution_fields_preserve_existing_Runway_submission_behavior()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request() with
+        {
+            SourceResolution = "1080p",
+            TargetResolution = "1080p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+        };
+
+        var submission = await provider.SubmitAsync(request, CancellationToken.None);
+
+        Assert.Equal(TaskId.ToString(), submission.ProviderJobId);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public async Task Submission_rejects_reference_package_instead_of_silently_dropping_it()
     {
         var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}"));
