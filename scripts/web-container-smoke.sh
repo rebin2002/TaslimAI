@@ -12,10 +12,17 @@ timeout_seconds="${3:-120}"
 container_name="${CONTAINER_NAME:-taslim-web-release-smoke}"
 smoke_cookie='taslim.auth=web-container-smoke-synthetic-session'
 fence_mode="${WEB_SMOKE_FENCE_MODE:-compatible}"
+fence_probe_path="${WEB_SMOKE_FENCE_PROBE_PATH:-/projects}"
 enable_raw_path_probe="${WEB_SMOKE_ENABLE_RAW_PATH_PROBE:-0}"
 
 case "$fence_mode" in
-    compatible|private-SSR-fence-required) ;;
+    compatible) ;;
+    private-SSR-fence-required)
+        if [[ "$fence_probe_path" != /* || "$fence_probe_path" =~ [[:space:]] ]]; then
+            echo "Web container smoke fence probe path must be an absolute URL path." >&2
+            exit 2
+        fi
+        ;;
     *)
         echo "Web smoke fence mode must be 'compatible' or 'private-SSR-fence-required'." >&2
         exit 2
@@ -314,10 +321,10 @@ PY
     check_response public-static-framework-asset "$static_asset_path" 200 "" 0 0 "" 0 asset
 
     # Use only ordinary application routes and a locally authorized synthetic
-    # principal; the final /projects response is the served 200 document.
+    # principal; the configured probe route is a served private 200 document.
     private_conversation="/chat/550e8400-e29b-41d4-a716-446655440000"
     check_response anonymous-private-redirect "$private_conversation" 307 "" 0 0 "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$private_conversation")"
-    check_response authenticated-private-200 "/projects" 200 "$smoke_cookie" 0 0 "" 1 private
+    check_response authenticated-private-200 "$fence_probe_path" 200 "$smoke_cookie" 0 0 "" 1 private
     check_response unknown-route-404 "/__web_container_smoke_private_cache_not_found__" 404
     check_response private-rsc-200 "/projects.rsc" 200 "$smoke_cookie"
 

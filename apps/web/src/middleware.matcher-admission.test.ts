@@ -8,13 +8,14 @@ import middleware, {
 } from "./middleware";
 
 // Provenance: PR #1163 source commit 139afcf72701a91f9b9a2410e3cd3aafa9d13c34.
-// This integration retains its ordinary-route admission controls only: normal
-// private documents and RSC payloads must reach the fence, while public forms,
-// API endpoints, framework assets and static files remain outside it. The
-// non-standard request-shape cases from the source draft are intentionally not
-// included in this benign-route contract.
+// This integration retains its fixed ordinary-route matrix and adds one
+// normalized mixed-case payload/private-policy control from the source draft.
+// Other non-standard request-shape cases remain outside this contract.
 function admits(pathname: string): boolean {
   return config.matcher.some((pattern) => new RegExp(`^${pattern}$`).test(pathname));
+}
+function resolved(pathWithQuery: string): string {
+  return new URL(`http://localhost:3000${pathWithQuery}`).pathname;
 }
 function policyFor(path: string) {
   const headers = middleware(new NextRequest(`http://localhost:3000${path}`)).headers;
@@ -53,6 +54,12 @@ describe("#1038 matcher admission for ordinary routes and assets", () => {
       expect(policy.cacheControl, path).toBe(PRIVATE_DOC_CACHE_CONTROL);
       expect(policy.robots, path).toBe(PRIVATE_DOC_ROBOTS);
     }
+  });
+
+  it("keeps a normalized mixed-case RSC payload on the private policy path", () => {
+    const path = "/activity.Rsc";
+    expect(isPublicDocPath(resolved(path)), path).toBe(false);
+    expect(policyFor(path).cacheControl, path).toBe(PRIVATE_DOC_CACHE_CONTROL);
   });
 
   it("keeps public credential forms outside the middleware policy", () => {

@@ -127,10 +127,10 @@ case "$path" in
         status='307'
         write_private_block '307 Temporary Redirect' 'text/html; charset=utf-8' '/login?next=%2Fchat%2F550e8400-e29b-41d4-a716-446655440000' > "$headers"
         ;;
-    /projects)
+    /projects|/account/billing)
         if [[ "$mode" == 'bad-authenticated-status' ]]; then
             status='307'
-            write_private_block '307 Temporary Redirect' 'text/html; charset=utf-8' '/login?next=%2Fprojects' > "$headers"
+            write_private_block '307 Temporary Redirect' 'text/html; charset=utf-8' "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$path")" > "$headers"
         else
             status='200'
             cache_mode='private'
@@ -282,6 +282,56 @@ expect_rejected 'public-asset-private' \
     'public-static-framework-asset (/_next/static/chunks/smoke.js): static asset is missing a public Cache-Control directive'
 expect_rejected 'pre-fence' \
     'web root: Cache-Control is missing required directive(s)'
+
+# The strict probe remains /projects by default, while an explicit valid path
+# override must be used for the authenticated private-document check.
+override_log="$tmp_dir/probe-override.log"
+if ! PATH="$bin_dir:$PATH" \
+    SMOKE_COMMAND_LOG="$override_log" \
+    SMOKE_MODE=happy \
+    WEB_SMOKE_FENCE_MODE=private-SSR-fence-required \
+    WEB_SMOKE_FENCE_PROBE_PATH=/account/billing \
+    WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
+    CONTAINER_NAME=web-container-smoke-probe-override \
+    bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 5 \
+    >"$tmp_dir/probe-override.output" 2>&1; then
+    echo 'The web smoke gate rejected a valid absolute fence probe path override.' >&2
+    cat "$tmp_dir/probe-override.output" >&2
+    exit 1
+fi
+grep -F 'http://127.0.0.1:3000/account/billing' "$override_log" >/dev/null || {
+    echo 'The web smoke gate did not use the valid fence probe path override.' >&2
+    cat "$override_log" >&2
+    exit 1
+}
+
+# A relative strict probe path is a configuration error and must fail before
+# any container or HTTP command can run.
+invalid_path_log="$tmp_dir/invalid-probe-path.log"
+if PATH="$bin_dir:$PATH" \
+    SMOKE_COMMAND_LOG="$invalid_path_log" \
+    SMOKE_MODE=happy \
+    WEB_SMOKE_FENCE_MODE=private-SSR-fence-required \
+    WEB_SMOKE_FENCE_PROBE_PATH=projects \
+    WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
+    CONTAINER_NAME=web-container-smoke-invalid-probe-path \
+    bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 1 \
+    >"$tmp_dir/invalid-probe-path.output" 2>&1; then
+    echo 'The web smoke gate accepted a relative fence probe path.' >&2
+    cat "$tmp_dir/invalid-probe-path.output" >&2
+    exit 1
+fi
+grep -F 'fence probe path must be an absolute URL path' \
+    "$tmp_dir/invalid-probe-path.output" >/dev/null || {
+    echo 'The web smoke gate did not reject the relative probe path with a configuration reason.' >&2
+    cat "$tmp_dir/invalid-probe-path.output" >&2
+    exit 1
+}
+if [[ -e "$invalid_path_log" ]]; then
+    echo 'The invalid probe path reached the mocked container or HTTP commands.' >&2
+    cat "$invalid_path_log" >&2
+    exit 1
+fi
 
 # Compatibility mode stays safe on an unfenced current-main control and does
 # not request private/public route probes until the middleware is present.
