@@ -161,6 +161,94 @@ public sealed class MovieDirectorScenePlanningTests : IClassFixture<ScenePlanApi
     }
 
     [Fact]
+    public async Task A_late_executor_cannot_overwrite_the_recovery_result_or_add_a_second_terminal_event()
+    {
+        using var client = factory.CreateClient();
+        var actionId = await CreateApprovedScenePlanActionAsync(client, "Late Director Executor");
+        var now = DateTime.UtcNow;
+        using var executorScope = factory.Services.CreateScope();
+        var executorDb = executorScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.True(await MovieDirectorService.TryClaimReadyActionAsync(executorDb, actionId,
+            now - MovieDirectorService.RunningActionGrace - TimeSpan.FromMinutes(1), CancellationToken.None));
+        var runningAction = await executorDb.DirectorActions.SingleAsync(action => action.Id == actionId);
+
+        using var recoveryScope = factory.Services.CreateScope();
+        var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.True(await MovieDirectorService.TryRecoverStaleRunningActionAsync(recoveryDb, actionId, now, CancellationToken.None));
+        var recovered = await recoveryDb.DirectorActionResults.AsNoTracking().SingleAsync(result => result.DirectorActionId == actionId);
+
+        var late = new DirectorActionResult
+        {
+            Id = Guid.NewGuid(), DirectorActionId = actionId, Status = DirectorActionStatuses.Succeeded,
+            SafeMessage = "Finished after recovery.", CreatedAt = now.AddSeconds(1),
+        };
+        Assert.False(await MovieDirectorService.TrySettleDirectorActionAsync(executorDb, runningAction,
+            DirectorActionStatuses.Running, late, null, CancellationToken.None));
+        await executorDb.SaveChangesAsync();
+
+        var stored = await recoveryDb.DirectorActions.AsNoTracking().SingleAsync(action => action.Id == actionId);
+        Assert.Equal(DirectorActionStatuses.Failed, stored.Status);
+        Assert.Equal(MovieDirectorService.InterruptedFailureCode, stored.FailureCode);
+        Assert.Equal(now, stored.CompletedAt);
+        var onlyResult = await recoveryDb.DirectorActionResults.AsNoTracking().SingleAsync(result => result.DirectorActionId == actionId);
+        Assert.Equal(recovered.Id, onlyResult.Id);
+        Assert.Equal(DirectorActionStatuses.Failed, onlyResult.Status);
+        var terminal = await recoveryDb.DirectorHistoryEvents.AsNoTracking().SingleAsync(item => item.DirectorActionId == actionId &&
+            (item.EventType == DirectorHistoryEventTypes.ActionFailed || item.EventType == DirectorHistoryEventTypes.ActionSucceeded));
+        Assert.Equal(DirectorHistoryEventTypes.ActionFailed, terminal.EventType);
+    }
+
+    [Fact]
+    public async Task A_stale_ready_validation_cannot_fail_another_executors_claim()
+    {
+        using var client = factory.CreateClient();
+        var actionId = await CreateApprovedScenePlanActionAsync(client, "Concurrent Director Validator");
+        using var validatorScope = factory.Services.CreateScope();
+        var validatorDb = validatorScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var previouslyReady = await validatorDb.DirectorActions.Include(action => action.Proposal).SingleAsync(action => action.Id == actionId);
+        Assert.Equal(DirectorActionStatuses.Ready, previouslyReady.Status);
+
+        using var executorScope = factory.Services.CreateScope();
+        var executorDb = executorScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.True(await MovieDirectorService.TryClaimReadyActionAsync(executorDb, actionId, DateTime.UtcNow, CancellationToken.None));
+        var stale = new DirectorActionResult
+        {
+            Id = Guid.NewGuid(), DirectorActionId = actionId, Status = DirectorActionStatuses.Failed,
+            SafeMessage = "Stale pre-claim validation.", CreatedAt = DateTime.UtcNow,
+        };
+        Assert.False(await MovieDirectorService.TrySettleDirectorActionAsync(validatorDb, previouslyReady,
+            DirectorActionStatuses.Ready, stale, "DIRECTOR_SCENE_PLAN_STALE", CancellationToken.None, expireProposal: true));
+        await validatorDb.SaveChangesAsync();
+        var proposalStatus = await executorDb.DirectorProposals.Where(item => item.Id == previouslyReady.DirectorProposalId)
+            .Select(item => item.Status).SingleAsync();
+        Assert.Equal(DirectorProposalStatuses.Approved, proposalStatus);
+        Assert.False(await executorDb.DirectorHistoryEvents.AnyAsync(item => item.DirectorProposalId == previouslyReady.DirectorProposalId &&
+            item.EventType == DirectorHistoryEventTypes.ProposalExpired));
+        var claimed = await executorDb.DirectorActions.SingleAsync(action => action.Id == actionId);
+        Assert.Equal(DirectorActionStatuses.Running, claimed.Status);
+        Assert.Null(claimed.FailureCode);
+        Assert.Null(claimed.CompletedAt);
+        Assert.False(await executorDb.DirectorActionResults.AnyAsync(result => result.DirectorActionId == actionId));
+
+        var completed = new DirectorActionResult
+        {
+            Id = Guid.NewGuid(), DirectorActionId = actionId, Status = DirectorActionStatuses.Succeeded,
+            SafeMessage = "Completed by the executor that claimed the action.", CreatedAt = DateTime.UtcNow,
+        };
+        Assert.True(await MovieDirectorService.TrySettleDirectorActionAsync(executorDb, claimed,
+            DirectorActionStatuses.Running, completed, null, CancellationToken.None));
+
+        var stored = await validatorDb.DirectorActions.AsNoTracking().SingleAsync(action => action.Id == actionId);
+        Assert.Equal(DirectorActionStatuses.Succeeded, stored.Status);
+        Assert.Null(stored.FailureCode);
+        var onlyResult = await validatorDb.DirectorActionResults.AsNoTracking().SingleAsync(result => result.DirectorActionId == actionId);
+        Assert.Equal(completed.Id, onlyResult.Id);
+        var terminal = await validatorDb.DirectorHistoryEvents.AsNoTracking().SingleAsync(item => item.DirectorActionId == actionId &&
+            (item.EventType == DirectorHistoryEventTypes.ActionFailed || item.EventType == DirectorHistoryEventTypes.ActionSucceeded));
+        Assert.Equal(DirectorHistoryEventTypes.ActionSucceeded, terminal.EventType);
+    }
+
+    [Fact]
     public async Task Interrupted_action_recovery_can_retry_after_its_history_write_fails()
     {
         using var client = factory.CreateClient();
@@ -211,6 +299,53 @@ public sealed class MovieDirectorScenePlanningTests : IClassFixture<ScenePlanApi
         Assert.Equal(DirectorActionStatuses.Running, stored.Status);
         Assert.Null(stored.CompletedAt);
         Assert.Equal(0, await db.DirectorActionResults.AsNoTracking().CountAsync(item => item.DirectorActionId == actionId));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Approving_a_legacy_pending_proposal_only_readies_its_pending_actions(bool recoverBeforeApproval)
+    {
+        using var client = factory.CreateClient();
+        var actionId = await CreateApprovedScenePlanActionAsync(client, "Mixed Director Action Owner");
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var now = DateTime.UtcNow;
+        var startedAt = recoverBeforeApproval ? now - MovieDirectorService.RunningActionGrace - TimeSpan.FromMinutes(1) : now;
+        Assert.True(await MovieDirectorService.TryClaimReadyActionAsync(db, actionId, startedAt, CancellationToken.None));
+        if (recoverBeforeApproval)
+            Assert.True(await MovieDirectorService.TryRecoverStaleRunningActionAsync(db, actionId, now, CancellationToken.None));
+
+        var previous = await db.DirectorActions.AsNoTracking().SingleAsync(action => action.Id == actionId);
+        var proposal = await db.DirectorProposals.SingleAsync(item => item.Id == previous.DirectorProposalId);
+        proposal.Status = DirectorProposalStatuses.PendingApproval;
+        proposal.ApprovedAt = null;
+        var pending = new DirectorAction
+        {
+            Id = Guid.NewGuid(), WorkspaceId = previous.WorkspaceId, MovieProjectId = previous.MovieProjectId,
+            DirectorProposalId = proposal.Id, ActionType = previous.ActionType, PayloadJson = previous.PayloadJson,
+            Status = DirectorActionStatuses.PendingApproval, CreatedAt = now,
+        };
+        db.DirectorActions.Add(pending);
+        await db.SaveChangesAsync();
+
+        var approved = await SendWithCsrf<DirectorProposalDto>(client, HttpMethod.Post, $"/api/movie-director/proposals/{proposal.Id}/approve", null);
+        Assert.Equal(DirectorProposalStatuses.Approved, approved.Status);
+        Assert.Equal(previous.Status, approved.Actions.Single(action => action.Id == actionId).Status);
+        Assert.Equal(DirectorActionStatuses.Ready, approved.Actions.Single(action => action.Id == pending.Id).Status);
+        using var repeatExecution = await SendWithCsrf(client, HttpMethod.Post, $"/api/movie-director/actions/{actionId}/execute", null);
+        Assert.Equal(HttpStatusCode.Conflict, repeatExecution.StatusCode);
+
+        var stored = await db.DirectorActions.AsNoTracking().SingleAsync(action => action.Id == actionId);
+        Assert.Equal(previous.Status, stored.Status);
+        Assert.Equal(previous.StartedAt, stored.StartedAt);
+        Assert.Equal(previous.ApprovedAt, stored.ApprovedAt);
+        Assert.Equal(previous.CompletedAt, stored.CompletedAt);
+        Assert.Equal(previous.FailureCode, stored.FailureCode);
+        var readyEvents = db.DirectorHistoryEvents.Where(item => item.EventType == DirectorHistoryEventTypes.ActionReady);
+        Assert.Equal(1, await readyEvents.CountAsync(item => item.DirectorActionId == actionId));
+        Assert.Equal(1, await readyEvents.CountAsync(item => item.DirectorActionId == pending.Id));
+        Assert.Equal(recoverBeforeApproval ? 1 : 0, await db.DirectorActionResults.CountAsync(result => result.DirectorActionId == actionId));
     }
 
     [Fact]

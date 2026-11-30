@@ -800,62 +800,90 @@ public sealed class MovieDirectorService(
         var action = await db.DirectorActions.Include(item => item.Proposal).Include(item => item.Results).FirstOrDefaultAsync(item => item.Id == actionId, cancellationToken);
         if (action is null || !await authorization.CanAsync(userId, action.MovieProjectId, MovieOperationalActions.DirectorProposalExecution, cancellationToken)) return null;
         EnsureActionIntegrity(action);
-        // The claim below commits Running before any executor runs, so a process that dies mid-flight -
-        // or a request whose client disconnects, which rethrows OperationCanceledException without
-        // settling - can strand the action in Running. Nothing else can move it out of that state, so
-        // the action would stay Running forever and every later attempt would be rejected. Reconcile an
-        // orphaned claim into a terminal failure before evaluating the executable precondition.
-        var attemptedAt = DateTime.UtcNow;
-        if (action.Status == DirectorActionStatuses.Running && await TryRecoverStaleRunningActionAsync(db, action.Id, attemptedAt, cancellationToken))
-        {
-            action.Status = DirectorActionStatuses.Failed;
-            action.FailureCode = InterruptedFailureCode;
-            action.CompletedAt = attemptedAt;
+        if (action.Status == DirectorActionStatuses.Running && await TryRecoverStaleRunningActionAsync(db, action.Id, DateTime.UtcNow, cancellationToken))
             throw new DirectorActionExecutionException(InterruptedFailureCode, "The previous run of this Director action was interrupted before it could finish. Review the Director history and create a new proposal to try again.");
-        }
         if (action.Status != DirectorActionStatuses.Ready || action.Proposal.Status != DirectorProposalStatuses.Approved) throw new DirectorActionNotApprovedException();
-        try
+        if (!await IsProposalCurrentAsync(action.Proposal, userId, cancellationToken))
         {
-            await EnsureProposalCurrentAsync(action.Proposal, userId, cancellationToken);
-        }
-        catch (DirectorProposalStaleException) when (action.ActionType is DirectorActionTypes.ScenePlanning or DirectorActionTypes.ShotPlanning or DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots or DirectorActionTypes.EditRepairAudio)
-        {
-            action.Status = DirectorActionStatuses.Failed;
-            action.FailureCode = action.ActionType == DirectorActionTypes.EditRepairAudio
-                ? "DIRECTOR_EDIT_REPAIR_AUDIO_STALE"
-                : action.ActionType is DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots
-                    ? DirectorShotPlanningFailureCodes.Stale
-                    : "DIRECTOR_SCENE_PLAN_STALE";
-            action.CompletedAt = DateTime.UtcNow;
-            var staleResult = new DirectorActionResult { Id = Guid.NewGuid(), DirectorActionId = action.Id, Status = action.Status, SafeMessage = "The Director proposal is stale. Create a new proposal from the current movie planning context.", ResultJson = null, CreatedAt = DateTime.UtcNow };
-            action.Results.Add(staleResult);
-            db.DirectorActionResults.Add(staleResult);
-            await db.SaveChangesAsync(cancellationToken);
+            var failureCode = action.ActionType switch
+            {
+                DirectorActionTypes.EditRepairAudio => "DIRECTOR_EDIT_REPAIR_AUDIO_STALE",
+                DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots => DirectorShotPlanningFailureCodes.Stale,
+                DirectorActionTypes.ScenePlanning or DirectorActionTypes.ShotPlanning => "DIRECTOR_SCENE_PLAN_STALE",
+                _ => null,
+            };
+            if (failureCode is null)
+            {
+                await ExpireStaleProposalAsync(action.Proposal, cancellationToken);
+                throw new DirectorProposalStaleException();
+            }
+
+            var staleResult = new DirectorActionResult
+            {
+                Id = Guid.NewGuid(), DirectorActionId = action.Id, Status = DirectorActionStatuses.Failed,
+                SafeMessage = "The Director proposal is stale. Create a new proposal from the current movie planning context.", CreatedAt = DateTime.UtcNow,
+            };
+            if (!await TrySettleDirectorActionAsync(db, action, DirectorActionStatuses.Ready, staleResult, failureCode, cancellationToken, expireProposal: true))
+                throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
             return new DirectorActionExecutionResponse(ToDto(action), ToDto(staleResult));
         }
         var executor = executors.FirstOrDefault(item => string.Equals(item.ActionType, action.ActionType, StringComparison.OrdinalIgnoreCase));
         if (executor is null) throw new DirectorActionExecutionException("DIRECTOR_ACTION_UNSUPPORTED", "This Director action is not available.");
         var startedAt = DateTime.UtcNow;
-        if (!await TryClaimReadyActionAsync(db, action.Id, startedAt, cancellationToken))
-            throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
-        action.Status = DirectorActionStatuses.Running;
-        action.StartedAt = startedAt;
-        db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = action.WorkspaceId, DirectorActionId = action.Id, DirectorProposalId = action.DirectorProposalId, EventType = DirectorHistoryEventTypes.ActionStarted, CreatedAt = DateTime.UtcNow });
-        await db.SaveChangesAsync(cancellationToken);
+        await using (var claimTransaction = await db.Database.BeginTransactionAsync(cancellationToken))
+        {
+            if (!await TryClaimReadyActionAsync(db, action.Id, startedAt, cancellationToken))
+                throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
+            await db.Entry(action).ReloadAsync(cancellationToken);
+            db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = action.WorkspaceId, DirectorActionId = action.Id, DirectorProposalId = action.DirectorProposalId, EventType = DirectorHistoryEventTypes.ActionStarted, CreatedAt = startedAt });
+            await db.SaveChangesAsync(cancellationToken);
+            await claimTransaction.CommitAsync(cancellationToken);
+        }
 
         DirectorActionExecution execution;
         try { execution = await executor.ExecuteAsync(action, userId, cancellationToken); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception) { execution = new(false, "DIRECTOR_ACTION_FAILED", "The Director action could not be completed.", null); }
-        var now = DateTime.UtcNow;
-        action.Status = execution.Succeeded ? DirectorActionStatuses.Succeeded : DirectorActionStatuses.Failed;
-        action.FailureCode = execution.FailureCode;
-        action.CompletedAt = now;
-        var result = new DirectorActionResult { Id = Guid.NewGuid(), DirectorActionId = action.Id, Status = action.Status, SafeMessage = execution.SafeMessage, ResultJson = execution.ResultJson, CreatedAt = now };
-        db.DirectorActionResults.Add(result);
-        db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = action.WorkspaceId, DirectorActionId = action.Id, DirectorProposalId = action.DirectorProposalId, EventType = execution.Succeeded ? DirectorHistoryEventTypes.ActionSucceeded : DirectorHistoryEventTypes.ActionFailed, SafeDetailsJson = JsonSerializer.Serialize(new { execution.FailureCode }), CreatedAt = now });
-        await db.SaveChangesAsync(cancellationToken);
+        var result = new DirectorActionResult
+        {
+            Id = Guid.NewGuid(), DirectorActionId = action.Id,
+            Status = execution.Succeeded ? DirectorActionStatuses.Succeeded : DirectorActionStatuses.Failed,
+            SafeMessage = execution.SafeMessage, ResultJson = execution.ResultJson, CreatedAt = DateTime.UtcNow,
+        };
+        if (!await TrySettleDirectorActionAsync(db, action, DirectorActionStatuses.Running, result, execution.FailureCode, cancellationToken))
+            throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "The execution claim for this Director action is no longer current.");
         return new DirectorActionExecutionResponse(ToDto(action), ToDto(result));
+    }
+
+    internal static async Task<bool> TrySettleDirectorActionAsync(
+        TaslimDbContext db, DirectorAction action, string expectedStatus, DirectorActionResult result,
+        string? failureCode, CancellationToken cancellationToken, bool expireProposal = false)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        // Serialize stale decisions on the proposal before touching its individual actions.
+        if (expireProposal && !await MarkProposalExpiredAsync(db, action.Proposal, result.CreatedAt, cancellationToken, action.Id))
+            return false;
+        var affected = await db.DirectorActions
+            .Where(item => item.Id == action.Id && item.Status == expectedStatus
+                && (expireProposal || expectedStatus != DirectorActionStatuses.Ready || item.Proposal.Status == DirectorProposalStatuses.Approved)
+                && (expectedStatus != DirectorActionStatuses.Running || item.StartedAt == action.StartedAt))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, result.Status)
+                .SetProperty(item => item.FailureCode, failureCode)
+                .SetProperty(item => item.CompletedAt, result.CreatedAt), cancellationToken);
+        if (affected != 1) return false;
+
+        await db.Entry(action).ReloadAsync(cancellationToken);
+        db.DirectorActionResults.Add(result);
+        db.DirectorHistoryEvents.Add(new DirectorHistoryEvent
+        {
+            Id = Guid.NewGuid(), WorkspaceId = action.WorkspaceId, DirectorActionId = action.Id, DirectorProposalId = action.DirectorProposalId,
+            EventType = result.Status == DirectorActionStatuses.Succeeded ? DirectorHistoryEventTypes.ActionSucceeded : DirectorHistoryEventTypes.ActionFailed,
+            SafeDetailsJson = JsonSerializer.Serialize(new { FailureCode = failureCode }), CreatedAt = result.CreatedAt,
+        });
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
     internal static async Task<bool> TryClaimReadyActionAsync(
@@ -875,11 +903,8 @@ public sealed class MovieDirectorService(
     }
 
     /// <summary>
-    /// How long a claimed action may stay Running before it is treated as orphaned. Every Director
-    /// executor runs inside the request that claimed the action, and production bounds that request
-    /// well below this window (RequestTimeoutSeconds is 120 and the AI provider timeout is clamped to
-    /// at most 300 seconds), so a Running claim older than this grace period cannot still be owned by
-    /// a live request in any supported deployment.
+    /// A Running claim becomes eligible for recovery after this interval. A late executor must
+    /// still own its claim to publish a terminal result.
     /// </summary>
     internal static readonly TimeSpan RunningActionGrace = TimeSpan.FromMinutes(15);
 
@@ -925,17 +950,38 @@ public sealed class MovieDirectorService(
         var proposal = await db.DirectorProposals.Include(item => item.Actions).Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == proposalId, cancellationToken);
         if (proposal is null || proposal.MovieProject.WorkspaceId != proposal.WorkspaceId || !await authorization.CanAsync(userId, proposal.MovieProjectId, MovieOperationalActions.DirectorProposalApproval, cancellationToken)) return null;
         if (proposal.Status != DirectorProposalStatuses.PendingApproval) throw new DirectorValidationException("This proposal is no longer awaiting approval.");
-        if (approve && !proposal.Actions.Any(item => item.ActionType is DirectorActionTypes.ScenePlanning or DirectorActionTypes.ShotPlanning or DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots))
-            await EnsureProposalCurrentAsync(proposal, userId, cancellationToken);
+        if (approve && !proposal.Actions.Any(item => item.ActionType is DirectorActionTypes.ScenePlanning or DirectorActionTypes.ShotPlanning or DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots)
+            && !await IsProposalCurrentAsync(proposal, userId, cancellationToken))
+        {
+            await ExpireStaleProposalAsync(proposal, cancellationToken);
+            throw new DirectorProposalStaleException();
+        }
         var now = DateTime.UtcNow;
-        proposal.Status = approve ? DirectorProposalStatuses.Approved : DirectorProposalStatuses.Rejected;
-        proposal.ApprovedAt = approve ? now : null;
-        proposal.RejectedAt = approve ? null : now;
-        foreach (var action in proposal.Actions) { action.Status = approve ? DirectorActionStatuses.Ready : DirectorActionStatuses.Cancelled; action.ApprovedAt = approve ? now : null; }
+        var nextStatus = approve ? DirectorProposalStatuses.Approved : DirectorProposalStatuses.Rejected;
+        DateTime? approvedAt = approve ? now : null;
+        DateTime? rejectedAt = approve ? null : now;
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var changed = await db.DirectorProposals
+            .Where(item => item.Id == proposal.Id && item.Status == DirectorProposalStatuses.PendingApproval)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, nextStatus)
+                .SetProperty(item => item.ApprovedAt, approvedAt).SetProperty(item => item.RejectedAt, rejectedAt), cancellationToken);
+        if (changed != 1) throw new DirectorValidationException("This proposal is no longer awaiting approval.");
+        var pending = db.DirectorActions.Where(item => item.DirectorProposalId == proposal.Id && item.Status == DirectorActionStatuses.PendingApproval);
+        var pendingIds = await pending.Select(item => item.Id).ToListAsync(cancellationToken);
+        var actionStatus = approve ? DirectorActionStatuses.Ready : DirectorActionStatuses.Cancelled;
+        await pending.ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, actionStatus)
+            .SetProperty(item => item.ApprovedAt, approvedAt), cancellationToken);
         db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = proposal.WorkspaceId, DirectorProposalId = proposal.Id, EventType = approve ? DirectorHistoryEventTypes.ProposalApproved : DirectorHistoryEventTypes.ProposalRejected, CreatedAt = now });
-        if (approve) foreach (var action in proposal.Actions) db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = proposal.WorkspaceId, DirectorProposalId = proposal.Id, DirectorActionId = action.Id, EventType = DirectorHistoryEventTypes.ActionReady, CreatedAt = now });
+        if (approve)
+        {
+            foreach (var actionId in pendingIds)
+                db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = proposal.WorkspaceId, DirectorProposalId = proposal.Id, DirectorActionId = actionId, EventType = DirectorHistoryEventTypes.ActionReady, CreatedAt = now });
+        }
         await db.SaveChangesAsync(cancellationToken);
-        return ToDto(proposal);
+        var decided = await db.DirectorProposals.AsNoTracking().Include(item => item.Actions)
+            .SingleAsync(item => item.Id == proposal.Id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return ToDto(decided);
     }
 
     private async Task<DirectorProposalResponse?> CreateStoryProposalAsync(Guid userId, MovieProject movie, DirectorProposalRequest request, CancellationToken cancellationToken)
@@ -1068,33 +1114,43 @@ public sealed class MovieDirectorService(
         return existing;
     }
 
-    private async Task EnsureProposalCurrentAsync(DirectorProposal proposal, Guid userId, CancellationToken cancellationToken)
+    private async Task<bool> IsProposalCurrentAsync(DirectorProposal proposal, Guid userId, CancellationToken cancellationToken)
     {
-        if (proposal.ContextVersion <= 0 || string.IsNullOrWhiteSpace(proposal.ContextSnapshotHash))
-            await ExpireStaleProposalAsync(proposal, cancellationToken);
+        if (proposal.ContextVersion <= 0 || string.IsNullOrWhiteSpace(proposal.ContextSnapshotHash)) return false;
 
         var context = await db.DirectorProjectContexts.AsNoTracking()
             .FirstOrDefaultAsync(item => item.Id == proposal.DirectorProjectContextId && item.MovieProjectId == proposal.MovieProjectId && item.WorkspaceId == proposal.WorkspaceId, cancellationToken);
-        if (context is null || context.ContextVersion != proposal.ContextVersion || !string.Equals(context.SnapshotHash, proposal.ContextSnapshotHash, StringComparison.Ordinal))
-            await ExpireStaleProposalAsync(proposal, cancellationToken);
+        if (context is null || context.ContextVersion != proposal.ContextVersion || !string.Equals(context.SnapshotHash, proposal.ContextSnapshotHash, StringComparison.Ordinal)) return false;
 
-        var current = await assembler.AssembleAsync(userId, proposal.MovieProjectId, new DirectorContextTargetRequest { TargetType = context!.TargetType, TargetId = context.TargetId }, cancellationToken);
-        if (current is null || !string.Equals(current.SnapshotHash, proposal.ContextSnapshotHash, StringComparison.Ordinal))
-            await ExpireStaleProposalAsync(proposal, cancellationToken);
+        var current = await assembler.AssembleAsync(userId, proposal.MovieProjectId, new DirectorContextTargetRequest { TargetType = context.TargetType, TargetId = context.TargetId }, cancellationToken);
+        return current is not null && string.Equals(current.SnapshotHash, proposal.ContextSnapshotHash, StringComparison.Ordinal);
     }
 
     private async Task ExpireStaleProposalAsync(DirectorProposal proposal, CancellationToken cancellationToken)
     {
-        proposal.Status = DirectorProposalStatuses.Expired;
-        proposal.RejectedAt = DateTime.UtcNow;
-        foreach (var action in proposal.Actions) { action.Status = DirectorActionStatuses.Cancelled; action.FailureCode = "DIRECTOR_PROPOSAL_STALE"; }
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await MarkProposalExpiredAsync(db, proposal, DateTime.UtcNow, cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    private static async Task<bool> MarkProposalExpiredAsync(TaslimDbContext db, DirectorProposal proposal, DateTime now, CancellationToken cancellationToken, Guid? preserveActionId = null)
+    {
+        var expired = await db.DirectorProposals
+            .Where(item => item.Id == proposal.Id && (item.Status == DirectorProposalStatuses.PendingApproval || item.Status == DirectorProposalStatuses.Approved))
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, DirectorProposalStatuses.Expired)
+                .SetProperty(item => item.RejectedAt, now), cancellationToken);
+        if (expired == 0) return false;
+        await db.DirectorActions.Where(item => item.DirectorProposalId == proposal.Id && item.Id != preserveActionId
+                && (item.Status == DirectorActionStatuses.PendingApproval || item.Status == DirectorActionStatuses.Ready))
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, DirectorActionStatuses.Cancelled)
+                .SetProperty(item => item.FailureCode, "DIRECTOR_PROPOSAL_STALE"), cancellationToken);
         db.DirectorHistoryEvents.Add(new DirectorHistoryEvent
         {
             Id = Guid.NewGuid(), WorkspaceId = proposal.WorkspaceId, DirectorProposalId = proposal.Id,
-            EventType = DirectorHistoryEventTypes.ProposalExpired, SafeDetailsJson = JsonSerializer.Serialize(new { reason = "context_changed" }), CreatedAt = DateTime.UtcNow,
+            EventType = DirectorHistoryEventTypes.ProposalExpired, SafeDetailsJson = JsonSerializer.Serialize(new { reason = "context_changed" }), CreatedAt = now,
         });
-        await db.SaveChangesAsync(cancellationToken);
-        throw new DirectorProposalStaleException();
+        return true;
     }
 
     private static void EnsureActionIntegrity(DirectorAction action)
