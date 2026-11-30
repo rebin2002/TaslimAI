@@ -103,6 +103,8 @@ builder.Services.AddSwaggerGen();
 
 var connectionString = DatabaseConnectionString.Resolve(builder.Configuration);
 builder.Services.AddDbContext<TaslimDbContext>(options => options.UseNpgsql(connectionString));
+if (builder.Configuration.GetValue("Database:ApplyMigrations", isProduction))
+    builder.Services.AddHostedService<DatabaseStartupService>();
 builder.Services.AddDataProtection()
     .SetApplicationName("Taslim.Api")
     .PersistKeysToDbContext<TaslimDbContext>();
@@ -215,6 +217,11 @@ builder.Services.AddScoped<IPaymentReconciliationService, PaymentReconciliationS
 builder.Services.AddSingleton<IPaymentProvider, UnconfiguredPaymentProvider>();
 builder.Services.AddScoped<IAssetService, AssetService>();
 builder.Services.AddScoped<IGeneratedAssetPublisher, GeneratedAssetPublisher>();
+// Music Studio reference selection (#708 criteria 3-4): read-only asset authorization evidence
+// joined to the fail-closed eligibility decision. Provider-free, generation-free and billing-free
+// by construction - this boundary admits nothing to any paid path and enables no generation.
+builder.Services.AddScoped<IMusicReferenceAssetAuthorizer, MusicReferenceAssetAuthorizer>();
+builder.Services.AddScoped<IMusicReferenceEligibilityBoundary, MusicReferenceEligibilityBoundary>();
 builder.Services.AddSingleton<IGeneratedMediaRetentionHook, NoopGeneratedMediaRetentionHook>();
 builder.Services.Configure<GenerationQualityControlOptions>(builder.Configuration.GetSection("GenerationQualityControl"));
 builder.Services.AddScoped<IGenerationQualityControl, GenerationQualityControlService>();
@@ -242,7 +249,10 @@ builder.Services.AddOptions<ProviderCapabilityRegistryOptions>()
     .ValidateOnStart();
 builder.Services.AddSingleton<IValidateOptions<ProviderCapabilityRegistryOptions>, ProviderCapabilityRegistryOptionsValidator>();
 builder.Services.AddSingleton<IProviderCapabilityRegistry, ProviderCapabilityRegistry>();
-builder.Services.Configure<GenerationJobOptions>(builder.Configuration.GetSection("GenerationJobs"));
+builder.Services.AddOptions<GenerationJobOptions>()
+    .Bind(builder.Configuration.GetSection("GenerationJobs"))
+    .ValidateOnStart();
+builder.Services.AddSingleton<IValidateOptions<GenerationJobOptions>, GenerationJobOptionsValidator>();
 builder.Services.PostConfigure<GenerationJobOptions>(options =>
     options.WorkerEnabled = builder.Configuration.GetValue("GenerationJobs:WorkerEnabled", !builder.Environment.IsEnvironment("Testing")));
 builder.Services.Configure<ProviderResilienceOptions>(builder.Configuration.GetSection("ProviderResilience"));
@@ -528,7 +538,7 @@ builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new Movie
     services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
     services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
 builder.Services.AddScoped<FileValidationService>();
-builder.Services.AddSingleton<IFileContentExtractor, FileContentExtractor>();
+builder.Services.AddPdfExtractionWorker(builder.Configuration);
 builder.Services.AddScoped<FileProcessingService>();
 builder.Services.AddSingleton<IFileStorageService>(services =>
 {
@@ -646,17 +656,14 @@ app.MapGet("/readiness", ReadinessEndpoint)
     .AllowAnonymous();
 app.MapControllers();
 
-if (builder.Configuration.GetValue("Database:ApplyMigrations", isProduction))
+var shutdown = app.Lifetime.ApplicationStopping;
+try
 {
-    await using var scope = app.Services.CreateAsyncScope();
-    var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Taslim.DatabaseMigration");
-    await DatabaseMigrator.ApplyAsync(db, logger);
-    await using var roleScope = app.Services.CreateAsyncScope();
-    var roleLogger = roleScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Taslim.AdminBootstrap");
-    await AdminRoleBootstrapper.EnsureConfiguredAdministratorsAsync(roleScope.ServiceProvider, builder.Configuration, roleLogger);
+    app.Run();
 }
-
-app.Run();
+catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+{
+    // The host was asked to stop before it finished starting.
+}
 
 public partial class Program;
