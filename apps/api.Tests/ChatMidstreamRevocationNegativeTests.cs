@@ -10,6 +10,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
 using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
@@ -281,6 +282,46 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         if (!committed) Assert.Equal(0m, usage.ChargedAmount);
     }
 
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 3)]
+    public async Task Serialization_retries_settlement_without_repeating_the_provider(bool regenerate, int aborts)
+    {
+        factory.Provider.BeginScenario(pauseAfterFirstDelta: false, receiptBeforePause: true);
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"settlement-retry-{Guid.NewGuid():N}@example.test");
+        var conversation = await CreateConversation(client, auth.PersonalWorkspace.Id);
+        Guid? originalAssistant = null;
+        if (regenerate)
+        {
+            var initial = await StartStream(client, conversation.Id);
+            using var completed = ExtractEventData(initial, "message.completed");
+            originalAssistant = completed.RootElement.GetProperty("assistantMessage").GetProperty("id").GetGuid();
+            factory.Provider.BeginScenario(pauseAfterFirstDelta: false, receiptBeforePause: true);
+        }
+
+        factory.Settlement.ArmSerializationFailures(aborts);
+        var requestId = Guid.NewGuid().ToString("N");
+        var body = originalAssistant.HasValue
+            ? await StartRegeneration(client, conversation.Id, originalAssistant.Value, requestId)
+            : await StartStream(client, conversation.Id);
+        var evidence = await ReadEvidence(conversation.Id, regenerate ? requestId : null);
+        Assert.Equal(aborts, factory.Settlement.SerializationFailures);
+        Assert.Equal(1, factory.Provider.YieldedEventCount);
+        var succeeded = aborts == 1;
+        Assert.Equal(succeeded, body.Contains("event: message.completed", StringComparison.Ordinal));
+        Assert.Equal(succeeded ? ChatMessageStatus.Completed : ChatMessageStatus.Failed, evidence.AssistantStatus);
+        Assert.Equal(succeeded ? 1 : 0, evidence.CompletedUsage);
+        Assert.Equal(succeeded ? 1 : 0, evidence.BillableUsage);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var rows = db.UsageTransactions.AsNoTracking().Where(row => row.ConversationId == conversation.Id);
+        var usage = regenerate ? await rows.SingleAsync(row => row.RequestId == requestId) : await rows.SingleAsync();
+        Assert.Equal(PausingChatCompletion.SyntheticReceiptCost, usage.ProviderCostUsd);
+        if (!succeeded) Assert.Equal(0m, usage.ChargedAmount);
+    }
+
     private async Task<string> StartStream(HttpClient client, Guid conversationId)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
@@ -392,11 +433,21 @@ public sealed class ChatSettlementTestInterceptor : DbTransactionInterceptor
 {
     private bool armed;
     private bool afterCommit;
+    private int remainingSerializationFailures;
+    public int SerializationFailures { get; private set; }
     public bool Fired { get; private set; }
+
+    public void ArmSerializationFailures(int count)
+    {
+        Arm(afterCommit: false);
+        remainingSerializationFailures = count;
+    }
 
     public void Arm(bool afterCommit)
     {
         this.afterCommit = afterCommit;
+        remainingSerializationFailures = 0;
+        SerializationFailures = 0;
         Fired = false;
         armed = true;
     }
@@ -405,8 +456,14 @@ public sealed class ChatSettlementTestInterceptor : DbTransactionInterceptor
     {
         if (!armed || committed != afterCommit || context is null) return;
         if (!context.ChangeTracker.Entries<UsageTransaction>().Any(x => x.Entity.Status == UsageTransactionStatus.Completed)) return;
-        armed = false;
         Fired = true;
+        if (remainingSerializationFailures > 0)
+        {
+            SerializationFailures++;
+            armed = --remainingSerializationFailures > 0;
+            throw new PostgresException("Synthetic serialization conflict.", "ERROR", "ERROR", PostgresErrorCodes.SerializationFailure);
+        }
+        armed = false;
         throw new IOException("Synthetic chat transaction acknowledgement failure.");
     }
 

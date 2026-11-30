@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
@@ -350,17 +351,7 @@ public sealed class ChatController(
             var result = await StreamAuthorizedAsync(conversation, context, userId, sessionStamp, receipt => providerReceipt = receipt,
                 (delta, token) => WriteEventAsync("message.delta", new { messageId = assistant.Id, delta }, token),
                 cancellationToken);
-            await FinalizeAuthorizedStreamAsync(conversation, assistant.Id, userId, sessionStamp, usageTransaction, result, cancellationToken,
-                () => PersistRegenerationSuccess(conversation, assistant, result),
-                async () =>
-                {
-                    // This request loaded the conversation before generation began. Advance
-                    // LastMessageAt with a database-side max so a later send is not overwritten.
-                    await db.Conversations
-                        .Where(item => item.Id == conversation.Id && (item.LastMessageAt == null || item.LastMessageAt < assistant.CreatedAt))
-                        .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.LastMessageAt, assistant.CreatedAt), CancellationToken.None);
-                    await db.Entry(conversation).ReloadAsync(CancellationToken.None);
-                });
+            await FinalizeAuthorizedStreamAsync(conversation, assistant, userId, sessionStamp, usageTransaction, result, cancellationToken);
             persisted = true;
             if (!await access.IsSessionMemberAsync(userId, conversation.WorkspaceId, sessionStamp, cancellationToken))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
@@ -540,8 +531,7 @@ public sealed class ChatController(
             var result = await StreamAuthorizedAsync(prepared.Conversation!, context, userId, sessionStamp, receipt => providerReceipt = receipt,
                 (delta, token) => WriteEventAsync("message.delta", new { messageId = prepared.AssistantMessage!.Id, delta }, token),
                 cancellationToken);
-            await FinalizeAuthorizedStreamAsync(prepared.Conversation!, prepared.AssistantMessage!.Id, userId, sessionStamp, usageTransaction, result, cancellationToken,
-                () => PersistSuccess(prepared, result));
+            await FinalizeAuthorizedStreamAsync(prepared.Conversation!, prepared.AssistantMessage!, userId, sessionStamp, usageTransaction, result, cancellationToken);
             persisted = true;
             if (!await access.IsSessionMemberAsync(userId, prepared.Conversation!.WorkspaceId, sessionStamp, cancellationToken))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
@@ -729,35 +719,73 @@ public sealed class ChatController(
     }
 
     private async Task FinalizeAuthorizedStreamAsync(
-        Conversation conversation,
-        Guid assistantId,
-        Guid userId,
-        string? sessionStamp,
-        UsageTransaction usageTransaction,
-        AiGenerationResult result,
-        CancellationToken cancellationToken,
-        Action persistSuccess,
-        Func<Task>? afterPersist = null)
+        Conversation conversation, ChatMessage assistant, Guid userId, string? sessionStamp,
+        UsageTransaction usageTransaction, AiGenerationResult result, CancellationToken cancellationToken)
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, HttpContext.RequestAborted);
         var token = request.Token;
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await CommitAuthorizedStreamAsync(conversation, assistant, userId, sessionStamp, usageTransaction, result, token);
+                return;
+            }
+            catch (Exception error) when (IsSerializationFailure(error))
+            {
+                // PostgreSQL aborted this attempt. SaveChanges accepted the tracked values before
+                // COMMIT, so restore all three rows before applying the same provider receipt again.
+                try
+                {
+                    var assistantEntry = db.Entry(assistant);
+                    var conversationEntry = db.Entry(conversation);
+                    var usageEntry = db.Entry(usageTransaction);
+                    await assistantEntry.ReloadAsync(CancellationToken.None);
+                    await conversationEntry.ReloadAsync(CancellationToken.None);
+                    await usageEntry.ReloadAsync(CancellationToken.None);
+                    if (assistantEntry.State == EntityState.Detached || conversationEntry.State == EntityState.Detached
+                        || usageEntry.State == EntityState.Detached || assistant.Status != ChatMessageStatus.Pending
+                        || usageTransaction.Status != UsageTransactionStatus.Pending)
+                        throw new InvalidOperationException("Chat settlement requires reconciliation.");
+                }
+                catch (Exception verificationError) { throw new ChatStreamCommitOutcomeUnknownException(verificationError); }
+                if (attempt >= maxAttempts) throw;
+                await Task.Delay(Random.Shared.Next(10, 31) * attempt, token);
+            }
+        }
+    }
+
+    private static bool IsSerializationFailure(Exception error) =>
+        error is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure }
+        or DbUpdateException { InnerException: PostgresException { SqlState: PostgresErrorCodes.SerializationFailure } };
+
+    private async Task CommitAuthorizedStreamAsync(
+        Conversation conversation, ChatMessage assistant, Guid userId, string? sessionStamp,
+        UsageTransaction usageTransaction, AiGenerationResult result, CancellationToken token)
+    {
         var commitStarted = false;
         await using var finalization = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, token);
         try
         {
             if (!await access.IsSessionMemberAsync(userId, conversation.WorkspaceId, sessionStamp, token))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
-            persistSuccess();
+            PersistAssistantSuccess(conversation, assistant, result);
             await db.SaveChangesAsync(CancellationToken.None);
-            if (afterPersist is not null) await afterPersist();
+            // A concurrent turn may have advanced the conversation while the provider was running.
+            await db.Conversations
+                .Where(item => item.Id == conversation.Id && (item.LastMessageAt == null || item.LastMessageAt < assistant.CreatedAt))
+                .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.LastMessageAt, assistant.CreatedAt), CancellationToken.None);
+            await db.Entry(conversation).ReloadAsync(CancellationToken.None);
             await usageLedger.CompleteAsync(usageTransaction, result.Usage, CancellationToken.None);
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             await finalization.CommitAsync(CancellationToken.None);
         }
-        catch
+        catch (Exception error)
         {
             try { await finalization.RollbackAsync(CancellationToken.None); } catch { /* preserve the original failure */ }
+            if (IsSerializationFailure(error)) throw;
             if (commitStarted)
             {
                 // A lost commit acknowledgement must never downgrade a durably completed response.
@@ -771,7 +799,7 @@ public sealed class ChatController(
                         {
                             item.Status,
                             AssistantCompleted = verification.ChatMessages.Any(message =>
-                                message.Id == assistantId && message.ConversationId == conversation.Id
+                                message.Id == assistant.Id && message.ConversationId == conversation.Id
                                 && message.Status == ChatMessageStatus.Completed),
                         }).SingleAsync(CancellationToken.None);
                     if (resultState.Status == UsageTransactionStatus.Completed && resultState.AssistantCompleted) return;
@@ -1132,23 +1160,11 @@ public sealed class ChatController(
 
     private static void PersistSuccess(PreparedChat prepared, AiGenerationResult result)
     {
-        var assistant = prepared.AssistantMessage!;
-        assistant.Content = result.Content;
-        assistant.Status = ChatMessageStatus.Completed;
-        assistant.ProviderKey = result.Usage.ProviderKey;
-        assistant.ModelKey = result.Usage.ModelKey;
-        assistant.InputTokens = result.Usage.InputTokens;
-        assistant.CachedInputTokens = result.Usage.CachedInputTokens;
-        assistant.OutputTokens = result.Usage.OutputTokens;
-        assistant.EstimatedCost = result.Usage.EstimatedCost;
-        assistant.ActualCost = result.Usage.ActualCost;
-        assistant.LatencyMs = result.Usage.LatencyMs;
-        assistant.FinishReason = result.Usage.FinishReason;
-        prepared.Conversation!.UpdatedAt = DateTime.UtcNow;
-        prepared.Conversation.LastMessageAt = assistant.CreatedAt;
+        PersistAssistantSuccess(prepared.Conversation!, prepared.AssistantMessage!, result);
+        prepared.Conversation!.LastMessageAt = prepared.AssistantMessage!.CreatedAt;
     }
 
-    private static void PersistRegenerationSuccess(Conversation conversation, ChatMessage assistant, AiGenerationResult result)
+    private static void PersistAssistantSuccess(Conversation conversation, ChatMessage assistant, AiGenerationResult result)
     {
         assistant.Content = result.Content;
         assistant.Status = ChatMessageStatus.Completed;
