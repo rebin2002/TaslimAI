@@ -1115,7 +1115,12 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(item => item.QcResultJson).HasMaxLength(20_000);
             entity.Property(item => item.ProvenanceJson).HasMaxLength(20_000);
             entity.HasIndex(item => new { item.MovieShotId, item.RequestedAt });
+            entity.Property(item => item.SupersededByMasterId).IsConcurrencyToken();
             entity.HasIndex(item => new { item.SourceTakeId, item.TargetProfile, item.SupersededByMasterId });
+            entity.HasIndex(item => new { item.SourceTakeId, item.TargetProfile })
+                .HasDatabaseName("UX_MovieFinalMasters_ActiveTakeProfile")
+                .IsUnique()
+                .HasFilter("\"SupersededByMasterId\" IS NULL");
             entity.HasIndex(item => item.SourceAssetId);
             entity.HasIndex(item => item.OutputAssetId);
             entity.HasOne(item => item.MovieProject).WithMany().HasForeignKey(item => item.MovieProjectId).OnDelete(DeleteBehavior.Cascade);
@@ -1734,6 +1739,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasKey(finalization => finalization.Id);
             entity.Property(finalization => finalization.IdempotencyKey).HasMaxLength(180).IsRequired();
             entity.Property(finalization => finalization.State).HasMaxLength(20).IsRequired();
+            entity.Property(finalization => finalization.ResultCategory).HasMaxLength(40);
+            entity.Property(finalization => finalization.ResultCode).HasMaxLength(100);
             entity.Property(finalization => finalization.ClaimedAt).IsRequired();
             entity.HasIndex(finalization => new { finalization.GenerationJobId, finalization.IdempotencyKey }).IsUnique();
             entity.HasIndex(finalization => new { finalization.State, finalization.ClaimExpiresAt });

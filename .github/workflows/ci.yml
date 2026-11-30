@@ -18,10 +18,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Anchored immediately after checkout rather than at the tail of this step
+      # list: that tail anchor is contested by #858 / #1143 / #1146 / #1147, each of
+      # which appends its own steps there, so an insertion at the tail is a textual
+      # conflict with those lanes in either landing order. This step consumes nothing
+      # produced by the steps below it, so its position changes nothing about what is
+      # enforced - the job still runs every contract and still fails closed.
+      # The cutover gate is the deployment-time counterpart of the health smoke
+      # helpers, so it is certified by the same contract job against the same
+      # standard: a proxy 502 and an application 503 must never collapse into one
+      # verdict. These tests drive loopback HTTP servers only, so the job stays
+      # free of live infrastructure, credentials, and provider calls.
+      - name: Validate deployment readiness cutover gate
+        run: |
+          bash -n scripts/deploy-readiness-gate.sh scripts/deploy-readiness-gate.test.sh
+          bash scripts/deploy-readiness-gate.test.sh
       - name: Validate API health smoke helper
         run: |
           bash -n scripts/api-health-smoke.sh scripts/api-health-smoke.test.sh
           bash scripts/api-health-smoke.test.sh
+
+      - name: Validate Autopilot staging/rollback contract
+        run: bash scripts/autopilot-staging-rollback-contract.test.sh
 
   frontend:
     name: Frontend checks
@@ -74,6 +92,24 @@ jobs:
             echo "Production NuGet vulnerability detected." >&2
             exit 1
           fi
+      - name: Verify isolated PDF process lifetime and supported file size
+        run: dotnet run --configuration Release --project apps/pdf-extraction-worker/tests/Taslim.PdfExtractionWorker.ProcessHarness.csproj
+      - name: Exercise the PDF worker under a finite container memory limit
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --tag taslim-pdf-worker:ci apps/pdf-extraction-worker
+          worker=$(docker run --detach --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
+            --memory 512m --memory-swap 512m --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --publish 127.0.0.1::8080 taslim-pdf-worker:ci)
+          trap 'docker rm --force "$worker" >/dev/null' EXIT
+          endpoint="http://$(docker port "$worker" 8080/tcp)"
+          curl --fail --silent --show-error --retry 15 --retry-delay 1 --retry-all-errors --max-time 3 "$endpoint/health/ready"
+          dotnet run --no-build --configuration Release --project apps/pdf-extraction-worker/tests/Taslim.PdfExtractionWorker.ProcessHarness.csproj -- --verify-http "$endpoint"
+          TASLIM_TEST_PDF_WORKER_ENDPOINT="$endpoint" dotnet test apps/api.Tests/Taslim.Api.Tests.csproj \
+            --filter 'FullyQualifiedName~Configured_api_extracts_supported_pdf_sizes_through_private_worker_container' \
+            --logger 'trx;LogFileName=pdf-worker.trx' --results-directory "$RUNNER_TEMP/pdf-worker-results"
+          python -c 'import sys,xml.etree.ElementTree as ET; outcomes=[node.get("outcome") for node in ET.parse(sys.argv[1]).findall(".//{*}UnitTestResult")]; assert outcomes == ["Passed"], outcomes' "$RUNNER_TEMP/pdf-worker-results/pdf-worker.trx"
       # FFmpeg runner prerequisite for the Movie hosted media-qualification
       # gate (apps/api.Tests/MovieFinalAssemblyHostedFfmpegGateTests.cs). That
       # gate fails closed when /usr/bin/ffmpeg is missing, which is exactly how
@@ -89,21 +125,49 @@ jobs:
           # fontconfig and one core family keep the libass caption burn-in inside
           # the same real-media fixture deterministic on a bare runner image.
           sudo apt-get install -y -qq --no-install-recommends ffmpeg fontconfig fonts-dejavu-core
-      - name: Verify FFmpeg runner prerequisite
+      - name: Verify the hosted Movie media toolchain
         shell: bash
         run: |
           set -euo pipefail
           test -x /usr/bin/ffmpeg
           test -x /usr/bin/ffprobe
-          # Sanitized evidence only: build/version banner and feature presence.
           ffmpeg -hide_banner -version | sed -n '1p'
           ffprobe -hide_banner -version | sed -n '1p'
-          ffmpeg -hide_banner -filters 2>/dev/null | grep -q -w subtitles \
-            || { echo 'FFmpeg build lacks the subtitles (libass) filter needed by caption burn-in.' >&2; exit 1; }
+          filters="$(ffmpeg -hide_banner -filters 2>/dev/null)"
+          grep -qw subtitles <<<"$filters"
+          media_dir="$(mktemp -d)"
+          trap 'rm -rf "$media_dir"' EXIT
+          ffmpeg -hide_banner -loglevel error -nostdin \
+            -f lavfi -i "color=c=red:s=320x180:r=10" \
+            -f lavfi -i "sine=frequency=880:sample_rate=48000" \
+            -t 0.2 -c:v mpeg4 -c:a aac "$media_dir/mixed.mp4"
+          streams="$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$media_dir/mixed.mp4")"
+          grep -Fxq audio <<<"$streams"
+          grep -Fxq video <<<"$streams"
       - run: dotnet test apps/api.Tests/Taslim.Api.Tests.csproj
         env:
           ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=taslim_tests;Username=taslim;Password=change-me
           Database__ApplyMigrations: "false"
+
+      - name: Verify exactly one executed Movie assembly qualification test
+        shell: bash
+        run: |
+          set -euo pipefail
+          result_dir="$(mktemp -d)"
+          trap 'rm -rf "$result_dir"' EXIT
+          dotnet test apps/api.Tests/Taslim.Api.Tests.csproj --no-build \
+            --filter 'FullyQualifiedName=Taslim.Api.Tests.MovieFinalAssemblyHostedFfmpegGateTests.Hosted_ci_executes_real_mixed_audio_video_assembly_and_probes_output' \
+            --logger 'trx;LogFileName=qualification.trx' --results-directory "$result_dir"
+          python3 - "$result_dir/qualification.trx" <<'PYTHON'
+          import sys
+          from xml.etree import ElementTree
+
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          results = root.findall("./{*}Results/{*}UnitTestResult")
+          expected = "Taslim.Api.Tests.MovieFinalAssemblyHostedFfmpegGateTests.Hosted_ci_executes_real_mixed_audio_video_assembly_and_probes_output"
+          if len(results) != 1 or results[0].get("testName") != expected or results[0].get("outcome") != "Passed":
+              sys.exit("Expected exactly one executed and passing Movie assembly qualification test.")
+          PYTHON
 
   e2e:
     name: Browser E2E
@@ -143,7 +207,9 @@ jobs:
       # "connection refused" after 120s while passing heads exhausted
       # attempts 40 and 58 of 60.
       - name: Build API before the health window
-        run: dotnet build apps/api/Taslim.Api.csproj --nologo -v q
+        run: dotnet build scripts/academic-e2e-host/Taslim.AcademicE2e.csproj --nologo -v q
+      - name: Install PDF text reader for download assertions
+        run: sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Start API
         env:
           # Widen the wait budget (120 x 2s = 240s) so a slow-but-healthy
@@ -155,12 +221,16 @@ jobs:
           Database__ApplyMigrations: "true"
           AllowedOrigins__0: http://localhost:3000
           AcademicWorkflow__PlanEnabled: "true"
+          AcademicWorkflow__DiscoveryEnabled: "true"
+          AcademicSourceDiscovery__Enabled: "true"
+          AcademicSourceDiscovery__OpenAlexEnabled: "true"
+          AcademicSourceDiscovery__OpenLibraryEnabled: "true"
           Ai__OpenAI__Enabled: "false"
           Files__StorageProvider: Local
           Files__LocalRootPath: ${{ github.workspace }}/.e2e-files
         run: |
           mkdir -p .e2e-files
-          nohup dotnet run --project apps/api --urls http://127.0.0.1:5000 > /tmp/taslim-api.log 2>&1 &
+          (cd apps/api && nohup dotnet ../../scripts/academic-e2e-host/bin/Debug/net8.0/Taslim.AcademicE2e.dll --urls http://127.0.0.1:5000 > /tmp/taslim-api.log 2>&1) &
           bash scripts/api-health-smoke.sh http://127.0.0.1:5000
       - name: Run browser tests
         env:
@@ -180,17 +250,148 @@ jobs:
             /tmp/taslim-api.log
           if-no-files-found: ignore
 
+  pdf-signed-in-acceptance:
+    name: Signed-in isolated PDF acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb # postgres:15 linux/amd64
+        env:
+          POSTGRES_USER: taslim
+          POSTGRES_PASSWORD: acceptance-only
+          POSTGRES_DB: taslim_pdf_acceptance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U taslim -d taslim_pdf_acceptance"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - name: Build the isolated browser API host
+        run: dotnet build scripts/pdf-acceptance-e2e-host/Taslim.PdfAcceptanceE2e.csproj --nologo -v q
+      - name: Build and start the dedicated finite-memory worker on an internal network
+        id: worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --tag taslim-pdf-worker:acceptance apps/pdf-extraction-worker
+          docker build --tag taslim-pdf-worker:acceptance-timeout \
+            --file apps/pdf-extraction-worker/tests/timeout-container/Dockerfile \
+            apps/pdf-extraction-worker/tests/timeout-container
+          docker network create --internal taslim-pdf-acceptance >/dev/null
+          worker=$(docker run --detach --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 32 \
+            --memory 512m --memory-swap 512m --cpus 1 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --network taslim-pdf-acceptance \
+            --env PDF_WORKER_TIMEOUT_MS=10000 --env PDF_WORKER_MAX_CONCURRENCY=1 \
+            --name taslim-pdf-acceptance-worker taslim-pdf-worker:acceptance-timeout)
+          echo "PDF_ACCEPTANCE_WORKER_CONTAINER_ID=$worker" >> "$GITHUB_ENV"
+          echo "container_id=$worker" >> "$GITHUB_OUTPUT"
+          # An internal bridge does not publish host ports. The Linux runner
+          # hosting the test API can reach the worker on that bridge directly.
+          worker_ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "taslim-pdf-acceptance").IPAddress}}' "$worker")
+          test -n "$worker_ip"
+          endpoint="http://$worker_ip:8080"
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors --max-time 3 "$endpoint/health/ready" > "$RUNNER_TEMP/pdf-worker-ready.json"
+          python3 - "$RUNNER_TEMP/pdf-worker-ready.json" <<'PYTHON'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as source:
+              ready = json.load(source)
+          assert ready["status"] == "ready", ready
+          assert ready["memoryLimitBytes"] == 512 * 1024 * 1024, ready
+          assert ready["timeoutMilliseconds"] == 10_000, ready
+          assert ready["maximumConcurrency"] == 1, ready
+          print("Worker cgroup ready: 512 MiB limit, 10,000 ms parser deadline, one active parser.")
+          PYTHON
+      - name: Start the real API with test-only Chat and isolated worker configuration
+        shell: bash
+        env:
+          ASPNETCORE_ENVIRONMENT: Development
+          ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=taslim_pdf_acceptance;Username=taslim;Password=acceptance-only
+          Database__ApplyMigrations: "true"
+          AllowedOrigins__0: http://localhost:3000
+          Ai__OpenAI__Enabled: "false"
+          Ai__AllowMockProvider: "true"
+          Billing__CustomerChargingEnabled: "false"
+          Files__StorageProvider: Local
+          Files__LocalRootPath: ${{ runner.temp }}/pdf-acceptance-files
+          PdfExtractionWorker__Enabled: "true"
+          PdfExtractionWorker__BaseAddress: ${{ steps.worker.outputs.endpoint }}
+          PdfExtractionWorker__TimeoutMilliseconds: "20000"
+          SMOKE_MAX_ATTEMPTS: "120"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pdf-acceptance-files"
+          (
+            cd apps/api
+            nohup dotnet ../../scripts/pdf-acceptance-e2e-host/bin/Debug/net8.0/Taslim.PdfAcceptanceE2e.dll \
+              --urls http://127.0.0.1:5000 > "$RUNNER_TEMP/pdf-acceptance-api.log" 2>&1 &
+            echo $! > "$RUNNER_TEMP/pdf-acceptance-api.pid"
+          )
+          echo "PDF_ACCEPTANCE_API_PID=$(cat "$RUNNER_TEMP/pdf-acceptance-api.pid")" >> "$GITHUB_ENV"
+          bash scripts/api-health-smoke.sh http://127.0.0.1:5000
+      - name: Run the isolated signed-in PDF acceptance spec
+        env:
+          E2E_API_URL: http://localhost:5000
+          NEXT_PUBLIC_API_URL: http://localhost:5000
+          E2E_TEST_PASSWORD: E2eStrongPassword!123
+          PDF_ACCEPTANCE_E2E: "true"
+          PDF_WORKER_CONTAINER_ID: ${{ steps.worker.outputs.container_id }}
+          PDF_WORKER_ENDPOINT: ${{ steps.worker.outputs.endpoint }}
+          PDF_WORKER_MEMORY_LIMIT_BYTES: "536870912"
+          PDF_WORKER_TIMEOUT_MS: "10000"
+          CI: "true"
+        run: npm run test:e2e --workspace @taslim/web -- --project=chromium --retries=0 --workers=1 e2e/pdf-extraction-signed-in-acceptance.spec.ts
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pdf-signed-in-acceptance-${{ github.sha }}
+          path: |
+            apps/web/test-results
+            apps/web/playwright-report
+            ${{ runner.temp }}/pdf-worker-ready.json
+            ${{ runner.temp }}/pdf-acceptance-api.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Stop test processes and remove the private worker network
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${PDF_ACCEPTANCE_API_PID:-}" ]]; then
+            kill "$PDF_ACCEPTANCE_API_PID" 2>/dev/null || true
+          fi
+          if [[ -n "${PDF_ACCEPTANCE_WORKER_CONTAINER_ID:-}" ]]; then
+            docker rm --force "$PDF_ACCEPTANCE_WORKER_CONTAINER_ID" >/dev/null 2>&1 || true
+          fi
+          docker network rm taslim-pdf-acceptance >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/pdf-acceptance-files"
+
   autopilot-gate:
     name: Autopilot next-wave gate
     # This gate is specific to main/next-wave integration, with this explicitly
     # opted-in issue branch added so all seven checks can bind to its pushed head.
     # Do not make the next-wave policy reject chained PRs on other dependency bases.
-    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/taslim-autopilot-next-wave' || github.ref == 'refs/heads/feat/academic-workflow-plan-slice-20261125' || (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'feature/taslim-autopilot-next-wave')) }}
+    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/taslim-autopilot-next-wave' || github.ref == 'refs/heads/feat/academic-workflow-plan-slice-20261125' || github.ref == 'refs/heads/parallel/academy-plan-discover-report-1267' || (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'feature/taslim-autopilot-next-wave')) }}
     runs-on: ubuntu-latest
     env:
       # Permit only this explicitly opted-in push branch as the expected ref;
       # all other contexts keep the gate's dedicated next-wave default.
-      NEXT_WAVE_EXPECTED_BRANCH: ${{ github.ref == 'refs/heads/feat/academic-workflow-plan-slice-20261125' && 'feat/academic-workflow-plan-slice-20261125' || 'feature/taslim-autopilot-next-wave' }}
+      NEXT_WAVE_EXPECTED_BRANCH: ${{ github.ref == 'refs/heads/feat/academic-workflow-plan-slice-20261125' && 'feat/academic-workflow-plan-slice-20261125' || github.ref == 'refs/heads/parallel/academy-plan-discover-report-1267' && 'parallel/academy-plan-discover-report-1267' || 'feature/taslim-autopilot-next-wave' }}
     services:
       postgres:
         image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb # postgres:15 linux/amd64
@@ -223,3 +424,109 @@ jobs:
           ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=taslim_fresh;Username=taslim;Password=change-me
           Database__ApplyMigrations: "false"
         run: bash scripts/autopilot-next-wave-gate.sh
+
+  academy-staging:
+    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || github.head_ref == 'academy/humanize-writing') && github.event.pull_request.head.repo.full_name == github.repository }}
+    concurrency:
+      group: academy-staging-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    name: Signed-in staging with live catalogs and actual exports
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb # postgres:15 linux/amd64
+        env:
+          POSTGRES_USER: taslim
+          POSTGRES_PASSWORD: acceptance-only
+          POSTGRES_DB: academic_staging
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U taslim -d academic_staging"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      NEXT_PUBLIC_API_URL: https://localhost:5443
+      NEXT_PUBLIC_ACADEMIC_RESEARCH_ENABLED: "true"
+      DOTNET_NOLOGO: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - run: sudo apt-get install -y --no-install-recommends poppler-utils
+      - name: Build the API and visible Web from the candidate
+        run: |
+          dotnet build apps/api/Taslim.Api.csproj --nologo -v q
+          npm run build --workspace @taslim/web
+      - name: Start isolated API with real book and journal adapters
+        env:
+          ASPNETCORE_ENVIRONMENT: Development
+          ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=academic_staging;Username=taslim;Password=acceptance-only
+          Database__ApplyMigrations: "true"
+          AllowedOrigins__0: http://localhost:3000
+          AcademicWorkflow__PlanEnabled: "true"
+          AcademicWorkflow__DiscoveryEnabled: "true"
+          AcademicSourceDiscovery__Enabled: "true"
+          AcademicSourceDiscovery__OpenAlexEnabled: "true"
+          AcademicSourceDiscovery__OpenLibraryEnabled: "true"
+          AcademicSourceDiscovery__MaxPages: "1"
+          AcademicSourceDiscovery__MaxResultsPerProvider: "10"
+          AcademicSourceDiscovery__MaxPerPage: "10"
+          AcademicSourceDiscovery__MaxAttempts: "2"
+          AcademicSourceDiscovery__RequestTimeoutSeconds: "6"
+          AcademicSourceDiscovery__DiscoveryBudgetSeconds: "20"
+          Ai__OpenAI__Enabled: "false"
+          Billing__CustomerChargingEnabled: "false"
+          Files__StorageProvider: Local
+          Files__LocalRootPath: ${{ runner.temp }}/academy-files
+          SMOKE_MAX_ATTEMPTS: "120"
+        run: |
+          openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -subj '/CN=localhost' \
+            -addext 'subjectAltName=DNS:localhost' -keyout "$RUNNER_TEMP/academy.key" -out "$RUNNER_TEMP/academy.crt"
+          export Kestrel__Certificates__Default__Path="$RUNNER_TEMP/academy.crt"
+          export Kestrel__Certificates__Default__KeyPath="$RUNNER_TEMP/academy.key"
+          nohup dotnet run --project apps/api --no-build --no-launch-profile \
+            --Logging:LogLevel:Taslim.Api.AcademicSources.AcademicSourceDiscoveryService Debug \
+            --urls 'http://127.0.0.1:5000;https://localhost:5443' > "$RUNNER_TEMP/academy-api.log" 2>&1 &
+          bash scripts/api-health-smoke.sh http://127.0.0.1:5000
+      - name: Start the fresh production-mode Web build
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/academy.crt
+        run: |
+          nohup npm run start --workspace @taslim/web -- --port 3000 > "$RUNNER_TEMP/academy-web.log" 2>&1 &
+          curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://localhost:3000/login >/dev/null
+      - name: Verify save, reopen, catalog bounds and both citation-bearing files
+        env:
+          ACADEMY_E2E_LIVE_CATALOGS: "1"
+          E2E_WEB_URL: http://localhost:3000
+          E2E_API_URL: http://localhost:3000
+        run: npm run test:e2e --workspace @taslim/web -- --project=chromium --retries=0 --workers=1 e2e/academic-plan-vertical-slice.spec.ts
+      - name: Report bounded catalog outcomes
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/academy-api.log" ]]; then
+            # Emit only fixed catalog/status names and a numeric count. The raw
+            # log includes other application events and is never uploaded.
+            grep -Eo 'Academic catalog outcome\. Catalog=(openalex|openlibrary) Status=(ok|empty|partial|failed|disabled) Records=[0-9]{1,3}$' \
+              "$RUNNER_TEMP/academy-api.log" | sort | uniq -c | head -40 || true
+          fi
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: academy-staging-${{ github.event.pull_request.head.sha }}
+          path: |
+            apps/web/test-results
+            apps/web/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7
