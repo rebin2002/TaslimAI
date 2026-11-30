@@ -47,7 +47,8 @@ public sealed class MovieDurationFailureAccountingTests : IClassFixture<MissingM
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
             client, title: "Movie measured duration failure fixture");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory,
             client,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic FFmpeg output without provider duration" },
@@ -88,6 +89,17 @@ public sealed class MissingMeasuredDurationMovieProvider : IMovieVideoProvider
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
 
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
@@ -142,6 +154,17 @@ public sealed class MovieFailureCostProvider(string currency, decimal? actual, d
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
 
     public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
         Task.FromResult(new MovieVideoSubmission("failure-cost-synthetic"));
@@ -172,8 +195,8 @@ public sealed class MovieInvalidOutputCostAccountingTests
             setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie failure cost fixture");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory, client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic invalid duration" }, idempotencyKey: $"invalid-cost-{Guid.NewGuid():N}");
         var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
         Assert.Equal("Failed", terminal.Status);
@@ -244,8 +267,8 @@ public sealed class MalformedMetadataMovieTests : IClassFixture<MalformedMetadat
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie malformed publication metadata");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory, client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic output with invalid metadata" },
             idempotencyKey: $"invalid-metadata-{Guid.NewGuid():N}");
         var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
@@ -303,7 +326,8 @@ public sealed class MovieMeasuredDurationSuccessAccountingTests : IClassFixture<
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
             client, title: "Movie measured duration success fixture");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory,
             client,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic FFmpeg output with measured duration" },
@@ -351,6 +375,17 @@ public sealed class MeasuredDurationMovieProvider : IMovieVideoProvider
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
 
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>

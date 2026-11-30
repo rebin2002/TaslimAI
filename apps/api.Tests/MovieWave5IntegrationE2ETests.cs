@@ -367,22 +367,20 @@ public sealed class MovieWave5SafetyE2ETests : IClassFixture<MovieWave5SafetyApi
         Assert.False(readiness!.Provider.Ready);
         Assert.Empty(readiness.Provider.SupportedOperations);
 
-        var response = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(client,
+        using var response = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Provider-off safety attempt" },
             idempotencyKey: "last-seed-wave5-provider-off");
-        var failed = await WaitForTerminalAsync(client, response.Job.Id);
-        Assert.Equal(GenerationJobStatus.Failed.ToString(), failed.Status);
-        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnavailable, failed.ErrorCode);
-        Assert.Empty(failed.Outputs);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("MOVIE_PROVIDER_UNAVAILABLE", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == response.Job.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == response.Job.Id));
-        Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == response.Job.Id));
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.IdempotencyKey == "last-seed-wave5-provider-off"));
+        Assert.Empty(await db.MovieClips.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.UsageTransactions.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.Assets.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.GenerationJobOutputs.AsNoTracking().ToListAsync());
         Assert.Equal(0m, (await client.GetFromJsonAsync<UsageSummaryDto>($"/api/workspaces/{fixture.Owner.PersonalWorkspace.Id}/usage/summary"))!.CustomerChargedAmount);
     }
 
