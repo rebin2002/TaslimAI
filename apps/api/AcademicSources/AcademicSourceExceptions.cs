@@ -33,6 +33,12 @@ public sealed class AcademicSourceRejectedException(AcademicProviderErrorDetails
 public sealed class AcademicSourceMalformedException(AcademicProviderErrorDetails? details = null, Exception? inner = null)
     : AcademicSourceException("The academic source service returned an unexpected response.", details, inner);
 
+internal sealed class AcademicPartialSearchException(IReadOnlyList<AcademicSourceRecord> records, Exception inner)
+    : Exception("A later catalog page could not be retrieved.", inner)
+{
+    public IReadOnlyList<AcademicSourceRecord> Records { get; } = records;
+}
+
 public static class AcademicSourceFailureCategories
 {
     public const string RateLimited = "rate_limited";

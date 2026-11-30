@@ -43,11 +43,23 @@ public sealed record AcademicProjectCreateInput
     public required string Discipline { get; init; }
     public AcademicResearchLevel Level { get; init; } = AcademicResearchLevel.Masters;
     public AcademicMethod Method { get; init; } = AcademicMethod.SystematicReview;
+    public IReadOnlyList<AcademicMethod> SelectedMethods { get; init; } = [];
     public AcademicCitationStyle CitationStyle { get; init; } = AcademicCitationStyle.Apa7;
     public string Language { get; init; } = "en";
     public int MaxDiscoverySources { get; init; } = 120;
     public int MaxEvidencePerSource { get; init; } = 6;
     public IReadOnlyList<string> TargetChapterHeadings { get; init; } = [];
+    public string? WorkingTitle { get; init; }
+    public string? GeographicScope { get; init; }
+    public string? PopulationOrContext { get; init; }
+    public string? TimePeriod { get; init; }
+    public IReadOnlyList<string> SubQuestions { get; init; } = [];
+    public IReadOnlyList<string> Keywords { get; init; } = [];
+    public int? MinimumSources { get; init; }
+    public int? MinimumPeerReviewed { get; init; }
+    public IReadOnlyList<string> AllowedSourceTypes { get; init; } = [];
+    public bool RequireFullText { get; init; }
+    public string? ProgrammeRequirements { get; init; }
     public IReadOnlyList<AcademicApprovalKind> RequiredApprovals { get; init; } =
     [
         AcademicApprovalKind.Plan,
@@ -87,7 +99,8 @@ public sealed class AcademicProjectsService(
     TimeProvider clock,
     IEnumerable<IAcademicStageHandler> stageHandlers,
     AcademicProjectionGate projectionGate,
-    ILogger<AcademicProjectsService> logger)
+    ILogger<AcademicProjectsService> logger,
+    IHostApplicationLifetime lifetime)
 {
     /// <summary>Intake ceilings enforced before validation, so a bad value aborts rather than shrinks.</summary>
     public const int AbsoluteMaxDiscoverySources = 400;
@@ -97,17 +110,17 @@ public sealed class AcademicProjectsService(
         [.. stageHandlers.Select(handler => handler.Stage)];
 
     /// <summary>
-    /// Stages whose handler is wired into this process. Empty until the provider lanes
-    /// register through <c>AddAcademicStageHandler</c>, which is exactly what the API
-    /// surfaces as the honest connection status: nothing here pretends a stage exists
-    /// before its lane lands.
+    /// Stages whose handler is wired into this process. The deterministic Plan handler is
+    /// local; later stages are added only through <c>AddAcademicStageHandler</c> as their
+    /// independently reviewed lanes land.
     /// </summary>
     public IReadOnlySet<AcademicStage> ConnectedStages => connectedStages;
 
     public async Task<AcademicProjectServiceResult> CreateAsync(
         Guid workspaceId,
         AcademicProjectCreateInput input,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? createdByUserId = null)
     {
         var request = new AcademicWorkflowRequest
         {
@@ -117,11 +130,23 @@ public sealed class AcademicProjectsService(
             Discipline = (input.Discipline ?? string.Empty).Trim(),
             Level = input.Level,
             Method = input.Method,
+            SelectedMethods = input.SelectedMethods,
             CitationStyle = input.CitationStyle,
             Language = string.IsNullOrWhiteSpace(input.Language) ? "en" : input.Language.Trim(),
             MaxDiscoverySources = input.MaxDiscoverySources,
             MaxEvidencePerSource = input.MaxEvidencePerSource,
             TargetChapterHeadings = input.TargetChapterHeadings,
+            WorkingTitle = input.WorkingTitle,
+            GeographicScope = input.GeographicScope,
+            PopulationOrContext = input.PopulationOrContext,
+            TimePeriod = input.TimePeriod,
+            SubQuestions = input.SubQuestions,
+            Keywords = input.Keywords,
+            MinimumSources = input.MinimumSources,
+            MinimumPeerReviewed = input.MinimumPeerReviewed,
+            AllowedSourceTypes = input.AllowedSourceTypes,
+            RequireFullText = input.RequireFullText,
+            ProgrammeRequirements = input.ProgrammeRequirements,
             Budget = input.Budget,
             RequiredApprovals = input.RequiredApprovals,
             MaxStageAttempts = input.MaxStageAttempts,
@@ -144,6 +169,7 @@ public sealed class AcademicProjectsService(
         var snapshot = new AcademicWorkflowSnapshot
         {
             ProjectId = AcademicWorkflowOrchestrator.DeriveProjectId(workspaceId, request.RequestKey),
+            CreatedByUserId = createdByUserId,
             WorkspaceId = workspaceId,
             RequestKey = request.RequestKey,
             Request = request,
@@ -225,7 +251,18 @@ public sealed class AcademicProjectsService(
         if (snapshot is null) return AcademicProjectServiceResult.NotFound();
 
         var nextStage = FirstActionableStage(snapshot);
-        if (nextStage is AcademicStage stage && !ConnectedStages.Contains(stage))
+        // The final approval and the completion transaction may arrive in different builds.
+        // Keep the verified project resumable if its report writer was disabled between them.
+        if (nextStage is null && snapshot.State == AcademicProjectState.Running && snapshot.ReportJobId is null
+            && snapshot.Approvals.Any(approval => approval.IncludedSourceIds is not null)
+            && !ConnectedStages.Contains(AcademicStage.Verify))
+            nextStage = AcademicStage.Verify;
+        var hasRunningAttempt = snapshot.ActiveAttempt is not null
+            || snapshot.Stages.Any(record => record.State == AcademicStageState.Running);
+        if (snapshot.State == AcademicProjectState.Running
+            && !hasRunningAttempt
+            && nextStage is AcademicStage stage
+            && !ConnectedStages.Contains(stage))
         {
             return new AcademicProjectServiceResult
             {
@@ -237,7 +274,13 @@ public sealed class AcademicProjectsService(
             };
         }
 
-        var run = await engine.ResumeAsync(projectId, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        // Once a bounded run is accepted, the server owns its reserved attempt. A tab can
+        // close while catalogs respond; finish the checkpoint so reopening is sufficient.
+        var runToken = ConnectedStages.Contains(AcademicStage.Discover)
+            && stageHandlers.Any(handler => handler is IAcademicSourceReviewHandler)
+            ? lifetime.ApplicationStopping : cancellationToken;
+        var run = await engine.ResumeAsync(projectId, runToken);
         if (run.Snapshot is null)
         {
             return new AcademicProjectServiceResult
@@ -250,12 +293,25 @@ public sealed class AcademicProjectsService(
             };
         }
 
+        if (run.Status is AcademicWorkflowRunStatus.RevisionConflict or AcademicWorkflowRunStatus.AttemptInProgress)
+        {
+            return new AcademicProjectServiceResult
+            {
+                Status = AcademicProjectServiceStatus.Conflict,
+                Snapshot = run.Snapshot,
+                Code = run.Code ?? (run.Status == AcademicWorkflowRunStatus.AttemptInProgress
+                    ? "STAGE_ATTEMPT_IN_PROGRESS"
+                    : "CHECKPOINT_CONFLICT"),
+                Detail = run.Detail ?? "Another worker owns the current stage attempt; reload and retry later.",
+            };
+        }
+
         // A resume that lost the checkpoint race returns the loser's copy of the tree.
         // Projecting it here would rewrite the derived evidence tables from state the
         // durable store already rejected, so the conflict path never projects; the
         // winner's response projected the committed revision.
         var projected = run.Status != AcademicWorkflowRunStatus.RevisionConflict
-            && await ProjectEvidenceAsync(run.Snapshot, cancellationToken);
+            && await ProjectEvidenceAsync(run.Snapshot, runToken);
         return new AcademicProjectServiceResult
         {
             Status = AcademicProjectServiceStatus.Ok,
@@ -266,23 +322,70 @@ public sealed class AcademicProjectsService(
         };
     }
 
-    public async Task<AcademicProjectServiceResult> SubmitApprovalAsync(
+    /// <summary>
+    /// Explicitly releases a persisted attempt after its worker is known to be abandoned.
+    /// Recovery only writes a failure checkpoint and never invokes a stage handler; the
+    /// next ordinary Run call is a separate action and the prior budget reservation remains.
+    /// </summary>
+    public async Task<AcademicProjectServiceResult> RecoverAbandonedAsync(
         Guid workspaceId,
         Guid projectId,
-        AcademicApprovalKind kind,
-        AcademicApprovalDecision decision,
-        string? notes,
-        Guid userId,
+        long expectedRevision,
+        Guid? attemptId,
+        Guid verifiedByUserId,
+        string verificationReason,
         CancellationToken cancellationToken)
     {
         var snapshot = await LoadFencedAsync(workspaceId, projectId, cancellationToken);
         if (snapshot is null) return AcademicProjectServiceResult.NotFound();
 
-        var submission = await engine.SubmitApprovalDecisionAsync(projectId, kind, decision, notes, userId, cancellationToken);
+        var recovered = await engine.RecoverAbandonedAttemptAsync(
+            projectId, expectedRevision, attemptId, verifiedByUserId, verificationReason, cancellationToken);
+        if (recovered.Snapshot is null)
+            return AcademicProjectServiceResult.NotFound(recovered.Code ?? "PROJECT_NOT_FOUND");
+
+        if (recovered.Status == AcademicWorkflowRunStatus.RevisionConflict)
+        {
+            return new AcademicProjectServiceResult
+            {
+                Status = AcademicProjectServiceStatus.Conflict,
+                Snapshot = recovered.Snapshot,
+                Code = recovered.Code ?? "CHECKPOINT_CONFLICT",
+                Detail = recovered.Detail ?? "Reload the project before recovering its active attempt.",
+            };
+        }
+
+        return new AcademicProjectServiceResult
+        {
+            Status = AcademicProjectServiceStatus.Ok,
+            Snapshot = recovered.Snapshot,
+            Code = recovered.Code ?? string.Empty,
+            Detail = recovered.Detail ?? string.Empty,
+        };
+    }
+
+    public async Task<AcademicProjectServiceResult> SubmitApprovalAsync(
+        Guid workspaceId,
+        Guid projectId,
+        AcademicApprovalKind kind,
+        string approvalKey,
+        long checkpointRevision,
+        AcademicApprovalDecision decision,
+        string? notes,
+        Guid userId,
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? includedSourceIds = null)
+    {
+        var snapshot = await LoadFencedAsync(workspaceId, projectId, cancellationToken);
+        if (snapshot is null) return AcademicProjectServiceResult.NotFound();
+
+        var submission = await engine.SubmitApprovalDecisionAsync(
+            projectId, kind, approvalKey, checkpointRevision, decision, notes, userId, cancellationToken, includedSourceIds);
         var resulting = submission.Snapshot ?? snapshot;
 
         return submission.Status switch
         {
+            AcademicApprovalSubmissionStatus.InvalidSelection => AcademicProjectServiceResult.Invalid(submission.Detail!),
             AcademicApprovalSubmissionStatus.NotFound => AcademicProjectServiceResult.NotFound(),
             AcademicApprovalSubmissionStatus.RevisionConflict => new AcademicProjectServiceResult
             {
@@ -290,6 +393,20 @@ public sealed class AcademicProjectsService(
                 Snapshot = resulting,
                 Code = "CHECKPOINT_CONFLICT",
                 Detail = "Another writer advanced the project first; reload and retry.",
+            },
+            AcademicApprovalSubmissionStatus.CheckpointMismatch => new AcademicProjectServiceResult
+            {
+                Status = AcademicProjectServiceStatus.Conflict,
+                Snapshot = resulting,
+                Code = "CHECKPOINT_MISMATCH",
+                Detail = "The submitted approval key or revision does not match the pending checkpoint; reload and retry.",
+            },
+            AcademicApprovalSubmissionStatus.DecisionConflict => new AcademicProjectServiceResult
+            {
+                Status = AcademicProjectServiceStatus.Conflict,
+                Snapshot = resulting,
+                Code = "APPROVAL_DECISION_CONFLICT",
+                Detail = "A different decision was already committed for this checkpoint; reload the project.",
             },
             AcademicApprovalSubmissionStatus.NoPendingApproval => new AcademicProjectServiceResult
             {

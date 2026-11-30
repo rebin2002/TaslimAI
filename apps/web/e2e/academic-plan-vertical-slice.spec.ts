@@ -1,0 +1,225 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import { E2E_API_URL, apiJson, expect, loginInUi, registerInUi, test } from "./fixtures";
+import type { AcademicReportSummary } from "../src/lib/academicExportApi";
+
+const run = promisify(execFile);
+const hosted = process.env.ACADEMY_E2E_HOSTED === "1";
+const liveCatalogs = hosted || process.env.ACADEMY_E2E_LIVE_CATALOGS === "1";
+const journalTitle = "Access to medicines in the study region";
+const bookTitle = "A catalogue guide to medicine access";
+
+function normalize(text: string) {
+  // PDF line wrapping and discretionary hyphens depend on the chosen design.
+  return text.normalize("NFKC").replace(/[\s\u00ad]+/g, "");
+}
+
+async function documentText(path: string, format: "docx" | "pdf") {
+  if (format === "pdf") return (await run("pdftotext", ["-raw", path, "-"])).stdout;
+  const script = [
+    "import sys, zipfile, xml.etree.ElementTree as ET",
+    "with zipfile.ZipFile(sys.argv[1]) as archive:",
+    "    root = ET.fromstring(archive.read('word/document.xml'))",
+    "    print(' '.join(node.text or '' for node in root.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t')))",
+  ].join("\n");
+  return (await run("python3", ["-c", script, path])).stdout;
+}
+
+if (hosted) test.use({ screenshot: "off", video: "off", trace: "off" });
+
+test("signed-in Academy research survives reopen and exports the reviewed citations in Word and PDF", async ({ page, testUser }, testInfo) => {
+  test.setTimeout(liveCatalogs ? 240_000 : 120_000);
+  if (hosted) {
+    if (!process.env.E2E_WEB_URL?.startsWith("https://") || !process.env.E2E_API_URL?.startsWith("https://"))
+      throw new Error("Set the HTTPS Web and API URLs for the environment being verified.");
+    const email = process.env.ACADEMY_E2E_EMAIL;
+    const password = process.env.ACADEMY_E2E_PASSWORD;
+    if (!email || !password) throw new Error("Set ACADEMY_E2E_EMAIL and ACADEMY_E2E_PASSWORD for a dedicated acceptance account.");
+    await loginInUi(page, { ...testUser, email, password });
+  } else {
+    if (![E2E_API_URL, testInfo.project.use.baseURL ?? ""].every(url => ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)))
+      throw new Error("Use hosted acceptance mode for remote environments.");
+    await registerInUi(page, testUser);
+  }
+  const auth = await apiJson<{ personalWorkspace: { id: string } }>(page.request, "GET", "/api/auth/me");
+  const invalidSearch = await page.request.get(`${E2E_API_URL}/api/workspaces/${auth.personalWorkspace.id}/academic-sources/search`, {
+    params: { q: "medicines", pageSize: 26 },
+  });
+  expect(invalidSearch.status()).toBe(400);
+  expect((await invalidSearch.json()).error.fields.pageSize).toBeTruthy();
+
+  // Hosted mode uses a broad, public topic with live catalogs. CI uses a law
+  // and policy brief that exercises scope and persisted keywords in more detail.
+  const workingTitle = `Medicine availability study ${randomUUID().slice(0, 8)}`;
+  const researchQuestion = liveCatalogs ? "What affects access to essential medicines?" :
+    "How do pharmaceutical market-access and regulation policies affect medicine availability in the Kurdistan Region of Iraq?";
+  const keywords = liveCatalogs ? "essential medicines, availability" :
+    "pharmaceutical market access, medicines regulation, Kurdistan Region of Iraq, medicine availability";
+
+  await page.goto("/create/research");
+  const academicEntry = page.getByRole("link", { name: /academic research/i });
+  await expect(academicEntry).toBeVisible();
+  await expect(page.getByLabel("Research question")).toBeVisible();
+  await academicEntry.click();
+
+  await expect(page).toHaveURL(/\/create\/research\/academic$/);
+  await expect(page.getByRole("heading", { name: "Academic Research Studio" })).toBeVisible();
+  await page.getByLabel(/discipline/i).selectOption("law_and_policy");
+  await page.getByRole("button", { name: "Use common practice for this discipline" }).click();
+
+  // The plan is constrained to scholarly material; books and journal articles
+  // are first-class source types for this synthetic regulation topic.
+  await expect(page.getByRole("checkbox", { name: "Book", exact: true })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: /journal article/i })).toBeChecked();
+
+  await page.getByLabel("Working title", { exact: true }).fill(workingTitle);
+  await page.getByLabel(/research question/i).fill(researchQuestion);
+  if (!liveCatalogs) {
+    await page.getByLabel("Geographic scope", { exact: true }).fill("Kurdistan Region of Iraq");
+    await page.getByLabel("Population or context", { exact: true }).fill("Pharmaceutical market access, regulation, and medicine availability");
+    await page.getByLabel("Time period", { exact: true }).fill("2015–2026");
+  }
+  await page.getByLabel("Keywords", { exact: true }).fill(keywords);
+
+  const creation = page.waitForResponse(response =>
+    response.request().method() === "POST" && /\/workspaces\/[^/]+\/academic-projects$/.test(new URL(response.url()).pathname));
+  await page.getByRole("button", { name: "Save and prepare plan", exact: true }).click();
+  const projectId: string = (await (await creation).json()).project.projectId;
+  expect(projectId).toMatch(/^[\da-f-]{36}$/i);
+  await expect(page.getByRole("heading", { name: "Research plan for review", exact: true })).toBeVisible();
+  const savedPlanArtifact = page.getByRole("heading", { name: "Research plan for review", exact: true }).locator("..");
+  await expect(savedPlanArtifact.locator("p").filter({ hasText: researchQuestion })).toContainText(researchQuestion);
+  await expect(savedPlanArtifact.locator("p").filter({ hasText: keywords })).toContainText(keywords);
+  await expect(page.getByRole("heading", { name: "Suggested scholarly search queries", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve plan and search", exact: true })).toBeVisible();
+
+  // The panel reloads the latest saved workspace project after navigation;
+  // assert that the Plan and the entire keyword list came back from persistence.
+  await page.reload();
+  await expect(page).toHaveURL(/\/create\/research\/academic$/);
+  await expect(page.getByRole("heading", { name: "Academic Research Studio" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Research plan for review", exact: true })).toBeVisible();
+  const reloadedPlanArtifact = page.getByRole("heading", { name: "Research plan for review", exact: true }).locator("..");
+  await expect(reloadedPlanArtifact.locator("p").filter({ hasText: keywords })).toContainText(keywords);
+  await expect(page.getByRole("button", { name: "Approve plan and search", exact: true })).toBeVisible();
+
+  const approve = (name: string) => page.getByRole("button", { name, exact: true });
+  const discoveryResult = page.waitForResponse(response => response.request().method() === "POST"
+    && new URL(response.url()).pathname === `/api/academic-projects/${projectId}/run`, { timeout: 120_000 });
+  await approve("Approve plan and search").click();
+  const discoveryResponse = await discoveryResult;
+  const outcome = await discoveryResponse.json();
+  const records: { sourceType: string; screening: string }[] = Array.isArray(outcome.sources) ? outcome.sources : [];
+  const code = typeof outcome.error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(outcome.error.code) ? outcome.error.code : null;
+  const discoveryEvidence = {
+    catalogMode: liveCatalogs ? "live" : "fixture",
+    httpStatus: discoveryResponse.status(), code,
+    partial: typeof outcome.discoveryPartial === "boolean" ? outcome.discoveryPartial : null,
+    books: records.filter(row => row.sourceType === "book").length,
+    journalArticles: records.filter(row => row.sourceType === "journal_article").length,
+    eligibleRecords: records.filter(row => row.screening === "Included").length,
+  };
+  console.info("Academy discovery", JSON.stringify(discoveryEvidence));
+  await testInfo.attach("discovery", { body: JSON.stringify(discoveryEvidence), contentType: "application/json" });
+  expect(discoveryResponse.status()).toBe(200);
+  const reviews = page.getByRole("group", { name: "Review sources", exact: true });
+  await expect(reviews).toBeVisible({ timeout: liveCatalogs ? 120_000 : 15_000 });
+  await expect(approve("Approve sources and build evidence")).toBeDisabled();
+  await expect(reviews.getByText(/^Book · /).first()).toBeVisible();
+  await expect(reviews.getByText(/^Journal article · /i).first()).toBeVisible();
+  if (!liveCatalogs) {
+    await expect(reviews.getByRole("checkbox", { name: bookTitle, exact: true })).toBeDisabled();
+    await expect(reviews.getByRole("checkbox", { name: "Essential medicines policy handbook", exact: true })).toBeDisabled();
+  }
+  const source = liveCatalogs ? reviews.locator('input[type="checkbox"]:enabled').first()
+    : reviews.getByRole("checkbox", { name: journalTitle, exact: true });
+  await expect(source).toBeEnabled();
+  const selectedTitle = (await source.locator("..").innerText()).trim();
+  expect(selectedTitle).toBeTruthy();
+  const sourceRow = source.locator("..").locator("..");
+  await sourceRow.getByText("Read abstract", { exact: true }).click();
+  await expect(sourceRow.locator("details[open] p")).toHaveText(/\S/);
+  await source.check();
+  await approve("Approve sources and build evidence").click();
+  await approve("Approve evidence and draft report").click();
+  const draft = approve("Approve draft and verify citations");
+  const final = approve("Approve and save report");
+  await expect(draft.or(final)).toBeVisible();
+  if (await draft.isVisible()) await draft.click();
+  await final.click();
+
+  const exportLink = page.getByRole("link", { name: "Choose a template and export", exact: true });
+  await expect(exportLink).toBeVisible();
+  const exportHref = await exportLink.getAttribute("href");
+  const jobId = new URL(exportHref!, page.url()).searchParams.get("job");
+  expect(jobId).toMatch(/^[\da-f-]{36}$/i);
+  const report = page.getByRole("article").filter({ has: page.getByRole("heading", { name: "Research report", exact: true }) });
+  await expect(report).toContainText(selectedTitle);
+  const displayedReport = await report.innerText();
+
+  await page.goto("/create/research");
+  await page.getByRole("link", { name: /academic research/i }).click();
+  await page.getByRole("combobox", { name: /^Saved plans/i }).selectOption(projectId);
+  await approve("Load saved plan").click();
+  await expect(report).toHaveText(displayedReport, { useInnerText: true });
+  await expect(exportLink).toHaveAttribute("href", exportHref!);
+  await exportLink.click();
+  await expect(page.getByLabel("Saved report", { exact: true })).toHaveValue(jobId!);
+  const summaryPath = `/api/academic-export/jobs/${jobId}/report`;
+  const saved = await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath);
+  expect(saved.jobId).toBe(jobId);
+  expect(saved.title).toBe(workingTitle);
+  expect(saved.sectionCount).toBeGreaterThan(0);
+  expect(saved.sourceContentHash).toBeTruthy();
+  const citation = saved.sources.find(row => row.title === selectedTitle);
+  expect(citation?.citationId).toBeTruthy();
+  expect(citation?.fullTextAccessed).toBe(false);
+  expect(saved.fullTextSourceCount).toBe(0);
+
+  async function exportAccounting() {
+    const jobs = await apiJson<{ totalCount: number }>(page.request, "GET",
+      `/api/generation/jobs?workspaceId=${auth.personalWorkspace.id}&jobType=research.generate&pageSize=1`);
+    const account = await apiJson<{ credits: { totalRemaining: number }; transactions: { id: string }[] }>(
+      page.request, "GET", `/api/workspaces/${auth.personalWorkspace.id}/billing`);
+    return { reports: jobs.totalCount, remaining: account.credits.totalRemaining, ledger: account.transactions.map(entry => entry.id) };
+  }
+  const beforeExport = await exportAccounting();
+  const disclosure = "Catalog abstracts were reviewed for this synthetic acceptance report.";
+  await page.getByLabel("AI-use disclosure", { exact: true }).fill(disclosure);
+  await page.getByRole("combobox", { name: /^Direction/i }).selectOption("ltr");
+  await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
+  for (const format of ["docx", "pdf"] as const) {
+    const downloadPromise = page.waitForEvent("download");
+    const responsePromise = page.waitForResponse(response =>
+      response.request().method() === "POST" && new URL(response.url()).pathname === `/api/academic-export/jobs/${jobId}/export`);
+    await approve(`Export as ${format.toUpperCase()}`).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format}$`));
+    const file = testInfo.outputPath(`reviewed-report.${format}`);
+    await download.saveAs(file);
+    const text = normalize(await documentText(file, format));
+    expect(text).toContain(normalize(saved.title));
+    expect(text).toContain(normalize(selectedTitle));
+    expect(text).toContain(normalize(disclosure));
+    // At least one inline reference plus its matching bibliography entry.
+    const marker = `[${citation!.citationId}]`;
+    const bibliographyStart = text.lastIndexOf(marker);
+    expect(text.slice(0, bibliographyStart)).toContain(marker);
+    const bibliographyEntry = text.slice(bibliographyStart + marker.length).split(/\[S[0-9a-f]+\]/i)[0];
+    expect(bibliographyEntry).toContain(normalize(selectedTitle));
+    if (!liveCatalogs) expect(bibliographyEntry).toContain("Author");
+    if (!liveCatalogs) expect(text).toContain(normalize("Medicine availability varied across the surveyed clinics."));
+  }
+
+  // Compare the server's persisted fingerprint and source provenance after both
+  // renderings. A download must not modify the report it just rendered.
+  expect(await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath)).toEqual(saved);
+  expect(await exportAccounting()).toEqual(beforeExport);
+  const invalidExport = await page.request.post(`${E2E_API_URL}/api/academic-export/jobs/${jobId}/export`, {
+    data: { format: "pdf", configurationId: "missing-token" },
+  });
+  expect(invalidExport.status()).toBe(400);
+});
