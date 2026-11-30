@@ -54,6 +54,26 @@ public static class AcademicWritingStyle
                 alternatives[baseline] = replacement;
         }
 
+        var framing = AcademicReportLanguage.For(snapshot.Request.Language);
+        var (brief, review, proposal, oneAbstract) = locale switch
+        {
+            "ar" => ("تتناول هذه المذكرة الأولية ما تفيده المواد التي روجعت بشأن هذا السؤال. {0}",
+                "تسترشد مراجعة الأدلة بهذا السؤال. {0}", "ينطلق تصميم الدراسة المقترحة من هذا السؤال. {0}",
+                "يعرض الملخص المتاح رواية مؤلفيه. ويتطلب تقييم تصميم الدراسة ومقارنة نتائجها الاطلاع على النص الكامل ودراسات مستقلة."),
+            "ku" or "ckb" => ("ئەم پوختە سەرەتاییە لەو ماددانە دەکۆڵێتەوە کە بۆ ئەم پرسیارە پشکنراون. {0}",
+                "ئەم پرسیارە ئاراستەی پێداچوونەوەی بەڵگەکان دیاری دەکات. {0}", "ئەم پرسیارە بنەمای دیزاینی توێژینەوە پێشنیارکراوەکەیە. {0}",
+                "پوختەکە باس لەوە دەکات کە نووسەران ڕاپۆرتیان کردووە. بۆ هەڵسەنگاندنی دیزاین و بەراوردکردنی ئەنجامەکان، دەقی تەواو و توێژینەوەی سەربەخۆ پێویستن."),
+            "zh" => ("本简报围绕以下问题梳理目前已经审阅的材料。{0}", "以下问题贯穿本次证据综述。{0}",
+                "本研究计划的设计围绕以下问题展开。{0}", "目前只有一篇摘要可用于了解作者报告的内容。评价研究设计和比较独立研究的结果，还需要阅读全文并查阅其他研究。"),
+            _ => ("What can the material reviewed so far tell us about this question? {0}",
+                "This question guides the evidence review. {0}", "The research design centres on one question. {0}",
+                "One abstract provides the authors’ account. Assessing the study design requires the full paper, and a comparison requires evidence from independent studies."),
+        };
+        Pair(framing.BriefBasis, brief, plan.ResearchQuestion);
+        Pair(framing.ReviewBasis, review, plan.ResearchQuestion);
+        Pair(framing.ProposalBasis, proposal, plan.ResearchQuestion);
+        Pair(framing.OneAbstract, oneAbstract);
+
         var cited = snapshot.Evidence.Select(item => item.SourceId).ToHashSet(StringComparer.Ordinal);
         if (locale == "en" && cited.Count == 1)
             fluent = fluent with

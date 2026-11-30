@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, api, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { ApiError, api, type AcademicDeliverableSettings, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { AcademicRevisionForm, deliverableLabel } from "./AcademicDeliverableFields";
 import { AcademicProjectSourceIntake, type SourceChange } from "./AcademicProjectSourceIntake";
 import { AcademicWritingReview } from "./AcademicWritingReview";
 import { AcademicWorkflowReview, AcademicWorkflowOutputs } from "./AcademicWorkflowReview";
@@ -91,6 +92,9 @@ export function toCreateInput(brief: AcademicBrief, chapterHeadings: readonly st
   const methods = brief.methodologies.map((method) => methodologyCode[method]);
   return {
     requestKey: key,
+    deliverable: brief.deliverable,
+    researchRationale: brief.deliverable === "ResearchProposal" ? brief.researchRationale.trim() || null : null,
+    plannedMethods: brief.deliverable === "ResearchProposal" ? brief.plannedMethods.trim() || null : null,
     researchQuestion: brief.researchQuestion.trim(),
     discipline: brief.discipline,
     level: brief.level === "doctoral" ? "Doctoral" : "Masters",
@@ -131,6 +135,7 @@ export function formatPlanKeywords(plan: AcademicResearchPlan): string | null {
 
 export type AcademicWorkflowPanelProps = {
   workspaceId: string | null;
+  initialProjectId?: string;
   brief: AcademicBrief;
   chapterHeadings: readonly string[];
   language: string;
@@ -139,7 +144,7 @@ export type AcademicWorkflowPanelProps = {
   labels: AcademicLabelers;
 };
 
-export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, language, canStart, t, labels }: AcademicWorkflowPanelProps) {
+export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, chapterHeadings, language, canStart, t, labels }: AcademicWorkflowPanelProps) {
   const [projects, setProjects] = useState<AcademicProjectSummary[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [project, setProject] = useState<AcademicProjectDto | null>(null);
@@ -199,16 +204,16 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       setHasMoreProjects(saved.length === ACADEMIC_PROJECT_PAGE_SIZE);
       setNextProjectPage(2);
       setListing(false);
-      const latest = saved[0];
-      if (!latest) return;
-      selectedIdRef.current = latest.projectId;
-      setSelectedId(latest.projectId);
+      const target = initialProjectId ?? saved[0]?.projectId;
+      if (!target) return;
+      selectedIdRef.current = target;
+      setSelectedId(target);
       setProject(null);
-      const loaded = await api.getAcademicProject(latest.projectId);
-      if (isCurrentOperation() && selectedIdRef.current === latest.projectId
-        && loaded.project.projectId === latest.projectId && loaded.project.workspaceId === workspaceId) {
-        setProject(loaded);
-      }
+      const loaded = await api.getAcademicProject(target);
+      if (!isCurrentOperation() || selectedIdRef.current !== target) return;
+      if (loaded.project.projectId === target && loaded.project.workspaceId === workspaceId) {
+        remember(loaded);
+      } else setError(translateRef.current("workflow.accessChanged"));
     }).catch(() => {
       if (isCurrentOperation()) {
         setListing(false);
@@ -216,7 +221,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       }
     });
     return () => { active = false; };
-  }, [workspaceId]);
+  }, [workspaceId, initialProjectId]);
 
   async function loadMoreProjects() {
     if (!workspaceId || !hasMoreProjects || listing || busy) return;
@@ -252,7 +257,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       .sort((left, right) => right.updatedAtUtc.localeCompare(left.updatedAtUtc)));
   }
 
-  async function createAndRun(original?: AcademicProjectDto) {
+  async function createAndRun(original?: AcademicProjectDto, settings?: AcademicDeliverableSettings) {
     if (!workspaceId || busy || listing || writingBusy) return;
     if (original ? !original.canStartRevision || original.project.projectId !== selectedIdRef.current : !canStart) return;
     const operationWorkspaceGeneration = workspaceGenerationRef.current;
@@ -267,7 +272,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       workspaceIdRef.current, workspaceGenerationRef.current, intentGenerationRef.current,
     );
     const signature = original
-      ? JSON.stringify(["revision", original.project.projectId, original.project.revision])
+      ? JSON.stringify(["revision", original.project.projectId, original.project.revision, settings])
       : JSON.stringify(toCreateInput(brief, chapterHeadings, language, ""));
     if (!requestKeyRef.current || requestKeyRef.current.signature !== signature) {
       requestKeyRef.current = { signature, key: requestKey() };
@@ -277,7 +282,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
     setError("");
     try {
       const created = original
-        ? await api.startAcademicRevision(original.project.projectId, original.project.revision, operationRequestKey)
+        ? await api.startAcademicRevision(original.project.projectId, original.project.revision, operationRequestKey, settings)
         : await api.createAcademicProject(workspaceId, toCreateInput(brief, chapterHeadings, language, operationRequestKey));
       // The server accepted this logical Create. A later click is a new project,
       // while failures before this response keep the key available for a retry.
@@ -567,15 +572,9 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                 <span className={styles.workflowState}>{displayedProject.project.state}</span>
               </div>
 
-              {displayedProject.canStartRevision ? (
-                <div>
-                  <p id="academic-revision-hint" className={styles.workflowSubtle}>{t("intake.revisionHint")}</p>
-                  <button type="button" className={styles.secondaryButton} aria-describedby="academic-revision-hint"
-                    disabled={listing || busy || writingBusy} onClick={() => void createAndRun(displayedProject)}>
-                    {t("intake.startRevision")}
-                  </button>
-                </div>
-              ) : null}
+              {displayedProject.canStartRevision ? <AcademicRevisionForm
+                key={displayedProject.project.projectId} project={displayedProject} disabled={listing || busy || writingBusy}
+                onStart={settings => void createAndRun(displayedProject, settings)} t={t} /> : null}
               {plan ? <PlanArtifact plan={plan} t={t} labels={labels} /> : (
                 <p className={styles.workflowNotice} role="status">{t("workflow.planNotPrepared")}</p>
               )}
@@ -642,8 +641,11 @@ function PlanArtifact({ plan, t, labels }: { plan: AcademicResearchPlan; t: Acad
   return (
     <div className={styles.workflowArtifact}>
       <h5 className={styles.workflowSubheading}>{t("workflow.planArtifact")}</h5>
+      {plan.deliverable ? <p><strong>{t("report.deliverable")}</strong> {deliverableLabel(plan.deliverable, t)}</p> : null}
       <p><strong>{t("workflow.question")}</strong> {plan.researchQuestion}</p>
       <p><strong>{t("workflow.methodAndStyle")}</strong> {methodologies || labels.methodology("narrative_review")} · {citationStyle}</p>
+      {plan.deliverable === "ResearchProposal" && plan.researchRationale ? <p><strong>{t("report.rationale")}</strong> {plan.researchRationale}</p> : null}
+      {plan.deliverable === "ResearchProposal" && plan.plannedMethods ? <p><strong>{t("report.methods")}</strong> {plan.plannedMethods}</p> : null}
       {keywords ? <p><strong>{t("summary.keywords")}</strong> {keywords}</p> : null}
       {plan.geographicScope ? <p><strong>{t("summary.scope")}</strong> {plan.geographicScope}</p> : null}
       {plan.populationOrContext ? <p><strong>{t("summary.population")}</strong> {plan.populationOrContext}</p> : null}

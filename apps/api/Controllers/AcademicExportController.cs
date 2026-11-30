@@ -37,7 +37,7 @@ public sealed record AcademicExportSourceDto(
     /// that anybody read the work, and the surface must be able to say which of the two it means.</summary>
     string AccessTier,
     bool FullTextAccessed,
-    string AccessNote);
+    string AccessNote, string? InTextCitation = null, string? ReferenceText = null);
 
 public sealed record AcademicExportReportSummaryDto(
     Guid JobId,
@@ -57,7 +57,7 @@ public sealed record AcademicExportReportSummaryDto(
     string SourceContentHash,
     IReadOnlyList<AcademicExportSourceDto> Sources,
     Guid? AcademicProjectId = null,
-    string? WritingMode = null);
+    string? WritingMode = null, string? Deliverable = null, AcademicReportAssessmentDto? Assessment = null);
 
 /// <summary>
 /// Renders an existing saved report under a chosen template configuration. Nothing here creates a
@@ -323,7 +323,10 @@ public sealed class AcademicExportController(
             $"Some sources cannot be cited verifiably in a submitted document ({string.Join("; ", violations.Take(5))}). Review the sources and regenerate the report if the record itself must change.");
     }
 
-    private static AcademicExportReportSummaryDto ToSummary(AcademicSavedReport report) => new(
+    private static AcademicExportReportSummaryDto ToSummary(AcademicSavedReport report)
+    {
+        var layout = new AcademicReportCitations(report);
+        return new(
         report.JobId,
         report.Title,
         report.Subtitle,
@@ -339,7 +342,10 @@ public sealed class AcademicExportController(
         report.SourceContentHash,
         report.Sources.Select(source => new AcademicExportSourceDto(
             source.CitationId, source.Title, source.Url, source.PublishedYear, source.SourceType,
-            source.ContentAccessed, source.AccessTier, source.FullTextAccessed, source.AccessNote)).ToList());
+            source.ContentAccessed, source.AccessTier, source.FullTextAccessed, source.AccessNote,
+            layout.Markers([source.CitationId]), layout.BibliographyLine(source))).ToList(),
+            Deliverable: report.Deliverable, Assessment: report.Assessment);
+    }
 
     private static string Sanitize(string value)
     {

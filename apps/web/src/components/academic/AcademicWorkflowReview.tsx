@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import type { AcademicProjectDto, AcademicWorkflowSource } from "@/lib/api";
+import { AcademicAssessment } from "./AcademicDeliverableFields";
 import { academicExportRoute } from "./academicRoutes";
 import { type AcademicStringKey, type AcademicTranslate } from "./academicStrings";
 import styles from "./AcademicResearchStudio.module.css";
@@ -133,6 +134,7 @@ export function AcademicWorkflowOutputs({ project, t }: { project: AcademicProje
   const failedStage = project.stages.find(stage => stage.state === "Failed");
   return (
     <>
+      {project.assessment ? <AcademicAssessment assessment={project.assessment} t={t} /> : null}
       {failedStage ? <p className={styles.workflowError} role="alert">{t("workflow.stepFailed")}{failedStage.lastErrorDetail ? ` ${failedStage.lastErrorDetail}` : ""}</p> : null}
       {project.discoveryPartial ? <p className={styles.workflowNotice} role="status">{t("workflow.partialDiscovery")}</p> : null}
       {sources.length > 0 && project.pendingApproval?.kind !== "SourceLibrary" ? (

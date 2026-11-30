@@ -119,6 +119,37 @@ public partial class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFac
         Assert.Equal(0, checkpoints.Single().Revision);
     }
 
+    [Theory]
+    [InlineData(null, "EvidenceReview")]
+    [InlineData("ResearchProposal", "ResearchProposal")]
+    public async Task Reopened_plan_keeps_the_requested_deliverable_and_student_supplied_design(string? choice, string expected)
+    {
+        var (client, workspaceId) = await RegisterAsync();
+        const string methods = "Invite regulatory affairs staff to semi-structured interviews.";
+        const string rationale = "Explore how product teams use regulatory advice.";
+        var request = new
+        {
+            requestKey = Guid.NewGuid().ToString("N"), researchQuestion = "How are market entry decisions made?",
+            discipline = "Business", deliverable = choice, plannedMethods = methods, researchRationale = rationale,
+        };
+        var response = await PostCreateAsync(client, workspaceId, request);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var project = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(expected, project.GetProperty("deliverable").GetString());
+        var path = $"/api/academic-projects/{project.GetProperty("project").GetProperty("projectId").GetGuid()}";
+        var run = await PostJsonAsync(client, path + "/run", new { });
+        Assert.Equal(HttpStatusCode.OK, run.StatusCode);
+        var reopened = await client.GetFromJsonAsync<JsonElement>(path);
+        var plan = reopened.GetProperty("plan");
+        Assert.Equal(expected, plan.GetProperty("deliverable").GetString());
+        Assert.Equal(methods, plan.GetProperty("plannedMethods").GetString());
+        Assert.Equal(rationale, plan.GetProperty("researchRationale").GetString());
+        var headings = plan.GetProperty("chapterOutline").Deserialize<string[]>()!;
+        Assert.Equal(choice is null ? AcademicReportQuality.ReviewOutline("en") : AcademicReportQuality.ProposalOutline("en"), headings);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostCreateAsync(client, workspaceId, request with { deliverable = "Presentation" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostCreateAsync(client, workspaceId, request with { researchRationale = new string('x', 4001) })).StatusCode);
+    }
+
     [Fact]
     public void Enabled_composition_registers_only_the_deterministic_plan_handler()
     {

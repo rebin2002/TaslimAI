@@ -14,7 +14,7 @@ public static class AcademicReportPayload
     public static string Title(AcademicWorkflowSnapshot snapshot) =>
         snapshot.Plan?.WorkingTitle ?? snapshot.Request.WorkingTitle ?? snapshot.Request.ResearchQuestion;
 
-    public static string Serialize(AcademicWorkflowSnapshot snapshot, IReadOnlyList<AcademicChapterDraft> chapters)
+    public static string Serialize(AcademicWorkflowSnapshot snapshot, IReadOnlyList<AcademicChapterDraft> chapters, string? matchSavedFormat = null)
     {
         var sections = chapters.Select(chapter => new
         {
@@ -26,6 +26,33 @@ public static class AcademicReportPayload
                 citationIds = block.CitationSourceIds,
             }),
         });
-        return JsonSerializer.Serialize(new { title = Title(snapshot), language = snapshot.Request.Language, sections }, Json);
+        // Writing-style revisions must compare to and reserialize the same payload generation.
+        if (matchSavedFormat is not null)
+        {
+            try
+            {
+                using var previous = JsonDocument.Parse(matchSavedFormat);
+                if (previous.RootElement.ValueKind != JsonValueKind.Object || !previous.RootElement.TryGetProperty("assessment", out _))
+                    return JsonSerializer.Serialize(new { title = Title(snapshot), language = snapshot.Request.Language, sections }, Json);
+            }
+            catch (JsonException)
+            {
+                return string.Empty; // Never equal a malformed nonempty stored payload.
+            }
+        }
+        var quality = AcademicReportQuality.Assess(snapshot);
+        return JsonSerializer.Serialize(new
+        {
+            title = Title(snapshot), language = snapshot.Request.Language,
+            subtitle = AcademicReportQuality.Label(quality.Kind, snapshot.Request.Language),
+            deliverable = snapshot.Request.Deliverable.ToString(),
+            assessment = new
+            {
+                kind = quality.Kind.ToString(), isPreliminary = quality.IsPreliminary,
+                reviewedSourceCount = quality.ReviewedSourceCount, reviewedPdfSourceCount = quality.ReviewedPdfSourceCount,
+                hasCrossSourceComparison = quality.HasCrossSourceComparison,
+            },
+            sections,
+        }, Json);
     }
 }

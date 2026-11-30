@@ -146,8 +146,76 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
             using var download = await ExportFileAsync(owner, projectId, "classic-thesis.times.150.classic.center", format);
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
             var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
-            foreach (var expected in new[] { "The study compared evening library hours. [S7]", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
+            foreach (var expected in new[] { "The study compared evening library hours (Reader, n.d.).", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
                 Assert.Contains(Collapse(expected), text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Preliminary_evidence_brief_prints_the_limitation_and_apa_reference_in_both_artifacts()
+    {
+        const string title = "A strategic management process: the role of decision-making style and organisational performance";
+        const string finding = "Research limitations/implications This research results in a conceptual model only; it remains to be tested in actual practice.";
+        const string doi = "10.1108/jwam-10-2022-0074";
+        const string sourceId = "S5A404DD34111";
+        var owner = await RegisterAsync("Evidence brief author");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var project = Guid.NewGuid();
+        var job = new GenerationJob
+        {
+            Id = project, WorkspaceId = owner.WorkspaceId, CreatedByUserId = Guid.Parse(owner.UserId),
+            JobType = GenerationJobTypes.ResearchGenerate, Status = GenerationJobStatus.Succeeded,
+            RequestId = $"academic-project:{project:N}", Title = "Market access decisions",
+            CreatedAt = DateTime.UtcNow, CompletedAt = DateTime.UtcNow,
+            ResultJson = JsonSerializer.Serialize(new
+            {
+                title = "Market access decisions", language = "en", subtitle = "Preliminary evidence brief", deliverable = "EvidenceReview",
+                assessment = new { kind = "PreliminaryEvidenceBrief", isPreliminary = true, reviewedSourceCount = 1,
+                    reviewedPdfSourceCount = 0, hasCrossSourceComparison = false },
+                sections = new[] { new { heading = "Limitations", blocks = new[] {
+                    new { type = "paragraph", text = $"The authors report a limitation: “{finding}”", citationIds = new[] { sourceId } } } } },
+            }),
+        };
+        var source = new AcademicSourceRecord
+        {
+            SourceId = sourceId, DedupKey = doi, Title = title, Authors = ["Tamilarasu Sinnaiah", "Sabrinah Adam", "Batiah Mahadi"],
+            SourceType = "journal_article", AccessLevel = AcademicAccessLevel.Abstract, PublicationYear = 2023,
+            ContainerTitle = "Journal of Work-Applied Management", Volume = "15", Issue = "1", PageRange = "37–50",
+            IdentifierKind = AcademicIdentifierKind.Doi, IdentifierValue = doi,
+        };
+        job.ResearchSources.Add(new ResearchSource
+        {
+            Id = Guid.NewGuid(), WorkspaceId = owner.WorkspaceId, GenerationJobId = project, CitationId = sourceId,
+            Title = title, SourceType = "journal_article", PublishedAt = new DateTime(2023, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+            IsSelected = true, Rank = 1, RetrievedAt = DateTime.UtcNow, ExtractedText = finding,
+            MetadataJson = JsonSerializer.Serialize(AcademicScholarlyCitation.FromSource(source, AcademicCitationStyle.Apa7)),
+        });
+        db.GenerationJobs.Add(job);
+        await db.SaveChangesAsync();
+        var summary = await owner.Client.GetFromJsonAsync<JsonElement>($"/api/academic-export/jobs/{project}/report");
+        Assert.Equal("PreliminaryEvidenceBrief", summary.GetProperty("assessment").GetProperty("kind").GetString());
+        Assert.Equal("(Sinnaiah et al., 2023)", summary.GetProperty("sources")[0].GetProperty("inTextCitation").GetString());
+        foreach (var format in new[] { "docx", "pdf" })
+        {
+            using var download = await ExportFileAsync(owner, project, "classic-thesis.times.150.classic.center", format);
+            Assert.True(download.IsSuccessStatusCode, await download.Content.ReadAsStringAsync());
+            var bytes = await download.Content.ReadAsByteArrayAsync();
+            var text = format == "pdf" ? PdfText(bytes) : Collapse(await DocxBodyText(download));
+            Assert.Contains(Collapse("Preliminary evidence brief"), text);
+            Assert.Contains(Collapse($"“{finding}” (Sinnaiah et al., 2023)"), text);
+            Assert.Contains(Collapse("Sinnaiah, T., Adam, S., & Mahadi, B. (2023)."), text);
+            Assert.Contains(Collapse("https://doi.org/" + doi), text);
+            Assert.DoesNotContain(sourceId, text);
+            Assert.Contains(Collapse("Evidence cited in this document comes from 1 abstract."), text);
+            Assert.DoesNotContain(Collapse("Academic policy normally requires"), text);
+            if (format == "docx")
+            {
+                using var document = WordprocessingDocument.Open(new MemoryStream(bytes), false);
+                Assert.Contains(document.MainDocumentPart!.HyperlinkRelationships, link => link.Uri.ToString() == "https://doi.org/" + doi);
+                Assert.Contains(document.MainDocumentPart.Document!.Descendants<Run>(), run =>
+                    run.RunProperties?.Italic is not null && run.InnerText == "Journal of Work-Applied Management, 15");
+            }
         }
     }
 

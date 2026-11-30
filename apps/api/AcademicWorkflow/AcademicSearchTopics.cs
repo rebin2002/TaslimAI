@@ -57,11 +57,13 @@ internal sealed partial class AcademicSearchTopics
         return queries;
     }
 
-    public int Relevance(CatalogRecord record)
+    public int Relevance(CatalogRecord record) => Relevance(record.Title, record.Abstract);
+
+    public int Relevance(string title, string? abstractText)
     {
         // With no subject keywords in the plan, retain the catalog's own ordering.
         if (terms.Length == 0) return 1;
-        var text = record.Title + " " + record.Abstract;
+        var text = title + " " + abstractText;
         var words = Words(text).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var normalized = text.Normalize(NormalizationForm.FormKC);
         var score = 0;
@@ -75,7 +77,7 @@ internal sealed partial class AcademicSearchTopics
             else if (hits == term.Length) score += hits + 2;
             else if (hits >= 2) score += hits;
             // Metadata-only matches stay visible as reading leads; they cannot supply evidence.
-            else if (hits == 1 && string.IsNullOrWhiteSpace(record.Abstract)) score++;
+            else if (hits == 1 && string.IsNullOrWhiteSpace(abstractText)) score++;
         }
         if (score == 0 && secondarySingletons <= 1) return 0;
         // Location breaks close matches only after the subject itself has qualified.

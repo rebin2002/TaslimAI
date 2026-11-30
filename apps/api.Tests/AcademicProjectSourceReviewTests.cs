@@ -266,6 +266,18 @@ public partial class AcademicProjectsApiTests
         var replay = await PostJsonAsync(client, path, request);
         Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
         Assert.Equal(id, (await replay.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid());
+        var proposalRequest = new { requestKey = Guid.NewGuid(), expectedRevision = state.Revision,
+            deliverable = "ResearchProposal", plannedMethods = "Interview market access teams.", researchRationale = "Investigate a local evidence gap." };
+        var proposalReply = await PostJsonAsync(client, path, proposalRequest);
+        Assert.Equal(HttpStatusCode.Created, proposalReply.StatusCode);
+        var proposalId = (await proposalReply.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid();
+        var proposalPath = $"/api/academic-projects/{proposalId}";
+        Assert.Equal(HttpStatusCode.OK, (await PostJsonAsync(client, proposalPath + "/run", new { })).StatusCode);
+        var proposal = await client.GetFromJsonAsync<JsonElement>(proposalPath);
+        Assert.Equal("ResearchProposal", proposal.GetProperty("plan").GetProperty("deliverable").GetString());
+        Assert.Equal(proposalRequest.researchRationale, proposal.GetProperty("researchRationale").GetString());
+        Assert.Equal(proposalRequest.plannedMethods, proposal.GetProperty("plannedMethods").GetString());
+        Assert.Equal(HttpStatusCode.Conflict, (await PostJsonAsync(client, path, proposalRequest with { deliverable = "EvidenceReview" })).StatusCode);
         Assert.Equal(original, AcademicWorkflowSerialization.Serialize((await store.LoadAsync(state.ProjectId, default))!));
         Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
     }

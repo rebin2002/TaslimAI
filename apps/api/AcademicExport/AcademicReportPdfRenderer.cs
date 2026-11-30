@@ -65,6 +65,7 @@ public static class AcademicReportPdfRenderer
         var textColor = Hex(spec.TextColorHex);
         var accentColor = Hex(spec.AccentColorHex);
         var labels = report.Labels;
+        var citations = new AcademicReportCitations(report);
 
         // The contents plan is computed before layout so the contents rows and the body headings
         // agree on anchor identity by construction.
@@ -177,10 +178,7 @@ public static class AcademicReportPdfRenderer
                         else
                             column.Item().PaddingTop((float)spec.HeadingTopGapPt).Text(labels.DisclosureHeading).Bold();
                         column.Item().Text(completed ? studentDisclosure!.Trim() : labels.DisclosureMissing);
-                        if (!completed)
-                            column.Item().Text("This export leaves the disclosure visible and incomplete rather than removing it.")
-                                .Italic().FontSize((float)(spec.BodySizePt * 0.9));
-                        column.Item().PageBreak();
+                        if (completed || report.Assessment is null) column.Item().PageBreak();
                     }
 
                     if (spec.IncludeToc)
@@ -207,7 +205,7 @@ public static class AcademicReportPdfRenderer
                     {
                         Heading(column, labels.KeyFindingsHeading, spec, headingFont, NextAnchor());
                         foreach (var block in report.KeyFindings)
-                            ComposeBlock(column.Item(), block, spec, accentColor);
+                            ComposeBlock(column.Item(), block, spec, accentColor, citations);
                     }
                     // Every section's blocks are rendered, including one whose author left the heading
                     // blank: filtering on the heading used to hide the prose and citations underneath it,
@@ -221,7 +219,7 @@ public static class AcademicReportPdfRenderer
                             Heading(column, section.Heading, spec, headingFont, NextAnchor());
                         }
                         foreach (var block in section.Blocks)
-                            ComposeBlock(column.Item(), block, spec, accentColor);
+                            ComposeBlock(column.Item(), block, spec, accentColor, citations);
                     }
                     if (hasConclusion)
                     {
@@ -231,13 +229,21 @@ public static class AcademicReportPdfRenderer
 
                     // ── bibliography from persisted sources, honest per-row access status ──
                     Heading(column, labels.ReferencesHeading, spec, headingFont, NextAnchor());
-                    foreach (var source in report.Sources)
+                    foreach (var source in citations.References)
                     {
-                        column.Item()
+                        var entry = column.Item()
                             .PaddingLeft((float)(!spec.IsRtl && spec.BibliographyHangingIndent ? spec.BibliographyIndentPt : 0))
-                            .PaddingRight((float)(spec.IsRtl && spec.BibliographyHangingIndent ? spec.BibliographyIndentPt : 0))
-                            .Text(AcademicReportDocxRenderer.BibliographyLine(source))
-                            .LineHeight((float)Math.Min(spec.LineSpacing, 1.3));
+                            .PaddingRight((float)(spec.IsRtl && spec.BibliographyHangingIndent ? spec.BibliographyIndentPt : 0));
+                        if (citations.PublicLink(source) is { } url) entry = entry.Hyperlink(url);
+                        entry.Text(text =>
+                        {
+                            text.DefaultTextStyle(style => style.LineHeight((float)Math.Min(spec.LineSpacing, 1.3)));
+                            foreach (var (value, italic) in citations.BibliographyRuns(source))
+                            {
+                                var span = text.Span(value);
+                                if (italic) span.Italic();
+                            }
+                        });
                         // Note-driven: a row backed only by a search result holds "content" in the
                         // stored flag yet still has to say that the document was not read here.
                         if (!string.IsNullOrWhiteSpace(source.AccessNote))
@@ -268,15 +274,15 @@ public static class AcademicReportPdfRenderer
         if (spec.HeadingsBold) text.Bold();
     }
 
-    private static void ComposeBlock(IContainer container, AcademicReportBlockModel block, AcademicDesignSpec spec, string accentColor)
+    private static void ComposeBlock(IContainer container, AcademicReportBlockModel block, AcademicDesignSpec spec, string accentColor, AcademicReportCitations citationLayout)
     {
         switch (block.Type.ToLowerInvariant())
         {
             case "bullets":
-                RenderList(container, block, null, spec);
+                RenderList(container, block, null, spec, citationLayout);
                 break;
             case "numbered_list":
-                RenderList(container, block, number => $"{number}. ", spec);
+                RenderList(container, block, number => $"{number}. ", spec, citationLayout);
                 break;
             case "table" when block.Rows is { Count: > 0 } rows:
                 // Caption, grid and citation line are separate children, so they need a column of
@@ -294,7 +300,7 @@ public static class AcademicReportPdfRenderer
                 {
                     tableBlock.Spacing((float)(spec.ParagraphAfterPt / 2));
                     var hasCaption = !string.IsNullOrWhiteSpace(block.Text);
-                    var captioned = AcademicReportDocxRenderer.WithCitations(block.Text, block.CitationIds);
+                    var captioned = citationLayout.WithCitations(block.Text, block.CitationIds);
                     if (hasCaption)
                         tableBlock.Item().Text(captioned);
                     if (gridWidth > 0)
@@ -314,13 +320,13 @@ public static class AcademicReportPdfRenderer
                                 foreach (var cell in row)
                                     table.Cell().BorderTop(0.5f).BorderColor("#999999").Padding(4).Text(cell);
                         });
-                    var trailing = AcademicReportDocxRenderer.CitationMarkers(block.CitationIds);
+                    var trailing = citationLayout.Markers(block.CitationIds);
                     if (!hasCaption && trailing.Length > 0)
                         tableBlock.Item().Text(trailing).Italic();
                 });
                 break;
             default:
-                var text = AcademicReportDocxRenderer.WithCitations(block.Text, block.CitationIds);
+                var text = citationLayout.WithCitations(block.Text, block.CitationIds);
                 if (!string.IsNullOrWhiteSpace(text)) container.Text(text);
                 break;
         }
@@ -336,7 +342,7 @@ public static class AcademicReportPdfRenderer
     /// items, matching what the DOCX path renders for the same block.
     /// </summary>
     private static void RenderList(IContainer container, AcademicReportBlockModel block,
-        Func<int, string>? prefix, AcademicDesignSpec spec)
+        Func<int, string>? prefix, AcademicDesignSpec spec, AcademicReportCitations citationLayout)
     {
         var items = block.Items;
         var citations = block.CitationIds;
@@ -344,7 +350,7 @@ public static class AcademicReportPdfRenderer
         {
             // A list block with no items is not a claim about a list. If the producer left prose in it,
             // that prose renders — a block must never vanish from the document over a shape mismatch.
-            var fallback = AcademicReportDocxRenderer.WithCitations(block.Text, block.CitationIds);
+            var fallback = citationLayout.WithCitations(block.Text, block.CitationIds);
             if (!string.IsNullOrWhiteSpace(fallback)) container.Text(fallback);
             return;
         }
@@ -357,7 +363,7 @@ public static class AcademicReportPdfRenderer
                 column.Item()
                     .PaddingLeft(spec.IsRtl ? 0 : 18)
                     .PaddingRight(spec.IsRtl ? 18 : 0)
-                    .Text((prefix?.Invoke(number) ?? "•  ") + AcademicReportDocxRenderer.WithCitations(item, citations));
+                    .Text((prefix?.Invoke(number) ?? "•  ") + citationLayout.WithCitations(item, citations));
                 number++;
             }
         });

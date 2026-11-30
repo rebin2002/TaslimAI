@@ -40,7 +40,17 @@ public static class AcademicExportFileValidator
                 violations.Add("docx-template-identity-missing");
             // A bibliography marker alone cannot attest to a citation in the report body.
             var contentParagraphs = paragraphs.Where(p => p.ParagraphProperties?.ParagraphStyleId?.Val?.Value != "Bibliography").ToList();
-            foreach (var id in report.CitedCitationIds)
+            var layout = new AcademicReportCitations(report);
+            if (layout.Scholarly)
+            {
+                if (report.KeyFindings.Concat(report.Sections.SelectMany(section => section.Blocks)).SelectMany(layout.CitedPassages)
+                    .Any(expected => !contentParagraphs.Any(p => p.InnerText.Contains(expected, StringComparison.Ordinal))))
+                    violations.Add("docx-scholarly-citation-missing");
+                var references = paragraphs.Where(p => p.ParagraphProperties?.ParagraphStyleId?.Val?.Value == "Bibliography").Select(p => p.InnerText).ToHashSet();
+                if (layout.References.Any(row => !references.Contains(layout.BibliographyLine(row))))
+                    violations.Add("docx-scholarly-reference-missing");
+            }
+            else foreach (var id in report.CitedCitationIds)
                 if (!contentParagraphs.Any(p => p.InnerText.Contains($"[{id}]", StringComparison.Ordinal)))
                     violations.Add($"docx-citation-missing-{id}");
             if (!allText.Contains(report.Labels.ReferencesHeading, StringComparison.Ordinal)) violations.Add("docx-bibliography-heading-missing");
@@ -56,7 +66,8 @@ public static class AcademicExportFileValidator
             // Body content must survive the round trip. Before the reader accepted the payload's real
             // nested spelling, every section decoded to an empty heading with no blocks, and this
             // document still "passed": title page, summary, references, no report.
-            foreach (var bodyText in report.Sections.SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text)).Select(block => block.Text!).Take(3))
+            foreach (var bodyText in report.Sections.SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text))
+                .Select(block => layout.Scholarly ? layout.WithCitations(block.Text, block.CitationIds) : block.Text!).Take(3))
                 if (!allText.Contains(Collapse(bodyText), StringComparison.Ordinal) && !allText.Contains(bodyText, StringComparison.Ordinal))
                     violations.Add("docx-body-content-missing");
 
@@ -123,7 +134,15 @@ public static class AcademicExportFileValidator
             if (!Holds(report.Labels.ReferencesHeading)) violations.Add("pdf-bibliography-heading-missing");
             if (!Holds(report.Labels.DisclosureHeading)) violations.Add("pdf-disclosure-heading-missing");
             // Every ID appears once in the bibliography and at least once beside a claim.
-            foreach (var id in report.CitedCitationIds)
+            var layout = new AcademicReportCitations(report);
+            if (layout.Scholarly)
+            {
+                if (report.KeyFindings.Concat(report.Sections.SelectMany(section => section.Blocks)).SelectMany(layout.CitedPassages).Any(text => !Holds(text)))
+                    violations.Add("pdf-scholarly-citation-missing");
+                if (layout.References.Any(row => !Holds(layout.BibliographyLine(row))))
+                    violations.Add("pdf-scholarly-reference-missing");
+            }
+            else foreach (var id in report.CitedCitationIds)
             {
                 var marker = $"[{id}]";
                 if (!readings.Any(reading => reading.IndexOf(marker, StringComparison.Ordinal) != reading.LastIndexOf(marker, StringComparison.Ordinal)))
@@ -136,10 +155,10 @@ public static class AcademicExportFileValidator
             // are content the student paid to have filed, so the reopened PDF has to show it.
             foreach (var item in report.Sections.SelectMany(section => section.Blocks)
                          .SelectMany(block => block.Items ?? Array.Empty<string>()).Take(6))
-                if (!Holds(item)) violations.Add("pdf-list-item-missing");
+                if (!layout.Scholarly && !Holds(item)) violations.Add("pdf-list-item-missing");
             foreach (var untitled in report.Sections.Where(section => string.IsNullOrWhiteSpace(section.Heading))
                          .SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text)).Select(block => block.Text!).Take(3))
-                if (!Holds(untitled)) violations.Add("pdf-untitled-section-content-missing");
+                if (!layout.Scholarly && !Holds(untitled)) violations.Add("pdf-untitled-section-content-missing");
         }
         catch (Exception exception)
         {

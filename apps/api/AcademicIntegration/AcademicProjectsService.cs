@@ -49,6 +49,9 @@ public sealed record AcademicProjectCreateInput
     public int MaxDiscoverySources { get; init; } = 120;
     public int MaxEvidencePerSource { get; init; } = 6;
     public IReadOnlyList<string> TargetChapterHeadings { get; init; } = [];
+    public AcademicDeliverable Deliverable { get; init; }
+    public string? PlannedMethods { get; init; }
+    public string? ResearchRationale { get; init; }
     public string? WorkingTitle { get; init; }
     public string? GeographicScope { get; init; }
     public string? PopulationOrContext { get; init; }
@@ -136,6 +139,9 @@ public sealed partial class AcademicProjectsService(
             MaxDiscoverySources = input.MaxDiscoverySources,
             MaxEvidencePerSource = input.MaxEvidencePerSource,
             TargetChapterHeadings = input.TargetChapterHeadings,
+            Deliverable = input.Deliverable,
+            PlannedMethods = NormalizeOptionalText(input.PlannedMethods),
+            ResearchRationale = NormalizeOptionalText(input.ResearchRationale),
             WorkingTitle = input.WorkingTitle,
             GeographicScope = input.GeographicScope,
             PopulationOrContext = input.PopulationOrContext,
@@ -155,15 +161,27 @@ public sealed partial class AcademicProjectsService(
         return await CreateFromRequestAsync(request, createdByUserId, null, cancellationToken);
     }
 
+    private static string? NormalizeOptionalText(string? text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+
     internal Task<AcademicProjectServiceResult> StartRevisionAsync(AcademicWorkflowSnapshot original, Guid requestKey,
-        Guid userId, CancellationToken cancellationToken)
+        Guid userId, CancellationToken cancellationToken, AcademicDeliverable? deliverable = null,
+        string? plannedMethods = null, string? researchRationale = null)
     {
         if (!AcademicWorkflowReport.HasVerifiedReport(original) || !connectedStages.Contains(AcademicStage.Plan) ||
             (original.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(original) != userId))
             return Task.FromResult(Conflict("ACADEMIC_REVISION_UNAVAILABLE", "A saved, verified report is required to start a revision."));
         var opaqueKey = AcademicWorkflowOrchestrator.DeriveProjectId(original.ProjectId, $"{userId:N}|{requestKey:N}");
         var key = $"revision-{opaqueKey:N}";
-        return CreateFromRequestAsync(original.Request with { RequestKey = key }, userId, original, cancellationToken);
+        var brief = original.Request;
+        var request = brief with
+        {
+            RequestKey = key,
+            Deliverable = deliverable ?? brief.Deliverable,
+            PlannedMethods = plannedMethods is null ? brief.PlannedMethods : NormalizeOptionalText(plannedMethods),
+            ResearchRationale = researchRationale is null ? brief.ResearchRationale : NormalizeOptionalText(researchRationale),
+            TargetChapterHeadings = deliverable is not null && deliverable != brief.Deliverable ? [] : brief.TargetChapterHeadings,
+        };
+        return CreateFromRequestAsync(request, userId, original, cancellationToken);
     }
 
     private async Task<AcademicProjectServiceResult> CreateFromRequestAsync(AcademicWorkflowRequest request,
@@ -216,6 +234,9 @@ public sealed partial class AcademicProjectsService(
             if (existing.HasPrivateSourceHistory &&
                 (createdByUserId is null || AcademicWorkflowReport.OwnerUserId(existing) != createdByUserId))
                 return AcademicProjectServiceResult.NotFound();
+            if (existing.Request.Deliverable != request.Deliverable || existing.Request.PlannedMethods != request.PlannedMethods
+                || existing.Request.ResearchRationale != request.ResearchRationale)
+                return Conflict("ACADEMIC_BRIEF_CONFLICT", "This request key was already used for a different research brief.");
             return new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,

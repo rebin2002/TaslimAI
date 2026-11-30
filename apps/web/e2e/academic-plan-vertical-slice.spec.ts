@@ -197,6 +197,9 @@ test("signed-in Academy research saves, revises and restores the same report wit
   expect(citation?.citationId).toBeTruthy();
   expect(citation?.fullTextAccessed).toBe(false);
   expect(saved.fullTextSourceCount).toBe(0);
+  expect(saved.assessment?.kind).toBe("PreliminaryEvidenceBrief");
+  expect(saved.assessment?.reviewedSourceCount).toBe(1);
+  expect(displayedReport).not.toMatch(/exact (?:keyword |wording|phrase)|relationship to the research question remains open/i);
 
   async function exportAccounting() {
     const jobs = await apiJson<{ totalCount: number }>(page.request, "GET",
@@ -230,11 +233,13 @@ test("signed-in Academy research saves, revises and restores the same report wit
       expect(text).toContain(normalize(quotedPassage!));
       expect(text).toContain(normalize(selectedTitle));
       expect(text).toContain(normalize(disclosure));
-      // At least one inline reference plus its matching bibliography entry.
-      const marker = `[${citation!.citationId}]`;
-      const bibliographyStart = text.lastIndexOf(marker);
-      expect(text.slice(0, bibliographyStart)).toContain(marker);
-      const bibliographyEntry = text.slice(bibliographyStart + marker.length).split(/\[S[0-9a-f]+\]/i)[0];
+      const bibliographyStart = text.lastIndexOf("References");
+      expect(bibliographyStart).toBeGreaterThan(0);
+      expect(citation!.inTextCitation).toBeTruthy();
+      expect(text.slice(0, bibliographyStart)).toContain(normalize(citation!.inTextCitation!));
+      expect(text).not.toContain(`[${citation!.citationId}]`);
+      expect(text).toContain(normalize(saved.subtitle!));
+      const bibliographyEntry = text.slice(bibliographyStart);
       expect(bibliographyEntry).toContain(normalize(selectedTitle));
       if (reviewedSource?.doi) expect(bibliographyEntry).toContain(normalize(reviewedSource.doi));
       else if (reviewedSource?.isbn) expect(bibliographyEntry).toContain(normalize(reviewedSource.isbn));
@@ -312,10 +317,15 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   const pdfTitle = "Synthetic market-access interview exercise";
   const passage = "In this synthetic example, regulatory affairs staff reviewed the launch timeline.";
   const unrelated = "This unrelated cover-page sentence was never selected as evidence.";
+  const rationale = "The proposed study will examine when regulatory advice changes a company's market-access decision.";
+  const methods = "The proposed study will use purposive sampling, semi-structured interviews and thematic analysis.";
 
   await page.goto("/create/research");
   await page.getByRole("link", { name: /academic research/i }).click();
   await page.getByLabel(/discipline/i).selectOption("business_and_management");
+  await page.getByLabel("Research deliverable", { exact: true }).selectOption("ResearchProposal");
+  await page.getByLabel("Research rationale and expected contribution", { exact: true }).fill(rationale);
+  await page.getByLabel("Planned methods", { exact: true }).fill(methods);
   await page.getByRole("checkbox", { name: "Qualitative", exact: false }).check();
   await page.getByLabel("Working title", { exact: true }).fill(workingTitle);
   await page.getByLabel(/research question/i).fill(
@@ -483,6 +493,8 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   const saved = await apiJson<AcademicReportSummary>(page.request, "GET", `/api/academic-export/jobs/${id}/report`);
   expect(saved.sources.map(s => s.citationId).sort()).toEqual(selectedIds);
   expect(saved.sources.find(s => s.citationId === pdfSource!.sourceId)?.fullTextAccessed).toBe(true);
+  expect(saved.assessment?.kind).toBe("ResearchProposal");
+  expect(saved.assessment?.reviewedSourceCount).toBe(2);
   await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
   for (const format of ["docx", "pdf"] as const) {
     const downloaded = page.waitForEvent("download");
@@ -492,9 +504,21 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
     const output = normalize(await documentText(file, format));
     expect(output).toContain(normalize(passage));
     expect(output).not.toContain(normalize(unrelated));
-    expect(output).toContain(normalize(`${pdfTitle} (PDF p. 2)`));
+    expect(output).toContain(normalize(pdfTitle));
+    expect(output).toMatch(/(?:PDFp\.|p\.)2/);
     expect(output.toLowerCase()).toContain(normalize(doi).toLowerCase());
-    for (const sourceId of selectedIds) expect(output.split(`[${sourceId}]`).length).toBeGreaterThanOrEqual(3);
+    expect(output).toContain(normalize(rationale));
+    expect(output).toContain(normalize(methods));
+    expect(output).toContain(normalize(saved.subtitle!));
+    expect(output).not.toMatch(/Findings\/Results|theexactwording|noneoftheselectedpassagesusestheexactphrase/i);
+    const bibliographyStart = output.lastIndexOf("References");
+    expect(bibliographyStart).toBeGreaterThan(0);
+    for (const source of saved.sources) {
+      expect(output).not.toContain(`[${source.citationId}]`);
+      expect(source.inTextCitation).toBeTruthy();
+      expect(output.slice(0, bibliographyStart)).toContain(normalize(source.inTextCitation!));
+      expect(output.slice(bibliographyStart)).toContain(normalize(source.title));
+    }
   }
 
   await page.goto("/create/research/academic");

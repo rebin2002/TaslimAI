@@ -100,7 +100,8 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
             foreach (var sentence in SentenceBreak().Split(segment.Trim()).Where(s => s.Length > 0))
             {
                 var role = section;
-                if (role == "Abstract")
+                if (AcademicQualitativeComparison.ExplicitlyUntestedModel(sentence)) role = "Limitations";
+                else if (role == "Abstract")
                 {
                     if (InterpretationLanguage().IsMatch(sentence)) role = "Interpretation";
                     else if (LimitationLanguage().IsMatch(sentence)) role = "Limitations";
@@ -112,12 +113,13 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         foreach (Match heading in SectionLabels().Matches(text))
         {
             Collect(text[start..heading.Index]);
-            section = heading.Groups[1].Value.ToUpperInvariant() switch
+            var label = heading.Groups["label"].Value.ToUpperInvariant();
+            section = label switch
             {
                 "CONCLUSION" or "CONCLUSIONS" or "INTERPRETATION" or "الخلاصة" or "الاستنتاجات" or "دەرئەنجام" or "结论" => "Interpretation",
                 "RESULT" or "RESULTS" or "FINDINGS" or "النتائج" or "ئەنجامەکان" or "结果" => "Results",
-                "LIMITATION" or "LIMITATIONS" or "القيود" or "سنووردارییەکان" or "局限性" => "Limitations",
-                "METHOD" or "METHODS" or "DESIGN" or "المنهجية" or "الطرق" or "میتۆد" or "方法" => "Methods",
+                "RESEARCH LIMITATIONS/IMPLICATIONS" or "LIMITATION" or "LIMITATIONS" or "القيود" or "سنووردارییەکان" or "局限性" => "Limitations",
+                "DESIGN/METHODOLOGY/APPROACH" or "METHOD" or "METHODS" or "DESIGN" or "المنهجية" or "الطرق" or "میتۆد" or "方法" => "Methods",
                 _ => "Background",
             };
             start = heading.Index + heading.Length;
@@ -125,7 +127,8 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         Collect(text[start..]);
         if (candidates.Count == 0) return [];
         int RoleRank(Passage p) => p.Role switch { "Interpretation" => 4, "Results" => 3, "Limitations" => 2, "Methods" => 1, _ => 0 };
-        var ranked = candidates.OrderByDescending(p => keywords.Count(k => MatchingPhrase(p.Text, k)))
+        var ranked = candidates.OrderByDescending(p => AcademicQualitativeComparison.ExplicitlyUntestedModel(p.Text))
+            .ThenByDescending(p => keywords.Count(k => MatchingPhrase(p.Text, k)))
             .ThenByDescending(RoleRank).ToArray();
         // Keep distinct author conclusions, results and limitations when they fit. Avoid
         // reproducing a whole abstract across several claims, even when a source ranks highly.
@@ -157,7 +160,9 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         return [new Passage("Partial excerpt", excerpt)];
     }
 
-    [GeneratedRegex(@"(?:^|(?<=[\s。！？]))(background|objective|objectives|design|method|methods|results?|findings|conclusions?|interpretation|limitations?|الخلاصة|الاستنتاجات|النتائج|القيود|المنهجية|الطرق|دەرئەنجام|ئەنجامەکان|سنووردارییەکان|میتۆد|结论|结果|局限性|方法)\s*[:：]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    // Structured journal abstracts may run their headings into the prose without a colon.
+    // Only distinctive section labels or title-cased headings followed by a sentence qualify.
+    [GeneratedRegex(@"(?:^|(?<=[\s。！？]))(?:(?<label>research limitations/implications|design/methodology/approach|practical implications|originality/value)(?:\s*[:：]\s*|\s+(?=(?-i:[A-Z])))|(?<label>background|purpose|objectives?|design|methods?|results?|findings|conclusions?|interpretation|limitations?|الخلاصة|الاستنتاجات|النتائج|القيود|المنهجية|الطرق|دەرئەنجام|ئەنجامەکان|سنووردارییەکان|میتۆد|结论|结果|局限性|方法)\s*[:：]\s*|(?-i:(?<label>Purpose|Findings)\s+(?=[A-Z][a-z])))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SectionLabels();
 
     [GeneratedRegex(@"\b(we conclude|these (data|results|findings) (suggest|indicate|support)|we interpret|our findings (suggest|indicate))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -173,8 +178,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
     private static partial Regex FindingLanguage();
 }
 
-/// <summary>Groups the reviewed passages by the plan's literal search terms. Term
-/// co-occurrence describes coverage; it never establishes agreement or causation.</summary>
+/// <summary>Compare claims in attributable passages and distinguish conceptual scope from observed findings.</summary>
 public sealed class AcademicSynthesizeStageHandler : IAcademicStageHandler
 {
     public AcademicStage Stage => AcademicStage.Synthesize;
@@ -184,41 +188,34 @@ public sealed class AcademicSynthesizeStageHandler : IAcademicStageHandler
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = context.Snapshot;
-        var copy = AcademicReportCopy.ForReviewedSources(snapshot);
         if (snapshot.Evidence.Count == 0 || snapshot.Plan is null)
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_NO_REVIEWED_EVIDENCE",
                 "No reviewed source passages were available to synthesize.", false));
 
-        var themes = AcademicOutcomeComparison.Compare(snapshot.Evidence, snapshot.Request.Language).ToList();
-        var covered = new HashSet<string>(StringComparer.Ordinal);
-        var keywords = snapshot.Plan.Keywords.Where(k => !string.IsNullOrWhiteSpace(k)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        foreach (var keyword in keywords)
+        var included = snapshot.IncludedSourceIds;
+        foreach (var item in snapshot.Evidence)
         {
-            var matches = snapshot.Evidence.Where(e => AcademicExtractStageHandler.MatchingPhrase(e.Content, keyword)).ToArray();
-            foreach (var item in matches) covered.Add(item.EvidenceId);
-            var statement = matches.Length == 0
-                ? string.Format(copy.MissingTerm, keyword)
-                : string.Format(copy.MatchedTerm, keyword, matches.Select(item => item.SourceId).Distinct().Count());
-            themes.Add(new AcademicTheme
-            {
-                ThemeId = $"topic-{themes.Count + 1}",
-                Statement = statement,
-                SupportingEvidenceIds = matches.Select(e => e.EvidenceId).ToArray(),
-                ResearchGaps = matches.Length == 0 ? [statement] : [],
-            });
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = snapshot.FindSource(item.SourceId);
+            if (source is null || !included.Contains(item.SourceId) || source.IsRetracted || source.NeedsEditorialReview ||
+                !item.Verbatim || !AcademicAccessRules.MayCarryContent(source.AccessLevel) ||
+                !AcademicPdfEvidence.Supports(source, item.Content, item.Locator))
+                return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_EVIDENCE_UNANCHORED",
+                    "A passage no longer matches its reviewed source. Reopen source review before comparing findings.", false));
         }
 
-        var remaining = snapshot.Evidence.Where(e => !covered.Contains(e.EvidenceId)).ToArray();
+        // A second sentence labelled "Findings" in the same unvalidated model cannot be
+        // treated as an observed effect solely because its verb describes a change.
+        var theoreticalWorks = snapshot.Evidence.Where(item => item.AbstractSection != "Partial excerpt" &&
+            AcademicQualitativeComparison.ExplicitlyUntestedModel(item.Content)).Select(item => item.SourceId).ToHashSet(StringComparer.Ordinal);
+        var empirical = snapshot.Evidence.Where(item => !theoreticalWorks.Contains(item.SourceId)).ToArray();
+        var themes = AcademicOutcomeComparison.Compare(empirical, snapshot.Request.Language).ToList();
+        themes.AddRange(AcademicQualitativeComparison.Compare(snapshot, snapshot.Evidence, theoreticalWorks));
+        var compared = themes.SelectMany(t => t.SupportingEvidenceIds.Concat(t.ContradictingEvidenceIds)).ToHashSet(StringComparer.Ordinal);
+        var remaining = snapshot.Evidence.Where(e => !compared.Contains(e.EvidenceId)).ToArray();
         if (remaining.Length > 0)
-        {
-            themes.Add(new AcademicTheme
-            {
-                ThemeId = "reviewed-abstracts",
-                Statement = string.Format(keywords.Length == 0 ? copy.AbstractGroup : copy.OtherGroup,
-                    remaining.Select(e => e.SourceId).Distinct().Count()),
-                SupportingEvidenceIds = remaining.Select(e => e.EvidenceId).ToArray(),
-            });
-        }
+            themes.Add(AcademicQualitativeComparison.EvidenceScope(remaining, snapshot.Request.Language));
+
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput { Themes = themes }));
     }
 }

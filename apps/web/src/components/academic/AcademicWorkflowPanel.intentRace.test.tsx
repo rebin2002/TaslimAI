@@ -117,12 +117,13 @@ function buttonNamed(container: HTMLElement, label: string): HTMLButtonElement {
   return button;
 }
 
-async function mountPanel(canStart = true) {
+async function mountPanel(canStart = true, initialProjectId?: string) {
   const translate = createAcademicTranslator("en");
   await act(async () => {
     root.render(
       <AcademicWorkflowPanel
         workspaceId={workspaceId}
+        initialProjectId={initialProjectId}
         brief={createDefaultBrief("masters")}
         chapterHeadings={[]}
         language="en"
@@ -290,13 +291,40 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
     await act(async () => { start(); });
     const key = revision.mock.calls[0][2];
     expect(key).toBeTruthy();
-    expect(revision.mock.calls).toEqual([["finished", 2, key], ["finished", 2, key]]);
+    const settings = { deliverable: "EvidenceReview", plannedMethods: "", researchRationale: "" };
+    expect(revision.mock.calls).toEqual([["finished", 2, key, settings], ["finished", 2, key, settings]]);
     expect(create).not.toHaveBeenCalled();
     expect(run).toHaveBeenCalledExactlyOnceWith("new-project");
     expect(select.value).toBe("new-project");
     expect(container.textContent).toContain("Plan new-project");
     expect(Array.from(select.options).some(option => option.value === "finished")).toBe(true);
     expect(container.textContent).not.toContain(t("intake.startRevision"));
+  });
+
+  it("reopens the exact report from export and creates a proposal using the student's rationale and proposed methods", async () => {
+    const original = { ...approvedProject("older-project", "Completed"), canStartRevision: true };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([summary("most-recent")]);
+    const get = vi.spyOn(api, "getAcademicProject").mockResolvedValue(original);
+    const revision = vi.spyOn(api, "startAcademicRevision").mockResolvedValue(approvedProject("new-proposal", "Running"));
+    vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("new-proposal"));
+    const t = await mountPanel(false, "older-project");
+    expect(get).toHaveBeenCalledExactlyOnceWith("older-project");
+    const controls = Array.from(container.querySelectorAll("fieldset")).find(group => group.textContent?.includes(t("report.newVersion")))!;
+    const choice = controls.querySelector("select")!;
+    await act(async () => { choice.value = "ResearchProposal"; choice.dispatchEvent(new Event("change", { bubbles: true })); });
+    const [rationale, methods] = Array.from(controls.querySelectorAll("textarea"));
+    await act(async () => {
+      for (const [node, value] of [[rationale, "Understand a gap in access decisions."], [methods, "Plan purposive sampling and interviews."]] as const) {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(node, value);
+        node.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await act(async () => buttonNamed(controls, t("intake.startRevision")).click());
+    expect(revision).toHaveBeenCalledWith("older-project", 2, expect.any(String), {
+      deliverable: "ResearchProposal", researchRationale: "Understand a gap in access decisions.",
+      plannedMethods: "Plan purposive sampling and interviews.",
+    });
+    expect(container.querySelector("select")?.value).toBe("new-proposal");
   });
 
   it("reloads after an approval 409 and replaces the stale approval action", async () => {
