@@ -38,7 +38,7 @@ namespace Taslim.Api.Tests;
 ///     never hidden; the produced file is re-opened and inspected, not trusted blindly;
 ///   - the merged bibliography integrity gate runs on every real export.
 /// </summary>
-public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFactory>
+public sealed partial class AcademicExportIntegrationTests : IClassFixture<TaslimApiFactory>
 {
     private readonly TaslimApiFactory _factory;
 
@@ -1018,7 +1018,8 @@ public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFact
         string format,
         string? previousSnapshot = null,
         Dictionary<string, string>? overrides = null,
-        string? aiDisclosure = null)
+        string? aiDisclosure = null,
+        string? expectedSourceContentHash = null)
     {
         var csrf = await owner.Client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
         using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/academic-export/jobs/{jobId}/export")
@@ -1031,6 +1032,7 @@ public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFact
                     previousSnapshotJson = previousSnapshot,
                     studentOverrides = overrides,
                     aiDisclosureText = aiDisclosure,
+                    expectedSourceContentHash,
                 }),
                 Encoding.UTF8,
                 "application/json"),

@@ -11,6 +11,30 @@ internal static partial class AcademicOutcomeComparison
     private sealed record Observation(AcademicEvidenceItem Evidence, string Outcome, string ComparisonKey, int Direction);
 
     public static IReadOnlyList<AcademicTheme> Compare(IReadOnlyList<AcademicEvidenceItem> evidence, string language)
+        => Compare(evidence, language, null);
+
+    // Older reports may use different evidence or wording. Offer a revision only for
+    // a comparison we can reconstruct exactly from the same reviewed passages.
+    internal static IReadOnlyDictionary<string, string> WritingAlternatives(IReadOnlyList<AcademicEvidenceItem> evidence,
+        IReadOnlyList<AcademicTheme> approvedThemes, string language)
+    {
+        var approved = approvedThemes.Where(t => t.ThemeId.StartsWith("outcome-comparison-", StringComparison.Ordinal))
+            .ToLookup(t => t.ThemeId, StringComparer.Ordinal);
+        var edits = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (approved.Count == 0) return edits;
+
+        Compare(evidence, language, (theme, revised) =>
+        {
+            if (approved[theme.ThemeId].Any(saved => saved.Statement == theme.Statement
+                && saved.SupportingEvidenceIds.SequenceEqual(theme.SupportingEvidenceIds)
+                && saved.ContradictingEvidenceIds.SequenceEqual(theme.ContradictingEvidenceIds)))
+                edits[theme.Statement] = revised;
+        });
+        return edits;
+    }
+
+    private static IReadOnlyList<AcademicTheme> Compare(IReadOnlyList<AcademicEvidenceItem> evidence, string language,
+        Action<AcademicTheme, string>? offerRevision)
     {
         var comparisons = new List<AcademicTheme>();
         var observations = evidence.Where(e => e.AbstractSection is "Results" or "Interpretation" or "Abstract")
@@ -34,21 +58,25 @@ internal static partial class AcademicOutcomeComparison
                 (_, true) => "The abstracts report opposing findings for “{0}” in otherwise matching outcome statements. Check samples and measurement periods in the full studies before interpreting this as a disagreement between studies.",
                 _ => "The abstracts report concordant findings for “{0}” in otherwise matching outcome statements. Their estimates have not been pooled.",
             };
-            comparisons.Add(new AcademicTheme
+            var theme = new AcademicTheme
             {
                 ThemeId = $"outcome-comparison-{comparisons.Count + 1}",
                 Statement = string.Format(statement, first.Outcome),
                 SupportingEvidenceIds = aligned.Select(o => o.Evidence.EvidenceId).ToArray(),
                 ContradictingEvidenceIds = opposite.Select(o => o.Evidence.EvidenceId).ToArray(),
-            });
+            };
+            comparisons.Add(theme);
+            offerRevision?.Invoke(theme, string.Format(CultureInfo.InvariantCulture,
+                DirectionWriting(language, opposite.Length > 0), first.Outcome));
         }
-        AddPercentageComparisons(evidence, language, comparisons);
+        AddPercentageComparisons(evidence, language, comparisons, offerRevision);
         return comparisons;
     }
 
     private sealed record Percentage(AcademicEvidenceItem Evidence, string Outcome, string Key, decimal Value, string PrintedValue);
 
-    private static void AddPercentageComparisons(IReadOnlyList<AcademicEvidenceItem> evidence, string language, List<AcademicTheme> comparisons)
+    private static void AddPercentageComparisons(IReadOnlyList<AcademicEvidenceItem> evidence, string language,
+        List<AcademicTheme> comparisons, Action<AcademicTheme, string>? offerRevision)
     {
         var values = new List<Percentage>();
         foreach (var item in evidence.Where(e => e.AbstractSection is "Results" or "Interpretation" or "Abstract"))
@@ -74,14 +102,38 @@ internal static partial class AcademicOutcomeComparison
                 "zh" => "在结果与比较条件措辞相同的陈述中，“{0}”的报告比例介于 {1} 和 {2} 之间。这是观测值的范围，不能作为合并估计。",
                 _ => "Reported percentages for “{0}” range from {1} to {2} across passages with the same outcome and comparison wording. This is the range of reported values, without pooling or weighting the studies.",
             };
-            comparisons.Add(new AcademicTheme
+            var theme = new AcademicTheme
             {
                 ThemeId = $"outcome-comparison-{comparisons.Count + 1}",
                 Statement = string.Format(format, ordered[0].Outcome, ordered[0].PrintedValue, ordered[^1].PrintedValue),
                 SupportingEvidenceIds = ordered.Select(v => v.Evidence.EvidenceId).ToArray(),
-            });
+            };
+            comparisons.Add(theme);
+            offerRevision?.Invoke(theme, string.Format(CultureInfo.InvariantCulture, PercentageWriting(language),
+                ordered[0].Outcome, ordered[0].PrintedValue, ordered[^1].PrintedValue));
         }
     }
+
+    private static string DirectionWriting(string language, bool opposing) =>
+        (language.Split('-', '_')[0].ToLowerInvariant(), opposing) switch
+        {
+            ("ar", true) => "استخدمت الملخصات الصياغة نفسها لوصف النتيجة والمقارنة، لكنها أوردت اتجاهات متعاكسة بشأن «{0}». ويتطلب الحكم على وجود خلاف بين الدراسات مراجعة عيناتها وتوقيت القياس في نصوصها الكاملة.",
+            ("ar", false) => "عندما استخدمت الملخصات الصياغة نفسها للمقارنة، أوردت الاتجاه نفسه بشأن «{0}». ولا تكفي هذه الملخصات لتقدير أثر مجمّع.",
+            ("ku" or "ckb", true) => "پوختەکان ئەنجام و بەراوردەکەیان بە هەمان وشە وەسف کرد، بەڵام بۆ «{0}» ئاراستەی پێچەوانەیان تۆمار کرد. بۆ ئەوەی بزانین توێژینەوەکان ناکۆکن یان نا، پێویستە نموونەکان و کاتی پێوانەکردن لە دەقە تەواوەکاندا بپشکنین.",
+            ("ku" or "ckb", false) => "لەو بەراوردانەی بە هەمان وشە وەسف کران، پوختەکان بۆ «{0}» هەمان ئاراستەیان تۆمار کرد. بە پشتبەستن تەنها بە پوختەکان ناتوانرێت قەبارەی کاریگەریی گشتی دیاری بکرێت.",
+            ("zh", true) => "虽然各篇摘要对结果和比较条件的表述相同，但对“{0}”报告的方向相反。要判断研究结论是否确有分歧，还需查阅全文，核对样本和测量时间。",
+            ("zh", false) => "各篇摘要在比较条件表述相同时，对“{0}”报告了相同的方向。仅靠这些摘要仍无法估计合并效应。",
+            (_, true) => "The abstracts describe the outcome and comparison in the same terms, yet report opposite directions for “{0}”. Whether the studies disagree depends on a closer look at their samples and measurement periods in the full texts.",
+            _ => "Where the outcome and comparison are described in the same terms, the abstracts report the same direction for “{0}”. The individual estimates have not been pooled.",
+        };
+
+    private static string PercentageWriting(string language) => language.Split('-', '_')[0].ToLowerInvariant() switch
+    {
+        "ar" => "في المقاطع التي وصفت النتيجة وشروط المقارنة بالصياغة نفسها، كانت أدنى نسبة مذكورة بشأن «{0}» هي {1} وأعلاها {2}. ويصف هذا النطاق القيم الواردة في المقاطع، ولا يمثل تقديراً إحصائياً مجمّعاً.",
+        "ku" or "ckb" => "لەو پارچانەی ئەنجام و مەرجی بەراوردەکەیان بە هەمان وشە وەسف کرد، نزمترین ڕێژەی تۆمارکراو بۆ «{0}» بریتی بوو لە {1} و بەرزترینیش {2}. ئەم دوو ژمارەیە مەودای ڕێژە هاتووەکان دەردەخەن و هەڵسەنگاندنێکی ئاماریی گشتی نین.",
+        "zh" => "在结果和比较条件表述相同的摘录中，“{0}”的最低报告比例为 {1}，最高为 {2}。这两个数字给出的是报告值的范围，不能作为合并估计。",
+        _ => "In passages that use the same wording for the outcome and comparison, the lowest percentage reported for “{0}” was {1} and the highest was {2}. These figures describe the reported range. The studies were neither pooled nor weighted.",
+    };
 
     private static Observation? Parse(AcademicEvidenceItem evidence)
     {
