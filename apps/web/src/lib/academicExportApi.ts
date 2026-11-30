@@ -14,7 +14,7 @@
  * reads, requests or displays provider, model, routing or billing data.
  */
 import { API_URL } from "./apiBase";
-import type { GenerationJob, GenerationJobList } from "./api";
+import type { AcademicWritingMode, GenerationJob, GenerationJobList } from "./api";
 
 /** One source row of the saved report, exactly as the summary endpoint returns it. */
 export type AcademicExportSource = {
@@ -35,7 +35,19 @@ export type AcademicExportSource = {
 };
 
 /** Honest, content-free summary of what an export would contain. */
+export const academicExportMemoryKey = (jobId: string) => `taslim.academic-export.memory.${jobId}`;
+
+export function clearAcademicExportMemory(jobId: string) {
+  try {
+    window.localStorage.removeItem(academicExportMemoryKey(jobId));
+  } catch {
+    // A blocked store has no usable previous export snapshot.
+  }
+}
+
 export type AcademicReportSummary = {
+  academicProjectId?: string | null;
+  writingMode?: AcademicWritingMode | null;
   jobId: string;
   title: string;
   subtitle: string | null;
@@ -58,6 +70,7 @@ export type AcademicExportRequestPayload = {
   configurationId: string;
   format: AcademicExportFormat;
   previousSnapshotJson?: string | null;
+  expectedSourceContentHash?: string;
   studentOverrides?: Record<string, string> | null;
   aiDisclosureText?: string | null;
 };
@@ -108,6 +121,7 @@ async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     method: "GET",
     credentials: "include",
+    cache: "no-store",
     headers: { accept: "application/json" },
   });
   if (!response.ok) await parseError(response);
