@@ -263,7 +263,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       expect.soft(other.credits, "the plan credit allowance is localized text").toBe(strings.includedCredits.replace("{count}", await formatInPage(page, strings.tag, plans[1].monthlyCreditAllowance)));
       expect.soft(other.price, "the price text is rendered").not.toBe("");
       expect.soft(m.creditTotals.remaining, "the remaining-credit figure is rendered").not.toBe("");
-      expect(m.creditTotals.included, "the included-remaining figure is rendered").toBe(strings.includedRemaining.replace("{count}", await formatInPage(page, strings.tag, billingFixture.credits.includedRemaining)));
+      expect(m.creditTotals.included, "the included-allocation figure is rendered").toBe(strings.includedCredits.replace("{count}", await formatInPage(page, strings.tag, billingFixture.credits.includedRemaining)));
       await capture(page, testInfo, `700-labels-${locale}`);
     });
 
