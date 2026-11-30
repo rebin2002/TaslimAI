@@ -783,6 +783,13 @@ async function installLocalOnlyRoutes(context: BrowserContext, monitor: Monitor,
     const responseCandidate = { method: request.method(), path: url.pathname, rsc: url.searchParams.has("_rsc") };
     if (isResponseBodyCandidate(responseCandidate)) ensureObservedRequestRow(monitor, request);
 
+    // Let Chromium consume real loopback Flight responses directly. The page
+    // observer still captures the browser body and terminal event independently;
+    // a route.fetch/fulfill relay can race client navigation and abort after headers.
+    if (responseCandidate.rsc) {
+      await route.continue();
+      return;
+    }
     if (syntheticSessionMode) return continueWithCapturedResponse(route, monitor);
 
     if (isRevoked()) {
@@ -791,7 +798,6 @@ async function installLocalOnlyRoutes(context: BrowserContext, monitor: Monitor,
       return;
     }
     if (!isProtectedRead(request.method(), url.pathname)) {
-      if (responseCandidate.rsc) return continueWithCapturedResponse(route, monitor);
       await route.continue();
       return;
     }
@@ -857,11 +863,13 @@ async function installAccountSwitchNetworkGuard(
     }
     const responseCandidate = { method: request.method(), path: url.pathname, rsc: url.searchParams.has("_rsc") };
     if (isResponseBodyCandidate(responseCandidate)) ensureObservedRequestRow(monitor, request, activeAccount);
-    if (syntheticSessionMode) {
-      await continueWithCapturedResponse(route, monitor);
+    // Flight bytes are observed from Chromium's actual response, not a replayed
+    // route.fetch body; response-capture controls continue to cover partial/abort relays.
+    if (responseCandidate.rsc) {
+      await route.continue();
       return;
     }
-    if (url.searchParams.has("_rsc")) {
+    if (syntheticSessionMode) {
       await continueWithCapturedResponse(route, monitor);
       return;
     }
