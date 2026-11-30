@@ -161,6 +161,17 @@ describe("export panel helpers", () => {
     expect(readExportMemory("job-1", null)).toBeNull();
   });
 
+  it("never reuses an export snapshot for a different saved wording, including pre-upgrade storage", () => {
+    const store = fakeStore();
+    const legacy = { configurationId: "cfg", snapshotJson: JSON.stringify({ sourceContentHash: "original" }) };
+    writeExportMemory("job", legacy, store);
+    expect(readExportMemory("job", store, "humanized")).toBeNull();
+    expect(readExportMemory("job", store, "original")).toEqual(legacy);
+    writeExportMemory("job", { ...legacy, snapshotJson: "", sourceContentHash: "humanized" }, store);
+    expect(readExportMemory("job", store, "original")).toBeNull();
+    expect(readExportMemory("job", store, "humanized")).toMatchObject({ configurationId: "cfg" });
+  });
+
   it("prefers the server-declared mode and derives honestly when it is hidden", () => {
     const previous = { configurationId: "cfg-a", snapshotJson: "s" };
     expect(resolveExportStatusKind("re-export-same-settings", null, "cfg-b")).toBe("same");

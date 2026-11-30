@@ -45,6 +45,9 @@ public sealed class AcademicWorkflowSnapshot
     public bool DiscoveryPartial { get; set; }
     /// <summary>Set in the same transaction that saves the verified report and bibliography.</summary>
     public Guid? ReportJobId { get; set; }
+    // Only the presentation of the report changes. Chapters remain the original verified artifact.
+    public Dictionary<string, string>? WritingEdits { get; set; }
+    public string? LastWritingPreviewToken { get; set; }
     public List<AcademicSourceRecord> Sources { get; set; } = [];
     public List<AcademicScreeningDecisionRecord> Screening { get; set; } = [];
     public List<AcademicEvidenceItem> Evidence { get; set; } = [];
