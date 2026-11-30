@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/lib/next-wave-refs.sh
 . "$ROOT_DIR/scripts/lib/next-wave-refs.sh"
 
-EXPECTED_BRANCH="feature/taslim-autopilot-next-wave"
+EXPECTED_BRANCH="${NEXT_WAVE_EXPECTED_BRANCH:-feature/taslim-autopilot-next-wave}"
 EXPECTED_BASE="main"
 
 pass=0
@@ -58,6 +58,8 @@ check "pull request targeting the follow-on branch is allowed" \
   allow pull_request refs/pull/9/merge $EXPECTED_BRANCH some/other-branch ""
 check "pull request targeting the canonical billing stack is allowed" \
   allow pull_request refs/pull/10/merge fix/billing-accounting-foundations-20261005 some/other-branch ""
+check "pull request targeting an unapproved billing-looking branch is refused" \
+  deny pull_request refs/pull/10/merge fix/billing-unreviewed-20261024 some/other-branch ""
 check "pull request targeting the canonical Search stack is allowed" \
   allow pull_request refs/pull/11/merge fix/search-asset-deep-links-20261005 some/other-branch ""
 check "pull request targeting an unapproved Search branch is refused" \
@@ -68,6 +70,29 @@ check "pull request with no base is refused" \
   deny pull_request refs/pull/4/merge "" feature/x ""
 check "pull request event that is not on a pull request ref is refused" \
   deny pull_request refs/heads/main main feature/x ""
+
+check "exact global-slot stack merge ref is allowed" \
+  allow pull_request refs/pull/718/merge feature/autopilot-global-task-slot-leases-20261031 feature/taslim-global-slot-refill-stack ""
+check "exact global-slot stack head ref is allowed" \
+  allow pull_request refs/pull/718/head feature/autopilot-global-task-slot-leases-20261031 feature/taslim-global-slot-refill-stack ""
+check "global-slot stack suffix lookalike is refused" \
+  deny pull_request refs/pull/718/merge feature/autopilot-global-task-slot-leases-20261031-unreviewed feature/taslim-global-slot-refill-stack ""
+check "global-slot stack truncated lookalike is refused" \
+  deny pull_request refs/pull/718/head feature/autopilot-global-task-slot-leases-2026103 feature/taslim-global-slot-refill-stack ""
+check "global-slot stack push context remains refused" \
+  deny push refs/heads/feature/autopilot-global-task-slot-leases-20261031 "" "" feature/autopilot-global-task-slot-leases-20261031
+for invalid_ref in refs/pull/not-a-number/merge refs/pull/718/extra/merge refs/pull/0/head refs/pull/718/merge/extra; do
+  check "malformed pull ref is refused: $invalid_ref" \
+    deny pull_request "$invalid_ref" feature/autopilot-global-task-slot-leases-20261031 feature/taslim-global-slot-refill-stack ""
+done
+
+# Unsupported events and mismatched push refs must not pass on an allowed branch.
+check "workflow dispatch on main is refused" deny workflow_dispatch refs/heads/main "" "" main
+check "scheduled event on main is refused" deny schedule refs/heads/main "" "" main
+check "local attached branch without push context is refused" deny "" refs/heads/main "" "" main
+check "push with a mismatched branch ref is refused" deny push refs/heads/other "" "" main
+check "push with a missing ref is refused" deny push "" "" "" main
+check "push with a tag ref is refused" deny push refs/tags/main "" "" main
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [[ $fail -eq 0 ]]
