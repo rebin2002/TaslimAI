@@ -9,6 +9,10 @@ namespace Taslim.Api.AcademicIntegration;
 /// <summary>Projects a verified checkpoint into the existing, creator-private research report format.</summary>
 public sealed class AcademicWorkflowReport
 {
+    public static bool HasVerifiedReport(AcademicWorkflowSnapshot snapshot) =>
+        snapshot.State == AcademicProjectState.Completed && snapshot.Verification?.Passed == true &&
+        snapshot.ReportJobId == snapshot.ProjectId && snapshot.PendingApproval is null && snapshot.Chapters.Count > 0;
+
     public static Guid? OwnerUserId(AcademicWorkflowSnapshot snapshot) =>
         snapshot.CreatedByUserId ?? snapshot.Approvals.LastOrDefault(approval =>
             approval.Kind == AcademicApprovalKind.Plan && approval.Decision == AcademicApprovalDecision.Approved)?.DecidedByUserId;
