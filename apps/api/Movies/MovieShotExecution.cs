@@ -489,7 +489,7 @@ public sealed class MovieShotExecutionService(
                 await Task.Delay(BatchIdempotencyLockPollInterval, acquisitionTimeout.Token);
             }
         }
-        catch
+        catch (Exception error)
         {
             if (connectionOpened || connection.State == ConnectionState.Open)
             {
@@ -509,6 +509,12 @@ public sealed class MovieShotExecutionService(
                 try { await db.Database.CloseConnectionAsync(); }
                 catch { ClearNpgsqlConnectionPool(connection); }
             }
+            // A caller that is still connected can safely retry its original key.
+            // Preserve request cancellation when the caller itself has gone away.
+            if (!cancellationToken.IsCancellationRequested
+                && (error is OperationCanceledException && acquisitionTimeout.IsCancellationRequested
+                    || error is TimeoutException or NpgsqlException { InnerException: TimeoutException }))
+                throw new MovieShotExecutionBusyException();
             throw;
         }
     }
@@ -604,3 +610,5 @@ public sealed class MovieShotExecutionValidationException(string code, string me
 {
     public string Code { get; } = code;
 }
+
+public sealed class MovieShotExecutionBusyException : Exception { }

@@ -45,6 +45,48 @@ public sealed class MovieShotExecutionConcurrencyPostgresTests
     }
 
     [DisposablePostgresFact]
+    public async Task Busy_batch_returns_retryable_status_then_replays_the_original_generation()
+    {
+        await using var schema = await DisposableSchema.CreateAsync();
+        var probe = new ShotExecutionRaceProbe();
+        using var factory = new ConcurrentMovieOperationalApiFactory(schema.ScopedConnectionString, probe);
+        using var client = factory.CreateClient();
+        var fixture = await CreateApprovedShotAsync(client);
+        var key = $"shot-busy-{Guid.NewGuid():N}";
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/production/execute";
+        var csrf = await ReadCsrfAsync(client);
+        Task<HttpResponseMessage> Execute() => SendExecutionAsync(client, path, csrf, fixture.Keyframe.Id, 1, "Busy case", key);
+
+        var original = Execute();
+        try
+        {
+            await probe.FirstJobSaveStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            using var busy = await Execute().WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, busy.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), busy.Headers.RetryAfter?.Delta);
+            using var body = JsonDocument.Parse(await busy.Content.ReadAsStringAsync());
+            Assert.Equal("SHOT_EXECUTION_BUSY", body.RootElement.GetProperty("error").GetProperty("code").GetString());
+            Assert.Equal(1, probe.JobSaveArrivals);
+        }
+        finally
+        {
+            probe.ReleaseFirstJobSave();
+        }
+
+        using var accepted = await original;
+        using var replay = await Execute();
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+        var canonical = (await accepted.Content.ReadFromJsonAsync<MovieShotExecutionResponse>())!;
+        var retried = (await replay.Content.ReadFromJsonAsync<MovieShotExecutionResponse>())!;
+        var candidate = Assert.Single(canonical.Candidates);
+        var retriedCandidate = Assert.Single(retried.Candidates);
+        Assert.Equal((candidate.GenerationJobId, candidate.TakeId, candidate.ClipId),
+            (retriedCandidate.GenerationJobId, retriedCandidate.TakeId, retriedCandidate.ClipId));
+        await AssertNoDuplicatePublicationAsync(factory, fixture.Shot.Id, [candidate.GenerationJobId], expectedCount: 1);
+    }
+
+    [DisposablePostgresFact]
     public async Task Concurrent_label_reuse_conflicts_but_display_edits_and_legacy_rows_keep_replays_compatible()
     {
         await using var schema = await DisposableSchema.CreateAsync();
