@@ -7,7 +7,7 @@ namespace Taslim.Api.AcademicWorkflow;
 internal static partial class AcademicComplementaryEvidence
 {
     private enum Approach { Theory, Interviews, Survey, Documents, CaseAccount, Practitioner, Participants, Stakeholders, WorkingPractice, Interpretation }
-    private sealed record Contribution(AcademicSourceRecord Source, Approach Approach, string? Setting);
+    private sealed record Contribution(AcademicSourceRecord Source, Approach Approach, string? Setting, string Passage);
 
     internal static (string Paragraph, IReadOnlyList<string> SourceIds)? Discussion(AcademicWorkflowSnapshot snapshot)
     {
@@ -26,7 +26,7 @@ internal static partial class AcademicComplementaryEvidence
             var role = Identify(item.Content);
             if (role is null) continue;
             var setting = StudyLocation().Match(item.Content);
-            candidates.Add(new(source, role.Value, setting.Success ? setting.Groups["place"].Value.Trim() : null));
+            candidates.Add(new(source, role.Value, setting.Success ? setting.Groups["place"].Value.Trim() : null, item.Content));
         }
 
         var locale = snapshot.Request.Language.Split('-', '_')[0].ToLowerInvariant();
@@ -46,13 +46,20 @@ internal static partial class AcademicComplementaryEvidence
             };
             if ((first.Approach == Approach.WorkingPractice && IsPerspective(second.Approach)) ||
                 (second.Approach == Approach.WorkingPractice && IsPerspective(first.Approach)))
+            {
+                var setting = plan.GeographicScope;
+                var location = string.IsNullOrWhiteSpace(setting) ? "" : locale switch
+                {
+                    "ar" => $" في {setting}", "ckb" or "ku" => $" لە {setting}", "zh" => $"在{setting}", _ => $" in {setting}",
+                };
                 boundary = locale switch
                 {
-                    "ar" => "ينطلق أحد الوصفين من منظور أصحاب الشأن ويسجل الآخر ما تفعله وحدة تنظيمية. ولربط المنظور بالممارسة، يلزم تتبع الحالة نفسها وتحديد موضع تأثير ذلك المنظور في ما اتُّخذ من خطوات.",
-                    "ckb" or "ku" => "یەک باس دیدگایەک دەخاتە ڕوو و ئەوی تر کردارەکانی یەکەیەکی ڕێکخراوەیی. بۆ پەیوەستکردنی ئەم دووانە، پێویستە هەمان ڕووداو بەدوادا بچرێت و دیاری بکرێت ئەو دیدگایە چۆن لە کرداردا ڕەنگی داوەتەوە.",
-                    "zh" => "一项材料提供相关人员的看法，另一项描述组织单元的做法。要确定两者之间的关系，需要跟踪同一事件，查明该看法是否以及如何影响了行动。",
-                    _ => "One account gives a perspective on the issue, while the other describes what an organizational unit does. Connecting the two would require tracing the same episode to establish whether and how that perspective informed the action.",
+                    "ar" => $"لفحص الصلة بين هذا المنظور والممارسة المذكورة{location}، ينبغي تتبع الواقعة نفسها والسؤال عما إذا كان ذلك المنظور قد أثّر في الإجراء وكيف.",
+                    "ckb" or "ku" => $"بۆ پشکنینی پەیوەندیی ئەو دیدگایە بە کرداری باسکراو{location}، پێویستە هەمان ڕووداو بەدوادا بچرێت و بپرسین ئایا و چۆن دیدگاکە کاریگەری لە کردارەکە کردووە.",
+                    "zh" => $"若要{location}探讨上述看法与做法的关系，需要跟踪同一事件，查明该看法是否以及如何影响了行动。",
+                    _ => $"To examine the link between that perspective and the reported practice{location}, the study would need to trace the same episode and establish whether and how the perspective informed the action.",
                 };
+            }
             return ($"{Describe(first, locale)} {Describe(second, locale)} {boundary}", [first.Source.SourceId, second.Source.SourceId]);
         }
         return null;
@@ -95,7 +102,25 @@ internal static partial class AcademicComplementaryEvidence
             Approach.WorkingPractice => ("{0} describes a working practice performed by an organizational unit, identifying an activity that could be traced in a case study.", "يصف عمل {0} ممارسة تقوم بها وحدة تنظيمية ويحدّد نشاطاً يمكن تتبّعه في دراسة الحالة.", "کاری {0} کردارێکی یەکەیەکی ڕێکخراوەیی باس دەکات و چالاکییەک دیاری دەکات بۆ بەدواداچوون لە توێژینەوەی کەیسدا.", "{0} 描述了某个组织单元开展的具体活动，可在个案研究中追踪该做法。"),
             _ => ("{0} offers an author interpretation that can guide questions about how the reported evidence was explained.", "يعرض عمل {0} تفسيراً يتيح مساءلة طريقة شرح الأدلة الواردة.", "کاری {0} لێکدانەوەی نووسەران دەخاتە ڕوو کە دەکرێت شێوازی ڕوونکردنەوەی بەڵگەکان بپشکنرێت.", "{0} 提出了作者本人的解释，可据此追问证据是如何得到解释的。"),
         };
-        var body = string.Format(locale switch { "ar" => text.Item2, "ku" or "ckb" => text.Item3, "zh" => text.Item4, _ => text.Item1 }, author);
+        string Local((string, string, string, string) value) => locale switch
+        {
+            "ar" => value.Item2, "ku" or "ckb" => value.Item3, "zh" => value.Item4, _ => value.Item1,
+        };
+        var body = string.Format(Local(text), author);
+        // Carry short, complete source phrases forward only when the grammatical attribution is explicit.
+        // Other constructions retain the verified extracts immediately above the interpretation.
+        if (work.Approach == Approach.Stakeholders && PerspectiveDetail().Match(work.Passage) is { Success: true } attitude)
+        {
+            var sourceText = Local(("{0} reports the perspective of {1} on {2}.",
+                "ينقل عمل {0} منظور {1} بشأن {2}.", "کاری {0} بۆچوونی {1} لەبارەی {2} دەگوازێتەوە.", "{0} 报告了 {1} 对 {2} 的看法。"));
+            body = string.Format(sourceText, author, attitude.Groups["actor"].Value, attitude.Groups["focus"].Value);
+        }
+        if (work.Approach == Approach.WorkingPractice && PracticeDetail().Match(work.Passage) is { Success: true } practice)
+        {
+            var sourceText = Local(("{0} describes {2} as a working practice of {1}.",
+                "يحدّد عمل {0} إجراءً تمارسه {1} وهو {2}.", "کاری {0} کردارێکی {1} دیاری دەکات کە بریتییە لە {2}.", "{0} 描述了 {1} 的一项工作实践，即 {2}。"));
+            body = string.Format(sourceText, author, practice.Groups["actor"].Value, practice.Groups["activity"].Value);
+        }
         if (work.Setting is null) return body;
         var place = locale switch { "ar" => "السياق المذكور هو {0}.", "ku" or "ckb" => "شوێنی باسکراو {0}ە.", "zh" => "所述地点为{0}。", _ => "The reported setting is {0}." };
         return body + " " + string.Format(place, work.Setting);
@@ -132,6 +157,12 @@ internal static partial class AcademicComplementaryEvidence
 
     [GeneratedRegex(@"\b(?:teams|departments|committees|operating units) (?:conduct|perform|coordinate|operate|carry out|maintain) [\p{L}]+|تقوم (?:فرق|لجان) العمل ب|تیمەکان ئەنجام دەدەن|(?:团队|委员会)开展", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OrganizationalPractice();
+
+    [GeneratedRegex(@"^According to (?:the |these |those )?(?<actor>(?:interviewed |surveyed )?(?:stakeholders|respondents|participants|interviewees|practitioners)),\s+(?:the (?:(?:key|main|primary|differentiating) ){0,3}(?:factor|concern|priority|barrier) (?:is|was) (?<focus>[\p{L}’'-]+(?: [\p{L}’'-]+){0,10})(?=[.;!?]|$)|(?<focus>[\p{L}’'-]+(?: [\p{L}’'-]+){0,5}) (?:depends on|was influenced by|varies with) )", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PerspectiveDetail();
+
+    [GeneratedRegex(@"^(?<actor>(?:[\p{L}’'-]+ ){0,2}(?:teams|departments|committees|operating units)) (?:conduct|perform|coordinate|operate|carry out|maintain) (?<activity>[\p{L}’'-]+(?: [\p{L}’'-]+){0,7})(?=,|[.;!?]?$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PracticeDetail();
 
     [GeneratedRegex(@"\b(?i:conducted in|based in|recruited in|respondents in|participants from|participants in|countries in) (?<place>[A-Z][a-z]+(?: (?:of )?[A-Z][a-z]+){0,2})(?=[.,;:]|\s+(?:who|where|and|were|was|to|for|about)\b)", RegexOptions.CultureInvariant)]
     private static partial Regex StudyLocation();

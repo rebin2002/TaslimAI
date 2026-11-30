@@ -53,6 +53,7 @@ public sealed partial class AcademicReviewedReportStagesTests
     {
         var snapshot = await ComplementarySnapshot(secondPassage, "library access",
             "According to the stakeholders, library access depends on opening hours.");
+        snapshot.Plan = snapshot.Plan! with { GeographicScope = "the Pacific Northwest" };
         var discussion = AcademicComplementaryEvidence.Discussion(snapshot);
         if (!practiceWasReported)
         {
@@ -62,7 +63,13 @@ public sealed partial class AcademicReviewedReportStagesTests
         Assert.True(discussion.HasValue);
         Assert.Equal(new[] { "S1", "S2" }, discussion.Value.SourceIds.Order(StringComparer.Ordinal));
         Assert.Contains("perspective", discussion.Value.Paragraph, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("working practice", discussion.Value.Paragraph, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("stakeholders on library access", discussion.Value.Paragraph);
+        Assert.Contains("Service teams", discussion.Value.Paragraph);
+        Assert.Contains("monthly audits of library access", discussion.Value.Paragraph);
+        Assert.Contains("in the Pacific Northwest", discussion.Value.Paragraph);
+        var chapters = (await Run(new AcademicDraftChapterStageHandler(), snapshot)).Output!.Chapters!;
+        var blocks = chapters.SelectMany(chapter => chapter.Blocks).ToList();
+        Assert.True(blocks.FindIndex(block => block.Text == discussion.Value.Paragraph) > blocks.FindLastIndex(block => block.Quotes.Count > 0));
     }
 
     private static async Task<AcademicWorkflowSnapshot> ComplementarySnapshot(string secondPassage,

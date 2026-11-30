@@ -62,20 +62,21 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
         var isBook = source.SourceType is "book" or "edited_volume";
         var publication = isBook ? source.Publisher : source.ContainerTitle;
         var volumeIssue = source.Volume + (string.IsNullOrWhiteSpace(source.Issue) ? "" : $"({source.Issue})");
-        var serial = Join(", ", publication, volumeIssue, source.PageRange);
+        var pages = AcademicSources.AcademicSourceIdentity.NormalizePageRange(source.PageRange);
+        var serial = Join(", ", publication, volumeIssue, pages);
         var title = source.Title;
         var reference = style switch
         {
             AcademicCitationStyle.Harvard => Join(" ", authors, $"({year})", End(title), End(serial)),
             AcademicCitationStyle.Chicago => Join(" ", End(authors), isBook ? End(title) : $"“{End(title)}”",
-                End(Join(", ", publication, volumeIssue, source.PageRange, year))),
+                End(Join(", ", publication, volumeIssue, pages, year))),
             AcademicCitationStyle.Ieee => End(Join(", ", authors, isBook ? title : $"“{title}”", publication,
-                Prefix("vol. ", source.Volume), Prefix("no. ", source.Issue), Prefix("pp. ", source.PageRange), year)),
+                Prefix("vol. ", source.Volume), Prefix("no. ", source.Issue), Prefix("pp. ", pages), year)),
             AcademicCitationStyle.Mla9 => Join(" ", End(authors), isBook ? End(title) : $"“{End(title)}”",
-                End(Join(", ", publication, Prefix("vol. ", source.Volume), Prefix("no. ", source.Issue), year, Prefix("pp. ", source.PageRange)))),
+                End(Join(", ", publication, Prefix("vol. ", source.Volume), Prefix("no. ", source.Issue), year, Prefix("pp. ", pages)))),
             AcademicCitationStyle.Vancouver => Join(" ", End(authors), End(title), End(publication),
                 End(year + (volumeIssue.Length == 0 ? "" : ";" + volumeIssue) +
-                    (string.IsNullOrWhiteSpace(source.PageRange) ? "" : ":" + source.PageRange))),
+                    (string.IsNullOrWhiteSpace(pages) ? "" : ":" + pages))),
             _ => Join(" ", End(authors), $"({year}).", End(title), End(serial)),
         };
         var families = names.Select(name => name.Family ?? name.Display).ToArray();

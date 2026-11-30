@@ -120,9 +120,7 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
             ContainerTitle = ReadFirstString(message, "container-title") is { } container ? AcademicText.Trim(container, options.MaxTitleCharacters) : null,
             Volume = ReadString(message, "volume"),
             Issue = ReadString(message, "issue"),
-            // "page" is the verbatim printed range; many electronic-only articles carry an article
-            // number instead and are reported without a page range rather than a fake one.
-            PageRange = NormalizePageRange(ReadString(message, "page")),
+            PageRange = AcademicSourceIdentity.NormalizePageRange(ReadString(message, "page"), ReadArticleNumber(message)),
             CitationCount = TryInt(message, "is-referenced-by-count"),
             Abstract = string.IsNullOrWhiteSpace(abstractText) ? null : abstractText,
             LandingUrl = $"https://doi.org/{pathSafeDoi}",
@@ -132,13 +130,15 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
         };
     }
 
-    internal static string? NormalizePageRange(string? value)
+    private static string? ReadArticleNumber(JsonElement message)
     {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        var trimmed = value.Trim();
-        // Crossref prints ranges as "123-145" (sometimes en dashes); anything else is an
-        // article-number-style value and is kept verbatim without being called a page range.
-        return trimmed.Length <= 64 ? trimmed : null;
+        if (!message.TryGetProperty("article-number", out var number)) return null;
+        return number.ValueKind switch
+        {
+            JsonValueKind.String => number.GetString(),
+            JsonValueKind.Number when number.TryGetInt64(out var value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => null,
+        };
     }
 
     private static IReadOnlyList<AcademicByline> ReadAuthors(JsonElement message)

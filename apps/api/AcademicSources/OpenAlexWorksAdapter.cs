@@ -125,8 +125,8 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
             issue = ReadNumberish(biblio, "issue");
             var first = ReadNumberish(biblio, "first_page");
             var last = ReadNumberish(biblio, "last_page");
-            if (first is not null && last is not null) pageRange = $"{first}-{last}";
-            else if (first is not null) pageRange = first;
+            if (first is not null)
+                pageRange = first == last || last is null ? first : $"{first}-{last}";
         }
 
         var access = pdfUrl is not null && AcademicSourceUrlGuard.IsProviderIssuedUrlSafe(pdfUrl)

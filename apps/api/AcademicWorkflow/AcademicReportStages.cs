@@ -78,7 +78,6 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
                 evidenceIds.All(id => complementary.Value.SourceIds.Contains(passages[id].SourceId))) continue;
             Add(literature, theme.Statement, evidenceIds.Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray(), generatedNarration: true);
         }
-        if (complementary is { } contextNote) Add(literature, contextNote.Paragraph, contextNote.SourceIds);
         var includedSources = snapshot.IncludedSourceIds;
         foreach (var item in snapshot.Evidence)
         {
@@ -93,6 +92,8 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
             Add(literature, quotation, [item.SourceId],
                 new AcademicInlineQuote { SourceId = item.SourceId, QuotedText = item.Content, Locator = item.Locator });
         }
+
+        if (complementary is { } contextNote) Add(literature, contextNote.Paragraph, contextNote.SourceIds, generatedNarration: true);
 
         var boundarySection = proposal ? literature : discussion;
         Add(boundarySection, assessment.ReviewedSourceCount == 1 && assessment.ReviewedPdfSourceCount == 0 ? text.OneAbstract :

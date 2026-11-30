@@ -397,11 +397,13 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
         Assert.Contains("Ana Pérez Domínguez", legacy.ReferenceText);
         Assert.DoesNotContain("Domínguez, A. P.", legacy.ReferenceText);
 
-        var other = work with { Authors = ["Talita da Silva Ferreira", "Giovanni M. Pauletti", "Luis Vázquez-Suárez"],
+        var other = work with { PageRange = "54-54", Authors = ["Talita da Silva Ferreira", "Giovanni M. Pauletti", "Luis Vázquez-Suárez"],
             AuthorByline = [new("Talita da Silva Ferreira", "Ferreira", "Talita da Silva"), new("Giovanni M. Pauletti", "Pauletti", "Giovanni M."),
                 new("Luis Vázquez-Suárez", "Vázquez-Suárez", "Luis")] };
         var citation = AcademicScholarlyCitation.FromSource(other, AcademicCitationStyle.Apa7);
-        Assert.StartsWith("Ferreira, T. D. S., Pauletti, G. M., & Vázquez-Suárez, L.", citation.ReferenceText);
+        Assert.StartsWith("Ferreira, T. d. S., Pauletti, G. M., & Vázquez-Suárez, L.", citation.ReferenceText);
+        Assert.EndsWith("54.", citation.ReferenceText);
+        Assert.DoesNotContain("54-54", citation.ReferenceText);
     }
 
     [Theory]

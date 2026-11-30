@@ -127,6 +127,21 @@ public sealed class CrossrefDoiAdapterTests
         Assert.Equal(AcademicAccessLevel.Metadata, source.AccessLevel);
     }
 
+    [Theory]
+    [InlineData(null, "54", "54")]
+    [InlineData("54-54", null, "54")]
+    [InlineData("e54 – e54", null, "e54")]
+    [InlineData("vp", "e125", "e125")]
+    [InlineData("37–50", "e125", "37–50")]
+    public async Task Records_use_a_single_article_locator_or_the_actual_page_span(string? page, string? article, string expected)
+    {
+        const string doi = "10.3390/jmahp13040054";
+        var fields = new Dictionary<string, object?> { ["DOI"] = doi, ["page"] = page, ["article-number"] = article };
+        var payload = System.Text.Json.JsonSerializer.Serialize(new { message = fields });
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(payload));
+        Assert.Equal(expected, (await adapter.ValidateAsync(doi)).Source!.PageRange);
+    }
+
     [Fact]
     public async Task Electronic_article_number_is_not_reported_as_false_page_range_data_loss()
     {
