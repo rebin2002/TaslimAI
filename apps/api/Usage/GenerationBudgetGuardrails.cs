@@ -92,18 +92,14 @@ public sealed class GenerationBudgetService(
     ILogger<GenerationBudgetService> logger) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
+    private bool HasUserCeiling => settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue;
+    private bool HasSharedCeiling => settings.WorkspaceInternalSafetyCeilingUsd.HasValue || HasUserCeiling;
 
     public bool UsesProjectCap(GenerationJob job) => settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue;
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
-        // The project row is the per-project admission mutex. Lock it before reading exposure,
-        // then commit the attempt reservation in the same transaction. This works across API
-        // processes and avoids relying on an in-process semaphore or a race-prone aggregate read.
-        await using var projectAdmissionTransaction = await BeginProjectAdmissionTransactionAsync(
-            job.ProjectId,
-            job.WorkspaceId,
-            cancellationToken);
+        await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
 
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
@@ -146,8 +142,8 @@ public sealed class GenerationBudgetService(
         };
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync(cancellationToken);
-        if (projectAdmissionTransaction is not null)
-            await projectAdmissionTransaction.CommitAsync(cancellationToken);
+        if (transaction is not null)
+            await transaction.CommitAsync(cancellationToken);
         return attempt;
     }
 
@@ -156,7 +152,7 @@ public sealed class GenerationBudgetService(
         if (!UsesProjectCap(job) || reportedUsd < 0m)
             return;
 
-        await using var transaction = await BeginProjectAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, cancellationToken);
+        await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
         var now = DateTime.UtcNow;
         // A receipt belongs to the original attempt, even if publication later loses its claim.
         // Presentation evidence is owned by the live lease under its existing cancellation contract.
@@ -178,14 +174,14 @@ public sealed class GenerationBudgetService(
     {
         IDbContextTransaction? transaction = null;
         var cappedProject = false;
-        if (settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue)
+        if (settings.Enabled && (settings.ProjectEstimatedCostCeilingUsd.HasValue || HasSharedCeiling))
         {
             var scope = await db.GenerationJobs.AsNoTracking().Where(job => job.Id == attempt.GenerationJobId)
-                .Select(job => new { job.ProjectId, job.WorkspaceId }).SingleOrDefaultAsync(cancellationToken);
+                .Select(job => new { job.ProjectId, job.WorkspaceId, job.CreatedByUserId }).SingleOrDefaultAsync(cancellationToken);
             if (scope is not null)
             {
-                cappedProject = scope.ProjectId.HasValue;
-                transaction = await BeginProjectAdmissionTransactionAsync(scope.ProjectId, scope.WorkspaceId, cancellationToken);
+                cappedProject = settings.ProjectEstimatedCostCeilingUsd.HasValue && scope.ProjectId.HasValue;
+                transaction = await BeginAdmissionTransactionAsync(scope.ProjectId, scope.WorkspaceId, scope.CreatedByUserId, cancellationToken);
             }
         }
 
@@ -223,22 +219,40 @@ public sealed class GenerationBudgetService(
         }
     }
 
-    private async Task<IDbContextTransaction?> BeginProjectAdmissionTransactionAsync(
+    private async Task<IDbContextTransaction?> BeginAdmissionTransactionAsync(
         Guid? projectId,
         Guid workspaceId,
+        Guid userId,
         CancellationToken cancellationToken)
     {
-        if (!settings.Enabled || !settings.ProjectEstimatedCostCeilingUsd.HasValue || !projectId.HasValue)
+        var lockProject = settings.ProjectEstimatedCostCeilingUsd.HasValue && projectId.HasValue;
+        if (!settings.Enabled || (!lockProject && !HasSharedCeiling))
             return null;
 
         var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         try
         {
-            var lockedRows = await db.Projects
-                .Where(project => project.Id == projectId.Value && project.WorkspaceId == workspaceId)
-                .ExecuteUpdateAsync(update => update.SetProperty(project => project.UpdatedAt, project => project.UpdatedAt), cancellationToken);
-            if (lockedRows != 1)
-                throw new InvalidOperationException("A generation project budget lock could not be acquired for the requested project.");
+            // Admissions and receipts take configured rows in the same order before reading or
+            // writing exposure. An existing caller transaction retains the locks until it ends.
+            if (lockProject)
+            {
+                var locked = await db.Projects.Where(project => project.Id == projectId && project.WorkspaceId == workspaceId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(project => project.UpdatedAt, project => project.UpdatedAt), cancellationToken);
+                if (locked != 1) throw new InvalidOperationException("The generation budget project could not be locked.");
+            }
+            if (settings.WorkspaceInternalSafetyCeilingUsd.HasValue)
+            {
+                var locked = await db.Workspaces.Where(workspace => workspace.Id == workspaceId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(workspace => workspace.UpdatedAt, workspace => workspace.UpdatedAt), cancellationToken);
+                if (locked != 1) throw new InvalidOperationException("The generation budget workspace could not be locked.");
+            }
+            if (HasUserCeiling)
+            {
+                // A user's existing exposure includes jobs from all workspaces.
+                var locked = await db.Users.Where(user => user.Id == userId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(user => user.UpdatedAt, user => user.UpdatedAt), cancellationToken);
+                if (locked != 1) throw new InvalidOperationException("The generation budget user could not be locked.");
+            }
             return transaction;
         }
         catch

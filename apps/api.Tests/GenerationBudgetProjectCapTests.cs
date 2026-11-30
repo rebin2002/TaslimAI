@@ -169,10 +169,160 @@ public sealed class GenerationBudgetProjectCapTests
     }
 
     [DisposablePostgresFact]
-    public async Task Postgres_admission_waits_for_the_project_receipt_and_reads_its_committed_amount()
+    public Task Postgres_admission_waits_for_the_project_receipt_and_reads_its_committed_amount() =>
+        WithPostgresContextsAsync(async (receiptDb, admissionDb, observer, token) =>
+        {
+            var now = DateTime.UtcNow;
+            var fixture = CreateProjectFixture(3, now);
+            receiptDb.AddRange(fixture.Workspace, fixture.User, fixture.Project);
+            receiptDb.GenerationJobs.AddRange(fixture.Jobs);
+            await receiptDb.SaveChangesAsync();
+            var budget = CreateService(receiptDb, 1m);
+            var attempt = await budget.BeginAttemptAsync(fixture.Jobs[0], "synthetic", null, Estimate(0.10m, now));
+            var admission = CreateService(admissionDb, 1m);
+            await using var transaction = await receiptDb.Database.BeginTransactionAsync(token);
+            await budget.RecordReportedCostAsync(fixture.Jobs[0], attempt, 0.80m, token);
+            var pending = admission.BeginAttemptAsync(fixture.Jobs[1], "synthetic", null, Estimate(0.30m, now), token);
+            await WaitForBudgetLockAsync(observer, receiptDb, admissionDb, pending, token);
+            await transaction.CommitAsync(token);
+            var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => pending);
+            Assert.Equal("PROJECT_COST_CAP_EXCEEDED", rejected.Code);
+            await admission.BeginAttemptAsync(fixture.Jobs[2], "synthetic", null, Estimate(0.20m, now), token);
+            Assert.Equal(2, await admissionDb.GenerationProviderAttempts.CountAsync(token));
+            Assert.False(await admissionDb.UsageTransactions.AnyAsync(token));
+        });
+
+    [DisposablePostgresFact]
+    public Task Postgres_workspace_cap_orders_different_projects_and_users() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m },
+            shareWorkspace: true, shareUser: false, expectWait: true, rejectionCode: "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED");
+
+    [DisposablePostgresFact]
+    public Task Postgres_user_safety_ceiling_orders_different_workspaces() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, UserInternalSafetyCeilingUsd = 0.50m },
+            shareWorkspace: false, shareUser: true, expectWait: true, rejectionCode: "USER_INTERNAL_SAFETY_CEILING_EXCEEDED");
+
+    [DisposablePostgresFact]
+    public Task Postgres_user_cost_cap_orders_different_workspaces() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, UserEstimatedCostCeilingUsd = 0.50m },
+            shareWorkspace: false, shareUser: true, expectWait: true, rejectionCode: "USER_COST_CAP_EXCEEDED");
+
+    [DisposablePostgresFact]
+    public Task Postgres_rolled_back_reservation_releases_shared_caps() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m, UserEstimatedCostCeilingUsd = 0.50m },
+            shareWorkspace: true, shareUser: true, expectWait: true, rollBack: true);
+
+    [DisposablePostgresFact]
+    public Task Postgres_workspace_only_cap_allows_the_same_user_in_a_second_workspace_to_proceed() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m },
+            shareWorkspace: false, shareUser: true, expectWait: false);
+
+    [DisposablePostgresFact]
+    public Task Postgres_user_only_cap_allows_a_different_user_in_the_same_workspace_to_proceed() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, UserEstimatedCostCeilingUsd = 0.50m },
+            shareWorkspace: true, shareUser: false, expectWait: false);
+
+    [DisposablePostgresFact]
+    public Task Postgres_independent_workspaces_and_users_proceed_with_all_caps_configured() =>
+        CheckSharedAdmissionsAsync(new() { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m, UserEstimatedCostCeilingUsd = 0.50m, ProjectEstimatedCostCeilingUsd = 0.50m },
+            shareWorkspace: false, shareUser: false, expectWait: false);
+
+    [DisposablePostgresFact]
+    public Task Postgres_shared_admission_waits_for_a_cancelled_presentation_receipt() =>
+        WithPostgresContextsAsync(async (receiptDb, admissionDb, observer, token) =>
+        {
+            var (presentation, otherJob) = await SeedDifferentProjectsAsync(receiptDb, shareWorkspace: false, shareUser: true, token);
+            presentation.JobType = GenerationJobTypes.PresentationGenerate;
+            presentation.Status = GenerationJobStatus.Cancelled;
+            var attempt = CreateAttempt(presentation, 1, 0.10m, GenerationProviderAttemptStatus.Started, DateTime.UtcNow);
+            receiptDb.GenerationProviderAttempts.Add(attempt);
+            await receiptDb.SaveChangesAsync(token);
+            var settings = new GenerationBudgetOptions { Enabled = true, UserInternalSafetyCeilingUsd = 1m };
+            var admission = CreateService(admissionDb, settings);
+            await using var transaction = await receiptDb.Database.BeginTransactionAsync(token);
+            await CreateService(receiptDb, settings).CompleteAttemptAsync(attempt, 0.35m, true, GenerationProviderAttemptStatus.Cancelled, cancellationToken: token);
+            var pending = admission.BeginAttemptAsync(otherJob, "synthetic", null, Estimate(0.30m, DateTime.UtcNow), token);
+            await WaitForBudgetLockAsync(observer, receiptDb, admissionDb, pending, token);
+            await transaction.CommitAsync(token);
+            await pending;
+            var receipt = await admissionDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == attempt.Id, token);
+            Assert.Equal(0.35m, receipt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, receipt.Status);
+            var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                admission.BeginAttemptAsync(otherJob, "synthetic", null, Estimate(0.36m, DateTime.UtcNow), token));
+            Assert.Equal("USER_INTERNAL_SAFETY_CEILING_EXCEEDED", rejection.Code);
+            Assert.Equal(2, await admissionDb.GenerationProviderAttempts.CountAsync(token));
+        });
+
+    private static Task CheckSharedAdmissionsAsync(GenerationBudgetOptions settings, bool shareWorkspace, bool shareUser,
+        bool expectWait, bool rollBack = false, string? rejectionCode = null) =>
+        WithPostgresContextsAsync(async (firstDb, secondDb, observer, token) =>
+        {
+            var (firstJob, secondJob) = await SeedDifferentProjectsAsync(firstDb, shareWorkspace, shareUser, token);
+            var now = DateTime.UtcNow;
+            var secondService = CreateService(secondDb, settings);
+            await using var transaction = await firstDb.Database.BeginTransactionAsync(token);
+            await CreateService(firstDb, settings).BeginAttemptAsync(firstJob, "synthetic", null, Estimate(0.20m, now), token);
+            var pending = secondService.BeginAttemptAsync(secondJob, "synthetic", null, Estimate(0.30m, now), token);
+            if (expectWait) await WaitForBudgetLockAsync(observer, firstDb, secondDb, pending, token);
+            else await pending; // A disjoint reservation must commit while the first transaction is open.
+            if (rollBack) await transaction.RollbackAsync(token);
+            else await transaction.CommitAsync(token);
+            await pending;
+
+            var stored = await secondDb.GenerationProviderAttempts.AsNoTracking().ToListAsync(token);
+            Assert.Equal(rollBack ? 1 : 2, stored.Count);
+            Assert.Equal(rollBack ? 0.30m : 0.50m, stored.Sum(row => row.EstimatedProviderCostUsd));
+            if (rejectionCode is not null)
+            {
+                var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                    secondService.BeginAttemptAsync(secondJob, "synthetic", null, Estimate(0.01m, now), token));
+                Assert.Equal(rejectionCode, rejection.Code);
+                Assert.Equal(2, await secondDb.GenerationProviderAttempts.CountAsync(token));
+            }
+        });
+
+    private static async Task<(GenerationJob, GenerationJob)> SeedDifferentProjectsAsync(TaslimDbContext db,
+        bool shareWorkspace, bool shareUser, CancellationToken token)
+    {
+        var now = DateTime.UtcNow;
+        var first = CreateProjectFixture(1, now);
+        var second = CreateProjectFixture(1, now);
+        if (shareWorkspace)
+            second.Project.WorkspaceId = second.Jobs[0].WorkspaceId = first.Workspace.Id;
+        else
+            db.Add(second.Workspace);
+        if (shareUser)
+            second.Jobs[0].CreatedByUserId = first.User.Id;
+        else
+            db.Add(second.User);
+        db.AddRange(first.Workspace, first.User, first.Project, second.Project, first.Jobs[0], second.Jobs[0]);
+        await db.SaveChangesAsync(token);
+        return (first.Jobs[0], second.Jobs[0]);
+    }
+
+    private static async Task WaitForBudgetLockAsync(NpgsqlConnection observer, TaslimDbContext owner, TaslimDbContext waiter,
+        Task pending, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("SELECT @owner = ANY(pg_blocking_pids(@waiter))", observer);
+        command.Parameters.AddWithValue("owner", ((NpgsqlConnection)owner.Database.GetDbConnection()).ProcessID);
+        command.Parameters.AddWithValue("waiter", ((NpgsqlConnection)waiter.Database.GetDbConnection()).ProcessID);
+        while (!Equals(await command.ExecuteScalarAsync(token), true))
+        {
+            if (pending.IsCompleted)
+            {
+                await pending;
+                Assert.Fail("The second reservation finished before the first transaction released its shared budget lock.");
+            }
+            await Task.Delay(20, token);
+        }
+    }
+
+    private static async Task WithPostgresContextsAsync(
+        Func<TaslimDbContext, TaslimDbContext, NpgsqlConnection, CancellationToken, Task> run)
     {
         var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
-        var schema = $"project_budget_{Guid.NewGuid():N}";
+        var schema = $"shared_budget_{Guid.NewGuid():N}";
         await using var admin = new NpgsqlConnection(connectionString);
         await admin.OpenAsync();
         await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", admin))
@@ -181,31 +331,13 @@ public sealed class GenerationBudgetProjectCapTests
         {
             var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
-            await using var receiptDb = new TaslimDbContext(options);
-            await receiptDb.Database.ExecuteSqlRawAsync(receiptDb.Database.GenerateCreateScript());
-            var now = DateTime.UtcNow;
-            var fixture = CreateProjectFixture(3, now);
-            receiptDb.AddRange(fixture.Workspace, fixture.User, fixture.Project);
-            receiptDb.GenerationJobs.AddRange(fixture.Jobs);
-            await receiptDb.SaveChangesAsync();
-            var budget = CreateService(receiptDb, 1m);
-            var attempt = await budget.BeginAttemptAsync(fixture.Jobs[0], "synthetic", null, Estimate(0.10m, now));
-            await using var admissionDb = new TaslimDbContext(options);
-            await admissionDb.Database.OpenConnectionAsync();
-            var admission = CreateService(admissionDb, 1m);
+            await using var first = new TaslimDbContext(options);
+            await using var second = new TaslimDbContext(options);
+            await first.Database.OpenConnectionAsync();
+            await second.Database.OpenConnectionAsync();
+            await first.Database.ExecuteSqlRawAsync(first.Database.GenerateCreateScript());
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await using var transaction = await receiptDb.Database.BeginTransactionAsync(timeout.Token);
-            await budget.RecordReportedCostAsync(fixture.Jobs[0], attempt, 0.80m, timeout.Token);
-            var pending = admission.BeginAttemptAsync(fixture.Jobs[1], "synthetic", null, Estimate(0.30m, now), timeout.Token);
-            await using var waiting = new NpgsqlCommand("SELECT cardinality(pg_blocking_pids(@pid)) > 0", admin);
-            waiting.Parameters.AddWithValue("pid", ((NpgsqlConnection)admissionDb.Database.GetDbConnection()).ProcessID);
-            while (!Equals(await waiting.ExecuteScalarAsync(timeout.Token), true)) await Task.Delay(20, timeout.Token);
-            await transaction.CommitAsync(timeout.Token);
-            var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => pending);
-            Assert.Equal("PROJECT_COST_CAP_EXCEEDED", rejected.Code);
-            await admission.BeginAttemptAsync(fixture.Jobs[2], "synthetic", null, Estimate(0.20m, now), timeout.Token);
-            Assert.Equal(2, await admissionDb.GenerationProviderAttempts.CountAsync(timeout.Token));
-            Assert.False(await admissionDb.UsageTransactions.AnyAsync(timeout.Token));
+            await run(first, second, admin, timeout.Token);
         }
         finally
         {
@@ -506,18 +638,18 @@ public sealed class GenerationBudgetProjectCapTests
     private static GenerationCostEstimate Estimate(decimal amount, DateTime now) =>
         new(true, amount, UsageCurrencies.Usd, "test", now, "synthetic", []);
 
+    private static GenerationBudgetService CreateService(TaslimDbContext db, GenerationBudgetOptions settings) =>
+        new(db, Options.Create(settings), NullLogger<GenerationBudgetService>.Instance);
+
     private static GenerationBudgetService CreateService(
         TaslimDbContext db,
         decimal projectCap,
-        decimal? workspaceCap = null) => new(
-        db,
-        Options.Create(new GenerationBudgetOptions
+        decimal? workspaceCap = null) => CreateService(db, new GenerationBudgetOptions
         {
             Enabled = true,
             ProjectEstimatedCostCeilingUsd = projectCap,
             WorkspaceInternalSafetyCeilingUsd = workspaceCap,
-        }),
-        NullLogger<GenerationBudgetService>.Instance);
+        });
 
     private static TaslimDbContext CreateDb(SqliteConnection connection)
     {
