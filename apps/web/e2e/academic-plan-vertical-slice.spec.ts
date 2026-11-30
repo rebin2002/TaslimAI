@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { E2E_API_URL, apiJson, expect, loginInUi, registerInUi, test } from "./fixtures";
+import type { AcademicProjectDto, AcademicWritingPreview } from "../src/lib/api";
 import type { AcademicReportSummary } from "../src/lib/academicExportApi";
 
 const run = promisify(execFile);
@@ -28,7 +29,7 @@ async function documentText(path: string, format: "docx" | "pdf") {
 
 if (hosted) test.use({ screenshot: "off", video: "off", trace: "off" });
 
-test("signed-in Academy research survives reopen and exports the reviewed citations in Word and PDF", async ({ page, testUser }, testInfo) => {
+test("signed-in Academy research saves, revises and restores the same report with reviewed citations in Word and PDF", async ({ page, testUser }, testInfo) => {
   test.setTimeout(liveCatalogs ? 240_000 : 120_000);
   if (hosted) {
     if (!process.env.E2E_WEB_URL?.startsWith("https://") || !process.env.E2E_API_URL?.startsWith("https://"))
@@ -158,14 +159,28 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   await expect(report).toContainText(selectedTitle);
   const displayedReport = await report.innerText();
 
-  await page.goto("/create/research");
-  await page.getByRole("link", { name: /academic research/i }).click();
-  await page.getByRole("combobox", { name: /^Saved plans/i }).selectOption(projectId);
-  await approve("Load saved plan").click();
+  async function reopenProject() {
+    await page.goto("/create/research");
+    await page.getByRole("link", { name: /academic research/i }).click();
+    await page.getByRole("combobox", { name: /^Saved plans/i }).selectOption(projectId);
+    await approve("Load saved plan").click();
+    await expect(exportLink).toHaveAttribute("href", exportHref!);
+  }
+  await reopenProject();
   await expect(report).toHaveText(displayedReport, { useInnerText: true });
-  await expect(exportLink).toHaveAttribute("href", exportHref!);
-  await exportLink.click();
-  await expect(page.getByLabel("Saved report", { exact: true })).toHaveValue(jobId!);
+  const projectPath = `/api/academic-projects/${projectId}`;
+  const original = await apiJson<AcademicProjectDto>(page.request, "GET", projectPath);
+  expect(original.reportJobId).toBe(jobId);
+  expect(original.writingMode).toBe("original");
+  const reviewedSource = original.sources?.find(row => row.title === selectedTitle);
+  expect(reviewedSource).toBeTruthy();
+  const quotedPassage = original.evidence?.map(entry => entry.content)
+    .find(content => content.trim().length > 0 && normalize(displayedReport).includes(normalize(content)));
+  expect(quotedPassage, "The saved report quotes evidence reviewed by this student").toBeTruthy();
+  const approvedStructure = (project: AcademicProjectDto) => project.chapters?.map(chapter => ({
+    heading: chapter.heading,
+    citations: chapter.blocks.map(block => block.citationSourceIds),
+  }));
   const summaryPath = `/api/academic-export/jobs/${jobId}/report`;
   const saved = await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath);
   expect(saved.jobId).toBe(jobId);
@@ -186,37 +201,92 @@ test("signed-in Academy research survives reopen and exports the reviewed citati
   }
   const beforeExport = await exportAccounting();
   const disclosure = "Catalog abstracts were reviewed for this synthetic acceptance report.";
-  await page.getByLabel("AI-use disclosure", { exact: true }).fill(disclosure);
-  await page.getByRole("combobox", { name: /^Direction/i }).selectOption("ltr");
-  await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
-  for (const format of ["docx", "pdf"] as const) {
-    const downloadPromise = page.waitForEvent("download");
-    const responsePromise = page.waitForResponse(response =>
-      response.request().method() === "POST" && new URL(response.url()).pathname === `/api/academic-export/jobs/${jobId}/export`);
-    await approve(`Export as ${format.toUpperCase()}`).click();
-    const response = await responsePromise;
-    expect(response.status()).toBe(200);
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format}$`));
-    const file = testInfo.outputPath(`reviewed-report.${format}`);
-    await download.saveAs(file);
-    const text = normalize(await documentText(file, format));
-    expect(text).toContain(normalize(saved.title));
-    expect(text).toContain(normalize(selectedTitle));
-    expect(text).toContain(normalize(disclosure));
-    // At least one inline reference plus its matching bibliography entry.
-    const marker = `[${citation!.citationId}]`;
-    const bibliographyStart = text.lastIndexOf(marker);
-    expect(text.slice(0, bibliographyStart)).toContain(marker);
-    const bibliographyEntry = text.slice(bibliographyStart + marker.length).split(/\[S[0-9a-f]+\]/i)[0];
-    expect(bibliographyEntry).toContain(normalize(selectedTitle));
-    if (!liveCatalogs) expect(bibliographyEntry).toContain("Author");
-    if (!liveCatalogs) expect(text).toContain(normalize("Medicine availability varied across the surveyed clinics."));
+  async function verifyDownloads(version: "original" | "revised", expectedNarrative: string) {
+    await exportLink.click();
+    await expect(page.getByLabel("Saved report", { exact: true })).toHaveValue(jobId!);
+    await page.getByLabel("AI-use disclosure", { exact: true }).fill(disclosure);
+    await page.getByRole("combobox", { name: /^Direction/i }).selectOption("ltr");
+    await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
+    for (const format of ["docx", "pdf"] as const) {
+      const downloadPromise = page.waitForEvent("download");
+      const responsePromise = page.waitForResponse(response =>
+        response.request().method() === "POST" && new URL(response.url()).pathname === `/api/academic-export/jobs/${jobId}/export`);
+      await approve(`Export as ${format.toUpperCase()}`).click();
+      const response = await responsePromise;
+      expect(response.status()).toBe(200);
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format}$`));
+      const file = testInfo.outputPath(`${version}-report.${format}`);
+      await download.saveAs(file);
+      const text = normalize(await documentText(file, format));
+      expect(text).toContain(normalize(saved.title));
+      expect(text).toContain(normalize(expectedNarrative));
+      expect(text).toContain(normalize(quotedPassage!));
+      expect(text).toContain(normalize(selectedTitle));
+      expect(text).toContain(normalize(disclosure));
+      // At least one inline reference plus its matching bibliography entry.
+      const marker = `[${citation!.citationId}]`;
+      const bibliographyStart = text.lastIndexOf(marker);
+      expect(text.slice(0, bibliographyStart)).toContain(marker);
+      const bibliographyEntry = text.slice(bibliographyStart + marker.length).split(/\[S[0-9a-f]+\]/i)[0];
+      expect(bibliographyEntry).toContain(normalize(selectedTitle));
+      if (reviewedSource?.doi) expect(bibliographyEntry).toContain(normalize(reviewedSource.doi));
+      else if (reviewedSource?.isbn) expect(bibliographyEntry).toContain(normalize(reviewedSource.isbn));
+      if (!liveCatalogs) expect(bibliographyEntry).toContain("Author");
+      if (!liveCatalogs) expect(text).toContain(normalize("Medicine availability varied across the surveyed clinics."));
+    }
   }
 
-  // Compare the server's persisted fingerprint and source provenance after both
-  // renderings. A download must not modify the report it just rendered.
+  const writingPath = `${projectPath}/writing`;
+  const preview = page.getByRole("region", { name: "Writing preview", exact: true });
+  await approve("Humanize writing").click();
+  await expect(preview).toBeVisible();
+  const available = await apiJson<AcademicWritingPreview>(page.request, "GET", writingPath);
+  expect(available.mode).toBe("original");
+  expect(available.reportJobId).toBe(jobId);
+  const change = available.changes.find(item =>
+    normalize(item.originalText) !== normalize(item.humanizedText)
+    && normalize(displayedReport).includes(normalize(item.originalText)));
+  expect(change, "The preview offers a concrete revision to the original narrative").toBeTruthy();
+  await expect(preview).toContainText(change!.originalText);
+  await expect(preview).toContainText(change!.humanizedText);
+  await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(preview).toBeHidden();
+  expect((await apiJson<AcademicWritingPreview>(page.request, "GET", writingPath)).mode).toBe("original");
+  await verifyDownloads("original", change!.originalText);
   expect(await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath)).toEqual(saved);
+
+  await reopenProject();
+  await approve("Humanize writing").click();
+  await preview.getByRole("button", { name: "Apply revised writing", exact: true }).click();
+  await expect(approve("Restore original writing")).toBeVisible();
+  await reopenProject();
+  await expect(report).toContainText(change!.humanizedText);
+  await expect(report).toContainText(quotedPassage!);
+  const revisedProject = await apiJson<AcademicProjectDto>(page.request, "GET", projectPath);
+  expect(revisedProject.reportJobId).toBe(jobId);
+  expect(revisedProject.writingMode).toBe("humanized");
+  expect(approvedStructure(revisedProject)).toEqual(approvedStructure(original));
+  expect(revisedProject.evidence).toEqual(original.evidence);
+  expect(revisedProject.sources).toEqual(original.sources);
+  expect((await apiJson<AcademicWritingPreview>(page.request, "GET", writingPath)).mode).toBe("humanized");
+  const revised = await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath);
+  expect(revised.sourceContentHash).not.toBe(saved.sourceContentHash);
+  expect(revised.sources).toEqual(saved.sources);
+  await verifyDownloads("revised", change!.humanizedText);
+  expect(await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath)).toEqual(revised);
+
+  await reopenProject();
+  await approve("Restore original writing").click();
+  await preview.getByRole("button", { name: "Confirm restore", exact: true }).click();
+  await expect(approve("Humanize writing")).toBeVisible();
+  await reopenProject();
+  await expect(report).toHaveText(displayedReport, { useInnerText: true });
+  expect((await apiJson<AcademicWritingPreview>(page.request, "GET", writingPath)).mode).toBe("original");
+  const restored = await apiJson<AcademicReportSummary>(page.request, "GET", summaryPath);
+  expect(restored.jobId).toBe(jobId);
+  expect(restored.sourceContentHash).toBe(saved.sourceContentHash);
+  expect(restored.sources).toEqual(saved.sources);
   expect(await exportAccounting()).toEqual(beforeExport);
   const invalidExport = await page.request.post(`${E2E_API_URL}/api/academic-export/jobs/${jobId}/export`, {
     data: { format: "pdf", configurationId: "missing-token" },
