@@ -351,6 +351,9 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
     await expect(page.locator(".chat-message-user").getByText(question, { exact: true })).toBeVisible();
     await expect(page.locator(".chat-message-assistant").getByText(diagram.target, { exact: true })).toBeVisible();
 
+    // A visible delta can precede the transaction that completes the assistant
+    // message. The stream ends after the API commits and emits message.completed.
+    expect(await sendResponse.finished()).toBeNull();
     const messagesPath = `/api/conversations/${conversation.id}/messages`;
     const beforeReload = await apiJson<PersistedChatMessage[]>(page.request, "GET", messagesPath);
     expect(beforeReload.map(message => message.role)).toEqual(["User", "Assistant"]);
