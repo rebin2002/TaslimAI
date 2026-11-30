@@ -132,6 +132,105 @@ public sealed class MissingMeasuredDurationMovieProvider : IMovieVideoProvider
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
+public sealed class MovieProviderUnavailableAfterSubmitFactory : MovieOperationalApiFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMovieVideoProvider>();
+            services.AddSingleton<IMovieVideoProvider, MovieProviderUnavailableAfterSubmit>();
+        });
+    }
+}
+
+public sealed class MovieWorkerProviderFailureAccountingTests : IClassFixture<MovieProviderUnavailableAfterSubmitFactory>
+{
+    private readonly MovieProviderUnavailableAfterSubmitFactory factory;
+
+    public MovieWorkerProviderFailureAccountingTests(MovieProviderUnavailableAfterSubmitFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Provider_failure_after_quoted_admission_fails_without_asset_or_customer_charge()
+    {
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Movie provider failure after admission");
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory,
+            client,
+            $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+            new { title = "Provider becomes unavailable after admission" },
+            idempotencyKey: $"provider-worker-failure-{Guid.NewGuid():N}");
+        var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Empty(terminal.Outputs);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await db.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
+        Assert.Empty(await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.UsageTransactionId == usage.Id && item.Type == CreditLedgerEntryType.Debit)
+            .ToListAsync());
+
+        var clip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == generated.ClipId);
+        Assert.Equal(MovieClipStatuses.Failed, clip.Status);
+        Assert.Null(clip.AssetId);
+        Assert.False(await db.Assets.AsNoTracking()
+            .AnyAsync(item => item.SourceGenerationJobId == generated.Job.Id));
+        Assert.False(await db.GenerationJobOutputs.AsNoTracking()
+            .AnyAsync(item => item.GenerationJobId == generated.Job.Id));
+        var summary = await client.GetFromJsonAsync<UsageSummaryDto>(
+            $"/api/workspaces/{fixture.Owner.PersonalWorkspace.Id}/usage/summary");
+        Assert.Equal(0m, summary!.CustomerChargedAmount);
+    }
+}
+
+public sealed class MovieProviderUnavailableAfterSubmit : IMovieVideoProvider
+{
+    public string Key => "fake-movie";
+    public bool IsAvailable => true;
+    public IReadOnlyCollection<string> SupportedOperations { get; } =
+        [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public Task<MovieVideoSubmission> SubmitAsync(
+        MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
+        Task.FromResult(new MovieVideoSubmission("provider-unavailable-after-submit"));
+
+    public Task<MovieVideoProviderStatus> GetStatusAsync(
+        string providerJobId, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoProviderStatus>(
+            new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnavailable, false));
+
+    public Task<MovieVideoProviderOutput> RetrieveAsync(
+        string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoProviderOutput>(
+            new InvalidOperationException("Retrieve must not run after provider failure."));
+
+    public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
 public sealed class MovieFailureCostFactory(string currency, decimal? actual, decimal? estimate, string basis)
     : MovieOperationalApiFactory
 {
