@@ -1418,7 +1418,7 @@ for (const studio of studios) {
       await pageA.getByLabel(/email/i).fill(accountBUser.email);
       await pageA.getByRole("textbox", { name: /^password/i }).fill(accountBUser.password);
       await pageA.getByRole("button", { name: /sign in/i }).click();
-      await expect(pageA).toHaveURL(/\/projects/);
+      await expect(pageA).toHaveURL(/\/account(?:\?.*)?$/);
       await pageA.waitForLoadState("networkidle");
       const loginResponse = await loginResponsePromise;
       expect(loginResponse.status()).toBe(200);
