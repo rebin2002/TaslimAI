@@ -162,6 +162,12 @@ public static class AcademicReportDocxRenderer
 
     public static string BibliographyLine(AcademicReportSourceRow source)
     {
+        if (source.ScholarlyCitation is { } citation)
+        {
+            var locator = citation.Doi is not null ? $"https://doi.org/{citation.Doi}"
+                : citation.Isbn is not null ? $"ISBN {citation.Isbn}" : source.Url;
+            return $"[{source.CitationId}] {citation.ReferenceText} {locator}".TrimEnd();
+        }
         var parts = new List<string> { $"[{source.CitationId}] {source.Title}" };
         var tail = new List<string>();
         if (!string.IsNullOrWhiteSpace(source.Publisher)) tail.Add(source.Publisher!);

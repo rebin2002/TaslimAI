@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
@@ -133,6 +135,7 @@ public sealed class ChatControllerPrincipalTests
     private sealed class Harness : IDisposable
     {
         private readonly SqliteConnection connection = new("DataSource=:memory:");
+        private readonly ServiceProvider services = new ServiceCollection().BuildServiceProvider();
 
         public Harness()
         {
@@ -149,16 +152,23 @@ public sealed class ChatControllerPrincipalTests
         public UnreachableUsageLedger Usage { get; }
         public UnreachableStorage Storage { get; }
         public CountingChatCompletionService Completion { get; }
+        // Batch-C (#891/#908) admission reads router readiness only, after the principal and
+        // membership guards. A ready stub keeps this file's unreachable-by-design contract:
+        // reaching Select here means a guard stopped guarding.
+        public IAiModelRouter Router { get; } = new ReadyButUnreachableRouter();
 
         public ChatController Controller(string? identifier) => new(
             Db,
             Access,
             Completion,
+            Router,
             new AiContextBuilder(Options.Create(new AiOptions())),
             Usage,
             Options.Create(new JsonOptions()),
             Storage,
             Options.Create(new Taslim.Api.Files.FileOptions()),
+            Options.Create(new IdentityOptions()),
+            services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<ChatController>.Instance)
         {
             ControllerContext = new ControllerContext
@@ -177,6 +187,7 @@ public sealed class ChatControllerPrincipalTests
         public void Dispose()
         {
             Db.Dispose();
+            services.Dispose();
             connection.Dispose();
         }
     }
@@ -265,5 +276,17 @@ public sealed class ChatControllerPrincipalTests
         public Task<Stream?> OpenReadAsync(string storageKey, CancellationToken cancellationToken = default) => Blocked<Stream?>();
         public Task DeleteAsync(string storageKey, CancellationToken cancellationToken = default) => Blocked();
         public Task<bool> ExistsAsync(string storageKey, CancellationToken cancellationToken = default) => Blocked<bool>();
+    }
+
+    /// <summary>
+    /// Advertises chat generation as ready so the Batch-C admission gate never changes the
+    /// outcome this file tests; provider selection stays unreachable-by-design.
+    /// </summary>
+    private sealed class ReadyButUnreachableRouter : IAiModelRouter
+    {
+        public AiProviderSelection Select(AiChatRequest request)
+            => throw new NotSupportedException("Provider selection must not be reached before the principal is accepted.");
+
+        public bool IsChatGenerationAvailable(bool hasImageAttachments) => true;
     }
 }
