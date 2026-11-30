@@ -97,6 +97,7 @@ public sealed class CreditEntitlement
     public Workspace Workspace { get; set; } = null!;
     public BillingPeriod? BillingPeriod { get; set; }
     public ICollection<CreditLedgerEntry> LedgerEntries { get; set; } = [];
+    public ICollection<CreditLedgerAllocation> Allocations { get; set; } = [];
 }
 
 public sealed class CreditLedgerEntry
@@ -115,6 +116,22 @@ public sealed class CreditLedgerEntry
     public Workspace Workspace { get; set; } = null!;
     public CreditEntitlement? CreditEntitlement { get; set; }
     public UsageTransaction? UsageTransaction { get; set; }
+    public ICollection<CreditLedgerAllocation> Allocations { get; set; } = [];
+}
+
+/// <summary>
+/// Signed sub-ledger attribution for one ledger movement split across multiple
+/// entitlements. Existing entries without rows remain unallocated; this table
+/// does not infer or rewrite historical ownership.
+/// </summary>
+public sealed class CreditLedgerAllocation
+{
+    public Guid Id { get; set; }
+    public Guid CreditLedgerEntryId { get; set; }
+    public Guid CreditEntitlementId { get; set; }
+    public long Amount { get; set; }
+    public CreditLedgerEntry CreditLedgerEntry { get; set; } = null!;
+    public CreditEntitlement CreditEntitlement { get; set; } = null!;
 }
 
 public static class DefaultPlanCatalog

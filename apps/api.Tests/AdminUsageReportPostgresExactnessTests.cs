@@ -105,6 +105,183 @@ public sealed class AdminUsageReportPostgresExactnessTests
         }
     }
 
+    [DisposablePostgresFact]
+    public async Task Unallocated_credit_debits_are_reported_for_review_without_postgres_writes()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"credit_review_{Guid.NewGuid():N}";
+        await using (var admin = new NpgsqlConnection(connectionString))
+        {
+            await admin.OpenAsync();
+            await using var createSchema = admin.CreateCommand();
+            createSchema.CommandText = $"CREATE SCHEMA \"{schema}\"";
+            await createSchema.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var options = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+                .Options;
+            await using var db = new TaslimDbContext(options);
+            Assert.Contains("Npgsql", db.Database.ProviderName, StringComparison.Ordinal);
+            await db.Database.EnsureCreatedAsync();
+
+            var now = DateTime.UtcNow;
+            var workspace = new Workspace
+            {
+                Id = Guid.NewGuid(),
+                Name = "Synthetic historical review workspace",
+                Slug = $"credit-review-{Guid.NewGuid():N}",
+                Type = WorkspaceType.Personal,
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            var userName = $"credit-review-{Guid.NewGuid():N}@example.test";
+            var user = new ApplicationUser
+            {
+                Id = Guid.NewGuid(),
+                UserName = userName,
+                NormalizedUserName = userName.ToUpperInvariant(),
+                Email = userName,
+                NormalizedEmail = userName.ToUpperInvariant(),
+                DisplayName = "Synthetic Review User",
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            var usage = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UserId = user.Id,
+                RequestId = "credit-review:historical-usage",
+                Feature = UsageFeature.Chat,
+                Provider = "synthetic",
+                Model = "synthetic",
+                Status = UsageTransactionStatus.Completed,
+                IsBillable = true,
+                CreatedAt = now.AddDays(-30),
+                CompletedAt = now.AddDays(-30),
+            };
+            var allocatedUsage = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UserId = user.Id,
+                RequestId = "credit-review:allocated-usage",
+                Feature = UsageFeature.Chat,
+                Provider = "synthetic",
+                Model = "synthetic",
+                Status = UsageTransactionStatus.Completed,
+                IsBillable = true,
+                CreatedAt = now.AddDays(-29),
+                CompletedAt = now.AddDays(-29),
+            };
+            var directUsage = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UserId = user.Id,
+                RequestId = "credit-review:direct-usage",
+                Feature = UsageFeature.Chat,
+                Provider = "synthetic",
+                Model = "synthetic",
+                Status = UsageTransactionStatus.Completed,
+                IsBillable = true,
+                CreatedAt = now.AddDays(-28),
+                CompletedAt = now.AddDays(-28),
+            };
+            var entitlement = new CreditEntitlement
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                Type = CreditEntitlementType.IncludedMonthly,
+                GrantedCredits = 100,
+                GrantedAt = now.AddDays(-30),
+                ExpiresAt = now.AddDays(30),
+                IdempotencyKey = "credit-review:grant",
+                CreatedAt = now.AddDays(-30),
+            };
+            var entry = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UsageTransactionId = usage.Id,
+                Type = CreditLedgerEntryType.Debit,
+                Amount = -19,
+                IdempotencyKey = "credit-review:historical-debit",
+                Reason = "Synthetic unattributed historical usage",
+                CreatedAt = now.AddDays(-30),
+            };
+            var allocatedEntry = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UsageTransactionId = allocatedUsage.Id,
+                Type = CreditLedgerEntryType.Debit,
+                Amount = -5,
+                IdempotencyKey = "credit-review:allocated-debit",
+                Reason = "Synthetic debit with recorded allocation",
+                CreatedAt = now.AddDays(-29),
+            };
+            var directlyAttributedEntry = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                CreditEntitlementId = entitlement.Id,
+                UsageTransactionId = directUsage.Id,
+                Type = CreditLedgerEntryType.Debit,
+                Amount = -4,
+                IdempotencyKey = "credit-review:direct-debit",
+                Reason = "Synthetic debit with recorded source grant",
+                CreatedAt = now.AddDays(-28),
+            };
+            db.Workspaces.Add(workspace);
+            db.Users.Add(user);
+            db.UsageTransactions.AddRange(usage, allocatedUsage, directUsage);
+            db.CreditEntitlements.Add(entitlement);
+            db.CreditLedgerEntries.AddRange(entry, allocatedEntry, directlyAttributedEntry);
+            db.CreditLedgerAllocations.Add(new CreditLedgerAllocation
+            {
+                Id = Guid.NewGuid(),
+                CreditLedgerEntryId = allocatedEntry.Id,
+                CreditEntitlementId = entitlement.Id,
+                Amount = -5,
+            });
+            await db.SaveChangesAsync();
+
+            var rowBefore = await db.CreditLedgerEntries.AsNoTracking().SingleAsync(item => item.Id == entry.Id);
+            var report = await new AdminUsageService(db).GetCreditLedgerAttributionReviewAsync(
+                new AdminCreditLedgerAttributionReviewFilter(workspace.Id, 1, 20));
+
+            Assert.Equal(1, report.TotalCount);
+            var item = Assert.Single(report.Items);
+            Assert.Equal(entry.Id, item.LedgerEntryId);
+            Assert.Equal(workspace.Id, item.WorkspaceId);
+            Assert.Equal(usage.Id, item.UsageTransactionId);
+            Assert.Equal(-19L, item.RecordedAmount);
+            Assert.Equal(CreditLedgerAttributionReviewStatuses.Unallocated, item.AttributionStatus);
+            Assert.Equal(CreditLedgerAttributionReviewStatuses.NeedsReview, item.ReviewStatus);
+
+            var replay = await new AdminUsageService(db).GetCreditLedgerAttributionReviewAsync(
+                new AdminCreditLedgerAttributionReviewFilter(workspace.Id, 1, 20));
+            Assert.Equal(item, Assert.Single(replay.Items));
+            var rowAfter = await db.CreditLedgerEntries.AsNoTracking().SingleAsync(saved => saved.Id == entry.Id);
+            Assert.Equal(rowBefore.Amount, rowAfter.Amount);
+            Assert.Null(rowAfter.CreditEntitlementId);
+            Assert.Equal(1, await db.CreditLedgerAllocations.CountAsync());
+            Assert.Equal(3, await db.CreditLedgerEntries.CountAsync());
+        }
+        finally
+        {
+            await using var admin = new NpgsqlConnection(connectionString);
+            await admin.OpenAsync();
+            await using var dropSchema = admin.CreateCommand();
+            dropSchema.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
     private static UsageTransaction CreateTransaction(
         Guid workspaceId,
         Guid userId,

@@ -34,6 +34,12 @@ public sealed class AdminUsageController(IAdminUsageService usage) : ControllerB
         var result = await usage.GetTransactionAsync(id, cancellationToken);
         return result is null ? NotFound(new { error = new { code = "USAGE_TRANSACTION_NOT_FOUND", message = "The usage transaction was not found." } }) : Ok(result);
     }
+
+    [HttpGet("credit-ledger-attribution-review")]
+    public async Task<ActionResult<AdminCreditLedgerAttributionReviewReportDto>> CreditLedgerAttributionReview(
+        [FromQuery] AdminCreditLedgerAttributionReviewQuery query,
+        CancellationToken cancellationToken) =>
+        Ok(await usage.GetCreditLedgerAttributionReviewAsync(query.ToFilter(), cancellationToken));
 }
 
 public sealed class AdminUsageQuery
@@ -49,4 +55,13 @@ public sealed class AdminUsageQuery
     public int PageSize { get; set; } = 25;
 
     public AdminUsageFilter ToFilter() => new(FromUtc, ToUtc, Feature, Status, WorkspaceId, UserId, GenerationJobId, Page, PageSize);
+}
+
+public sealed class AdminCreditLedgerAttributionReviewQuery
+{
+    public Guid? WorkspaceId { get; set; }
+    public int Page { get; set; } = 1;
+    public int PageSize { get; set; } = 25;
+
+    public AdminCreditLedgerAttributionReviewFilter ToFilter() => new(WorkspaceId, Page, PageSize);
 }
