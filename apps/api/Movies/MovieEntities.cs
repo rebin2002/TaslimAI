@@ -826,7 +826,15 @@ public sealed class MovieVideoProviderException(string code, bool transient, str
 
 public sealed class MovieVideoProviderOutputException : Exception
 {
-    public MovieVideoProviderOutputException() : base("The movie provider returned an invalid output.") { }
+    public MovieVideoProviderOutputException() : this(null) { }
+
+    public MovieVideoProviderOutputException(Taslim.Api.Ai.AiUsageMetadata? usage, Exception? innerException = null)
+        : base("The movie provider returned an invalid output.", innerException)
+    {
+        Usage = usage;
+    }
+
+    public Taslim.Api.Ai.AiUsageMetadata? Usage { get; }
 }
 
 public sealed record MovieGenerationInput(
@@ -1010,6 +1018,9 @@ public sealed record MovieStudioGenerationRequest(
 
 public static class MovieStudioValidation
 {
+    public const int MaxProjectDurationSeconds = MovieDurationBudgetPolicy.MaxMovieDurationSeconds;
+    public const int MaxQuickDurationSeconds = MovieDurationBudgetPolicy.MaxShotDurationSeconds;
+
     public static readonly IReadOnlySet<string> SupportedAspectRatios = new HashSet<string>(StringComparer.Ordinal)
     {
         "16:9", "9:16", "1:1", "4:5", "4:3",
@@ -1025,23 +1036,27 @@ public static class MovieStudioValidation
     public const int AdditionalInstructionsMaxLength = 8_000;
     public const int CreativeDirectionFieldMaxLength = 4_000;
     public const int ContinuityRulesMaxLength = 8_000;
+    // A new Full movie also writes the brief to the tighter root Project column.
+    // Other create shapes write the description only to MovieProject.Description.
+    public const int MovieDescriptionMaxLength = 8_000;
+    public const int NewRootProjectDescriptionMaxLength = 2_000;
 
     public static string? Validate(MovieStudioCreateRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Title) || request.Title.Trim().Length > 160) return "Add a movie title.";
-        // A brand-new Full-mode movie copies the trimmed description into the root Project row it
-        // creates as well as into the movie row, and TaslimDbContext declares those two columns at
-        // different limits (Project.Description 2,000 versus MovieProject.Description 8,000), so
-        // only the shapes that write no root row may use the wider ceiling. Bounding the fan-out
-        // shape here keeps an over-long brief inside the endpoint's own 400 envelope instead of
-        // letting it abort SaveChanges with a varchar length violation (500 INTERNAL_ERROR) on the
-        // production provider. Every other description target is unchanged.
-        var descriptionLimit = request.Mode == MovieProjectModes.Full && request.ProjectId is null ? 2_000 : 8_000;
-        if (string.IsNullOrWhiteSpace(request.Description) || request.Description.Trim().Length > descriptionLimit) return $"Describe the movie in 1–{descriptionLimit:N0} characters.";
-        if (request.DurationSeconds is < 1 or > 3600) return "Movie duration must be between 1 second and 60 minutes.";
+        var descriptionMaxLength = request.Mode == MovieProjectModes.Full && request.ProjectId is null
+            ? NewRootProjectDescriptionMaxLength
+            : MovieDescriptionMaxLength;
+        if (string.IsNullOrWhiteSpace(request.Description) || request.Description.Trim().Length > descriptionMaxLength)
+            return $"Describe the movie in 1–{descriptionMaxLength:N0} characters.";
+        if (request.Mode is not (MovieProjectModes.Quick or MovieProjectModes.Full)) return "Choose Quick Movie or Full Movie Project.";
+        var maxDurationSeconds = request.Mode == MovieProjectModes.Full ? MaxProjectDurationSeconds : MaxQuickDurationSeconds;
+        if (request.DurationSeconds < 1 || request.DurationSeconds > maxDurationSeconds)
+            return request.Mode == MovieProjectModes.Full
+                ? $"Movie duration must be between 1 second and {MaxProjectDurationSeconds / 60} minutes."
+                : $"Quick Movie duration must be between 1 second and {MaxQuickDurationSeconds / 60} minutes.";
         if (!SupportedAspectRatios.Contains(request.AspectRatio)) return "Choose a supported aspect ratio.";
         if (!LanguageCodes.Supported.Contains(request.Language)) return "Choose English, Arabic, or Kurdish.";
-        if (request.Mode is not (MovieProjectModes.Quick or MovieProjectModes.Full)) return "Choose Quick Movie or Full Movie Project.";
         if (request.Style is not null && request.Style.Trim().Length > StyleMaxLength) return $"Visual style must be {StyleMaxLength} characters or fewer.";
         if (Exceeds(request.AdditionalInstructions, AdditionalInstructionsMaxLength)) return $"Additional instructions must be {AdditionalInstructionsMaxLength:N0} characters or fewer.";
         if (Exceeds(request.VisualLanguage, CreativeDirectionFieldMaxLength)

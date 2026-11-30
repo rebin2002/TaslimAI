@@ -83,6 +83,38 @@ public sealed class SocialGenerationTests : IClassFixture<SocialGenerationApiFac
     }
 
     [Fact]
+    public async Task Mismatched_provider_language_fails_before_publication_and_records_cost()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client);
+        var response = await SendWithCsrf(client, new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            prompt = "[language mismatch] Create a social post.",
+            socialType = "announcement",
+            platform = "linkedin",
+            tone = "professional",
+            language = "ku",
+            assetIds = Array.Empty<Guid>(),
+            attachmentIds = Array.Empty<Guid>(),
+        });
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var created = (await response.Content.ReadFromJsonAsync<CreateSocialGenerationResponse>())!;
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.SocialOutputInvalid, terminal.ErrorCode);
+        Assert.Empty(terminal.Outputs);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.Assets.AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.True(usage.ProviderCostKnown);
+        Assert.Equal(0.001m, usage.ProviderCostUsd);
+    }
+
+    [Fact]
     public async Task Social_generation_requires_idempotency_key()
     {
         using var client = factory.CreateClient();
@@ -304,7 +336,9 @@ internal sealed class DeterministicSocialProvider : ISocialGenerationProvider
             Title = "ڕۆژی کارگەی نوێ",
             Platform = prompt.Input.Platform,
             SocialType = prompt.Input.SocialType,
-            Language = "ku",
+            Language = prompt.Input.Prompt.Contains("[language mismatch]", StringComparison.Ordinal)
+                ? "en"
+                : string.Equals(prompt.Input.Language, "auto", StringComparison.OrdinalIgnoreCase) ? "ku" : prompt.Input.Language,
             Posts = [new SocialPost { Order = 1, Hook = "کارگەیەکی نوێ بۆ کاروبارە بچووکەکان", Body = "لەگەڵمان بەشدار بە بۆ گفتوگۆ و فێربوونی هەنگاوەکانی داهاتوو.", CallToAction = "ئێستا ناوت تۆمار بکە", Hashtags = ["#taslim", "#business"], AltText = "کۆبوونەوەیەکی فێرکاری", VisualDirection = "وێنەیەکی ڕوون و پیشەیی", AssetRefs = [] }]
         };
         return Task.FromResult(new SocialProviderResult(draft, new AiUsageMetadata("social-test", "social-test", 90, 40, 130, 0.001m, 0.001m, 7, "completed", false, PricingVersion: "social-test-v1", Currency: "USD", CostBasis: UsageCostBasis.Actual)));

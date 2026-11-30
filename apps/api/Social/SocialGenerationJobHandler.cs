@@ -20,6 +20,14 @@ public sealed class SocialGenerationJobHandler(
 {
     private readonly SocialGenerationOptions settings = socialOptions.Value;
 
+    /// <summary>
+    /// Canonical naming for every published Social representation. The provider
+    /// structured-output schema, the persisted draft artifact and the Social Studio
+    /// state machine all read camelCase members, so the CLR member names of
+    /// <see cref="Taslim.Api.Contracts.SocialDraft"/> must never reach a payload.
+    /// </summary>
+    private static readonly JsonSerializerOptions CanonicalJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
@@ -52,11 +60,7 @@ public sealed class SocialGenerationJobHandler(
         }
 
         var sources = files.Select(file => new SocialSourceContext(file.OriginalFileName, "source file", Trim(file.ExtractedText, settings.MaxContextCharacters), null, file.ContentType))
-            // An asset contributes its identity only, never its backing file's extracted
-            // text. SocialPromptBuilder already refuses to render content for kind "asset";
-            // not handing it the text closes the same disclosure path at both ends, which is
-            // what lets admission follow the platform's real file-visibility decision instead
-            // of an asset/file project-scope equality that legal write flows desynchronise.
+            // Assets are media references only; extracted text is supplied only by explicit attachments.
             .Concat(assets.Select(asset => new SocialSourceContext(asset.Name, "asset", null, asset.AssetType, asset.MimeType)))
             .ToArray();
 
@@ -89,7 +93,10 @@ public sealed class SocialGenerationJobHandler(
         if (generated.Draft.Posts.SelectMany(post => post.AssetRefs).Any(reference => !selectedAssetNames.Contains(reference)))
             throw new SocialGenerationStageException(SocialGenerationStages.DraftValidation, GenerationJobErrorCodes.SocialOutputInvalid, "The social result referenced an unselected Asset.", generated.Usage);
 
-        var language = NormalizeOutputLanguage(generated.Draft.Language, input.Language);
+        if (SocialOutputLanguagePolicy.HasExplicitLanguageMismatch(generated.Draft.Language, input.Language))
+            throw new SocialGenerationStageException(SocialGenerationStages.DraftValidation, GenerationJobErrorCodes.SocialOutputInvalid, "The social response did not preserve the requested settings.", generated.Usage);
+
+        var language = SocialOutputLanguagePolicy.Normalize(generated.Draft.Language, input.Language);
         generated.Draft.Language = language;
         var metadata = JsonSerializer.Serialize(new
         {
@@ -102,10 +109,13 @@ public sealed class SocialGenerationJobHandler(
             selectedSourceCount = input.AttachmentIds.Count,
             generatedAt = DateTime.UtcNow,
         });
-        var draftJson = JsonSerializer.Serialize(generated.Draft, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true });
+        var draftJson = JsonSerializer.Serialize(generated.Draft, new JsonSerializerOptions(CanonicalJsonOptions) { WriteIndented = true });
         var safeName = BuildFileName(generated.Draft.Title);
         var artifact = new GeneratedFileArtifact(safeName, "application/json", Encoding.UTF8.GetBytes(draftJson), metadata);
         var asset = new GeneratedAssetDescriptor(generated.Draft.Title, generated.Draft.Posts.FirstOrDefault()?.Hook, AssetTypes.Social, metadata);
+        // The preview posts are serialized from SocialPost objects, so this payload has
+        // to opt into the canonical naming policy explicitly; the default options emit
+        // PascalCase members that the Studio preview cannot read.
         var result = JsonSerializer.Serialize(new
         {
             socialType = generated.Draft.SocialType,
@@ -114,7 +124,7 @@ public sealed class SocialGenerationJobHandler(
             language,
             postCount = generated.Draft.Posts.Count,
             posts = generated.Draft.Posts,
-        });
+        }, CanonicalJsonOptions);
         progress.Report(92);
         return new GenerationHandlerResult(result, [new GenerationHandlerOutput(GenerationJobOutputTypes.StoredFile, null, metadata, artifact, asset)], generated.Usage);
     }
@@ -136,17 +146,19 @@ public sealed class SocialGenerationJobHandler(
     private async Task<IReadOnlyList<Asset>> LoadAssetsAsync(SocialGenerationInput input, Guid workspaceId, Guid userId, CancellationToken cancellationToken)
     {
         if (input.AssetIds.Count == 0) return [];
-        // Selection is decided by the platform's own asset policy rather than by a parallel
-        // re-implementation of it. AssetVisibility already answers "may this workspace member
-        // use this asset and its backing file at all", including the cross-workspace integrity
-        // conjuncts (an asset whose project leaves the workspace, or a non-creator asset whose
-        // file is personal or conversation-backed, is not visible). The whole selection then
-        // has to survive, so a single inadmissible asset fails the job closed.
+        // Project IDs need not match: reassignment and same-workspace dedup can leave a
+        // visible asset backed by a file scoped to another project in the same workspace.
+        // Use the canonical asset and file policies instead of duplicating their rules.
+        var visibleFileIds = db.StoredFiles.AsNoTracking()
+            .Where(StoredFileVisibility.ForWorkspaceMember(userId))
+            .Where(file => file.WorkspaceId == workspaceId)
+            .Where(file => !file.ProjectId.HasValue || (file.Project != null && file.Project.WorkspaceId == workspaceId))
+            .Select(file => file.Id);
         var assets = await db.Assets.AsNoTracking()
-            .Include(asset => asset.StoredFile)
-            .ThenInclude(storedFile => storedFile!.Project)
+            .Include(asset => asset.StoredFile).ThenInclude(file => file!.Project)
             .Where(asset => asset.WorkspaceId == workspaceId && input.AssetIds.Contains(asset.Id))
             .Where(AssetVisibility.ForWorkspaceMember(userId))
+            .Where(asset => asset.StoredFileId.HasValue && visibleFileIds.Contains(asset.StoredFileId.Value))
             .ToListAsync(cancellationToken);
         if (assets.Count != input.AssetIds.Count)
             throw UnavailableAssets(workspaceId, userId, input.AssetIds.Except(assets.Select(asset => asset.Id)), "not present in this workspace or not visible to this member under the asset policy");
@@ -158,34 +170,6 @@ public sealed class SocialGenerationJobHandler(
         return input.AssetIds.Select(id => assets.First(asset => asset.Id == id)).ToArray();
     }
 
-    /// <summary>
-    /// Why this asset cannot be used in a Social generation, or null when it can.
-    /// </summary>
-    /// <remarks>
-    /// Row #1128 originally added `asset.ProjectId == asset.StoredFile.ProjectId` here,
-    /// justified by the backing file's extracted text reaching the prompt. Neither half
-    /// holds, and the clause broke legal data:
-    /// - The text does not reach the prompt. <see cref="SocialPromptBuilder"/> renders only
-    ///   name, type and content type for kind "asset" (pinned by
-    ///   SocialGenerationUnitTests.Prompt_builder_keeps_asset_metadata_but_excludes_private_extracted_text),
-    ///   and this handler no longer even passes the text to the builder.
-    /// - Two supported write flows desynchronise the two columns, and neither can be repaired
-    ///   by a write: <c>AssetService.UpdateAsync</c> moves <c>Asset.ProjectId</c> alone, and
-    ///   <c>FileProcessingService.FinalizeGeneratedFileAsync</c> adopts the pre-existing
-    ///   same-hash row when it dedups generated output, so the asset legitimately points at a
-    ///   file whose scope belongs to whoever stored those bytes first. The unique index
-    ///   IX_StoredFiles_WorkspaceId_ContentHashSha256 (TaslimDbContext) forbids a per-project
-    ///   copy of the same content, which is exactly why the equality is unsatisfiable rather
-    ///   than merely inconvenient: every such asset stayed permanently unusable in Social
-    ///   Studio behind a generic "unavailable" error while the same member could still
-    ///   download that very file through the asset.
-    /// The guard that does carry the disclosure risk is the file-visibility decision the
-    /// download route and the read model's canDownload flag already share, so this now defers
-    /// to <see cref="AssetService.CanReadStoredFile"/>. That is no weaker: it still refuses a
-    /// cross-workspace file, and it now also refuses a personal or conversation-backed file the
-    /// caller does not own even when the asset is unscoped - the case the old equality let
-    /// through (both columns null matched), so this closes a hole rather than opening one.
-    /// </remarks>
     private static string? DescribeAssetRejection(Asset asset, Guid workspaceId, Guid userId)
     {
         if (asset.Status != AssetStatus.Active) return "the asset is not active";
@@ -207,7 +191,6 @@ public sealed class SocialGenerationJobHandler(
         return new SocialGenerationStageException(SocialGenerationStages.Context, GenerationJobErrorCodes.SocialContextUnavailable, "One or more selected assets are unavailable.");
     }
 
-    private static string NormalizeOutputLanguage(string draftLanguage, string requested) => draftLanguage is "en" or "ar" or "ku" ? draftLanguage : requested is "en" or "ar" or "ku" ? requested : "en";
     private static string? Trim(string? value, int max) => string.IsNullOrWhiteSpace(value) ? null : value.Length <= max ? value : value[..Math.Max(1, max - 3)].TrimEnd() + "...";
 
     private static string BuildFileName(string title)

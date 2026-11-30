@@ -197,82 +197,96 @@ public sealed class AutopilotWatchdogLeaseFenceTests : IDisposable
             .ToListAsync());
     }
 
-    public void Dispose()
-    {
-        // Nothing unmanaged is held at class level; each case owns its host via using.
-    }
-
-    /// <summary>
-    /// A SQLite-backed harness for the lease-fenced controller paths. Unlike the bound
-    /// tests, this host wires the real <see cref="EfAutopilotLockService"/> so the
-    /// tests observe the same lease rows any second controller instance would contend
-    /// against. The follow-on wave launcher is stubbed to idle, so no launch path is
-    /// reachable; the orchestrator clock is synthetic and lease expiry is manipulated
-    /// through the persisted row only.
-    /// </summary>
     [Fact]
-    public async Task Watchdog_recovery_refuses_to_clobber_a_run_the_event_path_already_completed()
+    public async Task Recovery_rechecks_the_run_budget_after_acquiring_the_wave()
     {
-        // The recovery batch is read before the lease is taken, and the pass walks up
-        // to a hundred runs serially, so a late run's snapshot can be minutes old. The
-        // fence only means something if the state the exclusive section writes is the
-        // state it read: otherwise a run that already reached a terminal state is
-        // committed back through the gate, handoff and next-wave path from the stale
-        // value, and the state-machine guard happily approves the regression because
-        // it was evaluated against that same stale snapshot.
         using var host = new LeaseHost(maxReconciliations: 5);
-        var runId = host.SeedStalledRun("wave-stale-snapshot", LastEvidenceUtc);
-
-        // Another writer - exactly what an in-flight completion event on any other
-        // controller instance is - advances this run while the watchdog's snapshot of
-        // it is already materialized, just before the lease becomes available to it.
-        host.LeaseAcquired = async _ =>
-        {
-            using var other = host.CreateContext();
-            var row = await other.AutopilotRuns.SingleAsync(item => item.WaveKey == "wave-stale-snapshot");
-            row.State = AutopilotRunStates.Completed;
-            row.UpdatedAt = LastEvidenceUtc + TimeSpan.FromMinutes(30);
-            await other.SaveChangesAsync();
-        };
+        var runId = host.SeedStalledRun("wave-budget-changed", LastEvidenceUtc);
+        using var db = host.CreateContext();
+        // Reproduce a budget change between selection and ownership, without racing timers.
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER budget_changed_on_acquire AFTER INSERT ON AutopilotLocks
+            WHEN NEW.HeldBy = 'autopilot-watchdog'
+            BEGIN
+                UPDATE AutopilotRuns SET ReconciliationCount = 5 WHERE WaveKey = 'wave-budget-changed';
+            END;
+            """);
 
         host.Clock.AdvanceTo(FirstPassUtc);
         await host.ReconcileAsync("hourly_watchdog");
 
+        var run = await db.AutopilotRuns.AsNoTracking().SingleAsync(item => item.Id == runId);
+        Assert.Equal(5, run.ReconciliationCount);
+        Assert.Equal(LastEvidenceUtc, run.UpdatedAt);
+    }
+
+    [Fact]
+    public async Task Incomplete_wave_progress_is_persisted_before_releasing_its_lease()
+    {
+        using var host = new LeaseHost(maxReconciliations: 5);
+        var runId = host.SeedStalledRun("wave-flush-before-release", LastEvidenceUtc);
         using var db = host.CreateContext();
-        var run = await db.AutopilotRuns.SingleAsync(item => item.Id == runId);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER check_run_at_release BEFORE UPDATE OF OwnerToken ON AutopilotLocks
+            WHEN NEW.OwnerToken = '' AND NEW.HeldBy = 'autopilot-watchdog'
+            BEGIN
+                SELECT CASE WHEN (SELECT ReconciliationCount FROM AutopilotRuns
+                    WHERE WaveKey = 'wave-flush-before-release') <> 1
+                    THEN RAISE(ABORT, 'watchdog released an unpersisted run') END;
+            END;
+            """);
+
+        host.Clock.AdvanceTo(FirstPassUtc);
+        await host.ReconcileAsync("hourly_watchdog");
+
+        Assert.Equal(1, (await db.AutopilotRuns.AsNoTracking().SingleAsync(item => item.Id == runId)).ReconciliationCount);
+        Assert.Equal(string.Empty, (await db.AutopilotLocks.AsNoTracking().SingleAsync()).OwnerToken);
+    }
+
+    [Fact]
+    public async Task Failed_wave_lease_release_rolls_back_recovery_and_exhaustion_audit()
+    {
+        using var host = new LeaseHost(maxReconciliations: 1);
+        var runId = host.SeedStalledRun("wave-failed-release", LastEvidenceUtc);
+        using var db = host.CreateContext();
+        // Zero rows affected exercises the real lease service's failed owner/token comparison.
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER refuse_release BEFORE UPDATE OF OwnerToken ON AutopilotLocks
+            WHEN NEW.OwnerToken = '' AND NEW.HeldBy = 'autopilot-watchdog'
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END;
+            """);
+
+        host.Clock.AdvanceTo(FirstPassUtc);
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => host.ReconcileAsync("hourly_watchdog"));
+
+        var run = await db.AutopilotRuns.AsNoTracking().SingleAsync(item => item.Id == runId);
+        Assert.Equal(0, run.ReconciliationCount);
+        Assert.Equal(LastEvidenceUtc, run.UpdatedAt);
+        Assert.False(await db.AutopilotLocks.AsNoTracking().AnyAsync());
+        Assert.False(await db.AutopilotAuditEvents.AsNoTracking().AnyAsync(
+            item => item.TargetId == runId && item.Reason == "watchdog_reconciliation_exhausted"));
+    }
+
+    [Fact]
+    public async Task Watchdog_does_not_reopen_a_run_completed_during_lease_acquisition()
+    {
+        using var host = new LeaseHost(maxReconciliations: 5);
+        var runId = host.SeedStalledRun("wave-completed-before-lease", LastEvidenceUtc);
+        using var db = host.CreateContext();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER complete_run_on_acquire AFTER INSERT ON AutopilotLocks
+            WHEN NEW.HeldBy = 'autopilot-watchdog'
+            BEGIN
+                UPDATE AutopilotRuns SET State = 'completed' WHERE WaveKey = 'wave-completed-before-lease';
+            END;
+            """);
+        host.Clock.AdvanceTo(FirstPassUtc);
+        await host.ReconcileAsync("hourly_watchdog");
+        var run = await db.AutopilotRuns.AsNoTracking().SingleAsync(item => item.Id == runId);
         Assert.Equal(AutopilotRunStates.Completed, run.State);
         Assert.Equal(0, run.ReconciliationCount);
-    }
-
-    [Fact]
-    public async Task Watchdog_recovery_commits_the_run_before_it_hands_the_lease_back()
-    {
-        // The branches a stalled run actually takes return without flushing, so a
-        // flush after the release committed the transition once exclusive ownership
-        // had already ended - the one moment a second reconciler (another replica's
-        // hourly pass, or the manual admin reconcile) can write the same row. What is
-        // durable at release time is what the fence actually protected.
-        using var host = new LeaseHost(maxReconciliations: 5);
-        var runId = host.SeedStalledRun("wave-commit-inside-lease", LastEvidenceUtc);
-        var persistedWhileOwned = -1;
-
-        host.LeaseReleasing = async _ =>
-        {
-            using var other = host.CreateContext();
-            persistedWhileOwned = await other.AutopilotRuns
-                .Where(item => item.Id == runId)
-                .Select(item => item.ReconciliationCount)
-                .SingleAsync();
-        };
-
-        host.Clock.AdvanceTo(FirstPassUtc);
-        await host.ReconcileAsync("hourly_watchdog");
-
-        Assert.Equal(1, persistedWhileOwned);
-
-        using var db = host.CreateContext();
-        var run = await db.AutopilotRuns.SingleAsync(item => item.Id == runId);
-        Assert.Equal(1, run.ReconciliationCount);
     }
 
     [Fact]
@@ -301,6 +315,19 @@ public sealed class AutopilotWatchdogLeaseFenceTests : IDisposable
             .ToListAsync());
     }
 
+    public void Dispose()
+    {
+        // Nothing unmanaged is held at class level; each case owns its host via using.
+    }
+
+    /// <summary>
+    /// A SQLite-backed harness for the lease-fenced controller paths. Unlike the bound
+    /// tests, this host wires the real <see cref="EfAutopilotLockService"/> so the
+    /// tests observe the same lease rows any second controller instance would contend
+    /// against. The follow-on wave launcher is stubbed to idle, so no launch path is
+    /// reachable; the orchestrator clock is synthetic and lease expiry is manipulated
+    /// through the persisted row only.
+    /// </summary>
     private sealed class LeaseHost : IDisposable
     {
         private readonly SqliteConnection connection = new("DataSource=:memory:");
@@ -324,19 +351,6 @@ public sealed class AutopilotWatchdogLeaseFenceTests : IDisposable
         }
 
         public AutopilotOptions Options { get; }
-
-        /// <summary>
-        /// Observes a lease the watchdog has just won, through a second database
-        /// context - the shape a completion event applied by another controller
-        /// instance takes. Returning from the hook leaves the exclusive section.
-        /// </summary>
-        public Func<string, Task>? LeaseAcquired { get; set; }
-
-        /// <summary>
-        /// Observes the instant before a lease is handed back, so a case can read what
-        /// the exclusive section had already made durable while it still owned the row.
-        /// </summary>
-        public Func<string, Task>? LeaseReleasing { get; set; }
 
         public SteppingClock Clock { get; }
 
@@ -480,7 +494,7 @@ public sealed class AutopilotWatchdogLeaseFenceTests : IDisposable
             using var db = CreateContext();
             var orchestrator = new AutopilotOrchestrator(
                 db,
-                new ObservedLockService(new EfAutopilotLockService(db, Options), LeaseAcquired, LeaseReleasing),
+                new EfAutopilotLockService(db, Options),
                 new IdleNextWaveService(),
                 Options,
                 Clock,
@@ -492,26 +506,6 @@ public sealed class AutopilotWatchdogLeaseFenceTests : IDisposable
         {
             connection.Close();
             connection.Dispose();
-        }
-    }
-
-    /// <summary>Lease service that lets a case act inside the exclusive section.</summary>
-    private sealed class ObservedLockService(
-        IAutopilotLockService inner,
-        Func<string, Task>? acquired,
-        Func<string, Task>? releasing) : IAutopilotLockService
-    {
-        public async Task<AutopilotLockHandle> AcquireAsync(string resourceKey, string heldBy, CancellationToken cancellationToken = default)
-        {
-            var handle = await inner.AcquireAsync(resourceKey, heldBy, cancellationToken);
-            if (handle.IsAcquired && acquired is not null) await acquired(resourceKey);
-            return handle;
-        }
-
-        public async Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default)
-        {
-            if (releasing is not null) await releasing(handle.ResourceKey);
-            return await inner.ReleaseAsync(handle, cancellationToken);
         }
     }
 

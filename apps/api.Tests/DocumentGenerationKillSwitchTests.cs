@@ -1,8 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -374,6 +376,155 @@ public sealed class DocumentGenerationEnabledRouteTests : IClassFixture<Document
         using var request = new HttpRequestMessage(method, path);
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
         if (idempotencyKey is not null) request.Headers.Add("Idempotency-Key", idempotencyKey);
+        if (payload is not null) request.Content = JsonContent.Create(payload);
+        return await client.SendAsync(request);
+    }
+}
+
+
+/// <summary>
+/// Exercises the real worker claim/finalization path with Document Studio disabled.
+/// This proves that an already-queued job is terminally rejected without reaching a
+/// provider and that any usage reservation is finalized without a customer charge.
+/// </summary>
+public sealed class DocumentKillSwitchClaimOutcomeFactory : GenerationJobsApiFactory
+{
+    public KillSwitchCountingDocumentProvider Provider { get; } = new();
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IDocumentGenerationProvider>();
+            services.AddSingleton<IDocumentGenerationProvider>(Provider);
+        });
+    }
+}
+
+/// <summary>A provider that fails the test if disabled work reaches it.</summary>
+public sealed class KillSwitchCountingDocumentProvider : IDocumentGenerationProvider
+{
+    private int callCount;
+
+    public int CallCount => Volatile.Read(ref callCount);
+
+    public Task<DocumentProviderResult> GenerateAsync(DocumentGenerationPrompt prompt, DocumentGenerationOptions options, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref callCount);
+        throw new InvalidOperationException("The document provider must not be reached while Document Studio is disabled.");
+    }
+}
+
+public sealed class DocumentKillSwitchClaimOutcomeTests : IClassFixture<DocumentKillSwitchClaimOutcomeFactory>
+{
+    private readonly DocumentKillSwitchClaimOutcomeFactory factory;
+
+    public DocumentKillSwitchClaimOutcomeTests(DocumentKillSwitchClaimOutcomeFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Queued_document_job_claimed_after_the_switch_is_pulled_fails_closed_with_zero_charge_and_no_provider_call()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"killswitch-claim-{Guid.NewGuid():N}@example.com");
+        Assert.False(StudioEnabled());
+
+        // Seed a job that was queued before the switch was pulled. The worker is active,
+        // but every admission route correctly refuses new document work while disabled.
+        var jobId = Guid.NewGuid();
+        using (var seedScope = factory.Services.CreateScope())
+        {
+            var seedDb = seedScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            seedDb.GenerationJobs.Add(new GenerationJob
+            {
+                Id = jobId,
+                WorkspaceId = auth.PersonalWorkspace.Id,
+                CreatedByUserId = auth.User.Id,
+                JobType = GenerationJobTypes.DocumentGenerate,
+                Status = GenerationJobStatus.Queued,
+                Title = "Queued before the switch was pulled",
+                InputJson = DocumentInput(auth.PersonalWorkspace.Id),
+                CreatedAt = DateTime.UtcNow.AddMinutes(-2),
+                QueuedAt = DateTime.UtcNow.AddMinutes(-1),
+                ConcurrencyToken = Guid.NewGuid(),
+            });
+            await seedDb.SaveChangesAsync();
+        }
+
+        var terminal = await WaitForTerminalStatusAsync(client, jobId);
+
+        Assert.Equal(nameof(GenerationJobStatus.Failed), terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.DocumentStudioUnavailable, terminal.ErrorCode);
+        Assert.Equal("Document generation is not available right now.", terminal.ErrorMessage);
+        Assert.DoesNotContain("provider", terminal.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("model", terminal.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, factory.Provider.CallCount);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await db.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.RequestId == $"generation:{jobId:N}");
+        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(0m, usage.ChargedAmount);
+    }
+
+    private bool StudioEnabled()
+    {
+        using var scope = factory.Services.CreateScope();
+        return scope.ServiceProvider.GetRequiredService<IOptions<DocumentGenerationOptions>>().Value.Enabled;
+    }
+
+    private static async Task<GenerationJobDto> WaitForTerminalStatusAsync(HttpClient client, Guid jobId)
+    {
+        GenerationJobDto? job = null;
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            job = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{jobId}");
+            if (job is not null && job.Status is "Failed" or "Succeeded" or "Cancelled") return job;
+            await Task.Delay(50);
+        }
+        Assert.Fail($"The claimed document job never reached a terminal state. JobId={jobId}; LastStatus={job?.Status ?? "<null>"}");
+        throw new InvalidOperationException("unreachable");
+    }
+
+    private static string DocumentInput(Guid workspaceId) => DocumentGenerationContractMapper.SerializeInput(new DocumentGenerationInput(
+        workspaceId,
+        null,
+        "Claim-boundary QA fixture",
+        "Create a safe document for this deterministic test.",
+        "report",
+        "standard",
+        null,
+        null,
+        [],
+        "en",
+        "pdf",
+        "professional",
+        true));
+
+    private static async Task<AuthResponse> Register(HttpClient client, string email)
+    {
+        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/auth/register", new
+        {
+            displayName = "Kill Switch Claim QA",
+            email,
+            password = "StrongPassword!123",
+            preferredLanguage = "en",
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<AuthResponse>())!;
+    }
+
+    private static async Task<HttpResponseMessage> SendWithCsrf(HttpClient client, HttpMethod method, string path, object? payload = null)
+    {
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var request = new HttpRequestMessage(method, path);
+        request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
         if (payload is not null) request.Content = JsonContent.Create(payload);
         return await client.SendAsync(request);
     }

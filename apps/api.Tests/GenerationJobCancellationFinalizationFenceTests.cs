@@ -1,10 +1,13 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -28,6 +31,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
 
     private readonly SqliteConnection connection = new("DataSource=:memory:");
     private readonly TaslimDbContext db;
+    private GenerationBudgetService Budget => new(db, Options.Create(new GenerationBudgetOptions()), NullLogger<GenerationBudgetService>.Instance);
     private readonly Guid workspaceId;
     private readonly Guid userId;
 
@@ -79,7 +83,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             db, usage, TrackedJob(jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, token, CancellationToken.None);
+            ProviderUsage, token, CancellationToken.None, Budget);
 
         var settled = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Cancelled, settled.Status);
@@ -89,6 +93,32 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         Assert.NotNull(settled.CancelledAt);
         Assert.Null(settled.ClaimExpiresAt);
         Assert.DoesNotContain(usage.Calls, call => call.StartsWith("fail:", StringComparison.Ordinal));
+        Assert.Equal(new[] { "begin", $"cancel:{GenerationJobErrorCodes.PresentationCancelled}" }, usage.Calls);
+    }
+
+    [Theory]
+    [InlineData("USD", true)]
+    [InlineData("EUR", false)]
+    public async Task Late_failure_uses_the_reported_USD_receipt_only_on_the_cancelled_presentation_attempt(string currency, bool known)
+    {
+        var token = Guid.NewGuid();
+        var job = TrackedJob(SeedRunningJob(cancellationRequested: true, concurrencyToken: token));
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = token, AttemptNumber = 1,
+            IdempotencyKey = $"attempt:{job.Id:N}", FinalizationKey = $"final:{job.Id:N}",
+            Status = GenerationProviderAttemptStatus.Started, StartedAt = DateTime.UtcNow,
+        };
+        db.GenerationProviderAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+        var usage = new RecordingUsageService();
+        await GenerationJobWorker.FailAsync(db, usage, job, GenerationJobErrorCodes.PresentationRenderFailed, "failed",
+            ProviderUsage with { Currency = currency }, token, CancellationToken.None, Budget, attempt);
+
+        var settled = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, settled.Status);
+        Assert.Equal(known, settled.ActualProviderCostKnown);
+        Assert.Equal(known ? ProviderUsage.ActualCost : null, settled.ActualProviderCostUsd);
         Assert.Equal(new[] { "begin", $"cancel:{GenerationJobErrorCodes.PresentationCancelled}" }, usage.Calls);
     }
 
@@ -103,7 +133,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             db, usage, TrackedJob(jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, token, CancellationToken.None);
+            ProviderUsage, token, CancellationToken.None, Budget);
 
         var settled = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Failed, settled.Status);
@@ -116,9 +146,8 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
     [Fact]
     public async Task A_cancellation_recorded_after_the_read_still_cannot_be_overwritten()
     {
-        // The race the pre-read alone cannot close: the flag is written by another connection between
-        // the read and the update. The fenced write matches no row, so neither outcome is applied and
-        // the job is left for the lease-recovery finalizer, which re-reads the durable flag.
+        // Another context can record the cancellation after a preceding eligibility read.
+        // The guarded failure write must leave that decision intact.
         var token = Guid.NewGuid();
         var jobId = SeedRunningJob(cancellationRequested: false, concurrencyToken: token);
         var usage = new RecordingUsageService();
@@ -145,7 +174,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             racing, usage, await racing.GenerationJobs.SingleAsync(item => item.Id == jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, token, CancellationToken.None);
+            ProviderUsage, token, CancellationToken.None, Budget);
         var settled = await racing.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Cancelled, settled.Status);
         Assert.Equal(GenerationJobErrorCodes.PresentationCancelled, settled.ErrorCode);
@@ -162,7 +191,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             db, usage, TrackedJob(jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, Guid.NewGuid(), CancellationToken.None);
+            ProviderUsage, Guid.NewGuid(), CancellationToken.None, Budget);
 
         var settled = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Running, settled.Status);
