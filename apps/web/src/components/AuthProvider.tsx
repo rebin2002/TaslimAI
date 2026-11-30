@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { api, type AuthResponse, type LoginInput, type OnboardingInput, type ProfileInput, type RegisterInput, type User } from "@/lib/api";
 import { useLocale } from "@/components/LocaleProvider";
@@ -205,7 +205,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       }
     };
   }, [announceSessionChange, clearSession, invalidateAndRefresh, refresh, refreshForLifecycle]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (pathname === validatedPathname) return;
     let current = true;
     void refreshForLifecycle(true).finally(() => {
@@ -367,11 +367,14 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     }
   }, [commitSession, getLocaleSource, setLanguagePack]);
 
-  const value = useMemo(() => ({ user: session?.user ?? null, workspace: session?.personalWorkspace ?? null, loading, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, refresh, register, session, signIn, signOut, updateProfile]);
+  const navigationRevalidationPending = pathname !== validatedPathname;
+  const visibleSession = navigationRevalidationPending ? null : session;
+  const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, signIn, signOut, updateProfile, visibleSession]);
   // A shared cookie can change outside this tab. Remount private client state
   // whenever the resolved identity changes, including the signed-out boundary.
-  const navigationRevalidationPending = pathname !== validatedPathname;
-  return <AuthContext.Provider value={value}>{navigationRevalidationPending ? null : <Fragment key={session?.user?.id ?? "signed-out"}>{children}</Fragment>}</AuthContext.Provider>;
+  // Keep the route tree mounted for Next's history transitions, but never expose
+  // the last authenticated identity or private subtree while its path is stale.
+  return <AuthContext.Provider value={value}><Fragment key={visibleSession?.user?.id ?? "signed-out"}>{children}</Fragment></AuthContext.Provider>;
 }
 
 export function useAuth() {

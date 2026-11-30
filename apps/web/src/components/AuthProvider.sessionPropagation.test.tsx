@@ -177,7 +177,7 @@ afterEach(() => {
 });
 
 describe("AuthProvider session propagation", () => {
-  it("keeps private children gated across client navigation until the session is revalidated", async () => {
+  it("keeps private children neutral across client navigation until the session is revalidated", async () => {
     const validSessionProbe = deferred<AuthResponse>();
     const root = await mountTab("tab-a");
     expect(tabText("tab-a")).toBe("PRIVATE_account-a");
@@ -189,7 +189,7 @@ describe("AuthProvider session propagation", () => {
       await flushMicrotasks();
     });
 
-    expect(tabText("tab-a")).toBe("");
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
     expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
 
     await act(async () => {
