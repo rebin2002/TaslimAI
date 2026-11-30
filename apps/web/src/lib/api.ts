@@ -828,6 +828,9 @@ export type AcademicResearchPlan = {
   programmeRequirements: string | null;
 };
 export type AcademicCatalogCandidate = {
+  confirmationToken?: string;
+  isRetracted?: boolean;
+  needsEditorialReview?: boolean;
   sourceId: string;
   title: string;
   authors: string[];
@@ -873,6 +876,7 @@ export type AcademicWorkflowSource = {
   authors?: string[];
   year?: number | null;
   isRetracted?: boolean;
+  needsEditorialReview?: boolean;
   accessNote?: string | null;
 };
 export type AcademicWritingMode = "original" | "humanized";
@@ -1817,9 +1821,9 @@ export const api = {
   lookupAcademicSource: (id: string, query: string, expectedRevision: number, signal?: AbortSignal) =>
     request<AcademicCatalogLookup>(`/api/academic-projects/${encodeURIComponent(id)}/sources/lookup`,
       { method: "POST", body: JSON.stringify({ query, expectedRevision }), signal }, true),
-  addAcademicCatalogSource: (id: string, query: string, sourceId: string, expectedRevision: number) =>
+  addAcademicCatalogSource: (id: string, query: string, sourceId: string, expectedRevision: number, confirmationToken?: string) =>
     request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/sources/catalog`,
-      { method: "POST", body: JSON.stringify({ query, sourceId, expectedRevision }) }, true),
+      { method: "POST", body: JSON.stringify({ query, sourceId, expectedRevision, confirmationToken }) }, true),
   reviewAcademicSources: (id: string, expectedRevision: number, removeSourceId?: string) =>
     request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/sources/review`,
       { method: "POST", body: JSON.stringify({ expectedRevision, removeSourceId }) }, true),

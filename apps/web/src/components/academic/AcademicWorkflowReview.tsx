@@ -23,8 +23,8 @@ function sourceLabel(source: AcademicWorkflowSource, t: AcademicTranslate) {
   return t("sourceType.other");
 }
 
-function isSelectable(source: AcademicWorkflowSource) {
-  return source.screening === "Included" && !source.isRetracted && Boolean(source.abstract?.trim() || source.reviewedPdf?.passage.trim());
+export function isSelectable(source: AcademicWorkflowSource) {
+  return source.screening === "Included" && !source.isRetracted && !source.needsEditorialReview && Boolean(source.abstract?.trim() || source.reviewedPdf?.passage.trim());
 }
 
 function sourceUrl(value: string | null) {
@@ -67,15 +67,16 @@ export function AcademicWorkflowReview({ project, busy, onApprove, onRemove, t }
   onRemove: (sourceId: string) => Promise<void>;
   t: AcademicTranslate;
 }) {
-  // The host remounts this form for each server-issued approval key.
-  const [selected, setSelected] = useState<string[]>([]);
+  const revision = project.project.revision;
+  const [selection, setSelection] = useState<{ revision: number; ids: string[] }>({ revision, ids: [] });
   const kind = project.pendingApproval?.kind;
   if (!kind || !Object.hasOwn(approvals, kind)) return null;
   const { title, action } = approvals[kind];
   const reviewingSources = kind === "SourceLibrary";
   const sources = [...(project.sources ?? [])].sort((a, b) => Number(Boolean(b.userProvided)) - Number(Boolean(a.userProvided)));
   const atSourceLimit = project.canEditSources && project.maxDiscoverySources !== undefined && sources.length >= project.maxDiscoverySources;
-  const selectedEligible = sources.filter(source => isSelectable(source) && selected.includes(source.sourceId)).map(source => source.sourceId);
+  const selectedEligible = sources.filter(source => isSelectable(source) && selection.ids.includes(source.sourceId)).map(source => source.sourceId);
+  if (selection.revision !== revision) setSelection({ revision, ids: selectedEligible });
   const planSearch = kind === "Plan" && project.connectedStages.includes("Discover");
   return (
     <div className={styles.workflowApproval}>
@@ -83,18 +84,21 @@ export function AcademicWorkflowReview({ project, busy, onApprove, onRemove, t }
         <h5 className={styles.workflowSubheading}>{t(title)}</h5>
         {kind === "Plan" ? <p>{t("workflow.reviewPrompt")}</p> : null}
         {reviewingSources ? (
-          <fieldset disabled={busy}>
+          <fieldset id="academic-review-sources" tabIndex={-1} disabled={busy}>
             <legend>{t("workflow.reviewSources")}</legend>
             <p>{t("workflow.sourceSelectionHint")}</p>
             {atSourceLimit ? <p role="status">{t("intake.full")}</p> : null}
             {sources.length ? sources.map(source => (
-              <div key={source.sourceId} className={styles.workflowArtifact}>
+              <div key={source.sourceId} className={styles.workflowArtifact}
+                id={isSelectable(source) ? undefined : `academic-source-${source.sourceId}`} tabIndex={isSelectable(source) ? undefined : -1}>
                 <label>
-                  <input type="checkbox" checked={selectedEligible.includes(source.sourceId)}
+                  <input id={isSelectable(source) ? `academic-source-${source.sourceId}` : undefined}
+                    type="checkbox" checked={selectedEligible.includes(source.sourceId)}
                     disabled={!isSelectable(source)}
                     onChange={event => {
                       const checked = event.currentTarget.checked;
-                      setSelected(previous => checked ? [...previous, source.sourceId] : previous.filter(id => id !== source.sourceId));
+                      setSelection(previous => ({ revision, ids: checked
+                        ? [...previous.ids, source.sourceId] : previous.ids.filter(id => id !== source.sourceId) }));
                     }} />
                   {" "}{source.title}
                 </label>
