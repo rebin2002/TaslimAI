@@ -1,3 +1,4 @@
+using Taslim.Api.Generation;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -401,6 +402,27 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Empty(production.Takes);
         using var scope = renderFactory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(0, await db.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
+
+        // A generic retry cannot recreate the production version and stage transition
+        // that authorize a production render to publish. Its source retains the clip.
+        await db.GenerationJobs.Where(item => item.Id == render.Job.Id)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, GenerationJobStatus.Failed));
+        await db.MovieClips.Where(item => item.Id == render.ClipId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, MovieClipStatuses.Failed));
+        var jobsBefore = await db.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
+        var usageBefore = await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
+        var versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id);
+        var transitionsBefore = await db.MovieProductionStageTransitions.CountAsync(item => item.MovieShotId == shot.Id);
+        var jobs = scope.ServiceProvider.GetRequiredService<IGenerationJobService>();
+        var error = await Assert.ThrowsAsync<GenerationJobValidationException>(() =>
+            jobs.RetryAsync(auth.User.Id, render.Job.Id, idempotencyKey: $"render-retry-{Guid.NewGuid():N}"));
+        Assert.Equal("MOVIE_JOB_TARGET_INVALID", error.Code);
+        Assert.Equal(render.Job.Id, (await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == render.ClipId)).GenerationJobId);
+        Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+        Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(transitionsBefore, await db.MovieProductionStageTransitions.CountAsync(item => item.MovieShotId == shot.Id));
         Assert.Equal(0, await db.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
     }
 

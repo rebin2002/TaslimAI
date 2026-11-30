@@ -2379,6 +2379,9 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
 
+                    b.Property<Guid?>("RegenerationTargetMessageId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("RequestId")
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
@@ -6143,6 +6146,7 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid?>("SupersededByMasterId")
+                        .IsConcurrencyToken()
                         .HasColumnType("uuid");
 
                     b.Property<Guid?>("SupersedesMasterId")
@@ -6179,6 +6183,11 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("SupersedesMasterId");
 
                     b.HasIndex("MovieShotId", "RequestedAt");
+
+                    b.HasIndex("SourceTakeId", "TargetProfile")
+                        .IsUnique()
+                        .HasDatabaseName("UX_MovieFinalMasters_ActiveTakeProfile")
+                        .HasFilter("\"SupersededByMasterId\" IS NULL");
 
                     b.HasIndex("SourceTakeId", "TargetProfile", "SupersededByMasterId");
 
