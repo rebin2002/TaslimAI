@@ -362,7 +362,7 @@ public sealed class ChatController(
                     await db.Entry(conversation).ReloadAsync(CancellationToken.None);
                 });
             persisted = true;
-            if (!await IsStreamAuthorizedAsync(db, access, userId, conversation.WorkspaceId, sessionStamp, cancellationToken))
+            if (!await access.IsSessionMemberAsync(userId, conversation.WorkspaceId, sessionStamp, cancellationToken))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
             await WriteEventAsync("message.completed", new SendMessageResponse(ToDto(conversation), ToMessageDto(sourceUser), ToMessageDto(assistant, result.Usage.IsTestResponse)), cancellationToken);
         }
@@ -543,7 +543,7 @@ public sealed class ChatController(
             await FinalizeAuthorizedStreamAsync(prepared.Conversation!, prepared.AssistantMessage!.Id, userId, sessionStamp, usageTransaction, result, cancellationToken,
                 () => PersistSuccess(prepared, result));
             persisted = true;
-            if (!await IsStreamAuthorizedAsync(db, access, userId, prepared.Conversation!.WorkspaceId, sessionStamp, cancellationToken))
+            if (!await access.IsSessionMemberAsync(userId, prepared.Conversation!.WorkspaceId, sessionStamp, cancellationToken))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
             var finalResponse = new SendMessageResponse(ToDto(prepared.Conversation!), ToMessageDto(prepared.UserMessage!), ToMessageDto(prepared.AssistantMessage!, result.Usage.IsTestResponse));
             await WriteEventAsync("message.completed", finalResponse, cancellationToken);
@@ -614,27 +614,8 @@ public sealed class ChatController(
 
     private async Task EnsureStreamAuthorizationAsync(Guid userId, Guid workspaceId, string? sessionStamp, CancellationToken cancellationToken)
     {
-        if (!await IsStreamAuthorizedInFreshScopeAsync(userId, workspaceId, sessionStamp, cancellationToken))
+        if (!await access.IsSessionMemberAsync(userId, workspaceId, sessionStamp, cancellationToken))
             throw new ChatStreamAuthorizationRevokedException(null);
-    }
-
-    private async Task<bool> IsStreamAuthorizedInFreshScopeAsync(Guid userId, Guid workspaceId, string? sessionStamp, CancellationToken cancellationToken)
-    {
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var scopedDb = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        var scopedAccess = scope.ServiceProvider.GetRequiredService<WorkspaceAccessService>();
-        return await IsStreamAuthorizedAsync(scopedDb, scopedAccess, userId, workspaceId, sessionStamp, cancellationToken);
-    }
-
-    private static async Task<bool> IsStreamAuthorizedAsync(TaslimDbContext context, WorkspaceAccessService workspaceAccess, Guid userId, Guid workspaceId, string? sessionStamp, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(sessionStamp)) return false;
-        var currentUser = await context.Users.AsNoTracking()
-            .Where(user => user.Id == userId)
-            .Select(user => new { user.SecurityStamp, user.IsActive })
-            .SingleOrDefaultAsync(cancellationToken);
-        if (currentUser is null || !currentUser.IsActive || !string.Equals(currentUser.SecurityStamp, sessionStamp, StringComparison.Ordinal)) return false;
-        return await workspaceAccess.IsMemberAsync(userId, workspaceId, cancellationToken);
     }
 
     private async Task<AiGenerationResult> StreamAuthorizedAsync(
@@ -649,6 +630,8 @@ public sealed class ChatController(
         var traceId = HttpContext.TraceIdentifier;
         using var streamCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellationToken, HttpContext.RequestAborted);
         using var monitorCancellation = new CancellationTokenSource();
+        await using var authorizationScope = scopeFactory.CreateAsyncScope();
+        var streamAccess = authorizationScope.ServiceProvider.GetRequiredService<WorkspaceAccessService>();
         using var accessCheckGate = new SemaphoreSlim(1, 1);
         var authorizationRevoked = 0;
         AiUsageMetadata? usage = null;
@@ -664,7 +647,7 @@ public sealed class ChatController(
         async Task<bool> RevalidateAsync(CancellationToken token)
         {
             await accessCheckGate.WaitAsync(token);
-            try { return await IsStreamAuthorizedInFreshScopeAsync(userId, conversation.WorkspaceId, sessionStamp, token); }
+            try { return await streamAccess.IsSessionMemberAsync(userId, conversation.WorkspaceId, sessionStamp, token); }
             finally { accessCheckGate.Release(); }
         }
 
@@ -762,7 +745,7 @@ public sealed class ChatController(
         await using var finalization = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, token);
         try
         {
-            if (!await IsStreamAuthorizedAsync(db, access, userId, conversation.WorkspaceId, sessionStamp, token))
+            if (!await access.IsSessionMemberAsync(userId, conversation.WorkspaceId, sessionStamp, token))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
             persistSuccess();
             await db.SaveChangesAsync(CancellationToken.None);

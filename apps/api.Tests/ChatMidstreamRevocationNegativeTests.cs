@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Taslim.Api.Ai;
+using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
@@ -29,6 +30,31 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Repeated_session_membership_checks_use_current_account_and_workspace_state()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"chat-session-check-{Guid.NewGuid():N}@example.test");
+        var userId = auth.User.Id;
+        var workspaceId = auth.PersonalWorkspace.Id;
+        await using var reader = factory.Services.CreateAsyncScope();
+        var access = reader.ServiceProvider.GetRequiredService<WorkspaceAccessService>();
+        await using var writer = factory.Services.CreateAsyncScope();
+        var db = writer.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var user = db.Users.Where(account => account.Id == userId);
+        var workspace = db.Workspaces.Where(item => item.Id == workspaceId);
+
+        await user.ExecuteUpdateAsync(set => set.SetProperty(account => account.SecurityStamp, "TestStamp"));
+        Assert.True(await access.IsSessionMemberAsync(userId, workspaceId, "TestStamp"));
+        Assert.False(await access.IsSessionMemberAsync(userId, workspaceId, "teststamp"));
+        Assert.False(await access.IsSessionMemberAsync(userId, workspaceId, null));
+        await workspace.ExecuteUpdateAsync(set => set.SetProperty(item => item.IsArchived, true));
+        Assert.False(await access.IsSessionMemberAsync(userId, workspaceId, "TestStamp"));
+        await workspace.ExecuteUpdateAsync(set => set.SetProperty(item => item.IsArchived, false));
+        await user.ExecuteUpdateAsync(set => set.SetProperty(account => account.IsActive, false));
+        Assert.False(await access.IsSessionMemberAsync(userId, workspaceId, "TestStamp"));
     }
 
     [Fact]
