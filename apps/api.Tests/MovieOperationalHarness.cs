@@ -486,6 +486,10 @@ public static class MovieOperationalFixtures
         confirmedRequest["expectedProviderKey"] = JsonSerializer.SerializeToElement(provider.Key, JsonOptions);
         confirmedRequest["expectedProviderModelKey"] = JsonSerializer.SerializeToElement(providerModelKey, JsonOptions);
         confirmedRequest["expectedProviderCostUsd"] = JsonSerializer.SerializeToElement(maximumAmountUsd, JsonOptions);
+        confirmedRequest["expectedPriceIntent"] = JsonSerializer.SerializeToElement(estimateRequest, JsonOptions);
+        confirmedRequest["expectedQuoteFingerprint"] = JsonSerializer.SerializeToElement(
+            MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, estimateRequest, maximumAmountUsd),
+            JsonOptions);
         return confirmedRequest;
     }
 

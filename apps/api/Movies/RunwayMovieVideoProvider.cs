@@ -46,6 +46,15 @@ public sealed class RunwayMovieVideoProvider(
         && string.Equals(processingPath.Trim(), "native", StringComparison.OrdinalIgnoreCase)
         && (string.Equals(aspectRatio.Trim(), "16:9", StringComparison.OrdinalIgnoreCase)
             || string.Equals(aspectRatio.Trim(), "9:16", StringComparison.OrdinalIgnoreCase));
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) =>
+        durationSeconds is >= 2 and <= 10
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
     public bool IsAvailable => settings.Enabled
         && string.Equals(settings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
         && !string.IsNullOrWhiteSpace(settings.ApiKey)
@@ -216,6 +225,10 @@ public sealed class RunwayMovieVideoProvider(
         if (request.Operation is not (MovieStudioOperations.QuickMovie or MovieStudioOperations.SceneClip))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
         if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.IsNonDefaultPricedIntent(request)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
             && MovieClipPricedIntent.HasSelectedPricingProvider(request)
             && (!MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request)
                 || !MovieClipPricedIntent.HasCompletePricedProfile(request)
@@ -228,6 +241,7 @@ public sealed class RunwayMovieVideoProvider(
                     request.TargetResolution ?? string.Empty,
                     request.QualityTier ?? string.Empty,
                     request.ProcessingPath ?? string.Empty,
+                    request.DurationSeconds,
                     request.AspectRatio)))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (!string.IsNullOrWhiteSpace(request.ContinuationProviderJobId))

@@ -989,7 +989,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             request.ConfirmationAccepted,
             idempotencyKey,
             request.AllowReferenceReadinessOverride,
-            request.ReferenceReadinessOverrideReason), cancellationToken);
+            request.ReferenceReadinessOverrideReason,
+            request.ExpectedQuoteFingerprint), cancellationToken);
         if (queued is null) return null;
         var project = await GetAsync(userId, queued.Clip.MovieProjectId, cancellationToken);
         if (project is null) throw new InvalidOperationException("Movie project disappeared.");
@@ -1384,6 +1385,10 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 MovieDurationBudgetPolicy.SingleClipDurationUnsupportedCode,
                 MovieDurationBudgetPolicy.SingleClipDurationUnsupportedMessage);
         var pricedIntent = MovieClipPricedIntent.FromRequest(request, movie.QualityLevel);
+        if (request.RetryAttempts != 0 || request.UpscalingRequested || request.UpscalePasses != 0)
+            throw new GenerationJobValidationException(
+                "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
+                "This scene/shot route cannot execute retry or upscale passes. Choose a supported native clip profile.");
         var providerModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
         if ((!string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
                 || !string.IsNullOrWhiteSpace(request.ExpectedProviderModelKey))
@@ -1396,18 +1401,6 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 "The selected video adapter or model changed after the price preview. Preview and confirm the current quote again.");
         var sceneJson = SceneSnapshot(scene);
         var shotJson = shot is null ? null : ShotSnapshot(shot);
-        if (normalizedKey is not null)
-        {
-            // The clip row is persisted before the job row, so a lookup that starts from
-            // the clip cannot see a key whose job already committed. Resolve from the job
-            // instead: it is the durable claim on the key and names the canonical clip.
-            var replay = await FindClipReplayAsync(userId, normalizedKey, movie, scene, shot, request, sceneJson, shotJson, true, cancellationToken);
-            if (replay is not null) return replay;
-        }
-        if (request.RetryAttempts != 0 || request.UpscalingRequested || request.UpscalePasses != 0)
-            throw new GenerationJobValidationException(
-                "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
-                "This scene/shot route cannot execute retry or upscale passes. Choose a supported native clip profile.");
         if (!provider.IsAvailable
             || !provider.SupportedOperations.Contains(MovieStudioOperations.SceneClip, StringComparer.OrdinalIgnoreCase))
             throw new GenerationJobValidationException(
@@ -1418,6 +1411,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 pricedIntent.TargetResolution,
                 pricedIntent.QualityTier,
                 pricedIntent.ProcessingPath,
+                durationSeconds,
                 movie.AspectRatio))
             throw new GenerationJobValidationException(
                 "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
@@ -1428,28 +1422,55 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 "The selected video adapter has not declared an exact model key for pricing this Movie clip.");
         var hasQuoteFields = !string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
             || !string.IsNullOrWhiteSpace(request.ExpectedProviderModelKey)
-            || request.ExpectedProviderCostUsd.HasValue;
-        if (hasQuoteFields
-            && (string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
+            || request.ExpectedProviderCostUsd.HasValue
+            || request.ExpectedPriceIntent is not null
+            || !string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint);
+        var costRequest = new MovieGenerationCostRequest(
+            durationSeconds,
+            pricedIntent.SourceResolution,
+            pricedIntent.TargetResolution,
+            pricedIntent.QualityTier,
+            pricedIntent.ProcessingPath,
+            request.RetryAttempts,
+            pricedIntent.UpscalingRequested,
+            request.UpscalePasses);
+        if (hasQuoteFields || request.ConfirmationAccepted)
+        {
+            if (string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
                 || string.IsNullOrWhiteSpace(request.ExpectedProviderModelKey)
-                || !request.ExpectedProviderCostUsd.HasValue))
-            throw new GenerationJobValidationException(
-                "MOVIE_SCENE_QUOTE_REQUIRED",
-                "A confirmed quote must include the selected provider, model and maximum USD price.");
-        if (hasQuoteFields && !request.ConfirmationAccepted)
-            throw new GenerationJobValidationException(
-                "MOVIE_SCENE_QUOTE_CONFIRMATION_REQUIRED",
-                "Explicitly confirm the current maximum USD price before queueing this clip.");
+                || !request.ExpectedProviderCostUsd.HasValue
+                || request.ExpectedPriceIntent is null
+                || string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint))
+                throw new GenerationJobValidationException(
+                    "MOVIE_SCENE_QUOTE_REQUIRED",
+                    "A confirmed quote must include the selected provider, model, maximum USD price, priced intent and quote fingerprint.");
+            if (!request.ConfirmationAccepted)
+                throw new GenerationJobValidationException(
+                    "MOVIE_SCENE_QUOTE_CONFIRMATION_REQUIRED",
+                    "Explicitly confirm the current maximum USD price before queueing this clip.");
+            if (!MovieClipPricedIntent.MatchesQuoteIntent(request.ExpectedPriceIntent, costRequest)
+                || !string.Equals(
+                    request.ExpectedQuoteFingerprint,
+                    MovieClipPricedIntent.CreateQuoteFingerprint(
+                        request.ExpectedProviderKey,
+                        request.ExpectedProviderModelKey,
+                        request.ExpectedPriceIntent,
+                        request.ExpectedProviderCostUsd.Value),
+                    StringComparison.Ordinal))
+                throw new GenerationJobValidationException(
+                    "MOVIE_SCENE_QUOTE_STALE",
+                    "The confirmed quote does not match this clip's provider, model, price and execution intent.");
+        }
+        if (normalizedKey is not null)
+        {
+            // The clip row is persisted before the job row, so a lookup that starts from
+            // the clip cannot see a key whose job already committed. Resolve from the job
+            // instead: it is the durable claim on the key and names the canonical clip.
+            var replay = await FindClipReplayAsync(userId, normalizedKey, movie, scene, shot, request, sceneJson, shotJson, true, cancellationToken);
+            if (replay is not null) return replay;
+        }
         var estimate = await movieCostEstimator.EstimateAsync(
-            new MovieGenerationCostRequest(
-                durationSeconds,
-                pricedIntent.SourceResolution,
-                pricedIntent.TargetResolution,
-                pricedIntent.QualityTier,
-                pricedIntent.ProcessingPath,
-                request.RetryAttempts,
-                pricedIntent.UpscalingRequested,
-                request.UpscalePasses),
+            costRequest,
             provider.Key,
             selectedModelKey: providerModelKey,
             cancellationToken: cancellationToken);
@@ -1458,6 +1479,14 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             throw new GenerationJobValidationException(
                 "MOVIE_SCENE_QUOTE_STALE",
                 "The estimated price changed after the preview. Preview and confirm the current quote again.");
+        var quoteFingerprint = estimate.MaximumAmountUsd is { } maximumAmountUsd
+            ? MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, costRequest, maximumAmountUsd)
+            : null;
+        if (request.ConfirmationAccepted
+            && !string.Equals(request.ExpectedQuoteFingerprint, quoteFingerprint, StringComparison.Ordinal))
+            throw new GenerationJobValidationException(
+                "MOVIE_SCENE_QUOTE_STALE",
+                "The server-side quote changed after confirmation. Preview and confirm the current quote again.");
         // This legacy scene/shot path previously queued paid generation without any
         // cost decision. It now applies the same shared guardrail as the production
         // orchestrator so an unavailable or unconfirmed estimate never queues a job.
@@ -1528,7 +1557,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 ProcessingPath: pricedIntent.ProcessingPath,
                 UpscalingRequested: pricedIntent.UpscalingRequested,
                 SelectedProviderKey: provider.Key,
-                SelectedProviderModelKey: providerModelKey)),
+                SelectedProviderModelKey: providerModelKey,
+                ExpectedPriceIntent: request.ExpectedPriceIntent,
+                QuoteFingerprint: quoteFingerprint)),
             InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, null),
         };
         // The job, its cost reservation and its queue entry commit in one transaction. A

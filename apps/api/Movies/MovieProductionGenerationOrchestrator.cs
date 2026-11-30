@@ -76,7 +76,8 @@ public sealed record MovieProductionGenerationRequest(
     bool ConfirmationAccepted = false,
     string? IdempotencyKey = null,
     bool AllowReferenceReadinessOverride = false,
-    string? ReferenceReadinessOverrideReason = null);
+    string? ReferenceReadinessOverrideReason = null,
+    string? ExpectedQuoteFingerprint = null);
 
 /// <summary>
 /// This result is internal to the movie service boundary. It carries the canonical
@@ -122,6 +123,10 @@ public sealed class MovieProductionGenerationOrchestrator(
         CancellationToken cancellationToken = default)
     {
         var normalizedKey = NormalizeIdempotencyKey(request.IdempotencyKey);
+        if (request.ConfirmationAccepted && string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint))
+            throw new MovieProductionValidationException(
+                "MOVIE_SCENE_QUOTE_REQUIRED",
+                "A confirmed production render must include the quote fingerprint from its current preflight.");
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .Include(item => item.ProductionVersions)
@@ -170,15 +175,45 @@ public sealed class MovieProductionGenerationOrchestrator(
             cancellationToken);
 
         var plan = BuildPlan(shot, request);
-        var estimate = await costEstimator.EstimateAsync(
-            new MovieGenerationCostRequest(
-                durationSeconds,
+        var providerModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
+        if (!provider.IsAvailable
+            || !provider.SupportedOperations.Contains(MovieStudioOperations.SceneClip, StringComparer.OrdinalIgnoreCase))
+            throw new MovieProductionValidationException("MOVIE_PROVIDER_UNAVAILABLE", "The selected video provider cannot generate this production clip.");
+        if (string.IsNullOrWhiteSpace(providerModelKey))
+            throw new MovieProductionValidationException("MOVIE_PROVIDER_MODEL_UNVERIFIED", "The selected video adapter has not declared a model key for production pricing.");
+        if (!provider.SupportsSceneClipCostIntent(
                 plan.SourceResolution,
                 plan.TargetResolution,
                 plan.QualityTier,
-                plan.ProcessingPath),
+                plan.ProcessingPath,
+                durationSeconds,
+                shot.Scene.MovieProject.AspectRatio))
+            throw new MovieProductionValidationException(
+                "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
+                "The selected provider model cannot honor this production profile and clip duration.");
+        var costRequest = new MovieGenerationCostRequest(
+            durationSeconds,
+            plan.SourceResolution,
+            plan.TargetResolution,
+            plan.QualityTier,
+            plan.ProcessingPath);
+        var estimate = await costEstimator.EstimateAsync(
+            costRequest,
             selectedProviderKey: provider.Key,
+            selectedModelKey: providerModelKey,
             cancellationToken: cancellationToken);
+        var quoteFingerprint = estimate.MaximumAmountUsd is { } maximumAmountUsd
+            ? MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, costRequest, maximumAmountUsd)
+            : null;
+        if (!string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint)
+            && !string.Equals(request.ExpectedQuoteFingerprint, quoteFingerprint, StringComparison.Ordinal))
+            throw new MovieProductionValidationException(
+                "MOVIE_SCENE_QUOTE_STALE",
+                "The production quote changed after preflight. Preview and confirm the current quote again.");
+        if (request.ConfirmationAccepted && string.IsNullOrWhiteSpace(quoteFingerprint))
+            throw new MovieProductionValidationException(
+                "MOVIE_SCENE_QUOTE_STALE",
+                "The current production request has no complete provider/model price quote.");
         var preflight = await costGuardrails.EvaluateAsync(
             userId,
             shot.Scene.MovieProject.WorkspaceId,
@@ -250,7 +285,10 @@ public sealed class MovieProductionGenerationOrchestrator(
             plan.TargetResolution,
             plan.ProcessingPath,
             plan.QualityTier,
-            snapshot.SnapshotHash);
+            snapshot.SnapshotHash,
+            SelectedProviderKey: provider.Key,
+            SelectedProviderModelKey: providerModelKey,
+            QuoteFingerprint: quoteFingerprint);
 
         GenerationJob job;
         try
@@ -379,6 +417,11 @@ public sealed class MovieProductionGenerationOrchestrator(
             || !string.Equals(input.QualityTier, requestedQuality, StringComparison.OrdinalIgnoreCase)
             || (requestedTitle is not null && !string.Equals(input.Description, requestedTitle, StringComparison.Ordinal)))
             throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different production request.");
+        if (!string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint)
+            && !string.Equals(input.QuoteFingerprint, request.ExpectedQuoteFingerprint, StringComparison.Ordinal))
+            throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different production quote.");
+        if (request.ConfirmationAccepted && string.IsNullOrWhiteSpace(input.QuoteFingerprint))
+            throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED", "The previous production request has no accepted quote binding.");
         var version = await db.MovieProductionVersions
             .Include(item => item.AssetReferences)
             .Include(item => item.GenerationJob).ThenInclude(item => item!.ProviderAttempts)

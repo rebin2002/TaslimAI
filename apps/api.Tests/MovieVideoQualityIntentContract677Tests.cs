@@ -125,6 +125,8 @@ public sealed class MovieVideoQualityIntentContract677Tests
             // no live provider operation, and no Ready clip.
             Assert.Equal(0, await db.UsageTransactions.CountAsync());
             Assert.Equal(0, await db.CreditLedgerEntries.CountAsync());
+            Assert.Empty(await db.MovieVideoProviderExecutions.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.Assets.AsNoTracking().ToListAsync());
             Assert.False(await db.MovieVideoProviderExecutions.AsNoTracking().AnyAsync(item => item.ProviderJobId != null),
                 "Rejection must leave no live provider operation behind.");
             var rejectedClip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == clip.Id);
@@ -150,6 +152,33 @@ public sealed class MovieVideoQualityIntentContract677Tests
         Assert.NotNull(accepted!.Usage);
         Assert.Equal(0, await db.UsageTransactions.CountAsync());
         Assert.Equal(0, await db.CreditLedgerEntries.CountAsync());
+    }
+
+    [Fact]
+    public async Task Bound_nondefault_profile_without_adapter_capability_is_rejected_before_provider_or_usage()
+    {
+        var (provider, handler, db, job, clip, _) = await SetupAsync(static input => input with
+        {
+            SourceResolution = MovieResolutionTiers.P720,
+            TargetResolution = MovieResolutionTiers.P2160,
+            ProcessingPath = MovieResolutionPathKinds.SourceToMaster,
+            QualityTier = DirectorQualityLevels.Studio,
+            UpscalingRequested = true,
+            SelectedProviderKey = "contract677-capturing",
+            SelectedProviderModelKey = "contract677-model",
+        });
+
+        var rejection = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => handler.ExecuteAsync(job, new Progress<int>(), CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, rejection.Code);
+        Assert.Equal(0, provider.SubmitCalls);
+        Assert.Equal(0, provider.CancelCalls);
+        Assert.Empty(await db.MovieVideoProviderExecutions.AsNoTracking().ToListAsync());
+        Assert.Equal(0, await db.UsageTransactions.CountAsync());
+        Assert.Equal(0, await db.CreditLedgerEntries.CountAsync());
+        Assert.Empty(await db.Assets.AsNoTracking().ToListAsync());
+        Assert.NotEqual(MovieClipStatuses.Ready, (await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == clip.Id)).Status);
     }
 
     /// <summary>
@@ -347,6 +376,7 @@ public sealed class MovieVideoQualityIntentContract677Tests
     private sealed class ContractCapturingProvider : IMovieVideoProvider
     {
         public string Key => "contract677-capturing";
+        public string? SceneClipPricingModelKey => "contract677-model";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
         public List<MovieVideoGenerationRequest> CapturedRequests { get; } = [];

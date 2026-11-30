@@ -63,6 +63,8 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.False(provider.SupportsSceneClipCostIntent("720p", "2160p", "Studio", "native", "16:9"));
         Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "source-to-master", "16:9"));
         Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "1:1"));
+        Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", 10, "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", 11, "16:9"));
 
         var supported = Request() with
         {
@@ -78,6 +80,28 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.Equal("gen4.5", payload.GetProperty("model").GetString());
         Assert.Equal("1280:720", payload.GetProperty("ratio").GetString());
         Assert.Equal(5, payload.GetProperty("duration").GetInt32());
+    }
+
+    [Fact]
+    public async Task Bound_eleven_second_priced_profile_is_rejected_before_Runway_submission()
+    {
+        var handler = new RecordingHandler(_ => throw new InvalidOperationException("unsupported duration must not call Runway"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request(durationSeconds: 11) with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+
+        var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(request, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
+        Assert.Empty(handler.Requests);
     }
 
     [Fact]

@@ -240,6 +240,7 @@ public sealed class FakeMovieVideoProvider(
     public string? RequiredSceneClipQualityTier { get; set; }
     public string? RequiredSceneClipProcessingPath { get; set; }
     public string? RequiredSceneClipAspectRatio { get; set; }
+    public int? MaxSceneClipDurationSeconds { get; set; }
     public IReadOnlyList<MovieVideoGenerationRequest> CapturedRequests => capturedRequests.ToArray();
     public int SubmitCalls => capturedRequests.Count;
     public bool SupportsSceneClipCostIntent(
@@ -253,6 +254,17 @@ public sealed class FakeMovieVideoProvider(
         && Matches(RequiredSceneClipQualityTier, qualityTier)
         && Matches(RequiredSceneClipProcessingPath, processingPath)
         && Matches(RequiredSceneClipAspectRatio, aspectRatio);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) =>
+        durationSeconds > 0
+        && (!MaxSceneClipDurationSeconds.HasValue || durationSeconds <= MaxSceneClipDurationSeconds.Value)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     private static bool Matches(string? required, string actual) => required is null
         || string.Equals(required, actual, StringComparison.OrdinalIgnoreCase);

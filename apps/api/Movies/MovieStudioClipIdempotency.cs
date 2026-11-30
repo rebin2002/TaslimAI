@@ -159,6 +159,15 @@ internal static class MovieStudioClipIdempotency
         if (!string.IsNullOrWhiteSpace(request.ExpectedProviderModelKey)
             && !string.Equals(input.SelectedProviderModelKey, request.ExpectedProviderModelKey.Trim(), StringComparison.OrdinalIgnoreCase))
             return false;
+        if (request.ConfirmationAccepted && (input.ExpectedPriceIntent is null || string.IsNullOrWhiteSpace(input.QuoteFingerprint)))
+            return false;
+        if (request.ExpectedPriceIntent is not null
+            && (input.ExpectedPriceIntent is null
+                || !MovieClipPricedIntent.MatchesQuoteIntent(input.ExpectedPriceIntent, request.ExpectedPriceIntent)))
+            return false;
+        if (!string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint)
+            && !string.Equals(input.QuoteFingerprint, request.ExpectedQuoteFingerprint, StringComparison.Ordinal))
+            return false;
         return !request.ExpectedProviderCostUsd.HasValue
             || request.ExpectedProviderCostUsd.Value == job.EstimatedProviderCostUsd;
     }

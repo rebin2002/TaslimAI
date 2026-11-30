@@ -475,6 +475,7 @@ public sealed class MovieProductionRenderRequest
     public bool ConfirmationAccepted { get; set; }
     public bool AllowReferenceReadinessOverride { get; set; }
     public string? ReferenceReadinessOverrideReason { get; set; }
+    public string? ExpectedQuoteFingerprint { get; set; }
     [JsonIgnore, BindNever]
     public decimal? EstimatedProviderCostUsd { get; set; }
 }

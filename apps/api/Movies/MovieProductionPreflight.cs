@@ -84,7 +84,8 @@ public sealed record MovieProductionPreflightDto(
     MovieProductionAdaptiveResolutionDto AdaptiveResolution,
     GenerationCostPreviewDto CostGuardrails,
     string? RejectionCode = null,
-    string? RejectionMessage = null);
+    string? RejectionMessage = null,
+    string? QuoteFingerprint = null);
 
 public interface IMovieProductionPreflightService
 {
@@ -205,25 +206,45 @@ public sealed class MovieProductionPreflightService(
                 ? $"The {plan.SourceResolution} source plan meets the {plan.Recommendation.QualityRequirement.MinimumConfidence:0.##} quality floor."
                 : $"Quality confidence {plan.Recommendation.QualityConfidence:0.##} is below the {plan.Recommendation.QualityRequirement.MinimumConfidence:0.##} floor; review the higher-source escalation."));
 
-        // Read-only admission must not promise a render that the selected adapter
-        // cannot start. It does not submit work or reveal provider credentials.
+        // Read-only admission must not promise a render the selected model cannot
+        // honor. The capability check includes its exact duration boundary.
+        var providerModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
+        var rawDurationSeconds = shot.DurationSeconds ?? shot.Scene.DurationSeconds ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
+        var profileSupported = !string.IsNullOrWhiteSpace(providerModelKey)
+            && provider.SupportsSceneClipCostIntent(
+                plan.SourceResolution,
+                plan.TargetResolution,
+                plan.QualityTier,
+                plan.ProcessingPath,
+                rawDurationSeconds,
+                shot.Scene.MovieProject.AspectRatio);
         var providerAdmission = BuildProviderAdmissionCheck(
             provider.IsAvailable,
-            provider.SupportedOperations.Contains(MovieStudioOperations.SceneClip, StringComparer.OrdinalIgnoreCase));
+            provider.SupportedOperations.Contains(MovieStudioOperations.SceneClip, StringComparer.OrdinalIgnoreCase)
+                && profileSupported);
         checks.Add(providerAdmission);
 
         // Movie/scene runtime is timeline metadata, not permission to silently
         // shorten an oversized production shot into a differently priced clip.
-        // The selected adapter may have a stricter limit; admission there
-        // remains authoritative until the shared capability contract is merged.
+        // The adapter-specific limit above is separate from this generic ceiling.
         var clipDurationCheck = BuildClipDurationCheck(
             shot.DurationSeconds, shot.Scene.DurationSeconds, shot.Scene.MovieProject.DurationSeconds);
         checks.Add(clipDurationCheck);
-        var durationSeconds = Math.Clamp(shot.DurationSeconds ?? shot.Scene.DurationSeconds ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60), 1, 3_600);
+        var durationSeconds = Math.Clamp(rawDurationSeconds, 1, 3_600);
+        var costRequest = new MovieGenerationCostRequest(
+            durationSeconds,
+            plan.SourceResolution,
+            plan.TargetResolution,
+            plan.QualityTier,
+            plan.ProcessingPath);
         var estimate = await costEstimator.EstimateAsync(
-            new MovieGenerationCostRequest(durationSeconds, plan.SourceResolution, plan.TargetResolution, plan.QualityTier, plan.ProcessingPath),
+            costRequest,
             selectedProviderKey: provider.Key,
+            selectedModelKey: providerModelKey,
             cancellationToken: cancellationToken);
+        var quoteFingerprint = estimate.MaximumAmountUsd is { } maximumAmountUsd && !string.IsNullOrWhiteSpace(providerModelKey)
+            ? MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, costRequest, maximumAmountUsd)
+            : null;
         var guardrail = await costGuardrails.EvaluateAsync(
             userId,
             shot.Scene.MovieProject.WorkspaceId,
@@ -308,7 +329,8 @@ public sealed class MovieProductionPreflightService(
                 plan.Recommendation.ReasonCodes),
             GenerationCostPreviewMapper.ToDto(guardrail),
             rejectionCode,
-            rejectionMessage);
+            rejectionMessage,
+            quoteFingerprint);
     }
 
     internal static MovieProductionPreflightCheckDto BuildClipDurationCheck(
@@ -327,8 +349,8 @@ public sealed class MovieProductionPreflightService(
         var satisfied = available && supportsSceneClip;
         return new(MovieProductionPreflightCheckKeys.ProviderAdmission, "Video generation availability", satisfied, true,
             satisfied
-                ? "An enabled video route supports scene clips. The queue still validates priced output and duration capabilities."
-                : "No enabled video route can generate scene clips. Configure an approved video provider before production.");
+                ? "An enabled provider model can honor this scene-clip profile and duration. The queue revalidates before persistence."
+                : "No enabled provider model can honor this scene-clip profile and duration. Choose a supported profile before production.");
     }
 
     internal static MovieProductionPreflightCheckDto BuildReferencePackageCheck(

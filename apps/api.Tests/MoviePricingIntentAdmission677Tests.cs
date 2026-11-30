@@ -140,6 +140,12 @@ public sealed class MoviePricingIntentAdmission677Tests(ITestOutputHelper output
             expectedProviderKey = "fake-movie",
             expectedProviderModelKey = "fake-model",
             expectedProviderCostUsd = 0.01m,
+            expectedPriceIntent = new MovieGenerationCostRequest(5, "1080p", "1080p", "Standard", "native"),
+            expectedQuoteFingerprint = MovieClipPricedIntent.CreateQuoteFingerprint(
+                "fake-movie",
+                "fake-model",
+                new MovieGenerationCostRequest(5, "1080p", "1080p", "Standard", "native"),
+                0.01m),
         };
         using var response = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload);
         var body = await response.Content.ReadAsStringAsync();
@@ -153,6 +159,173 @@ public sealed class MoviePricingIntentAdmission677Tests(ITestOutputHelper output
         Assert.Empty(await db.GenerationJobs.AsNoTracking().ToListAsync());
         Assert.Empty(await db.MovieClips.AsNoTracking().ToListAsync());
         Assert.Empty(await db.UsageTransactions.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public async Task Accepted_generation_without_a_complete_quote_fails_before_any_paid_write()
+    {
+        using var factory = new MovieOperationalNoWorkerFactory();
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Movie unbound accepted quote");
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        using var baselineScope = factory.Services.CreateScope();
+        var ledgerEntriesBefore = await baselineScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+            .CreditLedgerEntries.AsNoTracking().CountAsync();
+        using var response = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, new { title = "Unbound accepted quote", confirmationAccepted = true });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("MOVIE_SCENE_QUOTE_REQUIRED", body, StringComparison.Ordinal);
+        var provider = (FakeMovieVideoProvider)factory.Services.GetRequiredService<IMovieVideoProvider>();
+        Assert.Equal(0, provider.SubmitCalls);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Empty(await db.GenerationJobs.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.MovieClips.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.UsageTransactions.AsNoTracking().ToListAsync());
+        Assert.Equal(ledgerEntriesBefore, await db.CreditLedgerEntries.AsNoTracking().CountAsync());
+    }
+
+    [Fact]
+    public async Task Quote_amount_mismatch_and_changed_price_intent_fail_before_job_clip_reservation_or_provider_call()
+    {
+        using var factory = new MovieOperationalNoWorkerFactory();
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Movie stale quote intent");
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var provider = (FakeMovieVideoProvider)factory.Services.GetRequiredService<IMovieVideoProvider>();
+
+        var amountMismatch = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path, new { title = "Changed quote amount" });
+        using var baselineScope = factory.Services.CreateScope();
+        var ledgerEntriesBefore = await baselineScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+            .CreditLedgerEntries.AsNoTracking().CountAsync();
+        var expectedAmount = amountMismatch["expectedProviderCostUsd"].GetDecimal() + 0.01m;
+        var expectedIntent = JsonSerializer.Deserialize<MovieGenerationCostRequest>(
+            amountMismatch["expectedPriceIntent"].GetRawText(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        var providerKey = amountMismatch["expectedProviderKey"].GetString()!;
+        var modelKey = amountMismatch["expectedProviderModelKey"].GetString()!;
+        amountMismatch["expectedProviderCostUsd"] = JsonSerializer.SerializeToElement(expectedAmount);
+        amountMismatch["expectedQuoteFingerprint"] = JsonSerializer.SerializeToElement(
+            MovieClipPricedIntent.CreateQuoteFingerprint(providerKey, modelKey, expectedIntent, expectedAmount));
+
+        using (var response = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, amountMismatch))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("MOVIE_SCENE_QUOTE_STALE", body, StringComparison.Ordinal);
+        }
+
+        var intentMismatch = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path, new { title = "Changed price-affecting intent" });
+        intentMismatch["targetResolution"] = JsonSerializer.SerializeToElement("720p");
+        using (var response = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, intentMismatch))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("MOVIE_SCENE_QUOTE_STALE", body, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(0, provider.SubmitCalls);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Empty(await db.GenerationJobs.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.MovieClips.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.UsageTransactions.AsNoTracking().ToListAsync());
+        Assert.Equal(ledgerEntriesBefore, await db.CreditLedgerEntries.AsNoTracking().CountAsync());
+    }
+
+    [Fact]
+    public async Task Reused_idempotency_key_rejects_a_changed_accepted_quote_without_second_job_or_reservation()
+    {
+        using var factory = new MovieOperationalNoWorkerFactory();
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Movie quote replay binding");
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var idempotencyKey = $"movie-quote-replay-{Guid.NewGuid():N}";
+        var confirmed = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path, new { title = "Quote replay" });
+        _ = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
+            client, path, confirmed, idempotencyKey: idempotencyKey);
+
+        using var beforeScope = factory.Services.CreateScope();
+        var beforeDb = beforeScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var jobsBefore = await beforeDb.GenerationJobs.AsNoTracking().CountAsync();
+        var clipsBefore = await beforeDb.MovieClips.AsNoTracking().CountAsync();
+        var usageBefore = await beforeDb.UsageTransactions.AsNoTracking().CountAsync();
+        var ledgerBefore = await beforeDb.CreditLedgerEntries.AsNoTracking().CountAsync();
+        var amount = confirmed["expectedProviderCostUsd"].GetDecimal() + 0.01m;
+        var priceIntent = JsonSerializer.Deserialize<MovieGenerationCostRequest>(
+            confirmed["expectedPriceIntent"].GetRawText(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        confirmed["expectedProviderCostUsd"] = JsonSerializer.SerializeToElement(amount);
+        confirmed["expectedQuoteFingerprint"] = JsonSerializer.SerializeToElement(
+            MovieClipPricedIntent.CreateQuoteFingerprint(
+                confirmed["expectedProviderKey"].GetString()!,
+                confirmed["expectedProviderModelKey"].GetString()!,
+                priceIntent,
+                amount));
+
+        using var response = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, confirmed, idempotencyKey: idempotencyKey);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains(MovieStudioClipIdempotency.ReusedCode, body, StringComparison.Ordinal);
+        Assert.Equal(0, ((FakeMovieVideoProvider)factory.Services.GetRequiredService<IMovieVideoProvider>()).SubmitCalls);
+        Assert.Equal(jobsBefore, await beforeDb.GenerationJobs.AsNoTracking().CountAsync());
+        Assert.Equal(clipsBefore, await beforeDb.MovieClips.AsNoTracking().CountAsync());
+        Assert.Equal(usageBefore, await beforeDb.UsageTransactions.AsNoTracking().CountAsync());
+        Assert.Equal(ledgerBefore, await beforeDb.CreditLedgerEntries.AsNoTracking().CountAsync());
+    }
+
+    [Theory]
+    [InlineData(10, true)]
+    [InlineData(11, false)]
+    public async Task Adapter_duration_boundary_is_checked_before_priced_admission(int durationSeconds, bool admitted)
+    {
+        using var factory = new MovieOperationalNoWorkerFactory();
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: $"Movie duration admission {durationSeconds}");
+        var provider = (FakeMovieVideoProvider)factory.Services.GetRequiredService<IMovieVideoProvider>();
+        provider.MaxSceneClipDurationSeconds = 10;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var shot = await db.MovieShots.SingleAsync(item => item.Id == fixture.Shot.Id);
+            shot.DurationSeconds = durationSeconds;
+            await db.SaveChangesAsync();
+        }
+
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var confirmed = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path, new { title = $"Duration {durationSeconds}" });
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var jobsBefore = await verifyDb.GenerationJobs.AsNoTracking().CountAsync();
+        var ledgerBefore = await verifyDb.CreditLedgerEntries.AsNoTracking().CountAsync();
+        if (!admitted)
+        {
+            using var response = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, confirmed);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED", body, StringComparison.Ordinal);
+            Assert.Equal(jobsBefore, await verifyDb.GenerationJobs.AsNoTracking().CountAsync());
+            Assert.Empty(await verifyDb.MovieClips.AsNoTracking().ToListAsync());
+            Assert.Empty(await verifyDb.UsageTransactions.AsNoTracking().ToListAsync());
+            Assert.Equal(ledgerBefore, await verifyDb.CreditLedgerEntries.AsNoTracking().CountAsync());
+            Assert.Equal(0, provider.SubmitCalls);
+            return;
+        }
+
+        var queued = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(client, path, confirmed);
+        Assert.NotEqual(Guid.Empty, queued.ClipId);
+        Assert.Single(await verifyDb.GenerationJobs.AsNoTracking().ToListAsync());
+        Assert.Single(await verifyDb.MovieClips.AsNoTracking().ToListAsync());
+        Assert.Equal(0, provider.SubmitCalls);
     }
 
     [Theory]

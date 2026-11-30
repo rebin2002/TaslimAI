@@ -8,6 +8,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Taslim.Api.Tests.ProviderTesting;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -392,6 +393,50 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         var approvedMotion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post,
             $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
 
+        var fakeProvider = (FakeMovieVideoProvider)renderFactory.Services.GetRequiredService<IMovieVideoProvider>();
+        fakeProvider.SceneClipCostIntentSupported = false;
+        int jobsBeforeUnsupported;
+        int clipsBeforeUnsupported;
+        int usageBeforeUnsupported;
+        int ledgerBeforeUnsupported;
+        int versionsBeforeUnsupported;
+        int transitionsBeforeUnsupported;
+        using (var beforeScope = renderFactory.Services.CreateScope())
+        {
+            var beforeDb = beforeScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            jobsBeforeUnsupported = await beforeDb.GenerationJobs.AsNoTracking().CountAsync();
+            clipsBeforeUnsupported = await beforeDb.MovieClips.AsNoTracking().CountAsync();
+            usageBeforeUnsupported = await beforeDb.UsageTransactions.AsNoTracking().CountAsync();
+            ledgerBeforeUnsupported = await beforeDb.CreditLedgerEntries.AsNoTracking().CountAsync();
+            versionsBeforeUnsupported = await beforeDb.MovieProductionVersions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id);
+            transitionsBeforeUnsupported = await beforeDb.MovieProductionStageTransitions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id);
+        }
+        using (var unsupportedResponse = await SendWithCsrf(client, HttpMethod.Post,
+            $"/api/movie-studio/shots/{shot.Id}/production/render",
+            new
+            {
+                sourceVersionId = approvedMotion.Id,
+                targetResolution = "2160p",
+                qualityTier = "Studio",
+            }))
+        {
+            var body = await unsupportedResponse.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.BadRequest, unsupportedResponse.StatusCode);
+            Assert.Contains("MOVIE_PROVIDER_UNAVAILABLE", body, StringComparison.Ordinal);
+        }
+        Assert.Equal(0, fakeProvider.SubmitCalls);
+        using (var afterScope = renderFactory.Services.CreateScope())
+        {
+            var afterDb = afterScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.Equal(jobsBeforeUnsupported, await afterDb.GenerationJobs.AsNoTracking().CountAsync());
+            Assert.Equal(clipsBeforeUnsupported, await afterDb.MovieClips.AsNoTracking().CountAsync());
+            Assert.Equal(usageBeforeUnsupported, await afterDb.UsageTransactions.AsNoTracking().CountAsync());
+            Assert.Equal(ledgerBeforeUnsupported, await afterDb.CreditLedgerEntries.AsNoTracking().CountAsync());
+            Assert.Equal(versionsBeforeUnsupported, await afterDb.MovieProductionVersions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id));
+            Assert.Equal(transitionsBeforeUnsupported, await afterDb.MovieProductionStageTransitions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id));
+        }
+        fakeProvider.SceneClipCostIntentSupported = true;
+
         var render = await SendWithCsrf<MovieProductionRenderResponse>(client, HttpMethod.Post,
             $"/api/movie-studio/shots/{shot.Id}/production/render", new { sourceVersionId = approvedMotion.Id, label = "Explicit render" });
         Assert.Equal(render.Job.Id, render.Version.GenerationJobId);
@@ -402,6 +447,10 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Empty(production.Takes);
         using var scope = renderFactory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var queuedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == render.Job.Id);
+        var queuedInput = JsonSerializer.Deserialize<MovieGenerationInput>(queuedJob.InputJson)!;
+        Assert.Equal("fake-movie", queuedInput.SelectedProviderKey);
+        Assert.Equal("fake-model", queuedInput.SelectedProviderModelKey);
         Assert.Equal(0, await db.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
 
         // A generic retry cannot recreate the production version and stage transition

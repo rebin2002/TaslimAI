@@ -759,7 +759,9 @@ public sealed record MovieVideoGenerationRequest(
     string? TargetResolution = null,
     string? QualityTier = null,
     string? SelectedProviderKey = null,
-    string? SelectedProviderModelKey = null);
+    string? SelectedProviderModelKey = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? QuoteFingerprint = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -805,6 +807,15 @@ public interface IMovieVideoProvider
         string qualityTier,
         string processingPath,
         string aspectRatio) => false;
+    bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) =>
+        durationSeconds > 0
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
     Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken);
     Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken);
     Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken);
@@ -887,7 +898,9 @@ public sealed record MovieGenerationInput(
     string? LastFrameImageUri = null,
     IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null,
     string? SelectedProviderKey = null,
-    string? SelectedProviderModelKey = null);
+    string? SelectedProviderModelKey = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? QuoteFingerprint = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -1033,7 +1046,9 @@ public sealed record MovieStudioGenerationRequest(
     // the server. Nullable defaults keep historical requests deserializable.
     string? ExpectedProviderKey = null,
     string? ExpectedProviderModelKey = null,
-    decimal? ExpectedProviderCostUsd = null);
+    decimal? ExpectedProviderCostUsd = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? ExpectedQuoteFingerprint = null);
 
 
 public static class MovieStudioValidation

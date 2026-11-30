@@ -494,6 +494,13 @@ public sealed class MovieVideoGenerationJobHandler(
         var input = Deserialize(job.InputJson);
         var clip = await db.MovieClips.Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == input.MovieClipId && item.MovieProjectId == input.MovieProjectId, cancellationToken)
             ?? throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false, "The movie clip could not be found.");
+        if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.IsNonDefaultPricedIntent(input)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                false,
+                "A non-default priced scene-clip profile must be bound to its selected provider and model.");
         if (MovieClipPricedIntent.HasSelectedPricingProvider(input)
             && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
             throw new MovieVideoProviderException(
@@ -527,6 +534,7 @@ public sealed class MovieVideoGenerationJobHandler(
                     intent.TargetResolution,
                     intent.QualityTier,
                     intent.ProcessingPath,
+                    input.DurationSeconds,
                     input.AspectRatio))
                 throw new MovieVideoProviderException(
                     GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
@@ -566,7 +574,9 @@ public sealed class MovieVideoGenerationJobHandler(
             input.TargetResolution,
             input.QualityTier,
             input.SelectedProviderKey,
-            input.SelectedProviderModelKey);
+            input.SelectedProviderModelKey,
+            input.ExpectedPriceIntent,
+            input.QuoteFingerprint);
         var execution = await executions.GetOrCreateAsync(job, clip.Id, provider.Key, cancellationToken);
         var started = Stopwatch.GetTimestamp();
         var providerOperationMayBeActive = !string.IsNullOrWhiteSpace(execution.ProviderJobId);
