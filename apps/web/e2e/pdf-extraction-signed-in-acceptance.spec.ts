@@ -230,10 +230,16 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
   const containerId = process.env.PDF_WORKER_CONTAINER_ID;
   const workerEndpoint = process.env.PDF_WORKER_ENDPOINT;
   expect(containerId, "Dedicated finite-memory worker container id is required.").toBeTruthy();
-  expect(workerEndpoint, "The worker endpoint must be published on loopback only.").toBeTruthy();
+  expect(workerEndpoint, "The private worker endpoint is required.").toBeTruthy();
   const endpoint = new URL(workerEndpoint!);
-  expect(endpoint.protocol).toBe("http:");
-  expect(["127.0.0.1", "localhost", "::1"]).toContain(endpoint.hostname);
+  const { stdout: inspection } = await execFileAsync("docker", ["inspect", containerId!]);
+  const [worker] = JSON.parse(inspection);
+  const networkName = "taslim-pdf-acceptance";
+  expect(Object.keys(worker.NetworkSettings.Networks)).toEqual([networkName]);
+  expect(Object.keys(worker.HostConfig.PortBindings ?? {})).toEqual([]);
+  const { stdout: internal } = await execFileAsync("docker", ["network", "inspect", "--format", "{{.Internal}}", networkName]);
+  expect(internal.trim()).toBe("true");
+  expect(endpoint.href).toBe(`http://${worker.NetworkSettings.Networks[networkName].IPAddress}:8080/`);
   expect(Number(process.env.PDF_WORKER_MEMORY_LIMIT_BYTES)).toBe(workerMemoryLimitBytes);
 
   const readinessResponse = await fetch(`${endpoint.origin}/health/ready`);

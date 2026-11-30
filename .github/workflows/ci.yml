@@ -280,12 +280,16 @@ jobs:
           worker=$(docker run --detach --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 32 \
             --memory 512m --memory-swap 512m --cpus 1 \
             --tmpfs /tmp:rw,noexec,nosuid,size=128m \
-            --network taslim-pdf-acceptance --publish 127.0.0.1::8080 \
+            --network taslim-pdf-acceptance \
             --env PDF_WORKER_TIMEOUT_MS=10000 --env PDF_WORKER_MAX_CONCURRENCY=1 \
             --name taslim-pdf-acceptance-worker taslim-pdf-worker:acceptance-timeout)
           echo "PDF_ACCEPTANCE_WORKER_CONTAINER_ID=$worker" >> "$GITHUB_ENV"
           echo "container_id=$worker" >> "$GITHUB_OUTPUT"
-          endpoint="http://$(docker port "$worker" 8080/tcp)"
+          # An internal bridge does not publish host ports. The Linux runner
+          # hosting the test API can reach the worker on that bridge directly.
+          worker_ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "taslim-pdf-acceptance").IPAddress}}' "$worker")
+          test -n "$worker_ip"
+          endpoint="http://$worker_ip:8080"
           echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
           curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors --max-time 3 "$endpoint/health/ready" > "$RUNNER_TEMP/pdf-worker-ready.json"
           python3 - "$RUNNER_TEMP/pdf-worker-ready.json" <<'PYTHON'

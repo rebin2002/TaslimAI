@@ -611,8 +611,8 @@ public sealed class ChatController(
         var existingUser = await db.ChatMessages.FirstOrDefaultAsync(message => message.ConversationId == conversationId && message.RequestId == requestId, cancellationToken);
         if (existingUser is not null)
         {
-            if (!string.Equals(existingUser.Content, content, StringComparison.Ordinal))
-                return PreparedChat.Failure(ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That message request cannot be reused with different content."));
+            var mismatch = await CheckRetryIdentityAsync(existingUser, content, request.AttachmentIds, cancellationToken);
+            if (mismatch is not null) return PreparedChat.Failure(mismatch);
             // Pair the replayed user message with its own turn response through the deterministic
             // Sequence key. CreatedAt cannot carry this boundary: PostgreSQL timestamptz stores
             // microseconds, so the 0.1-microsecond offset the send path adds to the assistant row
@@ -683,10 +683,31 @@ public sealed class ChatController(
         {
             await sequenceTransaction.RollbackAsync(CancellationToken.None);
             var duplicate = await db.ChatMessages.AsNoTracking().FirstOrDefaultAsync(message => message.ConversationId == conversationId && message.RequestId == requestId, cancellationToken);
-            if (duplicate is not null) return PreparedChat.Failure(ApiResults.Error(this, StatusCodes.Status409Conflict, "MESSAGE_IN_PROGRESS", "That message is already being generated."));
+            if (duplicate is not null)
+            {
+                var mismatch = await CheckRetryIdentityAsync(duplicate, content, request.AttachmentIds, cancellationToken);
+                return PreparedChat.Failure(mismatch ?? ApiResults.Error(this, StatusCodes.Status409Conflict, "MESSAGE_IN_PROGRESS", "That message is already being generated."));
+            }
             throw;
         }
         return PreparedChat.New(conversation, userMessage, assistantMessage);
+    }
+
+    private async Task<IActionResult?> CheckRetryIdentityAsync(ChatMessage original, string content, IReadOnlyCollection<Guid>? requestedIds, CancellationToken cancellationToken)
+    {
+        if (original.Role != ChatMessageRole.User)
+            return ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That request identifier belongs to a different operation.");
+        if (!string.Equals(original.Content, content, StringComparison.Ordinal))
+            return ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That message request cannot be reused with different content.");
+
+        var storedIds = await db.ChatMessageAttachments.AsNoTracking()
+            .Where(attachment => attachment.ChatMessageId == original.Id)
+            .OrderBy(attachment => attachment.SortOrder)
+            .Select(attachment => attachment.StoredFileId)
+            .ToArrayAsync(cancellationToken);
+        return storedIds.SequenceEqual(requestedIds?.Distinct() ?? [])
+            ? null
+            : ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That message request cannot be reused with different attachments.");
     }
 
     private async Task<AiChatRequest> BuildContextAsync(Conversation conversation, Guid currentMessageId, CancellationToken cancellationToken, long? includedThroughSequence = null)
