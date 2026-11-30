@@ -204,6 +204,38 @@ public sealed class MovieFinalMasteringTests
             await VerifySupersessionConflictsAsync(options, active);
         });
 
+    [DisposablePostgresFact]
+    public Task Postgres_upgrade_refuses_existing_duplicate_active_masters_without_changing_history() =>
+        OnMigratedPostgresAsync(async options =>
+        {
+            await using var db = new TaslimDbContext(options);
+            var (userId, takeId) = await SeedReadyTakeAsync(db);
+            var service = CreateService(db);
+            var first = await service.RequestAsync(userId, takeId, new MovieFinalMasteringRequest(), CancellationToken.None);
+            var successor = await service.RequestAsync(userId, takeId,
+                new MovieFinalMasteringRequest { SupersedesMasterId = first!.Id }, CancellationToken.None);
+            await db.MovieFinalMasters.Where(item => item.Id == first.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, (Guid?)null));
+
+            const string indexMigration = "20261130081500_EnforceMovieFinalMasterActiveRequest";
+            var migrator = db.GetService<IMigrator>();
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(indexMigration));
+            Assert.Equal(PostgresErrorCodes.UniqueViolation, failure.SqlState);
+            Assert.DoesNotContain(indexMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(2, await db.MovieFinalMasters.CountAsync(item => item.SupersededByMasterId == null));
+
+            await db.MovieFinalMasters.Where(item => item.Id == first.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, successor!.Id));
+            await migrator.MigrateAsync(indexMigration);
+            await migrator.MigrateAsync(indexMigration);
+            Assert.Contains(indexMigration, await db.Database.GetAppliedMigrationsAsync());
+            var active = await db.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId == null);
+            Assert.Equal(successor!.Id, active.Id);
+            await migrator.MigrateAsync("20261127200658_RecordProviderFinalizationOutcome");
+            Assert.Equal(2, await db.MovieFinalMasters.CountAsync());
+            Assert.DoesNotContain(indexMigration, await db.Database.GetAppliedMigrationsAsync());
+        });
+
     private static async Task OnMigratedPostgresAsync(Func<DbContextOptions<TaslimDbContext>, Task> verify)
     {
         var connection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!);

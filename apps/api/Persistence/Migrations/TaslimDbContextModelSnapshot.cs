@@ -6181,6 +6181,11 @@ namespace Taslim.Api.Persistence.Migrations
 
                     b.HasIndex("MovieShotId", "RequestedAt");
 
+                    b.HasIndex("SourceTakeId", "TargetProfile")
+                        .IsUnique()
+                        .HasDatabaseName("UX_MovieFinalMasters_ActiveTakeProfile")
+                        .HasFilter("\"SupersededByMasterId\" IS NULL");
+
                     b.HasIndex("SourceTakeId", "TargetProfile", "SupersededByMasterId");
 
                     b.ToTable("MovieFinalMasters");
