@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import type { BrowserContext, Locator, Page, Request, Route } from "@playwright/test";
 import { test, expect, apiJson, E2E_API_URL, loginInUi, registerInUi, type TestUser } from "./fixtures";
 
@@ -90,9 +91,19 @@ type RequestRow = {
   bodyCaptureSource?: "response-body-api" | "route-fetch" | "test-fixture";
   bodyReadError?: string;
   failure?: string;
+  noResponseProof?: "route-aborted-before-upstream";
   requestCompletion?: Promise<void>;
   markRequestComplete?: () => void;
   completeBodyRead?: (status: "read" | "timeout" | "error", body: string, error?: string, bodyBytes?: number) => void;
+};
+
+type PositiveMarkerReadEvidence = {
+  requestUrl: string;
+  status: number;
+  marker: string;
+  responseSource: string | null;
+  bodyCaptureSource: string | null;
+  bodyBytes: number | null;
 };
 
 type Monitor = {
@@ -152,7 +163,8 @@ function responseCrossedBoundary(row: RequestRow, signalAt: number) {
 
 function responseCaptureOutcome(row: RequestRow): ResponseCaptureOutcome {
   if (row.bodyReadStatus === "read") return "complete-body";
-  if (row.failure?.includes("ERR_ABORTED") && row.status === undefined && row.responseTime === undefined) {
+  if (row.noResponseProof === "route-aborted-before-upstream" && row.responseSource === "test-fixture"
+    && row.failure?.includes("ERR_ABORTED") && row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined) {
     return "browser-cancelled-no-response";
   }
   return "incomplete";
@@ -263,14 +275,15 @@ async function continueWithCapturedResponse(route: Route, monitor: Monitor) {
   row.responseSource = "loopback-upstream";
   let response: Awaited<ReturnType<Route["fetch"]>>;
   try {
-    response = await route.fetch({ timeout: responseBodyReadTimeoutMs });
+    response = await route.fetch({ timeout: responseBodyReadTimeoutMs, maxRedirects: 0 });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    row.responseTime = performance.now();
-    row.settledAt = row.responseTime;
+    row.settledAt = performance.now();
     recordRouteFetchedBody(row, "error", "<unreadable-response-body>", `route.fetch response capture: ${detail}`);
     row.markRequestComplete?.();
-    await route.continue();
+    // The upstream attempt already failed. Continuing would issue a second GET
+    // and could turn a transport failure into an unobserved successful response.
+    await route.abort("failed").catch(() => undefined);
     return;
   }
 
@@ -495,6 +508,36 @@ function accountStudioMarker(account: TestAccount, studio: StudioCase) {
   return accountMarker(account, studio.name.toUpperCase());
 }
 
+async function readAccountMarker(page: Page, monitor: Monitor, workspaceId: string, account: TestAccount, studio: StudioCase): Promise<PositiveMarkerReadEvidence> {
+  const path = studio.name === "Chat"
+    ? `/api/workspaces/${workspaceId}/conversations`
+    : `/api/workspaces/${workspaceId}/assets?assetType=${encodeURIComponent(studio.assetType)}`;
+  const marker = accountStudioMarker(account, studio);
+  const browserResponse = await page.evaluate(async requestPath => {
+    const response = await fetch(requestPath, { credentials: "same-origin" });
+    return { status: response.status, body: await response.text() };
+  }, path);
+  const requestUrl = new URL(path, webUrl).href;
+  const row = [...monitor.rows].reverse().find(candidate => candidate.url === requestUrl && candidate.method === "GET");
+  if (!row) throw new Error(`The authenticated Account ${account} marker read was not observed: ${requestUrl}`);
+  expect(browserResponse.status, `Account ${account} browser read must succeed`).toBe(200);
+  expect(browserResponse.body, `Account ${account} browser response must carry its known marker`).toContain(marker);
+  const [captured] = await collectResponseBodies([row]);
+  expect(row.status).toBe(200);
+  expect(row.bodyReadStatus).toBe("read");
+  expect(captured?.body).toContain(marker);
+  expect(row.responseSource).toBe("test-fixture");
+  expect(row.bodyCaptureSource).toBe("test-fixture");
+  return {
+    requestUrl,
+    status: row.status!,
+    marker,
+    responseSource: row.responseSource ?? null,
+    bodyCaptureSource: row.bodyCaptureSource ?? null,
+    bodyBytes: row.bodyBytes ?? null,
+  };
+}
+
 function accountMarkers(account: TestAccount, studio: StudioCase) {
   return [
     accountStudioMarker(account, studio),
@@ -698,6 +741,10 @@ async function installAccountSwitchNetworkGuard(
       return;
     }
     if (syntheticSessionMode) {
+      await continueWithCapturedResponse(route, monitor);
+      return;
+    }
+    if (url.searchParams.has("_rsc")) {
       await continueWithCapturedResponse(route, monitor);
       return;
     }
@@ -1212,6 +1259,8 @@ for (const studio of studios) {
     const pathB = accountStudioPath("B", studio);
     const aMarkers = accountMarkers("A", studio);
     const bMarker = accountStudioMarker("B", studio);
+    let accountAPositiveReadEvidence: PositiveMarkerReadEvidence | null = null;
+    let accountBPositiveReadEvidence: PositiveMarkerReadEvidence | null = null;
     try {
       if (syntheticSessionMode) {
         const before = await request.get(`${E2E_API_URL}/__test__/summary`);
@@ -1254,6 +1303,7 @@ for (const studio of studios) {
       const accountAResponse = await pageA.goto(pathA);
       expect(accountAResponse?.status()).toBe(200);
       await expect.poll(async () => (await markerText(pageA)).includes(accountStudioMarker("A", studio)), { timeout: 15_000 }).toBe(true);
+      if (!syntheticSessionMode) accountAPositiveReadEvidence = await readAccountMarker(pageA, monitor, workspaceIds.A, "A", studio);
       if (syntheticSessionMode) {
         const projectReadPaths = [
           `/api/projects/${accountProjectIds.A}`,
@@ -1327,6 +1377,7 @@ for (const studio of studios) {
       workspaceIds.B = authB.personalWorkspace.id;
       expect(authB.user.email).toBe(accountBUser.email);
       expect(workspaceIds.B).not.toBe(workspaceIds.A);
+      if (!syntheticSessionMode) accountBPositiveReadEvidence = await readAccountMarker(pageA, monitor, workspaceIds.B, "B", studio);
 
       const tabAMarkersAfterBLogin = await visibleAccountMarkers(pageA, "A", studio);
       const tabBMarkersAfterBLogin = await visibleAccountMarkers(pageB, "A", studio);
@@ -1461,6 +1512,7 @@ for (const studio of studios) {
         status: row.status,
         responseSource: row.responseSource,
         captureOutcome: responseCaptureOutcome(row),
+        noResponseProof: row.noResponseProof ?? null,
         responseTime: row.responseTime,
         settledAt: row.settledAt,
         contentType: row.contentType,
@@ -1479,8 +1531,8 @@ for (const studio of studios) {
         .map(({ row }) => ({ path: row.path, requestUrl: row.url, status: row.status, responseSource: row.responseSource, bodyReadStatus: row.bodyReadStatus, error: row.bodyReadError, failure: row.failure }));
       const browserCancelledWithoutResponse = capturedResponseBodies
         .filter(({ row }) => responseCaptureOutcome(row) === "browser-cancelled-no-response")
-        .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseSource: row.responseSource, failure: row.failure, noResponseReceived: row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined }));
-      const malformedBrowserCancellations = browserCancelledWithoutResponse.filter(row => !row.noResponseReceived || !row.failure?.includes("ERR_ABORTED"));
+        .map(({ row }) => ({ path: row.path, requestUrl: row.url, responseSource: row.responseSource, noResponseProof: row.noResponseProof ?? null, failure: row.failure, noResponseReceived: row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined }));
+      const malformedBrowserCancellations = browserCancelledWithoutResponse.filter(row => !row.noResponseReceived || row.noResponseProof !== "route-aborted-before-upstream" || !row.failure?.includes("ERR_ABORTED"));
       const chargeablePostsAfterLogout = afterLogoutResponseRows.filter(row => isGenerationPost(row.method, row.path)).map(row => ({ path: row.path, requestUrl: row.url, responseUrl: row.responseUrl, accountAtRequest: row.accountAtRequest, status: row.status, time: row.time, responseTime: row.responseTime, settledAt: row.settledAt }));
       let providerPostsAfter: number | undefined;
       if (syntheticSessionMode) {
@@ -1498,6 +1550,8 @@ for (const studio of studios) {
         accountBStatus: accountBResponse?.status(),
         accountAMarkerBeforeLogout: accountStudioMarker("A", studio),
         accountBMarkerAfterLogin: bMarker,
+        accountAPositiveBrowserRead: accountAPositiveReadEvidence,
+        accountBPositiveBrowserRead: accountBPositiveReadEvidence,
         preLogoutPositiveNativeLinkPrefetches: preLogoutPrefetches,
         logoutResponseStatus: logoutResponse.status(),
         logoutObservedAt: logoutSignalAt,
@@ -1653,10 +1707,61 @@ test("response-capture controls detect late private bytes and fail closed on una
   const monitor = makeMonitor();
   const latePath = "/api/projects/capture-control/overview";
   const cancelledPath = "/api/projects/capture-control-cancel/overview";
+  const partialPath = "/api/projects/capture-control-partial/overview";
+  const captureFailurePath = "/capture-control-fetch-failure";
   const controlWorkspaceIds = { A: "capture-control-workspace-a", B: "capture-control-workspace-b" };
   let fixtureWorkspaceMismatchStatus: number | undefined;
   let fixtureWorkspaceMismatchSource: string | undefined;
   const latePrivateMarker = `PRIVATE_CAPTURE_CONTROL_${stamp}`;
+  const partialDeliveryBody = `PARTIAL_DELIVERY_CONTROL_${stamp}`;
+  let transportServerOrigin = "";
+  let partialRequestCount = 0;
+  let partialBytesWritten = 0;
+  let captureFailureRequestCount = 0;
+  let cancelledUpstreamRequestCount = 0;
+  let transportOrigin = "";
+  const transportServer = createServer((request, response) => {
+    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const corsHeaders = {
+      "Access-Control-Allow-Origin": transportServerOrigin,
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Expose-Headers": "Content-Length",
+      "Cache-Control": "no-store",
+      Vary: "Origin",
+    };
+    if (request.method === "GET" && path === "/") {
+      response.writeHead(200, { ...corsHeaders, "Content-Type": "text/html; charset=utf-8" });
+      response.end("<!doctype html><html><head><title>Local response-capture fixture</title></head><body>Loopback test fixture</body></html>");
+      return;
+    }
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, corsHeaders);
+      response.end();
+      return;
+    }
+    if (path === partialPath) {
+      partialRequestCount += 1;
+      response.writeHead(200, {
+        ...corsHeaders,
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": String(Buffer.byteLength(partialDeliveryBody) + 64),
+      });
+      response.write(partialDeliveryBody, () => {
+        partialBytesWritten += Buffer.byteLength(partialDeliveryBody);
+        setTimeout(() => response.destroy(), 250);
+      });
+      return;
+    }
+    if (path === captureFailurePath) {
+      captureFailureRequestCount += 1;
+      request.socket.destroy();
+      return;
+    }
+    if (path === cancelledPath) cancelledUpstreamRequestCount += 1;
+    response.writeHead(404, { ...corsHeaders, "Content-Type": "text/plain; charset=utf-8" });
+    response.end("not found");
+  });
   let signalLateRouteStarted!: () => void;
   let releaseLateRoute!: () => void;
   const lateRouteStarted = new Promise<void>(resolve => { signalLateRouteStarted = resolve; });
@@ -1667,6 +1772,21 @@ test("response-capture controls detect late private bytes and fail closed on una
   const cancelledRouteGate = new Promise<void>(resolve => { releaseCancelledRoute = resolve; });
 
   try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => reject(error);
+      transportServer.once("error", onError);
+      transportServer.listen(0, "127.0.0.1", () => {
+        transportServer.off("error", onError);
+        resolve();
+      });
+    });
+    const address = transportServer.address();
+    if (!address || typeof address === "string") throw new Error("The local response-capture server did not bind an ephemeral TCP port.");
+    transportOrigin = `http://127.0.0.1:${address.port}`;
+    transportServerOrigin = transportOrigin;
+    const partialUrl = `${transportOrigin}${partialPath}`;
+    const captureFailureUrl = `${transportOrigin}${captureFailurePath}?_rsc=${randomUUID()}`;
+    const cancelledUrl = `${transportOrigin}${cancelledPath}`;
     await addExternalEgressBlock(context, monitor);
     if (!syntheticSessionMode) {
       await installAccountSwitchNetworkGuard(context, monitor, studios[1], () => "B", controlWorkspaceIds);
@@ -1680,13 +1800,18 @@ test("response-capture controls detect late private bytes and fail closed on una
     });
     await context.route(`**${cancelledPath}`, async route => {
       const row = findObservedRequestWithSettlement(monitor, route.request(), true);
-      if (row) row.responseSource = "test-fixture";
+      if (row) {
+        row.responseSource = "test-fixture";
+        row.noResponseProof = "route-aborted-before-upstream";
+      }
       signalCancelledRouteStarted();
       await cancelledRouteGate;
       await route.abort("aborted");
     });
+    await context.route(`**${partialPath}**`, route => route.continue());
+    await context.route(`**${captureFailurePath}**`, route => continueWithCapturedResponse(route, monitor));
     const page = await context.newPage();
-    await page.goto("/");
+    await page.goto(transportOrigin);
     observePage(page, monitor);
     if (!syntheticSessionMode) {
       const mismatchResponse = await page.evaluate(async workspaceId => {
@@ -1734,20 +1859,20 @@ test("response-capture controls detect late private bytes and fail closed on una
       element.textContent = marker;
       document.body.append(element);
     }, cancellationDomMarker);
-    const cancelledFetch = page.evaluate(async path => {
+    const cancelledFetch = page.evaluate(async url => {
       try {
-        const response = await fetch(path, { credentials: "same-origin" });
+        const response = await fetch(url, { mode: "cors" });
         return `unexpected-response:${response.status}`;
       } catch {
         return "browser-cancelled-before-response";
       }
-    }, cancelledPath);
+    }, cancelledUrl);
     await cancelledRouteStarted;
     const cancellationBoundaryAt = performance.now();
     await page.locator("#capture-cancellation-dom-control").evaluate(element => element.remove());
     releaseCancelledRoute();
     expect(await cancelledFetch).toBe("browser-cancelled-before-response");
-    const cancelledRow = monitor.rows.find(row => row.path === cancelledPath);
+    const cancelledRow = monitor.rows.find(row => row.url === cancelledUrl);
     if (!cancelledRow) throw new Error("The controlled cancelled protected GET was not observed by the request monitor.");
     await cancelledRow.requestCompletion;
     const cancelledCapture = await collectResponseBodies([cancelledRow]);
@@ -1757,8 +1882,70 @@ test("response-capture controls detect late private bytes and fail closed on una
     expect(cancelledRow.status).toBeUndefined();
     expect(cancelledRow.responseTime).toBeUndefined();
     expect(cancelledRow.bodyBytes).toBeUndefined();
+    expect(cancelledRow.noResponseProof).toBe("route-aborted-before-upstream");
+    expect(cancelledUpstreamRequestCount).toBe(0);
     expect(await markerText(page)).not.toContain(cancellationDomMarker);
     expect(cancelledCapture).toHaveLength(1);
+
+    const partialResult = await page.evaluate(async url => {
+      try {
+        const response = await fetch(url, { mode: "cors" });
+        const reader = response.body?.getReader();
+        if (!reader) return { status: response.status, bodyRead: "missing-stream", bodyPrefix: "", deliveredBytes: 0 };
+        const decoder = new TextDecoder();
+        let bodyPrefix = "";
+        let deliveredBytes = 0;
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) return { status: response.status, bodyRead: "read", bodyPrefix, deliveredBytes };
+            deliveredBytes += chunk.value.byteLength;
+            bodyPrefix += decoder.decode(chunk.value, { stream: true });
+          }
+        } catch (error) {
+          bodyPrefix += decoder.decode();
+          return { status: response.status, bodyRead: "error", bodyPrefix, deliveredBytes, error: String(error) };
+        }
+      } catch (error) {
+        return { status: null, bodyRead: "fetch-error", bodyPrefix: "", deliveredBytes: 0, error: String(error) };
+      }
+    }, partialUrl);
+    const partialRow = monitor.rows.find(row => row.url === partialUrl);
+    if (!partialRow) throw new Error("The truncated HTTP response was not observed by the browser request monitor.");
+    await partialRow.requestCompletion;
+    await collectResponseBodies([partialRow]);
+    expect(partialRequestCount).toBe(1);
+    expect(partialBytesWritten).toBe(Buffer.byteLength(partialDeliveryBody));
+    expect(partialResult.status).toBe(200);
+    expect(partialResult.bodyRead).toBe("error");
+    expect(partialResult.deliveredBytes).toBeGreaterThan(0);
+    expect(partialResult.bodyPrefix).toContain(partialDeliveryBody);
+    expect(partialRow.status).toBe(200);
+    expect(partialRow.responseTime).toBeDefined();
+    expect(partialRow.bodyReadStatus).toBe("error");
+    expect(partialRow.bodyCaptureSource).toBe("response-body-api");
+    expect(partialRow.noResponseProof).toBeUndefined();
+    expect(responseCaptureOutcome(partialRow)).toBe("incomplete");
+
+    const captureFailureResult = await page.evaluate(async url => {
+      try {
+        const response = await fetch(url, { mode: "cors" });
+        return `unexpected-response:${response.status}`;
+      } catch {
+        return "upstream-capture-failed";
+      }
+    }, captureFailureUrl);
+    const captureFailureRow = monitor.rows.find(row => row.url === captureFailureUrl);
+    if (!captureFailureRow) throw new Error("The upstream-capture-failure request was not observed by the browser request monitor.");
+    await captureFailureRow.requestCompletion;
+    const captureFailureCapture = await collectResponseBodies([captureFailureRow]);
+    expect(captureFailureResult).toBe("upstream-capture-failed");
+    expect(captureFailureRequestCount).toBe(1);
+    expect(captureFailureCapture).toHaveLength(1);
+    expect(captureFailureRow.bodyCaptureSource).toBe("route-fetch");
+    expect(captureFailureRow.bodyReadStatus).toBe("error");
+    expect(captureFailureRow.noResponseProof).toBeUndefined();
+    expect(responseCaptureOutcome(captureFailureRow)).toBe("incomplete");
 
     const timeoutRow: RequestRow = {
       request: undefined as unknown as Request,
@@ -1785,8 +1972,16 @@ test("response-capture controls detect late private bytes and fail closed on una
       { path: latePath, status: 200, bodyReadStatus: "timeout" },
     ]);
     expect(monitor.externalAttempts).toEqual([]);
-    console.log(`STUDIOS_RESPONSE_CAPTURE_CONTROL ${JSON.stringify({ fixtureWorkspaceMismatchStatus, fixtureWorkspaceMismatchSource, lateResponseCrossedBoundary: responseCrossedBoundary(lateRow, lateBoundaryAt), detectedLatePrivateBytes, explicitCancellationOutcome: responseCaptureOutcome(cancelledRow), cancellationHadNoHttpResponse: cancelledRow.status === undefined && cancelledRow.responseTime === undefined && cancelledRow.bodyBytes === undefined, timeoutOutcome: responseCaptureOutcome(timeoutRow), blockedExternalAttempts: monitor.externalAttempts })}`);
+    console.log(`STUDIOS_RESPONSE_CAPTURE_CONTROL ${JSON.stringify({ fixtureWorkspaceMismatchStatus, fixtureWorkspaceMismatchSource, lateResponseCrossedBoundary: responseCrossedBoundary(lateRow, lateBoundaryAt), detectedLatePrivateBytes, explicitCancellationOutcome: responseCaptureOutcome(cancelledRow), cancellationNoResponseProof: cancelledRow.noResponseProof, cancellationHadNoHttpResponse: cancelledRow.status === undefined && cancelledRow.responseTime === undefined && cancelledRow.bodyBytes === undefined, partialDelivery: { status: partialRow.status, bytesWritten: partialBytesWritten, browserDeliveredBytes: partialResult.deliveredBytes, browserSawPartialMarker: partialResult.bodyPrefix.includes(partialDeliveryBody), bodyReadStatus: partialRow.bodyReadStatus, outcome: responseCaptureOutcome(partialRow), error: partialRow.bodyReadError }, upstreamCaptureFailure: { requestCount: captureFailureRequestCount, bodyReadStatus: captureFailureRow.bodyReadStatus, outcome: responseCaptureOutcome(captureFailureRow), failure: captureFailureRow.failure }, timeoutOutcome: responseCaptureOutcome(timeoutRow), blockedExternalAttempts: monitor.externalAttempts })}`);
   } finally {
+    releaseLateRoute();
+    releaseCancelledRoute();
     await context.close();
+    if (transportServer.listening) {
+      await new Promise<void>(resolve => {
+        transportServer.close(() => resolve());
+        transportServer.closeAllConnections();
+      });
+    }
   }
 });

@@ -13,6 +13,7 @@ type AuthContextValue = {
   user: User | null;
   workspace: AuthResponse["personalWorkspace"] | null;
   loading: boolean;
+  sessionInvalidatedPathname: string | null;
   signIn: (input: LoginInput, redirectTo?: string) => Promise<void>;
   register: (input: RegisterInput) => Promise<void>;
   signOut: () => Promise<void>;
@@ -45,6 +46,9 @@ function saveExplicitAccountLanguagePack(storage: Storage, userId: string, packI
 export function AuthProvider({ children }: Readonly<{ children: React.ReactNode }>) {
   const [session, setSession] = useState<AuthResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [sessionInvalidatedPathname, setSessionInvalidatedPathname] = useState<string | null>(null);
+  const [sessionIdentityForView, setSessionIdentityForView] = useState<string | null>(null);
+  const [privateViewRevalidationPending, setPrivateViewRevalidationPending] = useState(false);
   const { getLocaleSource, languagePackId, setLanguagePack } = useLocale();
   const router = useRouter();
   const pathname = usePathname();
@@ -62,18 +66,25 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     if (authSessionIdentity.current !== nextIdentity) {
       abortSessionReads();
       authSessionIdentity.current = nextIdentity;
+      setSessionIdentityForView(nextIdentity);
       sessionLanguagePackInitialized.current = null;
     }
+    privateViewRevalidationRequired.current = false;
+    setPrivateViewRevalidationPending(false);
     if (nextIdentity) resumePrivateReads();
     else pausePrivateReads();
+    setSessionInvalidatedPathname(null);
     setSession(next);
   }, []);
 
   const clearSession = useCallback(() => {
     pausePrivateReads();
     authSessionIdentity.current = null;
+    setSessionIdentityForView(null);
     privateViewRevalidationRequired.current = false;
+    setPrivateViewRevalidationPending(false);
     sessionLanguagePackInitialized.current = null;
+    setSessionInvalidatedPathname(null);
     setSession(null);
   }, []);
 
@@ -93,10 +104,11 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const refresh = useCallback(async (hidePrivateView = false) => {
     const request = ++authRequestGeneration.current;
     if (hidePrivateView && authSessionIdentity.current !== null) {
-      // Hide and unmount private client state before asking whether a stale
+      // Hide the private tree and pause its reads before asking whether a stale
       // browser session is still accepted. Keep the last-known identity until
       // the response settles so a 401 can still be announced to peer tabs.
       privateViewRevalidationRequired.current = true;
+      setPrivateViewRevalidationPending(true);
       pausePrivateReads();
       setSession(null);
       setLoading(true);
@@ -166,6 +178,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     const onSessionInvalidated = () => {
       authRequestGeneration.current += 1;
       clearSession();
+      setSessionInvalidatedPathname(pathname);
       setLoading(false);
       announceSessionChange();
     };
@@ -202,7 +215,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         if (authSessionChannel.current === channel) authSessionChannel.current = null;
       }
     };
-  }, [announceSessionChange, clearSession, invalidateAndRefresh, refresh, refreshForLifecycle]);
+  }, [announceSessionChange, clearSession, invalidateAndRefresh, pathname, refresh, refreshForLifecycle]);
   // `usePathname` observes back/forward changes after Next updates the route;
   // a raw `popstate` probe here would race the App Router's history restore.
   useLayoutEffect(() => {
@@ -369,12 +382,18 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
 
   const navigationRevalidationPending = pathname !== validatedPathname;
   const visibleSession = navigationRevalidationPending ? null : session;
-  const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, signIn, signOut, updateProfile, visibleSession]);
+  const privateContentUnavailable = navigationRevalidationPending || privateViewRevalidationPending;
+  const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, sessionInvalidatedPathname, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, sessionInvalidatedPathname, signIn, signOut, updateProfile, visibleSession]);
   // A shared cookie can change outside this tab. Remount private client state
   // whenever the resolved identity changes, including the signed-out boundary.
-  // Keep the route tree mounted for Next's history transitions, but never expose
-  // the last authenticated identity or private subtree while its path is stale.
-  return <AuthContext.Provider value={value}><Fragment key={visibleSession?.user?.id ?? "signed-out"}>{children}</Fragment></AuthContext.Provider>;
+  // A same-user route probe temporarily hides and inerts the existing tree but
+  // keeps its identity key stable, avoiding focus loss on ordinary navigation.
+  // A changed or revoked identity still unmounts every private client state.
+  return <AuthContext.Provider value={value}>
+    <div data-auth-private-content="true" hidden={privateContentUnavailable} inert={privateContentUnavailable} aria-hidden={privateContentUnavailable || undefined} style={{ display: privateContentUnavailable ? "none" : "contents" }}>
+      <Fragment key={sessionIdentityForView ?? "signed-out"}>{children}</Fragment>
+    </div>
+  </AuthContext.Provider>;
 }
 
 export function useAuth() {

@@ -114,7 +114,7 @@ function PrivateProbe({ tab }: Readonly<{ tab: string }>) {
     return () => controller.abort();
   }, [user?.id]);
   probes.set(tab, { signIn, signOut, refresh });
-  return <div data-testid={tab}>{privateMarker}</div>;
+  return <div data-testid={tab}>{user ? privateMarker : "SIGNED_OUT"}</div>;
 }
 
 const roots: Root[] = [];
@@ -136,6 +136,10 @@ async function mountTab(tab: string) {
 }
 function tabText(tab: string) {
   return containers.get(tab)?.textContent ?? "";
+}
+
+function privateContentBoundary(tab: string) {
+  return containers.get(tab)?.querySelector<HTMLElement>("[data-auth-private-content]") ?? null;
 }
 
 beforeEach(() => {
@@ -190,6 +194,8 @@ describe("AuthProvider session propagation", () => {
     });
 
     expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
+    expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
     expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
 
     await act(async () => {
@@ -308,6 +314,8 @@ describe("AuthProvider session propagation", () => {
     });
 
     expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
+    expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
     expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
 
     await act(async () => {
