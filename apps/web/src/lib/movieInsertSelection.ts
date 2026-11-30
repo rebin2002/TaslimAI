@@ -1,6 +1,11 @@
-import type { MovieMissingInsertDecision, MovieTakeSelectRecord } from "./api";
+import type { MovieMissingInsertDecision, MovieMissingInsertPlan, MovieTakeSelectRecord, MovieTimelineRevision } from "./api";
 
 export type MovieSourceRange = { sourceInMilliseconds: number; sourceOutMilliseconds: number };
+type Revision = Pick<MovieTimelineRevision, "id" | "revisionNumber">;
+
+export function matchesInsertRevision(item: Pick<MovieMissingInsertPlan, "timelineRevisionId" | "timelineRevisionNumber">, revision: Revision | null | undefined) {
+  return !!revision && item.timelineRevisionId === revision.id && item.timelineRevisionNumber === revision.revisionNumber;
+}
 
 export function selectsForRange(records: MovieTakeSelectRecord[], takeId: string, range: MovieSourceRange) {
   return records.filter((record) =>
@@ -16,14 +21,14 @@ export function resolveInsertSelection(
   takeId: string,
   range: MovieSourceRange,
   decisions: MovieMissingInsertDecision[],
-  revisionId: string | null | undefined,
+  revision: Revision | null | undefined,
 ) {
   const matching = selectsForRange(records, takeId, range);
   const approved = matching.filter((record) => record.status === "Approved");
   const drafts = matching.filter((record) => record.status === "Draft");
   const pending = drafts[0] ?? null;
   for (const decision of decisions) {
-    if (decision.timelineRevisionId !== revisionId || decision.anchorTakeId !== takeId) continue;
+    if (!matchesInsertRevision(decision, revision) || decision.anchorTakeId !== takeId) continue;
     if (decision.status !== "PendingReview" && decision.status !== "Approved") continue;
     const select = approved.find((record) =>
       record.durationMilliseconds === decision.durationMilliseconds &&

@@ -2,14 +2,15 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, Clock3, Film, GitBranch, ListVideo, Plus, RefreshCw, ShieldAlert, Sparkles, X } from "lucide-react";
-import { api, type MovieMissingInsertDecision, type MovieMissingInsertPlan, type MovieProject, type MovieTakeSelectRecord, type MovieTimeline } from "@/lib/api";
-import { resolveInsertSelection, selectsForRange, type MovieSourceRange } from "@/lib/movieInsertSelection";
+import { api, ApiError, type MovieMissingInsertDecision, type MovieMissingInsertPlan, type MovieProject, type MovieTakeSelectRecord, type MovieTimeline } from "@/lib/api";
+import { matchesInsertRevision, resolveInsertSelection, selectsForRange, type MovieSourceRange } from "@/lib/movieInsertSelection";
 import { assetFileUrl } from "@/lib/apiBase";
 import { useLocale } from "@/components/LocaleProvider";
 import { buildMovieSubclips, buildSalvageRecommendations, formatSalvageTime, type MovieSubclip, type SalvageDecision, type SalvageRecommendation } from "@/lib/movieSalvage";
 
 type SelectsFilter = "all" | "needs-review" | "accepted" | "timeline-ready";
 type RangeOverride = MovieSourceRange;
+const staleProposalMessage = "The canonical timeline changed. Review the current revision and prepare the insert proposal again.";
 const filters: Array<{ id: SelectsFilter; label: string }> = [
   { id: "all", label: "All usable takes" },
   { id: "needs-review", label: "Needs review" },
@@ -58,14 +59,20 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
     setSelectsByTake(Object.fromEntries(entries));
   }, [project.id, subclips]);
 
-  const loadServerControl = useCallback(async (revisionId?: string | null) => {
+  const loadServerControl = useCallback(async (revision: MovieTimeline["currentRevision"]) => {
+    if (!revision) {
+      setServerPlan(null);
+      setServerDecisions([]);
+      return;
+    }
     try {
       const [plan, persistedDecisions] = await Promise.all([
-        api.getMovieMissingInsertPlan(project.id, revisionId),
+        api.getMovieMissingInsertPlan(project.id, revision.id),
         api.getMovieMissingInsertDecisions(project.id),
       ]);
-      setServerPlan(plan);
-      setServerDecisions(persistedDecisions);
+      const current = matchesInsertRevision(plan, revision);
+      setServerPlan(current ? plan : null);
+      setServerDecisions(current ? persistedDecisions.filter((item) => matchesInsertRevision(item, revision)) : []);
     } catch {
       setServerPlan(null);
       setServerDecisions([]);
@@ -74,7 +81,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
 
   const reload = useCallback(async () => {
     const currentTimeline = await loadTimeline();
-    await Promise.all([loadSelects(), loadServerControl(currentTimeline?.currentRevision?.id)]);
+    await Promise.all([loadSelects(), loadServerControl(currentTimeline?.currentRevision ?? null)]);
   }, [loadSelects, loadServerControl, loadTimeline]);
 
   useEffect(() => { void Promise.resolve().then(() => reload()); }, [reload]);
@@ -95,7 +102,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
   const selectedRange = selectedRecommendation ? rangeFor(selectedRecommendation.subclip, rangeOverrides) : null;
   const selection = selectedRecommendation && selectedRange
     ? resolveInsertSelection(selectsByTake[selectedRecommendation.subclip.takeId] ?? [], selectedRecommendation.subclip.takeId,
-      selectedRange, serverDecisions, timeline?.currentRevision?.id)
+      selectedRange, serverDecisions, timeline?.currentRevision)
     : null;
   const selectedApprovedSelect = selection?.approved ?? null;
   const selectedPendingSelect = selection?.pending ?? null;
@@ -147,24 +154,50 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
     if (proposalId === recommendation.id) setProposalId(null);
   }
 
+  async function refreshStaleProposal() {
+    setProposalId(null);
+    setServerDecisions([]);
+    setServerPlan(null);
+    setError(staleProposalMessage);
+    await reload();
+  }
+
+  async function handleProposalError(cause: unknown, fallback: string) {
+    if (cause instanceof ApiError && cause.status === 409 &&
+      (cause.code === "MOVIE_TIMELINE_STALE" || cause.code === "MOVIE_INSERT_TIMELINE_STALE")) {
+      await refreshStaleProposal();
+    } else {
+      setError(cause instanceof Error ? cause.message : fallback);
+    }
+  }
+
   async function prepareServerProposal(recommendation: SalvageRecommendation) {
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      const plan = await api.getMovieMissingInsertPlan(project.id, timeline?.currentRevision?.id);
-      if (!plan.timelineRevisionId) throw new Error("The server planner needs a current canonical timeline revision before it can propose an insert.");
-      const materialized = await api.materializeMovieMissingInsertDecisions(project.id, { timelineRevisionId: plan.timelineRevisionId });
+      const revision = timeline?.currentRevision;
+      if (!revision) throw new Error("The server planner needs a current canonical timeline revision before it can propose an insert.");
+      const plan = await api.getMovieMissingInsertPlan(project.id, revision.id);
+      if (!matchesInsertRevision(plan, revision)) {
+        await refreshStaleProposal();
+        return;
+      }
+      const materialized = await api.materializeMovieMissingInsertDecisions(project.id, { timelineRevisionId: revision.id });
+      if (materialized.some((item) => !matchesInsertRevision(item, revision))) {
+        await refreshStaleProposal();
+        return;
+      }
       const { subclip } = recommendation;
       const { decision } = resolveInsertSelection(selectsByTake[subclip.takeId] ?? [], subclip.takeId,
-        rangeFor(subclip, rangeOverrides), materialized, plan.timelineRevisionId);
+        rangeFor(subclip, rangeOverrides), materialized, revision);
       if (!decision) throw new Error("No current server proposal matches this take and its saved range.");
       setServerPlan(plan);
       setServerDecisions(materialized);
       setProposalId(recommendation.id);
       setMessage("Server-grounded proposal loaded. Review the bounded range and the durable decision before applying it.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The server proposal could not be prepared.");
+      await handleProposalError(cause, "The server proposal could not be prepared.");
     } finally {
       setBusy(false);
     }
@@ -199,7 +232,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
       setServerDecisions((current) => current.map((item) => item.id === updated.id ? updated : item));
       setMessage("Server-grounded insert approved. Apply it to let the server re-check the current revision and continuity evidence.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The server insert decision could not be approved.");
+      await handleProposalError(cause, "The server insert decision could not be approved.");
     } finally {
       setReviewing(false);
     }
@@ -217,7 +250,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
       setMessage("Server-approved minimal insert applied to a new draft timeline revision. No footage was copied or regenerated.");
       setProposalId(null);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The server insert could not be applied. The revision may be stale.");
+      await handleProposalError(cause, "The server insert could not be applied.");
     } finally {
       setBusy(false);
     }

@@ -81,17 +81,8 @@ public sealed class MovieMissingInsertDecisionReviewConcurrencyPostgresTests : I
             existing = await setup.MovieMissingInsertDecisions.SingleAsync(item => item.Id == fixture.DecisionId);
         }
 
-        var gaps = new[] { 2_000, 4_000 }.Select(start => new MovieMissingInsertGapDto(
-            Guid.NewGuid(), "Gap", existing.TrackId, start, start + 1_000, 1_000,
-            null, null, null, existing.AnchorShotId, existing.SceneId, "Synthetic gap")).ToArray();
-        var grounding = new MovieMissingInsertProposalGroundingDto(null, null, null, existing.AnchorShotId, "kit-hash", []);
-        var proposals = gaps.Select(gap => new MovieMissingInsertProposalDto(
-            Guid.NewGuid(), gap.Id, MovieMissingInsertApprovalStatuses.PendingApproval, true, false,
-            MovieMissingInsertProposalTypes.Detail, existing.SceneId, null, existing.AnchorShotId, 1_000,
-            "Detail insert", "Fill the bounded gap", null, null, null, null, null, null, null, grounding, fixture.TakeId)).ToArray();
-        var plan = new MovieMissingInsertPlanDto(MovieMissingInsertPlanner.ContractVersion, existing.MovieProjectId,
-            existing.TimelineRevisionId, existing.TimelineRevisionNumber, MovieTimelineRevisionStatuses.Draft, true, false, false,
-            new MovieMissingInsertGroundingDto(null, null, null, null, [], true), gaps, [], proposals, [], DateTime.UtcNow);
+        var plan = BuildMaterializationPlan(existing, fixture.TakeId);
+        var proposals = plan.Proposals;
         var request = new MovieMissingInsertMaterializeRequest { TimelineRevisionId = existing.TimelineRevisionId };
 
         // Both connections have already read the same persisted proposal set when the gate opens.
@@ -115,6 +106,60 @@ public sealed class MovieMissingInsertDecisionReviewConcurrencyPostgresTests : I
             Assert.Equal(persisted.Select(item => item.Id).ToArray(), result!.Select(item => item.Id).ToArray());
             Assert.Equal(persisted.Select(item => item.CreatedByUserId).ToArray(), result.Select(item => item.CreatedByUserId).ToArray());
         }
+    }
+
+    private static MovieMissingInsertPlanDto BuildMaterializationPlan(MovieMissingInsertDecision existing, Guid takeId)
+    {
+        var gaps = new[] { 2_000, 4_000 }.Select(start => new MovieMissingInsertGapDto(
+            Guid.NewGuid(), "Gap", existing.TrackId, start, start + 1_000, 1_000,
+            null, null, null, existing.AnchorShotId, existing.SceneId, "Synthetic gap")).ToArray();
+        var grounding = new MovieMissingInsertProposalGroundingDto(null, null, null, existing.AnchorShotId, "kit-hash", []);
+        var proposals = gaps.Select(gap => new MovieMissingInsertProposalDto(
+            Guid.NewGuid(), gap.Id, MovieMissingInsertApprovalStatuses.PendingApproval, true, false,
+            MovieMissingInsertProposalTypes.Detail, existing.SceneId, null, existing.AnchorShotId, 1_000,
+            "Detail insert", "Fill the bounded gap", null, null, null, null, null, null, null, grounding, takeId)).ToArray();
+        return new MovieMissingInsertPlanDto(MovieMissingInsertPlanner.ContractVersion, existing.MovieProjectId,
+            existing.TimelineRevisionId, existing.TimelineRevisionNumber, MovieTimelineRevisionStatuses.Draft, true, false, false,
+            new MovieMissingInsertGroundingDto(null, null, null, null, [], true), gaps, [], proposals, [], DateTime.UtcNow);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Materialization_rolls_back_unrelated_unique_and_foreign_key_errors()
+    {
+        Assert.True(ready);
+        await using var db = NewContext();
+        var fixture = await SeedPendingDecisionAsync(db);
+        var existing = await db.MovieMissingInsertDecisions.AsNoTracking().SingleAsync();
+        var plan = BuildMaterializationPlan(existing, fixture.TakeId);
+        var request = new MovieMissingInsertMaterializeRequest { TimelineRevisionId = existing.TimelineRevisionId };
+
+        // The isolated schema exercises actual provider errors while the proposal-key conflict target stays intact.
+        await db.Database.ExecuteSqlRawAsync("""CREATE UNIQUE INDEX "test_decision_description" ON "MovieMissingInsertDecisions" ("Description")""");
+        var service = CreateService(db, new StaticPlan(plan));
+        var duplicate = await Assert.ThrowsAsync<PostgresException>(() =>
+            service.MaterializeAsync(fixture.FirstReviewerId, existing.MovieProjectId, request, CancellationToken.None));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, duplicate.SqlState);
+        Assert.Equal("test_decision_description", duplicate.ConstraintName);
+        Assert.Equal(existing.Id, await db.MovieMissingInsertDecisions.Select(row => row.Id).SingleAsync());
+
+        await db.Database.ExecuteSqlRawAsync("""DROP INDEX "test_decision_description" """);
+        await db.Database.ExecuteSqlRawAsync("""ALTER TABLE "MovieMissingInsertDecisions" ADD CONSTRAINT "test_decision_take" FOREIGN KEY ("AnchorTakeId") REFERENCES "MovieTakes" ("Id")""");
+        var ordered = plan.Proposals.OrderBy(proposal => proposal.Id).ToArray();
+        ordered[1] = ordered[1] with { AnchorTakeId = Guid.NewGuid() };
+        var invalidPlan = plan with { Proposals = ordered };
+        var invalid = await Assert.ThrowsAsync<PostgresException>(() =>
+            CreateService(db, new StaticPlan(invalidPlan)).MaterializeAsync(fixture.FirstReviewerId, existing.MovieProjectId, request, CancellationToken.None));
+        Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, invalid.SqlState);
+        Assert.Equal("test_decision_take", invalid.ConstraintName);
+        Assert.Equal(existing.Id, await db.MovieMissingInsertDecisions.Select(row => row.Id).SingleAsync());
+
+        var partial = plan with { Proposals = [ordered[0]] };
+        var first = await CreateService(db, new StaticPlan(partial)).MaterializeAsync(fixture.FirstReviewerId, existing.MovieProjectId, request, CancellationToken.None);
+        var full = await service.MaterializeAsync(fixture.FirstReviewerId, existing.MovieProjectId, request, CancellationToken.None);
+        Assert.Equal(2, first!.Count);
+        Assert.Equal(3, full!.Count);
+        Assert.All(first, decision => Assert.Contains(full, persisted => persisted.Id == decision.Id));
+        Assert.Equal(3, await db.MovieMissingInsertDecisions.CountAsync());
     }
 
     private sealed class StaticPlan(MovieMissingInsertPlanDto plan) : IMovieMissingInsertPlannerService
