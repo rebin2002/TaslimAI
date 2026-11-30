@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 
 namespace Taslim.PdfExtractionWorker;
 
@@ -11,7 +12,7 @@ namespace Taslim.PdfExtractionWorker;
 public sealed class PdfExtractionSupervisor : IAsyncDisposable
 {
     private readonly PdfWorkerOptions options;
-    private readonly SemaphoreSlim capacity;
+    private readonly ConcurrencyLimiter capacity;
     private readonly Func<string, ProcessStartInfo> createChildStartInfo;
     private int activeWorkers;
     private bool disposed;
@@ -28,7 +29,12 @@ public sealed class PdfExtractionSupervisor : IAsyncDisposable
         if (options.TimeoutMilliseconds is < 1 or > 600_000) throw new ArgumentOutOfRangeException(nameof(options), "Timeout must be between one and 600,000 milliseconds.");
         if (options.MaxExtractedTextCharacters is < 1_000 or > 1_000_000) throw new ArgumentOutOfRangeException(nameof(options), "Output text bound must be between 1,000 and 1,000,000 characters.");
         this.createChildStartInfo = createChildStartInfo ?? throw new ArgumentNullException(nameof(createChildStartInfo));
-        capacity = new SemaphoreSlim(options.MaxConcurrency, options.MaxConcurrency);
+        capacity = new ConcurrencyLimiter(new ConcurrencyLimiterOptions
+        {
+            PermitLimit = options.MaxConcurrency,
+            QueueLimit = 7,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        });
     }
 
     public int ActiveWorkers => Volatile.Read(ref activeWorkers);
@@ -45,8 +51,10 @@ public sealed class PdfExtractionSupervisor : IAsyncDisposable
         if (options.RequireFiniteContainerMemoryLimit && ContainerMemoryLimit.ReadFiniteLimitBytes() is null)
             return PdfExtractionResult.Failed();
 
-        if (!await capacity.WaitAsync(0, cancellationToken))
-            return PdfExtractionResult.Failed();
+        // Queue small bursts before reading or staging their bodies. The wait gets a
+        // separate budget so a queued valid document still gets its full parser deadline.
+        using var lease = await AcquireSlotAsync(cancellationToken);
+        if (lease?.IsAcquired != true) return PdfExtractionResult.Busy();
 
         Interlocked.Increment(ref activeWorkers);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -70,7 +78,20 @@ public sealed class PdfExtractionSupervisor : IAsyncDisposable
         {
             if (stagedPath is not null) TryDelete(stagedPath);
             Interlocked.Decrement(ref activeWorkers);
-            capacity.Release();
+        }
+    }
+
+    private async Task<RateLimitLease?> AcquireSlotAsync(CancellationToken cancellationToken)
+    {
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        wait.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            return await capacity.AcquireAsync(1, wait.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
         }
     }
 

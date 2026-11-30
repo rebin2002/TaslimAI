@@ -29,6 +29,7 @@ internal static class Program
             await RunAsync("long PDF text preserves its normalized prefix at the output limit", () => TestBoundedPdfAsync(fixtureRoot));
             await RunAsync("benign malformed synthetic PDF maps to generic extraction failure", () => TestMalformedPdfAsync(fixtureRoot));
             await RunAsync("slow staging times out and releases capacity", () => TestStagingTimeoutAsync(fixtureRoot));
+            await RunAsync("overlapping PDFs queue and saturation remains retryable", () => TestQueueCapacityAsync(fixtureRoot));
             await RunAsync("timeout kills process tree, releases capacity, and permits next success", () => TestTimeoutAndRecoveryAsync(fixtureRoot));
             Console.WriteLine("PASS: all isolated PDF worker process-harness tests passed.");
             return 0;
@@ -58,21 +59,25 @@ internal static class Program
             !readiness.RootElement.GetProperty("timeoutAndConcurrencyAreUncalibratedCandidates").GetBoolean(),
             "Worker defaults must match the staged single-parser profile.");
 
-        foreach (var length in new long[] { 1_394_606, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024 })
+        long[] sizes = [1_394_606, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024];
+        foreach (var length in sizes)
+            await SyntheticPdf.WriteAsync(Path.Combine(fixtureRoot, $"http-{length}.pdf"), length, $"{Marker} {length}");
+
+        await Task.WhenAll(sizes.Select(PostValidPdfAsync));
+        Console.WriteLine("PASS: overlapping valid HTTP requests both extracted their own PDF under the single-parser cgroup limit.");
+
+        async Task PostValidPdfAsync(long length)
         {
-            var path = Path.Combine(fixtureRoot, $"http-{length}.pdf");
-            await SyntheticPdf.WriteAsync(path, length, Marker);
-            await using var input = File.OpenRead(path);
+            await using var input = File.OpenRead(Path.Combine(fixtureRoot, $"http-{length}.pdf"));
             using var request = new StreamContent(input);
             request.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
             using var response = await client.PostAsync("/v1/extract", request);
             response.EnsureSuccessStatusCode();
             using var result = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
             Assert(result.RootElement.GetProperty("status").GetString() == "Ready" &&
-                result.RootElement.GetProperty("extractedText").GetString()?.Contains(Marker, StringComparison.Ordinal) == true,
+                result.RootElement.GetProperty("extractedText").GetString()?.Contains($"{Marker} {length}", StringComparison.Ordinal) == true,
                 $"The isolated HTTP worker did not extract the {length}-byte test document.");
         }
-        Console.WriteLine("PASS: private loopback HTTP, finite cgroup and both supported PDF sizes.");
     }
 
     private static async Task TestCgroupLimitParsingAsync()
@@ -156,6 +161,47 @@ internal static class Program
         }
     }
 
+    private static async Task TestQueueCapacityAsync(string fixtureRoot)
+    {
+        var path = Path.Combine(fixtureRoot, "overlapping-field-notes.pdf");
+        await SyntheticPdf.WriteAsync(path, 4_096, Marker);
+        var bytes = await File.ReadAllBytesAsync(path);
+        var options = new PdfWorkerOptions { RequireFiniteContainerMemoryLimit = false, TimeoutMilliseconds = 30_000, MaxConcurrency = 1 };
+        await using var supervisor = new PdfExtractionSupervisor(options);
+        using var activeInput = new WaitingInput();
+        using var cancelActive = new CancellationTokenSource();
+        var active = supervisor.ExtractAsync(activeInput, cancelActive.Token);
+
+        var waiting = ReadValidAsync();
+        using var cancelQueued = new CancellationTokenSource();
+        var queued = Enumerable.Range(0, 6).Select(_ => ReadValidAsync(cancelQueued.Token)).ToArray();
+        var overflow = await ReadValidAsync();
+        Assert(overflow.Status == PdfExtractionStatus.Busy && supervisor.ActiveWorkers == 1, "A full queue must reject immediately as busy.");
+        cancelQueued.Cancel();
+        foreach (var item in queued) await AssertCancelledAsync(item);
+        Assert((await waiting).Status == PdfExtractionStatus.Busy, "An expired queue wait must remain retryable.");
+        cancelActive.Cancel();
+        await AssertCancelledAsync(active);
+
+        var results = await Task.WhenAll(ReadValidAsync(), ReadValidAsync());
+        Assert(results.All(result => result.Status == PdfExtractionStatus.Ready && result.ExtractedText?.Contains(Marker) == true),
+            "Two overlapping valid PDFs must both produce extracted text.");
+        Assert(supervisor.ActiveWorkers == 0, "Overlapping requests retained a parser slot.");
+
+        async Task<PdfExtractionResult> ReadValidAsync(CancellationToken token = default)
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            return await supervisor.ExtractAsync(stream, token);
+        }
+
+        static async Task AssertCancelledAsync(Task<PdfExtractionResult> task)
+        {
+            try { await task; }
+            catch (OperationCanceledException) { return; }
+            throw new InvalidOperationException("Caller cancellation was lost while processing a PDF.");
+        }
+    }
+
     private static async Task TestTimeoutAndRecoveryAsync(string fixtureRoot)
     {
         var smallPdfPath = Path.Combine(fixtureRoot, "timeout-control.pdf");
@@ -178,11 +224,6 @@ internal static class Program
         var pids = (await File.ReadAllLinesAsync(treeMarkerPath)).Select(value => int.Parse(value, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
         Assert(pids.Length == 2, "fake blocked workload did not start a descendant process");
         Assert(supervisor.ActiveWorkers == 1, "active worker count was not bounded to the single permit");
-
-        await using var busyInput = new ForwardOnlyFileStream(smallPdfPath);
-        var busy = await supervisor.ExtractAsync(busyInput);
-        Assert(busy.Status == PdfExtractionStatus.Failed && busy.FailureCode == "EXTRACTION_FAILED", "concurrency overflow did not fail closed with the generic code");
-        Assert(supervisor.ActiveWorkers == 1, "rejected concurrency attempt changed the active worker count");
 
         var timedOut = await blocked;
         Assert(timedOut.Status == PdfExtractionStatus.Failed && timedOut.FailureCode == "EXTRACTION_FAILED", "deadline did not return the existing generic extraction failure");

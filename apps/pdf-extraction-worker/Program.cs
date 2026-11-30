@@ -48,6 +48,11 @@ app.MapPost("/v1/extract", async (HttpRequest request, PdfExtractionSupervisor s
         return Results.Json(PdfExtractionResult.Failed(), PdfWorkerJson.Options);
 
     var result = await supervisor.ExtractAsync(request.Body, cancellationToken);
+    if (result.Status == PdfExtractionStatus.Busy)
+    {
+        request.HttpContext.Response.Headers.RetryAfter = "1";
+        return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+    }
     return Results.Json(result, PdfWorkerJson.Options);
 });
 

@@ -24,6 +24,8 @@ public sealed class PdfExtractionWorkerOptions
     public int TimeoutMilliseconds { get; set; } = DefaultTimeoutMilliseconds;
 }
 
+public sealed class PdfExtractionBusyException() : Exception("PDF processing is busy.");
+
 public interface IPdfExtractionWorkerClient
 {
     Task<FileExtractionResult> ExtractAsync(Stream pdfContent, long maximumInputBytes, CancellationToken cancellationToken = default);
@@ -66,7 +68,7 @@ public sealed class PdfExtractionWorkerClient(
             || !TryGetEndpoint(settings.BaseAddress, out var endpoint))
             return Failed();
 
-        if (!requestSlots.Wait(0)) return Failed();
+        if (!requestSlots.Wait(0)) throw new PdfExtractionBusyException();
         using var requestSlot = new SemaphoreLease(requestSlots);
         using var timeoutSource = new CancellationTokenSource(TimeSpan.FromMilliseconds(settings.TimeoutMilliseconds));
         using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
@@ -90,6 +92,7 @@ public sealed class PdfExtractionWorkerClient(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
                 linkedSource.Token);
+            if (response.StatusCode == HttpStatusCode.TooManyRequests) throw new PdfExtractionBusyException();
             if (response.StatusCode != HttpStatusCode.OK)
                 return Failed();
 
@@ -111,7 +114,8 @@ public sealed class PdfExtractionWorkerClient(
         }
         // Transport, malformed configuration, and unexpected worker/client failures are all
         // extraction failures. They are never retried through the in-process parser.
-        catch (Exception exception) when (exception is not OutOfMemoryException
+        catch (Exception exception) when (exception is not PdfExtractionBusyException
+            and not OutOfMemoryException
             and not StackOverflowException
             and not AccessViolationException)
         {

@@ -7,6 +7,7 @@ public enum PdfExtractionStatus
 {
     Ready,
     Failed,
+    Busy,
 }
 
 /// <summary>
@@ -20,6 +21,8 @@ public sealed record PdfExtractionResult(
     string? MetadataJson,
     string? FailureCode = null)
 {
+    public static PdfExtractionResult Busy() => new(PdfExtractionStatus.Busy, null, null, null);
+
     public static PdfExtractionResult Failed(string failureCode = "EXTRACTION_FAILED", string? metadataJson = null) =>
         new(PdfExtractionStatus.Failed, null, null, metadataJson, failureCode);
 }
