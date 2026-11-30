@@ -421,11 +421,23 @@ internal static class PdfWorkerTestChild
         var leafMarker = markerPath + ".leaf";
         var leafStartInfo = CreateSelfStartInfo("--test-block-leaf", leafMarker);
         using var leaf = Process.Start(leafStartInfo) ?? throw new InvalidOperationException("Test leaf process did not start.");
-        await WaitForFileAsync(leafMarker, TimeSpan.FromSeconds(10));
-        // Publish both process IDs together before the waiting harness reads the marker.
-        var pendingMarkerPath = markerPath + ".pending";
-        await File.WriteAllTextAsync(pendingMarkerPath, $"{Environment.ProcessId}\n{leaf.Id}");
-        File.Move(pendingMarkerPath, markerPath);
+        try
+        {
+            await WaitForFileAsync(leafMarker, TimeSpan.FromSeconds(10));
+            // Publish both process IDs together before the waiting harness reads the marker.
+            var pendingMarkerPath = markerPath + ".pending";
+            await File.WriteAllTextAsync(pendingMarkerPath, $"{Environment.ProcessId}\n{leaf.Id}");
+            File.Move(pendingMarkerPath, markerPath);
+        }
+        catch
+        {
+            // A failed marker prevents the harness from finding this blocked leaf.
+            try { leaf.Kill(); }
+            catch (InvalidOperationException) when (leaf.HasExited) { }
+            using var reapTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await leaf.WaitForExitAsync(reapTimeout.Token);
+            throw;
+        }
         await Task.Delay(Timeout.InfiniteTimeSpan);
         return 0;
     }
