@@ -1268,8 +1268,12 @@ for (const studio of studios) {
       email: `e2e+account-b-${randomUUID()}@example.test`,
       password: testUser.password,
     };
+    const workspaceIds: Record<TestAccount, string> = { A: "", B: "" };
     if (syntheticSessionMode) {
-      await seedSyntheticAccount(request, accountBUser, "B");
+      const accountBToken = await seedSyntheticAccount(request, accountBUser, "B");
+      const authB = await apiJson<{ user: { email: string }; personalWorkspace: { id: string } }>(request, "GET", "/api/auth/me", undefined, { Cookie: `taslim.auth=${accountBToken}` });
+      workspaceIds.B = authB.personalWorkspace.id;
+      expect(authB.user.email).toBe(accountBUser.email);
     } else {
       const setupContext = await browser.newContext({ baseURL: webUrl, viewport: { width: 1365, height: 900 } });
       const setupMonitor = makeMonitor();
@@ -1277,6 +1281,9 @@ for (const studio of studios) {
         await installAccountSwitchNetworkGuard(setupContext, setupMonitor, studio, () => "loggedOut", { A: "", B: "" });
         const setupPage = await setupContext.newPage();
         await registerInUi(setupPage, accountBUser, false);
+        const authB = await apiJson<{ user: { email: string }; personalWorkspace: { id: string } }>(setupPage.request, "GET", "/api/auth/me");
+        workspaceIds.B = authB.personalWorkspace.id;
+        expect(authB.user.email).toBe(accountBUser.email);
         await apiJson(setupPage.request, "POST", "/api/auth/logout");
         expect(setupMonitor.generationPosts).toEqual([]);
         expect(setupMonitor.externalAttempts).toEqual([]);
@@ -1287,7 +1294,6 @@ for (const studio of studios) {
 
     const context = await browser.newContext({ baseURL: webUrl, ignoreHTTPSErrors: syntheticSessionMode, viewport: { width: 1365, height: 900 } });
     const monitor = makeMonitor();
-    const workspaceIds: Record<TestAccount, string> = { A: "", B: "" };
     let activeAccount: AccountState = "A";
     let logoutSignalAt = 0;
     let loginSignalAt = 0;
@@ -1376,6 +1382,7 @@ for (const studio of studios) {
 
       await pageA.locator('a[href="/account"]').first().click();
       await expect(pageA).toHaveURL(/\/account(?:\?|$)/);
+      await pageA.waitForLoadState("networkidle");
       const logoutResponsePromise = pageA.waitForResponse(response => {
         const url = new URL(response.url());
         const isLogoutResponse = response.request().method() === "POST" && url.pathname === "/api/auth/logout";
@@ -1390,6 +1397,7 @@ for (const studio of studios) {
       expect(logoutResponse.status()).toBe(200);
       expect(logoutSignalAt).toBeGreaterThan(0);
       await expect(pageA).toHaveURL(/\/login(?:\?.*)?$/);
+      await pageA.waitForLoadState("networkidle");
       await collectResponseBodies(monitor.rows.filter(row => responseCrossedBoundary(row, logoutSignalAt)));
 
       const tabAMarkersAtLogout = await visibleAccountMarkers(pageA, "A", studio);
@@ -1406,7 +1414,12 @@ for (const studio of studios) {
         }
         return isLoginResponse;
       });
-      await loginInUi(pageA, accountBUser);
+      await expect(pageA).toHaveURL(/\/login(?:\?.*)?$/);
+      await pageA.getByLabel(/email/i).fill(accountBUser.email);
+      await pageA.getByRole("textbox", { name: /^password/i }).fill(accountBUser.password);
+      await pageA.getByRole("button", { name: /sign in/i }).click();
+      await expect(pageA).toHaveURL(/\/projects/);
+      await pageA.waitForLoadState("networkidle");
       const loginResponse = await loginResponsePromise;
       expect(loginResponse.status()).toBe(200);
       expect(loginSignalAt).toBeGreaterThan(logoutSignalAt);
@@ -1435,6 +1448,7 @@ for (const studio of studios) {
       const accountBResponse = await pageA.goto(pathB);
       expect(accountBResponse?.status()).toBe(200);
       await expect.poll(async () => (await markerText(pageA)).includes(bMarker), { timeout: 15_000 }).toBe(true);
+      await pageA.waitForLoadState("networkidle");
       await readCapturedBodiesSince(accountBRequestStart);
       await assertNoAccountA("tab A", pageA, "Account B Studio load");
 
