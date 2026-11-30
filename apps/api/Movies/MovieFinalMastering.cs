@@ -121,8 +121,7 @@ public interface IMovieFinalMasteringService
 
 public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollaborationAccess collaboration) : IMovieFinalMasteringService
 {
-    // PostgreSQL truncates this EF-generated index identifier to its 63-byte limit.
-    private const string ActiveMasterIndexPrefix = "IX_MovieFinalMasters_SourceTakeId_TargetProfile_SupersededByMa~";
+    private const string ActiveMasterIndex = "UX_MovieFinalMasters_ActiveTakeProfile";
 
     public async Task<MovieFinalMasterDto?> GetForShotAsync(Guid userId, Guid shotId, CancellationToken cancellationToken)
     {
@@ -167,6 +166,17 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
         var sourceAssetId = sourceAsset?.Id;
         var sourceClipId = take.MovieClipId;
         var sourceResolution = ReadSourceResolution(take, sourceAsset);
+        var postgres = db.Database.IsNpgsql();
+        await using var transaction = postgres || request.SupersedesMasterId.HasValue
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        if (postgres)
+        {
+            // Serialize requests for this take even on the older schema, where the
+            // active-master unique index does not exist yet. FK reads remain compatible.
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT 1 FROM \"MovieTakes\" WHERE \"Id\" = {take.Id} FOR NO KEY UPDATE", cancellationToken);
+        }
         var existing = await db.MovieFinalMasters
             .FirstOrDefaultAsync(item => item.SourceTakeId == take.Id && item.TargetProfile == profile.Key && item.SupersededByMasterId == null, cancellationToken);
         if (request.SupersedesMasterId is null && existing is not null) return ToDto(existing);
@@ -176,6 +186,8 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
         {
             superseded = await db.MovieFinalMasters.FirstOrDefaultAsync(item => item.Id == supersedesId && item.MovieShotId == take.MovieShotId, cancellationToken)
                 ?? throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "The replacement must reference an existing master for the same shot.");
+            if (existing is not null && (superseded.SourceTakeId != take.Id || superseded.TargetProfile != profile.Key))
+                throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "This take and profile already have an active master.");
             if (superseded.SupersededByMasterId is not null)
                 throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "The referenced master has already been superseded.");
         }
@@ -222,30 +234,40 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
             UpdatedAt = now,
         };
 
-        if (superseded is not null)
-        {
-            superseded.State = MovieFinalMasteringStates.Superseded;
-            superseded.StateReason = "Replaced by a newer final mastering request.";
-            superseded.SupersededAt = now;
-            superseded.SupersededByMasterId = master.Id;
-            superseded.UpdatedAt = now;
-        }
-
-        db.MovieFinalMasters.Add(master);
+        // Release the old key before inserting its replacement. Both writes must commit
+        // together, even when the replacement is for a different take in the same shot.
         try
         {
+            if (superseded is not null)
+            {
+                superseded.State = MovieFinalMasteringStates.Superseded;
+                superseded.StateReason = "Replaced by a newer final mastering request.";
+                superseded.SupersededAt = now;
+                superseded.SupersededByMasterId = master.Id;
+                superseded.UpdatedAt = now;
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            db.MovieFinalMasters.Add(master);
             await db.SaveChangesAsync(cancellationToken);
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         }
-        catch (DbUpdateException exception) when (IsActiveMasterUniqueViolation(exception))
+        catch (DbUpdateConcurrencyException error) when (superseded is not null && error.Entries.Any(entry => entry.Entity == superseded))
         {
-            // The active-master lookup above is intentionally fast, but two approval
-            // requests can pass it before either insert commits. The filtered unique
-            // index is authoritative; discard the losing change tracker and replay
-            // the row that won the insert rather than returning a transient 500.
-            db.ChangeTracker.Clear();
+            await transaction!.RollbackAsync(CancellationToken.None);
+            await db.Entry(superseded).ReloadAsync(cancellationToken);
+            throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "The referenced master has already been superseded.");
+        }
+        catch (DbUpdateException error) when (IsActiveMasterUniqueViolation(error))
+        {
+            db.Entry(master).State = EntityState.Detached;
+            if (superseded is not null)
+            {
+                await transaction!.RollbackAsync(CancellationToken.None);
+                await db.Entry(superseded).ReloadAsync(cancellationToken);
+                throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "This take and profile already have an active master.");
+            }
             var winner = await db.MovieFinalMasters.AsNoTracking()
-                .FirstOrDefaultAsync(item => item.SourceTakeId == take.Id
-                    && item.TargetProfile == profile.Key
+                .FirstOrDefaultAsync(item => item.SourceTakeId == take.Id && item.TargetProfile == profile.Key
                     && item.SupersededByMasterId == null, cancellationToken);
             if (winner is not null) return ToDto(winner);
             throw;
@@ -253,25 +275,14 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
         return ToDto(master);
     }
 
-    internal static bool IsActiveMasterUniqueViolation(DbUpdateException exception)
+    private static bool IsActiveMasterUniqueViolation(DbUpdateException error)
     {
-        for (var current = exception.InnerException; current is not null; current = current.InnerException)
-        {
-            if (current is Npgsql.PostgresException postgres
-                && postgres.SqlState == "23505"
-                && postgres.ConstraintName is not null
-                && postgres.ConstraintName.StartsWith(ActiveMasterIndexPrefix, StringComparison.Ordinal))
-                return true;
+        var cause = error.GetBaseException();
+        if (cause is Npgsql.PostgresException postgres)
+            return postgres.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation && postgres.ConstraintName == ActiveMasterIndex;
 
-            if (string.Equals(current.GetType().FullName, "Microsoft.Data.Sqlite.SqliteException", StringComparison.Ordinal)
-                && current.Message.Contains("UNIQUE constraint failed", StringComparison.OrdinalIgnoreCase)
-                && current.Message.Contains("MovieFinalMasters", StringComparison.Ordinal)
-                && current.Message.Contains("SourceTakeId", StringComparison.Ordinal)
-                && current.Message.Contains("TargetProfile", StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
+        return cause.GetType().FullName == "Microsoft.Data.Sqlite.SqliteException"
+            && cause.Message.Contains("UNIQUE constraint failed: MovieFinalMasters.SourceTakeId, MovieFinalMasters.TargetProfile'", StringComparison.Ordinal);
     }
 
     private static string? GetBlockedReason(Asset? sourceAsset, SourceResolution? resolution)

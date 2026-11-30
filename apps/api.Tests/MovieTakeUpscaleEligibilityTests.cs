@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using Npgsql;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Data.Common;
@@ -13,6 +14,11 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieTakeUpscaleEligibilityTests
 {
+    private const string FutureIndexSql = """
+        CREATE UNIQUE INDEX IF NOT EXISTS "UX_MovieTakeUpscaleAudit_Active" ON "MovieTakeUpscaleAudits" ("MovieTakeId", "TargetMasterResolution")
+        WHERE "Status" IN ('PendingExecution', 'Completed')
+        """;
+
     [Fact]
     public void Candidate_take_is_not_eligible_even_when_ready()
     {
@@ -124,6 +130,7 @@ public sealed class MovieTakeUpscaleEligibilityTests
             await using (var seedDb = new TaslimDbContext(seedOptions))
             {
                 await seedDb.Database.EnsureCreatedAsync();
+                await seedDb.Database.ExecuteSqlRawAsync(FutureIndexSql);
                 var fixture = await SeedAsync(seedDb);
                 var take = await seedDb.MovieTakes.SingleAsync(item => item.MovieShotId == fixture.ShotId);
                 var shot = await seedDb.MovieShots.SingleAsync(item => item.Id == fixture.ShotId);
@@ -159,15 +166,93 @@ public sealed class MovieTakeUpscaleEligibilityTests
         }
     }
 
+    [DisposablePostgresFact]
+    public async Task Postgres_requests_converge_before_and_after_the_active_index_rollout()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!);
+        var schema = $"upscale_writers_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(settings.ConnectionString);
+        await admin.OpenAsync();
+        await using var command = admin.CreateCommand();
+        command.CommandText = $"CREATE SCHEMA \"{schema}\"";
+        await command.ExecuteNonQueryAsync();
+        try
+        {
+            settings.SearchPath = schema;
+            var options = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(settings.ConnectionString, provider => provider.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+                .Options;
+            await using var db = new TaslimDbContext(options);
+            await db.Database.MigrateAsync();
+            // The test owns only this disposable schema. Keep exercising both
+            // database shapes once the separately shipped index becomes present.
+            await db.Database.ExecuteSqlRawAsync("""DROP INDEX IF EXISTS "UX_MovieTakeUpscaleAudit_Active" """);
+            var (userId, _, shotId) = await SeedAsync(db);
+            var shot = await db.MovieShots.SingleAsync(item => item.Id == shotId);
+            var take = await db.MovieTakes.SingleAsync(item => item.MovieShotId == shotId);
+            shot.SelectedTakeId = take.Id;
+            take.Status = MovieTakeStatuses.Approved;
+            await db.SaveChangesAsync();
+
+            async Task VerifyTwoWritersAsync(string resolution)
+            {
+                var writers = new DbContextOptionsBuilder<TaslimDbContext>(options)
+                    .AddInterceptors(new ConcurrentTakeLockBarrier()).Options;
+                async Task<MovieTakeUpscaleEligibilityDto?> SubmitAsync()
+                {
+                    await using var writer = new TaslimDbContext(writers);
+                    var service = new MovieTakeUpscaleEligibilityService(writer, new WorkspaceAccessService(writer));
+                    return await service.RequestAsync(userId, take.Id,
+                        new MovieTakeUpscaleRequest { TargetMasterResolution = resolution }, CancellationToken.None);
+                }
+                var results = await Task.WhenAll(SubmitAsync(), SubmitAsync());
+                var stored = await db.MovieTakeUpscaleAudits.AsNoTracking().SingleAsync(item => item.TargetMasterResolution == resolution);
+                Assert.All(results, result => Assert.Equal(stored.Id, result!.AuditId));
+                Assert.Single(results, result => result!.Code == MovieTakeUpscaleEligibilityCodes.AlreadyRequested);
+            }
+
+            await VerifyTwoWritersAsync(MovieUpscaleResolutionCatalog.P2K);
+            await db.Database.ExecuteSqlRawAsync(FutureIndexSql);
+            await VerifyTwoWritersAsync(MovieUpscaleResolutionCatalog.P4K);
+            Assert.Equal(2, await db.MovieTakeUpscaleAudits.CountAsync());
+            Assert.Empty(await db.GenerationJobs.ToListAsync());
+            Assert.Empty(await db.GenerationProviderAttempts.ToListAsync());
+            Assert.Empty(await db.UsageTransactions.ToListAsync());
+            Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
+        }
+        finally
+        {
+            command.CommandText = $"DROP SCHEMA \"{schema}\" CASCADE";
+            await command.ExecuteNonQueryAsync();
+        }
+    }
+
+    private sealed class ConcurrentTakeLockBarrier : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource both = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int arrivals;
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FOR NO KEY UPDATE", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref arrivals) == 2) both.TrySetResult();
+                await both.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
+            }
+            return result;
+        }
+    }
+
     [Fact]
     public void Active_request_classifier_does_not_swallow_unrelated_unique_errors()
     {
         var activeConflict = new DbUpdateException(
             "active upscale request conflict",
-            new InvalidOperationException("SQLite Error 19: 'UNIQUE constraint failed: MovieTakeUpscaleAudits.MovieTakeId, MovieTakeUpscaleAudits.TargetMasterResolution'."));
+            new SqliteException("SQLite Error 19: 'UNIQUE constraint failed: MovieTakeUpscaleAudits.MovieTakeId, MovieTakeUpscaleAudits.TargetMasterResolution'.", 19, 2067));
         var unrelatedConflict = new DbUpdateException(
             "unrelated conflict",
-            new InvalidOperationException("SQLite Error 19: 'UNIQUE constraint failed: MovieTakeUpscaleAudits.Id'."));
+            new SqliteException("SQLite Error 19: 'UNIQUE constraint failed: MovieTakeUpscaleAudits.Id'.", 19, 2067));
 
         Assert.True(MovieTakeUpscaleEligibilityService.IsActiveRequestUniqueViolation(activeConflict));
         Assert.False(MovieTakeUpscaleEligibilityService.IsActiveRequestUniqueViolation(unrelatedConflict));
