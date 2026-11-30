@@ -63,13 +63,12 @@ public sealed class MovieClipRetryPostgresTests
             var usagesBefore = await UsageCountAsync(factory);
 
             factory.Gate.Register(key);
-            factory.CommitFailure.ArmForGenerationJobTransaction();
+            factory.CommitFailure.ArmForGenerationJobTransaction(key);
             var attempts = await Task.WhenAll(
                 CaptureAsync(client, path, requestA, key),
                 CaptureAsync(client, path, requestB, key));
 
-            Assert.True(factory.CommitFailure.FailureInjected,
-                "The pre-commit fault must hit the transaction that persists the generation job and reservation.");
+            var failedJob = Assert.IsType<FailedJob>(factory.CommitFailure.Failed);
             var acceptedPosition = Assert.Single(Enumerable.Range(0, attempts.Length),
                 index => attempts[index].Response?.StatusCode == HttpStatusCode.Accepted);
             var failedPosition = Assert.Single(Enumerable.Range(0, attempts.Length), index => index != acceptedPosition);
@@ -77,6 +76,8 @@ public sealed class MovieClipRetryPostgresTests
 
             var accepted = await ReadGenerationAsync(attempts[acceptedPosition].Response!);
             var failedPayload = acceptedPosition == 0 ? requestB : requestA;
+            Assert.Equal(failedPayload.title, failedJob.Title);
+            Assert.NotEqual(accepted.Job.Id, failedJob.Id);
             var afterRace = await SingleClipAsync(factory, movie.Project.Project.Id);
             Assert.Equal(clipsBefore + 1, await ClipCountAsync(factory, movie.Project.Project.Id));
             Assert.Equal(accepted.ClipId, afterRace.Id);
@@ -263,40 +264,53 @@ public sealed class MovieClipRetryPostgresTests
             DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
             CancellationToken cancellationToken = default)
         {
-            if (state.TryFail(transaction))
+            if (state.TryFail(transaction, eventData.Context))
                 throw new IOException(InjectedCommitFailure);
             return base.TransactionCommittingAsync(transaction, eventData, result, cancellationToken);
         }
     }
 
+    private sealed record FailedJob(Guid Id, string? Title);
+
+    [Flags]
+    private enum ObservedWrites { None = 0, Job = 1, Reservation = 2 }
+
     private sealed class GenerationJobCommitFailureState
     {
-        private readonly ConcurrentDictionary<DbTransaction, byte> jobTransactions = new(ReferenceEqualityComparer.Instance);
-        private int armed;
-        private int failureInjected;
+        private readonly ConcurrentDictionary<DbTransaction, ObservedWrites> writes = new(ReferenceEqualityComparer.Instance);
+        private string? armedKey;
+        private FailedJob? failed;
 
-        public bool FailureInjected => Volatile.Read(ref failureInjected) == 1;
+        public FailedJob? Failed => Volatile.Read(ref failed);
 
-        public void ArmForGenerationJobTransaction()
-        {
-            jobTransactions.Clear();
-            Interlocked.Exchange(ref failureInjected, 0);
-            Interlocked.Exchange(ref armed, 1);
-        }
+        public void ArmForGenerationJobTransaction(string key) => Volatile.Write(ref armedKey, key);
 
         public void Observe(DbCommand command)
         {
-            if (Volatile.Read(ref armed) == 0 || command.Transaction is not { } transaction) return;
-            if (command.CommandText.Contains("GenerationJobs", StringComparison.Ordinal)
-                || command.CommandText.Contains("UsageTransactions", StringComparison.Ordinal))
-                jobTransactions.TryAdd(transaction, 0);
+            if (Volatile.Read(ref armedKey) is null || command.Transaction is not { } transaction) return;
+            var observed = ObservedWrites.None;
+            if (command.CommandText.Contains("INSERT INTO \"GenerationJobs\" (", StringComparison.Ordinal))
+                observed |= ObservedWrites.Job;
+            if (command.CommandText.Contains("INSERT INTO \"UsageTransactions\" (", StringComparison.Ordinal))
+                observed |= ObservedWrites.Reservation;
+            if (observed != ObservedWrites.None)
+                writes.AddOrUpdate(transaction, observed, (_, previous) => previous | observed);
         }
 
-        public bool TryFail(DbTransaction transaction)
+        public bool TryFail(DbTransaction transaction, DbContext? db)
         {
-            if (Volatile.Read(ref armed) == 0 || !jobTransactions.TryRemove(transaction, out _)) return false;
-            if (Interlocked.CompareExchange(ref armed, 0, 1) != 1) return false;
-            Interlocked.Exchange(ref failureInjected, 1);
+            var key = Volatile.Read(ref armedKey);
+            if (key is null || db is null || !writes.TryRemove(transaction, out var observed)
+                || observed != (ObservedWrites.Job | ObservedWrites.Reservation)) return false;
+
+            // SaveChanges has returned before this commit callback. Match the saved job
+            // and its own reservation, so another operation or a read cannot consume the fault.
+            var job = db.ChangeTracker.Entries<GenerationJob>()
+                .SingleOrDefault(entry => entry.State == EntityState.Unchanged && entry.Entity.IdempotencyKey == key)?.Entity;
+            if (job is null || !db.ChangeTracker.Entries<UsageTransaction>().Any(entry => entry.State == EntityState.Unchanged
+                && entry.Entity.GenerationJobId == job.Id && entry.Entity.RequestId == $"generation:{job.Id:N}")) return false;
+            if (Interlocked.CompareExchange(ref failed, new FailedJob(job.Id, job.Title), null) is not null) return false;
+            Volatile.Write(ref armedKey, null);
             return true;
         }
     }
