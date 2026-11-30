@@ -1,6 +1,9 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Npgsql;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -152,7 +155,60 @@ public sealed class MovieFinalMasteringTests
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
-        await using var seedDb = CreateDb(connection);
+        var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        await VerifyActiveMasterRaceAsync(options);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Postgres_migrated_active_master_index_replays_real_conflicts_and_retains_superseded_history()
+    {
+        var connection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!);
+        var schema = $"mastering_race_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(connection.ConnectionString);
+        await admin.OpenAsync();
+        await using var command = admin.CreateCommand();
+        command.CommandText = $"CREATE SCHEMA \"{schema}\"";
+        await command.ExecuteNonQueryAsync();
+        try
+        {
+            connection.SearchPath = schema;
+            var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(connection.ConnectionString).Options;
+            await using var migration = new TaslimDbContext(options);
+            await migration.Database.MigrateAsync();
+            await migration.Database.MigrateAsync();
+            Assert.False(migration.Database.HasPendingModelChanges());
+            await VerifyActiveMasterRaceAsync(options);
+
+            const string indexMigration = "20261130081500_EnforceMovieFinalMasterActiveRequest";
+            var migrations = migration.Database.GetMigrations().ToArray();
+            var migrator = migration.GetService<IMigrator>();
+            var previous = migrations[Array.IndexOf(migrations, indexMigration) - 1];
+            await migrator.MigrateAsync(previous);
+            var historical = await migration.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId != null);
+            await migration.MovieFinalMasters.Where(item => item.Id == historical.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, (Guid?)null));
+
+            // Older databases can contain two active rows. Installation must fail
+            // without changing either row or advancing the migration history.
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(indexMigration));
+            Assert.Equal(PostgresErrorCodes.UniqueViolation, failure.SqlState);
+            Assert.DoesNotContain(indexMigration, await migration.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(2, await migration.MovieFinalMasters.CountAsync(item => item.SupersededByMasterId == null));
+            await migration.MovieFinalMasters.Where(item => item.Id == historical.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, historical.SupersededByMasterId));
+            await migrator.MigrateAsync(indexMigration);
+            Assert.Single(await migration.MovieFinalMasters.Where(item => item.SupersededByMasterId == null).ToListAsync());
+        }
+        finally
+        {
+            command.CommandText = $"DROP SCHEMA \"{schema}\" CASCADE";
+            await command.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task VerifyActiveMasterRaceAsync(DbContextOptions<TaslimDbContext> options)
+    {
+        await using var seedDb = new TaslimDbContext(options);
         var (userId, _, shotId, workspaceId) = await SeedAsync(seedDb);
         var sourceAssetId = Guid.NewGuid();
         seedDb.Assets.Add(new Asset
@@ -175,27 +231,32 @@ public sealed class MovieFinalMasteringTests
         await new MovieV2Service(seedDb, new WorkspaceAccessService(seedDb))
             .SelectTakeAsync(userId, take.Id, false, CancellationToken.None);
 
-        var interceptor = new CanonicalWinnerOnSaveInterceptor(connection);
-        await using var racedDb = CreateDb(connection, interceptor);
+        var interceptor = new CanonicalWinnerOnSaveInterceptor(options);
+        var racedOptions = new DbContextOptionsBuilder<TaslimDbContext>(options).AddInterceptors(interceptor).Options;
+        await using var racedDb = new TaslimDbContext(racedOptions);
 
         var result = await CreateService(racedDb).RequestAsync(userId, take.Id, new MovieFinalMasteringRequest(), CancellationToken.None);
 
         Assert.NotNull(result);
         Assert.Equal(interceptor.WinnerId, result!.Id);
         Assert.Single(await racedDb.MovieFinalMasters.AsNoTracking().Where(item => item.SourceTakeId == take.Id && item.SupersededByMasterId == null).ToListAsync());
+        var replacement = await CreateService(racedDb).RequestAsync(userId, take.Id,
+            new MovieFinalMasteringRequest { SupersedesMasterId = result.Id }, CancellationToken.None);
+        Assert.NotEqual(result.Id, replacement!.Id);
+        Assert.Equal(result.Id, replacement.SupersedesMasterId);
+        var history = await racedDb.MovieFinalMasters.AsNoTracking().Where(item => item.SourceTakeId == take.Id).ToListAsync();
+        Assert.Equal(2, history.Count);
+        Assert.Equal(replacement.Id, history.Single(item => item.Id == result.Id).SupersededByMasterId);
+        Assert.Equal(replacement.Id, history.Single(item => item.SupersededByMasterId == null).Id);
     }
 
     private static MovieFinalMasteringService CreateService(TaslimDbContext db) =>
         new(db, new MovieCollaborationAccess(db, new WorkspaceAccessService(db)));
 
-    private static TaslimDbContext CreateDb(SqliteConnection connection, SaveChangesInterceptor? interceptor = null)
-    {
-        var builder = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection);
-        if (interceptor is not null) builder.AddInterceptors(interceptor);
-        return new(builder.Options);
-    }
+    private static TaslimDbContext CreateDb(SqliteConnection connection) =>
+        new(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
 
-    private sealed class CanonicalWinnerOnSaveInterceptor(SqliteConnection connection) : SaveChangesInterceptor
+    private sealed class CanonicalWinnerOnSaveInterceptor(DbContextOptions<TaslimDbContext> options) : SaveChangesInterceptor
     {
         private int triggered;
         public Guid WinnerId { get; private set; }
@@ -209,7 +270,7 @@ public sealed class MovieFinalMasteringTests
             {
                 var pending = eventData.Context!.ChangeTracker.Entries<MovieFinalMaster>().Single().Entity;
                 WinnerId = Guid.NewGuid();
-                await using var winnerDb = CreateDb(connection);
+                await using var winnerDb = new TaslimDbContext(options);
                 winnerDb.MovieFinalMasters.Add(new MovieFinalMaster
                 {
                     Id = WinnerId,
@@ -233,9 +294,7 @@ public sealed class MovieFinalMasteringTests
                     UpdatedAt = pending.UpdatedAt,
                 });
                 await winnerDb.SaveChangesAsync(cancellationToken);
-                throw new DbUpdateException(
-                    "The active final-master request was inserted concurrently.",
-                    new SqliteException("UNIQUE constraint failed: MovieFinalMasters.SourceTakeId, MovieFinalMasters.TargetProfile", 19));
+                // Let the loser's actual INSERT reach the database and exercise its unique index.
             }
 
             return result;
