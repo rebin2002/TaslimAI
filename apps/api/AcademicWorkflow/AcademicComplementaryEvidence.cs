@@ -6,7 +6,7 @@ namespace Taslim.Api.AcademicWorkflow;
 /// they address a topic through different kinds of evidence. This cannot establish a shared finding.</summary>
 internal static partial class AcademicComplementaryEvidence
 {
-    private enum Approach { Theory, Interviews, Survey, Documents, CaseAccount, Practitioner, Participants, Interpretation }
+    private enum Approach { Theory, Interviews, Survey, Documents, CaseAccount, Practitioner, Participants, Stakeholders, WorkingPractice, Interpretation }
     private sealed record Contribution(AcademicSourceRecord Source, Approach Approach, string? Setting);
 
     internal static (string Paragraph, IReadOnlyList<string> SourceIds)? Discussion(AcademicWorkflowSnapshot snapshot)
@@ -44,10 +44,22 @@ internal static partial class AcademicComplementaryEvidence
                 "zh" => "这些材料从不同角度回应研究问题。将其并列，仍不足以断定研究对象或情境相同，也无法据此判定结果得到重复验证。",
                 _ => "Read together, these contributions illuminate different aspects of the question. Their juxtaposition cannot establish that the works address the same population or setting, or that either replicates the other’s findings.",
             };
+            if ((first.Approach == Approach.WorkingPractice && IsPerspective(second.Approach)) ||
+                (second.Approach == Approach.WorkingPractice && IsPerspective(first.Approach)))
+                boundary = locale switch
+                {
+                    "ar" => "ينطلق أحد الوصفين من منظور أصحاب الشأن ويسجل الآخر ما تفعله وحدة تنظيمية. ولربط المنظور بالممارسة، يلزم تتبع الحالة نفسها وتحديد موضع تأثير ذلك المنظور في ما اتُّخذ من خطوات.",
+                    "ckb" or "ku" => "یەک باس دیدگایەک دەخاتە ڕوو و ئەوی تر کردارەکانی یەکەیەکی ڕێکخراوەیی. بۆ پەیوەستکردنی ئەم دووانە، پێویستە هەمان ڕووداو بەدوادا بچرێت و دیاری بکرێت ئەو دیدگایە چۆن لە کرداردا ڕەنگی داوەتەوە.",
+                    "zh" => "一项材料提供相关人员的看法，另一项描述组织单元的做法。要确定两者之间的关系，需要跟踪同一事件，查明该看法是否以及如何影响了行动。",
+                    _ => "One account gives a perspective on the issue, while the other describes what an organizational unit does. Connecting the two would require tracing the same episode to establish whether and how that perspective informed the action.",
+                };
             return ($"{Describe(first, locale)} {Describe(second, locale)} {boundary}", [first.Source.SourceId, second.Source.SourceId]);
         }
         return null;
     }
+
+    private static bool IsPerspective(Approach approach) =>
+        approach is Approach.Practitioner or Approach.Participants or Approach.Stakeholders;
 
     private static Approach? Identify(string passage)
     {
@@ -59,6 +71,8 @@ internal static partial class AcademicComplementaryEvidence
         if (CaseAccount().IsMatch(passage)) return Approach.CaseAccount;
         if (Practitioner().IsMatch(passage)) return Approach.Practitioner;
         if (Participants().IsMatch(passage)) return Approach.Participants;
+        if (StakeholderAttribution().IsMatch(passage)) return Approach.Stakeholders;
+        if (OrganizationalPractice().IsMatch(passage)) return Approach.WorkingPractice;
         if (AuthorsInterpretation().IsMatch(passage)) return Approach.Interpretation;
         return null;
     }
@@ -73,10 +87,12 @@ internal static partial class AcademicComplementaryEvidence
             Approach.Theory => ("{0} presents an untested model that supplies a relationship to investigate.", "يطرح عمل {0} نموذجاً لم يختبر بعد ويحدد علاقة قابلة للبحث.", "لە کاری {0} مۆدێلێکی تاقینەکراوە پەیوەندییەک پێشنیار دەکات بۆ پشکنین.", "{0} 提出尚未检验的模型，可据此确定待研究的关系。"),
             Approach.Interviews => ("{0} reports interviews, which can show how the people asked make sense of their experiences.", "يذكر عمل {0} إجراء مقابلات يمكن أن تبيّن كيف يفسر المشاركون تجاربهم.", "کاری {0} باس لە چاوپێکەوتن دەکات کە دەکرێت تێگەیشتنی بەشداربووان لە ئەزموونیان ڕوون بکاتەوە.", "{0} 报告了访谈，可用于了解受访者如何解释自身经历。"),
             Approach.Survey => ("{0} uses a survey, which can compare responses to the questions included in the instrument.", "يورد عمل {0} استخدام استبيان يتيح مقارنة الإجابات عن الأسئلة الواردة فيه.", "کاری {0} ڕاپرسی بەکاردێنێت کە دەکرێت وەڵامی پرسیارەکانی بەراورد بکرێت.", "{0} 使用调查问卷，可比较受访者对所设问题的回答。"),
-            Approach.Documents => ("{0} analyses documents, allowing the review to examine what was formally recorded.", "يحلل عمل {0} وثائق تتيح للمراجعة فحص ما دوّن رسمياً.", "کاری {0} بەڵگەنامە شیدەکاتەوە و دەرفەتی پشکنینی تۆمارکراوەکان دەدات.", "{0} 分析了文件，可据此考察留存的记录。"),
+            Approach.Documents => ("{0} analyses documents, allowing the review to examine what was recorded in those materials.", "يحلل عمل {0} وثائق تتيح للمراجعة فحص ما دوّن رسمياً.", "کاری {0} بەڵگەنامە شیدەکاتەوە و دەرفەتی پشکنینی تۆمارکراوەکان دەدات.", "{0} 分析了文件，可据此考察留存的记录。"),
             Approach.CaseAccount => ("{0} describes a particular case, offering a sequence or practice to examine in context.", "يصف عمل {0} حالة بعينها ويتيح دراسة ممارساتها في سياقها.", "کاری {0} کەیسێکی دیاریکراو باس دەکات کە دەکرێت کردارەکانی لە چوارچێوەکەیدا بپشکنرێن.", "{0} 描述了具体个案，可用于考察情境中的做法。"),
             Approach.Practitioner => ("{0} attributes an account to practitioners, providing a professional perspective on the question.", "ينسب عمل {0} وصفاً إلى الممارسين فيقدّم منظوراً مهنياً للسؤال.", "کاری {0} باسەکە دەگەڕێنێتەوە بۆ پسپۆڕان و دیدگایەکی پیشەیی خستووەتە ڕوو.", "{0} 将相关陈述归于从业者，为研究问题提供了专业人员的视角。"),
             Approach.Participants => ("{0} attributes an account to study participants, giving access to what they reported.", "ينسب عمل {0} وصفاً إلى المشاركين ممّا يتيح دراسة ما أفادوا به.", "کاری {0} باسەکە دەگەڕێنێتەوە بۆ بەشداربووان و ئەوەی گێڕاویانەتەوە دەخاتە ڕوو.", "{0} 明确引述研究参与者的陈述，可用于考察他们报告的经历。"),
+            Approach.Stakeholders => ("{0} explicitly attributes a perspective to the group named in the passage, identifying whose view the review can discuss.", "ينسب عمل {0} وجهة النظر صراحة إلى أصحاب الشأن الذين يذكرهم، موضحاً من ينقل عنهم.", "کاری {0} بۆچوونەکە بە ڕوونی دەگەڕێنێتەوە بۆ لایەنە باسکراوەکان و دیاری دەکات دیدگاکە هی کێیە.", "{0} 明确指出相关看法来自哪些利益相关者，可据此讨论其视角。"),
+            Approach.WorkingPractice => ("{0} describes a working practice performed by an organizational unit, identifying an activity that could be traced in a case study.", "يصف عمل {0} ممارسة تقوم بها وحدة تنظيمية ويحدّد نشاطاً يمكن تتبّعه في دراسة الحالة.", "کاری {0} کردارێکی یەکەیەکی ڕێکخراوەیی باس دەکات و چالاکییەک دیاری دەکات بۆ بەدواداچوون لە توێژینەوەی کەیسدا.", "{0} 描述了某个组织单元开展的具体活动，可在个案研究中追踪该做法。"),
             _ => ("{0} offers an author interpretation that can guide questions about how the reported evidence was explained.", "يعرض عمل {0} تفسيراً يتيح مساءلة طريقة شرح الأدلة الواردة.", "کاری {0} لێکدانەوەی نووسەران دەخاتە ڕوو کە دەکرێت شێوازی ڕوونکردنەوەی بەڵگەکان بپشکنرێت.", "{0} 提出了作者本人的解释，可据此追问证据是如何得到解释的。"),
         };
         var body = string.Format(locale switch { "ar" => text.Item2, "ku" or "ckb" => text.Item3, "zh" => text.Item4, _ => text.Item1 }, author);
@@ -87,7 +103,7 @@ internal static partial class AcademicComplementaryEvidence
 
     // Exclude third-party references, recommendations and negation; method words in isolation
     // cannot establish that the authors actually collected those data.
-    [GeneratedRegex(@"\b(?:not|no|without|never|may|might|could|should|would|will|recommend\w*|propos\w*|prior|previous|future|other studies|another study|earlier research)\b|لم\s|يمكن|پێشنیار|未采用|拟开展", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\b(?:not|no|without|never|if|whether|can|may|might|could|should|would|will|planned|intend|recommend\w*|propos\w*|prior|previous|future|other studies|another study|earlier research)\b|لم\s|يمكن|پێشنیار|未采用|拟开展", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UncertainOrOtherStudy();
 
     [GeneratedRegex(@"\b(?:(?:we|the authors|the researchers|this study|the study)\s+(?:interviewed|(?:used|conducted|undertook)\s+(?:(?:individual|qualitative|semi[- ]structured|in[- ]depth|structured|group|telephone|online|\d+)\s+){0,3}interviews?)|interviews? (?:were|was) conducted|responded to a (?:semi[- ]structured )?interview (?:guide|script))\b|أجرينا مقابلات|چاوپێکەوتنمان کرد|我们(?:访谈了|进行了访谈)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -110,6 +126,12 @@ internal static partial class AcademicComplementaryEvidence
 
     [GeneratedRegex(@"\b(?:we (?:argue|interpret|conclude)|the authors (?:argue|interpret|conclude))\b|نستنتج|بۆچوونی ئێمە|我们(?:认为|解释为)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AuthorsInterpretation();
+
+    [GeneratedRegex(@"(?:^|[.;]\s+)(?:according to (?:the |these |those |interviewed |surveyed )?(?:stakeholders|respondents|participants|interviewees|practitioners)\s*,|وفقاً لآراء المشاركين|بەپێی بۆچوونی بەشداربووان|据(?:利益相关者|受访者)所述)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex StakeholderAttribution();
+
+    [GeneratedRegex(@"\b(?:teams|departments|committees|operating units) (?:conduct|perform|coordinate|operate|carry out|maintain) [\p{L}]+|تقوم (?:فرق|لجان) العمل ب|تیمەکان ئەنجام دەدەن|(?:团队|委员会)开展", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex OrganizationalPractice();
 
     [GeneratedRegex(@"\b(?i:conducted in|based in|recruited in|respondents in|participants from|participants in|countries in) (?<place>[A-Z][a-z]+(?: (?:of )?[A-Z][a-z]+){0,2})(?=[.,;:]|\s+(?:who|where|and|were|was|to|for|about)\b)", RegexOptions.CultureInvariant)]
     private static partial Regex StudyLocation();

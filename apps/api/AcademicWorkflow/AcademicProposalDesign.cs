@@ -42,10 +42,10 @@ internal static class AcademicProposalDesign
         }
 
         var design = new List<string>();
-        if (!string.IsNullOrWhiteSpace(planned)) design.Add(string.Format(copy.StudentDesign, planned.Trim()));
+        if (!string.IsNullOrWhiteSpace(planned)) design.Add(planned);
         if (!string.IsNullOrWhiteSpace(plan.PopulationOrContext) &&
             !string.Equals(plan.PopulationOrContext.Trim(), planned?.Trim(), StringComparison.Ordinal))
-            design.Add(string.Format(copy.Scope, plan.PopulationOrContext.Trim()));
+            design.Add(string.Format(AcademicReportLanguage.For(locale).Population, plan.PopulationOrContext));
         design.AddRange(approaches.Select(a => a.Selection));
 
         var collection = approaches.Select(a => a.Collection).ToList();
@@ -149,24 +149,20 @@ internal static class AcademicProposalDesign
     };
 
     private sealed record DesignText(string Selection, string Collection, string Analysis, string Limit, string Contribution);
-    private sealed record GeneralText(string StudentDesign, string Scope, string QuestionTrace, string PrimaryEthics, string SourceEthics);
+    private sealed record GeneralText(string QuestionTrace, string PrimaryEthics, string SourceEthics);
 
     private static GeneralText General(string locale) => locale switch
     {
-        "ar" => new("تنص الخطة على اعتماد الإجراءات الآتية «{0}».", "تصف الخطة مجتمع الدراسة أو سياقها بعبارة «{0}». وسيوضح سجل الاختيار صلة كل حالة أو مصدر بهذا النطاق.",
-            "ستخصص خانة لكل سؤال فرعي في سجل التحليل، تبيّن ما يدعم كل تفسير وما يضعفه وأين تبقى الإجابة غير محسومة.",
+        "ar" => new("ستخصص خانة لكل سؤال فرعي في سجل التحليل، تبيّن ما يدعم كل تفسير وما يضعفه وأين تبقى الإجابة غير محسومة.",
             "قبل التجنيد أو الاطلاع على سجلات مقيدة، ينبغي تحديد الموافقات الأخلاقية والمؤسسية المنطبقة. إذا شارك أفراد، فستكون المشاركة طوعية، وسيُشرح لهم استخدام بياناتهم وحدود الانسحاب. وستُفصل بيانات الهوية عن مواد التحليل ويُقيّد الوصول إليها. وعند الاقتباس ستُراجع تفاصيل الدور والموقع التي قد تكشف هوية شخص حتى بعد حذف اسمه.",
             "ستُوثق نسبة كل مادة وشروط الوصول إليها وإعادة استخدامها. وقبل تحليل سجلات غير علنية ستُحدَّد الأذونات اللازمة، وتُحذف المعرّفات الشخصية من ملاحظات العمل ما لم يقتضها السؤال. وسيقتصر النشر على المواد المسموح بعرضها."),
-        "ckb" => new("ئەو ڕێکارانەی لە پلانەکەدا دیاری کراون بریتین لە «{0}».", "لە پلانەکەدا کۆمەڵگە یان چوارچێوەی توێژینەوەکە بە وشەکانی «{0}» دیاری کراوە. لە تۆماری هەڵبژاردندا پەیوەندیی هەر کەیس یان سەرچاوەیەک بەو چوارچێوەیە ڕوون دەکرێتەوە.",
-            "لە تۆماری شیکاریدا بۆ هەر پرسیارێکی لاوەکی دیاری دەکرێت چ ماددەیەک پشتگیریی لێکدانەوەکە دەکات، چی لاوازی دەکات و چی هێشتا بێ وەڵامە.",
+        "ckb" => new("لە تۆماری شیکاریدا بۆ هەر پرسیارێکی لاوەکی دیاری دەکرێت چ ماددەیەک پشتگیریی لێکدانەوەکە دەکات، چی لاوازی دەکات و چی هێشتا بێ وەڵامە.",
             "پێش بانگهێشتی بەشداربووان یان دەستگەیشتن بە تۆماری سنووردار، مۆڵەتە ڕەوشتی و دامەزراوەییە پەیوەندیدارەکان دیاری دەکرێن. ئەگەر کەسانێک بەشدار بن، بە ئازادی ڕەزامەندی دەدەن و دەزانن داتاکانیان چۆن بەکاردێت و تا کەی دەتوانن بکشێنەوە. ناسنامەکان جیا لە ماددەی شیکاری هەڵدەگیرێن. پێش بڵاوکردنەوەی وتەیەک، وردەکاریی ڕۆڵ و شوێنیش دەپشکنرێت بۆ ئەوەی خاوەنەکەی نەناسرێتەوە.",
             "سەرچاوەی هەر ماددەیەک و مەرجەکانی دەستگەیشتن و بەکارهێنانەوەی تۆمار دەکرێن. پێش شیکردنەوەی تۆماری نائاشکرا مۆڵەتی پێویست دیاری دەکرێت. زانیاریی ناسێنەری کەسی لە تێبینییەکان دادەماڵرێت مەگەر بۆ پرسیارەکە پێویست بێت. تەنها ئەو ماددانە بڵاو دەکرێنەوە کە مۆڵەتیان هەیە."),
-        "zh" => new("计划中拟采用的具体步骤为“{0}”。", "计划界定的研究对象或情境为“{0}”。选取记录将说明每个案例或来源为何属于这一范围。",
-            "分析记录将按子问题逐项列出支持某一解释的材料、对该解释构成挑战的材料，以及尚缺依据的问题。",
+        "zh" => new("分析记录将按子问题逐项列出支持某一解释的材料、对该解释构成挑战的材料，以及尚缺依据的问题。",
             "招募参与者或查阅受限制的记录前，将确认适用的伦理审查与机构许可。若有人参与，将说明资料用途及可撤回的条件，由其自愿同意。身份信息将与分析材料分开保存并限制访问。引用发言前还将检查职务和地点等细节是否可能暴露身份。",
             "将记录每份材料的出处、获取条件和再利用许可。查阅非公开记录前将确认权限；除非研究问题确有需要，工作笔记将删去个人标识。发表时只使用许可范围内的材料。"),
-        _ => new("The plan specifies “{0}”.", "The plan defines the study population or context as “{0}”. A selection log would explain how each case or source fits that scope.",
-            "For each sub-question, the analysis record would distinguish the material supporting an interpretation, any evidence that challenges it, and what remains unresolved.",
+        _ => new("For each sub-question, the analysis record would distinguish the material supporting an interpretation, any evidence that challenges it, and what remains unresolved.",
             "Before recruitment or access to restricted records, the researcher would establish which ethics review and institutional permissions apply. If people take part, they would decide voluntarily after learning how their material will be used and when they can withdraw it. Identifiers would be stored separately with restricted access. Quotations would be checked for combinations of role and location that could identify a speaker.",
             "The researcher would record the origin, access conditions and reuse permissions of each source. Before using non-public records, the researcher would establish permission and remove personal identifiers from working notes unless the research question requires them. Publication would be limited to material cleared for disclosure."),
     };

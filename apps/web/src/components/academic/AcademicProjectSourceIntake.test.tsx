@@ -129,6 +129,24 @@ describe("saved project source intake", () => {
     expect(add).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("can refresh a legacy byline by matching DOI, with a previously reviewed PDF: %s", async hasPdf => {
+    const saved = { ...record, accessLevel: hasPdf ? "FullText" : "Abstract",
+      reviewedPdf: hasPdf ? { fileName: "reviewed.pdf", pageNumber: 4, passage: "A reviewed passage." } : null };
+    const updated = { ...withSource, sources: [{ ...saved, hasAuthorByline: true }] };
+    const add = vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(updated);
+    await render({ ...current, sourceCount: 1, sources: [saved] });
+    const card = await lookup({ ...article, doi: article.doi!.toUpperCase(), hasAuthorByline: true });
+    expect(findButton("Update source").disabled).toBe(false);
+    expect(card.textContent).toContain("publisher lists the author names");
+    await click("Update source");
+    expect(add).toHaveBeenCalledWith("p1", article.doi!.toUpperCase(), article.sourceId, 8, article.confirmationToken);
+    await render(updated);
+    expect(findButton("Source updated").disabled).toBe(true);
+    await lookup({ ...article, hasAuthorByline: true });
+    expect(findButton("Already in project").disabled).toBe(true);
+    expect(add).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["isRetracted", "needsEditorialReview"] as const)("updates a newly discovered %s warning and keeps a previously saved warning", async flag => {
     const warned = { ...withSource, sources: [{ ...record, [flag]: true }] };
     const add = vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(warned);
@@ -179,8 +197,11 @@ describe("saved project source intake", () => {
     await act(async () => { pages.value = "2"; pages.dispatchEvent(new Event("change", { bubbles: true })); });
     expect(input("Passage to cite").value).toBe("");
     await enter(input("Passage to cite"), "relevant evidence");
+    await enter(input("Authors"), "Fernández Montero, Ana\nSmith, Alex; Kurdistan Medicines Control Authority؛ Lee, Lin");
+    expect(host.textContent).toContain("For a compound surname");
     await click("Add PDF to project");
     expect(add).toHaveBeenCalledWith("p1", expect.objectContaining({ fileId: "f", title: "Research", pageNumber: 2,
+      authors: ["Fernández Montero, Ana", "Smith, Alex", "Kurdistan Medicines Control Authority", "Lee, Lin"],
       passage: "relevant evidence", expectedRevision: 8 }));
   });
 

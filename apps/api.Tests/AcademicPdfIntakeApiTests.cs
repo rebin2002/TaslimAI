@@ -74,7 +74,11 @@ public partial class AcademicProjectsApiTests
         Assert.Null(stored.ProjectId);
         Assert.Null(stored.ConversationId);
 
-        object Selection(long expectedRevision, int pageNumber) => new { fileId, expectedRevision, pageNumber, passage, title = "Test research source" };
+        object Selection(long expectedRevision, int pageNumber) => new
+        {
+            fileId, expectedRevision, pageNumber, passage, title = "Test research source",
+            authors = new[] { "Fernández Montero, María Cristina", "de Munnik, Hannie", "Sondej, Agnieszka", "Pérez Domínguez, Ana" },
+        };
         using var otherProject = await PostJsonAsync(client, secondPath + "/pdf", Selection(second.Revision, 2));
         Assert.Equal(HttpStatusCode.NotFound, otherProject.StatusCode);
         using var incorrectPage = await PostJsonAsync(client, firstPath + "/pdf", Selection(revision, 1));
@@ -82,6 +86,9 @@ public partial class AcademicProjectsApiTests
         using var attached = await PostJsonAsync(client, firstPath + "/pdf", Selection(revision, 2));
         Assert.True(attached.IsSuccessStatusCode, await attached.Content.ReadAsStringAsync());
         var source = Assert.Single((await store.LoadAsync(first.ProjectId, default))!.Sources);
+        Assert.Equal("Fernández Montero", source.AuthorByline![0].Family);
+        Assert.Equal("María Cristina Fernández Montero", source.Authors[0]);
+        Assert.Equal("Pérez Domínguez", source.AuthorByline[^1].Family);
         Assert.Null(source.AbstractText);
         Assert.Equal(passage, source.ReviewedPdf!.Passage);
         Assert.Equal(2, source.ReviewedPdf.PageNumber);

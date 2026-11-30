@@ -19,7 +19,15 @@ function normalize(text: string) {
 }
 
 async function documentText(path: string, format: "docx" | "pdf") {
-  if (format === "pdf") return (await run("pdftotext", ["-raw", path, "-"])).stdout;
+  if (format === "pdf") {
+    const { stdout } = await run("pdftotext", ["-raw", path, "-"]);
+    return stdout.split("\f").map((page, index) => {
+      const lines = page.trimEnd().split("\n");
+      // A page footer may fall between two lines of the same paragraph.
+      if (lines.at(-1)?.trim() === String(index + 1)) lines.pop();
+      return lines.join("\n");
+    }).join("\n");
+  }
   const script = [
     "import sys, zipfile, xml.etree.ElementTree as ET",
     "with zipfile.ZipFile(sys.argv[1]) as archive:",
@@ -380,9 +388,11 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   const card = (name: string) => page.getByRole("article", { name, exact: true });
   await lookup(title, title, doi);
   const original = await lookup(doi, title, doi);
+  if (liveCatalogs) expect(original.hasAuthorByline, "Registered publisher byline for the exact DOI").toBe(true);
   const existing = firstReview.sources?.find(source => source.sourceId === original.sourceId ||
     source.doi?.toLowerCase() === doi.toLowerCase());
-  if (existing && (existing.abstract || existing.reviewedPdf || original.accessLevel !== "Abstract")) {
+  if (existing && (!original.hasAuthorByline || existing.hasAuthorByline) &&
+      (existing.abstract || existing.reviewedPdf || original.accessLevel !== "Abstract")) {
     await expect(card(original.title).getByRole("button", { name: "Already in project", exact: true })).toBeDisabled();
   } else {
     const added = post("/sources/catalog");
@@ -425,9 +435,23 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   await button("Find by title or DOI").click();
   const repeated = await lookup(managementDoi, managementTitle, managementDoi);
   expect(repeated.sourceId).toBe(target.sourceId);
+  let savedRevision = afterAdd.project.revision;
+  if (repeated.hasAuthorByline && !savedTarget(afterAdd)?.[0]?.hasAuthorByline) {
+    const pendingUpdate = post("/sources/catalog");
+    await targetCard.getByRole("button", { name: "Update source", exact: true }).click();
+    const updatedResponse = await pendingUpdate;
+    expect(updatedResponse.status()).toBe(200);
+    const updated = await updatedResponse.json() as AcademicProjectDto;
+    expect(updated.sourceCount).toBe(afterAdd.sourceCount);
+    expect(savedTarget(updated)?.[0]?.hasAuthorByline).toBe(true);
+    savedRevision = updated.project.revision;
+    await reopen();
+    await button("Find by title or DOI").click();
+    await lookup(managementDoi, managementTitle, managementDoi);
+  }
   await expect(targetCard.getByRole("button", { name: "Already in project", exact: true })).toBeDisabled();
   const reloaded = await apiJson<AcademicProjectDto>(page.request, "GET", projectPath);
-  expect(reloaded.project.revision).toBe(afterAdd.project.revision);
+  expect(reloaded.project.revision).toBe(savedRevision);
   expect(savedTarget(reloaded)?.map(source => source.sourceId)).toEqual([target.sourceId]);
   await writeFile(testInfo.outputPath("catalog-add-receipt.json"), JSON.stringify({
     catalog: liveCatalogs ? "live" : "fixture", title: target.title, doi: target.doi, projectId: id,

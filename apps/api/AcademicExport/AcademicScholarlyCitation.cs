@@ -5,6 +5,7 @@ using Taslim.Api.AcademicEvidence.Domain;
 using Taslim.Api.AcademicEvidence.Normalization;
 using Taslim.Api.AcademicWorkflow;
 using Taslim.Api.Domain;
+using AcademicByline = Taslim.Api.AcademicSources.AcademicByline;
 
 namespace Taslim.Api.AcademicExport;
 
@@ -29,20 +30,24 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
     public string[]? AuthorFamilies { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LeadInitials { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool NeedsAuthorReview { get; init; }
 
     public static AcademicScholarlyCitation FromSource(AcademicSourceRecord source, AcademicCitationStyle style)
     {
         // Keep catalogue names intact when their components cannot be determined. No invented
         // author, date, page number, journal, or edition may enter the reference.
-        var names = source.Authors.Where(name => !string.IsNullOrWhiteSpace(name)).ToList();
+        var names = source.AuthorByline is { Count: > 0 } byline
+            ? byline.Where(name => !string.IsNullOrWhiteSpace(name.Display)).ToList()
+            : source.Authors.Where(name => !string.IsNullOrWhiteSpace(name)).Select(ReadLegacyName).ToList();
         var displayAuthors = new List<string>();
         var length = 0;
         var limit = style == AcademicCitationStyle.Vancouver ? 6 : 20;
         foreach (var raw in names)
         {
-            if (displayAuthors.Count == limit || length + raw.Length > 2_000) break;
+            if (displayAuthors.Count == limit || length + raw.Display.Length > 2_000) break;
             displayAuthors.Add(FormatName(raw, style));
-            length += raw.Length + 2;
+            length += raw.Display.Length + 2;
         }
         if (style == AcademicCitationStyle.Apa7 && names.Count > 20 && displayAuthors.Count == 20)
         {
@@ -73,7 +78,7 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
                     (string.IsNullOrWhiteSpace(source.PageRange) ? "" : ":" + source.PageRange))),
             _ => Join(" ", End(authors), $"({year}).", End(title), End(serial)),
         };
-        var families = names.Select(FamilyName).ToArray();
+        var families = names.Select(name => name.Family ?? name.Display).ToArray();
         var inText = families.Length switch
         {
             0 => isBook ? title : $"“{title}”",
@@ -95,12 +100,14 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
             source.AccessLevel == AcademicAccessLevel.Abstract ? source.AccessNote : null)
         {
             ReviewedPdfPage = source.ReviewedPdf?.PageNumber, Style = style, InTextAuthor = inText,
+            NeedsAuthorReview = style == AcademicCitationStyle.Apa7 && source.AuthorByline is not { Count: > 0 }
+                && names.Any(author => author.Family is null && !IsGroup(author.Display)
+                    && author.Display.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 3),
             AuthorFamilies = style == AcademicCitationStyle.Apa7 && families.Length > 0 ? families.Take(21).ToArray() : null,
-            LeadInitials = style == AcademicCitationStyle.Apa7 && names.Count > 0 && !IsGroup(names[0]) &&
-                AuthorNameNormalizer.Parse(names[0], AuthorRole.Author)?.GivenNames is { } given
-                ? string.Join(" ", given.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(part => StringInfo.GetNextTextElement(part) + ".")) : null,
+            LeadInitials = style == AcademicCitationStyle.Apa7 && names.FirstOrDefault()?.Given is { Length: > 0 } given
+                ? Initials(given) : null,
             AuthorIdentity = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                System.Text.Encoding.UTF8.GetBytes(names.Count == 0 ? title : string.Join("\u001f", names)))),
+                System.Text.Encoding.UTF8.GetBytes(names.Count == 0 ? title : string.Join("\u001f", names.Select(name => name.Display))))),
             ItalicTitleAndVolume = style != AcademicCitationStyle.Apa7 ? null : isBook ? title :
                 string.IsNullOrEmpty(publication) ? source.Volume : Join(", ", publication, source.Volume),
             ReferenceYearOffset = dateIndex < 0 ? null : dateIndex + (style == AcademicCitationStyle.Chicago ? 0 : 1),
@@ -110,29 +117,34 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
     private static bool IsGroup(string raw) => raw.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries)
         .Any(word => word.ToLowerInvariant() is "university" or "organisation" or "organization" or "authority" or "ministry" or "agency" or "association" or "committee" or "bank" or "institute" or "consortium");
 
-    private static string FamilyName(string raw)
+    private static AcademicByline ReadLegacyName(string raw)
     {
-        if (IsGroup(raw)) return raw.Trim();
-        var author = AuthorNameNormalizer.Parse(raw, AuthorRole.Author);
-        if (author?.GivenNames is null) return raw.Trim();
-        var comma = raw.IndexOf(',');
-        if (comma > 0) return raw[..comma].Trim();
-        // FamilyName is folded for comparisons; restore the catalogue's spelling from its display name.
-        var words = author.FamilyName.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-        return string.Join(' ', author.DisplayName.Split(' ', StringSplitOptions.RemoveEmptyEntries).TakeLast(words));
+        var text = raw.Trim();
+        if (IsGroup(text)) return new(text);
+        var explicitName = AcademicByline.FromEnteredName(text);
+        if (explicitName.Family is not null || text.Contains(',')) return explicitName;
+        var parsed = AuthorNameNormalizer.Parse(text, AuthorRole.Author);
+        if (parsed?.GivenNames is not { Length: > 0 } givenNames) return new(text);
+        var given = givenNames.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var words = parsed.DisplayName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // In a three-or-more-token byline, a second unabbreviated name might be a family name.
+        // Retain the written name intact unless the given span is unambiguous (initials or one name).
+        if (words.Length > 2 && given.Skip(1).Any(word => word.TrimEnd('.').Length > 1)) return new(text);
+        var family = string.Join(' ', words.Skip(given.Length));
+        return family.Length == 0 ? new(text) : new(text, family, givenNames);
     }
 
-    private static string FormatName(string raw, AcademicCitationStyle style)
+    private static string Initials(string given) => string.Join(" ",
+        given.Split([' ', '.'], StringSplitOptions.RemoveEmptyEntries).Select(word => string.Join("-",
+            word.Split('-', StringSplitOptions.RemoveEmptyEntries).Select(part => StringInfo.GetNextTextElement(part) + "."))));
+
+    private static string FormatName(AcademicByline author, AcademicCitationStyle style)
     {
-        if (IsGroup(raw) || style is AcademicCitationStyle.Chicago or AcademicCitationStyle.Mla9) return raw.Trim();
-        var author = AuthorNameNormalizer.Parse(raw, AuthorRole.Author);
-        if (author?.GivenNames is null) return raw.Trim();
-        var family = FamilyName(raw);
-        var initials = author.GivenNames.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Select(part => StringInfo.GetNextTextElement(part)).ToArray();
-        if (style == AcademicCitationStyle.Vancouver) return family + " " + string.Concat(initials);
-        var punctuated = string.Join(" ", initials.Select(initial => initial + "."));
-        return style == AcademicCitationStyle.Ieee ? punctuated + " " + family : family + ", " + punctuated;
+        if (author.Family is null || style is AcademicCitationStyle.Chicago or AcademicCitationStyle.Mla9) return author.Display;
+        if (string.IsNullOrWhiteSpace(author.Given)) return author.Family;
+        var initials = Initials(author.Given);
+        if (style == AcademicCitationStyle.Vancouver) return author.Family + " " + string.Concat(initials.Where(char.IsLetter));
+        return style == AcademicCitationStyle.Ieee ? initials + " " + author.Family : author.Family + ", " + initials;
     }
 
     private static string Join(string separator, params string?[] parts) =>
@@ -159,6 +171,14 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
         "ku" => $"پارچە دەقە هەڵبژێردراوەکە لە لاپەڕەی {page}ی PDFە بارکراوەکە پشکنرا.",
         "zh" => $"所选摘录已在上传的 PDF 第 {page} 页核对。",
         _ => $"Selected passage verified in the uploaded PDF, p. {page}.",
+    };
+
+    public static string AuthorReviewNote(string language) => language switch
+    {
+        "ar" => "أُبقيت الأسماء ذات أسماء العائلة غير المؤكدة كما وردت. تحقّق من قائمة المؤلفين في المنشور لاستكمال مرجع APA.",
+        "ku" => "ناوەکان بەو شێوەیەی تۆمار کراون پارێزراون. بۆ تەواوکردنی سەرچاوەی APA، ناوی خێزانی لە بڵاوکراوەکە بپشکنە.",
+        "zh" => "无法确定姓氏的作者保留原署名。请对照出版物核实姓氏，以完善 APA 引用。",
+        _ => "Some family names could not be confirmed. Check the recorded byline against the publication to complete the APA reference.",
     };
 
     public static string AbstractNote(string language) => language switch

@@ -39,7 +39,8 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
             var response = await gateway.GetJsonAsync(endpoint, cancellationToken, NotFound, allowance);
             if (response.StatusCode == 404 || !response.IsSuccess)
                 return new AcademicDoiValidationResult { ResolvedDoi = normalized, IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.NotFound };
-            if (!response.Root.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+            if (!response.Root.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object ||
+                AcademicSourceIdentity.NormalizeDoi(ReadString(message, "DOI")) != normalized)
             {
                 logger.LogWarning("DOI metadata response carried no registration record. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
                 return new AcademicDoiValidationResult { ResolvedDoi = normalized, IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.Malformed };
@@ -111,7 +112,8 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
             Isbn13 = isbn13,
             Isbn10 = isbn10,
             Title = AcademicText.Trim(string.IsNullOrWhiteSpace(title) ? registeredDoi : title!, options.MaxTitleCharacters),
-            Authors = authors,
+            Authors = authors.Select(author => author.Display).ToArray(),
+            AuthorByline = authors.Count > 0 ? authors : null,
             Publisher = ReadString(message, "publisher") is { } publisher ? AcademicText.Trim(publisher, 300) : null,
             PublicationYear = ReadYear(message),
             SourceType = MapType(type),
@@ -139,18 +141,22 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
         return trimmed.Length <= 64 ? trimmed : null;
     }
 
-    private static IReadOnlyList<string> ReadAuthors(JsonElement message)
+    private static IReadOnlyList<AcademicByline> ReadAuthors(JsonElement message)
     {
-        var authors = new List<string>();
+        var authors = new List<AcademicByline>();
         if (!message.TryGetProperty("author", out var list) || list.ValueKind != JsonValueKind.Array) return authors;
         foreach (var author in list.EnumerateArray())
         {
-            if (authors.Count >= 50) break;
-            var family = ReadString(author, "family");
-            var given = ReadString(author, "given");
-            var literal = ReadString(author, "name");
-            var name = family is not null ? (given is not null ? $"{given} {family}" : family) : literal;
-            if (!string.IsNullOrWhiteSpace(name)) authors.Add(name.Trim());
+            var family = ReadString(author, "family")?.Trim();
+            var given = ReadString(author, "given")?.Trim();
+            var literal = ReadString(author, "name")?.Trim();
+            if (!string.IsNullOrWhiteSpace(family))
+                authors.Add(new(string.IsNullOrWhiteSpace(given) ? family : $"{given} {family}", family,
+                    string.IsNullOrWhiteSpace(given) ? null : given));
+            else if (!string.IsNullOrWhiteSpace(literal))
+                authors.Add(new(literal));
+            else if (!string.IsNullOrWhiteSpace(given))
+                authors.Add(new(given));
         }
         return authors;
     }

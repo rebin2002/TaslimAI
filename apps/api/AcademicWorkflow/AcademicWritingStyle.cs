@@ -114,7 +114,12 @@ public static class AcademicWritingStyle
         else Pair(source.OtherGroup, fluent.OtherGroup, other);
         foreach (var (before, after) in AcademicOutcomeComparison.WritingAlternatives(snapshot.Evidence, snapshot.Themes, snapshot.Request.Language))
             if (after.Length <= AcademicIntegrityGuard.MaxBlockCharacters) alternatives[before] = after;
-        return Changes(snapshot, block => alternatives.GetValueOrDefault(block.Text));
+        // A student can supply wording that also occurs in the generated narration.
+        // Their approved rationale and methods remain verbatim, including split blocks.
+        var studentText = new[] { plan.ResearchRationale, plan.PlannedMethods,
+            snapshot.Request.ResearchRationale, snapshot.Request.PlannedMethods };
+        return Changes(snapshot, block => studentText.Any(value =>
+            value?.Contains(block.Text, StringComparison.Ordinal) == true) ? null : alternatives.GetValueOrDefault(block.Text));
     }
 
     private static IReadOnlyList<AcademicWritingChange> Changes(AcademicWorkflowSnapshot snapshot, Func<AcademicChapterBlock, string?> edit)

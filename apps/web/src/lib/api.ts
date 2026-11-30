@@ -846,6 +846,7 @@ export type AcademicResearchPlan = AcademicSavedDeliverable & {
   programmeRequirements: string | null;
 };
 export type AcademicCatalogCandidate = {
+  hasAuthorByline?: boolean;
   confirmationToken?: string;
   isRetracted?: boolean;
   needsEditorialReview?: boolean;
@@ -879,6 +880,7 @@ export type AcademicPdfCitation = {
   sourceType?: string;
 };
 export type AcademicWorkflowSource = {
+  hasAuthorByline?: boolean;
   userProvided?: boolean;
   reviewedPdf?: { fileName: string; pageNumber: number; passage: string } | null;
   sourceId: string;

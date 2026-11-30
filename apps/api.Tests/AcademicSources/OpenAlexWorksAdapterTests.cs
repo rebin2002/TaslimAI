@@ -18,6 +18,22 @@ public sealed class OpenAlexWorksAdapterTests
     }
 
     [Fact]
+    public async Task Work_specific_raw_names_take_precedence_over_catalog_profiles_in_the_printed_order()
+    {
+        const string records = """
+            {"results":[{"id":"https://openalex.org/W1","title":"Regulatory affairs","type":"article","authorships":[
+              {"raw_author_name":"Luis Vázquez-Suárez","author":{"display_name":"Luis Vázquez"}},
+              {"raw_author_name":"<unusable>","author":{"display_name":"H. de Munnik"}},
+              {"raw_author_name":"Regional Working Group"}
+            ]}]}
+            """;
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(records));
+        var source = Assert.Single(await adapter.SearchWorksAsync(new AcademicDiscoveryQuery { SearchTerm = "Regulatory affairs" }));
+        Assert.Equal(["Luis Vázquez-Suárez", "H. de Munnik", "Regional Working Group"], source.Authors);
+        Assert.Null(source.AuthorByline);
+    }
+
+    [Fact]
     public async Task Normalizes_open_access_work_with_reconstructed_abstract_and_full_text_indication()
     {
         var (adapter, handler) = Create((_, _) => AcademicFixture.Json(OpenAlexFixtures.SearchPage));

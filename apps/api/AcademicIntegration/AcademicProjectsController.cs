@@ -156,7 +156,7 @@ public sealed record AcademicWorkflowSourceDto(
     string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
     string SourceType, string AccessLevel, string? Abstract, string? Doi, string? Isbn,
     string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote,
-    bool UserProvided = false, AcademicReviewedPdfDto? ReviewedPdf = null, bool NeedsEditorialReview = false);
+    bool UserProvided = false, AcademicReviewedPdfDto? ReviewedPdf = null, bool NeedsEditorialReview = false, bool HasAuthorByline = false);
 
 public sealed record AcademicReviewedPdfDto(string FileName, int PageNumber, string Passage);
 
@@ -637,7 +637,7 @@ public sealed partial class AcademicProjectsController(
                     AcademicSources.AcademicProviderLinkPolicy.Project(source.Url),
                     review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote,
                     source.UserProvided, source.ReviewedPdf is { } pdf
-                        ? new AcademicReviewedPdfDto(pdf.FileName, pdf.PageNumber, pdf.Passage) : null, source.NeedsEditorialReview);
+                        ? new AcademicReviewedPdfDto(pdf.FileName, pdf.PageNumber, pdf.Passage) : null, source.NeedsEditorialReview, source.AuthorByline is { Count: > 0 });
             })],
             snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
             ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original",

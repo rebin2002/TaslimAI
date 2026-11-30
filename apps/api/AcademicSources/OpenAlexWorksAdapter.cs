@@ -86,6 +86,10 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         return pairs;
     }
 
+    private static bool IsReadableName(string? value) =>
+        value is { Length: > 0 and <= 600 } && value.Any(char.IsLetter) && !value.Any(char.IsControl) &&
+        !value.Contains("://", StringComparison.Ordinal) && !value.Contains('<') && !value.Contains('>');
+
     internal AcademicSourceRecord? MapWork(JsonElement work)
     {
         var id = ReadString(work, "id");
@@ -99,9 +103,11 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         {
             foreach (var authorship in authorships.EnumerateArray())
             {
-                if (authors.Count >= 50) break;
-                if (authorship.TryGetProperty("author", out var author) && ReadString(author, "display_name") is { } name && !string.IsNullOrWhiteSpace(name))
-                    authors.Add(name.Trim());
+                if (authorship.ValueKind != JsonValueKind.Object) continue;
+                // A profile name may differ from the byline printed on this particular work.
+                var raw = ReadString(authorship, "raw_author_name");
+                var name = IsReadableName(raw) ? raw : ReadNested(authorship, ["author", "display_name"]);
+                if (IsReadableName(name)) authors.Add(name!);
             }
         }
 

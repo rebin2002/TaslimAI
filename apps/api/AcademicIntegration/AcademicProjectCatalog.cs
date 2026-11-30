@@ -158,7 +158,7 @@ public sealed partial class AcademicProjectsController
                 candidates = lookup!.Candidates.Select(record => new
                 {
                     record.SourceId, record.Title, record.Authors, record.PublicationYear, record.SourceType,
-                    record.IsRetracted, record.NeedsEditorialReview,
+                    record.IsRetracted, record.NeedsEditorialReview, hasAuthorByline = record.AuthorByline is { Count: > 0 },
                     confirmationToken = catalog.ConfirmableMatch(selection, lookup, record),
                     doi = record.IdentifierKind == AcademicIdentifierKind.Doi ? record.IdentifierValue : null,
                     isbn = record.IdentifierKind == AcademicIdentifierKind.Isbn ? record.IdentifierValue : null,

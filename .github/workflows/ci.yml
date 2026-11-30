@@ -494,6 +494,7 @@ jobs:
           AcademicSourceDiscovery__Enabled: "true"
           AcademicSourceDiscovery__OpenAlexEnabled: "true"
           AcademicSourceDiscovery__OpenLibraryEnabled: "true"
+          AcademicSourceDiscovery__CrossrefEnabled: "true"
           AcademicSourceDiscovery__MaxPages: "1"
           AcademicSourceDiscovery__MaxResultsPerProvider: "10"
           AcademicSourceDiscovery__MaxPerPage: "10"

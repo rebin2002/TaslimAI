@@ -146,7 +146,9 @@ public sealed partial class AcademicExportIntegrationTests
             generated with { BlockId = "partial", Text = copy.Partial },
             generated with { BlockId = "retraction", Text = string.Format(copy.Retractions, 1) },
         };
-        snapshot.Plan = snapshot.Plan! with { MinimumSources = 7, MinimumPeerReviewed = 3 };
+        var suppliedMethods = AcademicReportLanguage.For(language).OneAbstract;
+        snapshot.Plan = snapshot.Plan! with { MinimumSources = 7, MinimumPeerReviewed = 3, PlannedMethods = suppliedMethods };
+        checks.Add(generated with { BlockId = "student-methods", Text = suppliedMethods });
         checks.Add(generated with { BlockId = "minimum", Text = string.Format(copy.SourceTarget, 7, sourceCount) });
         checks.Add(generated with { BlockId = "peer", Text = string.Format(copy.PeerTarget, 3) });
         snapshot.Chapters[0] = snapshot.Chapters[0] with { Blocks = [.. snapshot.Chapters[0].Blocks, .. checks] };
@@ -154,6 +156,7 @@ public sealed partial class AcademicExportIntegrationTests
         var changes = AcademicWritingStyle.Rewrite(snapshot).ToDictionary(change => change.BlockId);
         Assert.DoesNotContain("quotation", changes.Keys);
         Assert.DoesNotContain("student", changes.Keys);
+        Assert.DoesNotContain("student-methods", changes.Keys);
         var change = changes["framing"];
         Assert.Equal(generated.Text, change.OriginalText);
         Assert.NotEqual(change.OriginalText, change.HumanizedText);

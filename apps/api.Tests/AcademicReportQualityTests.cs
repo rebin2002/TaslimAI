@@ -14,6 +14,7 @@ public sealed partial class AcademicReviewedReportStagesTests
         const string passage = "This research results in a conceptual model only; it remains to be tested in actual practice.";
         const string rationale = "Compare how company staff and regulators explain the same market-entry decision.";
         const string methods = "Purposive sampling, semi-structured interviews centred on decision episodes, and thematic analysis.";
+        const string population = "Company regulatory affairs staff and regional regulatory officials (KMCA).";
         var request = AcademicWorkflowFixtures.Request("report-quality") with
         {
             Deliverable = deliverable, Method = AcademicMethod.Qualitative, ResearchRationale = rationale,
@@ -30,7 +31,7 @@ public sealed partial class AcademicReviewedReportStagesTests
         {
             Deliverable = deliverable, Method = request.Method, ResearchQuestion = request.ResearchQuestion,
             ResearchRationale = rationale, PlannedMethods = methods, GeographicScope = "Kurdistan Region of Iraq",
-            PopulationOrContext = "Company regulatory affairs staff and regional regulatory officials",
+            PopulationOrContext = population,
             SubQuestions = ["How do the two groups describe the same decision episode?", "Which challenges shape their work?"],
             Keywords = ["pharmaceutical market access", "regulatory affairs", "strategic decision-making", "stakeholder engagement",
                 "pharmaceutical companies", "regulatory authorities", "regional medicine registration", "Kurdistan Region of Iraq"],
@@ -48,7 +49,9 @@ public sealed partial class AcademicReviewedReportStagesTests
         Assert.True((await Run(new AcademicVerifyStageHandler(), snapshot)).Output!.Verification!.Passed);
         var blocks = snapshot.Chapters.SelectMany(chapter => chapter.Blocks).ToArray();
         Assert.Single(blocks, block => block.Text.Contains("one abstract"));
-        Assert.Single(blocks, block => block.Text.Contains(rationale));
+        Assert.Single(blocks, block => block.Text == rationale && !block.GeneratedNarration);
+        Assert.Single(blocks, block => block.Text == "Study population and context — " + population);
+        Assert.DoesNotContain(AcademicWritingStyle.Rewrite(snapshot), change => change.OriginalText == rationale || change.OriginalText == methods);
         Assert.Contains(blocks, block => block.Text.Contains("model that still requires empirical testing") && block.CitationSourceIds.Contains("S1"));
         Assert.Contains(blocks, block => block.Quotes.Any(q => q.QuotedText.Contains(passage) && q.SourceId == "S1"));
         Assert.DoesNotContain(blocks, block => block.Text.Contains("exact phrase") || block.Text.Contains("records discovered"));
@@ -56,7 +59,7 @@ public sealed partial class AcademicReviewedReportStagesTests
         if (deliverable == AcademicDeliverable.ResearchProposal)
         {
             Assert.Equal(AcademicReportQuality.ProposalOutline("en"), snapshot.Chapters.Select(ch => ch.Heading));
-            Assert.Single(blocks, block => block.Text.Contains(methods));
+            Assert.Single(blocks, block => block.Text == methods && !block.GeneratedNarration);
             Assert.Contains(blocks, block => block.Text.Contains("withdraw", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(blocks, block => block.Text.Contains("code", StringComparison.OrdinalIgnoreCase));
             Assert.DoesNotContain(blocks, block => block.Text.Contains("interviews were conducted", StringComparison.OrdinalIgnoreCase));

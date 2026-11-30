@@ -411,6 +411,7 @@ public sealed record AcademicSourceRecord
     public required string SourceId { get; init; }
     public required string Title { get; init; }
     public required IReadOnlyList<string> Authors { get; init; }
+    public IReadOnlyList<AcademicSources.AcademicByline>? AuthorByline { get; init; }
     public required string SourceType { get; init; }
     public required AcademicAccessLevel AccessLevel { get; init; }
     public required string DedupKey { get; init; }

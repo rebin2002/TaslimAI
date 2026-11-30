@@ -118,7 +118,7 @@ public static class AcademicReportQuality
 
 internal sealed record AcademicReportLanguage(
     string Brief, string Review, string Proposal, string ReviewQuestion, string Aims, string Literature, string Interpretation,
-    string BriefBasis, string ReviewBasis, string ProposalBasis, string ResearchRationale,
+    string BriefBasis, string ReviewBasis, string ProposalBasis, string Population,
     string ProposedQuestions, string ReviewQuestions, string OneAbstract, string ThinEvidence, string ReviewedRange,
     string Fieldwork, string NextEvidence, string ProposalGap, string FurtherReading)
 {
@@ -127,7 +127,7 @@ internal sealed record AcademicReportLanguage(
         "ar" => new("موجز أولي للأدلة", "مراجعة الأدلة", "مقترح بحثي", "سؤال المراجعة ونطاقها", "سؤال البحث وأهدافه",
             "ما تقوله الأدبيات", "التفسير وحدود الأدلة",
             "يتناول هذا الموجز السؤال الآتي على ضوء المواد التي جرت مراجعتها. {0}", "تبحث هذه المراجعة في السؤال الآتي. {0}", "ينطلق البحث المقترح من السؤال الآتي. {0}",
-            "يبيّن الباحث في خطته مبرر الدراسة والغاية المرجوة منها. {0}", "ستوجّه الأسئلة التالية اختيار الأدلة وتحليلها.", "تحدد الأسئلة التالية ما تسعى المراجعة إلى تفسيره.",
+            "مجتمع الدراسة وسياقها — {0}", "ستوجّه الأسئلة التالية اختيار الأدلة وتحليلها.", "تحدد الأسئلة التالية ما تسعى المراجعة إلى تفسيره.",
             "تقتصر المادة على مقاطع من ملخص عمل واحد. تبيّن هذه المقاطع ما أورده مؤلفوه، ولا تكفي لتقييم تصميم الدراسة أو المقارنة مع نتائج مستقلة.",
             "تمنح المقاطع المختارة أساساً أولياً للمناقشة. يلزم الرجوع إلى دراسات مستقلة تتناول السؤال نفسه والتحقق من مناهجها قبل تعميم النتائج.",
             "تنحصر المقارنة في النتائج التي تصفها المقاطع ضمن شروط متقاربة. ينبغي مراعاة اختلاف السياقات والعينات قبل نقل الاستنتاج إلى نطاق آخر.",
@@ -138,7 +138,7 @@ internal sealed record AcademicReportLanguage(
         "ku" or "ckb" => new("پوختەی سەرەتایی بەڵگەکان", "پێداچوونەوەی بەڵگەکان", "پێشنیاری توێژینەوە", "پرسیار و سنووری پێداچوونەوە", "پرسیار و ئامانجەکانی توێژینەوە",
             "بەڵگەکانی ئەدەبیاتی توێژینەوە", "لێکدانەوە و سنووری بەڵگەکان",
             "ئەم پوختەیە لە ڕووناکی سەرچاوە پێداچوونەوەکراوەکاندا ئەم پرسیارە دەخاتە ڕوو. {0}", "ئەم پێداچوونەوەیە لەم پرسیارە دەکۆڵێتەوە. {0}", "توێژینەوە پێشنیارکراوەکە لەم پرسیارەوە دەست پێ دەکات. {0}",
-            "توێژەر لە پلانەکەدا هۆکار و مەبەستی توێژینەوەکەی بەم شێوەیە باس دەکات. {0}", "ئەم پرسیارانە ڕێنمایی هەڵبژاردن و شیکردنەوەی بەڵگەکان دەکەن.", "ئەم پرسیارانە ئامانجی پێداچوونەوەکە دیاری دەکەن.",
+            "کۆمەڵگە و چوارچێوەی توێژینەوە — {0}", "ئەم پرسیارانە ڕێنمایی هەڵبژاردن و شیکردنەوەی بەڵگەکان دەکەن.", "ئەم پرسیارانە ئامانجی پێداچوونەوەکە دیاری دەکەن.",
             "پارچەکان تەنها لە پوختەی یەک سەرچاوەوە وەرگیراون. ئەوەی نووسەران گوتوویانە دەردەخەن، بەڵام بۆ هەڵسەنگاندنی دیزاین و بەراورد لەگەڵ بەڵگەی سەربەخۆ بەس نین.",
             "پارچە هەڵبژێردراوەکان بنەمایەکی سەرەتایی دابین دەکەن. پێش گشتاندن پێویستە توێژینەوە سەربەخۆکان لەسەر هەمان پرسیار و ڕێبازیان بپشکنرێن.",
             "بەراوردەکە ئەو ئەنجامانە دەگرێتەوە کە بە مەرجی هاوشێوە باس کراون. پێش گواستنەوەی دەرئەنجام، جیاوازیی بارودۆخ و نموونەکان بپشکنە.",
@@ -148,7 +148,7 @@ internal sealed record AcademicReportLanguage(
             "پێش دەرئەنجامی فراوانتر، پێناسەی چەمکەکان و شێوازی نموونەگیری و شیکردنەوە لە دەقی تەواودا بپشکنە."),
         "zh" => new("初步证据简报", "证据综述", "研究计划书", "综述问题与范围", "研究问题与目标", "文献中的证据", "解释与证据局限",
             "本简报根据已审阅的材料探讨以下问题。{0}", "本综述探讨以下问题。{0}", "拟议研究将探讨以下问题。{0}",
-            "研究者在计划中提出了以下研究理由与目标。{0}", "以下问题将指导材料的选择与分析。", "以下问题界定本综述希望解释的内容。",
+            "研究对象与情境　{0}", "以下问题将指导材料的选择与分析。", "以下问题界定本综述希望解释的内容。",
             "现有摘录仅来自一项工作的摘要，可以说明作者报告了什么，尚不足以评估研究设计或将其与独立结果比较。",
             "所选摘录可作为讨论的起点。在推广结论前，仍需审阅针对同一问题的独立研究及其方法。",
             "比较限于摘录中条件相近的论述。将结论用于其他情境前，仍需考察样本与研究环境的差异。",
@@ -160,7 +160,7 @@ internal sealed record AcademicReportLanguage(
             "Evidence from the literature", "Interpretation and limits",
             "This preliminary evidence brief examines the material available for the following question. {0}",
             "This review examines the following question. {0}", "The proposed study will address the following question. {0}",
-            "The researcher gives the following rationale and intended contribution in the study plan. {0}",
+            "Study population and context — {0}",
             "The following questions will guide the choice of evidence and the analysis.", "These questions define what the review seeks to explain.",
             "The reviewed material comes from one abstract. It establishes what the authors reported. Assessing the design and comparing the account with independent findings requires further sources.",
             "The selected passages provide a starting point. Independent studies addressing the same question and a review of their methods are needed before drawing a broader conclusion.",

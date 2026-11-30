@@ -45,11 +45,32 @@ public sealed partial class AcademicReviewedReportStagesTests
         Assert.Null(AcademicComplementaryEvidence.Discussion(snapshot));
     }
 
-    private static async Task<AcademicWorkflowSnapshot> ComplementarySnapshot(string secondPassage)
+    [Theory]
+    [InlineData("Service teams conduct monthly audits of library access.", true)]
+    [InlineData("Service teams may conduct monthly audits of library access.", false)]
+    public async Task Complementary_discussion_distinguishes_stakeholder_perspectives_from_observed_and_possible_practices(
+        string secondPassage, bool practiceWasReported)
+    {
+        var snapshot = await ComplementarySnapshot(secondPassage, "library access",
+            "According to the stakeholders, library access depends on opening hours.");
+        var discussion = AcademicComplementaryEvidence.Discussion(snapshot);
+        if (!practiceWasReported)
+        {
+            Assert.Null(discussion);
+            return;
+        }
+        Assert.True(discussion.HasValue);
+        Assert.Equal(new[] { "S1", "S2" }, discussion.Value.SourceIds.Order(StringComparer.Ordinal));
+        Assert.Contains("perspective", discussion.Value.Paragraph, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("working practice", discussion.Value.Paragraph, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<AcademicWorkflowSnapshot> ComplementarySnapshot(string secondPassage,
+        string topic = "medicine availability", string firstPassage = InterviewApproach)
     {
         var request = AcademicWorkflowFixtures.Request("complementary-approaches") with
         {
-            ResearchQuestion = "How is medicine availability investigated?", Keywords = ["medicine availability"],
+            ResearchQuestion = $"How is {topic} investigated?", Keywords = [topic],
         };
         var snapshot = ReviewedSnapshot(request);
         snapshot.Plan = snapshot.Plan! with
@@ -59,11 +80,11 @@ public sealed partial class AcademicReviewedReportStagesTests
         };
         snapshot.Sources[0] = snapshot.Sources[0] with
         {
-            Title = "Interview study of local services", Authors = ["H. Karim"], AbstractText = InterviewApproach,
+            Title = "Local services and their users", Authors = ["H. Karim"], AbstractText = firstPassage,
         };
         snapshot.Sources[1] = snapshot.Sources[1] with
         {
-            Title = "Professional survey of local conditions", Authors = ["L. Mora"], AbstractText = secondPassage,
+            Title = "Professional accounts of local conditions", Authors = ["L. Mora"], AbstractText = secondPassage,
             SourceType = "journal_article", AccessLevel = AcademicAccessLevel.Abstract, IdentifierKind = AcademicIdentifierKind.Doi,
             IdentifierValue = "10.1001/another-survey", DedupKey = "doi:10.1001/another-survey",
         };

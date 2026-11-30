@@ -364,6 +364,9 @@ public static class AcademicSavedReportReader
                     : excerptOnly
                         ? ("search_result_only", labels.SearchResultOnlyNote)
                         : ("metadata_only", labels.MetadataOnlyNote);
+            var accessNote = citation?.ReviewedPdfPage is int page ? AcademicScholarlyCitation.PdfNote(language, page)
+                : citation is null ? note : $"{AcademicScholarlyCitation.AbstractNote(language)} {citation.SourceAccessNote}".TrimEnd();
+            if (citation?.NeedsAuthorReview == true) accessNote += " " + AcademicScholarlyCitation.AuthorReviewNote(language);
             return new AcademicReportSourceRow(
                 source.CitationId,
                 citation?.Title ?? source.Title,
@@ -380,8 +383,7 @@ public static class AcademicSavedReportReader
                 uploaded || extracted,
                 tier,
                 uploaded,
-                citation?.ReviewedPdfPage is int page ? AcademicScholarlyCitation.PdfNote(language, page) :
-                    citation is null ? note : $"{AcademicScholarlyCitation.AbstractNote(language)} {citation.SourceAccessNote}".TrimEnd(),
+                accessNote,
                 citation);
         }).ToArray();
     }

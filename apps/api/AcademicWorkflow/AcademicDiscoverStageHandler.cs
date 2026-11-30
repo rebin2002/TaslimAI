@@ -196,6 +196,7 @@ public sealed class AcademicDiscoverStageHandler(
             DedupKey = hash,
             Title = AcademicText.Trim(view.Title, 600),
             Authors = view.Authors,
+            AuthorByline = record.AuthorByline,
             SourceType = view.SourceType,
             IdentifierKind = kind,
             IdentifierValue = value,

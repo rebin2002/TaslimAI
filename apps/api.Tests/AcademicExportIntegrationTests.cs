@@ -370,6 +370,40 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
         }
     }
 
+    [Fact]
+    public void Publisher_byline_preserves_compound_surnames_and_legacy_unstructured_names_stay_intact()
+    {
+        Taslim.Api.AcademicSources.AcademicByline[] deposited =
+        [
+            new("María Cristina Fernández Montero", "Fernández Montero", "María Cristina"),
+            new("Hannie de Munnik", "de Munnik", "Hannie"),
+            new("Agnieszka Sondej", "Sondej", "Agnieszka"),
+            new("Ana Pérez Domínguez", "Pérez Domínguez", "Ana"),
+        ];
+        var work = new AcademicSourceRecord
+        {
+            SourceId = "S1", Title = "Pricing and reimbursement of orphan medicinal products", SourceType = "journal_article",
+            DedupKey = "doi:10.1007/s40290-026-00632-y", PublicationYear = 2026, AccessLevel = AcademicAccessLevel.Abstract,
+            Authors = deposited.Select(name => name.Display).ToArray(), AuthorByline = deposited,
+        };
+        var cited = AcademicScholarlyCitation.FromSource(work, AcademicCitationStyle.Apa7);
+        Assert.Equal("Fernández Montero et al.", cited.InTextAuthor);
+        Assert.Equal("M. C.", cited.LeadInitials);
+        Assert.False(cited.NeedsAuthorReview);
+        Assert.StartsWith("Fernández Montero, M. C., de Munnik, H., Sondej, A., & Pérez Domínguez, A. (2026).", cited.ReferenceText);
+        var legacy = AcademicScholarlyCitation.FromSource(work with { AuthorByline = null }, AcademicCitationStyle.Apa7);
+        Assert.Equal("María Cristina Fernández Montero et al.", legacy.InTextAuthor);
+        Assert.True(legacy.NeedsAuthorReview);
+        Assert.Contains("Ana Pérez Domínguez", legacy.ReferenceText);
+        Assert.DoesNotContain("Domínguez, A. P.", legacy.ReferenceText);
+
+        var other = work with { Authors = ["Talita da Silva Ferreira", "Giovanni M. Pauletti", "Luis Vázquez-Suárez"],
+            AuthorByline = [new("Talita da Silva Ferreira", "Ferreira", "Talita da Silva"), new("Giovanni M. Pauletti", "Pauletti", "Giovanni M."),
+                new("Luis Vázquez-Suárez", "Vázquez-Suárez", "Luis")] };
+        var citation = AcademicScholarlyCitation.FromSource(other, AcademicCitationStyle.Apa7);
+        Assert.StartsWith("Ferreira, T. D. S., Pauletti, G. M., & Vázquez-Suárez, L.", citation.ReferenceText);
+    }
+
     [Theory]
     [InlineData(AcademicCitationStyle.Apa7, "Reader, A. (2024).", "Library Research, 5(2), 20–31.")]
     [InlineData(AcademicCitationStyle.Harvard, "Reader, A. (2024)", "Library Research, 5(2), 20–31.")]

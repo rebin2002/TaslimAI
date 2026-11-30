@@ -25,7 +25,8 @@ public partial class AcademicProjectsApiTests
         const string doi = "10.1108/jwam-10-2022-0074";
         var catalog = new SingleLookupCatalog(new CatalogRecord
         {
-            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Sinniah"],
+            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Tamilarasu Sinnaiah"],
+            AuthorByline = [new("Tamilarasu Sinnaiah", "Sinnaiah", "Tamilarasu")],
             SourceType = AcademicSourceTypes.JournalArticle, AccessLevel = Taslim.Api.AcademicSources.AcademicAccessLevel.Abstract,
             PublicationYear = 2023, Abstract = "Synthetic abstract for this test.", LandingUrl = "https://doi.org/" + doi, FlaggedRetracted = flagged,
         });
@@ -74,6 +75,8 @@ public partial class AcademicProjectsApiTests
         Assert.True(source.UserProvided);
         Assert.Equal(flagged, source.IsRetracted);
         Assert.Equal(flagged, reopened.Screening.Single().Decision == AcademicScreeningDecision.Excluded);
+        Assert.Equal("Sinnaiah", Assert.Single(source.AuthorByline!).Family);
+        Assert.Equal("Tamilarasu Sinnaiah", Assert.Single(source.Authors));
         Assert.Equal(WorkflowAccessLevel.Abstract, source.AccessLevel);
         Assert.Equal("Synthetic abstract for this test.", source.AbstractText);
         Assert.Equal("https://doi.org/" + doi, source.Url);
