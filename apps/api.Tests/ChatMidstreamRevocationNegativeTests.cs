@@ -347,6 +347,9 @@ public sealed class PausingChatCompletion : IChatCompletionService
         }
         finally
         {
+            // WaitAsync can unwind and dispose the registration while Cancel is invoking callbacks.
+            // Observe the provider's own token at enumeration exit as well.
+            if (cancellationToken.IsCancellationRequested) cancellationObserved.TrySetResult(true);
             enumerationDisposed.TrySetResult(true);
         }
     }
