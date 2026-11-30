@@ -1456,7 +1456,7 @@ for (const studio of studios) {
       const expectedTabBLogoutRoute = expectedRoute(`/login?next=${encodeURIComponent(pathA)}`);
       const expectedTabBSourceRoute = expectedRoute(studio.sourcePath);
       const expectedTabARoute = expectedRoute(pathB);
-      const expectedTabAProjectRoute = expectedRoute("/projects");
+      const expectedTabAProjectRoute = expectedRoute("/account");
       const historyNavigationAudit: Array<{ tab: string; step: "back" | "forward"; before: string; expectedAfter: string; after: string; moved: boolean; completed: boolean; error?: string }> = [];
       const reloadAudit: Array<{ tab: string; expectedUrl: string; before: string; after: string; completed: boolean; error?: string }> = [];
       const revisitHistory = async (tab: string, page: Page, step: "back" | "forward", expectedAfter: string, navigate: () => Promise<unknown>) => {
