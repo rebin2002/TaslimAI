@@ -316,6 +316,7 @@ public sealed class ChatController(
                     Id = Guid.NewGuid(),
                     ConversationId = conversation.Id,
                     RequestId = requestId,
+                    RegenerationTargetMessageId = replacedAssistantId,
                     Role = ChatMessageRole.Assistant,
                     Content = string.Empty,
                     Status = ChatMessageStatus.Pending,
@@ -395,9 +396,10 @@ public sealed class ChatController(
     {
         if (requestRow is null || requestRow.Role != ChatMessageRole.Assistant) return false;
         // A completed request may be replayed against its own persisted winning assistant. Permit
-        // only that exact row identity at the replaced sequence; every different row must be later
-        // and remain in the same user turn.
+        // that exact row identity as well as the original target.
         if (requestRow.Id == replacedAssistantId) return true;
+        if (requestRow.RegenerationTargetMessageId is Guid targetId) return targetId == replacedAssistantId;
+        // Older rows did not record which assistant within the turn was targeted.
         if (requestRow.Sequence <= replacedAssistantSequence) return false;
         // A completed/failed retry may follow a later user turn, but no user row may separate the
         // requested assistant from the claimed regeneration row.
