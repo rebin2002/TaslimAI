@@ -1736,7 +1736,7 @@ internal sealed class NegativeRuntimeApiFactory : GenerationJobsApiFactory
             services.AddSingleton<IPublicFreeTierSpendLedger>(sp => sp.GetRequiredService<ExhaustedLedgerProbe>());
 
             services.RemoveAll<IChatCompletionService>();
-            services.AddSingleton<IChatCompletionService>(sp => new CountingChatCompletionService(sp.GetRequiredService<ProviderDispatchCounters>()));
+            services.AddSingleton<IChatCompletionService>(sp => new FreeTierCountingChatCompletionService(sp.GetRequiredService<ProviderDispatchCounters>()));
 
             services.RemoveAll<IImageGenerationProvider>();
             services.AddSingleton<IImageGenerationProvider>(sp => new CountingImageProvider(sp.GetRequiredService<ProviderDispatchCounters>()));
@@ -1815,7 +1815,7 @@ internal sealed class BlockAllOutboundHandler(ConcurrentBag<string> attempts) : 
     }
 }
 
-internal sealed class CountingChatCompletionService(ProviderDispatchCounters calls) : IChatCompletionService
+internal sealed class FreeTierCountingChatCompletionService(ProviderDispatchCounters calls) : IChatCompletionService
 {
     private static readonly AiUsageMetadata Usage = new("synthetic-chat", "synthetic-chat-v1", 12, null, 8, 0.001m, 0.001m, 1, "completed", false, PricingVersion: "synthetic-v1", Currency: "USD", CostBasis: UsageCostBasis.Estimated);
 
