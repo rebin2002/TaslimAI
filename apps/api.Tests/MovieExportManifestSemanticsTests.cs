@@ -459,7 +459,14 @@ public sealed class MovieExportManifestLabelApiTests : IClassFixture<MovieFinalA
             },
             idempotencyKey: "manifest-label-bound-1");
 
-        Assert.Equal(MovieAssemblyStatuses.Queued, assembly.Status);
+        // The committed job may advance before the queue acknowledgement is read.
+        // Reject failed/cancelled states; the terminal, manifest and download assertions below remain mandatory.
+        Assert.Contains(assembly.Status, new[]
+        {
+            MovieAssemblyStatuses.Queued,
+            MovieAssemblyStatuses.Assembling,
+            MovieAssemblyStatuses.Ready,
+        });
         Assert.NotNull(assembly.GenerationJobId);
 
         using (var scope = factory.Services.CreateScope())

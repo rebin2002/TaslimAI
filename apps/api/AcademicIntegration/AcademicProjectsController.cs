@@ -54,7 +54,8 @@ public sealed record AcademicApprovalRequest(
     string? Decision,
     string? Notes,
     string? ApprovalKey,
-    long? CheckpointRevision);
+    long? CheckpointRevision,
+    IReadOnlyList<string>? IncludedSourceIds = null);
 
 public sealed record AcademicAttemptRecoveryRequest(
     Guid? AttemptId,
@@ -129,7 +130,19 @@ public sealed record AcademicProjectDto(
     AcademicResearchPlanDto? Plan,
     // Machine-readable outcome of the action that produced this snapshot (APPLIED,
     // ALREADY_APPLIED, BUDGET_RAISED, BUDGET_UNCHANGED, ...). Null on plain reads.
-    string? Code);
+    string? Code,
+    bool DiscoveryPartial,
+    IReadOnlyList<AcademicWorkflowSourceDto> Sources,
+    IReadOnlyList<AcademicEvidenceItem> Evidence,
+    IReadOnlyList<AcademicTheme> Themes,
+    IReadOnlyList<AcademicChapterDraft> Chapters,
+    Guid? ReportJobId,
+    string WritingMode = "original");
+
+public sealed record AcademicWorkflowSourceDto(
+    string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
+    string SourceType, string AccessLevel, string? Abstract, string? Doi, string? Isbn,
+    string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote);
 
 public sealed record AcademicResearchPlanDto(
     int PlanVersion,
@@ -219,13 +232,12 @@ public sealed record AcademicCheckpointDto(
 /// account security. Recovery additionally requires the administrator policy and an explicit
 /// attestation with a reason; it is never enabled by elapsed time. Recovery is revision/attempt
 /// fenced and never calls a stage handler. Reads stay on the global limiter only. None of these
-/// routes reaches a scholarly catalog or an export renderer: <c>run</c> can prepare and
-/// checkpoint the deterministic Plan stage; until downstream lanes register stage handlers,
-/// it reports the exact missing stage instead of pretending, and reads return committed checkpoints.
+/// read routes calls a scholarly catalog or executes stages. The bounded run endpoint advances
+/// the approved workflow and reports a missing handler when its rollout switch is disabled.
 /// </summary>
 [ApiController]
 [Authorize]
-public sealed class AcademicProjectsController(
+public sealed partial class AcademicProjectsController(
     AcademicProjectsService service,
     DbContext db,
     WorkspaceAccessService access) : ControllerBase
@@ -260,7 +272,7 @@ public sealed class AcademicProjectsController(
         var (input, parseError) = ParseCreateInput(request, idempotencyKey);
         if (input is null) return ApiResults.Validation(this, parseError!);
 
-        var outcome = await service.CreateAsync(workspaceId, input, cancellationToken);
+        var outcome = await service.CreateAsync(workspaceId, input, cancellationToken, GetUserId());
         return outcome.Status switch
         {
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
@@ -372,12 +384,17 @@ public sealed class AcademicProjectsController(
         if (string.IsNullOrWhiteSpace(request.ApprovalKey) || request.CheckpointRevision is null or <= 0)
             return ApiResults.Validation(this, "ApprovalKey and a positive CheckpointRevision are required.");
 
+        if (request.IncludedSourceIds is { } selected &&
+            (selected.Count > AcademicProjectsService.AbsoluteMaxDiscoverySources || selected.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > 200)))
+            return ApiResults.Validation(this, "The reviewed source selection is outside the project limits.");
+
         var outcome = await service.SubmitApprovalAsync(
             snapshot!.WorkspaceId, projectId, approvalKind, request.ApprovalKey, request.CheckpointRevision.Value,
-            decision, request.Notes, GetUserId(), cancellationToken);
+            decision, request.Notes, GetUserId(), cancellationToken, request.IncludedSourceIds);
 
         return outcome.Status switch
         {
+            AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
             _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
@@ -529,6 +546,8 @@ public sealed class AcademicProjectsController(
         var undetermined = snapshot.Screening.Count(s => s.Decision == AcademicScreeningDecision.Uncertain);
         var stale = await service.IsProjectionStaleAsync(snapshot.ProjectId, cancellationToken);
 
+        var screening = snapshot.Screening.ToLookup(item => item.SourceId, StringComparer.Ordinal);
+        var ownsReport = snapshot.ReportJobId.HasValue && AcademicWorkflowReport.OwnerUserId(snapshot) == GetUserId();
         return new AcademicProjectDto(
             Summary(snapshot),
             [.. snapshot.Stages.Select(stage => new AcademicStageDto(
@@ -573,7 +592,21 @@ public sealed class AcademicProjectsController(
             snapshot.Chapters.Count,
             snapshot.Verification is null ? null : ToVerification(snapshot),
             snapshot.Plan is null ? null : ToPlan(snapshot.Plan),
-            outcome.Code is { Length: > 0 } ? outcome.Code : null);
+            outcome.Code is { Length: > 0 } ? outcome.Code : null,
+            snapshot.DiscoveryPartial,
+            [.. snapshot.Sources.Select(source =>
+            {
+                var review = screening[source.SourceId].FirstOrDefault();
+                return new AcademicWorkflowSourceDto(
+                    source.SourceId, source.Title, source.Authors, source.PublicationYear,
+                    source.SourceType, source.AccessLevel.ToString(), source.AbstractText,
+                    source.IdentifierKind == AcademicIdentifierKind.Doi ? source.IdentifierValue : null,
+                    source.IdentifierKind == AcademicIdentifierKind.Isbn ? source.IdentifierValue : null,
+                    AcademicSources.AcademicProviderLinkPolicy.Project(source.Url),
+                    review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote);
+            })],
+            snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
+            ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original");
     }
 
     private static AcademicResearchPlanDto ToPlan(AcademicResearchPlan plan) => new(

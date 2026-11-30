@@ -17,6 +17,7 @@ public sealed class AcademicWorkflowSnapshot
 {
     public required Guid ProjectId { get; init; }
     public required Guid WorkspaceId { get; init; }
+    public Guid? CreatedByUserId { get; init; }
 
     /// <summary>Client-stable key that makes project creation idempotent.</summary>
     public required string RequestKey { get; init; }
@@ -41,6 +42,12 @@ public sealed class AcademicWorkflowSnapshot
     public long Revision { get; set; }
 
     public AcademicResearchPlan? Plan { get; set; }
+    public bool DiscoveryPartial { get; set; }
+    /// <summary>Set in the same transaction that saves the verified report and bibliography.</summary>
+    public Guid? ReportJobId { get; set; }
+    // Only the presentation of the report changes. Chapters remain the original verified artifact.
+    public Dictionary<string, string>? WritingEdits { get; set; }
+    public string? LastWritingPreviewToken { get; set; }
     public List<AcademicSourceRecord> Sources { get; set; } = [];
     public List<AcademicScreeningDecisionRecord> Screening { get; set; } = [];
     public List<AcademicEvidenceItem> Evidence { get; set; } = [];
@@ -142,6 +149,7 @@ public sealed record AcademicPendingApproval
     public required long CheckpointRevision { get; init; }
     public required string ApprovalKey { get; init; }
     public required DateTime RequestedAtUtc { get; init; }
+    public bool RequiresSourceSelection { get; init; }
     public IReadOnlyList<string> ReviewerPrompts { get; init; } = [];
 }
 
@@ -152,6 +160,7 @@ public sealed record AcademicApprovalRecord
     public required long CheckpointRevision { get; init; }
     public required AcademicApprovalDecision Decision { get; init; }
     public string? Notes { get; init; }
+    public IReadOnlyList<string>? IncludedSourceIds { get; init; }
     public required Guid DecidedByUserId { get; init; }
     public required DateTime DecidedAtUtc { get; init; }
 }

@@ -31,7 +31,8 @@ public sealed record AcademicReportSourceRow(
     bool FullTextAccessed,
     /// <summary>Rendered beside every entry whose holdings fall short of the document itself, so a
     /// reader can never infer the work was read from the bibliography alone.</summary>
-    string AccessNote);
+    string AccessNote,
+    AcademicScholarlyCitation? ScholarlyCitation = null);
 
 public sealed record AcademicReportBlockModel(
     string Type,
@@ -179,7 +180,7 @@ public static class AcademicSavedReportReader
 
         var keyFindings = ReadBlocks(TryProperty(root, "keyFindings", out var findingsElement) ? findingsElement : default);
         var sections = ReadSections(sectionsElement);
-        var orderedSources = ReadSources(sources, language);
+        var orderedSources = ReadSources(job, sources, language);
 
         var cited = new List<string>();
         foreach (var block in keyFindings.Concat(sections.SelectMany(section => section.Blocks)))
@@ -297,7 +298,7 @@ public static class AcademicSavedReportReader
             ? array.EnumerateArray().Where(entry => entry.ValueKind == JsonValueKind.String).Select(entry => entry.GetString()!).ToArray()
             : null;
 
-    private static IReadOnlyList<AcademicReportSourceRow> ReadSources(IReadOnlyList<ResearchSource> sources, string language)
+    private static IReadOnlyList<AcademicReportSourceRow> ReadSources(GenerationJob job, IReadOnlyList<ResearchSource> sources, string language)
     {
         var ordered = sources
             .OrderBy(source => source.Rank)
@@ -306,6 +307,7 @@ public static class AcademicSavedReportReader
         var labels = AcademicSavedReport.LabelsFor(language);
         return ordered.Select(source =>
         {
+            var citation = AcademicScholarlyCitation.Read(job, source);
             var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase)
                 || source.StoredFileId is not null;
             // Three different claims, kept apart on purpose. A search-result snippet, or an excerpt the
@@ -325,7 +327,7 @@ public static class AcademicSavedReportReader
                         : ("metadata_only", labels.MetadataOnlyNote);
             return new AcademicReportSourceRow(
                 source.CitationId,
-                source.Title,
+                citation?.Title ?? source.Title,
                 source.Publisher,
                 source.Url ?? source.CanonicalUrl,
                 source.PublishedAt?.ToString("yyyy", CultureInfo.InvariantCulture),
@@ -339,7 +341,8 @@ public static class AcademicSavedReportReader
                 uploaded || extracted,
                 tier,
                 uploaded,
-                note);
+                citation is null ? note : $"{AcademicScholarlyCitation.AbstractNote(language)} {citation.SourceAccessNote}".TrimEnd(),
+                citation);
         }).ToArray();
     }
 
@@ -355,6 +358,8 @@ public static class AcademicSavedReportReader
         canonical.Append(job.ResultJson).Append('\u001f');
         foreach (var source in sources)
         {
+            if (source.ScholarlyCitation is { } citation)
+                canonical.Append(JsonSerializer.Serialize(citation)).Append('\u001f');
             canonical
                 .Append(source.CitationId).Append('|')
                 .Append(source.Title).Append('|')
