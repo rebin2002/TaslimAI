@@ -21,7 +21,8 @@ namespace Taslim.Api.Tests;
 
 public sealed class PasswordRecoveryApiFactory : WebApplicationFactory<Program>
 {
-    private readonly SqliteConnection connection = new("DataSource=:memory:");
+    private readonly string connectionString;
+    private readonly SqliteConnection connection;
     private readonly TimeSpan? resetTokenLifetime;
     private readonly Dictionary<string, string?> recoverySettings = new()
     {
@@ -42,8 +43,17 @@ public sealed class PasswordRecoveryApiFactory : WebApplicationFactory<Program>
         recoverySettings["PasswordRecovery:Enabled"] = recoveryEnabled ? "true" : "false";
         this.resetTokenLifetime = resetTokenLifetime;
         recoverySettingsSource = new RecoverySettingsSource(recoverySettings);
+        connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = $"taslim-password-recovery-{Guid.NewGuid():N}",
+            Mode = SqliteOpenMode.Memory,
+            Cache = SqliteCacheMode.Shared,
+            DefaultTimeout = 30,
+        }.ToString();
+        // Keep the named in-memory database alive, but give each EF scope its own connection.
+        connection = new SqliteConnection(connectionString);
         connection.Open();
-        using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connectionString).Options);
         db.Database.EnsureCreated();
     }
 
@@ -54,8 +64,7 @@ public sealed class PasswordRecoveryApiFactory : WebApplicationFactory<Program>
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
-            services.AddSingleton(connection);
-            services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection));
+            services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connectionString));
             services.RemoveAll<IEmailSender>();
             services.AddSingleton<IEmailSender>(EmailSender);
             if (resetTokenLifetime is { } tokenLifetime)
