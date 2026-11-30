@@ -56,7 +56,12 @@ internal static class PdfParser
             {
                 var separator = remaining.IndexOfAny('\r', '\n');
                 var line = separator < 0 ? remaining : remaining[..separator];
-                if (!AppendLine(line)) return Ready();
+                // Distinguish the physical page headings emitted above from page text.
+                if (line.StartsWith("[Page ", StringComparison.Ordinal) || line.StartsWith("[Document content truncated", StringComparison.Ordinal))
+                {
+                    if (!AppendLine(" " + line.ToString())) return Ready();
+                }
+                else if (!AppendLine(line)) return Ready();
                 if (separator < 0) break;
                 var separatorLength = remaining[separator..].StartsWith("\r\n", StringComparison.Ordinal) ? 2 : 1;
                 remaining = remaining[(separator + separatorLength)..];

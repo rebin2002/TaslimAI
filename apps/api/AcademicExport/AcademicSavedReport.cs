@@ -341,7 +341,8 @@ public static class AcademicSavedReportReader
                 uploaded || extracted,
                 tier,
                 uploaded,
-                citation is null ? note : $"{AcademicScholarlyCitation.AbstractNote(language)} {citation.SourceAccessNote}".TrimEnd(),
+                citation?.ReviewedPdfPage is int page ? AcademicScholarlyCitation.PdfNote(language, page) :
+                    citation is null ? note : $"{AcademicScholarlyCitation.AbstractNote(language)} {citation.SourceAccessNote}".TrimEnd(),
                 citation);
         }).ToArray();
     }

@@ -43,6 +43,11 @@ public sealed class AcademicWorkflowSnapshot
 
     public AcademicResearchPlan? Plan { get; set; }
     public bool DiscoveryPartial { get; set; }
+    // A new source review can produce identical text but must execute and approve its own downstream checkpoints.
+    public long? SourceReviewRevision { get; set; }
+    public bool HadRemovedPrivateSource { get; set; }
+    [JsonIgnore]
+    public bool HasPrivateSourceHistory => HadRemovedPrivateSource || Sources.Any(s => s.ReviewedPdf is not null);
     /// <summary>Set in the same transaction that saves the verified report and bibliography.</summary>
     public Guid? ReportJobId { get; set; }
     // Only the presentation of the report changes. Chapters remain the original verified artifact.
@@ -414,6 +419,8 @@ public static class AcademicWorkflowSerialization
         };
 
         var json = JsonSerializer.Serialize(slice, slice.GetType(), Options);
+        if (stage >= AcademicStage.Screen && snapshot.SourceReviewRevision is long sourceReview)
+            json = $"{sourceReview.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{json}";
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(json));
         return Convert.ToHexString(hash).ToLowerInvariant();
     }

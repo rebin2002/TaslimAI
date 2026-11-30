@@ -23,7 +23,7 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
 
     public bool IsConfigured => options.Enabled && options.CrossrefEnabled;
 
-    public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default)
+    public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
     {
         if (!IsConfigured)
             return new AcademicDoiValidationResult { IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.Configuration };
@@ -36,7 +36,7 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
         try
         {
             var endpoint = AcademicEndpoint.Create(options.CrossrefBaseUrl, $"works/{pathSafe}");
-            var response = await gateway.GetJsonAsync(endpoint, cancellationToken, NotFound);
+            var response = await gateway.GetJsonAsync(endpoint, cancellationToken, NotFound, allowance);
             if (response.StatusCode == 404 || !response.IsSuccess)
                 return new AcademicDoiValidationResult { ResolvedDoi = normalized, IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.NotFound };
             if (!response.Root.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)

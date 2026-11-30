@@ -55,6 +55,8 @@ public sealed class AcademicEvidenceProjector(ILiteratureAppraiser appraiser, IA
 
         foreach (var source in snapshot.Sources.OrderBy(s => s.SourceId, StringComparer.Ordinal))
         {
+            // The matrix is workspace-wide. Keep private file metadata and excerpts in the creator's report.
+            if (source.ReviewedPdf is not null) continue;
             cancellationToken.ThrowIfCancellationRequested();
             var sourceGuid = DeriveSourceId(snapshot.ProjectId, source.SourceId);
             labels[sourceGuid] = source.Title;

@@ -42,6 +42,7 @@ public static class AcademicSourceServiceCollectionExtensions
         services.AddSingleton<IAcademicBookCatalogProvider>(sp => sp.GetRequiredService<GoogleBooksAdapter>());
         services.AddSingleton<IAcademicDoiValidator>(sp => sp.GetRequiredService<CrossrefDoiAdapter>());
         services.AddSingleton<IAcademicSourceDiscoveryService, AcademicSourceDiscoveryService>();
+        services.AddScoped<Taslim.Api.AcademicIntegration.AcademicProjectCatalog>();
         return services;
     }
 

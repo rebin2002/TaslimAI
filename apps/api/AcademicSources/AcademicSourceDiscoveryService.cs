@@ -50,7 +50,7 @@ public sealed class AcademicSourceDiscoveryService(
         // is no capable source, and the caller turns that into an unavailable response.
         var textWorkProviders = workSearchProviders.Where(provider => provider.IsConfigured && (normalized.Scope switch
         {
-            AcademicCatalogSearchScope.OpenAlexBooks or AcademicCatalogSearchScope.OpenAlexBookChapters => provider.ProviderKey == OpenAlexWorksAdapter.Key,
+            AcademicCatalogSearchScope.ExactDoi or AcademicCatalogSearchScope.OpenAlexBooks or AcademicCatalogSearchScope.OpenAlexBookChapters => provider.ProviderKey == OpenAlexWorksAdapter.Key,
             AcademicCatalogSearchScope.NonBookCatalogs => provider.ProviderKey != GoogleBooksAdapter.Key,
             _ => true,
         })).ToArray();
@@ -147,7 +147,7 @@ public sealed class AcademicSourceDiscoveryService(
             }
             try
             {
-                var result = await validator.ValidateAsync(doi, participantToken);
+                var result = await validator.ValidateAsync(doi, participantToken, normalized.Allowance);
                 validations.Add(result with { SubmittedDoi = result.SubmittedDoi ?? doi });
                 if (result.IsRegistered && result.Source is { } source) records.AddRange(RequireOpenLocation([source]));
             }

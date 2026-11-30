@@ -120,6 +120,16 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
         CancellationToken cancellationToken) =>
         TryCommitCoreAsync(snapshot, expectedRevision, checkpointKey, expectedAttemptId: null, enforceAttemptFence: false, cancellationToken);
 
+    internal Task<AcademicCommitOutcome> TryCommitSourceReviewAsync(
+        AcademicWorkflowSnapshot snapshot, long expectedRevision, Guid ownerId, CancellationToken cancellationToken, string? removedSourceId)
+    {
+        var key = $"source-review:{snapshot.ProjectId:N}:{snapshot.Revision}";
+        if (removedSourceId is not null)
+            key += $"|remove:{DeriveCheckpointId(removedSourceId):N}|{ownerId:N}";
+        return TryCommitCoreAsync(snapshot, expectedRevision, key,
+            expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
+    }
+
     public Task<AcademicCommitOutcome> TryCommitAttemptAsync(
         AcademicWorkflowSnapshot snapshot,
         long expectedRevision,
@@ -142,7 +152,8 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
         string checkpointKey,
         Guid? expectedAttemptId,
         bool enforceAttemptFence,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? requireCurrentMember = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         if (snapshot.Revision != expectedRevision + 1)
@@ -195,9 +206,12 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
                 committed.ReportJobId = report.Id;
             }
             var json = AcademicWorkflowSerialization.Serialize(committed);
-            var affected = await _db.Set<AcademicWorkflowProjectEntity>()
-                .Where(e => e.ProjectId == snapshot.ProjectId && e.Revision == expectedRevision)
-                .ExecuteUpdateAsync(setters => setters
+            var projectRows = _db.Set<AcademicWorkflowProjectEntity>()
+                .Where(e => e.ProjectId == snapshot.ProjectId && e.WorkspaceId == snapshot.WorkspaceId && e.Revision == expectedRevision);
+            if (requireCurrentMember is Guid userId)
+                projectRows = projectRows.Where(e => _db.Set<Domain.WorkspaceMember>().Any(m =>
+                    m.UserId == userId && m.WorkspaceId == e.WorkspaceId && !m.Workspace.IsArchived));
+            var affected = await projectRows.ExecuteUpdateAsync(setters => setters
                     .SetProperty(e => e.SnapshotJson, json)
                     .SetProperty(e => e.Revision, snapshot.Revision)
                     .SetProperty(e => e.State, snapshot.State.ToString())

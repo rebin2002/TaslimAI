@@ -92,7 +92,7 @@ public sealed record AcademicBudgetRaiseInput
 /// evidence projection watermark that keeps the Phase B tables consistent with the
 /// last committed snapshot.
 /// </summary>
-public sealed class AcademicProjectsService(
+public sealed partial class AcademicProjectsService(
     EfAcademicWorkflowStateStore store,
     AcademicWorkflowOrchestrator engine,
     AcademicEvidenceProjector projector,
@@ -189,6 +189,9 @@ public sealed class AcademicProjectsService(
                     Code = "STATE_STORE_CONFLICT",
                     Detail = "Intake collided with an existing request key but the project could not be loaded.",
                 };
+            if (existing.HasPrivateSourceHistory &&
+                (createdByUserId is null || AcademicWorkflowReport.OwnerUserId(existing) != createdByUserId))
+                return AcademicProjectServiceResult.NotFound();
             return new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,

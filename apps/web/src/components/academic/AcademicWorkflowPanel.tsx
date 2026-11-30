@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, api, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { AcademicProjectSourceIntake, type SourceChange } from "./AcademicProjectSourceIntake";
 import { AcademicWritingReview } from "./AcademicWritingReview";
 import { AcademicWorkflowReview, AcademicWorkflowOutputs } from "./AcademicWorkflowReview";
 import type { AcademicBrief, Methodology } from "./academicBrief";
@@ -147,6 +148,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
   const [listing, setListing] = useState(true);
   const [busy, setBusy] = useState(false);
   const [writingBusy, setWritingBusy] = useState(false);
+  const [sourceNotice, setSourceNotice] = useState<{ projectId: string; revision: number } | null>(null);
   const [error, setError] = useState("");
   const requestKeyRef = useRef<{ signature: string; key: string } | null>(null);
   const workspaceIdRef = useRef(workspaceId);
@@ -370,6 +372,33 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
     }
   }
 
+  const changeSources: SourceChange = async submit => {
+    const target = project?.project.projectId;
+    if (!workspaceId || !target || busy || selectedIdRef.current !== target) return;
+    const generation = ++intentGenerationRef.current;
+    const workspaceGeneration = workspaceGenerationRef.current;
+    const current = () => isCurrentAcademicProjectIntent(workspaceId, workspaceGeneration, generation,
+      workspaceIdRef.current, workspaceGenerationRef.current, intentGenerationRef.current) && selectedIdRef.current === target;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await submit();
+      if (!current()) return;
+      if (next.project.projectId === target && next.project.workspaceId === workspaceId) {
+        remember(next);
+        setSourceNotice({ projectId: target, revision: next.project.revision });
+      }
+      else setError(t("workflow.accessChanged"));
+    } catch (cause) {
+      if (!current()) return;
+      if (cause instanceof ApiError && cause.status === 409) await refreshAfterConflict(target, workspaceId, current);
+      else setError(cause instanceof ApiError && (cause.status === 400 || cause.status === 422)
+        ? t("intake.addFailed") : safeAcademicError(cause, t));
+    } finally {
+      if (current()) setBusy(false);
+    }
+  };
+
   async function resume() {
     const targetProjectId = project?.project.projectId;
     if (!workspaceId || !project || !targetProjectId || busy || project.pendingApproval || project.activeAttemptId
@@ -536,6 +565,12 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                 </ol>
               </div>
 
+              {displayedProject.canEditSources ? (
+                <AcademicProjectSourceIntake key={JSON.stringify([workspaceId, displayedProject.project.projectId, displayedProject.project.revision])}
+                  project={displayedProject} busy={busy || writingBusy} commit={changeSources} onConflict={() => loadSelected("stale")} t={t} />
+              ) : null}
+              {sourceNotice?.projectId === displayedProject.project.projectId && sourceNotice.revision === displayedProject.project.revision
+                ? <p role="status" className={styles.workflowSubtle}>{t("intake.ready")}</p> : null}
               <AcademicWorkflowOutputs project={displayedProject} t={t} />
               {displayedProject.project.state === "Completed" && displayedProject.reportJobId && displayedProject.writingMode ? (
                 <AcademicWritingReview key={displayedProject.project.projectId} projectId={displayedProject.project.projectId}
@@ -548,6 +583,8 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                   project={displayedProject}
                   busy={busy}
                   onApprove={approveCheckpoint}
+                  onRemove={sourceId => changeSources(() => api.reviewAcademicSources(
+                    displayedProject.project.projectId, displayedProject.project.revision, sourceId))}
                   t={t}
                 />
               ) : null}

@@ -16,7 +16,8 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         var plan = snapshot.Plan;
         if (plan is null)
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_PLAN_REQUIRED", "The saved research plan is missing.", false));
-        if (plan.RequireFullText)
+        if (plan.RequireFullText && !snapshot.Sources.Any(s =>
+            snapshot.IncludedSourceIds.Contains(s.SourceId) && AcademicPdfEvidence.HasReviewedPassage(s)))
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_FULL_TEXT_REQUIRED",
                 "This plan requires reviewed full texts. Catalogue records and abstracts cannot satisfy that criterion.", false));
 
@@ -32,8 +33,21 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         foreach (var source in snapshot.Sources.Where(s => included.Contains(s.SourceId)))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (source.IsRetracted || !AcademicAccessRules.MayCarryContent(source.AccessLevel) ||
-                string.IsNullOrWhiteSpace(source.AbstractText)) continue;
+            if (source.IsRetracted || source.NeedsEditorialReview || !AcademicAccessRules.MayCarryContent(source.AccessLevel)) continue;
+            if (source.ReviewedPdf is { } pdf && AcademicPdfEvidence.HasReviewedPassage(source))
+            {
+                evidence.Add(new AcademicEvidenceItem
+                {
+                    EvidenceId = $"pdf-{source.SourceId}-{pdf.PageNumber}",
+                    SourceId = source.SourceId,
+                    Topic = plan.Keywords.FirstOrDefault(k => MatchingPhrase(pdf.Passage, k)) ?? "rq",
+                    Content = pdf.Passage,
+                    Locator = AcademicPdfEvidence.Locator(pdf),
+                    Verbatim = true,
+                });
+                continue;
+            }
+            if (plan.RequireFullText || string.IsNullOrWhiteSpace(source.AbstractText)) continue;
 
             var index = 0;
             foreach (var passage in SelectPassages(source.AbstractText, plan.Keywords, snapshot.Request.MaxEvidencePerSource))
@@ -52,7 +66,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
 
         return Task.FromResult(evidence.Count == 0
             ? AcademicStageOutcome.Failure("ACADEMIC_NO_REVIEWED_EVIDENCE",
-                "Select at least one non-retracted work with an accessible abstract to create a report.", false)
+                "Select a work with an accessible abstract or a verified PDF passage to create a report.", false)
             : AcademicStageOutcome.Completed(new AcademicStageOutput { Evidence = evidence }));
     }
 
@@ -111,8 +125,8 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         Collect(text[start..]);
         if (candidates.Count == 0) return [];
         int RoleRank(Passage p) => p.Role switch { "Interpretation" => 4, "Results" => 3, "Limitations" => 2, "Methods" => 1, _ => 0 };
-        var ranked = candidates.OrderByDescending(RoleRank)
-            .ThenByDescending(p => keywords.Count(k => MatchingPhrase(p.Text, k))).ToArray();
+        var ranked = candidates.OrderByDescending(p => keywords.Count(k => MatchingPhrase(p.Text, k)))
+            .ThenByDescending(RoleRank).ToArray();
         // Keep distinct author conclusions, results and limitations when they fit. Avoid
         // reproducing a whole abstract across several claims, even when a source ranks highly.
         var selected = new List<Passage>();
@@ -170,7 +184,7 @@ public sealed class AcademicSynthesizeStageHandler : IAcademicStageHandler
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = context.Snapshot;
-        var copy = AcademicReportCopy.For(snapshot.Request.Language);
+        var copy = AcademicReportCopy.ForReviewedSources(snapshot);
         if (snapshot.Evidence.Count == 0 || snapshot.Plan is null)
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_NO_REVIEWED_EVIDENCE",
                 "No reviewed source passages were available to synthesize.", false));
