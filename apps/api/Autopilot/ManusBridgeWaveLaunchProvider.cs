@@ -27,7 +27,7 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
     public const string Key = "manus-bridge";
 
     /// <summary>Bounded size of an accepted bridge response body.</summary>
-    private const int MaxResponseCharacters = 100_000;
+    private const int MaxResponseBytes = 128 * 1024;
 
     private readonly HttpClient http;
     private readonly AutopilotOptions settings;
@@ -77,7 +77,9 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
 
         try
         {
-            using var response = await http.SendAsync(message, cancellationToken);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(http.Timeout);
+            using var response = await http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (!response.IsSuccessStatusCode)
             {
                 var code = $"bridge_status_{(int)response.StatusCode}";
@@ -86,7 +88,9 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
                     : WaveLaunchProviderResult.Rejected(code, "The bridge refused the task request.");
             }
 
-            var body = await ReadBoundedAsync(response, cancellationToken);
+            var body = await ReadBoundedAsync(response, deadline.Token);
+            if (body is null)
+                return WaveLaunchProviderResult.Unavailable("bridge_response_unreadable", "The bridge response exceeded the limit or could not be read.");
             var externalTaskId = ExtractExternalTaskId(body);
             if (string.IsNullOrWhiteSpace(externalTaskId))
                 return WaveLaunchProviderResult.Unavailable("bridge_task_identity_missing", "The bridge response did not contain a task identity.");
@@ -100,6 +104,10 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
         catch (HttpRequestException)
         {
             return WaveLaunchProviderResult.Unavailable("bridge_unreachable", "The bridge could not be reached.");
+        }
+        catch (IOException)
+        {
+            return WaveLaunchProviderResult.Unavailable("bridge_response_unreadable", "The bridge response could not be read.");
         }
         catch (JsonException)
         {
@@ -121,10 +129,12 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
 
         try
         {
-            using var response = await http.SendAsync(message, cancellationToken);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(http.Timeout);
+            using var response = await http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (!response.IsSuccessStatusCode) return null;
 
-            var body = await ReadBoundedAsync(response, cancellationToken);
+            var body = await ReadBoundedAsync(response, deadline.Token);
             return ParseTaskState(body);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -132,6 +142,10 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
             return null;
         }
         catch (HttpRequestException)
+        {
+            return null;
+        }
+        catch (IOException)
         {
             return null;
         }
@@ -268,10 +282,22 @@ public sealed class ManusBridgeWaveLaunchProvider : IWaveLaunchProvider
         (int)status >= 500 || status == System.Net.HttpStatusCode.RequestTimeout
         || status == System.Net.HttpStatusCode.TooManyRequests;
 
-    private static async Task<string> ReadBoundedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private static async Task<string?> ReadBoundedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        return body.Length <= MaxResponseCharacters ? body : body[..MaxResponseCharacters];
+        var bytes = await ManusTaskListInventoryPageSource.ReadBoundedAsync(response.Content, cancellationToken, MaxResponseBytes);
+        if (bytes is null) return null;
+
+        using var bounded = new ByteArrayContent(bytes);
+        bounded.Headers.ContentType = response.Content.Headers.ContentType;
+        try
+        {
+            return await bounded.ReadAsStringAsync(cancellationToken);
+        }
+        catch (InvalidOperationException)
+        {
+            // The declared character encoding is unsupported.
+            return null;
+        }
     }
 
     private bool TryResolveBaseUri(out Uri baseUri)
