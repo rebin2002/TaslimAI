@@ -53,6 +53,18 @@ public sealed class AcademicProposalDesignTests
     }
 
     [Theory]
+    [InlineData("Document participant experiences in new diary entries.", true)]
+    [InlineData("Analyse published interviews and existing policy documents.", false)]
+    public void The_verb_document_and_preexisting_interview_records_have_distinct_ethics(string planned, bool participantEthics)
+    {
+        var plan = AcademicWorkflowFixtures.Plan() with { Method = AcademicMethod.Qualitative, PlannedMethods = planned };
+        var sections = AcademicProposalDesign.Sections(Snapshot("en", plan));
+        var ethics = Assert.Single(sections[3].Paragraphs);
+        Assert.Equal(participantEthics, ethics.Contains("take part"));
+        Assert.Equal(!participantEthics, ethics.Contains("reuse permissions"));
+    }
+
+    [Theory]
     [InlineData("ar", "تحليل الوثائق الرسمية والمحفوظات", "إعادة استخدامها")]
     [InlineData("ckb", "پشکنینی بەڵگەنامە و ئەرشیف", "بەکارهێنانەوەی")]
     [InlineData("zh", "分析公开文件与档案", "再利用许可")]

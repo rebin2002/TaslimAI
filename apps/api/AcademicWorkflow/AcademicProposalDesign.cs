@@ -100,8 +100,10 @@ internal static class AcademicProposalDesign
 
     private static bool UsesOnlyDocuments(string? procedures, bool interviews) =>
         !string.IsNullOrWhiteSpace(procedures) && !interviews &&
-        ContainsAny(procedures, "archiv", "document", "desk research", "secondary data", "secondary analysis",
-            "existing records", "published records", "تحليل الوثائق", "وثائق رسمية", "أرشيف", "سجلات قائمة",
+        ContainsAny(procedures, "archival", "archives", "archived", "documentary", "document analysis",
+            "document review", "analysis of documents", "policy documents", "official documents", "public documents",
+            "existing documents", "published documents", "desk research", "secondary data", "secondary analysis",
+            "existing records", "published records", "published interviews", "existing interview transcripts", "تحليل الوثائق", "وثائق رسمية", "أرشيف", "سجلات قائمة",
             "بەڵگەنامە", "ئەرشیف", "تۆمارە هەبووەکان", "档案", "文献", "公开文件", "既有记录") &&
         !ContainsAny(procedures, "focus group", "participant observation", "field observation", "fieldwork",
             "questionnaire", "survey participants", "administer a survey", "recruit",

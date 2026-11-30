@@ -67,7 +67,7 @@ public static class AcademicExportFileValidator
             // nested spelling, every section decoded to an empty heading with no blocks, and this
             // document still "passed": title page, summary, references, no report.
             foreach (var bodyText in report.Sections.SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text))
-                .Select(block => layout.Scholarly ? layout.WithCitations(block.Text, block.CitationIds) : block.Text!).Take(3))
+                .Select(block => layout.Scholarly ? layout.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration) : block.Text!).Take(3))
                 if (!allText.Contains(Collapse(bodyText), StringComparison.Ordinal) && !allText.Contains(bodyText, StringComparison.Ordinal))
                     violations.Add("docx-body-content-missing");
 

@@ -35,7 +35,7 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
             return fallback;
         }
 
-        void Add(int section, string paragraph, IReadOnlyList<string>? ids = null, AcademicInlineQuote? quote = null)
+        void Add(int section, string paragraph, IReadOnlyList<string>? ids = null, AcademicInlineQuote? quote = null, bool generatedNarration = false)
         {
             foreach (var chunk in Chunks(paragraph))
             {
@@ -43,7 +43,7 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
                 {
                     BlockId = $"chapter-{section + 1}-block-{sections[section].Count + 1}",
                     Kind = AcademicBlockKind.Paragraph, Text = chunk, CitationSourceIds = ids ?? [],
-                    Quotes = quote is null ? [] : [quote],
+                    Quotes = quote is null ? [] : [quote], GeneratedNarration = generatedNarration,
                 });
             }
         }
@@ -66,14 +66,18 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
 
         // Only reviewed, attributable analytical themes go into the narrative. A saved
         // older synthesis may still contain search-term inventories, which are discovery metadata.
+        var complementary = assessment.HasCrossSourceComparison ? null : AcademicComplementaryEvidence.Discussion(snapshot);
         foreach (var theme in snapshot.Themes.Where(theme =>
             assessment.TopicalComparisonIds.Contains(theme.ThemeId) ||
             theme.ThemeId.StartsWith("theoretical-scope-", StringComparison.Ordinal)))
         {
             var evidenceIds = theme.SupportingEvidenceIds.Concat(theme.ContradictingEvidenceIds).ToArray();
             if (evidenceIds.Length == 0 || !evidenceIds.All(passages.ContainsKey)) continue;
-            Add(literature, theme.Statement, evidenceIds.Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray());
+            if (complementary.HasValue && theme.ThemeId.StartsWith("theoretical-scope-", StringComparison.Ordinal) &&
+                evidenceIds.All(id => complementary.Value.SourceIds.Contains(passages[id].SourceId))) continue;
+            Add(literature, theme.Statement, evidenceIds.Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray(), generatedNarration: true);
         }
+        if (complementary is { } contextNote) Add(literature, contextNote.Paragraph, contextNote.SourceIds);
         var includedSources = snapshot.IncludedSourceIds;
         foreach (var item in snapshot.Evidence)
         {

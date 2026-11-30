@@ -67,7 +67,7 @@ public static class AcademicReportDocxRenderer
             body.Append(Paragraph(report.Title, null, spec, centered: true, sizePt: spec.HeadingSizePt(1), bold: spec.HeadingsBold));
             if (!string.IsNullOrWhiteSpace(report.Subtitle))
                 body.Append(Paragraph(report.Subtitle!, null, spec, centered: true));
-            body.Append(Paragraph($"Saved {report.GeneratedAtUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}", null, spec, centered: true));
+            body.Append(Paragraph(report.SavedDate, null, spec, centered: true));
             body.Append(PageBreak());
         }
         else
@@ -82,11 +82,7 @@ public static class AcademicReportDocxRenderer
 
         if (spec.IncludesApprovalPage)
         {
-            foreach (var role in new[] { "Supervisor", "Examiner" })
-            {
-                body.Append(Paragraph($"{role} name: ______________________________", null, spec));
-                body.Append(Paragraph($"{role} signature: ________________________  Date: ____________", null, spec));
-            }
+            foreach (var line in report.ApprovalLines) body.Append(Paragraph(line, null, spec));
             body.Append(PageBreak());
         }
 
@@ -104,7 +100,7 @@ public static class AcademicReportDocxRenderer
         if (spec.IncludeToc)
         {
             body.Append(Paragraph(labels.ContentsHeading, "Heading1", spec));
-            body.Append(TocField(spec));
+            body.Append(TocField(spec, report.ContentsFieldHint));
             body.Append(PageBreak());
         }
         // WordprocessingML allows exactly one SectionProperties as a direct child of the body: the final
@@ -202,13 +198,13 @@ public static class AcademicReportDocxRenderer
                     foreach (var item in list)
                     {
                         var marker = block.Type.Equals("numbered_list", StringComparison.OrdinalIgnoreCase) ? $"{number++}.  " : "•  ";
-                        yield return Paragraph(marker + citations.WithCitations(item, block.CitationIds), null, spec,
+                        yield return Paragraph(marker + citations.WithCitations(item, block.CitationIds, block.GeneratedNarration), null, spec,
                             indentLeftPt: spec.IsRtl ? 0 : 18, indentRightPt: spec.IsRtl ? 18 : 0);
                     }
                 }
                 else
                 {
-                    var prose = citations.WithCitations(block.Text, block.CitationIds);
+                    var prose = citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
                     if (!string.IsNullOrWhiteSpace(prose)) yield return Paragraph(prose, null, spec);
                 }
                 break;
@@ -229,17 +225,17 @@ public static class AcademicReportDocxRenderer
                     // markers below still render, so nothing the student saved disappears.
                     var gridRows = Rectangularize(tableRows, out var gridWidth);
                     if (hasCaption)
-                        yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds), null, spec);
+                        yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration), null, spec);
                     if (gridWidth > 0)
                         yield return BuildTable(spec, gridRows);
                     if (!hasCaption && block.CitationIds.Count > 0)
                         yield return Paragraph(citations.Markers(block.CitationIds), null, spec, italic: true);
                 }
                 else
-                    yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds), null, spec);
+                    yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration), null, spec);
                 break;
             default:
-                var text = citations.WithCitations(block.Text, block.CitationIds);
+                var text = citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
                 if (!string.IsNullOrWhiteSpace(text))
                     yield return Paragraph(text, null, spec);
                 break;
@@ -307,7 +303,7 @@ public static class AcademicReportDocxRenderer
         return normalized;
     }
 
-    private static Paragraph TocField(AcademicDesignSpec spec)
+    private static Paragraph TocField(AcademicDesignSpec spec, string hint)
     {
         var properties = new ParagraphProperties();
         properties.Append(new ParagraphStyleId { Val = "TOCEntry" });
@@ -316,7 +312,7 @@ public static class AcademicReportDocxRenderer
         if (spec.IsRtl) properties.Append(new BiDi());
         var instruction = $"TOC \\o \"1-{Math.Max(1, spec.HeadingLevels)}\" \\h \\z \\u";
         var field = new SimpleField { Instruction = instruction };
-        field.Append(new Run(new Text("(Open in Word and accept the field update to populate the contents list.)") { Space = SpaceProcessingModeValues.Preserve }));
+        field.Append(new Run(new Text(hint) { Space = SpaceProcessingModeValues.Preserve }));
         return new Paragraph(properties, field);
     }
 

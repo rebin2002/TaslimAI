@@ -40,7 +40,7 @@ public sealed record AcademicReportBlockModel(
     string? Text,
     IReadOnlyList<string>? Items,
     IReadOnlyList<IReadOnlyList<string>>? Rows,
-    IReadOnlyList<string> CitationIds);
+    IReadOnlyList<string> CitationIds, bool GeneratedNarration = false);
 
 public sealed record AcademicReportSectionModel(string Heading, IReadOnlyList<AcademicReportBlockModel> Blocks);
 
@@ -96,12 +96,22 @@ public sealed class AcademicSavedReport
     public int SearchResultOnlySourceCount => Sources.Count(source => source.AccessTier == "search_result_only");
     public int ExtractedTextSourceCount => Sources.Count(source => source.AccessTier == "extracted_text");
 
+    public string SavedDate => (Language == "zh" ? "保存日期 " : "Saved ") + GeneratedAtUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    public IEnumerable<string> ApprovalLines => Language == "zh"
+        ? ["导师姓名：______________________________", "导师签名：________________________ 日期：____________", "评审人姓名：______________________________", "评审人签名：________________________ 日期：____________"]
+        : ["Supervisor name: ______________________________", "Supervisor signature: ________________________  Date: ____________",
+           "Examiner name: ______________________________", "Examiner signature: ________________________  Date: ____________"];
+    public string ContentsFieldHint => Language == "zh" ? "在 Word 中打开文件并更新目录。" : "(Open in Word and accept the field update to populate the contents list.)";
+
     private static readonly AcademicExportLabels DefaultLabels = LabelsFor("en");
 
     /// <summary>Stable labels for structural headings. Never content-bearing: no provider, model,
     /// routing or commercial wording is allowed to enter these strings (guarded in tests).</summary>
     public static AcademicExportLabels LabelsFor(string language) => language switch
     {
+        "zh" => new AcademicExportLabels("目录", "参考文献", "生成式人工智能使用声明", "学生尚未填写本声明。",
+            "参考文献旁的说明列出了本项目已查阅的材料。", "仅有目录记录，未查阅全文。", "仅有检索摘要，未查阅全文。",
+            "已保存摘录，未保存完整文献。", "摘要", "结论", "主要发现"),
         "ar" => new AcademicExportLabels(
             "جدول المحتويات",
             "المراجع",
@@ -176,10 +186,9 @@ public static class AcademicSavedReportReader
             || !TryProperty(root, "sections", out var sectionsElement) || sectionsElement.ValueKind != JsonValueKind.Array)
             throw new AcademicSavedReportException("ACADEMIC_REPORT_UNAVAILABLE", "The saved report payload is not in the expected shape.");
 
-        var language = AcademicRtlPolicy.NormalizeLanguage(
-            TryProperty(root, "language", out var languageElement) && languageElement.ValueKind == JsonValueKind.String
-                ? languageElement.GetString()
-                : null);
+        var storedLanguage = ReadOptionalString(root, "language")?.Trim();
+        var language = string.Equals(storedLanguage?.Split('-')[0], "zh", StringComparison.OrdinalIgnoreCase)
+            ? "zh" : AcademicRtlPolicy.NormalizeLanguage(storedLanguage);
 
         var keyFindings = ReadBlocks(TryProperty(root, "keyFindings", out var findingsElement) ? findingsElement : default);
         var sections = ReadSections(sectionsElement);
@@ -206,6 +215,7 @@ public static class AcademicSavedReportReader
             if (pdfCount > 0) holdings.Add(pdfCount == 1 ? "1 reviewed PDF passage" : $"{pdfCount} reviewed PDF passages");
             labels = labels with { IntegrityNote = language switch
             {
+                "zh" => $"本文引用的材料包括 {abstracts} 篇摘要和 {pdfCount} 段已核对的 PDF 摘录。",
                 "ar" => "توضح الملاحظة بجانب كل مرجع المواد التي تمت مراجعتها.",
                 "ku" => "تێبینیی تەنیشت هەر سەرچاوەیەک ئەو ماددەیە دیاری دەکات کە پێداچوونەوەی بۆ کراوە.",
                 _ => holdings.Count == 0 ? "No reviewed sources are recorded." : "Evidence cited in this document comes from " + string.Join(" and ", holdings) + ".",
@@ -309,7 +319,8 @@ public static class AcademicSavedReportReader
                     .ToArray()
                 : null;
             var citations = ReadStrings(block, "citationIds") ?? Array.Empty<string>();
-            blocks.Add(new AcademicReportBlockModel(type, ReadOptionalString(block, "text"), items, rows, citations));
+            blocks.Add(new AcademicReportBlockModel(type, ReadOptionalString(block, "text"), items, rows, citations,
+                TryProperty(block, "generatedNarration", out var flag) && flag.ValueKind == JsonValueKind.True));
         }
         return blocks;
     }

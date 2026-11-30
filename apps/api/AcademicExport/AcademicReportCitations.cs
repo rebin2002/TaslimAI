@@ -11,11 +11,13 @@ public sealed class AcademicReportCitations
     private readonly Dictionary<string, string> authors = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> yearSuffix = new(StringComparer.Ordinal);
     private readonly AcademicCitationStyle? style;
+    private readonly string language;
     public bool Scholarly => style.HasValue;
     public IReadOnlyList<AcademicReportSourceRow> References { get; }
 
     public AcademicReportCitations(AcademicSavedReport report)
     {
+        language = report.Language;
         byId = report.Sources.ToDictionary(row => row.CitationId, StringComparer.Ordinal);
         var styles = report.Sources.Select(row => row.ScholarlyCitation?.Style).Distinct().ToArray();
         style = styles.Length == 1 ? styles[0] : null;
@@ -149,8 +151,7 @@ public sealed class AcademicReportCitations
             var numbered = sources.OrderBy(row => numbers[row.CitationId]).Select(row =>
             {
                 var n = numbers[row.CitationId].ToString(CultureInfo.InvariantCulture);
-                var page = row.ScholarlyCitation!.ReviewedPdfPage;
-                return page is null ? n : style == AcademicCitationStyle.Ieee ? $"{n}, p. {page}" : $"{n} p. {page}";
+                return n + PdfLocator(row.ScholarlyCitation!);
             });
             return style == AcademicCitationStyle.Ieee ? "[" + string.Join("], [", numbered) + "]"
                 : "(" + string.Join(", ", numbered) + ")";
@@ -159,25 +160,40 @@ public sealed class AcademicReportCitations
         {
             var citation = row.ScholarlyCitation!;
             var author = authors.GetValueOrDefault(row.CitationId, citation.InTextAuthor!);
-            var page = citation.ReviewedPdfPage;
+            var locator = PdfLocator(citation);
             var year = (row.PublishedYear ?? "n.d.") + yearSuffix.GetValueOrDefault(row.CitationId, "");
             return style switch
             {
-                AcademicCitationStyle.Chicago => $"{author} {year}" + (page is null ? "" : $", {page}"),
-                AcademicCitationStyle.Mla9 => author + (page is null ? "" : $" {page}"),
-                _ => $"{author}, {year}" + (page is null ? "" : $", p. {page}"),
+                AcademicCitationStyle.Chicago => $"{author} {year}{locator}",
+                AcademicCitationStyle.Mla9 => author + locator,
+                _ => $"{author}, {year}{locator}",
             };
         }).Order(StringComparer.OrdinalIgnoreCase);
         return "(" + string.Join("; ", entries) + ")";
     }
 
-    public string WithCitations(string? text, IReadOnlyList<string> ids)
+    private string PdfLocator(AcademicScholarlyCitation citation)
+    {
+        if (citation.ReviewedPdfPage is not > 0) return "";
+        // The parser counts physical PDF pages. A journal's page range cannot establish
+        // the printed page on which the reviewer located this passage.
+        var page = citation.ReviewedPdfPage.Value.ToString(CultureInfo.InvariantCulture);
+        return language switch
+        {
+            "ar" => $"، صفحة {page} من ملف PDF",
+            "ku" => $"، لاپەڕەی {page}ی PDF",
+            "zh" => $"，PDF 第 {page} 页",
+            _ => $", PDF p. {page}",
+        };
+    }
+
+    public string WithCitations(string? text, IReadOnlyList<string> ids, bool generatedNarration = false)
     {
         if (!Scholarly) return AcademicReportDocxRenderer.WithCitations(text, ids);
         if (string.IsNullOrWhiteSpace(text) || ids.Count == 0) return text ?? "";
         var prose = text.TrimEnd();
         var marker = Markers(ids);
-        if (prose.EndsWith('.')) return prose[..^1] + " " + marker + ".";
+        if (prose.EndsWith('.')) return generatedNarration ? prose[..^1] + " " + marker + "." : prose + " " + marker;
         return prose + " " + marker + ".";
     }
 
@@ -186,9 +202,9 @@ public sealed class AcademicReportCitations
         if (block.CitationIds.Count == 0) yield break;
         if (block.Type.ToLowerInvariant() is "bullets" or "numbered_list" && block.Items is { Count: > 0 })
         {
-            foreach (var item in block.Items) yield return WithCitations(item, block.CitationIds);
+            foreach (var item in block.Items) yield return WithCitations(item, block.CitationIds, block.GeneratedNarration);
         }
-        else if (!string.IsNullOrWhiteSpace(block.Text)) yield return WithCitations(block.Text, block.CitationIds);
+        else if (!string.IsNullOrWhiteSpace(block.Text)) yield return WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
         else yield return Markers(block.CitationIds);
     }
 }

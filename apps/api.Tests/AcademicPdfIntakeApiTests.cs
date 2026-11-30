@@ -50,7 +50,14 @@ public partial class AcademicProjectsApiTests
         var pdf = new PdfDocumentBuilder();
         var font = pdf.AddStandard14Font(Standard14Font.Helvetica);
         pdf.AddPage(300, 120).AddText("Cover", 10, new PdfPoint(10, 80), font);
-        pdf.AddPage(300, 120).AddText(passage, 10, new PdfPoint(10, 80), font);
+        // Visual word gaps in many publisher PDFs come from independently positioned
+        // text runs. The page can be quoted normally even though it encodes no space glyphs.
+        var page = pdf.AddPage(300, 120);
+        page.AddText("The", 10, new PdfPoint(10, 80), font);
+        page.AddText("team", 10, new PdfPoint(32, 80), font);
+        page.AddText("reviewed", 10, new PdfPoint(60, 80), font);
+        page.AddText("market", 10, new PdfPoint(105, 80), font);
+        page.AddText("access.", 10, new PdfPoint(145, 80), font);
         using var form = new MultipartFormDataContent();
         var bytes = new ByteArrayContent(pdf.Build());
         bytes.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");

@@ -19,7 +19,7 @@ public sealed partial class AcademicExportIntegrationTests
     private const string ReviewedPassage = "Evening access rose by 17.5% (95% CI 12–23); the authors did not establish causality.";
     private const string StudentParagraph = "Student note: preserve my comparison of 2019 and 2024. DOI 10.1000/example.";
 
-    private async Task<Guid> CreateCompletedWritingProject(Principal owner)
+    private async Task<Guid> CreateCompletedWritingProject(Principal owner, bool legacy = false)
     {
         var id = Guid.NewGuid();
         var request = AcademicWorkflowFixtures.Request($"writing-{id:N}") with
@@ -79,6 +79,17 @@ public sealed partial class AcademicExportIntegrationTests
         snapshot.Revision = 1;
         snapshot.Verification = new AcademicVerificationReport { Passed = true, ChecksRun = ["citations"] };
         Assert.Equal(AcademicCommitStatus.Committed, (await store.TryCommitAsync(snapshot, 0, $"complete-{id:N}", default)).Status);
+        if (legacy)
+        {
+            // Persist the previously released payload and source metadata shapes. Reading a
+            // freshly materialized job alone cannot prove an old writing preview still restores.
+            var oldPayload = AcademicReportPayload.Serialize(snapshot, snapshot.Chapters, "{}");
+            await db.GenerationJobs.Where(job => job.Id == id).ExecuteUpdateAsync(update => update.SetProperty(job => job.ResultJson, oldPayload));
+            var row = await db.ResearchSources.AsNoTracking().SingleAsync(source => source.GenerationJobId == id);
+            var citation = JsonSerializer.Deserialize<Taslim.Api.AcademicExport.AcademicScholarlyCitation>(row.MetadataJson!)!;
+            var oldMetadata = JsonSerializer.Serialize(new { citation.Title, citation.ReferenceText, citation.Doi, citation.Isbn, citation.SourceAccessNote });
+            await db.ResearchSources.Where(source => source.Id == row.Id).ExecuteUpdateAsync(update => update.SetProperty(source => source.MetadataJson, oldMetadata));
+        }
         return id;
     }
 
@@ -164,11 +175,13 @@ public sealed partial class AcademicExportIntegrationTests
         Assert.Equal(baseline, AcademicWorkflowSerialization.Serialize(snapshot));
     }
 
-    [Fact]
-    public async Task Humanized_and_restored_exports_preserve_the_reviewed_evidence_citations_and_exact_original()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Humanized_and_restored_exports_preserve_the_reviewed_evidence_citations_and_exact_original(bool legacy)
     {
         var owner = await RegisterAsync("Writing owner");
-        var id = await CreateCompletedWritingProject(owner);
+        var id = await CreateCompletedWritingProject(owner, legacy);
         var summaryPath = $"/api/academic-export/jobs/{id}/report";
         var initial = await owner.Client.GetFromJsonAsync<JsonElement>(summaryPath);
         Assert.Equal(id, initial.GetProperty("academicProjectId").GetGuid());
@@ -221,8 +234,10 @@ public sealed partial class AcademicExportIntegrationTests
             }
             foreach (var change in changes)
                 Assert.Contains(Collapse(change.GetProperty("humanizedText").GetString()!), text, StringComparison.Ordinal);
-            foreach (var unchanged in new[] { ReviewedPassage, StudentParagraph, "[S8]", "ISBN 9780306406157",
-                         "Abstract reviewed.", "I used writing assistance on the report framing." })
+            if (!legacy) Assert.DoesNotContain("[S8]", text, StringComparison.Ordinal);
+            var marker = legacy ? "[S8]" : "(Reader, 2024)";
+            foreach (var unchanged in new[] { ReviewedPassage, StudentParagraph + " " + marker, "ISBN 9780306406157",
+                         "Only the abstract was available.", "I used writing assistance on the report framing." })
                 Assert.Contains(Collapse(unchanged), text, StringComparison.Ordinal);
         }
         using var restore = await SetWriting(owner.Client, id, "original", changed);

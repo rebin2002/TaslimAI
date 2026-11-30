@@ -163,6 +163,7 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
 
     public static string AbstractNote(string language) => language switch
     {
+        "zh" => "仅审阅了摘要，未在本工作区查阅全文。",
         "ar" => "تمت مراجعة الملخص فقط. لم يُطّلع على النص الكامل في مساحة العمل هذه.",
         "ku" => "تەنها پوختەکە پێداچوونەوەی بۆ کراوە. دەقی تەواو لەم شوێنەی کارکردنەدا نەخوێندراوەتەوە.",
         _ => "Abstract reviewed. The full text was not accessed in this workspace.",

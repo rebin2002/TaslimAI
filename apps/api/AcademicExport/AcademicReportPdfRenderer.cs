@@ -27,6 +27,12 @@ public static class AcademicReportPdfRenderer
             var bodyFont = Candidate(spec, spec.BodyFontToken, attempt);
             var headingFont = Candidate(spec, spec.HeadingFontToken, attempt);
             var captionFont = Candidate(spec, spec.CaptionFontToken, attempt);
+            if (report.Language == "zh" && attempt < 2)
+            {
+                // Use a CJK system face where the rendering host supplies it. Font fallback and
+                // validation still apply to every actual artifact, including mixed-script reports.
+                bodyFont = headingFont = captionFont = attempt == 0 ? "Noto Sans CJK SC" : "Noto Sans CJK JP";
+            }
             return Generate(spec, report, studentDisclosure, bodyFont, headingFont, captionFont);
         });
     }
@@ -141,7 +147,7 @@ public static class AcademicReportPdfRenderer
                         });
                         if (!string.IsNullOrWhiteSpace(report.Subtitle))
                             column.Item().AlignCenter().Text(report.Subtitle!);
-                        column.Item().AlignCenter().Text($"Saved {report.GeneratedAtUtc:yyyy-MM-dd}");
+                        column.Item().AlignCenter().Text(report.SavedDate);
                         column.Item().PageBreak();
                     }
                     else
@@ -159,11 +165,7 @@ public static class AcademicReportPdfRenderer
 
                     if (spec.IncludesApprovalPage)
                     {
-                        foreach (var role in new[] { "Supervisor", "Examiner" })
-                        {
-                            column.Item().Text($"{role} name: ______________________________");
-                            column.Item().Text($"{role} signature: ________________________  Date: ____________");
-                        }
+                        foreach (var line in report.ApprovalLines) column.Item().Text(line);
                         column.Item().PageBreak();
                     }
 
@@ -300,7 +302,7 @@ public static class AcademicReportPdfRenderer
                 {
                     tableBlock.Spacing((float)(spec.ParagraphAfterPt / 2));
                     var hasCaption = !string.IsNullOrWhiteSpace(block.Text);
-                    var captioned = citationLayout.WithCitations(block.Text, block.CitationIds);
+                    var captioned = citationLayout.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
                     if (hasCaption)
                         tableBlock.Item().Text(captioned);
                     if (gridWidth > 0)
@@ -326,7 +328,7 @@ public static class AcademicReportPdfRenderer
                 });
                 break;
             default:
-                var text = citationLayout.WithCitations(block.Text, block.CitationIds);
+                var text = citationLayout.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
                 if (!string.IsNullOrWhiteSpace(text)) container.Text(text);
                 break;
         }
@@ -350,7 +352,7 @@ public static class AcademicReportPdfRenderer
         {
             // A list block with no items is not a claim about a list. If the producer left prose in it,
             // that prose renders — a block must never vanish from the document over a shape mismatch.
-            var fallback = citationLayout.WithCitations(block.Text, block.CitationIds);
+            var fallback = citationLayout.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
             if (!string.IsNullOrWhiteSpace(fallback)) container.Text(fallback);
             return;
         }
@@ -363,7 +365,7 @@ public static class AcademicReportPdfRenderer
                 column.Item()
                     .PaddingLeft(spec.IsRtl ? 0 : 18)
                     .PaddingRight(spec.IsRtl ? 18 : 0)
-                    .Text((prefix?.Invoke(number) ?? "•  ") + citationLayout.WithCitations(item, citations));
+                    .Text((prefix?.Invoke(number) ?? "•  ") + citationLayout.WithCitations(item, citations, block.GeneratedNarration));
                 number++;
             }
         });

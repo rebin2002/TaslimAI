@@ -43,7 +43,7 @@ public static class AcademicReportQuality
             { TopicalComparisonIds = comparisons };
     }
 
-    private static string WorkIdentity(AcademicSourceRecord source) =>
+    internal static string WorkIdentity(AcademicSourceRecord source) =>
         source.IdentifierKind is AcademicIdentifierKind.Doi or AcademicIdentifierKind.Isbn && source.IdentifierValue is { Length: > 0 } id
             ? $"{source.IdentifierKind}:{id.Trim().ToLowerInvariant()}" : source.DedupKey;
 

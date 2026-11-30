@@ -501,6 +501,9 @@ public sealed record AcademicChapterBlock
     public required string Text { get; init; }
     public IReadOnlyList<string> CitationSourceIds { get; init; } = [];
     public IReadOnlyList<AcademicInlineQuote> Quotes { get; init; } = [];
+    /// <summary>Only authored synthesis permits placing a citation before its final sentence stop.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool GeneratedNarration { get; init; }
 }
 
 public enum AcademicBlockKind
