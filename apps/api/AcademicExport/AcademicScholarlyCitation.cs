@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Taslim.Api.AcademicEvidence.Domain;
 using Taslim.Api.AcademicEvidence.Normalization;
 using Taslim.Api.AcademicWorkflow;
@@ -10,6 +11,10 @@ namespace Taslim.Api.AcademicExport;
 /// <summary>Verified bibliographic fields stored alongside the research source for a workflow report.</summary>
 public sealed record AcademicScholarlyCitation(string Title, string ReferenceText, string? Doi, string? Isbn, string? SourceAccessNote)
 {
+    // Older reports omit this field and retain their original export fingerprints.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ReviewedPdfPage { get; init; }
+
     public static AcademicScholarlyCitation FromSource(AcademicSourceRecord source, AcademicCitationStyle style)
     {
         // Keep catalogue names intact when their components cannot be determined. No invented
@@ -55,7 +60,8 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
             source.IdentifierKind == AcademicIdentifierKind.Isbn && AcademicIdentifierValidator.IsValidIsbn(source.IdentifierValue)
                 ? source.IdentifierValue : null,
             // An older record may describe broader holdings, but this workflow reviewed only its abstract.
-            source.AccessLevel == AcademicAccessLevel.Abstract ? source.AccessNote : null);
+            source.AccessLevel == AcademicAccessLevel.Abstract ? source.AccessNote : null)
+            { ReviewedPdfPage = source.ReviewedPdf?.PageNumber };
     }
 
     private static string FormatName(string raw, AcademicCitationStyle style)
@@ -90,6 +96,14 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
         catch (JsonException) { }
         throw new AcademicSavedReportException("ACADEMIC_REPORT_UNAVAILABLE", "The saved scholarly reference could not be read.");
     }
+
+    public static string PdfNote(string language, int page) => language switch
+    {
+        "ar" => $"تم التحقق من المقطع المختار في ملف PDF المرفوع، الصفحة {page}.",
+        "ku" => $"پارچە دەقە هەڵبژێردراوەکە لە لاپەڕەی {page}ی PDFە بارکراوەکە پشکنرا.",
+        "zh" => $"所选摘录已在上传的 PDF 第 {page} 页核对。",
+        _ => $"Selected passage verified in the uploaded PDF, p. {page}.",
+    };
 
     public static string AbstractNote(string language) => language switch
     {

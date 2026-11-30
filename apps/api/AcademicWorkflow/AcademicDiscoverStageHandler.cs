@@ -47,11 +47,19 @@ public sealed class AcademicDiscoverStageHandler(
         var wantsBooks = plan.AllowedSourceTypes.Count == 0 || plan.AllowedSourceTypes.Contains("book");
         var wantsChapters = plan.AllowedSourceTypes.Count == 0 || plan.AllowedSourceTypes.Contains("book_chapter");
         var broadScope = wantsBooks || wantsChapters ? AcademicCatalogSearchScope.All : AcademicCatalogSearchScope.NonBookCatalogs;
-        var subject = plan.SearchStrategy.Where(spec => spec.Catalog == AcademicCatalog.OpenAlex)
-            .Select(spec => spec.Query.Trim()).Where(query => query.Length > 0).MinBy(query => query.Length);
+        var openAlexTerms = plan.SearchStrategy.Where(spec => spec.Catalog == AcademicCatalog.OpenAlex)
+            .Select(spec => spec.Query.Trim()).Where(query => query.Length > 0).ToArray();
+        var lead = plan.Keywords.FirstOrDefault()?.Trim();
+        var subject = openAlexTerms.FirstOrDefault(query => string.Equals(query, lead, StringComparison.OrdinalIgnoreCase))
+            ?? openAlexTerms.Where(query => !string.IsNullOrEmpty(lead) && query.Contains(lead, StringComparison.OrdinalIgnoreCase))
+                .MinBy(query => query.Length)
+            ?? openAlexTerms.MinBy(query => query.Length);
 
         var focusedSubject = subject is not null && options.OpenAlexEnabled && (wantsBooks || wantsChapters);
-        var approvedTerms = focusedSubject ? terms.Prepend(subject!).Distinct(StringComparer.OrdinalIgnoreCase) : terms;
+        // New plans put their region-specific query first. An older saved plan may start with
+        // its entire intake paragraph; run the approved focused subject first in that case.
+        var preferFocusedFirst = focusedSubject && !string.Equals(subject, lead, StringComparison.OrdinalIgnoreCase);
+        var approvedTerms = preferFocusedFirst ? terms.Prepend(subject!).Distinct(StringComparer.OrdinalIgnoreCase) : terms;
         var reserveForGeneral = plan.AllowedSourceTypes.Count == 0 ||
             plan.AllowedSourceTypes.Any(type => type is not ("book" or "book_chapter"));
 
@@ -107,8 +115,12 @@ public sealed class AcademicDiscoverStageHandler(
 
         var merged = AcademicSourceMerger.Merge(records, records.Count);
         // At a small project limit a catalog visited first must not crowd every book out.
-        var books = merged.Where(IsBook).ToArray();
-        var others = merged.Where(record => !IsBook(record)).ToArray();
+        var topics = new AcademicSearchTopics(plan.Keywords, plan.GeographicScope);
+        var relevant = merged.Select(record => (Record: record, Score: topics.Relevance(record)))
+            .Where(candidate => candidate.Score > 0).OrderByDescending(candidate => candidate.Score)
+            .Select(candidate => candidate.Record).ToArray();
+        var books = relevant.Where(IsBook).ToArray();
+        var others = relevant.Where(record => !IsBook(record)).ToArray();
         var ordered = new List<CatalogRecord>(merged.Count);
         for (var i = 0; i < Math.Max(books.Length, others.Length); i++)
         {
@@ -146,7 +158,7 @@ public sealed class AcademicDiscoverStageHandler(
     private static bool IsBook(CatalogRecord source) =>
         source.SourceType is AcademicSourceTypes.Book or AcademicSourceTypes.BookChapter;
 
-    private static AcademicSourceRecord ToWorkflowSource(CatalogRecord record, AcademicRetractionRegistry.RegistryIndex? registry, DateTimeOffset checkedAt)
+    internal static AcademicSourceRecord ToWorkflowSource(CatalogRecord record, AcademicRetractionRegistry.RegistryIndex? registry, DateTimeOffset checkedAt)
     {
         var view = AcademicSourcePresentation.ToDto(record);
         string? value = null;

@@ -25,7 +25,7 @@ public interface IAcademicDoiValidator
 
     bool IsConfigured { get; }
 
-    Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default);
+    Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null);
 }
 
 /// <summary>Book catalog lookup (Open Library and Google Books volumes).</summary>

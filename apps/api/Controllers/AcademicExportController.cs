@@ -298,7 +298,8 @@ public sealed class AcademicExportController(
         var gateEntries = new List<AcademicBibliographyEntry>();
         foreach (var source in report.Sources)
         {
-            var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase);
+            var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase)
+                || source.FullTextAccessed && source.ScholarlyCitation?.ReviewedPdfPage is > 0;
             if (uploaded)
             {
                 if (string.IsNullOrWhiteSpace(source.Title))
