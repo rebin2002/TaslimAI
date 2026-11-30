@@ -27,9 +27,10 @@ public sealed class MovieMissingInsertDecisionService(
     private const int MaxGroundingJsonLength = 4_000;
     private const int MaxAnchorJsonLength = 8_000;
     private const int MaxMaterializeUniqueRetryCount = 1;
-    // PostgreSQL truncates EF's generated identifier at 63 bytes; the trailing
-    // '~' is the actual index name emitted by the provider in the CI database.
-    private const string DecisionProposalUniqueConstraint = "IX_MovieMissingInsertDecisions_MovieProjectId_TimelineRevision~";
+    // Accept both EF's declared name and the provider's 63-byte truncated form;
+    // PostgreSQL/Npgsql may report either spelling for the same unique index.
+    private const string DecisionProposalUniqueConstraint = "IX_MovieMissingInsertDecisions_MovieProjectId_TimelineRevisionId_ProposalId";
+    private const string DecisionProposalUniqueConstraintTruncated = "IX_MovieMissingInsertDecisions_MovieProjectId_TimelineRevision~";
 
     public async Task<IReadOnlyList<MovieMissingInsertDecisionDto>?> ListAsync(Guid userId, Guid movieProjectId, CancellationToken cancellationToken)
     {
@@ -118,7 +119,8 @@ public sealed class MovieMissingInsertDecisionService(
     {
         var postgres = exception.InnerException as PostgresException ?? exception.GetBaseException() as PostgresException;
         return postgres?.SqlState == PostgresErrorCodes.UniqueViolation
-            && string.Equals(postgres.ConstraintName, DecisionProposalUniqueConstraint, StringComparison.Ordinal);
+            && (string.Equals(postgres.ConstraintName, DecisionProposalUniqueConstraint, StringComparison.Ordinal)
+                || string.Equals(postgres.ConstraintName, DecisionProposalUniqueConstraintTruncated, StringComparison.Ordinal));
     }
 
     public async Task<MovieMissingInsertDecisionDto?> ReviewAsync(Guid userId, Guid decisionId, MovieMissingInsertReviewRequest request, CancellationToken cancellationToken)

@@ -1,6 +1,8 @@
 using System.Text.Json;
+using System.Reflection;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -22,6 +24,24 @@ public sealed class MovieMissingInsertDecisionTests
 
         Assert.NotNull(db.Model.FindEntityType(typeof(MovieMissingInsertDecision)));
         Assert.Contains("MovieMissingInsertDecisions", db.Model.GetEntityTypes().Select(item => item.GetTableName()));
+    }
+
+    [Theory]
+    [InlineData("IX_MovieMissingInsertDecisions_MovieProjectId_TimelineRevisionId_ProposalId", "23505", true)]
+    [InlineData("IX_MovieMissingInsertDecisions_MovieProjectId_TimelineRevision~", "23505", true)]
+    [InlineData("IX_MovieMissingInsertDecisions_Other", "23505", false)]
+    [InlineData("IX_MovieMissingInsertDecisions_MovieProjectId_TimelineRevisionId_ProposalId", "23503", false)]
+    public void Materialize_retry_matches_only_the_full_or_postgres_truncated_unique_constraint(
+        string constraintName,
+        string sqlState,
+        bool expected)
+    {
+        var postgres = new PostgresException("constraint violation", "ERROR", "ERROR", sqlState, constraintName: constraintName);
+        var exception = new DbUpdateException("database update failed", postgres);
+        var matcher = typeof(MovieMissingInsertDecisionService).GetMethod("IsDecisionProposalUniqueViolation", BindingFlags.NonPublic | BindingFlags.Static);
+
+        Assert.NotNull(matcher);
+        Assert.Equal(expected, (bool)matcher!.Invoke(null, [exception])!);
     }
 
     [Fact]
