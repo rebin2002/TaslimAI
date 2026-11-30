@@ -115,6 +115,8 @@ public static class AcademicAccessRules
     public static bool MayQuote(AcademicSourceRecord source, string quotedText) =>
         source.AccessLevel switch
         {
+            AcademicAccessLevel.FullText when source.ReviewedPdf is { } pdf =>
+                AcademicPdfEvidence.HasReviewedPassage(source) && quotedText == pdf.Passage,
             AcademicAccessLevel.FullText => true,
             AcademicAccessLevel.Abstract => ContainsNormalized(source.AbstractText, quotedText),
             _ => false,
@@ -317,6 +319,8 @@ public static class AcademicIntegrityGuard
                     issues.Add(Issue("EVT_METADATA_ONLY", $"Evidence {item.EvidenceId} attributes content to metadata-only source {source.SourceId}.", AcademicIssueSeverity.Blocking, AcademicStage.Extract, source.SourceId, item.EvidenceId));
                 else if (item.Verbatim && !AcademicAccessRules.MayQuote(source, item.Content))
                     issues.Add(Issue("EVT_QUOTE_UNVERIFIED", $"Verbatim evidence {item.EvidenceId} is not found in the accessible text of source {source.SourceId}.", AcademicIssueSeverity.Blocking, AcademicStage.Extract, source.SourceId, item.EvidenceId));
+                if (source.ReviewedPdf is not null && !AcademicPdfEvidence.Supports(source, item.Content, item.Locator))
+                    issues.Add(Issue("EVT_PDF_PASSAGE", $"Evidence {item.EvidenceId} must match the reviewed PDF passage and page.", AcademicIssueSeverity.Blocking, AcademicStage.Extract, source.SourceId, item.EvidenceId));
                 if (item.Locator is not null && !AcademicAccessRules.MayCarryLocator(source.AccessLevel))
                     issues.Add(Issue("EVT_LOCATOR_REQUIRES_FULLTEXT", $"Evidence {item.EvidenceId} cites a locator for non full-text source {source.SourceId}; page numbers are never invented.", AcademicIssueSeverity.Blocking, AcademicStage.Extract, source.SourceId, item.EvidenceId));
             }
@@ -421,6 +425,8 @@ public static class AcademicIntegrityGuard
             issues.Add(Issue("QUO_METADATA_ONLY", $"A verbatim quote cannot come from metadata-only source {sourceId}.", AcademicIssueSeverity.Blocking, stage, sourceId, artifactId));
         else if (source.AccessLevel == AcademicAccessLevel.Abstract && !AcademicAccessRules.MayQuote(source, quotedText))
             issues.Add(Issue("QUO_NOT_IN_ABSTRACT", $"Quoted words are not present in the abstract of source {sourceId}; the quote is unverifiable.", AcademicIssueSeverity.Blocking, stage, sourceId, artifactId));
+        else if (source.ReviewedPdf is not null && !AcademicPdfEvidence.Supports(source, quotedText, locator))
+            issues.Add(Issue("QUO_PDF_PASSAGE", $"The quotation must match the reviewed PDF passage and page for {sourceId}.", AcademicIssueSeverity.Blocking, stage, sourceId, artifactId));
         if (!string.IsNullOrWhiteSpace(locator) && !AcademicAccessRules.MayCarryLocator(source.AccessLevel))
             issues.Add(Issue("QUO_LOCATOR_REQUIRES_FULLTEXT", $"Quote cites a locator for non full-text source {sourceId}; page numbers are never invented.", AcademicIssueSeverity.Blocking, stage, sourceId, artifactId));
     }

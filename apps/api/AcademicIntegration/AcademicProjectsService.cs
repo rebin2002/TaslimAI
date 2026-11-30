@@ -92,7 +92,7 @@ public sealed record AcademicBudgetRaiseInput
 /// evidence projection watermark that keeps the Phase B tables consistent with the
 /// last committed snapshot.
 /// </summary>
-public sealed class AcademicProjectsService(
+public sealed partial class AcademicProjectsService(
     EfAcademicWorkflowStateStore store,
     AcademicWorkflowOrchestrator engine,
     AcademicEvidenceProjector projector,
@@ -152,6 +152,24 @@ public sealed class AcademicProjectsService(
             MaxStageAttempts = input.MaxStageAttempts,
         };
 
+        return await CreateFromRequestAsync(request, createdByUserId, null, cancellationToken);
+    }
+
+    internal Task<AcademicProjectServiceResult> StartRevisionAsync(AcademicWorkflowSnapshot original, Guid requestKey,
+        Guid userId, CancellationToken cancellationToken)
+    {
+        if (!AcademicWorkflowReport.HasVerifiedReport(original) || !connectedStages.Contains(AcademicStage.Plan) ||
+            (original.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(original) != userId))
+            return Task.FromResult(Conflict("ACADEMIC_REVISION_UNAVAILABLE", "A saved, verified report is required to start a revision."));
+        var opaqueKey = AcademicWorkflowOrchestrator.DeriveProjectId(original.ProjectId, $"{userId:N}|{requestKey:N}");
+        var key = $"revision-{opaqueKey:N}";
+        return CreateFromRequestAsync(original.Request with { RequestKey = key }, userId, original, cancellationToken);
+    }
+
+    private async Task<AcademicProjectServiceResult> CreateFromRequestAsync(AcademicWorkflowRequest request,
+        Guid? createdByUserId, AcademicWorkflowSnapshot? original, CancellationToken cancellationToken)
+    {
+        var workspaceId = request.WorkspaceId;
         try
         {
             request.Validate();
@@ -170,6 +188,8 @@ public sealed class AcademicProjectsService(
         {
             ProjectId = AcademicWorkflowOrchestrator.DeriveProjectId(workspaceId, request.RequestKey),
             CreatedByUserId = createdByUserId,
+            CopiedFromProjectId = original?.ProjectId,
+            RestrictToCreator = original?.HasPrivateSourceHistory == true,
             WorkspaceId = workspaceId,
             RequestKey = request.RequestKey,
             Request = request,
@@ -179,7 +199,9 @@ public sealed class AcademicProjectsService(
             UpdatedAtUtc = now,
         };
 
-        if (!await store.TryCreateAsync(snapshot, cancellationToken))
+        var created = original is null ? await store.TryCreateAsync(snapshot, cancellationToken) :
+            await store.TryCreateRevisionAsync(snapshot, original.ProjectId, original.Revision, cancellationToken);
+        if (!created)
         {
             var existing = await store.FindByRequestKeyAsync(workspaceId, request.RequestKey, cancellationToken);
             if (existing is null)
@@ -189,6 +211,11 @@ public sealed class AcademicProjectsService(
                     Code = "STATE_STORE_CONFLICT",
                     Detail = "Intake collided with an existing request key but the project could not be loaded.",
                 };
+            if (original is not null && (existing.CopiedFromProjectId != original.ProjectId || existing.CreatedByUserId != createdByUserId))
+                return Conflict("ACADEMIC_REVISION_CONFLICT", "The revision request key is already in use.");
+            if (existing.HasPrivateSourceHistory &&
+                (createdByUserId is null || AcademicWorkflowReport.OwnerUserId(existing) != createdByUserId))
+                return AcademicProjectServiceResult.NotFound();
             return new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,

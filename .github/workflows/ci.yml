@@ -426,7 +426,7 @@ jobs:
         run: bash scripts/autopilot-next-wave-gate.sh
 
   academy-staging:
-    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || github.head_ref == 'academy/humanize-writing') && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || github.head_ref == 'academy/humanize-writing' || github.head_ref == 'academy/project-source-intake') && github.event.pull_request.head.repo.full_name == github.repository }}
     concurrency:
       group: academy-staging-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -469,6 +469,20 @@ jobs:
         run: |
           dotnet build apps/api/Taslim.Api.csproj --nologo -v q
           npm run build --workspace @taslim/web
+      - name: Start the private PDF extraction worker for Academy source uploads
+        id: academic_pdf
+        run: |
+          docker build --tag academy-pdf:staging apps/pdf-extraction-worker
+          docker network create --internal academy-pdf-network
+          docker run --detach --name academy-pdf-worker --network academy-pdf-network \
+            --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 32 \
+            --cpus 1 --memory 512m --memory-swap 512m --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --env PDF_WORKER_TIMEOUT_MS=10000 --env PDF_WORKER_MAX_CONCURRENCY=1 academy-pdf:staging
+          ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "academy-pdf-network").IPAddress}}' academy-pdf-worker)
+          test -n "$ip"
+          endpoint="http://$ip:8080"
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors --max-time 3 "$endpoint/health/ready"
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
       - name: Start isolated API with real book and journal adapters
         env:
           ASPNETCORE_ENVIRONMENT: Development
@@ -490,6 +504,9 @@ jobs:
           Billing__CustomerChargingEnabled: "false"
           Files__StorageProvider: Local
           Files__LocalRootPath: ${{ runner.temp }}/academy-files
+          PdfExtractionWorker__Enabled: "true"
+          PdfExtractionWorker__BaseAddress: ${{ steps.academic_pdf.outputs.endpoint }}
+          PdfExtractionWorker__TimeoutMilliseconds: "20000"
           SMOKE_MAX_ATTEMPTS: "120"
         run: |
           openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -subj '/CN=localhost' \
@@ -506,7 +523,7 @@ jobs:
         run: |
           nohup npm run start --workspace @taslim/web -- --port 3000 > "$RUNNER_TEMP/academy-web.log" 2>&1 &
           curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://localhost:3000/login >/dev/null
-      - name: Verify save, reopen, catalog bounds and both citation-bearing files
+      - name: Verify report editing, project source intake and both citation-bearing downloads
         env:
           ACADEMY_E2E_LIVE_CATALOGS: "1"
           E2E_WEB_URL: http://localhost:3000

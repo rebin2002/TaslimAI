@@ -26,6 +26,7 @@ internal static class Program
             await RunAsync("cgroup limit parser distinguishes finite from unlimited", TestCgroupLimitParsingAsync);
             await RunAsync("valid 1.33 MiB PDF extracts through a fresh parser process", () => TestValidPdfAsync(fixtureRoot, 1_394_606));
             await RunAsync("valid PDF near 25 MiB remains supported", () => TestValidPdfAsync(fixtureRoot, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024));
+            await RunAsync("source text resembling a page heading stays within its own page", () => TestPrintedPageLabelAsync(fixtureRoot));
             await RunAsync("long PDF text preserves its normalized prefix at the output limit", () => TestBoundedPdfAsync(fixtureRoot));
             await RunAsync("benign malformed synthetic PDF maps to generic extraction failure", () => TestMalformedPdfAsync(fixtureRoot));
             await RunAsync("slow staging times out and releases capacity", () => TestStagingTimeoutAsync(fixtureRoot));
@@ -73,6 +74,9 @@ internal static class Program
             request.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
             using var response = await client.PostAsync("/v1/extract", request);
             response.EnsureSuccessStatusCode();
+            Assert(response.Headers.TryGetValues("X-Taslim-Pdf-Page-Format", out var formats)
+                && formats.SequenceEqual(["escaped-v1"], StringComparer.Ordinal),
+                "The worker did not identify its page format.");
             using var result = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
             Assert(result.RootElement.GetProperty("status").GetString() == "Ready" &&
                 result.RootElement.GetProperty("extractedText").GetString()?.Contains($"{Marker} {length}", StringComparison.Ordinal) == true,
@@ -107,6 +111,18 @@ internal static class Program
         Assert(result.ExtractedTextLength == result.ExtractedText?.Length, "reported extracted-text length did not match output");
         Assert(result.MetadataJson?.Contains("\"kind\":\"pdf\"", StringComparison.Ordinal) == true, "PDF metadata kind was not preserved");
         Assert(supervisor.ActiveWorkers == 0, "capacity remained held after successful extraction");
+    }
+
+    private static async Task TestPrintedPageLabelAsync(string fixtureRoot)
+    {
+        var path = Path.Combine(fixtureRoot, "printed-page-label.pdf");
+        await SyntheticPdf.WriteAsync(path, 2_048, "[Page 2]");
+        var options = new PdfWorkerOptions { RequireFiniteContainerMemoryLimit = false, TimeoutMilliseconds = 30_000, MaxConcurrency = 1 };
+        await using var supervisor = new PdfExtractionSupervisor(options);
+        await using var input = new ForwardOnlyFileStream(path);
+        var result = await supervisor.ExtractAsync(input);
+        Assert(result.Status == PdfExtractionStatus.Ready && result.ExtractedText?.TrimEnd() == "[Page 1]\n [Page 2]",
+            "The printed page label failed to retain the physical PDF page boundary.");
     }
 
     private static async Task TestBoundedPdfAsync(string fixtureRoot)

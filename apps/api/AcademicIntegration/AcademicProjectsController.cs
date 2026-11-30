@@ -137,12 +137,18 @@ public sealed record AcademicProjectDto(
     IReadOnlyList<AcademicTheme> Themes,
     IReadOnlyList<AcademicChapterDraft> Chapters,
     Guid? ReportJobId,
-    string WritingMode = "original");
+    string WritingMode = "original",
+    bool CanEditSources = false,
+    int MaxDiscoverySources = 120,
+    bool CanStartRevision = false);
 
 public sealed record AcademicWorkflowSourceDto(
     string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
     string SourceType, string AccessLevel, string? Abstract, string? Doi, string? Isbn,
-    string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote);
+    string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote,
+    bool UserProvided = false, AcademicReviewedPdfDto? ReviewedPdf = null);
+
+public sealed record AcademicReviewedPdfDto(string FileName, int PageNumber, string Passage);
 
 public sealed record AcademicResearchPlanDto(
     int PlanVersion,
@@ -275,10 +281,10 @@ public sealed partial class AcademicProjectsController(
         var outcome = await service.CreateAsync(workspaceId, input, cancellationToken, GetUserId());
         return outcome.Status switch
         {
+            AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, outcome.Code, "Project not found."),
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ when outcome.Created => Created($"/api/academic-projects/{outcome.Snapshot!.ProjectId}", await BuildDtoAsync(outcome, cancellationToken)),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -287,13 +293,13 @@ public sealed partial class AcademicProjectsController(
     {
         var (snapshot, failure) = await FencedLoadAsync(projectId, cancellationToken);
         if (failure is not null) return failure;
-        return Ok(await BuildDtoAsync(
+        return await ProjectResultAsync(
             new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,
                 Snapshot = snapshot,
             },
-            cancellationToken));
+            cancellationToken);
     }
 
     [HttpPost("api/academic-projects/{projectId:guid}/run")]
@@ -325,7 +331,7 @@ public sealed partial class AcademicProjectsController(
                     },
                 }),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -360,7 +366,7 @@ public sealed partial class AcademicProjectsController(
         {
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -397,7 +403,7 @@ public sealed partial class AcademicProjectsController(
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -429,7 +435,7 @@ public sealed partial class AcademicProjectsController(
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -533,9 +539,22 @@ public sealed partial class AcademicProjectsController(
             return (null, ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."));
 
         var snapshot = await service.LoadFencedAsync(ownerWorkspace.Value, projectId, cancellationToken);
-        if (snapshot is null)
+        if (snapshot is null || (snapshot.HasPrivateSourceHistory
+            && AcademicWorkflowReport.OwnerUserId(snapshot) != GetUserId()))
             return (null, ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."));
         return (snapshot, null);
+    }
+
+    private async Task<IActionResult> ProjectResultAsync(AcademicProjectServiceResult outcome, CancellationToken cancellationToken)
+    {
+        var snapshot = outcome.Snapshot!;
+        // A peer can enter a route before a concurrent PDF attach and receive a newer snapshot
+        // from an idempotency replay. Check the actual response as well as the initial read.
+        if ((snapshot.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(snapshot) != GetUserId()) ||
+            !await access.IsMemberAsync(GetUserId(), snapshot.WorkspaceId, cancellationToken))
+            return ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found.");
+        var dto = await BuildDtoAsync(outcome, cancellationToken);
+        return outcome.Created ? Created($"/api/academic-projects/{snapshot.ProjectId}", dto) : Ok(dto);
     }
 
     private async Task<AcademicProjectDto> BuildDtoAsync(AcademicProjectServiceResult outcome, CancellationToken cancellationToken)
@@ -603,10 +622,14 @@ public sealed partial class AcademicProjectsController(
                     source.IdentifierKind == AcademicIdentifierKind.Doi ? source.IdentifierValue : null,
                     source.IdentifierKind == AcademicIdentifierKind.Isbn ? source.IdentifierValue : null,
                     AcademicSources.AcademicProviderLinkPolicy.Project(source.Url),
-                    review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote);
+                    review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote,
+                    source.UserProvided, source.ReviewedPdf is { } pdf
+                        ? new AcademicReviewedPdfDto(pdf.FileName, pdf.PageNumber, pdf.Passage) : null);
             })],
             snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
-            ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original");
+            ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original",
+            service.CanEditSources(snapshot, GetUserId()), snapshot.Request.MaxDiscoverySources,
+            AcademicWorkflowReport.HasVerifiedReport(snapshot) && service.ConnectedStages.Contains(AcademicStage.Plan));
     }
 
     private static AcademicResearchPlanDto ToPlan(AcademicResearchPlan plan) => new(
