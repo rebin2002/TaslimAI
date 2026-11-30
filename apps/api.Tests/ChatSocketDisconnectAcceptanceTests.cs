@@ -4,6 +4,8 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -26,7 +28,13 @@ public sealed class ChatSocketDisconnectAcceptanceTests
         _ = factory.Services;
         var runtime = factory.Runtime!;
         using (var scope = runtime.Services.CreateScope())
-            await scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+        using (var concurrentScope = runtime.Services.CreateScope())
+        {
+            var database = scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database;
+            var concurrentDatabase = concurrentScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database;
+            Assert.NotSame(database.GetDbConnection(), concurrentDatabase.GetDbConnection());
+            await database.EnsureCreatedAsync();
+        }
 
         var address = runtime.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         Assert.StartsWith("http://127.0.0.1:", address);
@@ -94,16 +102,22 @@ public sealed class ChatSocketDisconnectAcceptanceTests
         return request;
     }
 
-    private sealed class SocketFactory : TaslimApiFactory
+    private sealed class SocketFactory : WebApplicationFactory<Program>
     {
+        private readonly SqliteConnection database = new($"Data Source=chat-socket-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False");
         public PausingChatCompletion Completion { get; } = new();
         public IHost? Runtime { get; private set; }
 
+        public SocketFactory() => database.Open();
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            base.ConfigureWebHost(builder);
+            builder.UseEnvironment("Testing");
             builder.ConfigureServices(services =>
             {
+                // Keep the database alive across both hosts while each concurrent context owns its connection.
+                services.RemoveAll<DbContextOptions<TaslimDbContext>>();
+                services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(database.ConnectionString));
                 services.RemoveAll<IChatCompletionService>();
                 services.AddSingleton<IChatCompletionService>(Completion);
             });
@@ -127,6 +141,7 @@ public sealed class ChatSocketDisconnectAcceptanceTests
                 Runtime.Dispose();
             }
             base.Dispose(disposing);
+            if (disposing) database.Dispose();
         }
     }
 }
