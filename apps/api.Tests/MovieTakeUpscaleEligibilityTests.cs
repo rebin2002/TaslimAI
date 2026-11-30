@@ -219,12 +219,52 @@ public sealed class MovieTakeUpscaleEligibilityTests
             Assert.Empty(await db.GenerationProviderAttempts.ToListAsync());
             Assert.Empty(await db.UsageTransactions.ToListAsync());
             Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
+            await VerifyBackdatedMigrationOnPopulatedSchemaAsync(db);
         }
         finally
         {
             command.CommandText = $"DROP SCHEMA \"{schema}\" CASCADE";
             await command.ExecuteNonQueryAsync();
         }
+    }
+
+    private static async Task VerifyBackdatedMigrationOnPopulatedSchemaAsync(TaslimDbContext db)
+    {
+        const string migrationId = "20261121191233_EnforceMovieTakeUpscaleActiveRequest";
+
+        // Recreate the production-shaped predecessor in this isolated test schema:
+        // later migrations are already recorded and only the backdated index is absent.
+        await db.Database.ExecuteSqlRawAsync("""DROP INDEX "UX_MovieTakeUpscaleAudit_Active" """);
+        var removed = await db.Database.ExecuteSqlInterpolatedAsync(
+            $"DELETE FROM \"__EFMigrationsHistory\" WHERE \"MigrationId\" = {migrationId}");
+        Assert.Equal(1, removed);
+        var before = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        Assert.Contains("20261130081500_EnforceMovieFinalMasterActiveRequest", before);
+
+        var duplicate = await db.MovieTakeUpscaleAudits.AsNoTracking().FirstAsync();
+        duplicate.Id = Guid.NewGuid();
+        db.MovieTakeUpscaleAudits.Add(duplicate);
+        await db.SaveChangesAsync();
+        var failed = await Assert.ThrowsAsync<PostgresException>(() => db.Database.MigrateAsync());
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, failed.SqlState);
+        Assert.Equal(before, (await db.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(3, await db.MovieTakeUpscaleAudits.CountAsync());
+
+        // Resolve only the synthetic extra audit; preserve its history.
+        duplicate.Status = MovieTakeUpscaleAuditStatuses.Cancelled;
+        await db.SaveChangesAsync();
+        await db.Database.MigrateAsync();
+        await db.Database.MigrateAsync();
+        var after = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        Assert.Equal(before.Length + 1, after.Length);
+        Assert.Contains(migrationId, after);
+        Assert.DoesNotContain(after, id => id.StartsWith("20261024231054_", StringComparison.Ordinal));
+        Assert.Equal(3, await db.MovieTakeUpscaleAudits.CountAsync());
+        Assert.Equal(2, await db.MovieTakeUpscaleAudits.CountAsync(item => item.Status == MovieTakeUpscaleAuditStatuses.PendingExecution));
+        Assert.Equal(1, await db.Database.SqlQueryRaw<int>("""
+            SELECT count(*)::integer AS "Value" FROM pg_indexes
+            WHERE schemaname = current_schema() AND indexname = 'UX_MovieTakeUpscaleAudit_Active'
+            """).SingleAsync());
     }
 
     private sealed class ConcurrentTakeLockBarrier : DbCommandInterceptor
