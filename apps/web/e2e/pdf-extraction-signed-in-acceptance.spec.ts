@@ -351,14 +351,17 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
     await expect(page.locator(".chat-message-user").getByText(question, { exact: true })).toBeVisible();
     await expect(page.locator(".chat-message-assistant").getByText(diagram.target, { exact: true })).toBeVisible();
 
-    // A visible delta can precede the transaction that completes the assistant
-    // message. The stream ends after the API commits and emits message.completed.
-    expect(await sendResponse.finished()).toBeNull();
+    // The UI can render a streamed delta before the completion transaction commits.
     const messagesPath = `/api/conversations/${conversation.id}/messages`;
-    const beforeReload = await apiJson<PersistedChatMessage[]>(page.request, "GET", messagesPath);
-    expect(beforeReload.map(message => message.role)).toEqual(["User", "Assistant"]);
-    expect(beforeReload[0]).toMatchObject({ content: question, status: "Completed" });
-    expect(beforeReload[1]).toMatchObject({ content: diagram.target, status: "Completed", isTestResponse: true });
+    const readMessages = () => apiJson<PersistedChatMessage[]>(page.request, "GET", messagesPath);
+    await expect.poll(readMessages, {
+      message: "The API must persist both the question and the grounded assistant answer.",
+      timeout: 15_000,
+    }).toMatchObject([
+      { role: "User", content: question, status: "Completed" },
+      { role: "Assistant", content: diagram.target, status: "Completed", isTestResponse: true },
+    ]);
+    const beforeReload = await readMessages();
 
     await page.reload();
     await expect(page.getByRole("heading", { name: conversation.title })).toBeVisible();
