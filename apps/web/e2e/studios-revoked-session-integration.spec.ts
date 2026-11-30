@@ -80,6 +80,8 @@ type RequestRow = {
   navigation: boolean;
   accountAtRequest?: AccountState;
   status?: number;
+  browserResponseReceived?: boolean;
+  browserResponseBodyComplete?: boolean;
   responseSource?: "test-fixture" | "loopback-upstream";
   responseUrl?: string;
   responseTime?: number;
@@ -162,22 +164,43 @@ function responseCrossedBoundary(row: RequestRow, signalAt: number) {
 }
 
 function responseCaptureOutcome(row: RequestRow): ResponseCaptureOutcome {
-  if (row.bodyReadStatus === "read") return "complete-body";
+  if (row.bodyReadStatus === "read" && row.browserResponseBodyComplete === true) return "complete-body";
   if (row.noResponseProof === "route-aborted-before-upstream" && row.responseSource === "test-fixture"
-    && row.failure?.includes("ERR_ABORTED") && row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined) {
+    && row.browserResponseReceived !== true && row.browserResponseBodyComplete !== true && row.failure?.includes("ERR_ABORTED")
+    && row.status === undefined && row.responseTime === undefined && row.bodyBytes === undefined) {
     return "browser-cancelled-no-response";
   }
   return "incomplete";
 }
 
 function findObservedRequest(monitor: Monitor, request: Request) {
-  return findObservedRequestWithSettlement(monitor, request, false);
+  return monitor.byRequest.get(request);
 }
 
-function findObservedRequestWithSettlement(monitor: Monitor, request: Request, includeSettled: boolean) {
-  return monitor.byRequest.get(request)
-    ?? [...monitor.rows].reverse().find(candidate => (includeSettled || candidate.settledAt === undefined)
-      && candidate.method === request.method() && candidate.url === request.url());
+function ensureObservedRequestRow(monitor: Monitor, request: Request, accountAtRequest?: () => AccountState) {
+  const existing = monitor.byRequest.get(request);
+  if (existing) {
+    if (existing.accountAtRequest === undefined) existing.accountAtRequest = accountAtRequest?.();
+    return existing;
+  }
+
+  const parsed = new URL(request.url());
+  const row: RequestRow = {
+    request,
+    url: request.url(),
+    path: parsed.pathname,
+    method: request.method(),
+    time: performance.now(),
+    rsc: parsed.searchParams.has("_rsc"),
+    prefetch: isPrefetch(request),
+    navigation: request.isNavigationRequest(),
+    accountAtRequest: accountAtRequest?.(),
+  };
+  row.requestCompletion = new Promise(resolve => { row.markRequestComplete = resolve; });
+  monitor.rows.push(row);
+  monitor.byRequest.set(request, row);
+  if (isGenerationPost(row.method, row.path)) monitor.generationPosts.push(row.path);
+  return row;
 }
 
 function beginResponseBodyCapture(row: RequestRow) {
@@ -265,12 +288,15 @@ async function collectResponseBodies(rows: RequestRow[]) {
   }));
 }
 
-async function continueWithCapturedResponse(route: Route, monitor: Monitor) {
-  const row = findObservedRequestWithSettlement(monitor, route.request(), true);
-  if (!row || !isResponseBodyCandidate(row)) {
+async function continueWithCapturedResponse(route: Route, monitor: Monitor, accountAtRequest?: () => AccountState) {
+  const request = route.request();
+  const parsed = new URL(request.url());
+  const candidate = { method: request.method(), path: parsed.pathname, rsc: parsed.searchParams.has("_rsc") };
+  if (!isResponseBodyCandidate(candidate)) {
     await route.continue();
     return;
   }
+  const row = ensureObservedRequestRow(monitor, request, accountAtRequest);
 
   row.responseSource = "loopback-upstream";
   let response: Awaited<ReturnType<Route["fetch"]>>;
@@ -317,37 +343,29 @@ async function continueWithCapturedResponse(route: Route, monitor: Monitor) {
     }
   }
 
-  row.settledAt = performance.now();
-  row.markRequestComplete?.();
+  if (row.bodyReadStatus !== "read" || bodyBytes === undefined) {
+    row.settledAt = performance.now();
+    row.markRequestComplete?.();
+    await route.abort("failed").catch(() => undefined);
+    return;
+  }
   try {
-    await route.fulfill(bodyBytes ? { response, body: bodyBytes } : { response });
+    await route.fulfill({ response, body: bodyBytes });
+    row.browserResponseReceived = true;
   } catch (error) {
     row.failure = `route.fulfill after bounded capture: ${(error instanceof Error ? error.message : String(error)).slice(0, 180)}`;
+  } finally {
+    row.settledAt = performance.now();
+    row.markRequestComplete?.();
   }
 }
 
 function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => AccountState) {
-  page.on("request", request => {
-    const parsed = new URL(request.url());
-    const row: RequestRow = {
-      request,
-      url: request.url(),
-      path: parsed.pathname,
-      method: request.method(),
-      time: performance.now(),
-      rsc: parsed.searchParams.has("_rsc"),
-      prefetch: isPrefetch(request),
-      navigation: request.isNavigationRequest(),
-      accountAtRequest: accountAtRequest?.(),
-    };
-    row.requestCompletion = new Promise(resolve => { row.markRequestComplete = resolve; });
-    monitor.rows.push(row);
-    monitor.byRequest.set(request, row);
-    if (isGenerationPost(row.method, row.path)) monitor.generationPosts.push(row.path);
-  });
+  page.on("request", request => { ensureObservedRequestRow(monitor, request, accountAtRequest); });
   const captureResponse = (request: Request, response: import("@playwright/test").Response) => {
     const row = findObservedRequest(monitor, request);
     if (!row) return;
+    row.browserResponseReceived = true;
     row.responseSource ??= "loopback-upstream";
     row.status = response.status();
     row.responseUrl = response.url();
@@ -401,6 +419,7 @@ function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => Acco
           }
         }
       }
+      if (isResponseBodyCandidate(row) && row.bodyReadStatus === "read") row.browserResponseBodyComplete = true;
     } else if (isResponseBodyCandidate(row)) {
       settleResponseBodyCapture(row, "error", "<unreadable-response-body>", "requestfinished event had no readable response");
     }
@@ -409,6 +428,7 @@ function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => Acco
   page.on("requestfailed", request => {
     const row = findObservedRequest(monitor, request);
     if (!row) return;
+    row.browserResponseBodyComplete = false;
     row.failure = request.failure()?.errorText ?? "request failed";
     row.settledAt = performance.now();
     if (isResponseBodyCandidate(row)) {
@@ -635,19 +655,32 @@ function privateAccountMessages(account: TestAccount) {
   }];
 }
 
-function jsonResponse(route: Route, monitor: Monitor, body: unknown, status = 200) {
-  const row = findObservedRequestWithSettlement(monitor, route.request(), true);
+async function jsonResponse(route: Route, monitor: Monitor, body: unknown, status = 200, beforeFulfill?: () => Promise<void>) {
+  const request = route.request();
+  const row = monitor.byRequest.get(request) ?? ensureObservedRequestRow(monitor, request);
   const serializedBody = JSON.stringify(body);
   if (row) {
     row.responseSource = "test-fixture";
     if (isResponseBodyCandidate(row)) recordTestFixtureBody(row, serializedBody);
   }
-  return route.fulfill({
-    status,
-    contentType: "application/json; charset=utf-8",
-    headers: { "cache-control": "no-store, private" },
-    body: serializedBody,
-  });
+  try {
+    await beforeFulfill?.();
+    await route.fulfill({
+      status,
+      contentType: "application/json; charset=utf-8",
+      headers: { "cache-control": "no-store, private" },
+      body: serializedBody,
+    });
+    if (row) row.browserResponseReceived = true;
+  } catch (error) {
+    if (row) row.failure = `test-fixture route.fulfill: ${(error instanceof Error ? error.message : String(error)).slice(0, 180)}`;
+    throw error;
+  } finally {
+    if (row) {
+      row.settledAt ??= performance.now();
+      row.markRequestComplete?.();
+    }
+  }
 }
 
 async function installLocalOnlyRoutes(context: BrowserContext, monitor: Monitor, studio: StudioCase, workspaceId: string, isRevoked: () => boolean) {
@@ -667,9 +700,11 @@ async function installLocalOnlyRoutes(context: BrowserContext, monitor: Monitor,
       return;
     }
 
+    const responseCandidate = { method: request.method(), path: url.pathname, rsc: url.searchParams.has("_rsc") };
+    if (isResponseBodyCandidate(responseCandidate)) ensureObservedRequestRow(monitor, request);
+
     if (syntheticSessionMode) return continueWithCapturedResponse(route, monitor);
 
-    const responseCandidate = { method: request.method(), path: url.pathname, rsc: url.searchParams.has("_rsc") };
     if (isRevoked()) {
       if (isResponseBodyCandidate(responseCandidate)) return continueWithCapturedResponse(route, monitor);
       await route.continue();
@@ -740,6 +775,8 @@ async function installAccountSwitchNetworkGuard(
       await route.abort("blockedbyclient");
       return;
     }
+    const responseCandidate = { method: request.method(), path: url.pathname, rsc: url.searchParams.has("_rsc") };
+    if (isResponseBodyCandidate(responseCandidate)) ensureObservedRequestRow(monitor, request, activeAccount);
     if (syntheticSessionMode) {
       await continueWithCapturedResponse(route, monitor);
       return;
@@ -1709,17 +1746,26 @@ test("response-capture controls detect late private bytes and fail closed on una
   const cancelledPath = "/api/projects/capture-control-cancel/overview";
   const partialPath = "/api/projects/capture-control-partial/overview";
   const captureFailurePath = "/capture-control-fetch-failure";
+  const routeCapturePath = "/api/workspaces/capture-control-workspace-a/projects";
+  const fixtureCapturePath = "/api/workspaces/capture-control-workspace-b/projects";
   const controlWorkspaceIds = { A: "capture-control-workspace-a", B: "capture-control-workspace-b" };
   let fixtureWorkspaceMismatchStatus: number | undefined;
   let fixtureWorkspaceMismatchSource: string | undefined;
   const latePrivateMarker = `PRIVATE_CAPTURE_CONTROL_${stamp}`;
   const partialDeliveryBody = `PARTIAL_DELIVERY_CONTROL_${stamp}`;
+  const routeCaptureMarker = `UPSTREAM_LATE_OBSERVER_CONTROL_${stamp}`;
+  const fixtureCaptureMarker = `FIXTURE_LATE_OBSERVER_CONTROL_${stamp}`;
   let transportServerOrigin = "";
   let partialRequestCount = 0;
   let partialBytesWritten = 0;
   let captureFailureRequestCount = 0;
   let cancelledUpstreamRequestCount = 0;
+  let routeCaptureRequestCount = 0;
   let transportOrigin = "";
+  let signalRouteCaptureStarted!: () => void;
+  let releaseRouteCapture!: () => void;
+  const routeCaptureStarted = new Promise<void>(resolve => { signalRouteCaptureStarted = resolve; });
+  const routeCaptureServerGate = new Promise<void>(resolve => { releaseRouteCapture = resolve; });
   const transportServer = createServer((request, response) => {
     const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     const corsHeaders = {
@@ -1738,6 +1784,15 @@ test("response-capture controls detect late private bytes and fail closed on una
     if (request.method === "OPTIONS") {
       response.writeHead(204, corsHeaders);
       response.end();
+      return;
+    }
+    if (path === routeCapturePath) {
+      routeCaptureRequestCount += 1;
+      if (routeCaptureRequestCount === 2) signalRouteCaptureStarted();
+      void routeCaptureServerGate.then(() => {
+        response.writeHead(200, { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ marker: routeCaptureMarker }));
+      });
       return;
     }
     if (path === partialPath) {
@@ -1770,6 +1825,10 @@ test("response-capture controls detect late private bytes and fail closed on una
   let releaseCancelledRoute!: () => void;
   const cancelledRouteStarted = new Promise<void>(resolve => { signalCancelledRouteStarted = resolve; });
   const cancelledRouteGate = new Promise<void>(resolve => { releaseCancelledRoute = resolve; });
+  let signalFixtureCaptureStarted!: () => void;
+  let releaseFixtureCapture!: () => void;
+  const fixtureCaptureStarted = new Promise<void>(resolve => { signalFixtureCaptureStarted = resolve; });
+  const fixtureCaptureGate = new Promise<void>(resolve => { releaseFixtureCapture = resolve; });
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1787,23 +1846,28 @@ test("response-capture controls detect late private bytes and fail closed on una
     const partialUrl = `${transportOrigin}${partialPath}`;
     const captureFailureUrl = `${transportOrigin}${captureFailurePath}?_rsc=${randomUUID()}`;
     const cancelledUrl = `${transportOrigin}${cancelledPath}`;
+    const routeCaptureUrl = `${transportOrigin}${routeCapturePath}?status=Active&page=1`;
+    const fixtureCaptureUrl = `${transportOrigin}${fixtureCapturePath}?status=Active&page=1`;
     await addExternalEgressBlock(context, monitor);
     if (!syntheticSessionMode) {
       await installAccountSwitchNetworkGuard(context, monitor, studios[1], () => "B", controlWorkspaceIds);
     }
+    await context.route(`**${routeCapturePath}**`, route => continueWithCapturedResponse(route, monitor));
+    await context.route(`**${fixtureCapturePath}**`, route => jsonResponse(route, monitor, { marker: fixtureCaptureMarker }, 200, async () => {
+      signalFixtureCaptureStarted();
+      await fixtureCaptureGate;
+    }));
     await context.route(`**${latePath}`, async route => {
-      const row = findObservedRequestWithSettlement(monitor, route.request(), true);
-      if (row) row.responseSource = "test-fixture";
+      const row = ensureObservedRequestRow(monitor, route.request());
+      row.responseSource = "test-fixture";
       signalLateRouteStarted();
       await lateRouteGate;
       await jsonResponse(route, monitor, { privateSentinel: latePrivateMarker });
     });
     await context.route(`**${cancelledPath}`, async route => {
-      const row = findObservedRequestWithSettlement(monitor, route.request(), true);
-      if (row) {
-        row.responseSource = "test-fixture";
-        row.noResponseProof = "route-aborted-before-upstream";
-      }
+      const row = ensureObservedRequestRow(monitor, route.request());
+      row.responseSource = "test-fixture";
+      row.noResponseProof = "route-aborted-before-upstream";
       signalCancelledRouteStarted();
       await cancelledRouteGate;
       await route.abort("aborted");
@@ -1812,7 +1876,50 @@ test("response-capture controls detect late private bytes and fail closed on una
     await context.route(`**${captureFailurePath}**`, route => continueWithCapturedResponse(route, monitor));
     const page = await context.newPage();
     await page.goto(transportOrigin);
+
+    const repeatedRouteCapture = page.evaluate(async url => Promise.all([url, url].map(async requestUrl => {
+      const response = await fetch(requestUrl, { credentials: "same-origin", cache: "no-store" });
+      return { status: response.status, body: await response.text() };
+    })), routeCaptureUrl);
+    await routeCaptureStarted;
+    const routeCaptureRows = monitor.rows.filter(row => row.url === routeCaptureUrl);
+    expect(routeCaptureRows).toHaveLength(2);
+    expect(new Set(routeCaptureRows.map(row => row.request)).size).toBe(2);
+    const lateFixtureCapture = page.evaluate(async url => {
+      const response = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+      return { status: response.status, body: await response.text() };
+    }, fixtureCaptureUrl);
+    await fixtureCaptureStarted;
+    const fixtureCaptureRow = monitor.rows.find(row => row.url === fixtureCaptureUrl);
+    if (!fixtureCaptureRow) throw new Error("The fixture response row was not captured before page observation.");
+    expect(fixtureCaptureRow.bodyReadStatus).toBe("read");
+    expect(fixtureCaptureRow.bodyCaptureSource).toBe("test-fixture");
     observePage(page, monitor);
+    releaseRouteCapture();
+    releaseFixtureCapture();
+    const [routeCaptureResults, fixtureCaptureResult] = await Promise.all([repeatedRouteCapture, lateFixtureCapture]);
+    await expect.poll(() => routeCaptureRows.length === 2 && routeCaptureRows.every(row => row.browserResponseBodyComplete === true)).toBe(true);
+    await expect.poll(() => fixtureCaptureRow.browserResponseBodyComplete === true).toBe(true);
+    expect(routeCaptureResults).toHaveLength(2);
+    expect(routeCaptureResults.every(result => result.status === 200 && result.body.includes(routeCaptureMarker))).toBe(true);
+    expect(new Set(routeCaptureRows.map(row => row.request)).size).toBe(2);
+    expect(routeCaptureRows.map(row => ({ outcome: responseCaptureOutcome(row), source: row.responseSource, bodySource: row.bodyCaptureSource, status: row.status }))).toEqual([
+      { outcome: "complete-body", source: "loopback-upstream", bodySource: "route-fetch", status: 200 },
+      { outcome: "complete-body", source: "loopback-upstream", bodySource: "route-fetch", status: 200 },
+    ]);
+    expect(routeCaptureRequestCount).toBe(2);
+    expect(fixtureCaptureResult.status).toBe(200);
+    expect(fixtureCaptureResult.body).toContain(fixtureCaptureMarker);
+    expect(fixtureCaptureRow.responseSource).toBe("test-fixture");
+    expect(fixtureCaptureRow.bodyCaptureSource).toBe("test-fixture");
+    expect(responseCaptureOutcome(fixtureCaptureRow)).toBe("complete-body");
+    const missingObserverCaptureBodies = await collectResponseBodies([...routeCaptureRows, fixtureCaptureRow]);
+    expect(missingObserverCaptureBodies.map(({ body }) => body)).toEqual([
+      JSON.stringify({ marker: routeCaptureMarker }),
+      JSON.stringify({ marker: routeCaptureMarker }),
+      JSON.stringify({ marker: fixtureCaptureMarker }),
+    ]);
+
     if (!syntheticSessionMode) {
       const mismatchResponse = await page.evaluate(async workspaceId => {
         const response = await fetch(`/api/assets?workspaceId=${encodeURIComponent(workspaceId)}`, { credentials: "same-origin" });
@@ -1837,6 +1944,7 @@ test("response-capture controls detect late private bytes and fail closed on una
     const lateResult = await lateFetch;
     const lateRow = monitor.rows.find(row => row.path === latePath);
     if (!lateRow) throw new Error("The deferred protected GET was not observed by the request monitor.");
+    await expect.poll(() => lateRow.browserResponseBodyComplete === true).toBe(true);
     const lateCapture = await collectResponseBodies(monitor.rows.filter(row => row.path === latePath && responseCrossedBoundary(row, lateBoundaryAt)));
     expect(lateResult.status).toBe(200);
     expect(lateResult.body).toContain(latePrivateMarker);
@@ -1972,10 +2080,12 @@ test("response-capture controls detect late private bytes and fail closed on una
       { path: latePath, status: 200, bodyReadStatus: "timeout" },
     ]);
     expect(monitor.externalAttempts).toEqual([]);
-    console.log(`STUDIOS_RESPONSE_CAPTURE_CONTROL ${JSON.stringify({ fixtureWorkspaceMismatchStatus, fixtureWorkspaceMismatchSource, lateResponseCrossedBoundary: responseCrossedBoundary(lateRow, lateBoundaryAt), detectedLatePrivateBytes, explicitCancellationOutcome: responseCaptureOutcome(cancelledRow), cancellationNoResponseProof: cancelledRow.noResponseProof, cancellationHadNoHttpResponse: cancelledRow.status === undefined && cancelledRow.responseTime === undefined && cancelledRow.bodyBytes === undefined, partialDelivery: { status: partialRow.status, bytesWritten: partialBytesWritten, browserDeliveredBytes: partialResult.deliveredBytes, browserSawPartialMarker: partialResult.bodyPrefix.includes(partialDeliveryBody), bodyReadStatus: partialRow.bodyReadStatus, outcome: responseCaptureOutcome(partialRow), error: partialRow.bodyReadError }, upstreamCaptureFailure: { requestCount: captureFailureRequestCount, bodyReadStatus: captureFailureRow.bodyReadStatus, outcome: responseCaptureOutcome(captureFailureRow), failure: captureFailureRow.failure }, timeoutOutcome: responseCaptureOutcome(timeoutRow), blockedExternalAttempts: monitor.externalAttempts })}`);
+    console.log(`STUDIOS_RESPONSE_CAPTURE_CONTROL ${JSON.stringify({ lateObserverCapture: { repeatedSameUrlRows: routeCaptureRows.length, uniqueRequests: new Set(routeCaptureRows.map(row => row.request)).size, upstreamGets: routeCaptureRequestCount, outcomes: routeCaptureRows.map(responseCaptureOutcome), fixtureOutcome: responseCaptureOutcome(fixtureCaptureRow) }, fixtureWorkspaceMismatchStatus, fixtureWorkspaceMismatchSource, lateResponseCrossedBoundary: responseCrossedBoundary(lateRow, lateBoundaryAt), detectedLatePrivateBytes, explicitCancellationOutcome: responseCaptureOutcome(cancelledRow), cancellationNoResponseProof: cancelledRow.noResponseProof, cancellationHadNoHttpResponse: cancelledRow.status === undefined && cancelledRow.responseTime === undefined && cancelledRow.bodyBytes === undefined, partialDelivery: { status: partialRow.status, bytesWritten: partialBytesWritten, browserDeliveredBytes: partialResult.deliveredBytes, browserSawPartialMarker: partialResult.bodyPrefix.includes(partialDeliveryBody), bodyReadStatus: partialRow.bodyReadStatus, outcome: responseCaptureOutcome(partialRow), error: partialRow.bodyReadError }, upstreamCaptureFailure: { requestCount: captureFailureRequestCount, bodyReadStatus: captureFailureRow.bodyReadStatus, outcome: responseCaptureOutcome(captureFailureRow), failure: captureFailureRow.failure }, timeoutOutcome: responseCaptureOutcome(timeoutRow), blockedExternalAttempts: monitor.externalAttempts })}`);
   } finally {
     releaseLateRoute();
     releaseCancelledRoute();
+    releaseRouteCapture();
+    releaseFixtureCapture();
     await context.close();
     if (transportServer.listening) {
       await new Promise<void>(resolve => {
