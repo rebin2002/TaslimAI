@@ -1068,6 +1068,37 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IClassFixture<
     }
 
     [Fact]
+    public async Task Expired_parent_claim_cannot_write_success_or_publish_a_late_worker_result()
+    {
+        var provider = Provider();
+        provider.Reset(AcceptedCancellationMode.ReportThenFinishOnRelease);
+        using var lost = await StartClaimThatWillBeLostAsync(provider, "parent-claim-success", cancellationPollMilliseconds: 1000);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var heartbeat = await db.GenerationWorkerHeartbeats.AsNoTracking()
+            .SingleAsync(item => item.ActiveJobId == lost.JobId);
+        await db.GenerationJobs.Where(item => item.Id == lost.JobId)
+            .ExecuteUpdateAsync(set => set.SetProperty(item => item.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
+        provider.Release();
+
+        // Wait for this worker to leave its execution loop. The expired worker
+        // cannot settle the provider attempt or the job on behalf of recovery.
+        var stillProcessing = db.GenerationWorkerHeartbeats.AsNoTracking()
+            .Where(item => item.Id == heartbeat.Id && item.ActiveJobId == lost.JobId);
+        for (var poll = 0; poll < 400 && await stillProcessing.AnyAsync(); poll++) await Task.Delay(25);
+        Assert.False(await stillProcessing.AnyAsync());
+        var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == lost.JobId);
+        Assert.Equal(GenerationJobStatus.Running, job.Status);
+        Assert.True(job.ClaimExpiresAt < DateTime.UtcNow);
+        Assert.Null(job.ResultJson);
+        Assert.False(await db.GenerationJobOutputs.AnyAsync(item => item.GenerationJobId == job.Id));
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
+        Assert.Equal(AcceptedCancellationMusicProvider.AcceptedOperationId, attempt.ProviderExecutionId);
+        Assert.NotEqual(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
+        await lost.StopAsync();
+    }
+
+    [Fact]
     public async Task Marker_that_cannot_be_recorded_stops_the_paid_request_and_keeps_the_pre_dispatch_posture()
     {
         // F-36.1b finance defect, and the reason the marker is not allowed to be a log line: while the
@@ -1421,7 +1452,8 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IClassFixture<
         bool supersedeClaim = false,
         bool waitAccepted = true,
         Func<Guid, Task>? beforeDispatch = null,
-        Func<Guid, Task>? beforeAcceptance = null)
+        Func<Guid, Task>? beforeAcceptance = null,
+        int cancellationPollMilliseconds = 60_000)
     {
         var client = factory.CreateClient();
         var auth = await Register(client, $"{label}-{Guid.NewGuid():N}@example.com");
@@ -1433,7 +1465,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IClassFixture<
         if (beforeAcceptance is not null) provider.BeforeAcceptanceStampAsync = () => beforeAcceptance(job.Id);
         var acceptances = provider.ReportedAcceptances;
         var process = new CancellationTokenSource();
-        var worker = CreateWorker(cancellationPollMilliseconds: 60_000);
+        var worker = CreateWorker(cancellationPollMilliseconds);
         await ((IHostedService)worker).StartAsync(process.Token);
         if (waitAccepted)
         {
