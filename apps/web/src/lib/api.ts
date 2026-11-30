@@ -3,6 +3,7 @@ import { API_URL, assetFileUrl, assetRepresentationUrl } from "./apiBase";
 import { awaitWithChatStreamWatchdog, CHAT_STREAM_WATCHDOG_TIMEOUT_MS, ChatStreamTransportError } from "./chatStreamTransport";
 import { collectAllProjectPages } from "./projectListPagination";
 import { isAbortError } from "./requestLifecycle";
+import { AUTH_SESSION_ROTATED_EVENT, assertPrivateReadAllowed, notifySessionInvalidated, trackSessionRead } from "./sessionReadLifecycle";
 import { getUserUploadSizeError } from "./fileUploadLimits";
 import {
   isIdempotentRead,
@@ -827,6 +828,22 @@ export type AcademicResearchPlan = {
   requireFullText: boolean;
   programmeRequirements: string | null;
 };
+export type AcademicWorkflowSource = {
+  sourceId: string;
+  title: string;
+  sourceType: string;
+  accessLevel: string;
+  abstract: string | null;
+  doi: string | null;
+  isbn?: string | null;
+  url: string | null;
+  screening: string;
+  screeningReason?: string | null;
+  authors?: string[];
+  year?: number | null;
+  isRetracted?: boolean;
+  accessNote?: string | null;
+};
 export type AcademicProjectDto = {
   project: AcademicProjectSummary;
   stages: AcademicProjectStage[];
@@ -845,7 +862,13 @@ export type AcademicProjectDto = {
   evidenceCount: number;
   themeCount: number;
   chapterCount: number;
-  verification: unknown | null;
+  verification: { reportPassed: boolean | null; checksRun: string[]; findings: {code: string; detail: string; severity: string}[] } | null;
+  discoveryPartial?: boolean;
+  sources?: AcademicWorkflowSource[];
+  evidence?: { evidenceId: string; sourceId: string; topic: string; content: string }[];
+  themes?: { themeId: string; statement: string; researchGaps: string[] }[];
+  chapters?: { chapterId: string; heading: string; blocks: { text: string; citationSourceIds: string[] }[] }[];
+  reportJobId?: string | null;
   plan?: AcademicResearchPlan | null;
   code: string | null;
 };
@@ -966,7 +989,27 @@ async function parseError(response: Response) {
   return await response.json().catch(() => null) as ErrorBody | null;
 }
 
+function isSessionScopedRead(path: string, init: RequestInit) {
+  const endpoint = path.split("?", 1)[0];
+  return path.startsWith("/api/")
+    && !["/api/auth/csrf", "/api/auth/password-policy"].includes(endpoint)
+    && isIdempotentRead(init);
+}
+
 async function request<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
+  // Server-side callers do not share a browser session or cancellation registry.
+  const sessionScoped = typeof window !== "undefined" && isSessionScopedRead(path, init);
+  if (sessionScoped) assertPrivateReadAllowed(path);
+  const sessionRead = sessionScoped ? trackSessionRead(init.signal ?? undefined) : null;
+  try {
+    const trackedInit = sessionRead ? { ...init, signal: sessionRead.signal } : init;
+    return await requestCore<T>(path, trackedInit, withCsrf, retryCsrf, retryThrottled, revision);
+  } finally {
+    sessionRead?.release();
+  }
+}
+
+async function requestCore<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
   if (withCsrf) headers.set("X-CSRF-TOKEN", csrfToken ?? await csrf());
@@ -1000,8 +1043,18 @@ async function request<T>(path: string, init: RequestInit = {}, withCsrf = false
     return request<T>(path, init, withCsrf, retryCsrf, false, revision);
   }
 
-  const body = await response.json().catch(() => null) as T & ErrorBody | null;
+  let body: (T & ErrorBody) | null;
+  try {
+    body = await response.json() as T & ErrorBody;
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (response.ok) throw new ApiError(502, "The service returned an unreadable response.", undefined, "INVALID_RESPONSE");
+    body = null;
+  }
   if (!response.ok) {
+    if (response.status === 401 && isSessionScopedRead(path, init) && path !== "/api/auth/me") {
+      notifySessionInvalidated();
+    }
     if (response.status === 400 && withCsrf && retryCsrf && body?.error?.code === "CSRF_VALIDATION_FAILED") {
       csrfToken = null;
       await csrf(true);
@@ -1394,7 +1447,13 @@ export const api = {
   updateProfile: (input: ProfileInput) => request<AuthResponse>("/api/auth/profile", { method: "PATCH", body: JSON.stringify(input) }, true),
   completeOnboarding: (input: OnboardingInput) => request<AuthResponse>("/api/auth/onboarding/complete", { method: "POST", body: JSON.stringify(input) }, true),
   changePassword: (input: ChangePasswordInput) => request<{ success: boolean }>("/api/auth/password", { method: "POST", body: JSON.stringify(input) }, true),
-  revokeOtherSessions: async () => { const result = await request<{ success: boolean }>("/api/auth/sessions/revoke", { method: "POST" }, true); csrfToken = null; await csrf(true); return result; },
+  revokeOtherSessions: async () => {
+    const result = await request<{ success: boolean }>("/api/auth/sessions/revoke", { method: "POST" }, true);
+    csrfToken = null;
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(AUTH_SESSION_ROTATED_EVENT));
+    await csrf(true);
+    return result;
+  },
   listProjects: (workspaceId: string, status: "Active" | "Archived", signal?: AbortSignal) => request<Project[]>(`/api/workspaces/${workspaceId}/projects?status=${status}`, { signal }),
   // The server pages this list and clamps every request to its own page size,
   // so surfaces that render the complete list (the projects index tabs and
@@ -1709,10 +1768,10 @@ export const api = {
   getMovieCollaboration: (projectId: string) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration`),
   addMovieTeamMember: (projectId: string, input: { userId: string; role: string; permissions?: string[] | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/team`, { method: "POST", body: JSON.stringify(input) }, true),
   removeMovieTeamMember: (projectId: string, memberId: string) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/team/${memberId}`, { method: "DELETE" }, true),
-  addMovieComment: (projectId: string, input: { targetType: string; targetId: string; body: string; parentCommentId?: string | null; mentionedUserIds?: string[] | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/comments`, { method: "POST", body: JSON.stringify(input) }, true),
-  resolveMovieComment: (projectId: string, commentId: string) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/comments/${commentId}/resolve`, { method: "POST" }, true),
-  requestMovieReview: (projectId: string, input: { targetType: string; targetId: string; reviewerUserId: string; isFinal: boolean; requestNote?: string | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/reviews`, { method: "POST", body: JSON.stringify(input) }, true),
-  decideMovieReview: (projectId: string, reviewId: string, input: { status: string; decisionNote?: string | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/reviews/${reviewId}/decision`, { method: "POST", body: JSON.stringify(input) }, true),
+  addMovieComment: (projectId: string, input: { targetType: string; targetId: string; body: string; parentCommentId?: string | null; mentionedUserIds?: string[] | null }) => request<MovieComment>(`/api/movie-studio/projects/${projectId}/collaboration/comments`, { method: "POST", body: JSON.stringify(input) }, true),
+  resolveMovieComment: (projectId: string, commentId: string) => request<MovieComment>(`/api/movie-studio/projects/${projectId}/collaboration/comments/${commentId}/resolve`, { method: "POST" }, true),
+  requestMovieReview: (projectId: string, input: { targetType: string; targetId: string; reviewerUserId: string; isFinal: boolean; requestNote?: string | null }) => request<MovieReview>(`/api/movie-studio/projects/${projectId}/collaboration/reviews`, { method: "POST", body: JSON.stringify(input) }, true),
+  decideMovieReview: (projectId: string, reviewId: string, input: { status: string; decisionNote?: string | null }) => request<MovieReview>(`/api/movie-studio/projects/${projectId}/collaboration/reviews/${reviewId}/decision`, { method: "POST", body: JSON.stringify(input) }, true),
   // Issue #1267 slice 1: a read-only, workspace-scoped scholarly search. It is a GET with no
   // CSRF token and no job creation, so it cannot spend credits or change any state; the abort
   // signal lets a new page or a closed panel cancel the in-flight search. Note what a call is: one
@@ -1745,9 +1804,10 @@ export const api = {
     checkpointRevision: number,
     decision: "Approved" | "RequestRevision" | "Rejected",
     notes?: string | null,
+    includedSourceIds?: string[],
   ) => request<AcademicProjectDto>(
     `/api/academic-projects/${encodeURIComponent(projectId)}/approvals/${encodeURIComponent(kind)}`,
-    { method: "POST", body: JSON.stringify({ approvalKey, checkpointRevision, decision, notes: notes ?? null }) },
+    { method: "POST", body: JSON.stringify({ approvalKey, checkpointRevision, decision, notes: notes ?? null, includedSourceIds }) },
     true,
   ),
 };

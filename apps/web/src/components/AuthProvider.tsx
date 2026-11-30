@@ -1,12 +1,13 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api, type AuthResponse, type LoginInput, type OnboardingInput, type ProfileInput, type RegisterInput, type User } from "@/lib/api";
 import { useLocale } from "@/components/LocaleProvider";
 import { accountLocaleStorageKey, anonymousLocaleStorageKey, readStoredLocale, writeStoredLocale } from "@/lib/localePersistence";
 import { accountLanguagePackStorageKey, anonymousLanguagePackStorageKey, readStoredLanguagePack, writeStoredLanguagePack } from "@/lib/languagePackPersistence";
 import { defaultLanguagePackRegistry, legacyLocaleForLanguagePack } from "@/lib/languagePackRegistry";
+import { abortSessionReads, AUTH_SESSION_INVALIDATED_EVENT, AUTH_SESSION_ROTATED_EVENT, pausePrivateReads, resumePrivateReads } from "@/lib/sessionReadLifecycle";
 
 type AuthContextValue = {
   user: User | null;
@@ -21,6 +22,13 @@ type AuthContextValue = {
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+const AUTH_SESSION_CHANNEL_NAME = "taslim-auth-session";
+const AUTH_SESSION_STORAGE_KEY = "taslim.auth.session-change";
+export const AUTH_SESSION_REVALIDATION_INTERVAL_MS = 15_000;
+
+function isNetworkError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "NETWORK_ERROR";
+}
 
 // #992 compatibility: the pack key represents every installed language, while
 // the legacy account key must still record explicit EN/AR/Sorani choices.
@@ -41,25 +49,123 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const router = useRouter();
   const sessionLanguagePackInitialized = useRef<string | null>(null);
   const authRequestGeneration = useRef(0);
+  const authSessionIdentity = useRef<string | null>(null);
+  const authSessionChannel = useRef<BroadcastChannel | null>(null);
+
+  const commitSession = useCallback((next: AuthResponse | null) => {
+    const nextIdentity = next?.user?.id ?? null;
+    if (authSessionIdentity.current !== nextIdentity) {
+      abortSessionReads();
+      authSessionIdentity.current = nextIdentity;
+      sessionLanguagePackInitialized.current = null;
+    }
+    if (nextIdentity) resumePrivateReads();
+    else pausePrivateReads();
+    setSession(next);
+  }, []);
+
+  const clearSession = useCallback(() => {
+    pausePrivateReads();
+    authSessionIdentity.current = null;
+    sessionLanguagePackInitialized.current = null;
+    setSession(null);
+  }, []);
+
+  const announceSessionChange = useCallback(() => {
+    if (authSessionChannel.current) {
+      // Never broadcast a user ID, cookie, or credential between tabs.
+      authSessionChannel.current.postMessage({ type: "session-changed" });
+      return;
+    }
+    try {
+      window.localStorage.setItem(AUTH_SESSION_STORAGE_KEY, `${Date.now()}:${Math.random()}`);
+    } catch {
+      // Focus and visibility revalidation remain available when storage is denied.
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     const request = ++authRequestGeneration.current;
     try {
       const next = await api.me();
       if (request !== authRequestGeneration.current) return;
-      setSession(next);
-    } catch {
+      commitSession(next);
+    } catch (error) {
       if (request !== authRequestGeneration.current) return;
-      setSession(null);
-      sessionLanguagePackInitialized.current = null;
+      if (isNetworkError(error) && authSessionIdentity.current !== null) return;
+      const wasAuthenticated = authSessionIdentity.current !== null;
+      clearSession();
+      if (wasAuthenticated && error && typeof error === "object" && "status" in error && error.status === 401) {
+        announceSessionChange();
+      }
     } finally {
       if (request === authRequestGeneration.current) setLoading(false);
     }
-  }, []);
+  }, [announceSessionChange, clearSession, commitSession]);
+
+  const invalidateAndRefresh = useCallback(() => {
+    // Supersede an older /me result before hiding and remounting private UI.
+    authRequestGeneration.current += 1;
+    clearSession();
+    setLoading(true);
+    void refresh();
+  }, [clearSession, refresh]);
 
   // The refresh synchronizes React state with the server session after mount.
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const revalidateWhenVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    const onSessionMessage = (event: MessageEvent<unknown>) => {
+      if (typeof event.data === "object" && event.data !== null
+        && (event.data as { type?: unknown }).type === "session-changed") {
+        invalidateAndRefresh();
+      }
+    };
+    const onStorageChange = (event: StorageEvent) => {
+      if (event.key === AUTH_SESSION_STORAGE_KEY) invalidateAndRefresh();
+    };
+    const onSessionInvalidated = () => {
+      authRequestGeneration.current += 1;
+      clearSession();
+      setLoading(false);
+      announceSessionChange();
+    };
+    const onSessionRotated = () => {
+      // The successful revoke response kept this browser signed in. Other tabs
+      // re-check the shared cookie before allowing new private reads.
+      announceSessionChange();
+      void refresh();
+    };
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      channel = new BroadcastChannel(AUTH_SESSION_CHANNEL_NAME);
+      authSessionChannel.current = channel;
+      channel.addEventListener("message", onSessionMessage);
+    }
+    window.addEventListener(AUTH_SESSION_ROTATED_EVENT, onSessionRotated);
+    window.addEventListener("focus", revalidateWhenVisible);
+    document.addEventListener("visibilitychange", revalidateWhenVisible);
+    window.addEventListener("storage", onStorageChange);
+    window.addEventListener(AUTH_SESSION_INVALIDATED_EVENT, onSessionInvalidated);
+    const interval = globalThis.setInterval(revalidateWhenVisible, AUTH_SESSION_REVALIDATION_INTERVAL_MS);
+    return () => {
+      globalThis.clearInterval(interval);
+      window.removeEventListener(AUTH_SESSION_ROTATED_EVENT, onSessionRotated);
+      window.removeEventListener("focus", revalidateWhenVisible);
+      document.removeEventListener("visibilitychange", revalidateWhenVisible);
+      window.removeEventListener("storage", onStorageChange);
+      window.removeEventListener(AUTH_SESSION_INVALIDATED_EVENT, onSessionInvalidated);
+      if (channel) {
+        channel.removeEventListener("message", onSessionMessage);
+        channel.close();
+        if (authSessionChannel.current === channel) authSessionChannel.current = null;
+      }
+    };
+  }, [announceSessionChange, clearSession, invalidateAndRefresh, refresh]);
   useEffect(() => {
     const user = session?.user;
     if (!user) {
@@ -137,25 +243,33 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     const request = ++authRequestGeneration.current;
     const next = await api.login(input);
     if (request !== authRequestGeneration.current) return;
-    setSession(next);
+    commitSession(next);
+    announceSessionChange();
     if (redirectTo) router.replace(redirectTo);
     else router.push("/projects");
-  }, [router]);
+  }, [announceSessionChange, commitSession, router]);
 
   const register = useCallback(async (input: RegisterInput) => {
     const request = ++authRequestGeneration.current;
     const next = await api.register(input);
     if (request !== authRequestGeneration.current) return;
-    setSession(next);
+    commitSession(next);
+    announceSessionChange();
     router.push("/projects");
-  }, [router]);
+  }, [announceSessionChange, commitSession, router]);
 
   const signOut = useCallback(async () => {
     const request = ++authRequestGeneration.current;
-    await api.logout();
+    pausePrivateReads();
+    try {
+      await api.logout();
+    } catch (error) {
+      if (request === authRequestGeneration.current) await refresh();
+      throw error;
+    }
     if (request !== authRequestGeneration.current) return;
-    setSession(null);
-    sessionLanguagePackInitialized.current = null;
+    clearSession();
+    announceSessionChange();
     setLanguagePack("en", { persist: false, source: "default" });
     try {
       window.localStorage.removeItem(anonymousLanguagePackStorageKey);
@@ -164,11 +278,11 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       // Storage can be unavailable; signing out and resetting in-memory state still succeeds.
     }
     router.push("/");
-  }, [router, setLanguagePack]);
+  }, [announceSessionChange, clearSession, refresh, router, setLanguagePack]);
 
   const updateProfile = useCallback(async (input: ProfileInput) => {
     const next = await api.updateProfile(input);
-    setSession(next);
+    commitSession(next);
     // The profile endpoint persists the interface language. Apply the same
     // choice immediately so Account does not require a reload to switch copy,
     // document language, or direction.
@@ -181,14 +295,14 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         // The saved server preference and in-memory choice remain authoritative.
       }
     }
-  }, [setLanguagePack]);
+  }, [commitSession, setLanguagePack]);
 
   const completeOnboarding = useCallback(async (input: OnboardingInput) => {
     const next = await api.completeOnboarding(input);
     // The picker only marks the locale source as a user choice when the reader actually
     // changed it, so read that before adoption rewrites the source.
     const selectionWasMade = getLocaleSource() === "user";
-    setSession(next);
+    commitSession(next);
     if (defaultLanguagePackRegistry.has(input.preferredLanguage)) {
       setLanguagePack(input.preferredLanguage, { persist: false, source: "account" });
       // First-login selection becomes durable only after onboarding succeeds, and only
@@ -204,10 +318,12 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         }
       }
     }
-  }, [getLocaleSource, setLanguagePack]);
+  }, [commitSession, getLocaleSource, setLanguagePack]);
 
   const value = useMemo(() => ({ user: session?.user ?? null, workspace: session?.personalWorkspace ?? null, loading, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, refresh, register, session, signIn, signOut, updateProfile]);
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  // A shared cookie can change outside this tab. Remount private client state
+  // whenever the resolved identity changes, including the signed-out boundary.
+  return <AuthContext.Provider value={value}><Fragment key={session?.user?.id ?? "signed-out"}>{children}</Fragment></AuthContext.Provider>;
 }
 
 export function useAuth() {
