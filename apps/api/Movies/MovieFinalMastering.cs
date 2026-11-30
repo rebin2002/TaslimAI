@@ -166,6 +166,17 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
         var sourceAssetId = sourceAsset?.Id;
         var sourceClipId = take.MovieClipId;
         var sourceResolution = ReadSourceResolution(take, sourceAsset);
+        var postgres = db.Database.IsNpgsql();
+        await using var transaction = postgres || request.SupersedesMasterId.HasValue
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        if (postgres)
+        {
+            // Serialize requests for this take even on the older schema, where the
+            // active-master unique index does not exist yet. FK reads remain compatible.
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT 1 FROM \"MovieTakes\" WHERE \"Id\" = {take.Id} FOR NO KEY UPDATE", cancellationToken);
+        }
         var existing = await db.MovieFinalMasters
             .FirstOrDefaultAsync(item => item.SourceTakeId == take.Id && item.TargetProfile == profile.Key && item.SupersededByMasterId == null, cancellationToken);
         if (request.SupersedesMasterId is null && existing is not null) return ToDto(existing);
@@ -175,6 +186,8 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
         {
             superseded = await db.MovieFinalMasters.FirstOrDefaultAsync(item => item.Id == supersedesId && item.MovieShotId == take.MovieShotId, cancellationToken)
                 ?? throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "The replacement must reference an existing master for the same shot.");
+            if (existing is not null && (superseded.SourceTakeId != take.Id || superseded.TargetProfile != profile.Key))
+                throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "This take and profile already have an active master.");
             if (superseded.SupersededByMasterId is not null)
                 throw new MovieFinalMasteringValidationException("MASTERING_SUPERSESSION_INVALID", "The referenced master has already been superseded.");
         }
@@ -223,7 +236,6 @@ public sealed class MovieFinalMasteringService(TaslimDbContext db, MovieCollabor
 
         // Release the old key before inserting its replacement. Both writes must commit
         // together, even when the replacement is for a different take in the same shot.
-        await using var transaction = superseded is null ? null : await db.Database.BeginTransactionAsync(cancellationToken);
         try
         {
             if (superseded is not null)

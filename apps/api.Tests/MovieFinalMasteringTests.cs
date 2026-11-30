@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -15,6 +16,11 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieFinalMasteringTests
 {
+    private const string FutureIndexSql = """
+        CREATE UNIQUE INDEX IF NOT EXISTS "UX_MovieFinalMasters_ActiveTakeProfile" ON "MovieFinalMasters" ("SourceTakeId", "TargetProfile")
+        WHERE "SupersededByMasterId" IS NULL
+        """;
+
     [Fact]
     public async Task Approved_selected_1080p_take_creates_awaiting_master_without_fake_4k_success_or_provider_job()
     {
@@ -156,14 +162,81 @@ public sealed class MovieFinalMasteringTests
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
-        await VerifyActiveMasterRaceAsync(options);
         await using var db = new TaslimDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        await db.Database.ExecuteSqlRawAsync(FutureIndexSql);
+        await VerifyActiveMasterRaceAsync(options);
         var active = await db.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId == null);
         await VerifySupersessionConflictsAsync(options, active);
     }
 
     [DisposablePostgresFact]
-    public async Task Postgres_migrated_active_master_index_replays_real_conflicts_and_retains_superseded_history()
+    public Task Postgres_concurrent_first_requests_return_one_master_on_the_deployed_schema() =>
+        OnMigratedPostgresAsync(async options =>
+        {
+            await using var seed = new TaslimDbContext(options);
+            var (userId, takeId) = await SeedReadyTakeAsync(seed);
+            var futureIndexCount = await seed.Database.SqlQueryRaw<int>("""
+                SELECT count(*)::integer AS "Value" FROM pg_indexes
+                WHERE schemaname = current_schema() AND indexname = 'UX_MovieFinalMasters_ActiveTakeProfile'
+                """).SingleAsync();
+            Assert.Equal(0, futureIndexCount);
+            var rendezvous = new TwoTakeLocksAtOnceInterceptor();
+            var writerOptions = new DbContextOptionsBuilder<TaslimDbContext>(options).AddInterceptors(rendezvous).Options;
+            await using var first = new TaslimDbContext(writerOptions);
+            await using var second = new TaslimDbContext(writerOptions);
+            var requests = new[] { first, second }.Select(context =>
+                CreateService(context).RequestAsync(userId, takeId, new MovieFinalMasteringRequest(), CancellationToken.None));
+            var winners = await Task.WhenAll(requests);
+            var master = Assert.Single(await seed.MovieFinalMasters.AsNoTracking().ToListAsync());
+            Assert.All(winners, winner => Assert.Equal(master.Id, winner!.Id));
+            Assert.Empty(await seed.GenerationJobs.ToListAsync());
+        });
+
+    [DisposablePostgresFact]
+    public Task Postgres_future_index_replays_real_conflicts_and_preserves_supersession_history() =>
+        OnMigratedPostgresAsync(async options =>
+        {
+            await using var db = new TaslimDbContext(options);
+            await db.Database.ExecuteSqlRawAsync(FutureIndexSql);
+            await VerifyActiveMasterRaceAsync(options);
+            var active = await db.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId == null);
+            await VerifySupersessionConflictsAsync(options, active);
+        });
+
+    [DisposablePostgresFact]
+    public Task Postgres_upgrade_refuses_existing_duplicate_active_masters_without_changing_history() =>
+        OnMigratedPostgresAsync(async options =>
+        {
+            await using var db = new TaslimDbContext(options);
+            var (userId, takeId) = await SeedReadyTakeAsync(db);
+            var service = CreateService(db);
+            var first = await service.RequestAsync(userId, takeId, new MovieFinalMasteringRequest(), CancellationToken.None);
+            var successor = await service.RequestAsync(userId, takeId,
+                new MovieFinalMasteringRequest { SupersedesMasterId = first!.Id }, CancellationToken.None);
+            await db.MovieFinalMasters.Where(item => item.Id == first.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, (Guid?)null));
+
+            const string indexMigration = "20261130081500_EnforceMovieFinalMasterActiveRequest";
+            var migrator = db.GetService<IMigrator>();
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(indexMigration));
+            Assert.Equal(PostgresErrorCodes.UniqueViolation, failure.SqlState);
+            Assert.DoesNotContain(indexMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(2, await db.MovieFinalMasters.CountAsync(item => item.SupersededByMasterId == null));
+
+            await db.MovieFinalMasters.Where(item => item.Id == first.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, successor!.Id));
+            await migrator.MigrateAsync(indexMigration);
+            await migrator.MigrateAsync(indexMigration);
+            Assert.Contains(indexMigration, await db.Database.GetAppliedMigrationsAsync());
+            var active = await db.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId == null);
+            Assert.Equal(successor!.Id, active.Id);
+            await migrator.MigrateAsync("20261127200658_RecordProviderFinalizationOutcome");
+            Assert.Equal(2, await db.MovieFinalMasters.CountAsync());
+            Assert.DoesNotContain(indexMigration, await db.Database.GetAppliedMigrationsAsync());
+        });
+
+    private static async Task OnMigratedPostgresAsync(Func<DbContextOptions<TaslimDbContext>, Task> verify)
     {
         var connection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!);
         var schema = $"mastering_race_{Guid.NewGuid():N}";
@@ -178,32 +251,12 @@ public sealed class MovieFinalMasteringTests
             var options = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(connection.ConnectionString, provider => provider.MigrationsHistoryTable("__EFMigrationsHistory", schema))
                 .Options;
-            await using var migration = new TaslimDbContext(options);
-            await migration.Database.MigrateAsync();
-            await migration.Database.MigrateAsync();
-            Assert.False(migration.Database.HasPendingModelChanges());
-            await VerifyActiveMasterRaceAsync(options);
-
-            const string indexMigration = "20261130081500_EnforceMovieFinalMasterActiveRequest";
-            var migrations = migration.Database.GetMigrations().ToArray();
-            var migrator = migration.GetService<IMigrator>();
-            var previous = migrations[Array.IndexOf(migrations, indexMigration) - 1];
-            await migrator.MigrateAsync(previous);
-            var historical = await migration.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId != null);
-            await migration.MovieFinalMasters.Where(item => item.Id == historical.Id)
-                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, (Guid?)null));
-
-            // Older databases can contain two active rows. Installation must fail
-            // without changing either row or advancing the migration history.
-            var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(indexMigration));
-            Assert.Equal(PostgresErrorCodes.UniqueViolation, failure.SqlState);
-            Assert.DoesNotContain(indexMigration, await migration.Database.GetAppliedMigrationsAsync());
-            Assert.Equal(2, await migration.MovieFinalMasters.CountAsync(item => item.SupersededByMasterId == null));
-            await migration.MovieFinalMasters.Where(item => item.Id == historical.Id)
-                .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, historical.SupersededByMasterId));
-            await migrator.MigrateAsync(indexMigration);
-            var active = Assert.Single(await migration.MovieFinalMasters.AsNoTracking().Where(item => item.SupersededByMasterId == null).ToListAsync());
-            await VerifySupersessionConflictsAsync(options, active);
+            await using var db = new TaslimDbContext(options);
+            // Keep these compatibility tests on the deployed predecessor schema
+            // after the separately reviewed index migration is eventually added.
+            await db.GetService<IMigrator>().MigrateAsync("20261127200658_RecordProviderFinalizationOutcome");
+            Assert.False(db.Database.HasPendingModelChanges());
+            await verify(options);
         }
         finally
         {
@@ -212,12 +265,29 @@ public sealed class MovieFinalMasteringTests
         }
     }
 
-    private static async Task VerifyActiveMasterRaceAsync(DbContextOptions<TaslimDbContext> options)
+    private sealed class TwoTakeLocksAtOnceInterceptor : DbCommandInterceptor
     {
-        await using var seedDb = new TaslimDbContext(options);
-        var (userId, _, shotId, workspaceId) = await SeedAsync(seedDb);
+        private readonly TaskCompletionSource bothLockRequests = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int requests;
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FOR NO KEY UPDATE", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref requests) == 2) bothLockRequests.TrySetResult();
+                await bothLockRequests.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private static async Task<(Guid UserId, Guid TakeId)> SeedReadyTakeAsync(TaslimDbContext db)
+    {
+        var (userId, _, shotId, workspaceId) = await SeedAsync(db);
         var sourceAssetId = Guid.NewGuid();
-        seedDb.Assets.Add(new Asset
+        db.Assets.Add(new Asset
         {
             Id = sourceAssetId,
             WorkspaceId = workspaceId,
@@ -228,29 +298,35 @@ public sealed class MovieFinalMasteringTests
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow,
         });
-        await seedDb.SaveChangesAsync();
+        await db.SaveChangesAsync();
 
-        var take = await new MovieV2Service(seedDb, new WorkspaceAccessService(seedDb))
+        var take = await new MovieV2Service(db, new WorkspaceAccessService(db))
             .AddTakeAsync(userId, shotId, new MovieV2TakeRequest { AssetId = sourceAssetId }, CancellationToken.None);
-        await new MovieV2Service(seedDb, new WorkspaceAccessService(seedDb))
+        await new MovieV2Service(db, new WorkspaceAccessService(db))
             .ApproveTakeAsync(userId, take!.Id, new MovieV2ApprovalRequest { Decision = MovieApprovalDecisions.Approved }, CancellationToken.None);
-        await new MovieV2Service(seedDb, new WorkspaceAccessService(seedDb))
+        await new MovieV2Service(db, new WorkspaceAccessService(db))
             .SelectTakeAsync(userId, take.Id, false, CancellationToken.None);
+        return (userId, take.Id);
+    }
 
+    private static async Task VerifyActiveMasterRaceAsync(DbContextOptions<TaslimDbContext> options)
+    {
+        await using var seedDb = new TaslimDbContext(options);
+        var (userId, takeId) = await SeedReadyTakeAsync(seedDb);
         var interceptor = new CanonicalWinnerOnSaveInterceptor(options);
         var racedOptions = new DbContextOptionsBuilder<TaslimDbContext>(options).AddInterceptors(interceptor).Options;
         await using var racedDb = new TaslimDbContext(racedOptions);
 
-        var result = await CreateService(racedDb).RequestAsync(userId, take.Id, new MovieFinalMasteringRequest(), CancellationToken.None);
+        var result = await CreateService(racedDb).RequestAsync(userId, takeId, new MovieFinalMasteringRequest(), CancellationToken.None);
 
         Assert.NotNull(result);
         Assert.Equal(interceptor.WinnerId, result!.Id);
-        Assert.Single(await racedDb.MovieFinalMasters.AsNoTracking().Where(item => item.SourceTakeId == take.Id && item.SupersededByMasterId == null).ToListAsync());
-        var replacement = await CreateService(racedDb).RequestAsync(userId, take.Id,
+        Assert.Single(await racedDb.MovieFinalMasters.AsNoTracking().Where(item => item.SourceTakeId == takeId && item.SupersededByMasterId == null).ToListAsync());
+        var replacement = await CreateService(racedDb).RequestAsync(userId, takeId,
             new MovieFinalMasteringRequest { SupersedesMasterId = result.Id }, CancellationToken.None);
         Assert.NotEqual(result.Id, replacement!.Id);
         Assert.Equal(result.Id, replacement.SupersedesMasterId);
-        var history = await racedDb.MovieFinalMasters.AsNoTracking().Where(item => item.SourceTakeId == take.Id).ToListAsync();
+        var history = await racedDb.MovieFinalMasters.AsNoTracking().Where(item => item.SourceTakeId == takeId).ToListAsync();
         Assert.Equal(2, history.Count);
         Assert.Equal(replacement.Id, history.Single(item => item.Id == result.Id).SupersededByMasterId);
         Assert.Equal(replacement.Id, history.Single(item => item.SupersededByMasterId == null).Id);
@@ -282,8 +358,8 @@ public sealed class MovieFinalMasteringTests
         var occupied = await service.RequestAsync(active.RequestedByUserId, otherTake.Id, new MovieFinalMasteringRequest(), CancellationToken.None);
         Assert.NotNull(occupied);
 
-        // A different take in this shot already owns the target key. Losing its
-        // INSERT must roll back the preceding change to the original master.
+        // A different take in this shot already owns the target key. Reject the
+        // requested replacement without retiring the original master.
         var rejected = await Assert.ThrowsAsync<MovieFinalMasteringValidationException>(() =>
             service.RequestAsync(active.RequestedByUserId, otherTake.Id,
                 new MovieFinalMasteringRequest { SupersedesMasterId = winner.Id }, CancellationToken.None));
