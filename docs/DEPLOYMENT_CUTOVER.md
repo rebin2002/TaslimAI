@@ -251,13 +251,12 @@ demonstrably serving. Only HTTP 503 with a valid, matching `not_ready` readiness
 document and at least one red required check is a dependency verdict; HTTP 502/504
 and malformed or contradictory 503 responses are gateway/contract errors.
 
-**The gate and the platform healthcheck deliberately use different API
-endpoints.** This script is an *operator* decision aid and reads `/health/ready`,
-because a human benefits from seeing which dependency is red and why. The
-automatic promotion gate in section 3.2 is recommended as `/health/live`, because a
-machine that blocks promotion on a storage blip converts an observability gap into
-an outage. Reading these two as one decision is the mistake to avoid; the split and
-its reason are recorded in section 3.2.
+The Railway API promotion check and the operator gate both use `/health/ready`.
+Railway checks the HTTP status on the replacement. The operator gate validates
+the response document and reports which required dependency failed. Use
+`/health/live` to diagnose process startup. In the private Railway comparison
+in §7.7, that endpoint returned 200 while the replacement's database check
+returned 503.
 
 | Verdict | Meaning | Promote? |
 | --- | --- | --- |
@@ -385,67 +384,40 @@ cannot opt into it. Adding one now would buy one deployment of durability and th
 silently stop applying. The supported vehicle is **Infrastructure as Code**,
 `.railway/railway.ts`, evaluated by the CLI as `plan` then `apply`.
 
-The immediate remedy therefore needs **no repository change at all**: it is two
-dashboard values.
+The settings in §3.2 can be changed through each Railway service's deployment
+settings. The release owner records and verifies the effective values separately.
 
 ### 3.2 Exact settings to apply, and their values
 
-Applied **one service at a time**, in this order, each verified before the next.
-Values are reconciled with the independent review in #7141321366 section 5; where
-that review and the first draft of this document disagreed, the disagreement and
-its resolution are recorded immediately below the table rather than quietly
-adopted.
+Apply the Web change first. Verify it before applying the API change. The values
+below were exercised in the private environment in §7.7.
 
-| Order | Service | Setting | Value | Why |
-| --- | --- | --- | --- | --- |
-| 1 | Taslim Web | Healthcheck Path | `/` | public, non-paid, matches the existing smoke contract |
-| 1 | Taslim Web | Healthcheck Timeout | `30` | `next start` binds without a migration chain |
-| 2 | Taslim API | Healthcheck Path | **`/health/live`** | see the reversal below |
-| 2 | Taslim API | Healthcheck Timeout | **`60` provisional** | operational starting value only; current-base startup is unmeasured, so validate in staging before relying on 60s |
-| 2 | Taslim API | Restart policy | `ON_FAILURE`, max retries `10` | unchanged from the platform default; a failed healthcheck marks the deploy failed, it does not restart a healthy process |
-| both | Overlap seconds | `30` | keeps the previous deployment answering while clients finish in-flight work |
-| both | Draining seconds | `10` | graceful SIGTERM window; the readiness endpoint already returns 503 while stopping |
-| both | `targetPort` | `8080`, **unchanged** | the API image pins `ASPNETCORE_HTTP_PORTS=8080`; do not "fix" the port by editing the image during a cutover |
+| Order | Service | Healthcheck path | Healthcheck timeout | Overlap | Draining |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Web | `/` | 30 s | 30 s | 15 s |
+| 2 | API | `/health/ready` | 60 s in the rehearsal | 30 s | 15 s |
 
-**Reversal of the first draft, and why it is correct.** This section originally
-specified `/health/ready` for the API, reasoning that promotion should be gated on
-dependencies rather than on a bare process. The review's objection (#7141321366
-section 4, items 1 and 5) is sound and this draft accepts it:
-`Health:StorageRequired=true` makes an R2 blip a *required* readiness failure, and
-the platform will not promote on anything but a 2xx. A strict gate can therefore
-block a perfectly good revision and stall the deploy - "a self-inflicted outage
-disguised as a safety measure". The defect observed in #1245 is a container not
-*bound*, which liveness proves exactly and nothing else. So:
+Set the service's **Healthcheck Path**, **Healthcheck Timeout**, **Overlap
+Seconds** and **Draining Seconds**. Preserve the serving port and restart policy
+for each service. The temporary API used port 8080 and Web used port 3000.
+Railway controls its retry cadence. The failed API check retried after roughly
+1, 2, 4 and then 5 seconds between logged attempts. `GATE_RETRY_SECONDS`
+controls the separate operator script.
 
-- the **platform** gate is `/health/live` - bind proof, no dependency can block it;
-- the **operator** gate stays `/health/ready` - dependency detail, read by a human,
-  which is where a red storage check is information rather than an outage.
+The readiness check withholds promotion while a required database or storage
+check returns 503. Keep the previous deployment available. If both versions
+lose access to a shared dependency, investigate that dependency and record the
+incident. Holding a candidate does not restore an already impaired dependency.
 
-That split keeps the property this lane was built for without importing the
-blocking risk. If `/health/ready` is ever preferred for automatic promotion,
-`Health:StorageRequired` must be pinned `false` first, or the probe must tolerate
-advisory red - and either change is a configuration mutation with a blast radius,
-not a documentation edit.
-
-**Never flip both services in one apply.** One service, one redeploy, one
-observation, then the other: promoting Web to a revision whose API contract differs
-while the API is held unhealthy produces a mixed fleet.
-
-Equivalent IaC for when the project is migrated deliberately. This file is **not**
-added by this lane, because `railway config apply` takes ownership of the whole
-project graph and must not be attempted blind - and because one service cannot be
-managed by Config as Code and IaC at the same time:
-
-```ts
-import { defineRailway, project, service } from "railway/iac";
-
-export default defineRailway(() => project("taslim", {
-  resources: [
-    service("Taslim Web", { healthcheck: "/", healthcheckTimeout: 30 }),
-    service("Taslim API", { healthcheck: "/health/live", healthcheckTimeout: 60 }),
-  ],
-}));
-```
+Size the production timeout to include expected startup, the migration or
+advisory-lock wait and the first successful dependency checks. The private
+empty-database rehearsal took 27.1 s to pass native liveness, and the already
+migrated healthy API took 11.1 s to pass native readiness. A 60 s setting
+covers those samples. A release allowing up to 120 s for migrations can
+legitimately exceed 60 s and needs a larger platform budget. Measure the
+relevant candidate and record the selected margin before applying its setting.
+[Railway healthchecks](https://docs.railway.com/deployments/healthchecks) ·
+[Railway deployment teardown](https://docs.railway.com/deployments/deployment-teardown).
 
 ### 3.3 Verify in a staged environment first
 
@@ -463,22 +435,27 @@ an outcome has not been verified, whatever the documentation says.
    redeploying old code.
 2. `railway link` to the staged project, then `railway config pull --force` and
    inspect it, so the staged graph is known rather than assumed.
-3. **Web only:** set `healthcheckPath=/`, `healthcheckTimeout=30`. Lowest-risk
-   service, no migration step. Trigger no deploy yet.
-4. **API only, after Web is observed:** set `healthcheckPath=/health/live`,
-   `healthcheckTimeout=60` as the provisional value (do not treat it as validated
-   until the staged startup is measured), and keep the platform probe interval at or
-   above 30s so it cannot consume the #249 anonymous budget or throttle itself.
-5. Deploy the candidate SHA to staging and read the deployment detail page: the
-   healthcheck value must show, with the icon that names its config source.
-6. **Validate with a staged no-op deploy of the API alone** - redeploy the same
-   revision - and confirm promotion now waits for the bound listener: the
-   #1245-class burst of 502s on `/health` must be absent from the deployment-scoped
-   logs. Only after that observation is the same done for Web.
-7. Confirm the gate **can go red**, which is the check that distinguishes a gate
-   from a formality: point the operator gate at a staged API with an unreachable
-   database and it must exit 1 with `not-ready`; the platform deploy must not reach
-   `SUCCESS` before its timeout.
+3. Set Web's native path to `/`, timeout to 30 s, overlap to 30 s and drain to
+   15 s. Deploy the candidate and verify a successful native probe and a
+   successful Web request.
+4. Set the API's native path to `/health/ready`. Use the budget selected in
+   §3.2 and the rehearsed overlap and drain. Pin the candidate commit and
+   preserve the previous healthy deployment ID.
+5. Verify the path in the effective Railway service settings and in the
+   replacement's own healthcheck logs. Record the first attempt, first passing
+   check, deployment ID and commit, and later removal of the previous version.
+6. Perform a same-commit redeploy. Observe both services independently during
+   the transition. Record HTTP error counts with the source and time window.
+   Private service samples show only the traffic the observer generated.
+7. Run a synthetic bound-but-unready control. In the throwaway API only, disable
+   startup migrations and use an unreachable synthetic database so the listener
+   can start. Confirm native HTTP 503 until Railway marks the new deployment
+   failed. Verify the previously healthy deployment remains active, and record
+   independent requests to the shared service while the candidate is failing.
+   A green response from that service may come from the previous revision.
+   Restore the healthy settings and verify a replacement. §7.7 includes the
+   liveness-only control which demonstrated the difference.
+
 8. Confirm the operator gate's own PASS text is read, not just its exit code -
    against staging it should say `IDENTITY UNVERIFIED` while the API exposes no
    revision field (section 2.1). That message is expected here and is not a defect.
@@ -536,8 +513,8 @@ manifest for the SHA is retained; a rollback target is named in advance.
 5. Green means: sample the deployment-scoped HTTP logs for the cutover window and
    record that 5xx on `/health` and `/health/ready` is zero. Record the deployment
    ids and this run next to the release evidence.
-6. Red means: do not "wait and see", and do not restart anything. The previous
-   deployment is still serving. Go to section 5.
+6. On red, check the candidate and previous deployment IDs and their statuses,
+   verify which version can still serve, then follow section 5.
 
 ## 5. Recovery
 
@@ -585,8 +562,8 @@ Nothing here duplicates or supersedes an existing owner. Deliberate non-goals:
 | Lane | Ownership | Interaction with this gate |
 | --- | --- | --- |
 | **#1028** (open, `MERGEABLE`, base `0325c2d2`, 6 merges stale) | adds advisory `worker` (`required: false`) to the readiness document | this lane adds **no** check to `ReadinessAsync`, touches no `.cs`, and preserves the non-gating contract the PR depends on; the gate's `advisory-degraded` test pins it |
-| **#249** (open, `MERGEABLE`, base `d3fffca5`) | health rate limit: 2 concurrent and 30/min per client IP on `/health`, `/health/live`, `/health/ready`, `/readiness` | **live interaction, and the budget is per client IP - which matters for who it actually constrains.** The gate is operator-initiated, so it shares the *operator's* allowance: default retry 5s = 12/min per service, 24/min for the pair, with a distinct `throttled` verdict. Platform healthcheck probes come from Railway's own source address, not the operator's, so they do not consume the operator's budget - but they can exhaust **their own** if the interval is tight, which is why section 3.2 sets the API probe interval at 30s or above. CI smoke runs from GitHub runners, a third address. Three independent budgets, not one shared pool |
-| **#7141321366** (independent technical review of this PR's head) | found the identity gap and four unpinned classification edges; recommended the Web-then-API `/health/live` sequence | **accepted, and it changed this document.** Sections 2.1, 3.2 and 3.3 are the reconciliation. One point is refined rather than adopted: the review's item 4 treats platform probes, the operator gate and CI smoke as sharing one anonymous allowance, but the limit is keyed per client IP, so they contend separately - see the #249 row above. The review classifies all four gaps as test-coverage only; **three were also live false greens at the shipped head**, verified by running that head's script against the same responders, and one (MUT-D) is coverage-only exactly as reported - section 7.1 |
+| **#249** (open, `MERGEABLE`, base `d3fffca5`) | health rate limit: 2 concurrent and 30/min per client IP on `/health`, `/health/live`, `/health/ready`, `/readiness` | **live interaction, and the budget is per client IP - which matters for who it actually constrains.** The gate is operator-initiated, so it shares the *operator's* allowance: default retry 5s = 12/min per service, 24/min for the pair, with a distinct `throttled` verdict. Platform healthcheck probes come from Railway's own source address, not the operator's, so they do not consume the operator's budget - but accelerated retries can consume **their own** allowance. Railway controls the native retry cadence (§3.2). Investigate native 429s in the candidate-specific healthcheck log. CI smoke runs from GitHub runners, a third address. Three independent budgets, not one shared pool |
+| **#7141321366** (independent technical review of this PR's head) | found the identity gap and four unpinned classification edges; recommended the Web-then-API `/health/live` sequence | The identity and classification findings changed §2.1 and the contract tests. The paired Railway negative controls in §7.7 supersede the historical liveness recommendation. Sections 3.2 and 3.3 give the rehearsed settings. One point is refined rather than adopted: the review's item 4 treats platform probes, the operator gate and CI smoke as sharing one anonymous allowance, but the limit is keyed per client IP, so they contend separately - see the #249 row above. The review classifies all four gaps as test-coverage only; **three were also live false greens at the shipped head**, verified by running that head's script against the same responders, and one (MUT-D) is coverage-only exactly as reported - section 7.1 |
 | **#858 / #1143 / #1146 / #1147** (four open CI lanes, none owned by a running task; #1143 is the current-main re-cut of #858) | each appends its own steps to the `smoke-contracts` job plus a top-level `concurrency` block | **the collision this revision resolves.** Measured with real three-way merges, not inferred: against head `28946450` each of these four lanes conflicted in `.github/workflows/ci.yml` **in both landing orders**, because all of them insert at the same tail anchor — the end of the `smoke-contracts` step list. The first draft's note that “merge ordering may need a re-cut” was therefore wrong: no ordering avoids a shared insertion point. The step is now anchored directly after `actions/checkout`, four unchanged lines clear of the contested tail, with every contract step preserved verbatim. §7.4 records the merge matrix and the combined-tree proof. |
 | **#66** (open, non-draft, **`MERGEABLE`/`clean`** at head `82e37ca173`, last updated 2026-11-24T22:39Z; the first draft recorded it as `CONFLICTING` against a 2026-10-05 base, which is no longer true) | bounds startup migration time via `Database:MigrationTimeoutSeconds` | **not duplicated.** Measurement B shows the window exists without migrations, so bounding migration time is necessary-but-not-sufficient. #66 edits `Program.cs`, `README.md`, `docs/OPERATIONS_RUNBOOK.md` and one `dotnet run --urls` line in `ci.yml` around line 135; that `ci.yml` hunk does **not** touch the `smoke-contracts` step list, so it never collided with this lane. Its `Program.cs` edits do move the line numbers cited in §1.2, which is why those citations now name the head they were measured on |
 | #726, #284 | staging rollback contract tests, release-governance evidence | rollback steps in section 5 are the operational counterpart; no test-lane files touched |
@@ -808,9 +785,9 @@ opposite direction before. Neither ordering enforces more checks than the other.
 
 **Not re-measured then, stated as a limit rather than assumed.** The 8.1 s / 7.6 s /
 21.6 s startup windows of §1.2 were **not** reproduced on `bea15310`; they remain
-historical observations from `1e2cb80a`. The later current base has 84 migration source
-files, and no startup duration or 60 s timeout margin has been measured on it. The
-provisional timeout requires staged measurement before reliance. Container-backed
+historical observations from `1e2cb80a`. At that time the next base had 84 migration source
+files and its startup duration and 60 s margin were unmeasured. §7.7 records
+the subsequent private Railway measurements and the scope of their timing. Container-backed
 smoke remains a hosted-runner verification, not a current-base timing measurement.
 
 ### 7.5 Historical verification on 28 November 2026
@@ -842,3 +819,33 @@ Railway deployment records to that commit, and preserve the existing public reco
 target before promotion. The 30 November Chat release at `5be14e9f22d7e70cd0d5e723f5045c64470bd875`
 includes the Web and API deployment IDs and public readiness results.
 [Chat release](https://github.com/rebin2002/TaslimAI/pull/130#issuecomment-7272517240).
+
+### 7.7 Private Railway cutover rehearsal on 30 November 2026
+
+Web and API ran in a separate, private Railway project with a new PostgreSQL 17
+database and synthetic local file storage. The gate used the PR script at
+`d8f91fe2b11b1f83ae221ef1cc9f934b2d08d6f0`. Times below are UTC. Duration
+runs from Railway's “Starting Healthcheck” log to its passing healthcheck log,
+excluding the build. Both services used 30 s overlap and 15 s draining.
+
+| Trial | Replacement deployment | Observation |
+| --- | --- | --- |
+| Web first, native `/` | `8c6119ba-d8a7-4374-bbbf-6facd5e69bbf` | Created 09:21:03.517, successful 09:22:37.347. |
+| API, empty database, native `/health/live` | `f6b068c2-ebfc-4830-8f0d-f52e32f81443` | 09:24:24.965–09:24:52.048 (27.1 s). Private readiness showed database and storage available at 09:24:53.413. |
+| API and Web, same-commit redeploys | API `339eacaa-cc99-45c5-a11d-8d9dcf5d61f9`, Web `371acdd7-2bbd-47c8-8069-74cfd7b0f303` | Native probes passed in 12.3 s and 9.2 s, respectively. |
+| Unreachable database, native `/health/live` | `80b0a9cf-e8c9-4ea3-bace-4483e63ad697` | Native pass 09:28:19.570, deployment successful 09:28:21.176. Private liveness returned 200 while readiness returned 503, database unavailable and storage available. Operator gate returned 1 with `not-ready`. Railway later removed the old healthy API. |
+| Healthy database restored, native `/health/ready` | `4be2afb1-72f6-4dae-9f83-01d891e37330` | 09:29:28.267–09:29:39.402 (11.1 s), successful 09:29:40.680. |
+| Same unreachable database, native `/health/ready` | `448d9b46-5ae5-4984-9465-f72931fd3155` | Listener bound 09:32:14.216. Attempts 4–14 returned 503. Native failure 09:33:10.437, deployment failed 09:33:12.565. The previous healthy deployment remained successful. |
+| #66 with the healthy synthetic database and native `/health/ready` | `844927ff-c175-4b0a-9c0f-2fbe8c495ab6` | Pinned `1cd92dde85ab839e1ecdd78649e483705bdc8c0d`. Applied the pending Movie index at 09:37:43.602, bound at 09:37:44.472, native pass at 09:37:47.152 (12.8 s), successful at 09:37:49.700. |
+
+Across the failed readiness trial, all ten private service samples between
+09:31:50 and 09:33:13 returned Web 200, liveness 200 and readiness 200 with
+both required dependencies available. Candidate-specific logs independently
+recorded the failing candidate's 503 responses. The script returned 0 for a
+healthy response shape and returned 1 with `identity-unavailable` when given
+the full expected SHA. Deployment records supplied the commit identity.
+
+This exercise used private DNS. It did not generate public-edge traffic or
+measure R2 latency. Measure the actual public HTTP responses and public-edge
+5xx by deployment at release time. A shared dependency outage, production
+traffic capacity and longer migration waits need their own observations.
