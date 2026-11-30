@@ -827,6 +827,22 @@ export type AcademicResearchPlan = {
   requireFullText: boolean;
   programmeRequirements: string | null;
 };
+export type AcademicWorkflowSource = {
+  sourceId: string;
+  title: string;
+  sourceType: string;
+  accessLevel: string;
+  abstract: string | null;
+  doi: string | null;
+  isbn?: string | null;
+  url: string | null;
+  screening: string;
+  screeningReason?: string | null;
+  authors?: string[];
+  year?: number | null;
+  isRetracted?: boolean;
+  accessNote?: string | null;
+};
 export type AcademicProjectDto = {
   project: AcademicProjectSummary;
   stages: AcademicProjectStage[];
@@ -845,7 +861,13 @@ export type AcademicProjectDto = {
   evidenceCount: number;
   themeCount: number;
   chapterCount: number;
-  verification: unknown | null;
+  verification: { reportPassed: boolean | null; checksRun: string[]; findings: {code: string; detail: string; severity: string}[] } | null;
+  discoveryPartial?: boolean;
+  sources?: AcademicWorkflowSource[];
+  evidence?: { evidenceId: string; sourceId: string; topic: string; content: string }[];
+  themes?: { themeId: string; statement: string; researchGaps: string[] }[];
+  chapters?: { chapterId: string; heading: string; blocks: { text: string; citationSourceIds: string[] }[] }[];
+  reportJobId?: string | null;
   plan?: AcademicResearchPlan | null;
   code: string | null;
 };
@@ -1750,9 +1772,10 @@ export const api = {
     checkpointRevision: number,
     decision: "Approved" | "RequestRevision" | "Rejected",
     notes?: string | null,
+    includedSourceIds?: string[],
   ) => request<AcademicProjectDto>(
     `/api/academic-projects/${encodeURIComponent(projectId)}/approvals/${encodeURIComponent(kind)}`,
-    { method: "POST", body: JSON.stringify({ approvalKey, checkpointRevision, decision, notes: notes ?? null }) },
+    { method: "POST", body: JSON.stringify({ approvalKey, checkpointRevision, decision, notes: notes ?? null, includedSourceIds }) },
     true,
   ),
 };

@@ -459,7 +459,7 @@ public class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFactory>
             item.GetString()!.Contains("scholarly books", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.GetProperty("inclusionCriteria").EnumerateArray(), item =>
             item.GetString()!.Contains("journal articles", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(3, plan.GetProperty("searchStrategy").GetArrayLength());
+        Assert.Equal(6, plan.GetProperty("searchStrategy").GetArrayLength());
         Assert.Equal("ScholarlyRecords", plan.GetProperty("searchStrategy")[0].GetProperty("collection").GetString());
         Assert.Equal("JournalAndIdentifierRecords", plan.GetProperty("searchStrategy")[1].GetProperty("collection").GetString());
         Assert.Equal("BookRecords", plan.GetProperty("searchStrategy")[2].GetProperty("collection").GetString());

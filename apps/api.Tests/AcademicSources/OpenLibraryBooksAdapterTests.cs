@@ -76,6 +76,23 @@ public sealed class OpenLibraryBooksAdapterTests
     }
 
     [Fact]
+    public async Task A_work_with_multiple_editions_is_a_lead_not_an_exact_edition_or_licensed_copy()
+    {
+        const string grouped = """
+            {"docs":[{"key":"/works/OL100W","title":"Collected Editions","isbn":["9781234567897","9789290000006"],
+              "publisher":["First Press","Second Press"],"first_publish_year":2001,"number_of_pages_median":240,"ebook_access":"public"}]}
+            """;
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(grouped));
+        var record = Assert.Single(await adapter.SearchBooksAsync(new AcademicDiscoveryQuery { SearchTerm = "Collected editions" }));
+        Assert.Null(record.Isbn13);
+        Assert.Null(record.Publisher);
+        Assert.Null(record.PublicationYear);
+        Assert.Null(record.PageCount);
+        Assert.Equal(AcademicAccessLevel.Metadata, record.AccessLevel);
+        Assert.Empty(await adapter.LookupByIsbnAsync(["9781234567897"]));
+    }
+
+    [Fact]
     public async Task Year_and_open_access_filters_map_to_provider_parameters()
     {
         var (adapter, handler) = Create((_, _) => AcademicFixture.Json(OpenLibraryFixtures.EmptyPage));
