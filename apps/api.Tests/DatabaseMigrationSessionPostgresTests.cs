@@ -99,9 +99,17 @@ public sealed class DatabaseMigrationSessionPostgresTests
     }
 
     [DisposablePostgresFact]
-    public async Task Deployment_sigterm_releases_the_startup_lock_while_the_history_table_is_still_blocked()
+    public Task Deployment_sigterm_releases_the_startup_lock_while_the_history_table_is_still_blocked() =>
+        VerifyInterruptedProcessAsync("TERM", expectedExitCode: 0, migrationTimeoutSeconds: 60, lockWaitSeconds: 3);
+
+    [DisposablePostgresFact]
+    public Task Server_releases_the_startup_lock_after_the_deployer_kills_the_process() =>
+        VerifyInterruptedProcessAsync("KILL", expectedExitCode: 137, migrationTimeoutSeconds: 10, lockWaitSeconds: 12);
+
+    private static async Task VerifyInterruptedProcessAsync(
+        string signalName, int expectedExitCode, int migrationTimeoutSeconds, int lockWaitSeconds)
     {
-        // The Linux production container receives SIGTERM from the deployer.
+        // The Linux production container can receive graceful or forced termination.
         if (!OperatingSystem.IsLinux()) return;
         var databaseName = $"migration_signal_{Guid.NewGuid():N}";
         var source = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres");
@@ -143,7 +151,7 @@ public sealed class DatabaseMigrationSessionPostgresTests
             start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
             start.Environment["ConnectionStrings__Postgres"] = settings.ConnectionString;
             start.Environment["Database__ApplyMigrations"] = "true";
-            start.Environment["Database__MigrationTimeoutSeconds"] = "60";
+            start.Environment["Database__MigrationTimeoutSeconds"] = migrationTimeoutSeconds.ToString();
             start.Environment["GenerationJobs__WorkerEnabled"] = "false";
             using var process = Process.Start(start)!;
             try
@@ -164,15 +172,15 @@ public sealed class DatabaseMigrationSessionPostgresTests
                 using var signal = Process.Start(new ProcessStartInfo("kill")
                 {
                     UseShellExecute = false,
-                    ArgumentList = { "-TERM", process.Id.ToString() },
+                    ArgumentList = { $"-{signalName}", process.Id.ToString() },
                 })!;
                 await signal.WaitForExitAsync(deadline.Token);
                 Assert.Equal(0, signal.ExitCode);
                 await process.WaitForExitAsync(deadline.Token);
                 // Prove the old backend has released its session lock while its
                 // DDL is still blocked; a subsequent pool checkout cannot help.
-                await AssertNextSessionCanMigrateAsync(observer);
-                Assert.Equal(0, process.ExitCode);
+                await AssertNextSessionCanMigrateAsync(observer, lockWaitSeconds);
+                Assert.Equal(expectedExitCode, process.ExitCode);
             }
             finally
             {
@@ -191,11 +199,11 @@ public sealed class DatabaseMigrationSessionPostgresTests
         }
     }
 
-    private static async Task AssertNextSessionCanMigrateAsync(NpgsqlConnection observer)
+    private static async Task AssertNextSessionCanMigrateAsync(NpgsqlConnection observer, int lockWaitSeconds = 3)
     {
         // The application pool has not been checked out again. Give the server time to
         // process a closed socket, while still failing promptly on an orphaned lock.
-        await QueryAsync(observer, "SET lock_timeout = '3s'");
+        await QueryAsync(observer, $"SET lock_timeout = '{lockWaitSeconds}s'");
         await QueryAsync(observer, $"SELECT pg_advisory_lock({MigrationKey})");
         Assert.True((bool)(await QueryAsync(observer, $"SELECT pg_advisory_unlock({MigrationKey})"))!);
     }

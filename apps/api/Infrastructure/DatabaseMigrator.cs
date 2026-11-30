@@ -46,6 +46,22 @@ public static class DatabaseMigrator
         try
         {
             await migrationDb.Database.OpenConnectionAsync(migrationCancellation);
+            // A killed process cannot send Npgsql's client-side cancellation. The server
+            // must also stop an abandoned statement, without widening a stricter DBA limit.
+            using (var budget = migrationDb.Database.GetDbConnection().CreateCommand())
+            {
+                budget.CommandTimeout = commandTimeoutSeconds;
+                budget.CommandText = """
+                    SELECT set_config('statement_timeout', LEAST(COALESCE(NULLIF(setting::integer, 0), @limit_ms), @limit_ms)::text, false)
+                    FROM pg_settings WHERE name = 'statement_timeout'
+                    """;
+                var limit = budget.CreateParameter();
+                limit.ParameterName = "limit_ms";
+                limit.Value = (int)Math.Clamp(Math.Ceiling(migrationTimeout.TotalMilliseconds), 1, int.MaxValue);
+                budget.Parameters.Add(limit);
+                await budget.ExecuteScalarAsync(migrationCancellation);
+            }
+
             var lockAcquired = false;
             try
             {
