@@ -134,6 +134,7 @@ async function interceptOnboardingApi(page: Page, options: { initialLocale?: Loc
       else if (url.pathname === `/api/workspaces/${onboardingWorkspace.id}/projects`) body = [];
       // Legitimate login-page read behind the #1247 redirect; anything still
       // unmodelled keeps landing in `unexpectedApiCalls` as a strict signal.
+      else if (url.pathname === "/api/auth/password-recovery/availability") body = { available: false };
       else if (url.pathname === "/api/auth/password-policy") body = passwordPolicyResponse();
       else {
         unexpectedApiCalls.push(`${method} ${url.pathname}`);

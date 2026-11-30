@@ -201,6 +201,7 @@ async function interceptLiveAppApi(page: Page, onboardingCompletedAt: string | n
       // Current main's account surface reads the password policy on mount.
       // Mock the exact contract (deterministic values from the isolated test
       // API) so the read-only census keeps blocking every unmocked endpoint.
+      else if (url.pathname === "/api/auth/password-recovery/availability") body = { available: false };
       else if (url.pathname === "/api/auth/password-policy") body = { requiredLength: 10, requireUppercase: true, requireLowercase: true, requireDigit: true, requireNonAlphanumeric: true, requiredUniqueChars: 1 };
       else {
         unexpectedApiCalls.push(`${method} ${url.pathname}`);
