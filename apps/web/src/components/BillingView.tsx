@@ -61,7 +61,7 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
     <div className="detail-header usage-header"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("navigation.account")}</Link><p className="section-eyebrow">{t("billing.eyebrow")}</p><h1>{t("billing.title")}</h1><p>{t("billing.subtitle")}</p></div><div className="detail-icon"><CreditCard size={21} /></div></div>
     <div className="billing-notice"><CheckCircle2 size={16} /><span>{t("billing.transparentNotice")}</span></div>
     {error && <div className="form-error" role="alert" aria-live="assertive">{t("billing.loadError")}</div>}
-    {!account && !error && <div className="account-card usage-loading">{t("billing.loading")}</div>}
+    {!account && !error && <div className="account-card usage-loading" role="status" aria-live="polite">{t("billing.loading")}</div>}
     {account && <>
       <div className="billing-summary-grid">
         <div className="account-card billing-plan-card"><div className="card-title"><span className="card-title-icon"><Sparkles size={17} /></span><div><h2>{t("billing.currentPlan")}</h2><p>{t("billing.planStatus", { status: account.subscription.status })}</p></div></div><strong>{account.currentPlan.name}</strong><span>{formatPrice(account.currentPlan)}</span></div>
