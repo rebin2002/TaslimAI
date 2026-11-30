@@ -157,6 +157,9 @@ public sealed class MovieFinalMasteringTests
         await connection.OpenAsync();
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
         await VerifyActiveMasterRaceAsync(options);
+        await using var db = new TaslimDbContext(options);
+        var active = await db.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId == null);
+        await VerifySupersessionConflictsAsync(options, active);
     }
 
     [DisposablePostgresFact]
@@ -197,7 +200,8 @@ public sealed class MovieFinalMasteringTests
             await migration.MovieFinalMasters.Where(item => item.Id == historical.Id)
                 .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, historical.SupersededByMasterId));
             await migrator.MigrateAsync(indexMigration);
-            Assert.Single(await migration.MovieFinalMasters.Where(item => item.SupersededByMasterId == null).ToListAsync());
+            var active = Assert.Single(await migration.MovieFinalMasters.AsNoTracking().Where(item => item.SupersededByMasterId == null).ToListAsync());
+            await VerifySupersessionConflictsAsync(options, active);
         }
         finally
         {
@@ -248,6 +252,44 @@ public sealed class MovieFinalMasteringTests
         Assert.Equal(2, history.Count);
         Assert.Equal(replacement.Id, history.Single(item => item.Id == result.Id).SupersededByMasterId);
         Assert.Equal(replacement.Id, history.Single(item => item.SupersededByMasterId == null).Id);
+    }
+
+    private static async Task VerifySupersessionConflictsAsync(DbContextOptions<TaslimDbContext> options, MovieFinalMaster active)
+    {
+        await using var stale = new TaslimDbContext(options);
+        var predecessor = await stale.MovieFinalMasters.SingleAsync(item => item.Id == active.Id);
+        await using var writer = new TaslimDbContext(options);
+        var service = CreateService(writer);
+        var request = new MovieFinalMasteringRequest { SupersedesMasterId = active.Id };
+        var winner = await service.RequestAsync(active.RequestedByUserId, active.SourceTakeId, request, CancellationToken.None);
+        Assert.NotNull(winner);
+
+        // This request already observed the predecessor as active before the other
+        // writer committed. Its conditional UPDATE must fail inside the transaction.
+        var conflict = await Assert.ThrowsAsync<MovieFinalMasteringValidationException>(() =>
+            CreateService(stale).RequestAsync(active.RequestedByUserId, active.SourceTakeId, request, CancellationToken.None));
+        Assert.Equal("MASTERING_SUPERSESSION_INVALID", conflict.Code);
+        Assert.Equal(winner!.Id, predecessor.SupersededByMasterId);
+
+        var movies = new MovieV2Service(writer, new WorkspaceAccessService(writer));
+        var otherTake = await movies.AddTakeAsync(active.RequestedByUserId, active.MovieShotId,
+            new MovieV2TakeRequest { AssetId = active.SourceAssetId }, CancellationToken.None);
+        await movies.ApproveTakeAsync(active.RequestedByUserId, otherTake!.Id,
+            new MovieV2ApprovalRequest { Decision = MovieApprovalDecisions.Approved }, CancellationToken.None);
+        await movies.SelectTakeAsync(active.RequestedByUserId, otherTake.Id, false, CancellationToken.None);
+        var occupied = await service.RequestAsync(active.RequestedByUserId, otherTake.Id, new MovieFinalMasteringRequest(), CancellationToken.None);
+        Assert.NotNull(occupied);
+
+        // A different take in this shot already owns the target key. Losing its
+        // INSERT must roll back the preceding change to the original master.
+        var rejected = await Assert.ThrowsAsync<MovieFinalMasteringValidationException>(() =>
+            service.RequestAsync(active.RequestedByUserId, otherTake.Id,
+                new MovieFinalMasteringRequest { SupersedesMasterId = winner.Id }, CancellationToken.None));
+        Assert.Equal("MASTERING_SUPERSESSION_INVALID", rejected.Code);
+        var masters = await writer.MovieFinalMasters.AsNoTracking().ToListAsync();
+        Assert.Equal(4, masters.Count);
+        Assert.Equal(winner.Id, masters.Single(item => item.SourceTakeId == active.SourceTakeId && item.SupersededByMasterId == null).Id);
+        Assert.Equal(occupied!.Id, masters.Single(item => item.SourceTakeId == otherTake.Id && item.SupersededByMasterId == null).Id);
     }
 
     private static MovieFinalMasteringService CreateService(TaslimDbContext db) =>
