@@ -9,6 +9,12 @@ import {
 } from "../src/lib/socialStudioState";
 import { installSocialIsolationRoutes, seedSocialResources, type AuthSnapshot } from "./social-isolation-fixtures";
 
+test("the same-origin route asks an older Social client to reload before forwarding its draft", async ({ request }) => {
+  const response = await request.post("/api/social-generation/jobs", { data: { prompt: "synthetic legacy draft" } });
+  expect(response.status()).toBe(409);
+  expect((await response.json()).error.code).toBe("SOCIAL_CLIENT_REFRESH_REQUIRED");
+});
+
 for (const transport of ["storage", "broadcast"] as const) {
   test(`a mounted Social tab hides its old draft when another tab changes the shared cookie (${transport})`, async ({ context, page }) => {
     test.setTimeout(90_000);
