@@ -7,6 +7,34 @@ internal sealed record AcademicReportCopy(
     string Question, string SubQuestion, string Scope, string Selection, string Partial, string Years,
     string AbstractExcerpt, string Retractions, string Limits, string SourceTarget, string PeerTarget, string Conclusion, string OutlineGap)
 {
+    public static AcademicReportCopy ForReviewedSources(AcademicWorkflowSnapshot snapshot)
+    {
+        var language = snapshot.Request.Language;
+        var copy = For(language);
+        if (!snapshot.Sources.Any(s => snapshot.IncludedSourceIds.Contains(s.SourceId) && AcademicPdfEvidence.HasReviewedPassage(s))) return copy;
+        // Evidence can come from a catalogue abstract or the page of an uploaded PDF.
+        var (selection, limits, target, conclusion, group, additional) = language.Split('-', '_')[0].ToLowerInvariant() switch
+        {
+            "ar" => ("تضم المكتبة {0} سجلاً، منها {3} ببيانات ببليوغرافية فقط. اختار الباحث {1} سجلاً وأسهمت {2} من المصادر بمقاطع روجعت.",
+                "اقتصر التحليل على المقاطع المختارة. تشير أرقام صفحات ملفات PDF إلى موضع المقطع الذي روجع. وتقتضي الاستنتاجات الأوسع مراجعة سياق الدراسات وطرقها.",
+                "تستهدف الخطة {0} من المصادر. قدمت {1} منها مقاطع روجعت.", "يستند التقرير إلى المقاطع التي روجعت من {0} من المصادر. وتبقى الأسئلة التي لا تجيب عنها المقاطع مفتوحة.",
+                "تستند المقارنة إلى مقاطع من {0} من المصادر.", "قدّمت {0} مصادر أخرى مقاطع لا تتضمن عبارات البحث نفسها."),
+            "ku" or "ckb" => ("کتێبخانەکە {0} تۆماری تێدایە. {3} تۆمار تەنها زانیاریی کتێبناسییان هەیە. {1} تۆمار هەڵبژێردران و {2} سەرچاوە پارچە دەقیان دابین کرد.",
+                "شیکارییەکە تەنها پارچە هەڵبژێردراوەکان دەگرێتەوە. ژمارەی لاپەڕەی PDF شوێنی پارچەی پێداچوونەوەکراو دیاری دەکات. بۆ دەرئەنجامی فراوانتر دەبێت چوارچێوە و ڕێبازی توێژینەوەکان بپشکنرێن.",
+                "ئامانجی پلانەکە {0} سەرچاوەیە. پارچەی {1} سەرچاوە پێداچوونەوەیان بۆ کرا.", "ڕاپۆرتەکە پشت بە پارچەکانی {0} سەرچاوە دەبەستێت. پرسیارە بێوەڵامەکان هێشتا کراوەن.",
+                "بەراوردەکە پشت بە پارچەکانی {0} سەرچاوە دەبەستێت.", "{0} سەرچاوەی تر پارچەیان دابین کرد کە هەمان دەستەواژەکانی پلانەکەیان تێدا نییە."),
+            "zh" => ("文献库共有 {0} 条记录，其中 {3} 条只有书目信息。研究者选入 {1} 条记录，报告引用了其中 {2} 项来源的摘录。",
+                "本次分析仅涉及选定的摘录。PDF 页码表示实际核对摘录的位置。更广泛的结论仍需查阅研究背景与方法。",
+                "计划目标为 {0} 项来源，实际审阅的摘录取自 {1} 项来源。", "报告依据 {0} 项来源中已审阅的摘录。摘录未能回答的问题仍待研究。",
+                "比较依据是选自 {0} 项来源的摘录。", "另有 {0} 项来源提供了未使用计划中确切关键词的摘录。"),
+            _ => ("The library contained {0} records, including {3} with bibliographic information only. The reviewer selected {1} records. Passages from {2} sources contributed to this report.",
+                "The analysis covers the selected passages. PDF references identify the pages checked. Broader conclusions require a review of each study’s context and methods.",
+                "The plan targets {0} sources. Reviewed passages came from {1}.", "This report draws on reviewed passages from {0} sources. Questions the passages do not address remain open.",
+                "The comparison draws on selected passages from {0} sources.", "Passages from {0} additional sources used different wording from the plan’s keywords."),
+        };
+        return copy with { Selection = selection, Limits = limits, SourceTarget = target, Conclusion = conclusion, AbstractGroup = group, OtherGroup = additional };
+    }
+
     public static string PassageRole(string language, string role)
     {
         var locale = language.Split('-', '_')[0].ToLowerInvariant();

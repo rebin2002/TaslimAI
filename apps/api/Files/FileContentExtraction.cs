@@ -14,7 +14,10 @@ public sealed record FileExtractionResult(
     string? ExtractedText,
     int? ExtractedTextLength,
     string? MetadataJson,
-    string? FailureCode = null);
+    string? FailureCode = null)
+{
+    public bool TrustedPdfPageLabels { get; init; }
+}
 
 public interface IFileContentExtractor
 {
@@ -72,7 +75,8 @@ public sealed class FileContentExtractor : IFileContentExtractor
                     : await pdfExtractionWorkerClient.ExtractAsync(content, maxStagingBytes, cancellationToken);
 
                 if (workerResult.Status == FileExtractionStatus.Ready && workerResult.ExtractedText is not null)
-                    return Ready(workerResult.ExtractedText, "pdf", WorkerReportedBounded(workerResult.MetadataJson));
+                    return Ready(workerResult.ExtractedText, "pdf", WorkerReportedBounded(workerResult.MetadataJson))
+                        with { TrustedPdfPageLabels = workerResult.TrustedPdfPageLabels };
 
                 if (workerResult.Status == FileExtractionStatus.Failed
                     && workerResult.FailureCode is "EXTRACTION_FAILED" or "EXTRACTION_EMPTY")
@@ -103,7 +107,8 @@ public sealed class FileContentExtractor : IFileContentExtractor
                 var text = normalized == ".csv" ? await ExtractCsvAsync(content, cancellationToken) : await ReadTextAsync(content, cancellationToken);
                 return Ready(text, normalized == ".csv" ? "csv" : "text");
             }
-            if (normalized == ".pdf") return Ready(ExtractPdf(content), "pdf");
+            if (normalized == ".pdf")
+                return Ready(ExtractPdf(content), "pdf") with { TrustedPdfPageLabels = true };
             if (normalized == ".docx") return Ready(ExtractDocx(content), "docx");
             if (normalized == ".xlsx") return Ready(ExtractXlsx(content), "xlsx");
             return new FileExtractionResult(FileExtractionStatus.NotApplicable, null, null, null);
@@ -269,7 +274,15 @@ public sealed class FileContentExtractor : IFileContentExtractor
         foreach (var page in document.GetPages())
         {
             builder.AppendLine($"[Page {page.Number}]");
-            builder.AppendLine(page.Text);
+            // Reserved labels only count as page boundaries when emitted here.
+            // The extra leading space preserves the words of marker-shaped document text.
+            using var lines = new StringReader(page.Text);
+            while (lines.ReadLine() is { } line)
+            {
+                if (line.StartsWith("[Page ", StringComparison.Ordinal) || line.StartsWith("[Document content truncated", StringComparison.Ordinal))
+                    builder.Append(' ');
+                builder.AppendLine(line);
+            }
         }
         return builder.ToString();
     }

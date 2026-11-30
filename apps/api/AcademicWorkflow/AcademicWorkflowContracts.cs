@@ -396,6 +396,8 @@ public sealed record AcademicSourceRecord
     public required string SourceType { get; init; }
     public required AcademicAccessLevel AccessLevel { get; init; }
     public required string DedupKey { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool UserProvided { get; init; }
     public AcademicIdentifierKind? IdentifierKind { get; init; }
     public string? IdentifierValue { get; init; }
     public string? ContainerTitle { get; init; }
@@ -405,6 +407,9 @@ public sealed record AcademicSourceRecord
     public string? Publisher { get; init; }
     public int? PublicationYear { get; init; }
     public string? Url { get; init; }
+
+    /// <summary>The passage the student selected from their private, text-extracted PDF.</summary>
+    public AcademicReviewedPdf? ReviewedPdf { get; init; }
 
     /// <summary>Present only when the catalog actually supplied abstract text.</summary>
     public string? AbstractText { get; init; }
@@ -419,6 +424,8 @@ public sealed record AcademicSourceRecord
     /// <summary>Free-text note about the licensed access, e.g. "publisher terms: metadata only".</summary>
     public string? AccessNote { get; init; }
 }
+
+public sealed record AcademicReviewedPdf(Guid FileId, string FileName, int PageNumber, string Passage);
 
 /// <summary>Screening verdict for one source, produced by the Screen stage.</summary>
 public sealed record AcademicScreeningDecisionRecord

@@ -17,7 +17,9 @@ public sealed class AcademicScreenStageHandler : IAcademicSourceReviewHandler
             {
                 SourceId = source.SourceId,
                 Decision = reason is null ? AcademicScreeningDecision.Included : AcademicScreeningDecision.Excluded,
-                Reason = reason ?? "Abstract available. Review its relevance and limitations before including it.",
+                Reason = reason ?? (source.ReviewedPdf is null
+                    ? "Abstract available. Review its relevance and limitations before including it."
+                    : "A passage was verified on the selected PDF page. Review its relevance before including it."),
             };
         }).ToArray();
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput { Screening = decisions }));
@@ -29,7 +31,10 @@ public sealed class AcademicScreenStageHandler : IAcademicSourceReviewHandler
         if (source.IsRetracted) return "Retraction flagged. Excluded from evidence.";
         if (snapshot.Request.AllowedSourceTypes.Count > 0 && !snapshot.Request.AllowedSourceTypes.Contains(source.SourceType))
             return "Outside the source types in the approved plan.";
-        if (snapshot.Request.RequireFullText && source.AccessLevel != AcademicAccessLevel.FullText)
+        if (AcademicPdfEvidence.HasReviewedPassage(source)) return null;
+        if (source.ReviewedPdf is not null)
+            return "This PDF does not have a verified page passage.";
+        if (snapshot.Request.RequireFullText)
             return "The plan requires a reviewed full text. Only a catalog record or abstract is available.";
         if (string.IsNullOrWhiteSpace(source.AbstractText) || source.AccessLevel == AcademicAccessLevel.MetadataOnly)
             return "Bibliographic record only. This work is a reading lead and cannot support a finding.";

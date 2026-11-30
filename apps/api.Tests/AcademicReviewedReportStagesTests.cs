@@ -6,6 +6,33 @@ namespace Taslim.Api.Tests.AcademicIntegration;
 public sealed class AcademicReviewedReportStagesTests
 {
     [Fact]
+    public async Task Selected_private_pdf_page_is_verified_in_the_report_without_a_public_identifier()
+    {
+        const string passage = "Industry interviewees described the effect of regulation on product launch decisions.";
+        var snapshot = ReviewedSnapshot();
+        var pdf = new AcademicReviewedPdf(Guid.NewGuid(), "interview-study.pdf", 2, passage);
+        snapshot.Sources[0] = snapshot.Sources[0] with
+        {
+            ReviewedPdf = pdf, AbstractText = null, AccessLevel = AcademicAccessLevel.FullText,
+            IdentifierKind = null, IdentifierValue = null, Url = null,
+        };
+        snapshot.Plan = snapshot.Plan! with { RequireFullText = true };
+        var extracted = await Run(new AcademicExtractStageHandler(), snapshot);
+        Assert.True(extracted.Succeeded);
+        snapshot.Evidence = extracted.Output!.Evidence!.ToList();
+        Assert.Equal("PDF p. 2", Assert.Single(snapshot.Evidence).Locator);
+        snapshot.Themes = (await Run(new AcademicSynthesizeStageHandler(), snapshot)).Output!.Themes!.ToList();
+        snapshot.Chapters = (await Run(new AcademicDraftChapterStageHandler(), snapshot)).Output!.Chapters!.ToList();
+        var block = Assert.Single(snapshot.Chapters.SelectMany(s => s.Blocks), b => b.Quotes.Count > 0);
+        Assert.Contains("PDF p. 2", block.Text);
+        Assert.Equal(passage, Assert.Single(block.Quotes).QuotedText);
+        Assert.True((await Run(new AcademicVerifyStageHandler(), snapshot)).Output!.Verification!.Passed);
+
+        snapshot.Evidence[0] = snapshot.Evidence[0] with { Locator = "PDF p. 3" };
+        Assert.False((await Run(new AcademicVerifyStageHandler(), snapshot)).Output!.Verification!.Passed);
+    }
+
+    [Fact]
     public async Task Reopened_checkpoint_keeps_supported_passages_and_citations_in_the_approved_outline()
     {
         var snapshot = ReviewedSnapshot();
