@@ -51,6 +51,7 @@ public sealed class AcademicConnectedApiFactory : WebApplicationFactory<Program>
         builder.UseEnvironment("Testing");
         builder.ConfigureServices(services =>
         {
+            services.AddSingleton<IStartupFilter, TestServerPeerStartupFilter>();
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddSingleton(_connection);
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(_connection));
