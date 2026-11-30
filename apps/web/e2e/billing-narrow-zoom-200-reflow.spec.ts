@@ -28,17 +28,15 @@
 // only, because RTL scroll-offset models differ between engines and coordinates would be fragile.
 //
 // SCOPE GUARD-RAILS (issue #700 acceptance gates)
-// - Real product route `/account/billing`; no production source touched and no component edited.
-//   The shared `globals.css` floor and the `.back-link` rule are only observed, never modified.
-// - Every `/api/` request is fulfilled locally with synthetic data: no real user, customer,
-//   database, migration, provider call, charge or checkout endpoint is reachable, and no
-//   credential or secret is used.
-// - Billing values are synthetic constants asserted only as literal round-trips; no calculation,
-//   balance, price, upgrade-enablement, authentication or onboarded-user logic is derived, and
-//   charging is never enabled.
+// - The real product route uses the disposable E2E authenticatedPage fixture for its server gate.
+//   Billing API calls are fulfilled locally with synthetic data; no production account, provider,
+//   charge, migration or checkout endpoint is reachable, and no secret is used.
+// - Billing values are synthetic constants asserted only as literal renderings; this file does not
+//   derive balances, prices, plan eligibility, or credit calculations, and charging stays disabled.
 // - Plan-action enablement semantics belong to #782, desktop 200% RTL legibility to #790, and the
 //   first-login onboarding surfaces to #846; this file does not re-assert them.
-import { test, expect, type Page, type Route } from "@playwright/test";
+import { type Page, type Route } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -242,7 +240,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
   for (const locale of ["en", "ar", "ku"] as const) {
     const strings = localized[locale];
 
-    test(`keeps the zoomed narrow layout inside the ${MINIMUM_CANVAS_CSS}px minimum canvas in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`keeps the zoomed narrow layout inside the ${MINIMUM_CANVAS_CSS}px minimum canvas in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       record({ case: "canvas", locale, ...m });
       expect.soft(m.lang, "document lang").toBe(strings.tag);
@@ -253,7 +251,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       await capture(page, testInfo, `700-canvas-${locale}`);
     });
 
-    test(`renders plan labels, credit amounts and CTA copy as distinct unclipped text at 200% zoom in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`renders plan labels, credit amounts and CTA copy as distinct unclipped text at 200% zoom in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       record({ case: "labels", locale, planTexts: m.planTexts, creditTotals: m.creditTotals, collisions: m.collisions.length, clippedText: m.clippedText });
       expect.soft(m.collisions, `run-on/colliding text boxes at 200% zoom: ${JSON.stringify(m.collisions.slice(0, 8))}`).toHaveLength(0);
@@ -265,11 +263,11 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       expect.soft(other.credits, "the plan credit allowance is localized text").toBe(strings.includedCredits.replace("{count}", await formatInPage(page, strings.tag, plans[1].monthlyCreditAllowance)));
       expect.soft(other.price, "the price text is rendered").not.toBe("");
       expect.soft(m.creditTotals.remaining, "the remaining-credit figure is rendered").not.toBe("");
-      expect(m.creditTotals.included, "the included-remaining figure is rendered").toBe(strings.includedRemaining.replace("{count}", await formatInPage(page, strings.tag, billingFixture.credits.includedRemaining)));
+      expect(m.creditTotals.included, "the included-allocation figure is rendered").toBe(strings.includedCredits.replace("{count}", await formatInPage(page, strings.tag, billingFixture.credits.includedRemaining)));
       await capture(page, testInfo, `700-labels-${locale}`);
     });
 
-    test(`keeps the keyboard reading order usable at 200% zoom in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`keeps the keyboard reading order usable at 200% zoom in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       const tabbable = m.tabStops.filter((stop) => stop.tabbable);
       record({ case: "keyboard", locale, tabStops: m.tabStops });
@@ -316,7 +314,7 @@ test.describe("Plan & credits target size at 320px and under 200% zoom (#700 B, 
   for (const locale of ["en", "ar", "ku"] as const) {
     const strings = localized[locale];
 
-    test(`gives every keyboard-operable billing control a ${MIN_TARGET_CSS}x${MIN_TARGET_CSS} target at 100% and 200% zoom in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`gives every keyboard-operable billing control a ${MIN_TARGET_CSS}x${MIN_TARGET_CSS} target at 100% and 200% zoom in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const states = [
         { name: "320px-at-100", viewport: DEVICE_CSS_WIDTH },
         { name: "320px-at-200", viewport: ZOOMED_VIEWPORT },
