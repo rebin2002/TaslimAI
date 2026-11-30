@@ -756,9 +756,13 @@ public sealed class ChatController(
         }
     }
 
-    private static bool IsSerializationFailure(Exception error) =>
-        error is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure }
-        or DbUpdateException { InnerException: PostgresException { SqlState: PostgresErrorCodes.SerializationFailure } };
+    private static bool IsSerializationFailure(Exception error)
+    {
+        // A statement failure may pass through EF's update and execution-strategy wrappers.
+        while ((error is DbUpdateException or InvalidOperationException) && error.InnerException is { } cause)
+            error = cause;
+        return error is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure };
+    }
 
     private async Task CommitAuthorizedStreamAsync(
         Conversation conversation, ChatMessage assistant, Guid userId, string? sessionStamp,

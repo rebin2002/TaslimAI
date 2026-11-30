@@ -283,10 +283,11 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
     }
 
     [Theory]
-    [InlineData(false, 1)]
-    [InlineData(true, 1)]
-    [InlineData(false, 3)]
-    public async Task Serialization_retries_settlement_without_repeating_the_provider(bool regenerate, int aborts)
+    [InlineData(false, 1, false)]
+    [InlineData(false, 1, true)]
+    [InlineData(true, 1, true)]
+    [InlineData(false, 3, false)]
+    public async Task Serialization_retries_settlement_without_repeating_the_provider(bool regenerate, int aborts, bool wrapped)
     {
         factory.Provider.BeginScenario(pauseAfterFirstDelta: false, receiptBeforePause: true);
         using var client = factory.CreateClient();
@@ -301,7 +302,7 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
             factory.Provider.BeginScenario(pauseAfterFirstDelta: false, receiptBeforePause: true);
         }
 
-        factory.Settlement.ArmSerializationFailures(aborts);
+        factory.Settlement.ArmSerializationFailures(aborts, wrapped);
         var requestId = Guid.NewGuid().ToString("N");
         var body = originalAssistant.HasValue
             ? await StartRegeneration(client, conversation.Id, originalAssistant.Value, requestId)
@@ -434,13 +435,15 @@ public sealed class ChatSettlementTestInterceptor : DbTransactionInterceptor
     private bool armed;
     private bool afterCommit;
     private int remainingSerializationFailures;
+    private bool wrapSerializationFailure;
     public int SerializationFailures { get; private set; }
     public bool Fired { get; private set; }
 
-    public void ArmSerializationFailures(int count)
+    public void ArmSerializationFailures(int count, bool wrapped)
     {
         Arm(afterCommit: false);
         remainingSerializationFailures = count;
+        wrapSerializationFailure = wrapped;
     }
 
     public void Arm(bool afterCommit)
@@ -461,7 +464,10 @@ public sealed class ChatSettlementTestInterceptor : DbTransactionInterceptor
         {
             SerializationFailures++;
             armed = --remainingSerializationFailures > 0;
-            throw new PostgresException("Synthetic serialization conflict.", "ERROR", "ERROR", PostgresErrorCodes.SerializationFailure);
+            var error = new PostgresException("Synthetic serialization conflict.", "ERROR", "ERROR", PostgresErrorCodes.SerializationFailure);
+            if (wrapSerializationFailure)
+                throw new InvalidOperationException("Synthetic transient failure.", new DbUpdateException("Synthetic update failure.", error));
+            throw error;
         }
         armed = false;
         throw new IOException("Synthetic chat transaction acknowledgement failure.");
