@@ -8,7 +8,8 @@ import { appendFileSync, copyFileSync, mkdirSync } from "node:fs";
  * Uses the disposable E2E authenticatedPage fixture for a valid real API
  * session cookie, required by the server-side route authorization guard.
  * Billing payloads and rendered credits remain deterministic in-browser
- * mocks; no real user, provider, charge, migration or paid generation is used.
+ * mocks for the locale and viewport cases. The cross-route walk uses the
+ * disposable session directly for both server-gated pages.
  *
  * Head mode (default) asserts the fixed layout: zero text-box collisions,
  * zero page-level horizontal overflow, viewport containment, disabled plan
@@ -340,10 +341,9 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
     expect(narrowDetected, "the historical 320/375 run-together symptom must reproduce without the route CSS").toBeGreaterThanOrEqual(6);
   });
 
+  // Visit both server-gated routes with the same real local session.
   test("cross-route CSS collision walk: /account geometry is unchanged by the billing route", async ({ authenticatedPage: page }, testInfo) => {
-    test.skip(BASELINE, "cross-route walk only applies to the fixed head build");
     await page.addInitScript(() => window.localStorage.setItem("taslim-locale", "en"));
-    await mockBillingSurface(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     const snapshot = async () => page.evaluate(() => {
       const serialize = (el: Element) => {
