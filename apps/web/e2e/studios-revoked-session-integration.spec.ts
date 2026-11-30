@@ -1418,7 +1418,7 @@ for (const studio of studios) {
       await pageA.getByLabel(/email/i).fill(accountBUser.email);
       await pageA.getByRole("textbox", { name: /^password/i }).fill(accountBUser.password);
       await pageA.getByRole("button", { name: /sign in/i }).click();
-      await expect(pageA).toHaveURL(/\/projects/);
+      await expect(pageA).toHaveURL(/\/account(?:\?.*)?$/);
       await pageA.waitForLoadState("networkidle");
       const loginResponse = await loginResponsePromise;
       expect(loginResponse.status()).toBe(200);
@@ -1456,7 +1456,7 @@ for (const studio of studios) {
       const expectedTabBLogoutRoute = expectedRoute(`/login?next=${encodeURIComponent(pathA)}`);
       const expectedTabBSourceRoute = expectedRoute(studio.sourcePath);
       const expectedTabARoute = expectedRoute(pathB);
-      const expectedTabAProjectRoute = expectedRoute("/projects");
+      const expectedTabALoginReturnRoute = expectedRoute("/account");
       const historyNavigationAudit: Array<{ tab: string; step: "back" | "forward"; before: string; expectedAfter: string; after: string; moved: boolean; completed: boolean; error?: string }> = [];
       const reloadAudit: Array<{ tab: string; expectedUrl: string; before: string; after: string; completed: boolean; error?: string }> = [];
       const revisitHistory = async (tab: string, page: Page, step: "back" | "forward", expectedAfter: string, navigate: () => Promise<unknown>) => {
@@ -1519,7 +1519,7 @@ for (const studio of studios) {
       await assertNoAccountA("tab B", pageB, "Account B Studio load");
 
       await expect(pageA).toHaveURL(expectedTabARoute);
-      await revisitHistory("tab A", pageA, "back", expectedTabAProjectRoute, () => pageA.goBack({ waitUntil: "commit", timeout: 8_000 }));
+      await revisitHistory("tab A", pageA, "back", expectedTabALoginReturnRoute, () => pageA.goBack({ waitUntil: "commit", timeout: 8_000 }));
       await revisitHistory("tab A", pageA, "forward", expectedTabARoute, () => pageA.goForward({ waitUntil: "commit", timeout: 8_000 }));
       await revisitReload("tab A", pageA, expectedTabARoute, () => pageA.reload({ waitUntil: "commit", timeout: 8_000 }));
 
