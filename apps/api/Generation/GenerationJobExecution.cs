@@ -529,6 +529,11 @@ public sealed class GenerationJobService(
             throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
         if (string.IsNullOrWhiteSpace(idempotencyKey))
             throw new GenerationJobValidationException("RETRY_IDEMPOTENCY_REQUIRED", "A retry idempotency key is required.");
+        if (source.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed
+            && (string.Equals(source.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)))
+            throw new GenerationJobValidationException(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked,
+                GenerationJobErrorMessages.For(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked)!);
         if (string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase) && !imageOptions.Value.Enabled)
             throw new GenerationJobValidationException(GenerationJobErrorCodes.ImageStudioUnavailable, "Image generation is not available right now.");
         // Same fail-closed boundary as the Image gate above. Every retry entry
@@ -1667,7 +1672,13 @@ public sealed class GenerationJobWorker(
             }
 
             var maxAutomaticRetries = Math.Max(0, settings.MaxAutomaticRetries);
-            if (job.RetryCount < maxAutomaticRetries)
+            var isResearchOrSocial = string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+            var unresolvedAttempts = db.GenerationProviderAttempts.Where(attempt =>
+                attempt.GenerationJobId == job.Id && attempt.JobConcurrencyToken == expired.ConcurrencyToken
+                && attempt.Status != GenerationProviderAttemptStatus.Rejected && !attempt.ActualProviderCostKnown);
+            var unresolved = isResearchOrSocial && await unresolvedAttempts.AnyAsync(cancellationToken);
+            if (!unresolved && job.RetryCount < maxAutomaticRetries)
             {
                 var recoveryToken = Guid.NewGuid();
                 var recovered = await db.GenerationJobs
@@ -1676,7 +1687,8 @@ public sealed class GenerationJobWorker(
                         && item.ConcurrencyToken == expired.ConcurrencyToken
                         && !item.CancellationRequested
                         && item.ClaimExpiresAt.HasValue
-                        && item.ClaimExpiresAt < now)
+                        && item.ClaimExpiresAt < now
+                        && (!isResearchOrSocial || !unresolvedAttempts.Any()))
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(item => item.Status, GenerationJobStatus.Queued)
                         .SetProperty(item => item.QueuedAt, now)
@@ -1697,20 +1709,23 @@ public sealed class GenerationJobWorker(
                 continue;
             }
 
+            var terminalCode = unresolved ? GenerationJobErrorCodes.ProviderOutcomeUnconfirmed : GenerationJobErrorCodes.Poisoned;
+            var terminalMessage = unresolved ? GenerationJobErrorMessages.For(terminalCode)! : PoisonJobMessage;
             var poisonTerminalToken = Guid.NewGuid();
             await using var poisonFinalization = await db.Database.BeginTransactionAsync(cancellationToken);
-            await movieExecutions.MarkFailedAsync(job.Id, expired.ConcurrencyToken, GenerationJobErrorCodes.Poisoned, cancellationToken);
+            await movieExecutions.MarkFailedAsync(job.Id, expired.ConcurrencyToken, terminalCode, cancellationToken);
             var poisoned = await db.GenerationJobs
                 .Where(item => item.Id == job.Id
                     && item.Status == GenerationJobStatus.Running
                     && item.ConcurrencyToken == expired.ConcurrencyToken
                     && !item.CancellationRequested
                     && item.ClaimExpiresAt.HasValue
-                    && item.ClaimExpiresAt < now)
+                    && item.ClaimExpiresAt < now
+                    && (!unresolved || unresolvedAttempts.Any()))
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(item => item.Status, GenerationJobStatus.Failed)
-                    .SetProperty(item => item.ErrorCode, GenerationJobErrorCodes.Poisoned)
-                    .SetProperty(item => item.ErrorMessage, PoisonJobMessage)
+                    .SetProperty(item => item.ErrorCode, terminalCode)
+                    .SetProperty(item => item.ErrorMessage, terminalMessage)
                     .SetProperty(item => item.FailedAt, now)
                     .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
                     .SetProperty(item => item.ConcurrencyToken, poisonTerminalToken), cancellationToken);
@@ -1720,10 +1735,13 @@ public sealed class GenerationJobWorker(
                 continue;
             }
             var poisonUsage = await usage.BeginAsync(job, cancellationToken: cancellationToken);
-            await usage.FailAsync(poisonUsage, GenerationJobErrorCodes.Poisoned, cancellationToken: cancellationToken);
+            await usage.FailAsync(poisonUsage, terminalCode, cancellationToken: cancellationToken);
             await poisonFinalization.CommitAsync(cancellationToken);
-            logger.LogError("Generation job moved to poison terminal state after bounded lease recovery. JobId={JobId}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
-                job.Id, job.RetryCount, maxAutomaticRetries);
+            if (unresolved)
+                logger.LogWarning("Expired generation claim has an unresolved provider outcome. JobId={JobId}; JobType={JobType}", job.Id, job.JobType);
+            else
+                logger.LogError("Generation job moved to poison terminal state after bounded lease recovery. JobId={JobId}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
+                    job.Id, job.RetryCount, maxAutomaticRetries);
             await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(job.Id, cancellationToken), job.Id, cancellationToken);
         }
     }
