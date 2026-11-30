@@ -103,6 +103,8 @@ builder.Services.AddSwaggerGen();
 
 var connectionString = DatabaseConnectionString.Resolve(builder.Configuration);
 builder.Services.AddDbContext<TaslimDbContext>(options => options.UseNpgsql(connectionString));
+if (builder.Configuration.GetValue("Database:ApplyMigrations", isProduction))
+    builder.Services.AddHostedService<DatabaseStartupService>();
 builder.Services.AddDataProtection()
     .SetApplicationName("Taslim.Api")
     .PersistKeysToDbContext<TaslimDbContext>();
@@ -654,24 +656,14 @@ app.MapGet("/readiness", ReadinessEndpoint)
     .AllowAnonymous();
 app.MapControllers();
 
-if (builder.Configuration.GetValue("Database:ApplyMigrations", isProduction))
+var shutdown = app.Lifetime.ApplicationStopping;
+try
 {
-    await using var scope = app.Services.CreateAsyncScope();
-    var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Taslim.DatabaseMigration");
-    var migrationTimeoutSeconds = builder.Configuration.GetValue(
-        "Database:MigrationTimeoutSeconds",
-        DatabaseMigrator.DefaultTimeoutSeconds);
-    await DatabaseMigrator.ApplyAsync(
-        db,
-        logger,
-        TimeSpan.FromSeconds(migrationTimeoutSeconds),
-        app.Lifetime.ApplicationStopping);
-    await using var roleScope = app.Services.CreateAsyncScope();
-    var roleLogger = roleScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Taslim.AdminBootstrap");
-    await AdminRoleBootstrapper.EnsureConfiguredAdministratorsAsync(roleScope.ServiceProvider, builder.Configuration, roleLogger);
+    app.Run();
 }
-
-app.Run();
+catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+{
+    // The host was asked to stop before it finished starting.
+}
 
 public partial class Program;

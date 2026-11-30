@@ -87,6 +87,11 @@ public static class DatabaseMigrator
             logger.LogCritical(exception, "Taslim database migration timed out. API startup is stopping to avoid an invalid schema. TimeoutSeconds={TimeoutSeconds}", commandTimeoutSeconds);
             throw new TimeoutException($"Database migration did not complete within {commandTimeoutSeconds} seconds.", exception);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation("The host is stopping the Taslim database migration.");
+            throw;
+        }
         catch (Exception exception)
         {
             logger.LogCritical(exception, "Taslim database migration failed. API startup is stopping to avoid an invalid schema.");

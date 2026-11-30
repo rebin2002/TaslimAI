@@ -98,6 +98,94 @@ public sealed class DatabaseMigrationSessionPostgresTests
         }
     }
 
+    [DisposablePostgresFact]
+    public async Task Deployment_sigterm_releases_the_startup_lock_while_the_history_table_is_still_blocked()
+    {
+        // The Linux production container receives SIGTERM from the deployer.
+        if (!OperatingSystem.IsLinux()) return;
+        var schema = $"migration_signal_{Guid.NewGuid():N}";
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres"))
+        {
+            ApplicationName = schema,
+            SearchPath = schema,
+        };
+        var observerSettings = new NpgsqlConnectionStringBuilder(settings.ConnectionString)
+        {
+            Pooling = false,
+            ApplicationName = "migration-signal-test-observer",
+        };
+        await using var observer = new NpgsqlConnection(observerSettings.ConnectionString);
+        await observer.OpenAsync();
+        await QueryAsync(observer, $"CREATE SCHEMA {schema}");
+        try
+        {
+            await QueryAsync(observer, """
+                CREATE TABLE "__EFMigrationsHistory" ("MigrationId" varchar(150) PRIMARY KEY, "ProductVersion" varchar(32) NOT NULL)
+                """);
+            await using var blocker = new NpgsqlConnection(observerSettings.ConnectionString);
+            await blocker.OpenAsync();
+            await using var transaction = await blocker.BeginTransactionAsync();
+            await QueryAsync(blocker, """LOCK TABLE "__EFMigrationsHistory" IN ACCESS EXCLUSIVE MODE""");
+
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                UseShellExecute = false,
+                WorkingDirectory = AppContext.BaseDirectory,
+            };
+            start.ArgumentList.Add(typeof(TaslimDbContext).Assembly.Location);
+            start.Environment["ASPNETCORE_ENVIRONMENT"] = "Development";
+            start.Environment["DOTNET_ENVIRONMENT"] = "Development";
+            start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
+            start.Environment["ConnectionStrings__Postgres"] = settings.ConnectionString;
+            start.Environment["Database__ApplyMigrations"] = "true";
+            start.Environment["Database__MigrationTimeoutSeconds"] = "60";
+            start.Environment["GenerationJobs__WorkerEnabled"] = "false";
+            using var process = Process.Start(start)!;
+            try
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                await using var waiting = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1
+                                   AND wait_event_type = 'Lock' AND query LIKE '%__EFMigrationsHistory%')
+                    """, observer);
+                waiting.Parameters.Add(new NpgsqlParameter { Value = schema });
+                while (!(bool)(await waiting.ExecuteScalarAsync(deadline.Token))!)
+                {
+                    Assert.False(process.HasExited, "The API exited before reaching the migration gate.");
+                    await Task.Delay(50, deadline.Token);
+                }
+                Assert.False((bool)(await QueryAsync(observer, $"SELECT pg_try_advisory_lock({MigrationKey})"))!);
+
+                using var signal = Process.Start(new ProcessStartInfo("kill")
+                {
+                    UseShellExecute = false,
+                    ArgumentList = { "-TERM", process.Id.ToString() },
+                })!;
+                await signal.WaitForExitAsync(deadline.Token);
+                Assert.Equal(0, signal.ExitCode);
+                await process.WaitForExitAsync(deadline.Token);
+                // Prove the old backend has released its session lock while its
+                // DDL is still blocked; a subsequent pool checkout cannot help.
+                await AssertNextSessionCanMigrateAsync(observer);
+                Assert.Equal(0, process.ExitCode);
+            }
+            finally
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync();
+                }
+            }
+            await transaction.RollbackAsync();
+            Assert.Equal(0L, await QueryAsync(observer, """SELECT count(*) FROM "__EFMigrationsHistory" """));
+        }
+        finally
+        {
+            await QueryAsync(observer, $"DROP SCHEMA {schema} CASCADE");
+        }
+    }
+
     private static async Task AssertNextSessionCanMigrateAsync(NpgsqlConnection observer)
     {
         // The application pool has not been checked out again. Give the server time to
