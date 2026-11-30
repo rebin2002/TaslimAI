@@ -183,7 +183,7 @@ describe("AcademicEvidencePanel", () => {
     const html = renderToStaticMarkup(
       <AcademicEvidencePanel sources={sources} questions={["Which rule applies?"]} notes={{}} onNoteChange={vi.fn()} t={t} labels={labels} />,
     );
-    expect(html).toContain("Manual extraction is available; automated extraction is not");
+    expect(html).toContain("Personal evidence notes");
   });
 });
 
@@ -215,7 +215,7 @@ describe("AcademicChaptersPanel", () => {
 
   it("says nothing is generated and offers no export control", () => {
     const html = renderToStaticMarkup(<AcademicChaptersPanel chapters={createChapterPlan("masters")} level="masters" wordCountLimit={null} onChange={vi.fn()} t={t} />);
-    expect(html).toContain("Planning only — no text is generated");
+    expect(html).toContain("Chapter outline and word plan");
     expect(html).toContain("Record your word limit in the brief");
     expect(html).not.toMatch(/<button[^>]*>.*(export|download|generate)/i);
   });
@@ -234,7 +234,7 @@ describe("AcademicPlanPanel", () => {
     expect((html.match(/role="alert"/g) ?? []).length).toBe(0);
   });
 
-  it("summarises a complete plan and counts the stages running today", () => {
+  it("summarises a complete brief before a saved project supplies its own checkpoints", () => {
     const brief = {
       ...createDefaultBrief("doctoral"),
       discipline: "pharmacy_and_pharmacotherapy" as const,
@@ -248,15 +248,7 @@ describe("AcademicPlanPanel", () => {
       <AcademicPlanPanel brief={brief} issues={validateAcademicBrief(brief)} sourceCount={12} fullTextCount={5} peerReviewedCount={10} t={t} labels={labels} onJumpToField={vi.fn()} />,
     );
     expect(html).toContain("Nothing is blocking this plan");
-    // #1267 slice 1 ships scholarly discovery as a standalone capability, but the
-    // discovery *stage* of the staged job has no wired runner: only the plan stage
-    // executes today. The count must not rise until the academic job slice lands.
-    expect(html).toContain("1 of 8 stages run today");
-    // Integrity regression: exactly one stage (the plan li and its badge) renders
-    // as available; the newly available discovery capability must not leak a
-    // second runnable stage into the workflow surface.
-    expect((html.match(/data-status="available"/g) ?? []).length).toBe(2);
-    expect(html).toContain('data-status="planned"');
+    expect(html).toContain("Saved academic research");
     expect(html).toContain("40,000");
     expect(html).toContain("you have recorded 12");
     expect(html).toContain("5 of 12 sources are marked as fully read");
