@@ -372,7 +372,17 @@ describe("Music Studio in-flight status poll failure", () => {
 
     expect(panel().textContent).toContain(translate("en", "music.deliveryFailedTitle"));
     expect(panel().textContent).toContain(failed.id);
-    expect(findByClass(panel(), "music-action-button")).toHaveLength(0);
+    const [refresh] = findByClass(panel(), "music-action-button");
+    expect(refresh.getAttribute("data-action")).toBe("recheck-original-job");
+    h.getGenerationJob.mockResolvedValueOnce(failed);
+    const reads = h.getGenerationJob.mock.calls.length;
+    await act(async () => {
+      refresh.dispatchEvent({ type: "click", bubbles: true });
+      refresh.dispatchEvent({ type: "click", bubbles: true });
+      await drain();
+    });
+    expect(h.getGenerationJob).toHaveBeenCalledTimes(reads + 1);
+    expect(h.getGenerationJob).toHaveBeenLastCalledWith(failed.id);
     expect(h.createMusicGenerationJob).toHaveBeenCalledTimes(1);
     expect(h.retryMusicGenerationJob).not.toHaveBeenCalled();
   });
@@ -395,7 +405,9 @@ describe("Music Studio in-flight status poll failure", () => {
     expect(h.retryMusicGenerationJob).toHaveBeenCalledExactlyOnceWith(failed.id);
     expect(h.createMusicGenerationJob).toHaveBeenCalledTimes(1);
     expect(panel().textContent).toContain(translate("en", "music.unconfirmedTitle"));
-    expect(findByClass(panel(), "music-action-button")).toHaveLength(0);
+    const actions = findByClass(panel(), "music-action-button");
+    expect(actions).toHaveLength(1);
+    expect(actions[0].getAttribute("data-action")).toBe("recheck-original-job");
   });
 
   it("gives a failed read its own retry dependency", () => {
