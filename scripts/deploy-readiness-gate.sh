@@ -327,10 +327,15 @@ print(f"http-{code}")
 PY
 }
 
+# Wall-clock adjustments must never extend or shorten an elapsed-time budget.
+monotonic_ms() {
+    python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+}
+
 probe() {
     local base="$1" endpoint="$2" label="$3" body_file="$4" deadline_ms="$5"
     local code rc now_ms remaining_ms request_timeout_ms max_time
-    now_ms="$(date +%s%3N)"
+    now_ms="$(monotonic_ms)"
     remaining_ms=$((deadline_ms - now_ms))
     if (( remaining_ms <= 0 )); then
         printf 'budget-exhausted'
@@ -350,7 +355,7 @@ probe() {
         "${base}${endpoint}" 2>"$TMP_DIR/${label}.curl.error")"
     rc=$?
     [[ -n "$code" ]] || code="000"
-    now_ms="$(date +%s%3N)"
+    now_ms="$(monotonic_ms)"
     if (( now_ms >= deadline_ms )); then
         printf 'budget-exhausted'
         return 0
@@ -363,11 +368,11 @@ probe() {
 run_gate() {
     local label="$1" base="$2" endpoint="$3" deadline_ms="$4"
     local gate_start_ms outcome last attempt now_ms remaining_ms sleep_ms sleep_seconds elapsed_secs
-    gate_start_ms="$(date +%s%3N)"
+    gate_start_ms="$(monotonic_ms)"
     attempt=0
     last=""
     while :; do
-        now_ms="$(date +%s%3N)"
+        now_ms="$(monotonic_ms)"
         if (( now_ms >= deadline_ms )); then
             [[ -n "$last" ]] || last="budget-exhausted"
             printf '[cutover-gate] %s: shared API/Web end-to-end budget expired (including any in-flight request).\n' "$label" >&2
@@ -375,7 +380,7 @@ run_gate() {
         fi
         attempt=$((attempt + 1))
         outcome="$(probe "$base" "$endpoint" "$label" "$TMP_DIR/${label}.body" "$deadline_ms" || echo probe-error)"
-        now_ms="$(date +%s%3N)"
+        now_ms="$(monotonic_ms)"
         if (( now_ms >= deadline_ms )) && [[ "$outcome" == "ready" ]]; then
             outcome="budget-exhausted"
         fi
@@ -391,7 +396,7 @@ run_gate() {
         fi
         [[ "$outcome" != "$last" ]] && printf '[cutover-gate] %s waiting: %s (%s)\n' "$label" "$outcome" "$endpoint"
         last="$outcome"
-        now_ms="$(date +%s%3N)"
+        now_ms="$(monotonic_ms)"
         remaining_ms=$((deadline_ms - now_ms))
         if (( remaining_ms <= 0 )); then
             [[ -n "$last" ]] || last="budget-exhausted"
@@ -405,7 +410,7 @@ run_gate() {
             sleep "$sleep_seconds"
         fi
     done
-    now_ms="$(date +%s%3N)"
+    now_ms="$(monotonic_ms)"
     elapsed_secs=$(( (now_ms - gate_start_ms) / 1000 ))
     printf '[cutover-gate] %s RED after %ds (shared budget %ss): last verdict %s (%s)\n' "$label" "$elapsed_secs" "$BUDGET_SECONDS" "$last" "$endpoint" >&2
     case "$last" in
@@ -424,7 +429,7 @@ run_gate() {
     return 1
 }
 
-SHARED_BUDGET_START_MS="$(date +%s%3N)"
+SHARED_BUDGET_START_MS="$(monotonic_ms)"
 SHARED_DEADLINE_MS=$((SHARED_BUDGET_START_MS + BUDGET_SECONDS * 1000))
 
 web_scope="enabled"
