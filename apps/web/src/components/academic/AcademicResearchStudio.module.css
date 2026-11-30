@@ -1339,3 +1339,32 @@
     padding: 12px;
   }
 }
+
+.writingTools {
+  display: grid;
+  gap: 12px;
+  margin-block: 12px;
+}
+.writingTools > button {
+  justify-self: start;
+}
+.writingComparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 12px;
+  margin-block: 8px;
+}
+.writingComparison > div {
+  min-width: 0;
+  padding: 12px;
+  background: #f5f8fb;
+  border-inline-start: 2px solid #ccd8e4;
+}
+.writingComparison dt {
+  font-weight: 650;
+}
+.writingComparison dd {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
