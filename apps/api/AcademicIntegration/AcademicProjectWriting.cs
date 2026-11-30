@@ -75,10 +75,11 @@ public sealed partial class AcademicProjectsController
                     ? state.Revision : p.EvidenceProjectedRevision), cancellationToken);
         if (projectWrites != 1) return WritingConflict();
 
+        var concurrencyToken = Guid.NewGuid();
         var jobWrites = await OwnedWritingJob(state, userId)
             .Where(j => j.ResultJson == current)
             .ExecuteUpdateAsync(values => values.SetProperty(j => j.ResultJson, replacement)
-                .SetProperty(j => j.ConcurrencyToken, Guid.NewGuid()), cancellationToken);
+                .SetProperty(j => j.ConcurrencyToken, concurrencyToken), cancellationToken);
         if (jobWrites != 1) return WritingConflict();
 
         db.Add(new AcademicWorkflowCheckpointEntity
