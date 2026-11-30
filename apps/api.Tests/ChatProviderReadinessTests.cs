@@ -377,8 +377,13 @@ public sealed class ChatProviderReadinessTests : IClassFixture<ChatProviderUnava
         Assert.Equal(ChatMessageStatus.Completed, assistant.Status);
         assistant.Status = ChatMessageStatus.Failed;
         await db.SaveChangesAsync();
-        var retry = await SendWithCsrf(client, HttpMethod.Post, $"/api/conversations/{conversation.Id}/messages",
+        var changedAttachments = await SendWithCsrf(client, HttpMethod.Post, $"/api/conversations/{conversation.Id}/messages",
             new { content = user.Content, requestId = user.RequestId, attachmentIds = Array.Empty<Guid>() });
+        Assert.Equal(HttpStatusCode.Conflict, changedAttachments.StatusCode);
+        Assert.Equal("REQUEST_ID_REUSED", (await changedAttachments.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetProperty("code").GetString());
+
+        var retry = await SendWithCsrf(client, HttpMethod.Post, $"/api/conversations/{conversation.Id}/messages",
+            new { content = user.Content, requestId = user.RequestId, attachmentIds = new[] { fileId } });
         Assert.Equal(HttpStatusCode.ServiceUnavailable, retry.StatusCode);
         Assert.Equal(UnavailableCode, (await retry.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetProperty("code").GetString());
         await db.Entry(assistant).ReloadAsync();

@@ -326,3 +326,76 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
     expect(api.runAcademicProject).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Academic discovery and evidence review", () => {
+  const base = project("review");
+  const stages = [
+    base.stages[0],
+    { ...base.stages[0], stage: "Discover", state: "NotStarted", completedAtUtc: null },
+    { ...base.stages[0], stage: "Screen", state: "NotStarted", completedAtUtc: null },
+  ];
+  const prepared: AcademicProjectDto = { ...base, stages, connectedStages: ["Plan", "Discover", "Screen"], missingStages: [] };
+  const approved = { ...approvedProject("review", "Running"), stages, connectedStages: prepared.connectedStages };
+  const reviewing: AcademicProjectDto = {
+    ...prepared,
+    pendingApproval: { ...base.pendingApproval!, kind: "SourceLibrary", approvalKey: "review:library", checkpointRevision: 6 },
+    discoveryPartial: true,
+    sources: [
+      { sourceId: "article", title: "Article with reviewed abstract", abstract: "Abstract retained.", sourceType: "journal_article", screening: "Included", accessLevel: "Abstract", doi: "10.1234/review", url: null },
+      { sourceId: "book", title: "Catalogue entry", abstract: null, sourceType: "book", screening: "Excluded", accessLevel: "MetadataOnly", doi: null, url: "javascript:alert(0)" },
+    ],
+  };
+
+  it("runs discovery after Plan approval and submits only the explicitly selected eligible sources", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue(prepared);
+    const approve = vi.spyOn(api, "submitAcademicApproval").mockResolvedValueOnce(approved).mockResolvedValueOnce(reviewing);
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue(reviewing);
+    const t = await mountPanel();
+    await act(async () => { buttonNamed(container, t("workflow.approveAndSearch")).click(); });
+    expect(run).toHaveBeenCalledWith("review");
+    expect(container.textContent).toContain(t("workflow.partialDiscovery"));
+    const [article, book] = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    expect(book.disabled).toBe(true);
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(buttonNamed(container, t("workflow.approveSources")).disabled).toBe(true);
+    await act(async () => { article.click(); });
+    await act(async () => { buttonNamed(container, t("workflow.approveSources")).click(); });
+    expect(approve).toHaveBeenLastCalledWith("review", "SourceLibrary", "review:library", 6, "Approved", null, ["article"]);
+  });
+
+  it("commits the saved report after final approval even when every stage is already complete", async () => {
+    const finalized = {
+      ...approved, stages: stages.map(stage => ({ ...stage, state: "Completed" })),
+      pendingApproval: null, verification: { reportPassed: true, findings: [], checksRun: [] },
+    };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue({
+      ...finalized, pendingApproval: { ...base.pendingApproval!, kind: "FinalVerification" },
+    });
+    vi.spyOn(api, "submitAcademicApproval").mockResolvedValue(finalized);
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue({
+      ...finalized, project: { ...base.project, state: "Completed" }, reportJobId: "saved-job",
+    });
+    const t = await mountPanel();
+    await act(async () => { buttonNamed(container, t("workflow.approveFinal")).click(); });
+    expect(run).toHaveBeenCalledWith(base.project.projectId);
+    expect(container.querySelector('a[href$="?job=saved-job"]')).not.toBeNull();
+  });
+
+  it("reopens the persisted chapters and links the completed report to its own export", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue({
+      ...reviewing, project: { ...base.project, state: "Completed" }, pendingApproval: null,
+      chapters: [{ chapterId: "c1", heading: "Reviewed studies", blocks: [{text: "Saved evidence from the abstract.", citationSourceIds: ["article"]}] }],
+      reportJobId: "8e2ea012-f29b-42a7-8294-95df50fe685d",
+    });
+    const t = await mountPanel();
+    const report = container.querySelector("article");
+    expect(report?.textContent).toContain(t("workflow.reportTitle"));
+    expect(report?.textContent).toContain("Saved evidence from the abstract.");
+    expect(report?.textContent).toContain("Article with reviewed abstract");
+    expect(container.querySelector('a[href*="?job="]')?.getAttribute("href"))
+      .toBe("/create/research/academic/export?job=8e2ea012-f29b-42a7-8294-95df50fe685d");
+  });
+});
