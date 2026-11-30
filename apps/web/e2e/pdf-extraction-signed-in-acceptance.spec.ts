@@ -1,5 +1,7 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Route } from "@playwright/test";
 import { apiJson, E2E_API_URL, expect, registerInUi, test } from "./fixtures";
@@ -115,15 +117,26 @@ function makeTimeoutFixture(): Buffer {
   return makePdf(`${timeoutSentinel}_${randomUUID().replace(/-/g, "").toUpperCase()}`, timeoutFixtureSizeBytes);
 }
 
-async function measureUpload<T>(fixture: string, sizeBytes: number, containerId: string, action: () => Promise<T>): Promise<T> {
+async function workerMemoryUsageFile(hostPid: number): Promise<string> {
+  expect(Number.isSafeInteger(hostPid) && hostPid > 1).toBe(true);
+  const membership = await readFile(`/proc/${hostPid}/cgroup`, "utf8");
+  const v1 = /^\d+:[^:\n]*\bmemory\b[^:\n]*:(.*)$/m.exec(membership);
+  const v2 = !v1 && /^0::(.*)$/m.exec(membership);
+  if (!v2 && !v1) throw new Error("Worker has no host-visible memory cgroup.");
+  const directory = v2 ? join("/sys/fs/cgroup", v2[1]) : join("/sys/fs/cgroup/memory", v1![1]);
+  const limit = await readFile(join(directory, v2 ? "memory.max" : "memory.limit_in_bytes"), "utf8");
+  expect(Number(limit.trim()), "Sample the same finite worker cgroup verified by readiness.").toBe(workerMemoryLimitBytes);
+  return join(directory, v2 ? "memory.current" : "memory.usage_in_bytes");
+}
+
+async function measureUpload<T>(fixture: string, sizeBytes: number, memoryUsageFile: string, action: () => Promise<T>): Promise<T> {
   let peakSampledBytes = 0;
   let sampleCount = 0;
   let pending: Promise<void> | undefined;
   let sampleError: unknown;
   const sample = async () => {
-    const readUsage = "if [ -r /sys/fs/cgroup/memory.current ]; then cat /sys/fs/cgroup/memory.current; else cat /sys/fs/cgroup/memory/memory.usage_in_bytes; fi";
-    const { stdout } = await execFileAsync("docker", ["exec", containerId, "sh", "-c", readUsage], { timeout: 5_000 });
-    const bytes = Number(stdout.trim());
+    const usage = await readFile(memoryUsageFile, "utf8");
+    const bytes = Number(usage.trim());
     if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new Error("Worker cgroup returned invalid memory usage.");
     peakSampledBytes = Math.max(peakSampledBytes, bytes);
     sampleCount += 1;
@@ -221,6 +234,7 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
   const endpoint = new URL(workerEndpoint!);
   const { stdout: inspection } = await execFileAsync("docker", ["inspect", containerId!]);
   const [worker] = JSON.parse(inspection);
+  const memoryUsageFile = await workerMemoryUsageFile(worker.State.Pid);
   const networkName = "taslim-pdf-acceptance";
   expect(Object.keys(worker.NetworkSettings.Networks)).toEqual([networkName]);
   expect(Object.keys(worker.HostConfig.PortBindings ?? {})).toEqual([]);
@@ -278,7 +292,7 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
     await expect(page.getByRole("heading", { name: conversation.title })).toBeVisible();
 
     const timeoutFileName = `synthetic-timeout-${randomUUID().slice(0, 8)}.pdf`;
-    const timeoutFile = await measureUpload("controlled-timeout-4096-bytes", timeoutFixtureSizeBytes, containerId!, () =>
+    const timeoutFile = await measureUpload("controlled-timeout-4096-bytes", timeoutFixtureSizeBytes, memoryUsageFile, () =>
       uploadThroughComposer(page, auth.personalWorkspace.id, conversation.id, timeoutFileName, makeTimeoutFixture()));
     expect(timeoutFile).toMatchObject({
       workspaceId: auth.personalWorkspace.id,
@@ -307,7 +321,7 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
 
     const diagram = makeDiagramFixture(exactRegressionSizeBytes);
     const diagramFileName = `synthetic-diagram-${randomUUID().slice(0, 8)}.pdf`;
-    const extractedDiagram = await measureUpload("grounded-diagram-1394606-bytes", exactRegressionSizeBytes, containerId!, () =>
+    const extractedDiagram = await measureUpload("grounded-diagram-1394606-bytes", exactRegressionSizeBytes, memoryUsageFile, () =>
       uploadThroughComposer(page, auth.personalWorkspace.id, conversation.id, diagramFileName, diagram.bytes));
     expect(extractedDiagram).toMatchObject({
       workspaceId: auth.personalWorkspace.id,
@@ -351,7 +365,7 @@ test("signed-in Chat uses extracted PDF relationships and the isolated worker re
 
     const nearLimit = makeDiagramFixture(nearUploadCeilingSizeBytes);
     const nearLimitFileName = `synthetic-near-ceiling-${randomUUID().slice(0, 8)}.pdf`;
-    const nearLimitFile = await measureUpload("near-25-MiB-26213376-bytes", nearUploadCeilingSizeBytes, containerId!, () =>
+    const nearLimitFile = await measureUpload("near-25-MiB-26213376-bytes", nearUploadCeilingSizeBytes, memoryUsageFile, () =>
       uploadThroughComposer(page, auth.personalWorkspace.id, conversation.id, nearLimitFileName, nearLimit.bytes));
     expect(nearLimitFile).toMatchObject({
       workspaceId: auth.personalWorkspace.id,
