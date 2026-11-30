@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Rehearse introducing the older Movie decision migration after the deployed academic migration.
+# Rehearse adding the Movie decision migration after the refreshed main migration frontier.
 set -euo pipefail
 base=${PR_BASE_SHA:?}
 head=${PR_HEAD_SHA:?}
 migration=20261005160000_AddMovieMissingInsertDecisions
 retained_migration=20261127200658_RecordProviderFinalizationOutcome
+retained_chat_migration=20261130092500_RecordChatRegenerationTarget
 path="apps/api/Persistence/Migrations/$migration.cs"
 [[ $base =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]]
 git cat-file -e "$base^{commit}"
@@ -55,13 +56,14 @@ before=$(history)
 grep -Fxq '20261124065935_AddAcademicResearchIntegration' <<<"$before"
 grep -Fxq "$retained_migration" <<<"$before"
 grep -Fxq '20261130081500_EnforceMovieFinalMasterActiveRequest' <<<"$before"
+grep -Fxq "$retained_chat_migration" <<<"$before"
 # Record the live predecessor index identity and definition on this disposable database.
 final_master_index() {
   sql -c 'SELECT indexrelid::text || $$|$$ || pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = to_regclass($$public."UX_MovieFinalMasters_ActiveTakeProfile"$$) AND indisvalid AND indisready AND indisunique'
 }
 master_index_before=$(final_master_index)
 [[ -n $master_index_before ]]
-echo "Verified PR base migration history retains $retained_migration and the #306 active final-master index"
+echo "Verified PR base retains $retained_migration, $retained_chat_migration, and the #306 active final-master index"
 if grep -Fxq "$migration" <<<"$before"; then exit 1; fi
 [[ $(sql -c "SELECT to_regclass('public.\"MovieMissingInsertDecisions\"') IS NULL") == t ]]
 sql <<'SQL'
