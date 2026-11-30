@@ -392,6 +392,40 @@ describe("Academic discovery and evidence review", () => {
     expect(approve).toHaveBeenLastCalledWith("review", "SourceLibrary", "review:library", 6, "Approved", null, ["article"]);
   });
 
+  it("keeps the result and previous selections through a source save, while the new evidence choice stays unchecked", async () => {
+    const before = { ...reviewing, canEditSources: true };
+    const previous = before.sources![0];
+    const added = { ...previous, sourceId: "fresh", title: "Decision-making style and performance", doi: "10.1234/new" };
+    const after = { ...before, project: { ...base.project, revision: 7 }, sources: [previous, added],
+      pendingApproval: { ...before.pendingApproval!, approvalKey: "sources:7", checkpointRevision: 7 } };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue(before);
+    vi.spyOn(api, "lookupAcademicSource").mockResolvedValue({ partial: false, candidates: [{ ...added,
+      publicationYear: null, isbn: null, authors: [], confirmationToken: "server-confirmation" }] });
+    vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(after);
+    const submit = vi.spyOn(api, "submitAcademicApproval").mockResolvedValue(after);
+    const t = await mountPanel();
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("#academic-source-article")!.click();
+      buttonNamed(container, t("intake.catalogTab")).click();
+    });
+    await act(async () => {
+      const query = container.querySelector<HTMLInputElement>('input[type="text"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(query, added.title);
+      query.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => buttonNamed(container, t("intake.find")).click());
+    await act(async () => buttonNamed(container, t("intake.addCatalog")).click());
+    const card = container.querySelector("article")!;
+    expect(buttonNamed(card, t("intake.added")).disabled).toBe(true);
+    expect(card.querySelector("a")?.getAttribute("href")).toBe("#academic-source-fresh");
+    expect(container.querySelector<HTMLInputElement>("#academic-source-article")?.checked).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#academic-source-fresh")?.checked).toBe(false);
+    expect(submit).not.toHaveBeenCalled();
+    await act(async () => buttonNamed(container, t("workflow.approveSources")).click());
+    expect(submit).toHaveBeenCalledWith("review", "SourceLibrary", "sources:7", 7, "Approved", null, ["article"]);
+  });
+
   it("commits the saved report after final approval even when every stage is already complete", async () => {
     const finalized = {
       ...approved, stages: stages.map(stage => ({ ...stage, state: "Completed" })),

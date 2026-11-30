@@ -100,19 +100,27 @@ public sealed partial class AcademicProjectsService
                 if (saved.ReviewedPdf is not null && source.ReviewedPdf is not null && saved.ReviewedPdf != source.ReviewedPdf)
                     return Conflict("ACADEMIC_PDF_ALREADY_REVIEWED", "This work already has a reviewed PDF passage.");
                 // Trusted catalogue warnings survive an attached PDF, and new alerts override eligibility.
+                var addsAbstract = string.IsNullOrWhiteSpace(saved.AbstractText) && !string.IsNullOrWhiteSpace(source.AbstractText);
+                var addsWarning = (source.IsRetracted && !saved.IsRetracted) || (source.NeedsEditorialReview && !saved.NeedsEditorialReview);
+                var additionalNotices = source.RegistryNotices.Except(saved.RegistryNotices).ToArray();
+                var updateStatus = addsWarning || additionalNotices.Length > 0;
+                var useIncomingNote = source.ReviewedPdf is not null ||
+                    (saved.ReviewedPdf is null && (addsAbstract || updateStatus || saved.AccessNote is null));
                 var revised = saved with
                 {
                     UserProvided = true,
                     ReviewedPdf = saved.ReviewedPdf ?? source.ReviewedPdf,
                     AccessLevel = saved.AccessLevel >= source.AccessLevel ? saved.AccessLevel : source.AccessLevel,
-                    AbstractText = saved.AbstractText ?? source.AbstractText,
-                    AccessNote = source.ReviewedPdf is not null ? source.AccessNote : saved.AccessNote,
+                    AbstractText = addsAbstract ? source.AbstractText : saved.AbstractText,
+                    AccessNote = useIncomingNote ? source.AccessNote ?? saved.AccessNote : saved.AccessNote,
+                    Url = saved.Url ?? source.Url,
                     IdentifierKind = saved.IdentifierKind ?? source.IdentifierKind,
                     IdentifierValue = saved.IdentifierValue ?? source.IdentifierValue,
                     IsRetracted = saved.IsRetracted || source.IsRetracted,
                     NeedsEditorialReview = saved.NeedsEditorialReview || source.NeedsEditorialReview,
-                    RegistryNotices = source.RegistryNotices.Count == 0 ? saved.RegistryNotices :
-                        saved.RegistryNotices.Concat(source.RegistryNotices).Distinct().ToArray(),
+                    RegistryNotices = additionalNotices.Length == 0 ? saved.RegistryNotices : [.. saved.RegistryNotices, .. additionalNotices],
+                    RegistryCheckedAtUtc = updateStatus ? source.RegistryCheckedAtUtc ?? saved.RegistryCheckedAtUtc
+                        : saved.RegistryCheckedAtUtc ?? source.RegistryCheckedAtUtc,
                 };
                 if (revised == saved && loaded.PendingApproval?.Kind == AcademicApprovalKind.SourceLibrary)
                     return new() { Status = AcademicProjectServiceStatus.Ok, Snapshot = loaded, Code = "ACADEMIC_SOURCE_ALREADY_PRESENT" };
