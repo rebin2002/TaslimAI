@@ -73,6 +73,7 @@ builder.Services.AddOptions<FileSettings>()
     .ValidateOnStart();
 var maxUploadRequestBodyBytes = builder.Configuration.GetValue<long>("Files:MaxFileSizeBytes", FileSettings.MaxUserUploadFileSizeBytes)
     + FileSettings.MultipartFormOverheadBytes;
+const long maxPasswordRecoveryRequestBodyBytes = 16 * 1024;
 builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = maxUploadRequestBodyBytes);
 
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
@@ -143,6 +144,8 @@ builder.Services.AddRateLimiter(RateLimiting.Configure);
 builder.Services.Configure<PasswordRecoveryOptions>(builder.Configuration.GetSection("PasswordRecovery"));
 builder.Services.Configure<SmtpEmailOptions>(builder.Configuration.GetSection("Email"));
 builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+builder.Services.AddSingleton<PasswordRecoveryAccountLimiter>();
+builder.Services.AddScoped<PasswordRecoveryAdmissionFilter>();
 builder.Services.AddScoped<PasswordResetOutboxService>();
 builder.Services.AddSingleton<IPasswordResetTokenIssuer, IdentityPasswordResetTokenIssuer>();
 builder.Services.AddSingleton<IPasswordResetWorkerInterlock, NoOpPasswordResetWorkerInterlock>();
@@ -604,6 +607,23 @@ app.UseCors("Frontend");
 app.UseRouting();
 app.Use(async (context, next) =>
 {
+    if (HttpMethods.IsPost(context.Request.Method)
+        && context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>() is
+            { ControllerName: "Auth", ActionName: "ForgotPassword" or "ResetPassword" })
+    {
+        var requestBodySizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (requestBodySizeFeature is { IsReadOnly: false })
+            requestBodySizeFeature.MaxRequestBodySize = maxPasswordRecoveryRequestBodyBytes;
+
+        if (context.Request.ContentLength is long recoveryContentLength
+            && recoveryContentLength > maxPasswordRecoveryRequestBodyBytes)
+        {
+            context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            context.Response.Headers.CacheControl = "no-store";
+            return;
+        }
+    }
+
     if (HttpMethods.IsPost(context.Request.Method)
         && context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>() is { ControllerName: "Files", ActionName: "Upload" })
     {

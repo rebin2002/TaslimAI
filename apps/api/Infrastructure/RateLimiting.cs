@@ -30,10 +30,10 @@ public static class RateLimiting
                 cancellationToken);
         };
 
-        // Endpoint policies below bound the number of requests over time. The
-        // global limiter adds a no-queue concurrency bound to the same
-        // provider-neutral user/IP partitions, so slow database, storage, or
-        // provider work cannot accumulate behind an otherwise valid rate.
+        // Endpoint policies below bound requests over time. Recovery is the
+        // exception: its account-aware fixed window and concurrency checks run
+        // after Identity resolves the target, while this global limiter only
+        // bounds pre-resolution work and deliberately does not trust peer IPs.
         options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
         {
             var policyName = httpContext.GetEndpoint()?.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName;
@@ -48,13 +48,15 @@ public static class RateLimiting
                 Search => 8,
                 ExpensiveAi => 2,
                 AccountSecurity => 1,
-                PasswordRecovery => 2,
+                PasswordRecovery => 64,
                 _ => 0,
             };
 
             return permitLimit > 0
                 ? RateLimitPartition.GetConcurrencyLimiter(
-                    Partition($"concurrency:{policyName}", httpContext),
+                    policyName == PasswordRecovery
+                        ? "concurrency:password-recovery:process-capacity"
+                        : Partition($"concurrency:{policyName}", httpContext),
                     _ => new ConcurrencyLimiterOptions
                     {
                         PermitLimit = permitLimit,
@@ -162,15 +164,11 @@ public static class RateLimiting
                 AutoReplenishment = true,
             }));
 
-        options.AddPolicy(PasswordRecovery, httpContext => RateLimitPartition.GetFixedWindowLimiter(
-            Partition("password-recovery", httpContext),
-            _ => new FixedWindowRateLimiterOptions
-            {
-                PermitLimit = 30,
-                Window = TimeSpan.FromMinutes(1),
-                QueueLimit = 0,
-                AutoReplenishment = true,
-            }));
+        // Recovery's fixed window must use the resolved account ID, not an
+        // untrusted/shared ingress peer or caller-supplied email. The action
+        // filter applies both account controls; this no-op endpoint policy
+        // keeps the process-wide capacity limiter associated with the route.
+        options.AddPolicy(PasswordRecovery, _ => RateLimitPartition.GetNoLimiter<string>("password-recovery-account-policy"));
     }
 
     private static string Partition(string prefix, HttpContext context, bool includePath = false)
