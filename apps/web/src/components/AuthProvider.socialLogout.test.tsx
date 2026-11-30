@@ -34,6 +34,7 @@ vi.mock("@/lib/api", () => ({
   },
 }));
 vi.mock("next/navigation", () => ({
+  usePathname: () => "/create/social",
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }));
 
@@ -90,6 +91,7 @@ class TestNodeText extends TestNode {
   override set textContent(value: string | null) { this.nodeValue = value ?? ""; }
 }
 class TestDocument extends TestNode {
+  visibilityState = "visible";
   body: TestNode;
   documentElement: TestNode & { lang?: string; dir?: string };
   defaultView: object;
@@ -295,7 +297,7 @@ it("hides the old principal while a cross-tab cookie change is checked", async (
   });
   expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
   expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
-  expect(currentAccount).toBe("user/a");
+  expect(currentAccount).toBeNull();
 
   await act(async () => { finishMe(authResponse("user/b", "en")); await drain(); });
   expect(currentAccount).toBe("user/b");
@@ -313,7 +315,7 @@ it("revalidates on focus even if storage notifications are unavailable", async (
   });
   expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
   expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
-  expect(currentAccount).toBe("user/a");
+  expect(currentAccount).toBeNull();
   await act(async () => { finishMe(authResponse("user/b", "en")); await drain(); });
   expect(currentAccount).toBe("user/b");
 });
@@ -350,7 +352,7 @@ it("keeps the mounted form masked and intact during a transient session check fa
   expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
   expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
   expect(currentUnsaved).toBe("unfinished text");
-  expect(currentAccount).toBe("user/a");
+  expect(currentAccount).toBeNull();
 
   meMock.mockResolvedValue(authResponse("user/a", "en"));
   await act(async () => {

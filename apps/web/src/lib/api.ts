@@ -3,6 +3,7 @@ import { API_URL, assetFileUrl, assetRepresentationUrl } from "./apiBase";
 import { awaitWithChatStreamWatchdog, CHAT_STREAM_WATCHDOG_TIMEOUT_MS, ChatStreamTransportError } from "./chatStreamTransport";
 import { collectAllProjectPages } from "./projectListPagination";
 import { isAbortError } from "./requestLifecycle";
+import { AUTH_SESSION_ROTATED_EVENT, assertPrivateReadAllowed, notifySessionInvalidated, trackSessionRead } from "./sessionReadLifecycle";
 import { getUserUploadSizeError } from "./fileUploadLimits";
 import {
   isIdempotentRead,
@@ -1005,7 +1006,27 @@ async function parseError(response: Response) {
   return await response.json().catch(() => null) as ErrorBody | null;
 }
 
+function isSessionScopedRead(path: string, init: RequestInit) {
+  const endpoint = path.split("?", 1)[0];
+  return path.startsWith("/api/")
+    && !["/api/auth/csrf", "/api/auth/password-policy"].includes(endpoint)
+    && isIdempotentRead(init);
+}
+
 async function request<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
+  // Server-side callers do not share a browser session or cancellation registry.
+  const sessionScoped = typeof window !== "undefined" && isSessionScopedRead(path, init);
+  if (sessionScoped) assertPrivateReadAllowed(path);
+  const sessionRead = sessionScoped ? trackSessionRead(init.signal ?? undefined) : null;
+  try {
+    const trackedInit = sessionRead ? { ...init, signal: sessionRead.signal } : init;
+    return await requestCore<T>(path, trackedInit, withCsrf, retryCsrf, retryThrottled, revision);
+  } finally {
+    sessionRead?.release();
+  }
+}
+
+async function requestCore<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
   if (withCsrf) headers.set("X-CSRF-TOKEN", csrfToken ?? await csrf());
@@ -1039,8 +1060,18 @@ async function request<T>(path: string, init: RequestInit = {}, withCsrf = false
     return request<T>(path, init, withCsrf, retryCsrf, false, revision);
   }
 
-  const body = await response.json().catch(() => null) as T & ErrorBody | null;
+  let body: (T & ErrorBody) | null;
+  try {
+    body = await response.json() as T & ErrorBody;
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (response.ok) throw new ApiError(502, "The service returned an unreadable response.", undefined, "INVALID_RESPONSE");
+    body = null;
+  }
   if (!response.ok) {
+    if (response.status === 401 && isSessionScopedRead(path, init) && path !== "/api/auth/me") {
+      notifySessionInvalidated();
+    }
     if (response.status === 400 && withCsrf && retryCsrf && body?.error?.code === "CSRF_VALIDATION_FAILED") {
       csrfToken = null;
       await csrf(true);
@@ -1433,7 +1464,13 @@ export const api = {
   updateProfile: (input: ProfileInput) => request<AuthResponse>("/api/auth/profile", { method: "PATCH", body: JSON.stringify(input) }, true),
   completeOnboarding: (input: OnboardingInput) => request<AuthResponse>("/api/auth/onboarding/complete", { method: "POST", body: JSON.stringify(input) }, true),
   changePassword: (input: ChangePasswordInput) => request<{ success: boolean }>("/api/auth/password", { method: "POST", body: JSON.stringify(input) }, true),
-  revokeOtherSessions: async () => { const result = await request<{ success: boolean }>("/api/auth/sessions/revoke", { method: "POST" }, true); csrfToken = null; await csrf(true); return result; },
+  revokeOtherSessions: async () => {
+    const result = await request<{ success: boolean }>("/api/auth/sessions/revoke", { method: "POST" }, true);
+    csrfToken = null;
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(AUTH_SESSION_ROTATED_EVENT));
+    await csrf(true);
+    return result;
+  },
   listProjects: (workspaceId: string, status: "Active" | "Archived", signal?: AbortSignal) => request<Project[]>(`/api/workspaces/${workspaceId}/projects?status=${status}`, { signal }),
   // The server pages this list and clamps every request to its own page size,
   // so surfaces that render the complete list (the projects index tabs and
