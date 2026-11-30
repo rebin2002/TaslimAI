@@ -103,22 +103,27 @@ public sealed class DatabaseMigrationSessionPostgresTests
     {
         // The Linux production container receives SIGTERM from the deployer.
         if (!OperatingSystem.IsLinux()) return;
-        var schema = $"migration_signal_{Guid.NewGuid():N}";
-        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres"))
+        var databaseName = $"migration_signal_{Guid.NewGuid():N}";
+        var source = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres");
+        var settings = new NpgsqlConnectionStringBuilder(source)
         {
-            ApplicationName = schema,
-            SearchPath = schema,
+            ApplicationName = databaseName,
+            Database = databaseName,
         };
         var observerSettings = new NpgsqlConnectionStringBuilder(settings.ConnectionString)
         {
             Pooling = false,
             ApplicationName = "migration-signal-test-observer",
         };
-        await using var observer = new NpgsqlConnection(observerSettings.ConnectionString);
-        await observer.OpenAsync();
-        await QueryAsync(observer, $"CREATE SCHEMA {schema}");
+        // The real API uses the public EF history table. Give its child process
+        // a private database, independently of the other tests' history.
+        await using var admin = new NpgsqlConnection(source);
+        await admin.OpenAsync();
+        await QueryAsync(admin, $"CREATE DATABASE {databaseName}");
         try
         {
+            await using var observer = new NpgsqlConnection(observerSettings.ConnectionString);
+            await observer.OpenAsync();
             await QueryAsync(observer, """
                 CREATE TABLE "__EFMigrationsHistory" ("MigrationId" varchar(150) PRIMARY KEY, "ProductVersion" varchar(32) NOT NULL)
                 """);
@@ -148,7 +153,7 @@ public sealed class DatabaseMigrationSessionPostgresTests
                     SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1
                                    AND wait_event_type = 'Lock' AND query LIKE '%__EFMigrationsHistory%')
                     """, observer);
-                waiting.Parameters.Add(new NpgsqlParameter { Value = schema });
+                waiting.Parameters.Add(new NpgsqlParameter { Value = databaseName });
                 while (!(bool)(await waiting.ExecuteScalarAsync(deadline.Token))!)
                 {
                     Assert.False(process.HasExited, "The API exited before reaching the migration gate.");
@@ -182,7 +187,7 @@ public sealed class DatabaseMigrationSessionPostgresTests
         }
         finally
         {
-            await QueryAsync(observer, $"DROP SCHEMA {schema} CASCADE");
+            await QueryAsync(admin, $"DROP DATABASE {databaseName} WITH (FORCE)");
         }
     }
 
