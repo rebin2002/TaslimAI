@@ -230,7 +230,14 @@ jobs:
           Files__LocalRootPath: ${{ github.workspace }}/.e2e-files
         run: |
           mkdir -p .e2e-files
-          (cd apps/api && nohup dotnet ../../scripts/academic-e2e-host/bin/Debug/net8.0/Taslim.AcademicE2e.dll --urls http://127.0.0.1:5000 > /tmp/taslim-api.log 2>&1) &
+          # The production web proxy requires HTTPS. Trust this runner's disposable
+          # loopback certificate for the signed-in suite without changing TLS verification.
+          (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
+            -keyout "$RUNNER_TEMP/taslim-e2e.key" -out "$RUNNER_TEMP/taslim-e2e.crt")
+          export Kestrel__Certificates__Default__Path="$RUNNER_TEMP/taslim-e2e.crt"
+          export Kestrel__Certificates__Default__KeyPath="$RUNNER_TEMP/taslim-e2e.key"
+          (cd apps/api && nohup dotnet ../../scripts/academic-e2e-host/bin/Debug/net8.0/Taslim.AcademicE2e.dll --urls 'http://127.0.0.1:5000;https://127.0.0.1:5443' > /tmp/taslim-api.log 2>&1) &
           bash scripts/api-health-smoke.sh http://127.0.0.1:5000
       - name: Run browser tests
         env:
@@ -253,7 +260,21 @@ jobs:
           npm run test:e2e --workspace @taslim/web --
           e2e/private-route-cache-isolation.spec.ts
           e2e/private-route-final-response-cache.spec.ts
-          --grep-invert 'second session|synthetic signed-in session'
+          --grep-invert 'second session|synthetic signed-in session|protected pages keep their private policy'
+      - name: Check signed-in routes against production Next and the local HTTPS API
+        env:
+          E2E_API_URL: http://localhost:5000
+          NEXT_PUBLIC_API_URL: https://127.0.0.1:5443
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/taslim-e2e.crt
+          NEXT_PUBLIC_ACADEMIC_RESEARCH_ENABLED: "true"
+          E2E_TEST_PASSWORD: E2eStrongPassword!123
+          E2E_SERVER_MODE: production
+          CI: "true"
+        run: |
+          curl --fail --silent --show-error --cacert "$NODE_EXTRA_CA_CERTS" "$NEXT_PUBLIC_API_URL/health/live"
+          npm run test:e2e --workspace @taslim/web -- \
+            e2e/private-route-cache-isolation.spec.ts e2e/private-route-final-response-cache.spec.ts \
+            --grep 'second session|synthetic signed-in session|protected pages keep their private policy'
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
