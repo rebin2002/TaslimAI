@@ -199,6 +199,8 @@ public sealed class MovieProductionPersistenceFailureTests : IClassFixture<Movie
         var movieJobsBefore = await beforeDb.GenerationJobs.AsNoTracking().CountAsync(item =>
             item.WorkspaceId == auth.PersonalWorkspace.Id && item.JobType == GenerationJobTypes.MovieClipGenerate);
         var clipsBefore = await beforeDb.MovieClips.AsNoTracking().CountAsync(item => item.MovieProjectId == project.Project.Id);
+        var snapshotsBefore = await beforeDb.MovieCharacterContinuitySnapshots.AsNoTracking()
+            .CountAsync(item => item.MovieShotId == shot.Id);
         var usagesBefore = await beforeDb.UsageTransactions.AsNoTracking().CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
         var ledgerBefore = await beforeDb.CreditLedgerEntries.AsNoTracking().CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
         var usageAmountsBefore = await beforeDb.UsageTransactions.AsNoTracking()
@@ -236,6 +238,8 @@ public sealed class MovieProductionPersistenceFailureTests : IClassFixture<Movie
         Assert.Equal(movieJobsBefore, await afterDb.GenerationJobs.AsNoTracking().CountAsync(item =>
             item.WorkspaceId == auth.PersonalWorkspace.Id && item.JobType == GenerationJobTypes.MovieClipGenerate));
         Assert.Equal(clipsBefore, await afterDb.MovieClips.AsNoTracking().CountAsync(item => item.MovieProjectId == project.Project.Id));
+        Assert.Equal(snapshotsBefore, await afterDb.MovieCharacterContinuitySnapshots.AsNoTracking()
+            .CountAsync(item => item.MovieShotId == shot.Id));
         Assert.Equal(usagesBefore, await afterDb.UsageTransactions.AsNoTracking().CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         Assert.Equal(ledgerBefore, await afterDb.CreditLedgerEntries.AsNoTracking().CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         var usageAmountsAfter = await afterDb.UsageTransactions.AsNoTracking()

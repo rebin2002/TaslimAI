@@ -14,6 +14,25 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
+internal static class SyntheticMovieDurationCapability
+{
+    // Deliberate test-only model boundary: these provider-free accounting fixtures need to
+    // admit their 24-second movie shots, while retaining a finite declared capability.
+    public const int MaximumSupportedSeconds = 60;
+    public static bool Supports(int durationSeconds) => durationSeconds is > 0 and <= MaximumSupportedSeconds;
+}
+
+public sealed class SyntheticMovieDurationCapabilityTests
+{
+    [Theory]
+    [InlineData(24, true)]
+    [InlineData(60, true)]
+    [InlineData(61, false)]
+    public void Synthetic_accounting_model_has_an_explicit_test_only_duration_boundary(
+        int durationSeconds, bool supported) =>
+        Assert.Equal(supported, SyntheticMovieDurationCapability.Supports(durationSeconds));
+}
+
 // End-to-end, provider-free regression for failed measured-duration publication.
 // Real FFmpeg-created media is returned by a deterministic adapter; the real worker,
 // private-file publisher, SQLite store, and usage ledger execute normally.
@@ -100,6 +119,15 @@ public sealed class MissingMeasuredDurationMovieProvider : IMovieVideoProvider
         && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
         && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
         && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
@@ -214,6 +242,15 @@ public sealed class MovieProviderUnavailableAfterSubmit : IMovieVideoProvider
         && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
         && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
 
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
+
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
         Task.FromResult(new MovieVideoSubmission("provider-unavailable-after-submit"));
@@ -264,6 +301,15 @@ public sealed class MovieFailureCostProvider(string currency, decimal? actual, d
         && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
         && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
         && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
         Task.FromResult(new MovieVideoSubmission("failure-cost-synthetic"));
@@ -485,6 +531,15 @@ public sealed class MeasuredDurationMovieProvider : IMovieVideoProvider
         && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
         && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
         && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
