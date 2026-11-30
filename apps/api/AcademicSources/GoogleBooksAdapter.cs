@@ -59,14 +59,21 @@ public sealed class GoogleBooksAdapter(HttpClient httpClient, IOptions<AcademicS
         var results = new List<AcademicSourceRecord>();
         for (var page = 0; page < pages && results.Count < target; page++)
         {
-            var items = await FetchItemsAsync(query.SearchTerm, page * perPage, Math.Min(perPage, target - results.Count), query, cancellationToken);
-            foreach (var item in items)
+            try
             {
-                var record = MapItem(item);
-                if (record is not null) results.Add(record);
-                if (results.Count >= target) break;
+                var items = await FetchItemsAsync(query.SearchTerm, page * perPage, Math.Min(perPage, target - results.Count), query, cancellationToken);
+                foreach (var item in items)
+                {
+                    var record = MapItem(item);
+                    if (record is not null) results.Add(record);
+                    if (results.Count >= target) break;
+                }
+                if (items.Length < perPage) break;
             }
-            if (items.Length < perPage) break;
+            catch (Exception ex) when (results.Count > 0 && ex is AcademicSourceException or OperationCanceledException)
+            {
+                throw new AcademicPartialSearchException(results, ex);
+            }
         }
         return results;
     }
@@ -88,7 +95,7 @@ public sealed class GoogleBooksAdapter(HttpClient httpClient, IOptions<AcademicS
         // configured server-side and never derived from request input.
         pairs.Add(new("key", options.GoogleBooksApiKey!.Trim()));
         var endpoint = AcademicEndpoint.Create(options.GoogleBooksBaseUrl, "books/v1/volumes", pairs);
-        var response = await gateway.GetJsonAsync(endpoint, cancellationToken);
+        var response = await gateway.GetJsonAsync(endpoint, cancellationToken, allowance: filters?.Allowance);
         if (!response.Root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
         {
             // "totalItems": 0 legitimately carries no items array.
