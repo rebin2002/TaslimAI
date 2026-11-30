@@ -10,6 +10,8 @@ public static class RateLimiting
 {
     public const string Authentication = "authentication";
     public const string Registration = "registration";
+    public const string Health = "health";
+    public const string HealthLiveness = "health-live";
     public const string Chat = "chat-generation";
     public const string Generation = "generation-creation";
     public const string Upload = "uploads";
@@ -40,6 +42,8 @@ public static class RateLimiting
             {
                 Authentication => 4,
                 Registration => 2,
+                Health => 4,
+                HealthLiveness => 4,
                 Chat => 2,
                 Generation => 4,
                 Upload => 2,
@@ -74,27 +78,56 @@ public static class RateLimiting
         options.AddPolicy(Registration, httpContext =>
         {
             // Registration provisions a workspace and billing ledger per
-            // account, so it must not ride the login-tuned 60/minute window:
-            // remote callers fail closed at a dedicated, far stricter budget.
-            // Same-host traffic (local tooling, container health checks, the
-            // CI browser suite that registers an account per test) can never
-            // arrive over the network; it keeps its own generous but still
-            // finite budget instead of an unbounded exemption. A missing peer
-            // address only exists on transports with no network at all
-            // (in-memory TestServer, unix sockets), never on a network
-            // listener, so it shares the same-host budget too.
+            // account, so it must not ride the login-tuned 60/minute window.
+            // A loopback peer keeps a separate, generous but finite allowance
+            // for same-host tooling; it is not an exemption. The actual peer
+            // behind a deployed proxy remains a topology dependency and must be
+            // verified independently of local tests.
             var peerAddress = httpContext.Connection.RemoteIpAddress;
-            var sameHost = peerAddress is null || IPAddress.IsLoopback(peerAddress);
+            var sameHost = peerAddress is not null && IPAddress.IsLoopback(peerAddress);
+            var partitionKey = peerAddress is null
+                ? "registration:unknown-client"
+                : Partition("registration", httpContext);
+
             return RateLimitPartition.GetFixedWindowLimiter(
-                Partition("registration", httpContext),
+                partitionKey,
                 _ => new FixedWindowRateLimiterOptions
                 {
+                    // A missing transport peer must never receive the loopback
+                    // allowance; it fails closed under the strict remote budget.
                     PermitLimit = sameHost ? 600 : 10,
                     Window = TimeSpan.FromMinutes(15),
                     QueueLimit = 0,
                     AutoReplenishment = true,
                 });
         });
+
+        // Keep cheap process checks independent from readiness work on database and storage.
+        // Anonymous requests behind the same ingress peer can share a partition. Four
+        // concurrent readiness checks allow the three overlapping requests observed at
+        // the production edge plus one spare. Excess requests never wait in a queue.
+        options.AddPolicy(HealthLiveness, httpContext => RateLimitPartition.GetTokenBucketLimiter(
+            Partition("health-live", httpContext),
+            _ => new TokenBucketRateLimiterOptions
+            {
+                TokenLimit = 60,
+                TokensPerPeriod = 60,
+                ReplenishmentPeriod = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true,
+            }));
+
+        // A short readiness burst may spend up to 60 tokens; replenishment is 30 per minute.
+        options.AddPolicy(Health, httpContext => RateLimitPartition.GetTokenBucketLimiter(
+            Partition("health", httpContext),
+            _ => new TokenBucketRateLimiterOptions
+            {
+                TokenLimit = 60,
+                TokensPerPeriod = 30,
+                ReplenishmentPeriod = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true,
+            }));
 
         options.AddPolicy(Chat, httpContext => RateLimitPartition.GetTokenBucketLimiter(
             Partition("chat", httpContext),

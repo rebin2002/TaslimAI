@@ -388,6 +388,31 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
     }
 
     [Fact]
+    public async Task Generic_retry_cannot_claim_a_marked_failed_production_job_without_its_own_links()
+    {
+        using var client = factory.CreateClient();
+        var (userId, workspaceId) = await Register(client);
+        var movie = await SeedApprovedMovie(workspaceId, userId);
+        using var scope = factory.Services.CreateScope();
+        var jobs = scope.ServiceProvider.GetRequiredService<IGenerationJobService>();
+        var source = await jobs.CreatePendingMovieProductionAsync(userId, CreateRequest(workspaceId, movie, movie.FirstClipId),
+            $"marked-production-{Guid.NewGuid():N}");
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        await db.GenerationJobs.Where(item => item.Id == source.Id)
+            .ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, GenerationJobStatus.Failed));
+        await db.MovieClips.Where(item => item.Id == movie.FirstClipId)
+            .ExecuteUpdateAsync(update => update.SetProperty(item => item.GenerationJobId, source.Id)
+                .SetProperty(item => item.Status, MovieClipStatuses.Failed));
+        var usageBefore = await db.UsageTransactions.CountAsync(item => item.WorkspaceId == workspaceId);
+        var error = await Assert.ThrowsAsync<GenerationJobValidationException>(() =>
+            jobs.RetryAsync(userId, source.Id, idempotencyKey: $"generic-retry-{Guid.NewGuid():N}"));
+        Assert.Equal("MOVIE_JOB_TARGET_INVALID", error.Code);
+        Assert.Equal(1, await db.GenerationJobs.CountAsync(item => item.WorkspaceId == workspaceId));
+        Assert.Equal(source.Id, (await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == movie.FirstClipId)).GenerationJobId);
+        Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync(item => item.WorkspaceId == workspaceId));
+    }
+
+    [Fact]
     public async Task Same_key_replay_reuses_canonical_pending_job_and_publish_requires_all_durable_links()
     {
         using var client = factory.CreateClient();
