@@ -1350,35 +1350,76 @@ for (const studio of studios) {
       await readCapturedBodiesSince(accountBRequestStart);
       await assertNoAccountA("tab A", pageA, "Account B Studio load");
 
-      const historyNavigationAudit: Array<{ tab: string; step: string; before: string; after: string; completed: boolean; error?: string }> = [];
-      const revisitHistory = async (tab: string, page: Page, step: "back" | "forward" | "reload", navigate: () => Promise<unknown>) => {
+      const expectedRoute = (path: string) => new URL(path, webUrl).toString();
+      const expectedTabBLogoutRoute = expectedRoute(`/login?next=${encodeURIComponent(pathA)}`);
+      const expectedTabBSourceRoute = expectedRoute(studio.sourcePath);
+      const expectedTabARoute = expectedRoute(pathB);
+      const expectedTabAProjectRoute = expectedRoute("/projects");
+      const historyNavigationAudit: Array<{ tab: string; step: "back" | "forward"; before: string; expectedAfter: string; after: string; moved: boolean; completed: boolean; error?: string }> = [];
+      const reloadAudit: Array<{ tab: string; expectedUrl: string; before: string; after: string; completed: boolean; error?: string }> = [];
+      const revisitHistory = async (tab: string, page: Page, step: "back" | "forward", expectedAfter: string, navigate: () => Promise<unknown>) => {
+        await assertNoAccountA(tab, page, `${step} before`);
         const before = page.url();
         const rowStart = monitor.rows.length;
         let error: string | undefined;
         try {
+          if (before === expectedAfter) throw new Error(`${studio.name} ${tab} ${step} must move from ${before} to the distinct expected history entry ${expectedAfter}`);
           await navigate();
+          await page.waitForURL(expectedAfter, { timeout: 8_000 });
         } catch (caught) {
           error = caught instanceof Error ? caught.message : String(caught);
         }
         await page.waitForTimeout(150);
         await readCapturedBodiesSince(rowStart);
         const after = page.url();
-        const completed = !error && (step === "reload" || before !== after);
-        historyNavigationAudit.push({ tab, step, before, after, completed, error });
-        expect.soft(completed, `${studio.name} ${tab} ${step} history navigation must complete`).toBe(true);
-        await assertNoAccountA(tab, page, step);
+        const moved = before !== after;
+        const completed = !error && moved && after === expectedAfter;
+        historyNavigationAudit.push({ tab, step, before, expectedAfter, after, moved, completed, error });
+        expect.soft(completed, `${studio.name} ${tab} ${step} must move browser history to ${expectedAfter}`).toBe(true);
+        if (tab === "tab A" && step === "forward" && completed) {
+          await expect.poll(async () => (await markerText(page)).includes(bMarker), { timeout: 15_000 }).toBe(true);
+        }
+        await assertNoAccountA(tab, page, `${step} after`);
       };
 
-      await revisitHistory("tab B", pageB, "back", () => pageB.goBack({ waitUntil: "commit", timeout: 8_000 }));
-      await revisitHistory("tab B", pageB, "forward", () => pageB.goForward({ waitUntil: "commit", timeout: 8_000 }));
-      await revisitHistory("tab B", pageB, "reload", () => pageB.reload({ waitUntil: "commit", timeout: 8_000 }));
+      const revisitReload = async (tab: string, page: Page, expectedUrl: string, navigate: () => Promise<unknown>) => {
+        await assertNoAccountA(tab, page, "reload before");
+        const before = page.url();
+        const rowStart = monitor.rows.length;
+        let error: string | undefined;
+        try {
+          if (before !== expectedUrl) throw new Error(`${studio.name} ${tab} reload must start at ${expectedUrl}, not ${before}`);
+          await navigate();
+          await page.waitForURL(expectedUrl, { timeout: 8_000 });
+        } catch (caught) {
+          error = caught instanceof Error ? caught.message : String(caught);
+        }
+        await page.waitForTimeout(150);
+        await readCapturedBodiesSince(rowStart);
+        const after = page.url();
+        const completed = !error && before === expectedUrl && after === expectedUrl;
+        reloadAudit.push({ tab, expectedUrl, before, after, completed, error });
+        expect.soft(completed, `${studio.name} ${tab} reload must separately retain ${expectedUrl}; it cannot substitute for back/forward movement`).toBe(true);
+        if (tab === "tab A" && completed) {
+          await expect.poll(async () => (await markerText(page)).includes(bMarker), { timeout: 15_000 }).toBe(true);
+        }
+        await assertNoAccountA(tab, page, "reload after");
+      };
+
+      await expect(pageB).toHaveURL(expectedTabBLogoutRoute);
+      await revisitHistory("tab B", pageB, "back", expectedTabBSourceRoute, () => pageB.goBack({ waitUntil: "commit", timeout: 8_000 }));
+      await revisitHistory("tab B", pageB, "forward", expectedTabBLogoutRoute, () => pageB.goForward({ waitUntil: "commit", timeout: 8_000 }));
+      await revisitReload("tab B", pageB, expectedTabBLogoutRoute, () => pageB.reload({ waitUntil: "commit", timeout: 8_000 }));
+      // This is a separate positive Account B route check; it does not satisfy either history assertion above.
       await pageB.goto(pathB);
       await expect.poll(async () => (await markerText(pageB)).includes(bMarker), { timeout: 15_000 }).toBe(true);
+      await expect(pageB).toHaveURL(expectedTabARoute);
       await assertNoAccountA("tab B", pageB, "Account B Studio load");
 
-      await revisitHistory("tab A", pageA, "back", () => pageA.goBack({ waitUntil: "commit", timeout: 8_000 }));
-      await revisitHistory("tab A", pageA, "forward", () => pageA.goForward({ waitUntil: "commit", timeout: 8_000 }));
-      await revisitHistory("tab A", pageA, "reload", () => pageA.reload({ waitUntil: "commit", timeout: 8_000 }));
+      await expect(pageA).toHaveURL(expectedTabARoute);
+      await revisitHistory("tab A", pageA, "back", expectedTabAProjectRoute, () => pageA.goBack({ waitUntil: "commit", timeout: 8_000 }));
+      await revisitHistory("tab A", pageA, "forward", expectedTabARoute, () => pageA.goForward({ waitUntil: "commit", timeout: 8_000 }));
+      await revisitReload("tab A", pageA, expectedTabARoute, () => pageA.reload({ waitUntil: "commit", timeout: 8_000 }));
 
       await pageA.waitForTimeout(300);
       await pageB.waitForTimeout(300);
@@ -1467,6 +1508,7 @@ for (const studio of studios) {
         accountBMarkerVisible: { tabA: (await markerText(pageA)).includes(bMarker), tabB: (await markerText(pageB)).includes(bMarker) },
         historyLeakAudit,
         historyNavigationAudit,
+        reloadAudit,
         aProtectedGetAttemptsAfterLogout: aProtectedGetAttempts.map(row => ({ path: row.path, status: row.status, responseSource: row.responseSource, accountAtRequest: row.accountAtRequest, failure: row.failure })),
         correctlyDeniedAProtectedGetResponses: deniedAProtectedGets.length,
         aProtectedGetResponsesCrossingLogout: aProtectedGetResponses.map(row => ({ path: row.path, requestUrl: row.url, responseUrl: row.responseUrl, status: row.status, responseSource: row.responseSource, captureOutcome: responseCaptureOutcome(row), accountAtRequest: row.accountAtRequest, responseTime: row.responseTime, settledAt: row.settledAt })),
@@ -1500,7 +1542,8 @@ for (const studio of studios) {
       expect.soft(unresolvedAProtectedGetResponses.map(row => ({ path: row.path, url: row.url, failure: row.failure })), "Every Account A protected GET response crossing logout must have an observable status").toEqual([]);
       expect.soft(nonDeniedAProtectedGets.map(row => ({ path: row.path, status: row.status })), "Any post-logout Account A protected GET reaching the API must be denied with 401/403").toEqual([]);
       expect.soft(unresolvedAProtectedGets.map(row => row.path), "Every observed Account A protected GET attempt must have an observable response").toEqual([]);
-      expect.soft(historyNavigationAudit.every(row => row.completed), "Back, forward, and reload must complete in both tabs after Account B login").toBe(true);
+      expect.soft(historyNavigationAudit.length === 4 && historyNavigationAudit.every(row => row.completed && row.moved && row.after === row.expectedAfter), "Every back/forward action in both tabs must move to its explicit intended route").toBe(true);
+      expect.soft(reloadAudit.length === 2 && reloadAudit.every(row => row.completed && row.after === row.expectedUrl), "Reloads are checked separately and cannot substitute for history movement").toBe(true);
       expect.soft(aProtectedGetAttempts.map(row => ({ path: row.path, status: row.status })), "Strict contract: zero Account A protected GET attempts after observed logout, separate from correct 401/403 denial").toEqual([]);
       expect.soft(aFlightPrefetches.map(row => ({ path: row.path, status: row.status })), "Strict contract: zero Account A Flight/Link prefetches after observed logout/account switch").toEqual([]);
       expect.soft(aFlightPrefetchResponses.map(row => ({ path: row.path, responseUrl: row.responseUrl, status: row.status })), "Strict contract: no Account A Flight/Link prefetch response may be delivered after logout, including one started earlier").toEqual([]);
