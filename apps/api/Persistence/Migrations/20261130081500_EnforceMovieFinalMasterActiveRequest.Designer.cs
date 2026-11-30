@@ -12,8 +12,8 @@ using Taslim.Api.Persistence;
 namespace Taslim.Api.Persistence.Migrations
 {
     [DbContext(typeof(TaslimDbContext))]
-    [Migration("20261130070000_RecordChatRegenerationTarget")]
-    partial class RecordChatRegenerationTarget
+    [Migration("20261130081500_EnforceMovieFinalMasterActiveRequest")]
+    partial class EnforceMovieFinalMasterActiveRequest
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -2381,9 +2381,6 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Property<string>("ProviderKey")
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
-
-                    b.Property<Guid?>("RegenerationTargetMessageId")
-                        .HasColumnType("uuid");
 
                     b.Property<string>("RequestId")
                         .HasMaxLength(80)
@@ -6149,6 +6146,7 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid?>("SupersededByMasterId")
+                        .IsConcurrencyToken()
                         .HasColumnType("uuid");
 
                     b.Property<Guid?>("SupersedesMasterId")
@@ -6185,6 +6183,11 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("SupersedesMasterId");
 
                     b.HasIndex("MovieShotId", "RequestedAt");
+
+                    b.HasIndex("SourceTakeId", "TargetProfile")
+                        .IsUnique()
+                        .HasDatabaseName("UX_MovieFinalMasters_ActiveTakeProfile")
+                        .HasFilter("\"SupersededByMasterId\" IS NULL");
 
                     b.HasIndex("SourceTakeId", "TargetProfile", "SupersededByMasterId");
 

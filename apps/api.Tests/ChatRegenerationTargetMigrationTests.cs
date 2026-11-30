@@ -13,8 +13,8 @@ public sealed class ChatRegenerationTargetMigrationTests
     [DisposablePostgresFact]
     public async Task Upgrading_keeps_ambiguous_regenerations_unbound_and_only_new_requests_store_targets()
     {
-        const string previous = "20261127200658_RecordProviderFinalizationOutcome";
-        const string candidate = "20261130070000_RecordChatRegenerationTarget";
+        const string previous = "20261130081500_EnforceMovieFinalMasterActiveRequest";
+        const string candidate = "20261130092500_RecordChatRegenerationTarget";
         var connection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!);
         var schema = $"chat_regeneration_{Guid.NewGuid():N}";
         await using var admin = new NpgsqlConnection(connection.ConnectionString);
@@ -30,6 +30,9 @@ public sealed class ChatRegenerationTargetMigrationTests
             await using var db = new TaslimDbContext(options);
             var migrator = db.Database.GetService<IMigrator>();
             await migrator.MigrateAsync(previous);
+            var baseline = await db.Database.GetAppliedMigrationsAsync();
+            Assert.Contains(previous, baseline);
+            Assert.DoesNotContain(candidate, baseline);
             var now = DateTime.UtcNow;
             var conversation = new Conversation
             {
@@ -67,6 +70,9 @@ public sealed class ChatRegenerationTargetMigrationTests
 
             // A schema downgrade keeps message history, but discards bindings created after upgrade.
             await migrator.MigrateAsync(previous);
+            var downgraded = await db.Database.GetAppliedMigrationsAsync();
+            Assert.Contains(previous, downgraded);
+            Assert.DoesNotContain(candidate, downgraded);
             await migrator.MigrateAsync(candidate);
             var afterDowngrade = await db.ChatMessages.AsNoTracking().OrderBy(message => message.Sequence).ToArrayAsync();
             Assert.Equal(ids.Append(next.Id), afterDowngrade.Select(message => message.Id));

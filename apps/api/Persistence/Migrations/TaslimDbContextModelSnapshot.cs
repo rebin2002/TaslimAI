@@ -6146,6 +6146,7 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid?>("SupersededByMasterId")
+                        .IsConcurrencyToken()
                         .HasColumnType("uuid");
 
                     b.Property<Guid?>("SupersedesMasterId")
@@ -6182,6 +6183,11 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("SupersedesMasterId");
 
                     b.HasIndex("MovieShotId", "RequestedAt");
+
+                    b.HasIndex("SourceTakeId", "TargetProfile")
+                        .IsUnique()
+                        .HasDatabaseName("UX_MovieFinalMasters_ActiveTakeProfile")
+                        .HasFilter("\"SupersededByMasterId\" IS NULL");
 
                     b.HasIndex("SourceTakeId", "TargetProfile", "SupersededByMasterId");
 
