@@ -160,6 +160,7 @@ public sealed class AcademicEvidenceProjector(ILiteratureAppraiser appraiser, IA
 
     private static IReadOnlyList<RetractionNotice>? RetractionNoticesFor(AcademicSourceRecord source, DateTimeOffset atUtc)
     {
+        if (source.RegistryNotices.Count > 0) return source.RegistryNotices;
         if (!source.IsRetracted) return null;
         return
         [

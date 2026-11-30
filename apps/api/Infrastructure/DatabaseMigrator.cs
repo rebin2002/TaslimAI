@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Npgsql;
 using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Infrastructure;
@@ -24,38 +26,60 @@ public static class DatabaseMigrator
         timeoutSource.CancelAfter(migrationTimeout);
         var migrationCancellation = timeoutSource.Token;
 
+        // Npgsql defers pooled session reset until the next checkout. A startup session must
+        // release its advisory lock even if cancellation prevents an explicit unlock.
+        var migrationSettings = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString())
+        {
+            Pooling = false,
+            Multiplexing = false,
+        };
+        var applicationOptions = (DbContextOptions<TaslimDbContext>)db.GetService<IDbContextOptions>();
+        var migrationOptions = new DbContextOptionsBuilder<TaslimDbContext>(applicationOptions)
+            .UseNpgsql(migrationSettings.ConnectionString).Options;
+        await using var migrationDb = new TaslimDbContext(migrationOptions);
+
         // Apply the same finite bound to EF migration commands and the raw
         // advisory-lock commands. A blocked lock must not hold a Railway
         // rollout open until the platform's deployment timeout.
-        db.Database.SetCommandTimeout(commandTimeoutSeconds);
+        migrationDb.Database.SetCommandTimeout(commandTimeoutSeconds);
 
         try
         {
-            await db.Database.OpenConnectionAsync(migrationCancellation);
+            await migrationDb.Database.OpenConnectionAsync(migrationCancellation);
+            var lockAcquired = false;
             try
             {
-                await using (var lockCommand = db.Database.GetDbConnection().CreateCommand())
+                await using (var lockCommand = migrationDb.Database.GetDbConnection().CreateCommand())
                 {
                     lockCommand.CommandTimeout = commandTimeoutSeconds;
                     lockCommand.CommandText = "SELECT pg_advisory_lock(hashtextextended('taslim_ef_migrations', 0));";
                     await lockCommand.ExecuteScalarAsync(migrationCancellation);
+                    lockAcquired = true;
                 }
 
                 logger.LogInformation("Applying pending Taslim database migrations. TimeoutSeconds={TimeoutSeconds}", commandTimeoutSeconds);
-                await db.Database.MigrateAsync(migrationCancellation);
-
-                await using (var unlockCommand = db.Database.GetDbConnection().CreateCommand())
-                {
-                    unlockCommand.CommandTimeout = commandTimeoutSeconds;
-                    unlockCommand.CommandText = "SELECT pg_advisory_unlock(hashtextextended('taslim_ef_migrations', 0));";
-                    await unlockCommand.ExecuteScalarAsync(migrationCancellation);
-                }
+                await migrationDb.Database.MigrateAsync(migrationCancellation);
             }
             finally
             {
-                // Closing the connection also releases PostgreSQL's session
-                // advisory lock if migration or shutdown cancellation occurs.
-                await db.Database.CloseConnectionAsync();
+                // Cancellation of the migration must not cancel cleanup. The dedicated session
+                // closes physically even if the server never acknowledges acquisition or release.
+                if (lockAcquired)
+                {
+                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    try
+                    {
+                        await using var unlock = migrationDb.Database.GetDbConnection().CreateCommand();
+                        unlock.CommandTimeout = 3;
+                        unlock.CommandText = "SELECT pg_advisory_unlock(hashtextextended('taslim_ef_migrations', 0));";
+                        await unlock.ExecuteScalarAsync(cleanup.Token);
+                    }
+                    catch (Exception exception) when (exception is NpgsqlException or OperationCanceledException or InvalidOperationException or TimeoutException)
+                    {
+                        logger.LogWarning(exception, "Could not confirm migration lock release. Closing the dedicated PostgreSQL session.");
+                    }
+                }
+                await migrationDb.Database.CloseConnectionAsync();
             }
         }
         catch (OperationCanceledException exception) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)

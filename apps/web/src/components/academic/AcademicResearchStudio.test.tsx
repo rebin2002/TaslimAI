@@ -131,31 +131,29 @@ describe("AcademicResearchStudio tabs", () => {
     for (const tab of ["Plan", "Sources", "Evidence", "Chapters"]) expect(rendered).toContain(`>${tab}<`);
   });
 
-  it("opens on the Plan section with the staged workflow visible", () => {
+  it("opens on the Plan section with the workspace project controls", () => {
     expect(rendered).toContain('aria-selected="true"');
-    expect(text).toContain("Research plan");
-    expect(text).toContain("Scholarly discovery");
-    expect(text).toContain("Verification and delivery");
+    expect(text).toContain("Saved academic research");
+    expect(text).toContain("Save and prepare plan");
   });
 
   it("wires every tab to its own panel", () => {
-    expect(toText(renderTab({ tab: "sources" }))).toContain("Record what you have verified");
+    expect(toText(renderTab({ tab: "sources" }))).toContain("Find records, then verify them");
     expect(toText(renderTab({ tab: "evidence" }))).toContain("Add sources first");
     expect(toText(renderTab({ tab: "chapters" }))).toContain("Word allocation");
   });
 });
 
 describe("AcademicResearchStudio honesty", () => {
-  it("labels later-phase capabilities instead of offering controls for them", () => {
-    expect(text).toContain("Coming in a later step");
-    expect(text).toContain("Starting an academic run is not available yet");
+  it("shows the workspace project workflow alongside the manual evidence and chapter planning tools", () => {
+    expect(text).toContain("Saved academic research");
     const evidenceState: Partial<AcademicWorkspaceState> = {
       tab: "evidence",
       sources: [verifiedSource()],
       brief: { ...createDefaultBrief("masters"), reviewQuestions: ["Which rule applies?"] },
     };
-    expect(toText(renderTab(evidenceState))).toContain("Manual extraction is available; automated extraction is not");
-    expect(toText(renderTab({ tab: "chapters" }))).toContain("Planning only — no text is generated");
+    expect(toText(renderTab(evidenceState))).toContain("Personal evidence notes");
+    expect(toText(renderTab({ tab: "chapters" }))).toContain("Chapter outline and word plan");
   });
 
   it("renders no control that would start a job, generate text or export a document", () => {
@@ -166,6 +164,8 @@ describe("AcademicResearchStudio honesty", () => {
       "Chapters",
       "Save draft",
       "Start over",
+      "Load saved plan",
+      "Save and prepare plan",
       "Use common practice for this discipline",
       "Add another question",
       "Remove",
@@ -173,6 +173,9 @@ describe("AcademicResearchStudio honesty", () => {
       "Optional",
       "Add to library",
       "Clear form",
+      // #1267 slice 1: standalone search and the persisted Plan checkpoint are
+      // explicit controls; the Plan action stops at its human-approval gate.
+      "Search",
     ]);
     for (const tab of ["plan", "sources", "evidence", "chapters"] as const) {
       const html = renderTab({ tab });
@@ -198,8 +201,8 @@ describe("AcademicResearchStudio honesty", () => {
     expect(text).not.toMatch(/\b(tab|page|field|sources|plan|evidence|chapters|mode|status|action|error|warning|stage|capability)\.[a-zA-Z]/);
   });
 
-  it("says plainly that the plan is reviewed before anything runs", () => {
-    expect(text).toContain("Nothing runs yet");
+  it("says plainly that the saved plan is reviewed before source discovery begins", () => {
+    expect(text).toContain("approve your plan to search for books and journal articles");
   });
 });
 
@@ -238,6 +241,7 @@ describe("AcademicResearchStudio with a filled brief", () => {
     expect(chaptersHtml).toContain('value="Original Contribution to Knowledge"');
     expect(chaptersHtml).toContain('value="Theoretical Framework"');
     expect(chaptersHtml).toContain("Chapter plan — Doctoral");
+    expect(chaptersHtml).toMatch(/<input\b(?=[^>]*\bid="[^"]+-title")(?=[^>]*\bmaxlength="200")[^>]*>/i);
   });
 
   it("lists the verified source with its own identifier on the Sources tab", () => {
