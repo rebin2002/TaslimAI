@@ -63,6 +63,25 @@ write_private_block() {
     printf '\r\n'
 }
 
+write_policy_block() {
+    local response_status="$1"
+    local cache_control="$2"
+    local robots_tag="$3"
+    printf 'HTTP/1.1 %s Smoke response\r\n' "$response_status"
+    printf 'content-type: text/html; charset=utf-8\r\n'
+    printf 'x-content-type-options: nosniff\r\n'
+    printf 'x-frame-options: DENY\r\n'
+    if [[ "$cache_control" != '__absent__' ]]; then
+        printf 'cache-control: %s\r\n' "$cache_control"
+    fi
+    if [[ -n "$robots_tag" ]]; then printf 'x-robots-tag: %s\r\n' "$robots_tag"; fi
+    printf '\r\n'
+}
+
+write_mixed_case_private_block() {
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: Private, No-Cache, No-Store, Must-Revalidate, Max-Age=0\r\nX-Robots-Tag: NOINDEX, NOFOLLOW, NOARCHIVE, NOSNIPPET\r\n\r\n'
+}
+
 write_public_login() {
     local policy="${1:-private, no-cache, no-store, max-age=0, must-revalidate}"
     printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: %s\r\n\r\n' "$policy"
@@ -81,8 +100,23 @@ write_public_asset() {
 # Existing root-chain cases retain coverage for terminal-block parsing.
 if [[ "$path" == '/' ]]; then
     case "$mode" in
-        happy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-not-cacheable|public-asset-private)
+        happy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-not-cacheable|public-asset-private|probe-no-private|probe-no-nostore|probe-cc-absent|probe-smaxage|probe-public|probe-positive-maxage|probe-unparseable-maxage|probe-robots-missing|probe-404|probe-unreachable|probe-compliant-mixedcase)
             write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers"
+            ;;
+        compatible-smaxage)
+            write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=0, s-maxage=60' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+            ;;
+        compatible-public)
+            write_policy_block '200 OK' 'private, public, no-cache, no-store, must-revalidate, max-age=0' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+            ;;
+        compatible-positive-maxage)
+            write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=60' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+            ;;
+        compatible-unparseable-maxage)
+            write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=abc' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+            ;;
+        compatible-noindex-missing)
+            write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=0' 'nofollow, noarchive, nosnippet' > "$headers"
             ;;
         pre-fence)
             printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: public, max-age=31536000, s-maxage=31536000\r\n\r\n' > "$headers"
@@ -128,15 +162,62 @@ case "$path" in
         write_private_block '307 Temporary Redirect' 'text/html; charset=utf-8' '/login?next=%2Fchat%2F550e8400-e29b-41d4-a716-446655440000' > "$headers"
         ;;
     /projects|/account/billing)
-        if [[ "$mode" == 'bad-authenticated-status' ]]; then
-            status='307'
-            write_private_block '307 Temporary Redirect' 'text/html; charset=utf-8' "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$path")" > "$headers"
-        else
-            status='200'
-            cache_mode='private'
-            [[ "$mode" == 'missing-private-policy' ]] && cache_mode='missing'
-            write_private_block '200 OK' 'text/html; charset=utf-8' '' "$cache_mode" > "$headers"
-        fi
+        case "$mode" in
+            bad-authenticated-status)
+                status='307'
+                write_private_block '307 Temporary Redirect' 'text/html; charset=utf-8' "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$path")" > "$headers"
+                ;;
+            probe-unreachable)
+                status='000'
+                : > "$headers"
+                ;;
+            probe-404)
+                status='404'
+                write_private_block '404 Not Found' 'text/html; charset=utf-8' > "$headers"
+                ;;
+            probe-compliant-mixedcase)
+                status='200'
+                write_mixed_case_private_block > "$headers"
+                ;;
+            probe-no-private)
+                status='200'
+                write_policy_block '200 OK' 'no-cache, no-store, must-revalidate, max-age=0' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-no-nostore)
+                status='200'
+                write_policy_block '200 OK' 'private, no-cache, must-revalidate, max-age=0' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-cc-absent)
+                status='200'
+                write_policy_block '200 OK' '__absent__' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-smaxage)
+                status='200'
+                write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=0, s-maxage=60' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-public)
+                status='200'
+                write_policy_block '200 OK' 'private, public, no-cache, no-store, must-revalidate, max-age=0' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-positive-maxage)
+                status='200'
+                write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=0, max-age=60' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-unparseable-maxage)
+                status='200'
+                write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=0, max-age=abc' 'noindex, nofollow, noarchive, nosnippet' > "$headers"
+                ;;
+            probe-robots-missing)
+                status='200'
+                write_policy_block '200 OK' 'private, no-cache, no-store, must-revalidate, max-age=0' '' > "$headers"
+                ;;
+            *)
+                status='200'
+                cache_mode='private'
+                [[ "$mode" == 'missing-private-policy' ]] && cache_mode='missing'
+                write_private_block '200 OK' 'text/html; charset=utf-8' '' "$cache_mode" > "$headers"
+                ;;
+        esac
         ;;
     /__web_container_smoke_private_cache_not_found__)
         if [[ "$mode" == 'bad-unknown-status' ]]; then status='200'; else status='404'; fi
@@ -234,12 +315,13 @@ assert_log_contains 'docker rm --force web-container-smoke-test'
 expect_rejected() {
     local mode="$1"
     local expected_reason="$2"
+    local fence_mode="${3:-private-SSR-fence-required}"
     local mode_log="$tmp_dir/$mode.log"
     local mode_out="$tmp_dir/$mode.output"
     if PATH="$bin_dir:$PATH" \
         SMOKE_COMMAND_LOG="$mode_log" \
         SMOKE_MODE="$mode" \
-        WEB_SMOKE_FENCE_MODE=private-SSR-fence-required \
+        WEB_SMOKE_FENCE_MODE="$fence_mode" \
         WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
         CONTAINER_NAME="web-container-smoke-$mode" \
         bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 1 >"$mode_out" 2>&1; then
@@ -268,6 +350,26 @@ expect_rejected 'redirect-stale-status' \
     'Timed out waiting for the web container root document on port 3000.'
 expect_rejected 'missing-private-policy' \
     'authenticated-private-200 (/projects): Cache-Control is missing required directive(s)'
+expect_rejected 'probe-no-private' \
+    'authenticated-private-200 (/projects): Cache-Control is missing required directive(s): private'
+expect_rejected 'probe-no-nostore' \
+    'authenticated-private-200 (/projects): Cache-Control is missing required directive(s): no-store'
+expect_rejected 'probe-cc-absent' \
+    'authenticated-private-200 (/projects): Cache-Control is missing required directive(s)'
+expect_rejected 'probe-smaxage' \
+    'authenticated-private-200 (/projects): shared-cacheable Cache-Control directive is present: s-maxage=60'
+expect_rejected 'probe-public' \
+    'authenticated-private-200 (/projects): shared-cacheable Cache-Control directive is present: public'
+expect_rejected 'probe-positive-maxage' \
+    'authenticated-private-200 (/projects): Cache-Control max-age is not zero: max-age=60'
+expect_rejected 'probe-unparseable-maxage' \
+    'authenticated-private-200 (/projects): Cache-Control max-age is not zero: max-age=abc'
+expect_rejected 'probe-robots-missing' \
+    'authenticated-private-200 (/projects): X-Robots-Tag is missing directive(s): noarchive, nofollow, noindex, nosnippet'
+expect_rejected 'probe-404' \
+    'authenticated-private-200 (/projects): terminal HTTP status is 404, expected 200'
+expect_rejected 'probe-unreachable' \
+    'authenticated-private-200 (/projects): no HTTP response block was captured'
 expect_rejected 'bad-authenticated-status' \
     'authenticated-private-200 (/projects): terminal HTTP status is 307, expected 200'
 expect_rejected 'bad-unknown-status' \
@@ -282,6 +384,40 @@ expect_rejected 'public-asset-private' \
     'public-static-framework-asset (/_next/static/chunks/smoke.js): static asset is missing a public Cache-Control directive'
 expect_rejected 'pre-fence' \
     'web root: Cache-Control is missing required directive(s)'
+
+# The compatible root contract must retain each #1043 coherence guard even
+# when private-route probing is deliberately disabled for a pre-fence revision.
+expect_rejected 'compatible-smaxage' \
+    'web root: shared-cacheable Cache-Control directive is present alongside no-store' compatible
+expect_rejected 'compatible-public' \
+    'web root: shared-cacheable Cache-Control directive is present alongside no-store' compatible
+expect_rejected 'compatible-positive-maxage' \
+    'web root: Cache-Control max-age is not a non-positive integer' compatible
+expect_rejected 'compatible-unparseable-maxage' \
+    'web root: Cache-Control max-age is not a non-positive integer' compatible
+expect_rejected 'compatible-noindex-missing' \
+    'web root: X-Robots-Tag is missing noindex alongside no-store' compatible
+
+# Header names and directive values are case-insensitive in the strict fence
+# contract, including the selected authenticated private document.
+mixed_case_log="$tmp_dir/probe-mixed-case.log"
+if ! PATH="$bin_dir:$PATH" \
+    SMOKE_COMMAND_LOG="$mixed_case_log" \
+    SMOKE_MODE=probe-compliant-mixedcase \
+    WEB_SMOKE_FENCE_MODE=private-SSR-fence-required \
+    WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
+    CONTAINER_NAME=web-container-smoke-probe-mixed-case \
+    bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 5 \
+    >"$tmp_dir/probe-mixed-case.output" 2>&1; then
+    echo 'The strict fence mode rejected a compliant mixed-case private response.' >&2
+    cat "$tmp_dir/probe-mixed-case.output" >&2
+    exit 1
+fi
+grep -F 'http://127.0.0.1:3000/projects' "$mixed_case_log" >/dev/null || {
+    echo 'The strict fence mode did not exercise the mixed-case private response.' >&2
+    cat "$mixed_case_log" >&2
+    exit 1
+}
 
 # The strict probe remains /projects by default, while an explicit valid path
 # override must be used for the authenticated private-document check.
@@ -333,13 +469,38 @@ if [[ -e "$invalid_path_log" ]]; then
     exit 1
 fi
 
-# Compatibility mode stays safe on an unfenced current-main control and does
+# An unrecognised fence mode is also a configuration error and must fail before
+# touching Docker or curl rather than silently selecting the compatible lane.
+invalid_mode_log="$tmp_dir/invalid-fence-mode.log"
+if PATH="$bin_dir:$PATH" \
+    SMOKE_COMMAND_LOG="$invalid_mode_log" \
+    SMOKE_MODE=happy \
+    WEB_SMOKE_FENCE_MODE=Private-SSR-Fence-Required \
+    CONTAINER_NAME=web-container-smoke-invalid-fence-mode \
+    bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 1 \
+    >"$tmp_dir/invalid-fence-mode.output" 2>&1; then
+    echo 'The web smoke gate accepted an unrecognised fence mode.' >&2
+    cat "$tmp_dir/invalid-fence-mode.output" >&2
+    exit 1
+fi
+grep -F "fence mode must be 'compatible' or 'private-SSR-fence-required'" \
+    "$tmp_dir/invalid-fence-mode.output" >/dev/null || {
+    echo 'The web smoke gate did not reject the unrecognised fence mode with a configuration reason.' >&2
+    cat "$tmp_dir/invalid-fence-mode.output" >&2
+    exit 1
+}
+if [[ -e "$invalid_mode_log" ]]; then
+    echo 'The invalid fence mode reached the mocked container or HTTP commands.' >&2
+    cat "$invalid_mode_log" >&2
+    exit 1
+fi
+
+# The default-compatible mode stays safe on an unfenced current-main control and does
 # not request private/public route probes until the middleware is present.
 compat_log="$tmp_dir/compatible-prefence.log"
 if ! PATH="$bin_dir:$PATH" \
     SMOKE_COMMAND_LOG="$compat_log" \
     SMOKE_MODE=pre-fence \
-    WEB_SMOKE_FENCE_MODE=compatible \
     WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
     CONTAINER_NAME=web-container-smoke-compatible-prefence \
     bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 5 \
@@ -356,6 +517,30 @@ fi
 grep -F 'compatible mode; no private-route probe issued' "$tmp_dir/compatible-prefence.output" >/dev/null || {
     echo 'Compatible mode did not report its non-probing posture.' >&2
     cat "$tmp_dir/compatible-prefence.output" >&2
+    exit 1
+}
+
+# The default-compatible mode also remains green on the fenced root when the
+# no-store policy is internally coherent, without probing private routes.
+compatible_fenced_log="$tmp_dir/compatible-fenced.log"
+if ! PATH="$bin_dir:$PATH" \
+    SMOKE_COMMAND_LOG="$compatible_fenced_log" \
+    SMOKE_MODE=happy \
+    CONTAINER_NAME=web-container-smoke-compatible-fenced \
+    bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 5 \
+    >"$tmp_dir/compatible-fenced.output" 2>&1; then
+    echo 'The default-compatible mode rejected the coherent fenced root response.' >&2
+    cat "$tmp_dir/compatible-fenced.output" >&2
+    exit 1
+fi
+if grep -E -- '/projects|/login|/favicon\.ico' "$compatible_fenced_log" >/dev/null; then
+    echo 'Default-compatible mode must not probe private documents or public controls.' >&2
+    cat "$compatible_fenced_log" >&2
+    exit 1
+fi
+grep -F 'compatible mode; no private-route probe issued' "$tmp_dir/compatible-fenced.output" >/dev/null || {
+    echo 'Default-compatible mode did not report its non-probing posture on a fenced root.' >&2
+    cat "$tmp_dir/compatible-fenced.output" >&2
     exit 1
 }
 
