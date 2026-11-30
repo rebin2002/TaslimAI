@@ -63,13 +63,18 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
     {
         var pairs = new List<KeyValuePair<string, string?>>
         {
-            new("search", query.SearchTerm),
             new("per-page", Math.Min(perPage, remaining).ToString()),
             new("page", page.ToString()),
             new("select", SelectFields),
-            new("sort", "relevance_score:desc"),
         };
         var filters = new List<string>();
+        if (query.Scope == AcademicCatalogSearchScope.ExactDoi)
+            filters.Add("doi:https://doi.org/" + query.SearchTerm);
+        else
+        {
+            pairs.Add(new("search", query.SearchTerm));
+            pairs.Add(new("sort", "relevance_score:desc"));
+        }
         if (query.Scope == AcademicCatalogSearchScope.OpenAlexBooks) filters.Add("type:book");
         if (query.Scope == AcademicCatalogSearchScope.OpenAlexBookChapters) filters.Add("type:book-chapter");
         if (query.YearFrom is { } from) filters.Add($"from_publication_date:{from}-01-01");

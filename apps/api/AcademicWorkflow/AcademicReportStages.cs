@@ -17,7 +17,7 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_REVIEW_REQUIRED",
                 "A saved outline, reviewed evidence and synthesis are required before drafting.", false));
 
-        var copy = AcademicReportCopy.For(snapshot.Request.Language);
+        var copy = AcademicReportCopy.ForReviewedSources(snapshot);
         var headings = plan.ChapterOutline;
         var sections = headings.Select(_ => new List<AcademicChapterBlock>()).ToArray();
         var sources = snapshot.Sources.ToDictionary(s => s.SourceId, StringComparer.Ordinal);
@@ -84,8 +84,13 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
                 "Limitations" => discussion,
                 _ => findings,
             };
-            Add(target, string.Format(copy.AbstractExcerpt, sources[item.SourceId].Title, item.Content, AcademicReportCopy.PassageRole(snapshot.Request.Language, item.AbstractSection ?? "Abstract")), [item.SourceId],
-                new AcademicInlineQuote { SourceId = item.SourceId, QuotedText = item.Content });
+            var source = sources[item.SourceId];
+            var text = source.ReviewedPdf is not null
+                ? $"{source.Title} ({item.Locator}): “{item.Content}”"
+                : string.Format(copy.AbstractExcerpt, source.Title, item.Content,
+                    AcademicReportCopy.PassageRole(snapshot.Request.Language, item.AbstractSection ?? "Abstract"));
+            Add(target, text, [item.SourceId],
+                new AcademicInlineQuote { SourceId = item.SourceId, QuotedText = item.Content, Locator = item.Locator });
         }
 
         Add(discussion, copy.Limits);
@@ -142,26 +147,26 @@ public sealed class AcademicVerifyStageHandler : IAcademicStageHandler
         });
 
         var included = snapshot.IncludedSourceIds;
-        var credited = new HashSet<(string SourceId, string Text)>();
-        var supported = new HashSet<(string SourceId, string Text)>();
+        var credited = new HashSet<(string SourceId, string Text, string? Locator)>();
+        var supported = new HashSet<(string SourceId, string Text, string? Locator)>();
         foreach (var evidence in snapshot.Evidence)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var source = snapshot.FindSource(evidence.SourceId);
             if (source is null || !included.Contains(source.SourceId) || source.IsRetracted ||
                 !AcademicAccessRules.MayCarryContent(source.AccessLevel) ||
-                !evidence.Verbatim || evidence.Locator is not null ||
-                !AcademicAccessRules.NormalizeForContainment(source.AbstractText).Contains(evidence.Content, StringComparison.Ordinal))
+                !evidence.Verbatim || !AcademicPdfEvidence.Supports(source, evidence.Content, evidence.Locator))
             {
-                Block("ACADEMIC_EVIDENCE_UNANCHORED", "A reviewed passage could not be traced to the source's stored abstract.", evidence.SourceId);
+                Block("ACADEMIC_EVIDENCE_UNANCHORED", "A reviewed passage could not be traced to its stored source and location.", evidence.SourceId);
                 continue;
             }
-            if (source.IdentifierKind is null && !AcademicIdentifierValidator.IsValidLandingUrl(source.Url))
+            if (source.IdentifierKind is null && !AcademicIdentifierValidator.IsValidLandingUrl(source.Url) &&
+                !AcademicPdfEvidence.HasReviewedPassage(source))
             {
                 Block("ACADEMIC_SOURCE_UNRESOLVABLE", "A cited work has neither a persistent identifier nor a source link.", evidence.SourceId);
                 continue;
             }
-            supported.Add((source.SourceId, evidence.Content));
+            supported.Add((source.SourceId, evidence.Content, evidence.Locator));
         }
 
         foreach (var block in snapshot.Chapters.SelectMany(c => c.Blocks))
@@ -171,13 +176,13 @@ public sealed class AcademicVerifyStageHandler : IAcademicStageHandler
                     Block("ACADEMIC_CITATION_NO_EVIDENCE", "A report citation has no corresponding reviewed passage.", citation);
             foreach (var quote in block.Quotes)
             {
-                if (quote.Locator is not null || !supported.Contains((quote.SourceId, quote.QuotedText)) ||
+                if (!supported.Contains((quote.SourceId, quote.QuotedText, quote.Locator)) ||
                     !block.CitationSourceIds.Contains(quote.SourceId) || !block.Text.Contains(quote.QuotedText, StringComparison.Ordinal))
                     Block("ACADEMIC_QUOTE_UNANCHORED", "A report quotation did not match its attributed source and reviewed passage.", quote.SourceId);
-                else credited.Add((quote.SourceId, quote.QuotedText));
+                else credited.Add((quote.SourceId, quote.QuotedText, quote.Locator));
             }
         }
-        if (credited.Count == 0 || snapshot.Evidence.Any(e => !credited.Contains((e.SourceId, e.Content))))
+        if (credited.Count == 0 || snapshot.Evidence.Any(e => !credited.Contains((e.SourceId, e.Content, e.Locator))))
             Block("ACADEMIC_DRAFT_EVIDENCE_INCOMPLETE", "The report must cite a traceable passage from every work used as evidence.");
         var integrityIssues = AcademicIntegrityGuard.Validate(snapshot);
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput

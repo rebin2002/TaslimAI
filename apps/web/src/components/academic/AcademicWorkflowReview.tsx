@@ -24,7 +24,7 @@ function sourceLabel(source: AcademicWorkflowSource, t: AcademicTranslate) {
 }
 
 function isSelectable(source: AcademicWorkflowSource) {
-  return source.screening === "Included" && !source.isRetracted && Boolean(source.abstract?.trim());
+  return source.screening === "Included" && !source.isRetracted && Boolean(source.abstract?.trim() || source.reviewedPdf?.passage.trim());
 }
 
 function sourceUrl(value: string | null) {
@@ -42,13 +42,17 @@ function SourceDetails({ source, t }: { source: AcademicWorkflowSource; t: Acade
   return (
     <>
       <p className={styles.workflowSubtle}>
-        {sourceLabel(source, t)} · {source.abstract ? t("workflow.abstractAvailable") : t("access.metadata")}
+        {source.userProvided ? `${t("intake.fromStudent")} · ` : ""}{sourceLabel(source, t)} · {source.reviewedPdf ? t("intake.pdfPage", { page: String(source.reviewedPdf.pageNumber) }) : source.abstract ? t("workflow.abstractAvailable") : t("access.metadata")}
         {source.authors?.length ? ` · ${source.authors.join(", ")}` : null}
         {source.year ? ` · ${source.year}` : null}
         {source.doi ? ` · DOI ${source.doi}` : null}
         {source.isbn ? ` · ISBN ${source.isbn}` : null}
       </p>
       {url ? <a href={url} target="_blank" rel="noopener noreferrer" className={styles.textLink}>{t("workflow.openSource")}</a> : null}
+      {source.reviewedPdf ? <details><summary>{t("intake.readPdf")}</summary>
+        <p>{source.reviewedPdf.fileName} · {t("intake.pdfPage", { page: String(source.reviewedPdf.pageNumber) })}</p>
+        <blockquote dir="auto">{source.reviewedPdf.passage}</blockquote>
+      </details> : null}
       {source.abstract ? <details><summary>{t("workflow.readAbstract")}</summary><p>{source.abstract}</p></details> : null}
       {source.accessNote ? <p className={styles.workflowSubtle}>{source.accessNote}</p> : null}
       {source.screeningReason ? <p className={styles.workflowSubtle}>{source.screeningReason}</p> : null}
@@ -56,10 +60,11 @@ function SourceDetails({ source, t }: { source: AcademicWorkflowSource; t: Acade
   );
 }
 
-export function AcademicWorkflowReview({ project, busy, onApprove, t }: {
+export function AcademicWorkflowReview({ project, busy, onApprove, onRemove, t }: {
   project: AcademicProjectDto;
   busy: boolean;
   onApprove: (includedSourceIds?: string[]) => Promise<void>;
+  onRemove: (sourceId: string) => Promise<void>;
   t: AcademicTranslate;
 }) {
   // The host remounts this form for each server-issued approval key.
@@ -68,7 +73,8 @@ export function AcademicWorkflowReview({ project, busy, onApprove, t }: {
   if (!kind || !Object.hasOwn(approvals, kind)) return null;
   const { title, action } = approvals[kind];
   const reviewingSources = kind === "SourceLibrary";
-  const sources = project.sources ?? [];
+  const sources = [...(project.sources ?? [])].sort((a, b) => Number(Boolean(b.userProvided)) - Number(Boolean(a.userProvided)));
+  const atSourceLimit = project.canEditSources && project.maxDiscoverySources !== undefined && sources.length >= project.maxDiscoverySources;
   const selectedEligible = sources.filter(source => isSelectable(source) && selected.includes(source.sourceId)).map(source => source.sourceId);
   const planSearch = kind === "Plan" && project.connectedStages.includes("Discover");
   return (
@@ -80,6 +86,7 @@ export function AcademicWorkflowReview({ project, busy, onApprove, t }: {
           <fieldset disabled={busy}>
             <legend>{t("workflow.reviewSources")}</legend>
             <p>{t("workflow.sourceSelectionHint")}</p>
+            {atSourceLimit ? <p role="status">{t("intake.full")}</p> : null}
             {sources.length ? sources.map(source => (
               <div key={source.sourceId} className={styles.workflowArtifact}>
                 <label>
@@ -92,6 +99,10 @@ export function AcademicWorkflowReview({ project, busy, onApprove, t }: {
                   {" "}{source.title}
                 </label>
                 <SourceDetails source={source} t={t} />
+                {atSourceLimit ? <div><button type="button" className={styles.secondaryButton}
+                  aria-label={t("intake.removeNamed", { title: source.title })} onClick={() => void onRemove(source.sourceId)}>
+                  {t("intake.remove")}
+                </button></div> : null}
               </div>
             )) : <p>{t("workflow.noRecords")}</p>}
             {sources.length > 0 && !sources.some(isSelectable) ? <p role="status">{t("workflow.noEligible")}</p> : null}
@@ -131,9 +142,12 @@ export function AcademicWorkflowOutputs({ project, t }: { project: AcademicProje
           {evidence.map(item => (
             <div key={item.evidenceId}><strong>{sourceTitles.get(item.sourceId)}</strong><p>{item.content}</p></div>
           ))}
-          {themes.map(theme => <div key={theme.themeId}><p>{theme.statement}</p>
-            {theme.researchGaps?.length ? <ul>{theme.researchGaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul> : null}
-          </div>)}
+          {themes.map(theme => {
+            const gaps = [...new Set(theme.researchGaps?.map(gap => gap.trim()))].filter(gap => gap && gap !== theme.statement.trim());
+            return <div key={theme.themeId}><p>{theme.statement}</p>
+              {gaps.length ? <ul>{gaps.map(gap => <li key={gap}>{gap}</li>)}</ul> : null}
+            </div>;
+          })}
         </section>
       ) : null}
       {chapters.length > 0 ? (

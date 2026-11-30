@@ -117,7 +117,7 @@ function buttonNamed(container: HTMLElement, label: string): HTMLButtonElement {
   return button;
 }
 
-async function mountPanel() {
+async function mountPanel(canStart = true) {
   const translate = createAcademicTranslator("en");
   await act(async () => {
     root.render(
@@ -126,7 +126,7 @@ async function mountPanel() {
         brief={createDefaultBrief("masters")}
         chapterHeadings={[]}
         language="en"
-        canStart={true}
+        canStart={canStart}
         t={translate}
         labels={createAcademicLabels(translate)}
       />,
@@ -269,6 +269,34 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
 
     expect(create).toHaveBeenCalledTimes(2);
     expect(create.mock.calls[1][1].requestKey).toBe(create.mock.calls[0][1].requestKey);
+  });
+
+  it("retries with one key, starts the saved brief independently of the intake form, and keeps the completed report accessible", async () => {
+    const original = { ...approvedProject("finished", "Completed"), canStartRevision: true };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([original.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue(original);
+    const create = vi.spyOn(api, "createAcademicProject");
+    const revision = vi.spyOn(api, "startAcademicRevision")
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValueOnce(approvedProject("new-project", "Running"));
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("new-project"));
+    const t = await mountPanel(false);
+    const select = container.querySelector("select")!;
+    const start = () => buttonNamed(container, t("intake.startRevision")).click();
+
+    await act(async () => { start(); });
+    expect(select.value).toBe("finished");
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    await act(async () => { start(); });
+    const key = revision.mock.calls[0][2];
+    expect(key).toBeTruthy();
+    expect(revision.mock.calls).toEqual([["finished", 2, key], ["finished", 2, key]]);
+    expect(create).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledExactlyOnceWith("new-project");
+    expect(select.value).toBe("new-project");
+    expect(container.textContent).toContain("Plan new-project");
+    expect(Array.from(select.options).some(option => option.value === "finished")).toBe(true);
+    expect(container.textContent).not.toContain(t("intake.startRevision"));
   });
 
   it("reloads after an approval 409 and replaces the stale approval action", async () => {
