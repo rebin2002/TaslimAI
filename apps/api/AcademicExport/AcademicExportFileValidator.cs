@@ -38,8 +38,11 @@ public static class AcademicExportFileValidator
             if (!allText.Contains(spec.ConfigurationId, StringComparison.Ordinal)
                 && !(package.PackageProperties.Keywords?.Contains(spec.ConfigurationId, StringComparison.Ordinal) ?? false))
                 violations.Add("docx-template-identity-missing");
-            if (report.CitedCitationIds.Count > 0 && !report.CitedCitationIds.Any(id => allText.Contains($"[{id}]", StringComparison.Ordinal)))
-                violations.Add("docx-citations-missing");
+            // A bibliography marker alone cannot attest to a citation in the report body.
+            var contentParagraphs = paragraphs.Where(p => p.ParagraphProperties?.ParagraphStyleId?.Val?.Value != "Bibliography").ToList();
+            foreach (var id in report.CitedCitationIds)
+                if (!contentParagraphs.Any(p => p.InnerText.Contains($"[{id}]", StringComparison.Ordinal)))
+                    violations.Add($"docx-citation-missing-{id}");
             if (!allText.Contains(report.Labels.ReferencesHeading, StringComparison.Ordinal)) violations.Add("docx-bibliography-heading-missing");
             if (!allText.Contains(report.Labels.IntegrityNote, StringComparison.Ordinal)) violations.Add("docx-integrity-note-missing");
             // The disclosure belongs in every export now, so the check no longer waits for a slot: a
@@ -119,9 +122,13 @@ public static class AcademicExportFileValidator
             if (!Holds(report.Labels.IntegrityNote)) violations.Add("pdf-integrity-note-missing");
             if (!Holds(report.Labels.ReferencesHeading)) violations.Add("pdf-bibliography-heading-missing");
             if (!Holds(report.Labels.DisclosureHeading)) violations.Add("pdf-disclosure-heading-missing");
-            if (report.CitedCitationIds.Count > 0
-                && !report.CitedCitationIds.Any(id => Holds($"[{id}]")))
-                violations.Add("pdf-citations-missing");
+            // Every ID appears once in the bibliography and at least once beside a claim.
+            foreach (var id in report.CitedCitationIds)
+            {
+                var marker = $"[{id}]";
+                if (!readings.Any(reading => reading.IndexOf(marker, StringComparison.Ordinal) != reading.LastIndexOf(marker, StringComparison.Ordinal)))
+                    violations.Add($"pdf-citation-missing-{id}");
+            }
             foreach (var source in report.Sources.Where(source => !string.IsNullOrWhiteSpace(source.AccessNote)))
                 if (!Holds(source.AccessNote!))
                     violations.Add($"pdf-access-note-missing-{source.CitationId}");

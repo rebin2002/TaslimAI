@@ -1,0 +1,210 @@
+using System.Text.RegularExpressions;
+
+namespace Taslim.Api.AcademicWorkflow;
+
+/// <summary>Reads a short, attributable passage from each approved abstract. A catalogue
+/// description, full-text link, or metadata-only record never supplies passage text.</summary>
+public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
+{
+    public AcademicStage Stage => AcademicStage.Extract;
+    public AcademicStageEstimate Estimate(AcademicStageContext context) => AcademicStageEstimate.None;
+
+    public Task<AcademicStageOutcome> ExecuteAsync(AcademicStageContext context, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var snapshot = context.Snapshot;
+        var plan = snapshot.Plan;
+        if (plan is null)
+            return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_PLAN_REQUIRED", "The saved research plan is missing.", false));
+        if (plan.RequireFullText)
+            return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_FULL_TEXT_REQUIRED",
+                "This plan requires reviewed full texts. Catalogue records and abstracts cannot satisfy that criterion.", false));
+
+        var evidence = new List<AcademicEvidenceItem>();
+        var included = snapshot.IncludedSourceIds;
+        var checkpoint = snapshot.Stage(AcademicStage.Screen).OutputCheckpointRevision;
+        if (checkpoint is null || !snapshot.Approvals.Any(approval =>
+            approval.Kind == AcademicApprovalKind.SourceLibrary && approval.Decision == AcademicApprovalDecision.Approved &&
+            approval.CheckpointRevision == checkpoint && approval.IncludedSourceIds is { Count: > 0 } selection &&
+            selection.Count == included.Count && included.SetEquals(selection)))
+            return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_SOURCE_REVIEW_REQUIRED",
+                "Review and approve the selected evidence for the current source library before extracting it.", false));
+        foreach (var source in snapshot.Sources.Where(s => included.Contains(s.SourceId)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (source.IsRetracted || !AcademicAccessRules.MayCarryContent(source.AccessLevel) ||
+                string.IsNullOrWhiteSpace(source.AbstractText)) continue;
+
+            var index = 0;
+            foreach (var passage in SelectPassages(source.AbstractText, plan.Keywords, snapshot.Request.MaxEvidencePerSource))
+            {
+                evidence.Add(new AcademicEvidenceItem
+                {
+                    EvidenceId = $"abstract-{source.SourceId}-{++index}",
+                    SourceId = source.SourceId,
+                    Topic = plan.Keywords.FirstOrDefault(k => MatchingPhrase(passage.Text, k)) ?? "rq",
+                    AbstractSection = passage.Role,
+                    Content = passage.Text,
+                    Verbatim = true,
+                });
+            }
+        }
+
+        return Task.FromResult(evidence.Count == 0
+            ? AcademicStageOutcome.Failure("ACADEMIC_NO_REVIEWED_EVIDENCE",
+                "Select at least one non-retracted work with an accessible abstract to create a report.", false)
+            : AcademicStageOutcome.Completed(new AcademicStageOutput { Evidence = evidence }));
+    }
+
+    internal static bool MatchingPhrase(string text, string phrase)
+    {
+        var start = 0;
+        if (string.IsNullOrWhiteSpace(phrase)) return false;
+        while (start < text.Length)
+        {
+            var position = text.IndexOf(phrase, start, StringComparison.OrdinalIgnoreCase);
+            if (position < 0) return false;
+            var end = position + phrase.Length;
+            if ((position == 0 || !char.IsLetterOrDigit(text[position - 1])) &&
+                (end == text.Length || !char.IsLetterOrDigit(text[end]))) return true;
+            start = end;
+        }
+        return false;
+    }
+
+    private sealed record Passage(string Role, string Text);
+
+    private static IReadOnlyList<Passage> SelectPassages(string abstractText, IReadOnlyList<string> keywords, int limit)
+    {
+        var text = AcademicAccessRules.NormalizeForContainment(abstractText);
+        if (text.Length == 0) return [];
+        var candidates = new List<Passage>();
+        var section = "Abstract";
+        var start = 0;
+        void Collect(string segment)
+        {
+            foreach (var sentence in SentenceBreak().Split(segment.Trim()).Where(s => s.Length > 0))
+            {
+                var role = section;
+                if (role == "Abstract")
+                {
+                    if (InterpretationLanguage().IsMatch(sentence)) role = "Interpretation";
+                    else if (LimitationLanguage().IsMatch(sentence)) role = "Limitations";
+                    else if (FindingLanguage().IsMatch(sentence)) role = "Results";
+                }
+                candidates.Add(new Passage(role, sentence));
+            }
+        }
+        foreach (Match heading in SectionLabels().Matches(text))
+        {
+            Collect(text[start..heading.Index]);
+            section = heading.Groups[1].Value.ToUpperInvariant() switch
+            {
+                "CONCLUSION" or "CONCLUSIONS" or "INTERPRETATION" or "الخلاصة" or "الاستنتاجات" or "دەرئەنجام" or "结论" => "Interpretation",
+                "RESULT" or "RESULTS" or "FINDINGS" or "النتائج" or "ئەنجامەکان" or "结果" => "Results",
+                "LIMITATION" or "LIMITATIONS" or "القيود" or "سنووردارییەکان" or "局限性" => "Limitations",
+                "METHOD" or "METHODS" or "DESIGN" or "المنهجية" or "الطرق" or "میتۆد" or "方法" => "Methods",
+                _ => "Background",
+            };
+            start = heading.Index + heading.Length;
+        }
+        Collect(text[start..]);
+        if (candidates.Count == 0) return [];
+        int RoleRank(Passage p) => p.Role switch { "Interpretation" => 4, "Results" => 3, "Limitations" => 2, "Methods" => 1, _ => 0 };
+        var ranked = candidates.OrderByDescending(RoleRank)
+            .ThenByDescending(p => keywords.Count(k => MatchingPhrase(p.Text, k))).ToArray();
+        // Keep distinct author conclusions, results and limitations when they fit. Avoid
+        // reproducing a whole abstract across several claims, even when a source ranks highly.
+        var selected = new List<Passage>();
+        var wordsRemaining = 25;
+        foreach (var passage in ranked)
+        {
+            if (selected.Count == limit) break;
+            if (selected.Any(p => p.Role == passage.Role || p.Text == passage.Text)) continue;
+            if (selected.Count > 0 && RoleRank(passage) == 0) continue;
+            var words = passage.Text.Split(' ').Length;
+            if (words > wordsRemaining || passage.Text.Length > AcademicIntegrityGuard.MaxQuoteCharacters) continue;
+            selected.Add(passage);
+            wordsRemaining -= words;
+        }
+        if (selected.Count > 0) return selected;
+
+        // A long sentence may be shown as a partial excerpt. It cannot support an
+        // interpreted relationship or disagreement until its qualifying context is reviewed.
+        var sentence = ranked[0].Text;
+        var excerpt = string.Join(' ', sentence.Split(' ').Take(25));
+        if (excerpt.Length > AcademicIntegrityGuard.MaxQuoteCharacters)
+        {
+            var end = excerpt.LastIndexOf(' ', AcademicIntegrityGuard.MaxQuoteCharacters - 1);
+            if (end <= 0) end = char.IsHighSurrogate(excerpt[AcademicIntegrityGuard.MaxQuoteCharacters - 1])
+                ? AcademicIntegrityGuard.MaxQuoteCharacters - 1 : AcademicIntegrityGuard.MaxQuoteCharacters;
+            excerpt = excerpt[..end];
+        }
+        return [new Passage("Partial excerpt", excerpt)];
+    }
+
+    [GeneratedRegex(@"(?:^|(?<=[\s。！？]))(background|objective|objectives|design|method|methods|results?|findings|conclusions?|interpretation|limitations?|الخلاصة|الاستنتاجات|النتائج|القيود|المنهجية|الطرق|دەرئەنجام|ئەنجامەکان|سنووردارییەکان|میتۆد|结论|结果|局限性|方法)\s*[:：]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SectionLabels();
+
+    [GeneratedRegex(@"\b(we conclude|these (data|results|findings) (suggest|indicate|support)|we interpret|our findings (suggest|indicate))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex InterpretationLanguage();
+
+    [GeneratedRegex(@"\b(limitation|limited by|cannot (determine|exclude|infer)|could not (determine|exclude))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LimitationLanguage();
+
+    [GeneratedRegex(@"(?<=[.!?؟。！？])\s+|(?<=[。！？])(?=\S)")]
+    private static partial Regex SentenceBreak();
+
+    [GeneratedRegex(@"\b(result(s)?|finding(s)?|conclusion(s)?|observed|found|associated|reported|estimated|increased|decreased|suggest(s|ed)?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex FindingLanguage();
+}
+
+/// <summary>Groups the reviewed passages by the plan's literal search terms. Term
+/// co-occurrence describes coverage; it never establishes agreement or causation.</summary>
+public sealed class AcademicSynthesizeStageHandler : IAcademicStageHandler
+{
+    public AcademicStage Stage => AcademicStage.Synthesize;
+    public AcademicStageEstimate Estimate(AcademicStageContext context) => AcademicStageEstimate.None;
+
+    public Task<AcademicStageOutcome> ExecuteAsync(AcademicStageContext context, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var snapshot = context.Snapshot;
+        var copy = AcademicReportCopy.For(snapshot.Request.Language);
+        if (snapshot.Evidence.Count == 0 || snapshot.Plan is null)
+            return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_NO_REVIEWED_EVIDENCE",
+                "No reviewed source passages were available to synthesize.", false));
+
+        var themes = AcademicOutcomeComparison.Compare(snapshot.Evidence, snapshot.Request.Language).ToList();
+        var covered = new HashSet<string>(StringComparer.Ordinal);
+        var keywords = snapshot.Plan.Keywords.Where(k => !string.IsNullOrWhiteSpace(k)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (var keyword in keywords)
+        {
+            var matches = snapshot.Evidence.Where(e => AcademicExtractStageHandler.MatchingPhrase(e.Content, keyword)).ToArray();
+            foreach (var item in matches) covered.Add(item.EvidenceId);
+            var statement = matches.Length == 0
+                ? string.Format(copy.MissingTerm, keyword)
+                : string.Format(copy.MatchedTerm, keyword, matches.Select(item => item.SourceId).Distinct().Count());
+            themes.Add(new AcademicTheme
+            {
+                ThemeId = $"topic-{themes.Count + 1}",
+                Statement = statement,
+                SupportingEvidenceIds = matches.Select(e => e.EvidenceId).ToArray(),
+                ResearchGaps = matches.Length == 0 ? [statement] : [],
+            });
+        }
+
+        var remaining = snapshot.Evidence.Where(e => !covered.Contains(e.EvidenceId)).ToArray();
+        if (remaining.Length > 0)
+        {
+            themes.Add(new AcademicTheme
+            {
+                ThemeId = "reviewed-abstracts",
+                Statement = string.Format(keywords.Length == 0 ? copy.AbstractGroup : copy.OtherGroup,
+                    remaining.Select(e => e.SourceId).Distinct().Count()),
+                SupportingEvidenceIds = remaining.Select(e => e.EvidenceId).ToArray(),
+            });
+        }
+        return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput { Themes = themes }));
+    }
+}

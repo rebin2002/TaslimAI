@@ -13,6 +13,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.AcademicExport;
+using Taslim.Api.AcademicIntegration;
+using Taslim.Api.AcademicIntegration.Persistence;
+using Taslim.Api.AcademicWorkflow;
 using Taslim.Api.AcademicTemplates;
 using Taslim.Api.Contracts;
 using Taslim.Api.Controllers;
@@ -75,6 +78,113 @@ public sealed class AcademicExportIntegrationTests : IClassFixture<TaslimApiFact
             body.GetProperty("user").GetProperty("id").GetString()!,
             body.GetProperty("personalWorkspace").GetProperty("id").GetGuid(),
             client);
+    }
+
+    [Fact]
+    public async Task Verified_checkpoint_saves_one_creator_private_report_and_exports_its_exact_reviewed_citation()
+    {
+        var owner = await RegisterAsync("Scholarly report owner");
+        var other = await RegisterAsync("Other researcher");
+        var projectId = Guid.NewGuid();
+        var key = $"report-{projectId:N}";
+        var snapshot = new AcademicWorkflowSnapshot
+        {
+            ProjectId = projectId, WorkspaceId = owner.WorkspaceId, CreatedByUserId = Guid.Parse(owner.UserId),
+            RequestKey = key, CreatedAtUtc = DateTime.UtcNow, UpdatedAtUtc = DateTime.UtcNow,
+            Request = new AcademicWorkflowRequest
+            {
+                WorkspaceId = owner.WorkspaceId, RequestKey = key, ResearchQuestion = "Library access", Discipline = "Education",
+            },
+        };
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.WorkspaceMembers.Add(new WorkspaceMember
+            {
+                Id = Guid.NewGuid(), WorkspaceId = owner.WorkspaceId, UserId = Guid.Parse(other.UserId),
+                Role = WorkspaceRole.Member, JoinedAt = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+            var store = new EfAcademicWorkflowStateStore(db, new AcademicWorkflowReport());
+            Assert.True(await store.TryCreateAsync(snapshot, default));
+            snapshot.State = AcademicProjectState.Completed;
+            snapshot.Revision = 1;
+            snapshot.Verification = new AcademicVerificationReport { Passed = true, ChecksRun = ["citations"] };
+            snapshot.Sources.Add(new AcademicSourceRecord
+            {
+                SourceId = "S7", Title = "Access to libraries", Authors = ["A. Reader"], SourceType = "book",
+                AccessLevel = AcademicAccessLevel.Abstract, DedupKey = "sample-edition",
+                IdentifierKind = AcademicIdentifierKind.Isbn, IdentifierValue = "9780306406157",
+                AbstractText = "The study compared evening library hours.",
+                AccessNote = "Retraction status unverified. Full-work reuse permission has not been established.",
+            });
+            snapshot.Screening.Add(new AcademicScreeningDecisionRecord { SourceId = "S7", Decision = AcademicScreeningDecision.Included, Reason = "Reviewed" });
+            snapshot.Evidence.Add(new AcademicEvidenceItem { EvidenceId = "E7", SourceId = "S7", Topic = "Opening hours", Content = "The study compared evening library hours." });
+            snapshot.Chapters.Add(new AcademicChapterDraft
+            {
+                ChapterId = "c1", Heading = "Findings", Blocks = [new AcademicChapterBlock
+                {
+                    BlockId = "b1", Kind = AcademicBlockKind.Paragraph, Text = "The study compared evening library hours.", CitationSourceIds = ["S7"],
+                }],
+            });
+            var checkpointKey = $"complete-{projectId:N}";
+            Assert.Equal(AcademicCommitStatus.Committed, (await store.TryCommitAsync(snapshot, 0, checkpointKey, default)).Status);
+            Assert.Equal(AcademicCommitStatus.DuplicateCheckpoint, (await store.TryCommitAsync(snapshot, 0, checkpointKey, default)).Status);
+            Assert.Equal(projectId, (await store.LoadAsync(projectId, default))!.ReportJobId);
+            Assert.Equal(1, db.ResearchSources.Count(row => row.GenerationJobId == projectId));
+            Assert.Equal(0, db.UsageTransactions.Count(row => row.GenerationJobId == projectId));
+        }
+
+        var summary = await owner.Client.GetFromJsonAsync<JsonElement>($"/api/academic-export/jobs/{projectId}/report");
+        Assert.Equal(projectId, summary.GetProperty("jobId").GetGuid());
+        Assert.Equal(0, summary.GetProperty("fullTextSourceCount").GetInt32());
+        Assert.Equal(HttpStatusCode.NotFound, (await other.Client.GetAsync($"/api/academic-export/jobs/{projectId}/report")).StatusCode);
+
+        foreach (var format in new[] { "docx", "pdf" })
+        {
+            using var download = await ExportFileAsync(owner, projectId, "classic-thesis.times.150.classic.center", format);
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+            var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
+            foreach (var expected in new[] { "The study compared evening library hours. [S7]", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
+                Assert.Contains(Collapse(expected), text, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(AcademicCitationStyle.Apa7, "Reader, A. (2024).", "Library Research, 5(2), 20–31.")]
+    [InlineData(AcademicCitationStyle.Harvard, "Reader, A. (2024)", "Library Research, 5(2), 20–31.")]
+    [InlineData(AcademicCitationStyle.Chicago, "Amy Reader.", "Library Research, 5(2), 20–31, 2024.")]
+    [InlineData(AcademicCitationStyle.Ieee, "A. Reader,", "Library Research, vol. 5, no. 2, pp. 20–31, 2024.")]
+    [InlineData(AcademicCitationStyle.Mla9, "Amy Reader.", "Library Research, vol. 5, no. 2, 2024, pp. 20–31.")]
+    [InlineData(AcademicCitationStyle.Vancouver, "Reader A.", "Library Research. 2024;5(2):20–31.")]
+    public void Bibliography_uses_selected_style_and_only_catalogued_publication_details(
+        AcademicCitationStyle style, string expectedAuthors, string expectedPublication)
+    {
+        var source = new AcademicSourceRecord
+        {
+            SourceId = "SB", DedupKey = "sample", Title = "Library hours", Authors = ["Amy Reader"], SourceType = "journal_article",
+            ContainerTitle = "Library Research", Volume = "5", Issue = "2", PageRange = "20–31", PublicationYear = 2024,
+            AccessLevel = AcademicAccessLevel.Abstract,
+        };
+        var citation = AcademicScholarlyCitation.FromSource(source, style);
+        Assert.Contains(expectedAuthors, citation.ReferenceText);
+        Assert.Contains(expectedPublication, citation.ReferenceText);
+        Assert.Null(citation.Doi);
+        Assert.Null(citation.Isbn);
+    }
+
+    [Fact]
+    public async Task Missing_bibliography_row_for_one_of_multiple_body_citations_refuses_both_formats()
+    {
+        var owner = await RegisterAsync("Unresolved citation owner");
+        var id = SeedCompletedResearchJob(owner.WorkspaceId, Guid.Parse(owner.UserId),
+            overrideResultJson: ResultJson().Replace("\"S2\"", "\"S99\"", StringComparison.Ordinal));
+        foreach (var format in new[] { "docx", "pdf" })
+        {
+            using var download = await ExportFileAsync(owner, id, "classic-thesis.times.150.classic.center", format);
+            Assert.Equal(HttpStatusCode.Conflict, download.StatusCode);
+            Assert.Contains("ACADEMIC_BIBLIOGRAPHY_INTEGRITY", await download.Content.ReadAsStringAsync());
+        }
     }
 
     private static string ResultJson(string language = "en") => JsonSerializer.Serialize(new

@@ -16,8 +16,8 @@
  * Scope discipline (deliberate, and asserted by the tests):
  * - Network calls are explicit: the Sources tab's read-only scholarly search and the Plan
  *   tab's authenticated workspace-scoped create/load/run/approval actions. The Plan action
- *   runs only the deterministic saved Plan stage; downstream discovery, evidence extraction
- *   and document export remain visibly unconnected.
+ *   prepares the Plan. Approving connected checkpoints runs discovery and prepares the reviewed
+ *   report. Exports reopen the completed report through its stable report identifier.
  * - No provider, model or cost information anywhere in customer-facing copy.
  * - Drafts persist through the privacy-scoped session draft store, keyed by user
  *   and workspace, and are never read across identities.
