@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Net;
 using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.RateLimiting;
 using Taslim.Api.Infrastructure;
@@ -78,6 +79,36 @@ public sealed class RateLimitingTests
         Assert.True(firstUserLease.IsAcquired);
         Assert.False(firstUserRejected.IsAcquired);
         Assert.True(secondUserLease.IsAcquired);
+    }
+
+    [Fact]
+    public async Task Password_recovery_capacity_is_bounded_without_partitioning_on_connection_peer()
+    {
+        var options = CreateOptions();
+        var limiter = options.GlobalLimiter!;
+        var leases = new List<RateLimitLease>();
+
+        try
+        {
+            for (var index = 1; index <= 64; index++)
+            {
+                var context = CreateAnonymousContext(RateLimiting.PasswordRecovery, $"192.0.2.{index}");
+                context.Request.Headers["X-Forwarded-For"] = $"198.51.100.{index}";
+                var lease = await limiter.AcquireAsync(context);
+                leases.Add(lease);
+                Assert.True(lease.IsAcquired);
+            }
+
+            var excess = CreateAnonymousContext(RateLimiting.PasswordRecovery, "203.0.113.99");
+            excess.Request.Headers["X-Forwarded-For"] = "198.51.100.250";
+            using var rejected = await limiter.AcquireAsync(excess);
+            Assert.False(rejected.IsAcquired);
+        }
+        finally
+        {
+            foreach (var lease in leases)
+                lease.Dispose();
+        }
     }
 
     [Fact]
