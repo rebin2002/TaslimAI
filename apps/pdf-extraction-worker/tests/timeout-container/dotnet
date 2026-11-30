@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+real_dotnet=/usr/share/dotnet/dotnet
+
+# Only the small, explicitly tagged E2E timeout fixture is held. Worker startup and every other
+# parser invocation pass through to the genuine runtime and parser in this finite-memory container.
+if [ "$#" -eq 3 ] && [ "${2:-}" = "--pdf-parser-child" ] && [ -f "$3" ]; then
+    size_bytes=$(stat -c '%s' "$3" 2>/dev/null || printf '0')
+    if [ "$size_bytes" -le 8192 \
+        ] && grep -a -q 'PDF_ACCEPTANCE_TIMEOUT_SENTINEL' "$3" \
+        && mkdir /tmp/.pdf-acceptance-timeout-consumed 2>/dev/null; then
+        (sleep 600) &
+        child_pid=$!
+        printf '%s %s\n' "$$" "$child_pid" > /tmp/pdf-acceptance-timeout-pids
+        wait "$child_pid"
+        exit 0
+    fi
+fi
+
+exec "$real_dotnet" "$@"

@@ -113,11 +113,15 @@ describe("same-origin API proxy response boundary", () => {
   it("proxies a body-less status without crashing the route handler", async () => {
     // `new Response(body, { status: 204 })` throws outright, so a non-compliant
     // upstream that pairs a null-body status with a body must be dropped, not proxied.
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() { cancelled = true; },
+    });
     const upstream = {
       status: 204,
       statusText: "No Content",
       headers: new Headers({ "content-type": "application/json" }),
-      body: new Response("unexpected").body,
+      body,
     } as unknown as Response;
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
 
@@ -125,6 +129,7 @@ describe("same-origin API proxy response boundary", () => {
 
     expect(response.status).toBe(204);
     expect(response.body).toBeNull();
+    expect(cancelled).toBe(true);
     vi.unstubAllGlobals();
   });
 
