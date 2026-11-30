@@ -827,6 +827,38 @@ export type AcademicResearchPlan = {
   requireFullText: boolean;
   programmeRequirements: string | null;
 };
+export type AcademicWorkflowSource = {
+  sourceId: string;
+  title: string;
+  sourceType: string;
+  accessLevel: string;
+  abstract: string | null;
+  doi: string | null;
+  isbn?: string | null;
+  url: string | null;
+  screening: string;
+  screeningReason?: string | null;
+  authors?: string[];
+  year?: number | null;
+  isRetracted?: boolean;
+  accessNote?: string | null;
+};
+export type AcademicWritingMode = "original" | "humanized";
+export type AcademicWritingPreview = {
+  projectId: string;
+  reportJobId: string;
+  revision: number;
+  previewToken: string;
+  mode: AcademicWritingMode;
+  changes: {
+    chapterId: string;
+    heading: string;
+    blockId: string;
+    originalText: string;
+    humanizedText: string;
+    citationIds: string[];
+  }[];
+};
 export type AcademicProjectDto = {
   project: AcademicProjectSummary;
   stages: AcademicProjectStage[];
@@ -845,7 +877,14 @@ export type AcademicProjectDto = {
   evidenceCount: number;
   themeCount: number;
   chapterCount: number;
-  verification: unknown | null;
+  verification: { reportPassed: boolean | null; checksRun: string[]; findings: {code: string; detail: string; severity: string}[] } | null;
+  discoveryPartial?: boolean;
+  sources?: AcademicWorkflowSource[];
+  evidence?: { evidenceId: string; sourceId: string; topic: string; content: string }[];
+  themes?: { themeId: string; statement: string; researchGaps: string[] }[];
+  chapters?: { chapterId: string; heading: string; blocks: { text: string; citationSourceIds: string[] }[] }[];
+  reportJobId?: string | null;
+  writingMode?: AcademicWritingMode | null;
   plan?: AcademicResearchPlan | null;
   code: string | null;
 };
@@ -1709,10 +1748,10 @@ export const api = {
   getMovieCollaboration: (projectId: string) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration`),
   addMovieTeamMember: (projectId: string, input: { userId: string; role: string; permissions?: string[] | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/team`, { method: "POST", body: JSON.stringify(input) }, true),
   removeMovieTeamMember: (projectId: string, memberId: string) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/team/${memberId}`, { method: "DELETE" }, true),
-  addMovieComment: (projectId: string, input: { targetType: string; targetId: string; body: string; parentCommentId?: string | null; mentionedUserIds?: string[] | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/comments`, { method: "POST", body: JSON.stringify(input) }, true),
-  resolveMovieComment: (projectId: string, commentId: string) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/comments/${commentId}/resolve`, { method: "POST" }, true),
-  requestMovieReview: (projectId: string, input: { targetType: string; targetId: string; reviewerUserId: string; isFinal: boolean; requestNote?: string | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/reviews`, { method: "POST", body: JSON.stringify(input) }, true),
-  decideMovieReview: (projectId: string, reviewId: string, input: { status: string; decisionNote?: string | null }) => request<MovieCollaboration>(`/api/movie-studio/projects/${projectId}/collaboration/reviews/${reviewId}/decision`, { method: "POST", body: JSON.stringify(input) }, true),
+  addMovieComment: (projectId: string, input: { targetType: string; targetId: string; body: string; parentCommentId?: string | null; mentionedUserIds?: string[] | null }) => request<MovieComment>(`/api/movie-studio/projects/${projectId}/collaboration/comments`, { method: "POST", body: JSON.stringify(input) }, true),
+  resolveMovieComment: (projectId: string, commentId: string) => request<MovieComment>(`/api/movie-studio/projects/${projectId}/collaboration/comments/${commentId}/resolve`, { method: "POST" }, true),
+  requestMovieReview: (projectId: string, input: { targetType: string; targetId: string; reviewerUserId: string; isFinal: boolean; requestNote?: string | null }) => request<MovieReview>(`/api/movie-studio/projects/${projectId}/collaboration/reviews`, { method: "POST", body: JSON.stringify(input) }, true),
+  decideMovieReview: (projectId: string, reviewId: string, input: { status: string; decisionNote?: string | null }) => request<MovieReview>(`/api/movie-studio/projects/${projectId}/collaboration/reviews/${reviewId}/decision`, { method: "POST", body: JSON.stringify(input) }, true),
   // Issue #1267 slice 1: a read-only, workspace-scoped scholarly search. It is a GET with no
   // CSRF token and no job creation, so it cannot spend credits or change any state; the abort
   // signal lets a new page or a closed panel cancel the in-flight search. Note what a call is: one
@@ -1737,6 +1776,12 @@ export const api = {
     true,
   ),
   getAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}`),
+  getAcademicWriting: (projectId: string) =>
+    request<AcademicWritingPreview>(`/api/academic-projects/${encodeURIComponent(projectId)}/writing`, { cache: "no-store" }),
+  setAcademicWriting: (projectId: string, mode: AcademicWritingMode, expectedRevision: number, previewToken: string) =>
+    request<AcademicWritingPreview>(`/api/academic-projects/${encodeURIComponent(projectId)}/writing`, {
+      method: "POST", body: JSON.stringify({ mode, expectedRevision, previewToken }),
+    }, true),
   runAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}/run`, { method: "POST", body: "{}" }, true),
   submitAcademicApproval: (
     projectId: string,
@@ -1745,9 +1790,10 @@ export const api = {
     checkpointRevision: number,
     decision: "Approved" | "RequestRevision" | "Rejected",
     notes?: string | null,
+    includedSourceIds?: string[],
   ) => request<AcademicProjectDto>(
     `/api/academic-projects/${encodeURIComponent(projectId)}/approvals/${encodeURIComponent(kind)}`,
-    { method: "POST", body: JSON.stringify({ approvalKey, checkpointRevision, decision, notes: notes ?? null }) },
+    { method: "POST", body: JSON.stringify({ approvalKey, checkpointRevision, decision, notes: notes ?? null, includedSourceIds }) },
     true,
   ),
 };
