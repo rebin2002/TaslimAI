@@ -6,7 +6,7 @@ Use this checklist when a production environment-variable or credential compromi
 
 - Pause production release, merge, and configuration changes until the incident owner records a decision.
 - Do not paste, export, print, or attach secret values. Record only secret names or categories, affected service/environment, timestamps, deployment SHA, and incident identifiers.
-- Keep the integration candidate and current production deployment unchanged until the authorized review establishes a safe disposition. This checklist does not authorize merging or releasing PR #275.
+- Keep the integration candidate and current production deployment unchanged until the authorized review establishes a safe disposition. This checklist does not authorize merging or releasing any candidate.
 
 ## Authorized credential response
 
@@ -22,7 +22,7 @@ Use this checklist when a production environment-variable or credential compromi
 - Review GitHub audit logs, repository secret-scanning alerts, push-protection events, workflow logs, artifacts, and action summaries for exposure or unauthorized access.
 - Review provider authentication and usage logs for unexpected locations, actors, models, storage operations, database access, payment activity, or quota changes. Record metadata and event IDs only.
 - Confirm that no secret value appears in repository history, tracked files, Docker build arguments, generated manifests, test output, CI logs, browser bundles, or public artifacts.
-- Run the repository-side `scripts/secret-hygiene-audit.sh` check. A pass means only that no supported high-confidence credential literal was found in tracked files; it does not verify Railway or provider runtime state.
+- Run the repository-side `scripts/secret-hygiene-audit.sh` check. It scans committed `HEAD` blob content and filenames as bytes, including supported NUL-padded UTF-16/32 little- and big-endian signatures. Findings disclose only an opaque file ordinal, location type, and pattern category—not raw filenames or matching values. A pass means only that no supported high-confidence credential pattern was found in committed `HEAD`; it does not verify uncommitted files, Railway or provider runtime state, or incident clearance.
 - Preserve the non-secret evidence packet and access-log references according to the project’s incident-retention policy.
 
 ## Release re-entry criteria

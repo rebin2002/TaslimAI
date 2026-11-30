@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
+using Taslim.Api.AcademicEvidence.Persistence;
+using Taslim.Api.AcademicIntegration.Persistence;
 using Taslim.Api.Autopilot;
 using Taslim.Api.Benchmarking;
 using Taslim.Api.Domain;
@@ -74,7 +76,6 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<MovieProductionKit> MovieProductionKits => Set<MovieProductionKit>();
     public DbSet<MovieProductionKitRevision> MovieProductionKitRevisions => Set<MovieProductionKitRevision>();
     public DbSet<MovieProductionKitReference> MovieProductionKitReferences => Set<MovieProductionKitReference>();
-    public DbSet<MovieMissingInsertDecision> MovieMissingInsertDecisions => Set<MovieMissingInsertDecision>();
     public DbSet<MovieAct> MovieActs => Set<MovieAct>();
     public DbSet<MovieSequence> MovieSequences => Set<MovieSequence>();
     public DbSet<MovieStory> MovieStories => Set<MovieStory>();
@@ -322,29 +323,6 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasIndex(item => new { item.ReferenceType, item.SourceId });
             entity.HasIndex(item => new { item.MovieProductionKitRevisionId, item.ReferenceType, item.SourceId, item.SourceRevision }).IsUnique();
             entity.HasOne(item => item.Revision).WithMany(item => item.References).HasForeignKey(item => item.MovieProductionKitRevisionId).OnDelete(DeleteBehavior.Cascade);
-        });
-        builder.Entity<MovieMissingInsertDecision>(entity =>
-        {
-            entity.HasKey(item => item.Id);
-            entity.Property(item => item.ContractVersion).HasMaxLength(80).IsRequired();
-            entity.Property(item => item.InsertType).HasMaxLength(30).IsRequired();
-            entity.Property(item => item.Description).HasMaxLength(2_000).IsRequired();
-            entity.Property(item => item.Purpose).HasMaxLength(2_000).IsRequired();
-            entity.Property(item => item.ProposalGroundingJson).HasMaxLength(4_000).IsRequired();
-            entity.Property(item => item.ContinuityAnchorJson).HasMaxLength(8_000).IsRequired();
-            entity.Property(item => item.ScreenDirectionAnchorJson).HasMaxLength(8_000).IsRequired();
-            entity.Property(item => item.ProductionKitHash).HasMaxLength(64);
-            entity.Property(item => item.Status).HasMaxLength(30).IsRequired();
-            entity.Property(item => item.ReviewNote).HasMaxLength(4_000);
-            entity.HasIndex(item => new { item.MovieProjectId, item.TimelineRevisionId, item.ProposalId }).IsUnique();
-            entity.HasIndex(item => new { item.MovieProjectId, item.Status, item.CreatedAt });
-            entity.HasIndex(item => item.TimelineRevisionId);
-            entity.HasIndex(item => item.AnchorTakeId);
-            entity.HasIndex(item => item.AnchorSelectId);
-            entity.HasOne(item => item.MovieProject).WithMany().HasForeignKey(item => item.MovieProjectId).OnDelete(DeleteBehavior.Cascade);
-            entity.HasOne(item => item.CreatedByUser).WithMany().HasForeignKey(item => item.CreatedByUserId).OnDelete(DeleteBehavior.Restrict);
-            entity.HasOne(item => item.ReviewedByUser).WithMany().HasForeignKey(item => item.ReviewedByUserId).OnDelete(DeleteBehavior.SetNull);
-            entity.HasOne(item => item.AppliedByUser).WithMany().HasForeignKey(item => item.AppliedByUserId).OnDelete(DeleteBehavior.SetNull);
         });
         builder.Entity<MovieAct>(entity =>
         {
@@ -1137,7 +1115,12 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(item => item.QcResultJson).HasMaxLength(20_000);
             entity.Property(item => item.ProvenanceJson).HasMaxLength(20_000);
             entity.HasIndex(item => new { item.MovieShotId, item.RequestedAt });
+            entity.Property(item => item.SupersededByMasterId).IsConcurrencyToken();
             entity.HasIndex(item => new { item.SourceTakeId, item.TargetProfile, item.SupersededByMasterId });
+            entity.HasIndex(item => new { item.SourceTakeId, item.TargetProfile })
+                .HasDatabaseName("UX_MovieFinalMasters_ActiveTakeProfile")
+                .IsUnique()
+                .HasFilter("\"SupersededByMasterId\" IS NULL");
             entity.HasIndex(item => item.SourceAssetId);
             entity.HasIndex(item => item.OutputAssetId);
             entity.HasOne(item => item.MovieProject).WithMany().HasForeignKey(item => item.MovieProjectId).OnDelete(DeleteBehavior.Cascade);
@@ -1756,6 +1739,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasKey(finalization => finalization.Id);
             entity.Property(finalization => finalization.IdempotencyKey).HasMaxLength(180).IsRequired();
             entity.Property(finalization => finalization.State).HasMaxLength(20).IsRequired();
+            entity.Property(finalization => finalization.ResultCategory).HasMaxLength(40);
+            entity.Property(finalization => finalization.ResultCode).HasMaxLength(100);
             entity.Property(finalization => finalization.ClaimedAt).IsRequired();
             entity.HasIndex(finalization => new { finalization.GenerationJobId, finalization.IdempotencyKey }).IsUnique();
             entity.HasIndex(finalization => new { finalization.State, finalization.ClaimExpiresAt });
@@ -2369,5 +2354,11 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasIndex(item => item.ItemKey).IsUnique();
             entity.HasIndex(item => new { item.Approved, item.Kind, item.ConsumedByWaveKey });
         });
+
+        // Academic Research Studio (integration commit for #1267): the Phase B evidence
+        // lane and this lane's workflow tables keep their schema inside their own folders
+        // behind Apply*Model extensions, so a later lane change never edits this body.
+        builder.ApplyAcademicEvidenceModel();
+        builder.ApplyAcademicIntegrationModel();
     }
 }
