@@ -239,6 +239,7 @@ public sealed partial class AcademicExportIntegrationTests
     [InlineData("{")]
     [InlineData("null")]
     [InlineData("{\"legacyVersion\": 1}")]
+    [InlineData("null-chapters")]
     public async Task Report_still_opens_and_exports_when_optional_writing_checkpoint_is_unreadable(string savedJson)
     {
         var owner = await RegisterAsync("Legacy report owner");
@@ -246,8 +247,15 @@ public sealed partial class AcademicExportIntegrationTests
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            await db.Set<AcademicWorkflowProjectEntity>().Where(project => project.ProjectId == id)
-                .ExecuteUpdateAsync(setters => setters.SetProperty(project => project.SnapshotJson, savedJson));
+            var row = await db.Set<AcademicWorkflowProjectEntity>().SingleAsync(project => project.ProjectId == id);
+            if (savedJson == "null-chapters")
+            {
+                var snapshot = AcademicWorkflowSerialization.Deserialize(row.SnapshotJson);
+                snapshot.Chapters = null!;
+                savedJson = AcademicWorkflowSerialization.Serialize(snapshot);
+            }
+            row.SnapshotJson = savedJson;
+            await db.SaveChangesAsync();
         }
         var summary = await owner.Client.GetFromJsonAsync<JsonElement>($"/api/academic-export/jobs/{id}/report");
         Assert.Equal(id, summary.GetProperty("jobId").GetGuid());

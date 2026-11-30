@@ -11,7 +11,7 @@ public sealed class AcademicWorkflowReport
 {
     public static bool HasVerifiedReport(AcademicWorkflowSnapshot snapshot) =>
         snapshot.State == AcademicProjectState.Completed && snapshot.Verification?.Passed == true &&
-        snapshot.ReportJobId == snapshot.ProjectId && snapshot.PendingApproval is null && snapshot.Chapters.Count > 0;
+        snapshot.ReportJobId == snapshot.ProjectId && snapshot.PendingApproval is null && snapshot.Chapters is { Count: > 0 };
 
     public static Guid? OwnerUserId(AcademicWorkflowSnapshot snapshot) =>
         snapshot.CreatedByUserId ?? snapshot.Approvals.LastOrDefault(approval =>

@@ -10,7 +10,7 @@ public sealed record AcademicWritingChange(string ChapterId, string Heading, str
 public static class AcademicWritingStyle
 {
     private static readonly (string Plural, string Singular)[] EnglishCountNouns =
-        [("works", "work"), ("records", "record"), ("sources", "source")];
+        [("works", "work"), ("records", "record"), ("sources", "source"), ("peer-reviewed sources", "peer-reviewed source")];
 
     public static string Mode(AcademicWorkflowSnapshot snapshot) =>
         snapshot.WritingEdits is { Count: > 0 } ? "humanized" : "original";
@@ -60,11 +60,16 @@ public static class AcademicWritingStyle
             {
                 Conclusion = "The cited passages show what the abstract of {0} work reports. Questions beyond those passages remain open until the relevant studies and their full texts can be examined.",
                 AbstractGroup = "The comparison draws on passages selected from the abstract of {0} work.",
+                Selection = "The search identified {0} records within its limits, and {3} contained bibliographic details only. Screening retained {1} records. Passages from the abstract of {2} work informed this review.",
             };
         var knownYears = snapshot.Sources.Where(item => cited.Contains(item.SourceId) && item.PublicationYear.HasValue)
             .Select(item => item.PublicationYear!.Value).ToArray();
         var metadata = snapshot.Sources.Count(s => s.AccessLevel == AcademicAccessLevel.MetadataOnly);
         Pair(source.Selection, fluent.Selection, snapshot.Sources.Count, snapshot.IncludedSourceIds.Count, cited.Count, metadata);
+        if (locale == "en" && knownYears.Length > 0 && knownYears.Min() == knownYears.Max())
+            fluent = fluent with { Years = "Publication dates are available for {2} cited works, all published in {0}." };
+        if (knownYears.Length == 1 && locale == "en")
+            fluent = fluent with { Years = "A publication date is available for {2} cited work, published in {0}." };
         if (knownYears.Length > 0)
             Pair(source.Years, fluent.Years, knownYears.Min(), knownYears.Max(), knownYears.Length);
         var retractions = snapshot.Sources.Count(s => s.IsRetracted);
