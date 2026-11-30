@@ -58,31 +58,17 @@ policy_violations() {
     return 0
   fi
 
-  # 1. group present and scoped per workflow + branch/pull-request lane.
-  group_line="$(grep -E '^[[:space:]]*group:' <<<"$block" | head -n1 || true)"
-  if [[ -z "$group_line" ]]; then
-    printf 'concurrency.group missing\n'
-  else
-    grep -q 'github\.workflow' <<<"$group_line" \
-      || printf 'concurrency.group must include the workflow id so independent gates do not cancel each other.\n'
-    grep -q 'github\.head_ref' <<<"$group_line" \
-      || printf 'concurrency.group must key on the pull-request lane (github.head_ref).\n'
-    grep -q 'github\.ref' <<<"$group_line" \
-      || printf 'concurrency.group must key on the push ref (github.ref).\n'
+  # Match both expressions in full. A shared group can drop pending main runs,
+  # and an extra boolean clause can silently re-enable cancellation on main.
+  local expected_group="\${{ github.workflow }}-\${{ github.event.pull_request.number || 0 }}-\${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref }}"
+  local expected_cancel="\${{ github.ref != 'refs/heads/main' }}"
+  group_line="$(sed -nE 's/^[[:space:]]+group:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' <<<"$block")"
+  cil="$(sed -nE 's/^[[:space:]]+cancel-in-progress:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' <<<"$block")"
+  if [[ "$group_line" != "$expected_group" ]]; then
+    printf 'concurrency.group must isolate PRs by number and assign each main run a unique group.\n'
   fi
-
-  # 2/3. cancel-in-progress must be a conditional expression that never supersedes main.
-  cil="$(grep -E '^[[:space:]]*cancel-in-progress:' <<<"$block" | head -n1 || true)"
-  if [[ -z "$cil" ]]; then
-    printf 'concurrency.cancel-in-progress missing\n'
-  else
-    if grep -Eq 'cancel-in-progress:[[:space:]]*true[[:space:]]*$' <<<"$cil"; then
-      printf 'cancel-in-progress must not be a hardcoded true (main runs could be superseded).\n'
-    fi
-    grep -q '\${{' <<<"$cil" \
-      || printf 'cancel-in-progress must be a conditional expression.\n'
-    grep -Eq "github\.ref[[:space:]]*!=[[:space:]]*'refs/heads/main'" <<<"$cil" \
-      || printf "cancel-in-progress must exclude refs/heads/main (github.ref != 'refs/heads/main').\n"
+  if [[ "$cil" != "$expected_cancel" ]]; then
+    printf 'cancel-in-progress must supersede stale runs only outside main.\n'
   fi
 
   return 0
@@ -122,7 +108,7 @@ on: [push]
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 0 }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   gate:
@@ -149,7 +135,7 @@ cat > "$temp_dir/hardcoded-cancel.yml" <<'FIXTURE'
 name: Unsafe hardcoded cancel
 on: [push]
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 0 }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref }}
   cancel-in-progress: true
 jobs:
   gate:
@@ -161,7 +147,7 @@ cat > "$temp_dir/main-superseded.yml" <<'FIXTURE'
 name: Unsafe main-superseding cancel
 on: [push]
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 0 }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref }}
   cancel-in-progress: ${{ true }}
 jobs:
   gate:
@@ -185,7 +171,7 @@ cat > "$temp_dir/static-false.yml" <<'FIXTURE'
 name: Unsafe static cancel
 on: [push]
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 0 }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref }}
   cancel-in-progress: false
 jobs:
   gate:
@@ -212,6 +198,10 @@ expect_accepted() {
   fi
 }
 
+sed "s@'refs/heads/main' }}@'refs/heads/main' || true }}@" "$temp_dir/compliant.yml" > "$temp_dir/extra-clause.yml"
+expect_rejected 'extra cancel clause' "$temp_dir/extra-clause.yml"
+sed 's/github.run_id || //g' "$temp_dir/compliant.yml" > "$temp_dir/shared-main.yml"
+expect_rejected 'reused main group' "$temp_dir/shared-main.yml"
 expect_accepted 'compliant reference' "$temp_dir/compliant.yml"
 expect_rejected 'no concurrency' "$temp_dir/no-concurrency.yml"
 expect_rejected 'hardcoded true' "$temp_dir/hardcoded-cancel.yml"
