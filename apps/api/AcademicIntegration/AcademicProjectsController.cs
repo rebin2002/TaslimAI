@@ -136,7 +136,8 @@ public sealed record AcademicProjectDto(
     IReadOnlyList<AcademicEvidenceItem> Evidence,
     IReadOnlyList<AcademicTheme> Themes,
     IReadOnlyList<AcademicChapterDraft> Chapters,
-    Guid? ReportJobId);
+    Guid? ReportJobId,
+    string WritingMode = "original");
 
 public sealed record AcademicWorkflowSourceDto(
     string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
@@ -236,7 +237,7 @@ public sealed record AcademicCheckpointDto(
 /// </summary>
 [ApiController]
 [Authorize]
-public sealed class AcademicProjectsController(
+public sealed partial class AcademicProjectsController(
     AcademicProjectsService service,
     DbContext db,
     WorkspaceAccessService access) : ControllerBase
@@ -546,6 +547,7 @@ public sealed class AcademicProjectsController(
         var stale = await service.IsProjectionStaleAsync(snapshot.ProjectId, cancellationToken);
 
         var screening = snapshot.Screening.ToLookup(item => item.SourceId, StringComparer.Ordinal);
+        var ownsReport = snapshot.ReportJobId.HasValue && AcademicWorkflowReport.OwnerUserId(snapshot) == GetUserId();
         return new AcademicProjectDto(
             Summary(snapshot),
             [.. snapshot.Stages.Select(stage => new AcademicStageDto(
@@ -603,8 +605,8 @@ public sealed class AcademicProjectsController(
                     AcademicSources.AcademicProviderLinkPolicy.Project(source.Url),
                     review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote);
             })],
-            snapshot.Evidence, snapshot.Themes, snapshot.Chapters,
-            snapshot.ReportJobId.HasValue && AcademicWorkflowReport.OwnerUserId(snapshot) == GetUserId() ? snapshot.ReportJobId : null);
+            snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
+            ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original");
     }
 
     private static AcademicResearchPlanDto ToPlan(AcademicResearchPlan plan) => new(

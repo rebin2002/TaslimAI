@@ -105,6 +105,8 @@ builder.Services.AddSwaggerGen();
 
 var connectionString = DatabaseConnectionString.Resolve(builder.Configuration);
 builder.Services.AddDbContext<TaslimDbContext>(options => options.UseNpgsql(connectionString));
+if (builder.Configuration.GetValue("Database:ApplyMigrations", isProduction))
+    builder.Services.AddHostedService<DatabaseStartupService>();
 builder.Services.AddDataProtection()
     .SetApplicationName("Taslim.Api")
     .PersistKeysToDbContext<TaslimDbContext>();
@@ -263,7 +265,10 @@ builder.Services.AddOptions<ProviderCapabilityRegistryOptions>()
     .ValidateOnStart();
 builder.Services.AddSingleton<IValidateOptions<ProviderCapabilityRegistryOptions>, ProviderCapabilityRegistryOptionsValidator>();
 builder.Services.AddSingleton<IProviderCapabilityRegistry, ProviderCapabilityRegistry>();
-builder.Services.Configure<GenerationJobOptions>(builder.Configuration.GetSection("GenerationJobs"));
+builder.Services.AddOptions<GenerationJobOptions>()
+    .Bind(builder.Configuration.GetSection("GenerationJobs"))
+    .ValidateOnStart();
+builder.Services.AddSingleton<IValidateOptions<GenerationJobOptions>, GenerationJobOptionsValidator>();
 builder.Services.PostConfigure<GenerationJobOptions>(options =>
     options.WorkerEnabled = builder.Configuration.GetValue("GenerationJobs:WorkerEnabled", !builder.Environment.IsEnvironment("Testing")));
 builder.Services.Configure<ProviderResilienceOptions>(builder.Configuration.GetSection("ProviderResilience"));
@@ -689,17 +694,14 @@ app.MapGet("/readiness", ReadinessEndpoint)
     .AllowAnonymous();
 app.MapControllers();
 
-if (builder.Configuration.GetValue("Database:ApplyMigrations", isProduction))
+var shutdown = app.Lifetime.ApplicationStopping;
+try
 {
-    await using var scope = app.Services.CreateAsyncScope();
-    var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Taslim.DatabaseMigration");
-    await DatabaseMigrator.ApplyAsync(db, logger);
-    await using var roleScope = app.Services.CreateAsyncScope();
-    var roleLogger = roleScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Taslim.AdminBootstrap");
-    await AdminRoleBootstrapper.EnsureConfiguredAdministratorsAsync(roleScope.ServiceProvider, builder.Configuration, roleLogger);
+    app.Run();
 }
-
-app.Run();
+catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+{
+    // The host was asked to stop before it finished starting.
+}
 
 public partial class Program;
