@@ -400,6 +400,8 @@ const enCopy = {
 /** Capability, stage and validation copy. */
 const enStatus = {
   "intake.heading": "Project sources",
+  "intake.startRevision": "Start a new project from this plan",
+  "intake.revisionHint": "Reuse this research brief to choose fresh sources and build a separate report. Your original report stays in Saved projects.",
   "intake.fromStudent": "Added by you",
   "intake.full": "This project’s source list is full. Remove a record here to make room for another source.",
   "intake.remove": "Remove from project",
@@ -622,6 +624,8 @@ const enStatus = {
  */
 const ar: Partial<Record<AcademicStringKey, string>> = {
   "intake.heading": "مصادر المشروع",
+  "intake.startRevision": "بدء مشروع جديد من هذه الخطة",
+  "intake.revisionHint": "أعد استخدام موجز البحث لاختيار مصادر جديدة وإعداد تقرير منفصل. يبقى التقرير الأصلي ضمن المشاريع المحفوظة.",
   "intake.fromStudent": "أضفته بنفسك",
   "intake.full": "قائمة المصادر ممتلئة. احذف سجلًا من هنا لتتمكن من إضافة مصدر آخر.",
   "intake.remove": "إزالة من المشروع",
@@ -886,6 +890,8 @@ const ar: Partial<Record<AcademicStringKey, string>> = {
 /** Kurdish (Sorani) copy for the interactive labels; see the note on `ar`. */
 const ku: Partial<Record<AcademicStringKey, string>> = {
   "intake.heading": "سەرچاوەکانی پڕۆژە",
+  "intake.startRevision": "دەستپێکردنی پڕۆژەیەکی نوێ لەم پلانەوە",
+  "intake.revisionHint": "پوختەی توێژینەوەکە دووبارە بەکاربهێنە بۆ هەڵبژاردنی سەرچاوەی نوێ و ئامادەکردنی ڕاپۆرتێکی جیاواز. ڕاپۆرتە ڕەسەنەکە لە پڕۆژە پاشەکەوتکراوەکاندا دەمێنێتەوە.",
   "intake.fromStudent": "خۆت زیادت کردووە",
   "intake.full": "لیستی سەرچاوەکانی ئەم پڕۆژەیە پڕە. تۆمارێک لێرە بسڕەوە بۆ ئەوەی شوێن بۆ سەرچاوەیەکی تر بکرێتەوە.",
   "intake.remove": "لابردن لە پڕۆژە",

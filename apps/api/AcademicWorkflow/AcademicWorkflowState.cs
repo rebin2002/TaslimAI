@@ -45,9 +45,11 @@ public sealed class AcademicWorkflowSnapshot
     public bool DiscoveryPartial { get; set; }
     // A new source review can produce identical text but must execute and approve its own downstream checkpoints.
     public long? SourceReviewRevision { get; set; }
-    public bool HadRemovedPrivateSource { get; set; }
+    // Source removal or copying the brief of a private project preserves creator-only access.
+    public bool RestrictToCreator { get; set; }
+    public Guid? CopiedFromProjectId { get; init; }
     [JsonIgnore]
-    public bool HasPrivateSourceHistory => HadRemovedPrivateSource || Sources.Any(s => s.ReviewedPdf is not null);
+    public bool HasPrivateSourceHistory => RestrictToCreator || Sources.Any(s => s.ReviewedPdf is not null);
     /// <summary>Set in the same transaction that saves the verified report and bibliography.</summary>
     public Guid? ReportJobId { get; set; }
     // Only the presentation of the report changes. Chapters remain the original verified artifact.

@@ -51,6 +51,8 @@ public partial class AcademicProjectsApiTests
         var empty = (await store.LoadAsync(state.ProjectId, default))!;
         Assert.Empty(empty.Sources);
         Assert.True(service.CanEditSources(empty, owner));
+        var matrix = await client.GetFromJsonAsync<JsonElement>($"/api/academic-projects/{state.ProjectId}/evidence-matrix");
+        Assert.Equal(0, matrix.GetProperty("cells").GetArrayLength());
 
         var added = await service.ReviewSourcesAsync(empty, chosen, owner, default);
         Assert.Equal(AcademicProjectServiceStatus.Ok, added.Status);
@@ -112,7 +114,78 @@ public partial class AcademicProjectsApiTests
         Assert.Equal(chosen.SourceId, unchanged.Sources.Single().SourceId);
     }
 
-    private static AcademicWorkflowSnapshot SourceReviewFixture(Guid workspaceId, Guid owner)
+    [Fact]
+    public async Task Completed_report_revision_copies_only_the_brief_and_protects_both_private_projects()
+    {
+        var (client, workspaceId) = await RegisterAsync();
+        var (peer, peerWorkspace) = await RegisterAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var owner = await db.WorkspaceMembers.Where(m => m.WorkspaceId == workspaceId).Select(m => m.UserId).SingleAsync();
+        var peerId = await db.WorkspaceMembers.Where(m => m.WorkspaceId == peerWorkspace).Select(m => m.UserId).SingleAsync();
+        db.WorkspaceMembers.Add(new Taslim.Api.Domain.WorkspaceMember
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspaceId, UserId = peerId, Role = Taslim.Api.Domain.WorkspaceRole.Member, JoinedAt = DateTime.UtcNow,
+        });
+        var state = SourceReviewFixture(workspaceId, owner, 2);
+        var citation = state.Sources[0] with { SourceId = "S000000000001", AccessLevel = AcademicAccessLevel.Abstract };
+        state.Sources = [citation, AcademicWorkflowFixtures.Sources()[1] with
+        {
+            ReviewedPdf = new(Guid.NewGuid(), "private-paper.pdf", 2, "A private passage."),
+            AccessLevel = AcademicAccessLevel.FullText,
+        }];
+        state.Screening = [state.Screening[0] with { SourceId = citation.SourceId }];
+        state.Evidence = [state.Evidence[0] with { SourceId = citation.SourceId, Locator = null }];
+        state.Chapters = [new()
+        {
+            ChapterId = "discussion", Heading = "Discussion", Blocks = [new()
+            {
+                BlockId = "e1", Kind = AcademicBlockKind.Paragraph, Text = state.Evidence[0].Content,
+                CitationSourceIds = [citation.SourceId],
+            }],
+        }];
+        state.Budget.Add(new() { Attempt = 1, AttemptKey = "old-discovery", Stage = AcademicStage.Discover,
+            ReservedUsd = 0.1m, ReservedProviderCalls = 3 });
+        state.State = AcademicProjectState.Completed;
+        state.PendingApproval = null;
+        state.Verification = new() { Passed = true, ChecksRun = AcademicIntegrityGuard.RequiredVerificationChecks };
+        var report = new AcademicWorkflowReport().Materialize(state);
+        db.GenerationJobs.Add(report);
+        await db.SaveChangesAsync();
+        state.ReportJobId = report.Id;
+        var store = scope.ServiceProvider.GetRequiredService<IAcademicWorkflowStateStore>();
+        Assert.True(await store.TryCreateAsync(state, default));
+        var original = AcademicWorkflowSerialization.Serialize(state);
+        var path = $"/api/academic-projects/{state.ProjectId}/revision";
+        var request = new { requestKey = Guid.NewGuid(), expectedRevision = state.Revision };
+
+        Assert.Equal(HttpStatusCode.NotFound, (await PostJsonAsync(peer, path, request)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await PostJsonAsync(client, path, new { request.requestKey, expectedRevision = state.Revision - 1 })).StatusCode);
+        var created = await PostJsonAsync(client, path, request);
+        Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync());
+        var dto = await created.Content.ReadFromJsonAsync<JsonElement>();
+        var id = dto.GetProperty("project").GetProperty("projectId").GetGuid();
+        Assert.NotEqual(report.Id, id);
+        var copy = (await store.LoadAsync(id, default))!;
+        Assert.Equal(JsonSerializer.Serialize(state.Request), JsonSerializer.Serialize(copy.Request with { RequestKey = state.RequestKey }));
+        Assert.Equal(AcademicProjectState.Running, copy.State);
+        Assert.Equal(0, copy.Revision);
+        Assert.Null(copy.Plan);
+        Assert.Null(copy.ReportJobId);
+        Assert.Empty(copy.Sources);
+        Assert.Empty(copy.Evidence);
+        Assert.Empty(copy.Chapters);
+        Assert.Empty(copy.Approvals);
+        Assert.Empty(copy.Budget);
+        Assert.Equal(HttpStatusCode.NotFound, (await peer.GetAsync($"/api/academic-projects/{id}")).StatusCode);
+        var replay = await PostJsonAsync(client, path, request);
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        Assert.Equal(id, (await replay.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid());
+        Assert.Equal(original, AcademicWorkflowSerialization.Serialize((await store.LoadAsync(state.ProjectId, default))!));
+        Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
+    }
+
+    private static AcademicWorkflowSnapshot SourceReviewFixture(Guid workspaceId, Guid owner, int sourceLimit = 1)
     {
         var id = Guid.NewGuid();
         var now = DateTime.UtcNow;
@@ -120,7 +193,7 @@ public partial class AcademicProjectsApiTests
         {
             ProjectId = id, WorkspaceId = workspaceId, CreatedByUserId = owner, CreatedAtUtc = now,
             RequestKey = id.ToString(), Request = AcademicWorkflowFixtures.Request(id.ToString()) with
-                { WorkspaceId = workspaceId, MaxDiscoverySources = 1 },
+                { WorkspaceId = workspaceId, MaxDiscoverySources = sourceLimit },
             Plan = AcademicWorkflowFixtures.Plan(), Revision = 8, State = AcademicProjectState.AwaitingApproval,
             Sources = [AcademicWorkflowFixtures.Sources()[0]],
             Screening = [AcademicWorkflowFixtures.Screening()[0]], Evidence = [AcademicWorkflowFixtures.Evidence()[0]],

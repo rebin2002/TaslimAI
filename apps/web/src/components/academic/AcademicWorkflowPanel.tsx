@@ -252,33 +252,38 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       .sort((left, right) => right.updatedAtUtc.localeCompare(left.updatedAtUtc)));
   }
 
-  async function createAndRun() {
-    if (!workspaceId || !canStart || busy || listing) return;
+  async function createAndRun(original?: AcademicProjectDto) {
+    if (!workspaceId || busy || listing || writingBusy) return;
+    if (original ? !original.canStartRevision || original.project.projectId !== selectedIdRef.current : !canStart) return;
     const operationWorkspaceGeneration = workspaceGenerationRef.current;
     const operationIntentGeneration = ++intentGenerationRef.current;
-    selectedIdRef.current = "";
-    setSelectedId("");
-    setProject(null);
+    if (!original) {
+      selectedIdRef.current = "";
+      setSelectedId("");
+      setProject(null);
+    }
     const isCurrentOperation = () => isCurrentAcademicProjectIntent(
       workspaceId, operationWorkspaceGeneration, operationIntentGeneration,
       workspaceIdRef.current, workspaceGenerationRef.current, intentGenerationRef.current,
     );
-    const draft = toCreateInput(brief, chapterHeadings, language, "");
-    const signature = JSON.stringify({ ...draft, requestKey: undefined });
+    const signature = original
+      ? JSON.stringify(["revision", original.project.projectId, original.project.revision])
+      : JSON.stringify(toCreateInput(brief, chapterHeadings, language, ""));
     if (!requestKeyRef.current || requestKeyRef.current.signature !== signature) {
       requestKeyRef.current = { signature, key: requestKey() };
     }
-    const input = { ...draft, requestKey: requestKeyRef.current.key };
-    const operationRequestKey = input.requestKey;
+    const operationRequestKey = requestKeyRef.current.key;
     setBusy(true);
     setError("");
     try {
-      const created = await api.createAcademicProject(workspaceId, input);
+      const created = original
+        ? await api.startAcademicRevision(original.project.projectId, original.project.revision, operationRequestKey)
+        : await api.createAcademicProject(workspaceId, toCreateInput(brief, chapterHeadings, language, operationRequestKey));
       // The server accepted this logical Create. A later click is a new project,
       // while failures before this response keep the key available for a retry.
       if (requestKeyRef.current?.key === operationRequestKey) requestKeyRef.current = null;
       if (!isCurrentOperation()) return;
-      if (created.project.workspaceId !== workspaceId) {
+      if (created.project.workspaceId !== workspaceId || created.project.projectId === original?.project.projectId) {
         setError(t("workflow.accessChanged"));
         return;
       }
@@ -288,8 +293,12 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
         && prepared.project.workspaceId === workspaceId) remember(prepared);
     } catch (cause) {
       if (!isCurrentOperation()) return;
+      if (original && cause instanceof ApiError && cause.status === 409 && selectedIdRef.current === original.project.projectId) {
+        await refreshAfterConflict(original.project.projectId, workspaceId, isCurrentOperation);
+        return;
+      }
       setError(safeAcademicError(cause, t));
-      if (requestKeyRef.current?.key) {
+      if (!original && requestKeyRef.current?.key === operationRequestKey) {
         try {
           const rows = await api.listAcademicProjects(workspaceId);
           if (!isCurrentOperation()) return;
@@ -549,6 +558,15 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                 <span className={styles.workflowState}>{displayedProject.project.state}</span>
               </div>
 
+              {displayedProject.canStartRevision ? (
+                <div>
+                  <p id="academic-revision-hint" className={styles.workflowSubtle}>{t("intake.revisionHint")}</p>
+                  <button type="button" className={styles.secondaryButton} aria-describedby="academic-revision-hint"
+                    disabled={listing || busy || writingBusy} onClick={() => void createAndRun(displayedProject)}>
+                    {t("intake.startRevision")}
+                  </button>
+                </div>
+              ) : null}
               {plan ? <PlanArtifact plan={plan} t={t} labels={labels} /> : (
                 <p className={styles.workflowNotice} role="status">{t("workflow.planNotPrepared")}</p>
               )}

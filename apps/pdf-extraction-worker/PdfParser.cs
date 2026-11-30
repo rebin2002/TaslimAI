@@ -44,6 +44,7 @@ internal static class PdfParser
     {
         var text = new StringBuilder();
         long rawLength = 0;
+        var truncated = false;
         foreach (var page in document.GetPages())
         {
             var heading = $"[Page {page.Number}]";
@@ -57,11 +58,9 @@ internal static class PdfParser
                 var separator = remaining.IndexOfAny('\r', '\n');
                 var line = separator < 0 ? remaining : remaining[..separator];
                 // Distinguish the physical page headings emitted above from page text.
-                if (line.StartsWith("[Page ", StringComparison.Ordinal) || line.StartsWith("[Document content truncated", StringComparison.Ordinal))
-                {
-                    if (!AppendLine(" " + line.ToString())) return Ready();
-                }
-                else if (!AppendLine(line)) return Ready();
+                var escape = line.StartsWith("[Page ", StringComparison.Ordinal)
+                    || line.StartsWith("[Document content truncated", StringComparison.Ordinal);
+                if (!AppendLine(line, escape)) return Ready();
                 if (separator < 0) break;
                 var separatorLength = remaining[separator..].StartsWith("\r\n", StringComparison.Ordinal) ? 2 : 1;
                 remaining = remaining[(separator + separatorLength)..];
@@ -69,16 +68,22 @@ internal static class PdfParser
         }
         return text.Length == 0 ? PdfExtractionResult.Failed("EXTRACTION_EMPTY", "{\"kind\":\"pdf\"}") : Ready();
 
-        bool AppendLine(ReadOnlySpan<char> line)
+        bool AppendLine(ReadOnlySpan<char> line, bool escape = false)
         {
             var normalized = line.TrimEnd();
             var available = maximumCharacters - text.Length;
+            if (escape && available > 0)
+            {
+                text.Append(' ');
+                available--;
+            }
             if (normalized.Length < available)
             {
                 text.Append(normalized).Append('\n');
                 return true;
             }
 
+            truncated = true;
             text.Append(normalized[..available]);
             text.Length = Math.Max(0, maximumCharacters - 80);
             text.Append("\n\n[Document content truncated for context safety.]");
@@ -86,6 +91,6 @@ internal static class PdfParser
         }
 
         PdfExtractionResult Ready() => new(PdfExtractionStatus.Ready, text.ToString(), text.Length,
-            $"{{\"kind\":\"pdf\",\"bounded\":{(rawLength > text.Length ? "true" : "false")} }}");
+            $"{{\"kind\":\"pdf\",\"bounded\":{(truncated || rawLength > text.Length ? "true" : "false")} }}");
     }
 }

@@ -893,6 +893,7 @@ export type AcademicWritingPreview = {
 };
 export type AcademicProjectDto = {
   canEditSources?: boolean;
+  canStartRevision?: boolean;
   maxDiscoverySources?: number;
   project: AcademicProjectSummary;
   stages: AcademicProjectStage[];
@@ -1810,6 +1811,9 @@ export const api = {
     true,
   ),
   getAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}`),
+  startAcademicRevision: (id: string, expectedRevision: number, requestKey: string) =>
+    request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/revision`,
+      generationInit({ method: "POST", body: JSON.stringify({ expectedRevision, requestKey }) }, requestKey), true),
   lookupAcademicSource: (id: string, query: string, expectedRevision: number, signal?: AbortSignal) =>
     request<AcademicCatalogLookup>(`/api/academic-projects/${encodeURIComponent(id)}/sources/lookup`,
       { method: "POST", body: JSON.stringify({ query, expectedRevision }), signal }, true),

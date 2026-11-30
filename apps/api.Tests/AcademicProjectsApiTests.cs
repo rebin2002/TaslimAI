@@ -497,7 +497,11 @@ public partial class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFac
             item.GetString()!.Contains("scholarly books", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.GetProperty("inclusionCriteria").EnumerateArray(), item =>
             item.GetString()!.Contains("journal articles", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(6, plan.GetProperty("searchStrategy").GetArrayLength());
+        var searches = plan.GetProperty("searchStrategy").EnumerateArray()
+            .GroupBy(item => item.GetProperty("query").GetString()).ToArray();
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan Region of Iraq", "pharmaceutical market access", "medicine regulation" },
+            searches.Select(group => group.Key));
+        Assert.All(searches, group => Assert.Equal(3, group.Count()));
         Assert.Equal("ScholarlyRecords", plan.GetProperty("searchStrategy")[0].GetProperty("collection").GetString());
         Assert.Equal("JournalAndIdentifierRecords", plan.GetProperty("searchStrategy")[1].GetProperty("collection").GetString());
         Assert.Equal("BookRecords", plan.GetProperty("searchStrategy")[2].GetProperty("collection").GetString());

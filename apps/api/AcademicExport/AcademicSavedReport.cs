@@ -308,14 +308,16 @@ public static class AcademicSavedReportReader
         return ordered.Select(source =>
         {
             var citation = AcademicScholarlyCitation.Read(job, source);
+            var extracted = !string.IsNullOrWhiteSpace(source.ExtractedText);
+            // The recorded page and retained passage survive a cleanup of the original upload.
+            var reviewedPdf = citation?.ReviewedPdfPage is > 0 && extracted;
             var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase)
-                || source.StoredFileId is not null;
+                || source.StoredFileId is not null || reviewedPdf;
             // Three different claims, kept apart on purpose. A search-result snippet, or an excerpt the
             // pipeline saved beside it, says that SOMETHING was retrieved about the work; it does not
             // say anybody in this workspace opened the work. Marking either as "content accessed" made
             // the bibliography imply a reading that the persisted state never proved — and the panel's
             // own count said "full text reviewed here" about exactly those rows.
-            var extracted = !string.IsNullOrWhiteSpace(source.ExtractedText);
             var excerptOnly = !extracted
                 && (!string.IsNullOrWhiteSpace(source.Snippet) || source.Evidence.Count > 0);
             var (tier, note) = uploaded

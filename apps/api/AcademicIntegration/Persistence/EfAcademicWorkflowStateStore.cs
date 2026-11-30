@@ -46,7 +46,14 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
         return json is null ? null : AcademicWorkflowSerialization.Deserialize(json);
     }
 
-    public async Task<bool> TryCreateAsync(AcademicWorkflowSnapshot snapshot, CancellationToken cancellationToken)
+    public Task<bool> TryCreateAsync(AcademicWorkflowSnapshot snapshot, CancellationToken cancellationToken) =>
+        TryCreateCoreAsync(snapshot, null, null, cancellationToken);
+
+    internal Task<bool> TryCreateRevisionAsync(AcademicWorkflowSnapshot snapshot, Guid originalId, long originalRevision,
+        CancellationToken cancellationToken) => TryCreateCoreAsync(snapshot, originalId, originalRevision, cancellationToken);
+
+    private async Task<bool> TryCreateCoreAsync(AcademicWorkflowSnapshot snapshot, Guid? originalId, long? originalRevision,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var now = DateTime.UtcNow;
@@ -75,7 +82,16 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
             CommittedAtUtc = row.CreatedAtUtc,
         };
 
-        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
+        await using var transaction = originalId is null ? await _db.Database.BeginTransactionAsync(cancellationToken) :
+            await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+        if (originalId is Guid sourceId && !await _db.Set<AcademicWorkflowProjectEntity>().AnyAsync(e =>
+            e.ProjectId == sourceId && e.WorkspaceId == snapshot.WorkspaceId && e.Revision == originalRevision &&
+            e.State == nameof(AcademicProjectState.Completed) && _db.Set<Domain.WorkspaceMember>().Any(m =>
+                m.UserId == snapshot.CreatedByUserId && m.WorkspaceId == e.WorkspaceId && !m.Workspace.IsArchived), cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
 
         // Fast path before touching the change tracker: a replayed intake (same project id
         // or the same (workspace, request-key) pair) loses immediately, so a retry of a

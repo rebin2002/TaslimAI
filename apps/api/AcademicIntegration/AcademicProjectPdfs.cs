@@ -154,12 +154,14 @@ internal static class AcademicPdfPages
     internal static string? SelectPassage(string? extracted, int pageNumber, string? candidate)
     {
         if (candidate is not { Length: > 0 and <= 2000 }) return null;
-        var passage = AcademicAccessRules.NormalizeForContainment(candidate);
-        if (passage.Length is 0 or > AcademicIntegrityGuard.MaxQuoteCharacters ||
-            passage.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length > 25) return null;
+        var words = candidate.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length is 0 or > 25) return null;
+        var passage = string.Join(' ', words);
+        if (passage.Length > AcademicIntegrityGuard.MaxQuoteCharacters) return null;
         var page = Read(extracted).FirstOrDefault(p => p.PageNumber == pageNumber);
-        return page is not null && AcademicAccessRules.NormalizeForContainment(page.Text).Contains(passage, StringComparison.Ordinal)
-            ? passage : null;
+        if (page is null) return null;
+        var pageText = string.Join(' ', page.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return pageText.Contains(passage, StringComparison.Ordinal) ? passage : null;
     }
 
     internal static IReadOnlyList<AcademicPdfPage> Read(string? extracted)

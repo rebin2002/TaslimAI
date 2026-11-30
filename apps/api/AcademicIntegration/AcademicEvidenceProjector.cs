@@ -36,7 +36,7 @@ public sealed class AcademicEvidenceProjector(ILiteratureAppraiser appraiser, IA
 
     /// <summary>True when there is anything worth projecting yet.</summary>
     public static bool HasProjectableArtifacts(AcademicWorkflowSnapshot snapshot) =>
-        snapshot.Plan is not null && snapshot.Sources.Count > 0;
+        snapshot.Plan is not null && (snapshot.Sources.Count > 0 || snapshot.SourceReviewRevision is not null);
 
     /// <summary>
     /// Project the committed snapshot. Returns the number of sources whose appraisal

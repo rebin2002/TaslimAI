@@ -75,7 +75,7 @@ public sealed partial class AcademicProjectsService
                 return Conflict("ACADEMIC_SOURCE_REVIEW_UNAVAILABLE", "Reopen source selection before removing a work.");
             var removed = state.FindSource(removeSourceId);
             if (removed is null) return AcademicProjectServiceResult.Invalid("Choose a source in this project to remove.");
-            state.HadRemovedPrivateSource |= removed.ReviewedPdf is not null;
+            state.RestrictToCreator |= removed.ReviewedPdf is not null;
             state.Sources.Remove(removed);
         }
         else if (source is not null)
@@ -150,14 +150,17 @@ public sealed partial class AcademicProjectsService
         if (screening.Output?.Screening is not { } decisions)
             return Conflict("ACADEMIC_SCREEN_UNAVAILABLE", "The updated sources could not be screened.");
         state.Screening = decisions.ToList();
-        var problem = AcademicIntegrityGuard.BlockingIssues(state).FirstOrDefault();
-        if (problem is not null) return AcademicProjectServiceResult.Invalid(problem.Detail);
         state.Revision++;
         state.UpdatedAtUtc = now;
-        var screenRecord = state.Stage(AcademicStage.Screen);
-        screenRecord.State = AcademicStageState.Completed;
-        screenRecord.CompletedAtUtc = now;
-        screenRecord.OutputCheckpointRevision = state.Revision;
+        if (state.Sources.Count > 0)
+        {
+            var screenRecord = state.Stage(AcademicStage.Screen);
+            screenRecord.State = AcademicStageState.Completed;
+            screenRecord.CompletedAtUtc = now;
+            screenRecord.OutputCheckpointRevision = state.Revision;
+        }
+        var problem = AcademicIntegrityGuard.BlockingIssues(state).FirstOrDefault();
+        if (problem is not null) return AcademicProjectServiceResult.Invalid(problem.Detail);
         state.PendingApproval = new AcademicPendingApproval
         {
             Kind = AcademicApprovalKind.SourceLibrary, Stage = AcademicStage.Screen, CheckpointRevision = state.Revision,

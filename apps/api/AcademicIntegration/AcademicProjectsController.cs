@@ -139,7 +139,8 @@ public sealed record AcademicProjectDto(
     Guid? ReportJobId,
     string WritingMode = "original",
     bool CanEditSources = false,
-    int MaxDiscoverySources = 120);
+    int MaxDiscoverySources = 120,
+    bool CanStartRevision = false);
 
 public sealed record AcademicWorkflowSourceDto(
     string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
@@ -549,9 +550,8 @@ public sealed partial class AcademicProjectsController(
         var snapshot = outcome.Snapshot!;
         // A peer can enter a route before a concurrent PDF attach and receive a newer snapshot
         // from an idempotency replay. Check the actual response as well as the initial read.
-        if (snapshot.HasPrivateSourceHistory &&
-            (AcademicWorkflowReport.OwnerUserId(snapshot) != GetUserId() ||
-             !await access.IsMemberAsync(GetUserId(), snapshot.WorkspaceId, cancellationToken)))
+        if ((snapshot.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(snapshot) != GetUserId()) ||
+            !await access.IsMemberAsync(GetUserId(), snapshot.WorkspaceId, cancellationToken))
             return ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found.");
         var dto = await BuildDtoAsync(outcome, cancellationToken);
         return outcome.Created ? Created($"/api/academic-projects/{snapshot.ProjectId}", dto) : Ok(dto);
@@ -628,7 +628,8 @@ public sealed partial class AcademicProjectsController(
             })],
             snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
             ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original",
-            service.CanEditSources(snapshot, GetUserId()), snapshot.Request.MaxDiscoverySources);
+            service.CanEditSources(snapshot, GetUserId()), snapshot.Request.MaxDiscoverySources,
+            AcademicWorkflowReport.HasVerifiedReport(snapshot) && service.ConnectedStages.Contains(AcademicStage.Plan));
     }
 
     private static AcademicResearchPlanDto ToPlan(AcademicResearchPlan plan) => new(

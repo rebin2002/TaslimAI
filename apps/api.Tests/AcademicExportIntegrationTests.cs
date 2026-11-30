@@ -11,6 +11,7 @@ using DocumentFormat.OpenXml.Validation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.AcademicExport;
 using Taslim.Api.AcademicIntegration;
@@ -147,6 +148,56 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
             var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
             foreach (var expected in new[] { "The study compared evening library hours. [S7]", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
                 Assert.Contains(Collapse(expected), text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Retained_private_pdf_passage_reopens_and_exports_after_original_file_cleanup()
+    {
+        var owner = await RegisterAsync("PDF report owner");
+        var jobId = Guid.NewGuid();
+        var fileId = Guid.NewGuid();
+        var userId = Guid.Parse(owner.UserId);
+        const string title = "Market access interviews";
+        const string quote = "Teams discussed registration before launch.";
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.StoredFiles.Add(new StoredFile
+        {
+            Id = fileId, WorkspaceId = owner.WorkspaceId, UserId = userId, OriginalFileName = "interviews.pdf",
+            StorageKey = fileId.ToString("N"), Status = StoredFileStatus.Ready, CreatedAt = DateTime.UtcNow,
+        });
+        db.GenerationJobs.Add(new GenerationJob
+        {
+            Id = jobId, WorkspaceId = owner.WorkspaceId, CreatedByUserId = userId, JobType = "research.generate",
+            Status = GenerationJobStatus.Succeeded, RequestId = $"academic-project:{jobId:N}",
+            Title = title, CreatedAt = DateTime.UtcNow, CompletedAt = DateTime.UtcNow,
+            ResultJson = JsonSerializer.Serialize(new { title, language = "en", sections = new[] {
+                new { heading = "Findings", blocks = new[] {
+                    new { type = "paragraph", text = quote, citationIds = new[] { "S1" } } } } } }),
+        });
+        db.ResearchSources.Add(new ResearchSource
+        {
+            Id = Guid.NewGuid(), WorkspaceId = owner.WorkspaceId, GenerationJobId = jobId,
+            StoredFileId = fileId, CitationId = "S1", SourceType = "report", Rank = 1, Title = title,
+            IsSelected = true, RetrievedAt = DateTime.UtcNow, ExtractedText = quote,
+            MetadataJson = JsonSerializer.Serialize(new AcademicScholarlyCitation(title, title, null, null, null) { ReviewedPdfPage = 2 }),
+        });
+        await db.SaveChangesAsync();
+        var reportUrl = $"/api/academic-export/jobs/{jobId}/report";
+        var original = await owner.Client.GetFromJsonAsync<JsonElement>(reportUrl);
+        await db.StoredFiles.Where(f => f.Id == fileId).ExecuteDeleteAsync();
+        Assert.Null(await db.ResearchSources.Where(s => s.GenerationJobId == jobId).Select(s => s.StoredFileId).SingleAsync());
+        var reopened = await owner.Client.GetFromJsonAsync<JsonElement>(reportUrl);
+        Assert.Equal(1, reopened.GetProperty("fullTextSourceCount").GetInt32());
+        Assert.Equal(original.GetProperty("sourceContentHash").GetString(), reopened.GetProperty("sourceContentHash").GetString());
+        foreach (var format in new[] { "docx", "pdf" })
+        {
+            using var download = await ExportFileAsync(owner, jobId, "classic-thesis.times.150.classic.center", format);
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+            var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
+            Assert.Contains(Collapse(quote + " [S1]"), text, StringComparison.Ordinal);
+            Assert.Contains("p. 2", text, StringComparison.Ordinal);
         }
     }
 

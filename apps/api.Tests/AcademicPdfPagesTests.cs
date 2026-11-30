@@ -28,6 +28,8 @@ public sealed class AcademicPdfPagesTests
         Assert.Null(AcademicPdfPages.SelectPassage(paper, 3, "pricing"));
         var longPassage = string.Join(" ", Enumerable.Repeat("word", 26));
         Assert.Null(AcademicPdfPages.SelectPassage("[Page 1]\n" + longPassage, 1, longPassage));
+        var spaced = longPassage.Replace(' ', '\u00a0');
+        Assert.Null(AcademicPdfPages.SelectPassage("[Page 1]\n" + spaced, 1, spaced));
         var longWord = new string('a', 401);
         Assert.Null(AcademicPdfPages.SelectPassage("[Page 1]\n" + longWord, 1, longWord));
     }

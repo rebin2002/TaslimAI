@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { E2E_API_URL, apiJson, expect, loginInUi, registerInUi, test } from "./fixtures";
@@ -334,7 +335,16 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
 
   const discovery = post("/run");
   await button("Approve plan and search").click();
-  expect((await discovery).status()).toBe(200);
+  const discovered = await discovery;
+  expect(discovered.status()).toBe(200);
+  if (liveCatalogs) {
+    const firstReview = await discovered.json() as AcademicProjectDto;
+    await writeFile(testInfo.outputPath("automatic-catalog-records.json"), JSON.stringify({
+      geographicScope: firstReview.plan?.geographicScope,
+      searchQueries: firstReview.plan?.searchStrategy,
+      records: (firstReview.sources ?? []).slice(0, 4).map(source => ({ title: source.title, doi: source.doi })),
+    }, null, 2));
+  }
 
   // Use both public lookup paths. Select the exact work, even if discovery also
   // happened to return it. The accepted catalogue identity must survive a reload.
@@ -375,10 +385,10 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   expect(preview.status()).toBe(200);
   const previewJson = await preview.json() as { pages: { pageNumber: number; text: string }[] };
   expect(normalize(previewJson.pages.find(p => p.pageNumber === 2)?.text ?? "")).toContain(normalize(passage));
-  await page.getByLabel("PDF page", { exact: true }).selectOption("2");
+  await page.getByRole("combobox", { name: "PDF page", exact: true }).selectOption("2");
   await page.getByLabel("Passage to cite", { exact: true }).fill(passage);
   await page.getByLabel("Source title", { exact: true }).fill(pdfTitle);
-  await page.getByLabel(/^Authors \(separate names/).fill("Synthetic Acceptance Reviewer");
+  await page.getByLabel("Authors", { exact: true }).fill("Synthetic Acceptance Reviewer");
   await page.getByLabel("Publication year", { exact: true }).fill("2026");
   const imported = post("/sources/pdf");
   await button("Add PDF to project").click();
@@ -425,9 +435,26 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
     const output = normalize(await documentText(file, format));
     expect(output).toContain(normalize(passage));
     expect(output).not.toContain(normalize(unrelated));
-    expect(output).toContain(normalize(pdfTitle));
+    expect(output).toContain(normalize(`${pdfTitle} (PDF p. 2)`));
     expect(output.toLowerCase()).toContain(normalize(doi).toLowerCase());
-    expect(output).toMatch(/(?:page|p\.)2\b/i);
     for (const sourceId of selectedIds) expect(output.split(`[${sourceId}]`).length).toBeGreaterThanOrEqual(3);
   }
+
+  await page.goto("/create/research/academic");
+  await reopen();
+  const revision = post("/revision");
+  await button("Start a new project from this plan").click();
+  const revisionResponse = await revision;
+  expect([200, 201]).toContain(revisionResponse.status());
+  const revised = await revisionResponse.json() as AcademicProjectDto;
+  expect(revised.project.projectId).not.toBe(id);
+  await expect(button("Approve plan and search")).toBeVisible();
+  const newPlan = await apiJson<AcademicProjectDto>(page.request, "GET", `/api/academic-projects/${revised.project.projectId}`);
+  expect(newPlan.pendingApproval?.kind).toBe("Plan");
+  expect(newPlan.plan?.workingTitle).toBe(workingTitle);
+  expect(newPlan.sourceCount).toBe(0);
+  await reopen();
+  await expect(exportLink).toBeVisible();
+  const preserved = await apiJson<AcademicReportSummary>(page.request, "GET", `/api/academic-export/jobs/${id}/report`);
+  expect(preserved.sources.map(s => s.citationId).sort()).toEqual(selectedIds);
 });
