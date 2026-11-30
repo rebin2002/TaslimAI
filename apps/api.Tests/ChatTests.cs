@@ -430,9 +430,10 @@ public sealed class ChatTests : IClassFixture<TaslimApiFactory>, IClassFixture<C
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Regeneration_replay_preserves_its_target_and_historic_turn_compatibility(bool legacy)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task Regeneration_replay_preserves_its_target_and_historic_turn_compatibility(bool legacy, bool historicallyTargetedOriginal)
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, "Regeneration target owner");
@@ -448,23 +449,27 @@ public sealed class ChatTests : IClassFixture<TaslimApiFactory>, IClassFixture<C
         }
 
         Assert.Contains("event: message.completed", await RegenerateAsync(original, Guid.NewGuid().ToString("N")));
-        var secondRequestId = Guid.NewGuid().ToString("N");
-        Assert.Contains("event: message.completed", await RegenerateAsync(original, secondRequestId));
         var messages = (await client.GetFromJsonAsync<List<ChatMessageDto>>(path))!;
         var previous = messages.Single(message => message.Sequence == 3).Id;
+        var secondRequestId = Guid.NewGuid().ToString("N");
+        Assert.Contains("event: message.completed", await RegenerateAsync(previous, secondRequestId));
+        messages = (await client.GetFromJsonAsync<List<ChatMessageDto>>(path))!;
         var winner = messages.Single(message => message.Sequence == 4).Id;
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var stored = db.ChatMessages.Where(message => message.Id == winner);
-        Assert.Equal(original, await stored.Select(message => message.RegenerationTargetMessageId).SingleAsync());
-        if (legacy)
-            await stored.ExecuteUpdateAsync(set => set.SetProperty(message => message.RegenerationTargetMessageId, (Guid?)null));
+        Assert.Equal(previous, await stored.Select(message => message.RegenerationTargetMessageId).SingleAsync());
+        // Existing conversations can contain a row that targeted the original answer again,
+        // or predate target recording entirely. Both remain valid inputs to the replay path.
+        Guid? recordedTarget = legacy ? null : historicallyTargetedOriginal ? original : previous;
+        if (recordedTarget != previous)
+            await stored.ExecuteUpdateAsync(set => set.SetProperty(message => message.RegenerationTargetMessageId, recordedTarget));
 
         using var later = await SendMessage(client, conversation.Id, "Next question.");
         var laterTarget = (await later.Content.ReadFromJsonAsync<SendMessageResponse>())!.AssistantMessage.Id;
-        Assert.Contains("event: message.completed", await RegenerateAsync(original, secondRequestId));
+        Assert.Contains(legacy || historicallyTargetedOriginal ? "event: message.completed" : "REQUEST_ID_REUSED", await RegenerateAsync(original, secondRequestId));
         Assert.Contains("event: message.completed", await RegenerateAsync(winner, secondRequestId));
-        Assert.Contains(legacy ? "event: message.completed" : "REQUEST_ID_REUSED", await RegenerateAsync(previous, secondRequestId));
+        Assert.Contains(legacy || !historicallyTargetedOriginal ? "event: message.completed" : "REQUEST_ID_REUSED", await RegenerateAsync(previous, secondRequestId));
         Assert.Contains("REQUEST_ID_REUSED", await RegenerateAsync(laterTarget, secondRequestId));
         Assert.Equal(6, await db.ChatMessages.CountAsync(message => message.ConversationId == conversation.Id));
     }

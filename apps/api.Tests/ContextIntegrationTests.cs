@@ -594,14 +594,24 @@ public sealed class ContextIntegrationTests : IClassFixture<ContextRecordingFact
         using var replacementCompleted = ExtractEventData(await replacement.Content.ReadAsStringAsync(), "message.completed");
         var answerOfRecordId = replacementCompleted.RootElement.GetProperty("assistantMessage").GetProperty("id").GetGuid();
         var callsAfterReplacement = recorder.CallCount;
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usageRows = db.UsageTransactions.AsNoTracking().Where(row => row.ConversationId == conversation.Id)
+            .OrderBy(row => row.Id)
+            .Select(row => new { row.Id, row.RequestId, row.Status, row.ChargedAmount, row.ReversedAmount, row.ProviderCostUsd });
+        var creditRows = db.CreditLedgerEntries.AsNoTracking().Where(row => row.WorkspaceId == auth.PersonalWorkspace.Id)
+            .OrderBy(row => row.Id).Select(row => new { row.Id, row.Amount, row.UsageTransactionId });
+        var usageBefore = await usageRows.ToArrayAsync();
+        var creditsBefore = await creditRows.ToArrayAsync();
+        Assert.NotEmpty(usageBefore);
 
         var staleAttempt = await SendWithCsrf(client, HttpMethod.Post, $"/api/conversations/{conversation.Id}/messages/{initial.AssistantMessage.Id}/regenerate", new { requestId = Guid.NewGuid().ToString("N") });
         using var refused = ExtractEventData(await staleAttempt.Content.ReadAsStringAsync(), "message.failed");
         Assert.Equal("MESSAGE_NOT_REGENERABLE", refused.RootElement.GetProperty("code").GetString());
         Assert.Equal(callsAfterReplacement, recorder.CallCount);
 
-        using var scope = factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(usageBefore, await usageRows.ToArrayAsync());
+        Assert.Equal(creditsBefore, await creditRows.ToArrayAsync());
         var persistedAnswers = await db.ChatMessages.AsNoTracking()
             .Where(message => message.ConversationId == conversation.Id && message.Role == ChatMessageRole.Assistant)
             .ToListAsync();
