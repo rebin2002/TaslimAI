@@ -68,16 +68,18 @@ function OnboardingFlow({ user, openerRef }: Readonly<{ user: User; openerRef: R
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const showOnboarding = shouldShowOnboarding(user);
+  const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  // Onboarding is blocking: Escape keeps focus inside, and the parent gate's
+  // saved opener survives the auth response that first mounts this dialog.
   const dialogRef = useDialogAccessibility(showOnboarding, () => undefined, openerRef);
-  const stepHeadingRef = useRef<HTMLHeadingElement>(null);
-  const previousStep = useRef(step);
-  useLayoutEffect(() => {
-    // Keep the display-name autofocus on entry. A replaced step announces its own heading.
-    if (previousStep.current !== step) stepHeadingRef.current?.focus();
-    previousStep.current = step;
-  }, [step]);
-  if (!showOnboarding) return null;
 
+  useLayoutEffect(() => {
+    // Replacing a step unmounts its focused controls. Move focus into the new
+    // step synchronously so it cannot fall back to BODY between steps.
+    stepHeadingRef.current?.focus();
+  }, [step]);
+
+  if (!showOnboarding) return null;
   const steps: OnboardingStep[] = ["preferences", "tour", "workflow"];
   const currentStep = steps.indexOf(step) + 1;
   const NextIcon = languagePackDirection(languagePackId) === "ltr" ? ArrowRight : ArrowLeft;
@@ -109,7 +111,7 @@ function OnboardingFlow({ user, openerRef }: Readonly<{ user: User; openerRef: R
           <button type="button" className="onboarding-skip" onClick={() => void finish()} disabled={saving}>{t("onboarding.skip")}</button>
         </header>
 
-        <div className="onboarding-progress" role="progressbar" aria-valuemin={1} aria-valuemax={steps.length} aria-valuenow={currentStep} aria-label={t("onboarding.progress", { current: String(currentStep), total: String(steps.length) })}>
+        <div className="onboarding-progress" role="progressbar" aria-label={t("onboarding.progress", { current: String(currentStep), total: String(steps.length) })} aria-valuemin={1} aria-valuemax={steps.length} aria-valuenow={currentStep}>
           {steps.map((item, index) => <span key={item} className={index < currentStep ? "is-complete" : ""} />)}
         </div>
 
