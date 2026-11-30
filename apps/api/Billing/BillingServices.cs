@@ -281,7 +281,9 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         }
         catch (Exception exception) when (IsSerializationFailure(exception))
         {
-            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            // PostgreSQL can report a serialization failure after it has already
+            // completed the transaction. Let the owned transaction dispose and
+            // roll back if needed; an explicit rollback here can mask SQLSTATE 40001.
             foreach (var allocation in ledgerAllocations)
                 db.Entry(allocation).State = EntityState.Detached;
             db.Entry(entry).State = EntityState.Detached;
@@ -678,7 +680,7 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             .Include(entry => entry.Allocations)
             .SingleOrDefaultAsync(entry => entry.WorkspaceId == workspaceId && entry.IdempotencyKey == idempotencyKey, cancellationToken);
 
-    private static void EnsureGrantReplayMatches(
+    private void EnsureGrantReplayMatches(
         CreditLedgerEntry existing,
         CreditEntitlementType entitlementType,
         long credits,
@@ -695,11 +697,25 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
             entitlement.Type != entitlementType ||
             entitlement.GrantedCredits != credits ||
             entitlement.BillingPeriodId != billingPeriodId ||
-            entitlement.ExpiresAt != expiresAt ||
+            !GrantExpiryMatches(entitlement.ExpiresAt, expiresAt) ||
             !string.Equals(entitlement.SourceReference, sourceReference, StringComparison.Ordinal) ||
             existing.ActorUserId != actorUserId ||
             existing.Reason != reason)
             throw new InvalidOperationException("The credit grant idempotency key belongs to a different movement.");
+    }
+
+    private bool GrantExpiryMatches(DateTime? persisted, DateTime? requested)
+    {
+        if (persisted == requested) return true;
+        if (!persisted.HasValue || !requested.HasValue ||
+            !string.Equals(db.Database.ProviderName, "Npgsql.EntityFrameworkCore.PostgreSQL", StringComparison.Ordinal))
+            return false;
+
+        // PostgreSQL stores timestamps to microsecond precision. Treat values
+        // that persist identically as the same replay request without changing
+        // the stored expiry or broadening precision for other providers.
+        const long ticksPerMicrosecond = 10;
+        return persisted.Value.Ticks / ticksPerMicrosecond == requested.Value.Ticks / ticksPerMicrosecond;
     }
 
     private static void EnsureDebitReplayMatches(CreditLedgerEntry existing, Guid usageTransactionId, long credits, string reason, Guid? actorUserId)

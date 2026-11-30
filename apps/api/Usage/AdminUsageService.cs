@@ -10,6 +10,8 @@ public interface IAdminUsageService
 {
     Task<AdminUsageReportDto> GetReportAsync(AdminUsageFilter filter, CancellationToken cancellationToken = default);
     Task<AdminUsageTransactionDto?> GetTransactionAsync(Guid id, CancellationToken cancellationToken = default);
+    Task<AdminCreditLedgerAttributionReviewReportDto> GetCreditLedgerAttributionReviewAsync(
+        AdminCreditLedgerAttributionReviewFilter filter, CancellationToken cancellationToken = default);
 }
 
 public sealed class AdminUsageService(TaslimDbContext db) : IAdminUsageService
@@ -56,6 +58,46 @@ public sealed class AdminUsageService(TaslimDbContext db) : IAdminUsageService
                          select new { transaction, WorkspaceName = workspace.Name, UserEmail = user.Email, UserDisplayName = user.DisplayName })
             .SingleOrDefaultAsync(cancellationToken);
         return row is null ? null : ProjectTransaction(row.transaction, row.WorkspaceName, row.UserEmail, row.UserDisplayName);
+    }
+
+    public async Task<AdminCreditLedgerAttributionReviewReportDto> GetCreditLedgerAttributionReviewAsync(
+        AdminCreditLedgerAttributionReviewFilter filter, CancellationToken cancellationToken = default)
+    {
+        var page = ApiPagination.NormalizePage(filter.Page);
+        var pageSize = ApiPagination.NormalizePageSize(filter.PageSize);
+        var query = db.CreditLedgerEntries.AsNoTracking().Where(item =>
+            item.Type == CreditLedgerEntryType.Debit && item.Amount < 0 &&
+            !item.CreditEntitlementId.HasValue &&
+            !db.CreditLedgerAllocations.Any(allocation => allocation.CreditLedgerEntryId == item.Id));
+        if (filter.WorkspaceId.HasValue)
+            query = query.Where(item => item.WorkspaceId == filter.WorkspaceId.Value);
+
+        var totalCount = await query.CountAsync(cancellationToken);
+        var rows = await query
+            .OrderBy(item => item.CreatedAt)
+            .ThenBy(item => item.Id)
+            .Skip(ApiPagination.GetOffset(page, pageSize))
+            .Take(pageSize)
+            .Select(item => new
+            {
+                item.Id,
+                item.WorkspaceId,
+                item.UsageTransactionId,
+                item.Amount,
+                item.CreatedAt,
+            })
+            .ToListAsync(cancellationToken);
+
+        var items = rows.Select(item => new AdminCreditLedgerAttributionReviewItemDto(
+            item.Id,
+            item.WorkspaceId,
+            item.UsageTransactionId,
+            item.Amount,
+            item.CreatedAt,
+            CreditLedgerAttributionReviewStatuses.Unallocated,
+            CreditLedgerAttributionReviewStatuses.NeedsReview)).ToArray();
+        return new AdminCreditLedgerAttributionReviewReportDto(
+            items, page, pageSize, totalCount, (int)Math.Ceiling(totalCount / (double)pageSize));
     }
 
     private async Task<AdminUsageSummaryDto> BuildSummaryAsync(
