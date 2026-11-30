@@ -38,9 +38,12 @@ public partial class AcademicProjectsApiTests
         Assert.True(await store.TryCreateAsync(second, default));
         var firstPath = $"/api/academic-projects/{first.ProjectId}/sources";
         var secondPath = $"/api/academic-projects/{second.ProjectId}/sources";
-        using var reopened = await PostJsonAsync(client, firstPath + "/review",
-            new { expectedRevision = first.Revision, removeSourceId = first.Sources.Single().SourceId });
+        using var reopened = await PostJsonAsync(client, firstPath + "/review", new { expectedRevision = first.Revision });
         Assert.True(reopened.IsSuccessStatusCode, await reopened.Content.ReadAsStringAsync());
+        var openedRevision = (await store.LoadAsync(first.ProjectId, default))!.Revision;
+        using var removed = await PostJsonAsync(client, firstPath + "/review",
+            new { expectedRevision = openedRevision, removeSourceId = first.Sources.Single().SourceId });
+        Assert.True(removed.IsSuccessStatusCode, await removed.Content.ReadAsStringAsync());
         var revision = (await store.LoadAsync(first.ProjectId, default))!.Revision;
 
         const string passage = "The team reviewed market access.";

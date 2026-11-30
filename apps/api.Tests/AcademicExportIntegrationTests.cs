@@ -197,7 +197,7 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
             var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
             Assert.Contains(Collapse(quote + " [S1]"), text, StringComparison.Ordinal);
-            Assert.Contains("p. 2", text, StringComparison.Ordinal);
+            Assert.Contains(Collapse("Selected passage verified in the uploaded PDF, p. 2."), text, StringComparison.Ordinal);
         }
     }
 

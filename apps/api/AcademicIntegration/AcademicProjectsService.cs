@@ -161,7 +161,8 @@ public sealed partial class AcademicProjectsService(
         if (!AcademicWorkflowReport.HasVerifiedReport(original) || !connectedStages.Contains(AcademicStage.Plan) ||
             (original.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(original) != userId))
             return Task.FromResult(Conflict("ACADEMIC_REVISION_UNAVAILABLE", "A saved, verified report is required to start a revision."));
-        var key = $"revision-{original.ProjectId:N}-{userId:N}-{requestKey:N}";
+        var opaqueKey = AcademicWorkflowOrchestrator.DeriveProjectId(original.ProjectId, $"{userId:N}|{requestKey:N}");
+        var key = $"revision-{opaqueKey:N}";
         return CreateFromRequestAsync(original.Request with { RequestKey = key }, userId, original, cancellationToken);
     }
 
