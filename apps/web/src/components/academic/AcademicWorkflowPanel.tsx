@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, api, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { AcademicWritingReview } from "./AcademicWritingReview";
 import { AcademicWorkflowReview, AcademicWorkflowOutputs } from "./AcademicWorkflowReview";
 import type { AcademicBrief, Methodology } from "./academicBrief";
 import type { AcademicSourceType, CitationStyleId } from "./academicSourceLibrary";
@@ -145,6 +146,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
   const [nextProjectPage, setNextProjectPage] = useState(2);
   const [listing, setListing] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [writingBusy, setWritingBusy] = useState(false);
   const [error, setError] = useState("");
   const requestKeyRef = useRef<{ signature: string; key: string } | null>(null);
   const workspaceIdRef = useRef(workspaceId);
@@ -306,7 +308,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
     }
   }
 
-  async function loadSelected() {
+  async function loadSelected(writingRefresh?: "saved" | "stale") {
     const targetProjectId = selectedIdRef.current;
     if (!targetProjectId || busy) return;
     const operationWorkspaceId = workspaceId;
@@ -322,9 +324,20 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
       const loaded = await api.getAcademicProject(targetProjectId);
       if (!isCurrentOperation()) return;
       if (loaded.project.projectId === targetProjectId && loaded.project.workspaceId === operationWorkspaceId) remember(loaded);
-      else setError(t("workflow.accessChanged"));
+      else {
+        setProject(null);
+        setWritingBusy(false);
+        setError(t("workflow.accessChanged"));
+      }
     } catch (cause) {
-      if (isCurrentOperation()) setError(safeAcademicError(cause, t));
+      if (!isCurrentOperation()) return;
+      if (writingRefresh) {
+        setProject(null);
+        setWritingBusy(false);
+        setError(t(writingRefresh === "saved" ? "writing.reopenSaved" : "workflow.loadFailure"));
+        throw cause;
+      }
+      setError(safeAcademicError(cause, t));
     } finally {
       if (isCurrentOperation()) setBusy(false);
     }
@@ -471,7 +484,7 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                 setSelectedId(nextId);
                 setProject(null);
                 setError("");
-              }} disabled={listing || busy}>
+              }} disabled={listing || busy || writingBusy}>
                 <option value="">{listing ? t("workflow.loadingProjects") : t("workflow.selectProject")}</option>
                 {projects.map((item) => (
                   <option key={item.projectId} value={item.projectId}>
@@ -480,18 +493,18 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
                 ))}
               </select>
             </label>
-            <button type="button" className={styles.secondaryButton} onClick={() => void loadSelected()} disabled={!selectedId || busy || listing}>
+            <button type="button" className={styles.secondaryButton} onClick={() => void loadSelected()} disabled={!selectedId || busy || listing || writingBusy}>
               {busy ? t("workflow.working") : t("workflow.loadAction")}
             </button>
           </div>
           {hasMoreProjects ? (
-            <button type="button" className={styles.secondaryButton} onClick={() => void loadMoreProjects()} disabled={listing || busy}>
+            <button type="button" className={styles.secondaryButton} onClick={() => void loadMoreProjects()} disabled={listing || busy || writingBusy}>
               {listing ? t("workflow.loadingProjects") : t("workflow.loadMoreProjects")}
             </button>
           ) : null}
           {!listing && projects.length === 0 ? <p className={styles.workflowSubtle}>{t("workflow.noSavedProjects")}</p> : null}
           {!canStart ? <p className={styles.workflowSubtle}>{t("workflow.briefBlocked")}</p> : null}
-          <button type="button" className={styles.primaryButton} onClick={() => void createAndRun()} disabled={!canStart || busy || listing}>
+          <button type="button" className={styles.primaryButton} onClick={() => void createAndRun()} disabled={!canStart || busy || listing || writingBusy}>
             {busy ? t("workflow.working") : t("workflow.createAction")}
           </button>
           {error ? <p className={styles.workflowError} role="alert">{error}</p> : null}
@@ -524,6 +537,11 @@ export function AcademicWorkflowPanel({ workspaceId, brief, chapterHeadings, lan
               </div>
 
               <AcademicWorkflowOutputs project={displayedProject} t={t} />
+              {displayedProject.project.state === "Completed" && displayedProject.reportJobId && displayedProject.writingMode ? (
+                <AcademicWritingReview key={displayedProject.project.projectId} projectId={displayedProject.project.projectId}
+                  reportJobId={displayedProject.reportJobId} mode={displayedProject.writingMode} t={t} disabled={busy}
+                  onReload={saved => loadSelected(saved ? "saved" : "stale")} onSavingChange={setWritingBusy} />
+              ) : null}
               {displayedProject.pendingApproval ? (
                 <AcademicWorkflowReview
                   key={displayedProject.pendingApproval.approvalKey}
