@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -17,7 +18,14 @@ public sealed record AutopilotSignatureResult(bool Valid, string? FailureReason)
 /// </summary>
 public interface IAutopilotEventAuthenticator
 {
-    AutopilotSignatureResult Verify(string? signatureHeader, string? timestampHeader, string payload, DateTime nowUtc);
+    AutopilotSignatureResult Verify(
+        string? signatureHeader,
+        string? timestampHeader,
+        string payload,
+        string sourceSystem,
+        string externalEventId,
+        string eventType,
+        DateTime nowUtc);
     string ComputePayloadHash(string payload);
 }
 
@@ -25,7 +33,14 @@ public sealed class AutopilotEventAuthenticator(AutopilotOptions options) : IAut
 {
     private readonly AutopilotOptions settings = options;
 
-    public AutopilotSignatureResult Verify(string? signatureHeader, string? timestampHeader, string payload, DateTime nowUtc)
+    public AutopilotSignatureResult Verify(
+        string? signatureHeader,
+        string? timestampHeader,
+        string payload,
+        string sourceSystem,
+        string externalEventId,
+        string eventType,
+        DateTime nowUtc)
     {
         if (!settings.RequireSignedEvents)
             return AutopilotSignatureResult.ValidResult;
@@ -50,12 +65,15 @@ public sealed class AutopilotEventAuthenticator(AutopilotOptions options) : IAut
         if (skew > TimeSpan.FromSeconds(Math.Max(30, settings.SignatureToleranceSeconds)))
             return AutopilotSignatureResult.Invalid("timestamp_out_of_tolerance");
 
+        var provided = NormalizeSignature(signatureHeader!);
+        if (provided is null)
+            return AutopilotSignatureResult.Invalid("signature_format_invalid");
+
         var secret = ResolveSecret();
         if (string.IsNullOrWhiteSpace(secret))
             return AutopilotSignatureResult.Invalid("signing_secret_unavailable");
 
-        var expected = ComputeSignature(secret, timestampHeader!, payload);
-        var provided = NormalizeSignature(signatureHeader!);
+        var expected = ComputeSignature(secret, timestampHeader!, sourceSystem, externalEventId, eventType, payload);
         if (provided.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(
                 Encoding.UTF8.GetBytes(provided), Encoding.UTF8.GetBytes(expected)))
             return AutopilotSignatureResult.Invalid("signature_mismatch");
@@ -66,19 +84,51 @@ public sealed class AutopilotEventAuthenticator(AutopilotOptions options) : IAut
     public string ComputePayloadHash(string payload) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload ?? string.Empty))).ToLowerInvariant();
 
-    private static string NormalizeSignature(string value)
+    private static string? NormalizeSignature(string value)
     {
         var trimmed = value.Trim();
-        var separator = trimmed.IndexOf('=');
-        var raw = separator >= 0 ? trimmed[(separator + 1)..] : trimmed;
-        return raw.Trim().ToLowerInvariant();
+        const string prefix = "sha256-v2=";
+        if (!trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+
+        var raw = trimmed[prefix.Length..].Trim();
+        if (raw.Length != 64 || raw.Any(character => !Uri.IsHexDigit(character))) return null;
+        return raw.ToLowerInvariant();
     }
 
-    private static string ComputeSignature(string secret, string timestamp, string payload)
+    private static string ComputeSignature(
+        string secret,
+        string timestamp,
+        string sourceSystem,
+        string externalEventId,
+        string eventType,
+        string payload)
     {
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
-        var material = $"{timestamp}.{payload}";
-        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
+        var material = BuildSignatureMaterial(timestamp, sourceSystem, externalEventId, eventType, payload);
+        return Convert.ToHexString(hmac.ComputeHash(material)).ToLowerInvariant();
+    }
+
+    private static byte[] BuildSignatureMaterial(
+        string timestamp,
+        string sourceSystem,
+        string externalEventId,
+        string eventType,
+        string payload)
+    {
+        // Length-prefixed UTF-8 fields prevent delimiter ambiguity. The leading
+        // domain/version tag deliberately makes the old timestamp.payload MAC
+        // format incompatible; there is no insecure legacy fallback.
+        var fields = new[] { "taslim.autopilot.event-signature.v2", timestamp, sourceSystem, externalEventId, eventType, payload ?? string.Empty };
+        using var material = new MemoryStream();
+        Span<byte> length = stackalloc byte[sizeof(int)];
+        foreach (var field in fields)
+        {
+            var bytes = Encoding.UTF8.GetBytes(field);
+            BinaryPrimitives.WriteInt32BigEndian(length, bytes.Length);
+            material.Write(length);
+            material.Write(bytes);
+        }
+        return material.ToArray();
     }
 
     private string ResolveSecret() =>

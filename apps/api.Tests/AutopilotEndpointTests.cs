@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -54,22 +55,63 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
             using var client = factory.CreateClient();
             var payload = Payload("wave-http-signed", "task-1");
             var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-            var signature = Convert.ToHexString(
-                new HMACSHA256(Encoding.UTF8.GetBytes(secret))
-                    .ComputeHash(Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
+            var source = "completion-bridge";
+            var eventId = $"evt-{Guid.NewGuid():N}";
+            var eventType = AutopilotEventTypes.WaveTaskCompleted;
+            var signature = Sign(secret, timestamp, source, eventId, eventType, payload);
 
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-            content.Headers.Add("X-Autopilot-Source", "completion-bridge");
-            content.Headers.Add("X-Autopilot-Event-Id", $"evt-{Guid.NewGuid():N}");
-            content.Headers.Add("X-Autopilot-Event-Type", AutopilotEventTypes.WaveTaskCompleted);
+            content.Headers.Add("X-Autopilot-Source", source);
+            content.Headers.Add("X-Autopilot-Event-Id", eventId);
+            content.Headers.Add("X-Autopilot-Event-Type", eventType);
             content.Headers.Add("X-Autopilot-Timestamp", timestamp);
-            content.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
+            content.Headers.Add("X-Autopilot-Signature", signature);
 
             var response = await client.PostAsync("/api/autopilot/events", content);
             Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
 
             var body = JsonSerializer.Deserialize<JsonElement>(await response.Content.ReadAsStringAsync());
             Assert.Equal(AutopilotIntakeOutcomes.Accepted, body.GetProperty("status").GetString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", null);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Signed_event_cannot_be_retargeted_to_another_source_or_event_id(bool changeSource)
+    {
+        const string secret = "integration-test-signing-secret";
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", secret);
+        try
+        {
+            using var client = factory.CreateClient();
+            var payload = Payload("wave-http-retarget", "task-1");
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var signedSource = "completion-bridge";
+            var signedEventId = $"evt-retarget-{Guid.NewGuid():N}";
+            var eventType = AutopilotEventTypes.WaveTaskCompleted;
+            var signature = Sign(secret, timestamp, signedSource, signedEventId, eventType, payload);
+            var deliveredSource = changeSource ? "other-completion-bridge" : signedSource;
+            var deliveredEventId = changeSource ? signedEventId : $"{signedEventId}-retargeted";
+
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            content.Headers.Add("X-Autopilot-Source", deliveredSource);
+            content.Headers.Add("X-Autopilot-Event-Id", deliveredEventId);
+            content.Headers.Add("X-Autopilot-Event-Type", eventType);
+            content.Headers.Add("X-Autopilot-Timestamp", timestamp);
+            content.Headers.Add("X-Autopilot-Signature", signature);
+
+            var response = await client.PostAsync("/api/autopilot/events", content);
+
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.Empty(await db.AutopilotEvents.Where(item =>
+                item.SourceSystem == deliveredSource && item.ExternalEventId == deliveredEventId).ToListAsync());
         }
         finally
         {
@@ -108,16 +150,17 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
 
             var payload = Payload("wave-http-authenticated-signed", "task-1");
             var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-            var signature = Convert.ToHexString(
-                new HMACSHA256(Encoding.UTF8.GetBytes(secret))
-                    .ComputeHash(Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
+            var source = "completion-bridge";
+            var eventId = $"evt-{Guid.NewGuid():N}";
+            var eventType = AutopilotEventTypes.WaveTaskCompleted;
+            var signature = Sign(secret, timestamp, source, eventId, eventType, payload);
 
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-            content.Headers.Add("X-Autopilot-Source", "completion-bridge");
-            content.Headers.Add("X-Autopilot-Event-Id", $"evt-{Guid.NewGuid():N}");
-            content.Headers.Add("X-Autopilot-Event-Type", AutopilotEventTypes.WaveTaskCompleted);
+            content.Headers.Add("X-Autopilot-Source", source);
+            content.Headers.Add("X-Autopilot-Event-Id", eventId);
+            content.Headers.Add("X-Autopilot-Event-Type", eventType);
             content.Headers.Add("X-Autopilot-Timestamp", timestamp);
-            content.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
+            content.Headers.Add("X-Autopilot-Signature", signature);
 
             var response = await client.PostAsync("/api/autopilot/events", content);
             Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
@@ -137,9 +180,10 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
         {
             var payload = Payload("wave-http-replay", "task-1");
             var staleTimestamp = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds().ToString();
-            var signature = Convert.ToHexString(
-                new HMACSHA256(Encoding.UTF8.GetBytes(secret))
-                    .ComputeHash(Encoding.UTF8.GetBytes($"{staleTimestamp}.{payload}"))).ToLowerInvariant();
+            var source = "completion-bridge";
+            var eventId = $"evt-replay-{Guid.NewGuid():N}";
+            var eventType = AutopilotEventTypes.WaveTaskCompleted;
+            var signature = Sign(secret, staleTimestamp, source, eventId, eventType, payload);
 
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -156,9 +200,9 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
                 signature,
                 staleTimestamp,
                 payload,
-                "completion-bridge",
-                $"evt-replay-{Guid.NewGuid():N}",
-                AutopilotEventTypes.WaveTaskCompleted));
+                source,
+                eventId,
+                eventType));
 
             Assert.Equal(AutopilotIntakeOutcomes.RejectedReplay, result.Outcome);
             Assert.Empty(await db.AutopilotEvents
@@ -295,6 +339,28 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
             [AutopilotChecks.IntegrationComplete] = true,
         },
     });
+
+    private static string Sign(
+        string secret,
+        string timestamp,
+        string source,
+        string eventId,
+        string eventType,
+        string payload)
+    {
+        var fields = new[] { "taslim.autopilot.event-signature.v2", timestamp, source, eventId, eventType, payload };
+        using var material = new MemoryStream();
+        Span<byte> length = stackalloc byte[sizeof(int)];
+        foreach (var field in fields)
+        {
+            var bytes = Encoding.UTF8.GetBytes(field);
+            BinaryPrimitives.WriteInt32BigEndian(length, bytes.Length);
+            material.Write(length);
+            material.Write(bytes);
+        }
+        var digest = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), material.ToArray());
+        return $"sha256-v2={Convert.ToHexString(digest).ToLowerInvariant()}";
+    }
 
     private async Task<AuthResponse> RegisterAdmin(HttpClient client)
     {

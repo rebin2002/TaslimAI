@@ -251,7 +251,8 @@ public sealed class AutopilotNextWaveService(
                 var task = candidate;
                 var retryable = task.Status == AutopilotWaveLaunchStatuses.Failed
                     && task.LaunchAttempt < Math.Max(0, settings.MaxLaunchAttempts);
-                var launchable = task.Status == AutopilotWaveLaunchStatuses.Planned || retryable;
+                var retryDue = task.NextReconcileAt is null || task.NextReconcileAt <= now;
+                var launchable = retryDue && (task.Status == AutopilotWaveLaunchStatuses.Planned || retryable);
                 if (!launchable) continue;
 
                 if (settings.DryRun)
@@ -291,7 +292,7 @@ public sealed class AutopilotNextWaveService(
                 // still materialize the same approved backlog item into different batches.
                 // Claim the durable item immediately before the side effect; only one
                 // launch may own it, while duplicate plans fail closed without a provider call.
-                if (!await TryClaimBacklogItemAsync(task.BacklogItemKey, waveKey, now, cancellationToken))
+                if (!await TryClaimBacklogItemAsync(task, now, cancellationToken))
                 {
                     task.Status = AutopilotWaveLaunchStatuses.Blocked;
                     task.ReasonCode = "backlog_item_claimed";
@@ -399,7 +400,9 @@ public sealed class AutopilotNextWaveService(
                 {
                     task.Status = AutopilotWaveLaunchStatuses.Failed;
                     task.CompletedAt = now;
-                    await ReleaseBacklogItemClaimAsync(task.BacklogItemKey, waveKey, cancellationToken);
+                    // Unavailable is ambiguous: the provider may have accepted
+                    // this idempotency key. Keep the reservation so another wave
+                    // cannot launch the same approved item under a different key.
                     failed++;
                     audit.Add(Audit(AutopilotAuditActions.NextWaveLaunchFailed, AutopilotAuditOutcomes.Blocked,
                         reason: "launch_attempts_exhausted",
@@ -422,7 +425,8 @@ public sealed class AutopilotNextWaveService(
                 {
                     task.Status = AutopilotWaveLaunchStatuses.Planned;
                     task.NextReconcileAt = now.Add(AutopilotNextWavePolicy.ComputeBackoff(task.LaunchAttempt, settings));
-                    await ReleaseBacklogItemClaimAsync(task.BacklogItemKey, waveKey, cancellationToken);
+                    // Preserve ownership across the bounded retry; the same task
+                    // reuses its provider idempotency key after backoff expires.
                     audit.Add(Audit(AutopilotAuditActions.NextWaveLaunchAttempted, AutopilotAuditOutcomes.Recorded,
                         reason: task.ReasonCode,
                         statusDetail: "launch_retry_scheduled",
@@ -474,14 +478,29 @@ public sealed class AutopilotNextWaveService(
         foreach (var stale in staleClaims)
         {
             var retryable = stale.LaunchAttempt < Math.Max(0, settings.MaxLaunchAttempts);
-            stale.Status = retryable ? AutopilotWaveLaunchStatuses.Planned : AutopilotWaveLaunchStatuses.Failed;
-            stale.ReasonCode = retryable ? "stale_launch_claim" : "launch_attempts_exhausted";
-            stale.LastStatusDetail = "stale_launch_claim_recovered";
-            stale.UpdatedAt = now;
+            var recoveredStatus = retryable ? AutopilotWaveLaunchStatuses.Planned : AutopilotWaveLaunchStatuses.Failed;
+            var recoveredReason = retryable ? "stale_launch_claim" : "launch_attempts_exhausted";
+            var recoveryToken = Guid.NewGuid();
+            var recovered = await db.AutopilotWaveLaunchTasks
+                .Where(item => item.Id == stale.Id
+                    && item.Status == AutopilotWaveLaunchStatuses.Launching
+                    && item.UpdatedAt == stale.UpdatedAt
+                    && item.ConcurrencyToken == stale.ConcurrencyToken)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, recoveredStatus)
+                    .SetProperty(item => item.ReasonCode, recoveredReason)
+                    .SetProperty(item => item.LastStatusDetail, "stale_launch_claim_recovered")
+                    .SetProperty(item => item.UpdatedAt, now)
+                    .SetProperty(item => item.ConcurrencyToken, recoveryToken), cancellationToken);
+
+            // A live worker may have completed or renewed this exact claim after
+            // the stale scan. Only the worker that wins the compare-and-set may
+            // advance the durable task and its claim generation.
+            if (recovered != 1) continue;
             actions.Add($"next_wave_recovered:{stale.WaveKey}:{stale.TaskKey}");
             audit.Add(Audit(AutopilotAuditActions.NextWaveReconciled, AutopilotAuditOutcomes.Recorded,
                 reason: "stale_launch_claim",
-                statusDetail: stale.Status,
+                statusDetail: recoveredStatus,
                 waveKey: stale.WaveKey,
                 taskId: stale.TaskKey,
                 attempt: stale.LaunchAttempt,
@@ -748,12 +767,19 @@ public sealed class AutopilotNextWaveService(
     }
 
     private async Task<bool> TryClaimBacklogItemAsync(
-        string backlogItemKey,
-        string waveKey,
+        AutopilotWaveLaunchTask task,
         DateTime now,
         CancellationToken cancellationToken)
     {
+        var backlogItemKey = task.BacklogItemKey;
+        var waveKey = task.WaveKey;
         if (string.IsNullOrWhiteSpace(backlogItemKey)) return false;
+
+        var ownsAttempt = await db.AutopilotWaveLaunchTasks.AsNoTracking()
+            .AnyAsync(item => item.Id == task.Id
+                && item.Status == AutopilotWaveLaunchStatuses.Launching
+                && item.ConcurrencyToken == task.ConcurrencyToken, cancellationToken);
+        if (!ownsAttempt) return false;
 
         var claimed = await db.AutopilotBacklogItems
             .Where(item => item.ItemKey == backlogItemKey
@@ -765,7 +791,23 @@ public sealed class AutopilotNextWaveService(
                 .SetProperty(item => item.ConsumedAt, now)
                 .SetProperty(item => item.UpdatedAt, now), cancellationToken);
 
-        return claimed == 1;
+        if (claimed == 1) return true;
+
+        // A process may have died after reserving the backlog row but before
+        // persisting the provider result. Re-entry is safe only for this durable
+        // task's wave, and never when another task in that wave references the
+        // same backlog item (the reservation stores wave ownership, not task IDs).
+        var alreadyReservedByWave = await db.AutopilotBacklogItems.AsNoTracking()
+            .AnyAsync(item => item.ItemKey == backlogItemKey
+                && item.Approved
+                && item.Kind == AutopilotBacklogItemKinds.Development
+                && item.ConsumedByWaveKey == waveKey, cancellationToken);
+        if (!alreadyReservedByWave) return false;
+
+        return !await db.AutopilotWaveLaunchTasks.AsNoTracking()
+            .AnyAsync(item => item.Id != task.Id
+                && item.WaveKey == waveKey
+                && item.BacklogItemKey == backlogItemKey, cancellationToken);
     }
 
     private async Task ReleaseBacklogItemClaimAsync(
@@ -786,6 +828,7 @@ public sealed class AutopilotNextWaveService(
     {
         var now = UtcNow();
         var maxAttempts = Math.Max(0, settings.MaxLaunchAttempts);
+        var claimToken = Guid.NewGuid();
         var claimed = await db.AutopilotWaveLaunchTasks
             .Where(item => item.Id == task.Id
                 && item.ConcurrencyToken == task.ConcurrencyToken
@@ -794,7 +837,8 @@ public sealed class AutopilotNextWaveService(
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, AutopilotWaveLaunchStatuses.Launching)
                 .SetProperty(item => item.LaunchAttempt, item => item.LaunchAttempt + 1)
-                .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+                .SetProperty(item => item.UpdatedAt, now)
+                .SetProperty(item => item.ConcurrencyToken, claimToken), cancellationToken);
 
         if (claimed == 0) return null;
 

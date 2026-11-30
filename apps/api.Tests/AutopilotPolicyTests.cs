@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Taslim.Api.Autopilot;
@@ -325,25 +328,92 @@ public sealed class AutopilotPolicyTests
         var authenticator = new AutopilotEventAuthenticator(options);
         var now = DateTime.UtcNow;
         var payload = "{\"waveKey\":\"wave-6\"}";
+        const string source = "completion-bridge";
+        const string externalEventId = "evt-policy-1";
+        const string eventType = AutopilotEventTypes.WaveTaskCompleted;
 
-        Assert.False(authenticator.Verify(null, "0", payload, now).Valid);
-        Assert.False(authenticator.Verify("sha256=abc", null, payload, now).Valid);
-        Assert.False(authenticator.Verify("sha256=abc", $"{new DateTimeOffset(now.AddMinutes(-30)).ToUnixTimeSeconds()}", payload, now).Valid);
-        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256=abc", long.MaxValue.ToString(), payload, now).FailureReason);
-        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256=abc", long.MinValue.ToString(), payload, now).FailureReason);
+        Assert.False(authenticator.Verify(null, "0", payload, source, externalEventId, eventType, now).Valid);
+        Assert.False(authenticator.Verify("sha256-v2=abc", null, payload, source, externalEventId, eventType, now).Valid);
+        Assert.False(authenticator.Verify("sha256-v2=abc", $"{new DateTimeOffset(now.AddMinutes(-30)).ToUnixTimeSeconds()}", payload, source, externalEventId, eventType, now).Valid);
+        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256-v2=abc", long.MaxValue.ToString(), payload, source, externalEventId, eventType, now).FailureReason);
+        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256-v2=abc", long.MinValue.ToString(), payload, source, externalEventId, eventType, now).FailureReason);
         // Exact DateTimeOffset edges: one second beyond either bound must fail closed
         // with a stable reason instead of throwing, while the valid extremes still
         // classify as out-of-tolerance rather than malformed.
-        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256=abc", "253402300800", payload, now).FailureReason);
-        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256=abc", "-62135596801", payload, now).FailureReason);
-        Assert.Equal("timestamp_out_of_tolerance", authenticator.Verify("sha256=abc", "253402300799", payload, now).FailureReason);
-        Assert.Equal("timestamp_out_of_tolerance", authenticator.Verify("sha256=abc", "-62135596800", payload, now).FailureReason);
+        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256-v2=abc", "253402300800", payload, source, externalEventId, eventType, now).FailureReason);
+        Assert.Equal("timestamp_invalid", authenticator.Verify("sha256-v2=abc", "-62135596801", payload, source, externalEventId, eventType, now).FailureReason);
+        Assert.Equal("timestamp_out_of_tolerance", authenticator.Verify("sha256-v2=abc", "253402300799", payload, source, externalEventId, eventType, now).FailureReason);
+        Assert.Equal("timestamp_out_of_tolerance", authenticator.Verify("sha256-v2=abc", "-62135596800", payload, source, externalEventId, eventType, now).FailureReason);
 
         var unsignedDisabled = new AutopilotOptions { RequireSignedEvents = false };
         unsignedDisabled.Normalize();
-        Assert.True(new AutopilotEventAuthenticator(unsignedDisabled).Verify(null, null, payload, now).Valid);
+        Assert.True(new AutopilotEventAuthenticator(unsignedDisabled).Verify(null, null, payload, source, externalEventId, eventType, now).Valid);
 
         Assert.Equal(64, authenticator.ComputePayloadHash(payload).Length);
+    }
+
+    [Fact]
+    public void Signature_is_bound_to_the_v2_event_identity_and_legacy_signatures_fail_closed()
+    {
+        var options = new AutopilotOptions
+        {
+            RequireSignedEvents = true,
+            SignatureToleranceSeconds = 300,
+            SigningSecretEnvironmentVariable = TestSigningSecretVariable,
+        };
+        options.Normalize();
+        var authenticator = new AutopilotEventAuthenticator(options);
+        var now = DateTime.UtcNow;
+        var timestamp = new DateTimeOffset(now).ToUnixTimeSeconds().ToString();
+        const string secret = "identity-binding-test-secret";
+        const string source = "completion-bridge";
+        const string eventId = "evt-identity-binding";
+        const string eventType = AutopilotEventTypes.WaveTaskCompleted;
+        const string payload = "{\"waveKey\":\"wave-identity\",\"taskId\":\"task-1\"}";
+        var previousSecret = Environment.GetEnvironmentVariable(TestSigningSecretVariable);
+        Environment.SetEnvironmentVariable(TestSigningSecretVariable, secret);
+        try
+        {
+            var signature = CreateV2Signature(secret, timestamp, source, eventId, eventType, payload);
+            Assert.True(authenticator.Verify(signature, timestamp, payload, source, eventId, eventType, now).Valid);
+            Assert.Equal("signature_mismatch", authenticator.Verify(signature, timestamp, payload, "other-source", eventId, eventType, now).FailureReason);
+            Assert.Equal("signature_mismatch", authenticator.Verify(signature, timestamp, payload, source, "evt-other", eventType, now).FailureReason);
+            Assert.Equal("signature_mismatch", authenticator.Verify(signature, timestamp, payload, source, eventId, "other-event-type", now).FailureReason);
+            Assert.Equal("signature_mismatch", authenticator.Verify(signature, timestamp, payload + " ", source, eventId, eventType, now).FailureReason);
+
+            var legacyDigest = Convert.ToHexString(HMACSHA256.HashData(
+                Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
+            Assert.Equal("signature_format_invalid", authenticator.Verify(
+                $"sha256={legacyDigest}", timestamp, payload, source, eventId, eventType, now).FailureReason);
+            Assert.Equal("signature_format_invalid", authenticator.Verify(
+                $"arbitrary={legacyDigest}", timestamp, payload, source, eventId, eventType, now).FailureReason);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(TestSigningSecretVariable, previousSecret);
+        }
+    }
+
+    private static string CreateV2Signature(
+        string secret,
+        string timestamp,
+        string source,
+        string eventId,
+        string eventType,
+        string payload)
+    {
+        var fields = new[] { "taslim.autopilot.event-signature.v2", timestamp, source, eventId, eventType, payload };
+        using var material = new MemoryStream();
+        Span<byte> length = stackalloc byte[sizeof(int)];
+        foreach (var field in fields)
+        {
+            var bytes = Encoding.UTF8.GetBytes(field);
+            BinaryPrimitives.WriteInt32BigEndian(length, bytes.Length);
+            material.Write(length);
+            material.Write(bytes);
+        }
+        var digest = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), material.ToArray());
+        return $"sha256-v2={Convert.ToHexString(digest).ToLowerInvariant()}";
     }
 
     [Fact]

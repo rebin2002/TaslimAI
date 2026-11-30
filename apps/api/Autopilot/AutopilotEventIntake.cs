@@ -85,7 +85,14 @@ public sealed class AutopilotEventIntake(
         if (request.PayloadJson.Length > Math.Max(256, options.MaxEventPayloadCharacters))
             return await RejectAsync(request, AutopilotEventStatuses.RejectedInvalid, "payload_too_large", cancellationToken);
 
-        var verification = authenticator.Verify(request.SignatureHeader, request.TimestampHeader, request.PayloadJson, now);
+        var verification = authenticator.Verify(
+            request.SignatureHeader,
+            request.TimestampHeader,
+            request.PayloadJson,
+            source,
+            externalId,
+            eventType,
+            now);
         if (!verification.Valid)
         {
             // A stale timestamp is a replay, not an authentication failure.

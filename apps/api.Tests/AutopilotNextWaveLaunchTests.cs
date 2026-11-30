@@ -148,6 +148,7 @@ public sealed class AutopilotNextWaveLaunchTests
             Assert.Equal(AutopilotWaveLaunchStatuses.Failed, task.Status);
             Assert.Equal(3, task.LaunchAttempt);
             Assert.Equal(AutopilotWaveLaunchStatuses.Failed, (await db.AutopilotWaveLaunchBatches.SingleAsync()).Status);
+            Assert.Equal(task.WaveKey, (await db.AutopilotBacklogItems.SingleAsync()).ConsumedByWaveKey);
             Assert.Contains(await db.AutopilotAuditEvents.ToListAsync(),
                 item => item.Action == AutopilotAuditActions.NextWaveLaunchFailed && item.Reason == "launch_attempts_exhausted");
             Assert.Contains(await db.AutopilotAuditEvents.ToListAsync(),
@@ -211,8 +212,24 @@ public sealed class AutopilotNextWaveLaunchTests
             var task = await db.AutopilotWaveLaunchTasks.SingleAsync();
             Assert.Equal(AutopilotWaveLaunchStatuses.Planned, task.Status);
             Assert.Equal("stale_launch_claim", task.ReasonCode);
+            Assert.Equal(task.WaveKey, (await db.AutopilotBacklogItems.SingleAsync()).ConsumedByWaveKey);
             Assert.Contains(await db.AutopilotAuditEvents.ToListAsync(),
                 item => item.Action == AutopilotAuditActions.NextWaveReconciled && item.Reason == "stale_launch_claim");
+        }
+
+        // Recovery can safely re-enter its existing reservation and sends the
+        // identical provider idempotency key after the uncertain crash window.
+        host.Time.Advance(TimeSpan.FromHours(1)); // the prior successful launch's reconcile deadline must be due
+        var retried = await host.LaunchAsync();
+        Assert.Equal(1, retried.TasksLaunched);
+        Assert.Equal(3, host.Provider.LaunchCalls);
+        Assert.Single(host.Provider.Requests.Select(request => request.IdempotencyKey).Distinct());
+        using (var db = host.CreateContext())
+        {
+            var task = await db.AutopilotWaveLaunchTasks.SingleAsync();
+            Assert.Equal(AutopilotWaveLaunchStatuses.Launched, task.Status);
+            Assert.Equal(3, task.LaunchAttempt);
+            Assert.Equal(task.WaveKey, (await db.AutopilotBacklogItems.SingleAsync()).ConsumedByWaveKey);
         }
     }
 
@@ -297,7 +314,7 @@ public sealed class AutopilotNextWaveLaunchTests
     }
 
     [Fact]
-    public async Task Scheduled_retry_releases_the_claim_and_a_later_attempt_reclaims_it_before_launch()
+    public async Task Scheduled_retry_retains_its_claim_until_same_task_retries_after_backoff()
     {
         using var host = new Host(options =>
         {
@@ -317,12 +334,15 @@ public sealed class AutopilotNextWaveLaunchTests
             var task = await db.AutopilotWaveLaunchTasks.SingleAsync();
             Assert.Equal(AutopilotWaveLaunchStatuses.Planned, task.Status);
             Assert.NotNull(task.NextReconcileAt);
-            // While a bounded retry is pending no worker may own the item, so a
-            // parallel planner can still legitimately re-plan it.
+            // An ambiguous provider response keeps the reservation attached to
+            // this wave so a different plan cannot launch the same work.
             var backlog = await db.AutopilotBacklogItems.SingleAsync();
-            Assert.Null(backlog.ConsumedByWaveKey);
-            Assert.Null(backlog.ConsumedAt);
+            Assert.Equal(task.WaveKey, backlog.ConsumedByWaveKey);
+            Assert.NotNull(backlog.ConsumedAt);
         }
+
+        await host.LaunchAsync();
+        Assert.Equal(1, host.Provider.LaunchCalls); // persisted backoff prevents an early provider call
 
         host.Time.Advance(TimeSpan.FromHours(1));
         await host.LaunchAsync();
@@ -331,12 +351,12 @@ public sealed class AutopilotNextWaveLaunchTests
         {
             var task = await db.AutopilotWaveLaunchTasks.SingleAsync();
             Assert.Equal(AutopilotWaveLaunchStatuses.Launched, task.Status);
-            // The eventual winner atomically re-claims the item right before the
-            // provider boundary; the durable record now names its owning wave.
+            // The same task resumes its reservation before the provider boundary.
             var backlog = await db.AutopilotBacklogItems.SingleAsync();
             Assert.Equal(task.WaveKey, backlog.ConsumedByWaveKey);
             Assert.NotNull(backlog.ConsumedAt);
         }
+        Assert.Single(host.Provider.Requests.Select(request => request.IdempotencyKey).Distinct());
     }
 
     [Fact]
