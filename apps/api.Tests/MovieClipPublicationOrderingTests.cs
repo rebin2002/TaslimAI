@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Taslim.Api.Contracts;
@@ -82,12 +84,35 @@ public sealed class MovieClipPublicationObservedQueue(
 public sealed class MovieClipPublicationApiFactory : MovieClipIdempotencyNoWorkerApiFactory
 {
     public MovieClipPublicationQueueProbe Probe { get; } = new();
+    public TakeVersionCancellation VersionCancellation { get; } = new();
+
+    public sealed class TakeVersionCancellation : DbCommandInterceptor
+    {
+        private CancellationTokenSource? source;
+
+        public void Arm(CancellationTokenSource cancellation) => Interlocked.Exchange(ref source, cancellation);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("MAX(", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("MovieTakes", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref source, null) is { } cancellation)
+            {
+                cancellation.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
         builder.ConfigureServices(services =>
         {
+            services.AddDbContext<TaslimDbContext>(options => options.AddInterceptors(VersionCancellation));
             services.RemoveAll<IGenerationJobQueue>();
             services.AddSingleton(Probe);
             services.AddScoped<IGenerationJobQueue, MovieClipPublicationObservedQueue>();
@@ -162,44 +187,7 @@ public sealed class MovieClipPublicationOrderingTests : IClassFixture<MovieClipP
     {
         factory.Probe.Reset();
         using var client = factory.CreateClient();
-        var owner = await MovieOperationalFixtures.RegisterAsync(client, "Synthetic shot owner");
-        var project = await MovieOperationalFixtures.PostAsync<MovieStudioProjectResponse>(client, "/api/movie-studio/projects", new
-        {
-            workspaceId = owner.PersonalWorkspace.Id,
-            mode = MovieProjectModes.Quick,
-            title = "Synthetic shot publication",
-            description = "Provider-free queue-boundary fixture.",
-            durationSeconds = 20,
-            aspectRatio = "16:9",
-            style = "cinematic",
-            language = "en",
-        });
-        var scene = await MovieOperationalFixtures.PostAsync<MovieSceneDto>(client,
-            $"/api/movie-studio/projects/{project.Project.Id}/scenes", new { title = "Scene", summary = "A synthetic test scene." });
-        var shot = await MovieOperationalFixtures.PostAsync<MovieShotDto>(client,
-            $"/api/movie-studio/scenes/{scene.Id}/shots", new
-            {
-                description = "A synthetic ordinary shot.",
-                durationSeconds = 7,
-                screenDirection = new { axis = "hallway-a", orientation = "side_a", entranceDirection = "screen_left", exitDirection = "screen_right" },
-            });
-        var storyboard = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
-            $"/api/movie-studio/shots/{shot.Id}/production/versions", new
-            {
-                stage = MovieProductionStages.StoryboardCandidate,
-                compositionJson = "{\"frame\":\"synthetic-approved\"}",
-            });
-        _ = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
-            $"/api/movie-studio/production/versions/{storyboard.Id}/review", new { approve = true, reason = "Synthetic composition approval." });
-        var keyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
-            $"/api/movie-studio/shots/{shot.Id}/production/versions", new
-            {
-                stage = MovieProductionStages.ProductionKeyframe,
-                sourceVersionId = storyboard.Id,
-                compositionJson = "{\"frame\":\"synthetic-keyframe\"}",
-            });
-        var approvedKeyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
-            $"/api/movie-studio/production/versions/{keyframe.Id}/review", new { approve = true, reason = "Synthetic keyframe approval." });
+        var (owner, shot, approvedKeyframe) = await CreateApprovedShotAsync(client);
 
         var execution = await MovieOperationalFixtures.PostAsync<MovieShotExecutionResponse>(client,
             $"/api/movie-studio/shots/{shot.Id}/production/execute", new
@@ -377,6 +365,72 @@ public sealed class MovieClipPublicationOrderingTests : IClassFixture<MovieClipP
         Assert.Equal(beforeJobs, await db.GenerationJobs.CountAsync());
         Assert.Equal(beforeReservations, await db.UsageTransactions.CountAsync());
         Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
+    }
+
+    [Fact]
+    public async Task Cancelling_take_version_lookup_leaves_no_speculative_clip_or_reserved_job()
+    {
+        using var client = factory.CreateClient();
+        var (owner, shot, keyframe) = await CreateApprovedShotAsync(client);
+        using var scope = factory.Services.CreateScope();
+        var execution = scope.ServiceProvider.GetRequiredService<IMovieShotExecutionService>();
+        using var cancellation = new CancellationTokenSource();
+        factory.VersionCancellation.Arm(cancellation);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution.QueueAsync(owner.User.Id, shot.Id,
+            new MovieShotExecutionRequest { KeyframeVersionId = keyframe.Id, SourceResolution = "1080p" },
+            cancellation.Token, $"version-cancel-{Guid.NewGuid():N}"));
+        Assert.True(cancellation.IsCancellationRequested);
+
+        using var inspection = factory.Services.CreateScope();
+        var db = inspection.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.MovieClips.AnyAsync(item => item.MovieShotId == shot.Id));
+        Assert.False(await db.MovieTakes.AnyAsync(item => item.MovieShotId == shot.Id));
+        Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == owner.PersonalWorkspace.Id));
+        Assert.False(await db.UsageTransactions.AnyAsync(item => item.WorkspaceId == owner.PersonalWorkspace.Id));
+    }
+
+    private static async Task<(AuthResponse Owner, MovieShotDto Shot, MovieProductionVersionDto Keyframe)> CreateApprovedShotAsync(HttpClient client)
+    {
+        var owner = await MovieOperationalFixtures.RegisterAsync(client, "Synthetic shot owner");
+        var project = await MovieOperationalFixtures.PostAsync<MovieStudioProjectResponse>(client, "/api/movie-studio/projects", new
+        {
+            workspaceId = owner.PersonalWorkspace.Id,
+            mode = MovieProjectModes.Quick,
+            title = "Synthetic shot publication",
+            description = "Provider-free queue-boundary fixture.",
+            durationSeconds = 20,
+            aspectRatio = "16:9",
+            style = "cinematic",
+            language = "en",
+        });
+        var scene = await MovieOperationalFixtures.PostAsync<MovieSceneDto>(client,
+            $"/api/movie-studio/projects/{project.Project.Id}/scenes", new { title = "Scene", summary = "A synthetic test scene." });
+        var shot = await MovieOperationalFixtures.PostAsync<MovieShotDto>(client,
+            $"/api/movie-studio/scenes/{scene.Id}/shots", new
+            {
+                description = "A synthetic ordinary shot.",
+                durationSeconds = 7,
+                screenDirection = new { axis = "hallway-a", orientation = "side_a", entranceDirection = "screen_left", exitDirection = "screen_right" },
+            });
+        var storyboard = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
+            $"/api/movie-studio/shots/{shot.Id}/production/versions", new
+            {
+                stage = MovieProductionStages.StoryboardCandidate,
+                compositionJson = "{\"frame\":\"synthetic-approved\"}",
+            });
+        _ = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
+            $"/api/movie-studio/production/versions/{storyboard.Id}/review", new { approve = true, reason = "Synthetic composition approval." });
+        var keyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
+            $"/api/movie-studio/shots/{shot.Id}/production/versions", new
+            {
+                stage = MovieProductionStages.ProductionKeyframe,
+                sourceVersionId = storyboard.Id,
+                compositionJson = "{\"frame\":\"synthetic-keyframe\"}",
+            });
+        var approvedKeyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(client,
+            $"/api/movie-studio/production/versions/{keyframe.Id}/review", new { approve = true, reason = "Synthetic keyframe approval." });
+
+        return (owner, shot, approvedKeyframe);
     }
 
     private static void SetInternalPublicationTarget(CreateGenerationJobRequest request, Guid clipId, MovieTake? take = null)

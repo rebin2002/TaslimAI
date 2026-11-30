@@ -194,9 +194,6 @@ public sealed class MovieShotExecutionService(
                 CreatedAt = now,
                 UpdatedAt = now,
             };
-            db.MovieClips.Add(clip);
-            await db.SaveChangesAsync(cancellationToken);
-
             var input = new MovieGenerationInput(
                 MovieStudioOperations.SceneClip,
                 movie.Id,
@@ -253,6 +250,8 @@ public sealed class MovieShotExecutionService(
             GenerationJob job;
             try
             {
+                db.MovieClips.Add(clip);
+                await db.SaveChangesAsync(cancellationToken);
                 job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
                 {
                     WorkspaceId = movie.WorkspaceId,

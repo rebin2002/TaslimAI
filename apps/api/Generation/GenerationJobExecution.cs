@@ -545,6 +545,11 @@ public sealed class GenerationJobService(
         }
         else if (string.Equals(source.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase))
         {
+            // Approved production publishes a version and stage transition for each job.
+            // A generic clip retry has neither and cannot take ownership of this clip.
+            if (GenerationJobPublicationContract.ReadMarker(source.InputJson).HasMarker)
+                throw new GenerationJobValidationException("MOVIE_JOB_TARGET_INVALID", "This movie production job cannot be retried through the ordinary clip queue.");
+
             MovieGenerationInput? input;
             try { input = JsonSerializer.Deserialize<MovieGenerationInput>(source.InputJson); }
             catch (JsonException) { input = null; }
