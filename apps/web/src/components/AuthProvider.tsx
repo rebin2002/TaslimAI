@@ -184,7 +184,6 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     window.addEventListener(AUTH_SESSION_ROTATED_EVENT, onSessionRotated);
     window.addEventListener("focus", revalidateBeforeShowing);
     window.addEventListener("pageshow", revalidateBeforeShowing);
-    window.addEventListener("popstate", revalidateBeforeShowing);
     document.addEventListener("visibilitychange", revalidateBeforeShowing);
     window.addEventListener("storage", onStorageChange);
     window.addEventListener(AUTH_SESSION_INVALIDATED_EVENT, onSessionInvalidated);
@@ -194,7 +193,6 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       window.removeEventListener(AUTH_SESSION_ROTATED_EVENT, onSessionRotated);
       window.removeEventListener("focus", revalidateBeforeShowing);
       window.removeEventListener("pageshow", revalidateBeforeShowing);
-      window.removeEventListener("popstate", revalidateBeforeShowing);
       document.removeEventListener("visibilitychange", revalidateBeforeShowing);
       window.removeEventListener("storage", onStorageChange);
       window.removeEventListener(AUTH_SESSION_INVALIDATED_EVENT, onSessionInvalidated);
@@ -205,6 +203,8 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       }
     };
   }, [announceSessionChange, clearSession, invalidateAndRefresh, refresh, refreshForLifecycle]);
+  // `usePathname` observes back/forward changes after Next updates the route;
+  // a raw `popstate` probe here would race the App Router's history restore.
   useLayoutEffect(() => {
     if (pathname === validatedPathname) return;
     let current = true;
