@@ -117,6 +117,8 @@ public sealed class MovieTakeUpscaleEligibilityService(
     WorkspaceAccessService access,
     MovieCollaborationAccess? collaboration = null) : IMovieTakeUpscaleEligibilityService
 {
+    private const string ActiveRequestIndexName = "UX_MovieTakeUpscaleAudit_Active";
+
     public async Task<MovieTakeUpscaleEligibilityDto?> EvaluateAsync(Guid userId, Guid takeId, string? targetMasterResolution, CancellationToken cancellationToken)
     {
         var context = await LoadAuthorizedTakeAsync(userId, takeId, MoviePermissions.View, cancellationToken);
@@ -132,23 +134,24 @@ public sealed class MovieTakeUpscaleEligibilityService(
 
         var decision = MovieTakeUpscaleEligibilityEvaluator.Evaluate(context.Take, context.Take.MovieShot, request.TargetMasterResolution);
         var sourceResolution = NormalizeSourceResolution(request.SourceResolution);
-        var existing = decision.Eligible
-            ? await db.MovieTakeUpscaleAudits.AsNoTracking()
-                .Where(item => item.MovieTakeId == takeId
-                    && item.TargetMasterResolution == decision.TargetMasterResolution
-                    && (item.Status == MovieTakeUpscaleAuditStatuses.PendingExecution || item.Status == MovieTakeUpscaleAuditStatuses.Completed))
-                .OrderByDescending(item => item.CreatedAt)
-                .FirstOrDefaultAsync(cancellationToken)
+        await using var transaction = decision.Eligible && db.Database.IsNpgsql()
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
             : null;
-        if (existing is not null)
+        if (transaction is not null)
         {
-            var alreadyRequested = decision with
-            {
-                Code = MovieTakeUpscaleEligibilityCodes.AlreadyRequested,
-                Message = "Premium mastering has already been requested for this take and target.",
-            };
-            return ToDto(context.Take, alreadyRequested, existing.Id, existing.Status, existing.CreatedAt);
+            // Updated writers also cooperate before the partial index is installed.
+            // A take-row lock permits ordinary foreign-key readers.
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT 1 FROM \"MovieTakes\" WHERE \"Id\" = {takeId} FOR NO KEY UPDATE", cancellationToken);
         }
+
+        var activeRequests = db.MovieTakeUpscaleAudits.AsNoTracking()
+            .Where(item => item.MovieTakeId == takeId
+                && item.TargetMasterResolution == decision.TargetMasterResolution
+                && (item.Status == MovieTakeUpscaleAuditStatuses.PendingExecution || item.Status == MovieTakeUpscaleAuditStatuses.Completed))
+            .OrderByDescending(item => item.CreatedAt);
+        var existing = decision.Eligible ? await activeRequests.FirstOrDefaultAsync(cancellationToken) : null;
+        if (existing is not null) return Replay(context.Take, decision, existing);
 
         var now = DateTime.UtcNow;
         var audit = new MovieTakeUpscaleAudit
@@ -168,8 +171,40 @@ public sealed class MovieTakeUpscaleEligibilityService(
             OutcomeNote = decision.Message,
         };
         db.MovieTakeUpscaleAudits.Add(audit);
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        }
+        catch (DbUpdateException exception) when (IsActiveRequestUniqueViolation(exception))
+        {
+            db.Entry(audit).State = EntityState.Detached;
+            if (transaction is not null) await transaction.RollbackAsync(CancellationToken.None);
+            var winner = await activeRequests.FirstOrDefaultAsync(cancellationToken);
+            if (winner is not null) return Replay(context.Take, decision, winner);
+            throw;
+        }
         return ToDto(context.Take, decision, audit.Id, audit.Status, now, sourceResolution);
+    }
+
+    private static MovieTakeUpscaleEligibilityDto Replay(MovieTake take, MovieTakeUpscaleEligibilityDecision decision, MovieTakeUpscaleAudit winner)
+    {
+        var alreadyRequested = decision with
+        {
+            Code = MovieTakeUpscaleEligibilityCodes.AlreadyRequested,
+            Message = "Premium mastering has already been requested for this take and target.",
+        };
+        return ToDto(take, alreadyRequested, winner.Id, winner.Status, winner.CreatedAt);
+    }
+
+    internal static bool IsActiveRequestUniqueViolation(DbUpdateException exception)
+    {
+        var cause = exception.GetBaseException();
+        if (cause is Npgsql.PostgresException postgres)
+            return postgres.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation && postgres.ConstraintName == ActiveRequestIndexName;
+
+        return cause.GetType().FullName == "Microsoft.Data.Sqlite.SqliteException"
+            && cause.Message.Contains("UNIQUE constraint failed: MovieTakeUpscaleAudits.MovieTakeId, MovieTakeUpscaleAudits.TargetMasterResolution'", StringComparison.Ordinal);
     }
 
     private async Task<AuthorizedTake?> LoadAuthorizedTakeAsync(Guid userId, Guid takeId, string permission, CancellationToken cancellationToken)

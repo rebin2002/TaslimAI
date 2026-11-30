@@ -91,9 +91,15 @@ dotnet run --project apps/api --urls http://localhost:5000
 The API runs at `http://localhost:5000`. Health check:
 
 ```bash
-curl http://localhost:5000/health
-# {"status":"healthy","service":"Taslim API"}
+curl http://localhost:5000/health/live
+# liveness: HTTP 200 with status=alive and a process check
+
+curl -i http://localhost:5000/readiness
+# readiness: HTTP 200 with status=ready when the database and required
+# storage are available; otherwise HTTP 503 with status=not_ready
 ```
+
+Use `/health` or `/health/live` for process liveness and `/readiness` for deployment dependency readiness. Responses include a server-generated request ID and safe check statuses only; they do not expose credentials, connection strings, storage keys, provider details, or exception text.
 
 Swagger is available in Development at `/swagger`.
 
@@ -182,7 +188,7 @@ ConnectionStrings__Postgres='Host=localhost;Port=5432;Database=taslim;Username=t
 dotnet run --project apps/api
 ```
 
-Production startup migrations use a PostgreSQL advisory lock and fail clearly if a migration cannot be applied. Batch 3.8 adds no schema migration, Batch 3.9 uses the additive accounting migration above, Batch 3.10 uses the additive AssetRepresentation migration, Batch 3.11 adds no migration because PPTX is an accepted generated-file/representation path using the existing schema, Batch 3.12 adds the source/evidence migration above, and Batch 3.13 adds no migration because Social Studio uses the existing job, generated-file, Asset, and Usage Ledger tables. Wave 5 uses the additive Production Kit migration above. Music Studio adds no migration because the existing job, storage, Asset, and usage tables already support the `music` type. All reuse the existing job, asset, storage, Identity, and Data Protection architecture. Do not run development reset commands against Production.
+Production startup migrations use a PostgreSQL advisory lock and fail clearly if a migration cannot be applied. `Database:MigrationTimeoutSeconds` bounds lock acquisition and migration commands to 120 seconds by default (production accepts 10–900 seconds), and host shutdown cancellation releases the session lock. A blocked or overlong migration therefore stops the rollout with a clear startup failure instead of hanging indefinitely. Batch 3.8 adds no schema migration, Batch 3.9 uses the additive accounting migration above, Batch 3.10 uses the additive AssetRepresentation migration, Batch 3.11 adds no migration because PPTX is an accepted generated-file/representation path using the existing schema, Batch 3.12 adds the source/evidence migration above, and Batch 3.13 adds no migration because Social Studio uses the existing job, generated-file, Asset, and Usage Ledger tables. Wave 5 uses the additive Production Kit migration above. Music Studio adds no migration because the existing job, storage, Asset, and usage tables already support the `music` type. All reuse the existing job, asset, storage, Identity, and Data Protection architecture. Do not run development reset commands against Production.
 
 ## Tests
 
