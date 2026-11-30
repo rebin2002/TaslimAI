@@ -5,6 +5,40 @@ namespace Taslim.Api.Tests.AcademicIntegration;
 
 public sealed partial class AcademicReviewedReportStagesTests
 {
+    [Fact]
+    public async Task A_method_word_within_prose_does_not_cut_off_the_reported_sample()
+    {
+        const string clause = "36 interviews have been conducted with 16 key informants from the pharmaceutical industry.";
+        const string method = "A qualitative interpretivist approach is adopted, with interviews as the primary data collection method: " + clause;
+        var snapshot = ReviewedSnapshot();
+        snapshot.Sources[0] = snapshot.Sources[0] with
+        {
+            AbstractText = "Purpose This paper explores business networks. Design/methodology/approach " + method +
+                " Findings The relationship warrants further investigation.",
+        };
+        var evidence = (await Run(new AcademicExtractStageHandler(), snapshot)).Output!.Evidence!;
+        Assert.Contains(evidence, e => e.AbstractSection == "Methods" && e.Content == clause);
+        Assert.DoesNotContain(evidence, e => e.Content.EndsWith("data collection", StringComparison.Ordinal));
+
+        // A section heading on a new line can legitimately follow text without final
+        // punctuation. An inline colon in a short complete sentence stays with that sentence.
+        const string shortSentence = "We used one data collection method: interviews were conducted locally.";
+        snapshot.Sources[0] = snapshot.Sources[0] with { AbstractText = "Purpose: Explore local policy\nMethods: " + shortSentence };
+        evidence = (await Run(new AcademicExtractStageHandler(), snapshot)).Output!.Evidence!;
+        Assert.Contains(evidence, e => e.AbstractSection == "Methods" && e.Content == shortSentence);
+    }
+
+    [Fact]
+    public async Task A_hypothetical_suffix_is_not_promoted_to_a_completed_method()
+    {
+        var snapshot = ReviewedSnapshot();
+        snapshot.Sources[0] = snapshot.Sources[0] with { AbstractText =
+            "Methods: We asked participants to consider a hypothetical scenario describing the sort of interview recordings a research team might encounter at a site: 36 interviews were conducted locally." };
+        var item = Assert.Single((await Run(new AcademicExtractStageHandler(), snapshot)).Output!.Evidence!);
+        Assert.Equal("Partial excerpt", item.AbstractSection);
+        Assert.NotEqual("36 interviews were conducted locally.", item.Content);
+    }
+
     [Theory]
     [InlineData("ar", "حدد المشاركون التأخير الإداري كعائق أمام دخول السوق.", "وصف المشاركون التواصل المبكر بوصفه عامل مساعد في دخول السوق.", "دخول السوق")]
     [InlineData("ckb", "بەشداربووان دواخستن وەک بەربەست بۆ چوونە بازاڕ ناساند.", "بەشداربووان ڕاوێژ وەک ئاسانکار بۆ چوونە بازاڕ ناساند.", "چوونە بازاڕ")]

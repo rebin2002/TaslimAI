@@ -90,14 +90,17 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
 
     private static IReadOnlyList<Passage> SelectPassages(string abstractText, IReadOnlyList<string> keywords, int limit)
     {
-        var text = AcademicAccessRules.NormalizeForContainment(abstractText);
+        // Preserve physical line breaks until structure is identified. Whitespace is
+        // normalized on each collected section for exact source containment.
+        const int quoteWordLimit = 25;
+        var text = abstractText.Trim();
         if (text.Length == 0) return [];
         var candidates = new List<Passage>();
         var section = "Abstract";
         var start = 0;
         void Collect(string segment)
         {
-            foreach (var sentence in SentenceBreak().Split(segment.Trim()).Where(s => s.Length > 0))
+            foreach (var sentence in SentenceBreak().Split(AcademicAccessRules.NormalizeForContainment(segment)).Where(s => s.Length > 0))
             {
                 var role = section;
                 if (AcademicQualitativeComparison.ExplicitlyUntestedModel(sentence)) role = "Limitations";
@@ -108,6 +111,16 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
                     else if (FindingLanguage().IsMatch(sentence)) role = "Results";
                 }
                 candidates.Add(new Passage(role, sentence));
+                if (role == "Methods" && sentence.Split(' ').Length > quoteWordLimit)
+                {
+                    var colon = sentence.IndexOf(':');
+                    if (colon <= 0 || sentence.IndexOf(':', colon + 1) >= 0 ||
+                        QualifiedLead().IsMatch(sentence[..colon])) continue;
+                    var clause = sentence[(colon + 1)..].Trim();
+                    // A finite subject and an explicitly completed research procedure can
+                    // stand alone. Headings, lists, proposals and elliptical fragments cannot.
+                    if (CompletedProcedure().IsMatch(clause)) candidates.Add(new Passage(role, clause));
+                }
             }
         }
         foreach (Match heading in SectionLabels().Matches(text))
@@ -133,7 +146,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         // Keep distinct author conclusions, results and limitations when they fit. Avoid
         // reproducing a whole abstract across several claims, even when a source ranks highly.
         var selected = new List<Passage>();
-        var wordsRemaining = 25;
+        var wordsRemaining = quoteWordLimit;
         foreach (var passage in ranked)
         {
             if (selected.Count == limit) break;
@@ -149,7 +162,7 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         // A long sentence may be shown as a partial excerpt. It cannot support an
         // interpreted relationship or disagreement until its qualifying context is reviewed.
         var sentence = ranked[0].Text;
-        var excerpt = string.Join(' ', sentence.Split(' ').Take(25));
+        var excerpt = string.Join(' ', sentence.Split(' ').Take(quoteWordLimit));
         if (excerpt.Length > AcademicIntegrityGuard.MaxQuoteCharacters)
         {
             var end = excerpt.LastIndexOf(' ', AcademicIntegrityGuard.MaxQuoteCharacters - 1);
@@ -160,10 +173,16 @@ public sealed partial class AcademicExtractStageHandler : IAcademicStageHandler
         return [new Passage("Partial excerpt", excerpt)];
     }
 
-    // Structured journal abstracts may run their headings into the prose without a colon.
-    // Only distinctive section labels or title-cased headings followed by a sentence qualify.
-    [GeneratedRegex(@"(?:^|(?<=[\s。！？]))(?:(?<label>research limitations/implications|design/methodology/approach|practical implications|originality/value)(?:\s*[:：]\s*|\s+(?=(?-i:[A-Z])))|(?<label>background|purpose|objectives?|design|methods?|results?|findings|conclusions?|interpretation|limitations?|الخلاصة|الاستنتاجات|النتائج|القيود|المنهجية|الطرق|دەرئەنجام|ئەنجامەکان|سنووردارییەکان|میتۆد|结论|结果|局限性|方法)\s*[:：]\s*|(?-i:(?<label>Purpose|Findings)\s+(?=[A-Z][a-z])))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    // Require a sentence or physical-line boundary. A word such as "method:" inside
+    // the authors' sentence is ordinary prose, even in a structured journal abstract.
+    [GeneratedRegex(@"(?:^|(?<=[.!?。！？؟\r\n]))[^\S\r\n]*(?:(?<label>research limitations/implications|design/methodology/approach|practical implications|originality/value)(?:\s*[:：]\s*|\s+(?=(?-i:[A-Z])))|(?<label>background|purpose|objectives?|design|methods?|results?|findings|conclusions?|interpretation|limitations?|الخلاصة|الاستنتاجات|النتائج|القيود|المنهجية|الطرق|دەرئەنجام|ئەنجامەکان|سنووردارییەکان|میتۆد|结论|结果|局限性|方法)\s*[:：]\s*|(?-i:(?<label>Purpose|Findings)\s+(?=[A-Z][a-z])))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SectionLabels();
+
+    [GeneratedRegex(@"\b(?:if|whether|unless|no|not|never|without|may|might|could|would|hypothesi[sz]\w*|hypothetical|propos\w*|plan(?:ned)?|assum\w*|expect\w*|simulat\w*|unverified|example|suppos\w*|ask(?:ed)?|quot(?:e|ed|ation)|question(?:naire)?|scenario|fictional|neither|previous|prior|earlier|cited|secondary|external|according|target)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex QualifiedLead();
+
+    [GeneratedRegex(@"^(?!(?:it|they|these|this|those|that|we)\b)[\p{L}\p{N}][\p{L}\p{M}\p{N}'’-]*(?: [\p{L}\p{M}\p{N}'’-]+){0,7} (?:was|were|(?:have|has|had) been) (?:conducted|completed|interviewed|recruited|selected|sampled|surveyed|recorded|collected|extracted|examined|assessed|measured|screened|reviewed|observed|followed|enrolled|randomi[sz]ed|compared|analy[sz]ed)\b[^:;.!?]*\.$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CompletedProcedure();
 
     [GeneratedRegex(@"\b(we conclude|these (data|results|findings) (suggest|indicate|support)|we interpret|our findings (suggest|indicate))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex InterpretationLanguage();
