@@ -555,6 +555,38 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task Lost_ordinary_wave_lease_is_rejected_before_checkpoint_writes()
+    {
+        using var host = new EventDrainTestHost();
+        var waveKey = "wave-lost-advance-lease";
+        await host.SubmitCompletionAsync(waveKey);
+        var leaseService = new LoseFirstWaveRenewalLockService();
+        host.Locks = leaseService;
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(async () =>
+            await host.ProcessPendingEventsAsync());
+
+        Assert.Equal(1, leaseService.RenewalCalls);
+        using (var db = host.CreateContext())
+        {
+            Assert.Equal(AutopilotEventStatuses.Processed,
+                (await db.AutopilotEvents.SingleAsync()).Status);
+            var run = await db.AutopilotRuns.SingleAsync(item => item.WaveKey == waveKey);
+            Assert.Equal(AutopilotRunStates.AwaitingEvents, run.State);
+            Assert.True(run.LastStatusDetail?.StartsWith("completion_event_pending_advance:", StringComparison.Ordinal) == true);
+            Assert.Empty(await db.AutopilotGateEvaluations.ToListAsync());
+        }
+        Assert.Empty(host.NextWaves.ReconcileEventStatusSnapshots);
+        Assert.Empty(host.NextWaves.LaunchEventStatusSnapshots);
+
+        host.Locks = new ImmediateTestLockService();
+        await host.ProcessPendingEventsAsync();
+        using var recovered = host.CreateContext();
+        Assert.NotEqual(AutopilotRunStates.AwaitingEvents,
+            (await recovered.AutopilotRuns.SingleAsync(item => item.WaveKey == waveKey)).State);
+    }
+
+    [Fact]
     public async Task Wave_lock_contention_during_advance_keeps_marker_and_blocks_next_wave_until_retry()
     {
         using var host = new EventDrainTestHost();
@@ -887,6 +919,38 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
                 true,
                 heldBy,
                 DateTime.UtcNow.AddMinutes(5)));
+
+        public Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default) =>
+            Task.FromResult(handle.IsAcquired);
+    }
+
+    private sealed class LoseFirstWaveRenewalLockService : IAutopilotLockService, IAutopilotLockLeaseRenewalService
+    {
+        private int acquireCalls;
+        private int renewalCalls;
+
+        public int RenewalCalls => Volatile.Read(ref renewalCalls);
+
+        public Task<AutopilotLockHandle> AcquireAsync(string resourceKey, string heldBy, CancellationToken cancellationToken = default)
+        {
+            var token = Interlocked.Increment(ref acquireCalls);
+            return Task.FromResult(new AutopilotLockHandle(
+                resourceKey,
+                $"synthetic-owner-{token}",
+                token,
+                true,
+                heldBy,
+                DateTime.UtcNow.AddMinutes(5)));
+        }
+
+        public Task<AutopilotLockHandle> RenewAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref renewalCalls);
+            return Task.FromResult(AutopilotLockHandle.NotAcquired(
+                handle.ResourceKey,
+                "replacement-owner",
+                DateTime.UtcNow.AddMinutes(5)));
+        }
 
         public Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default) =>
             Task.FromResult(handle.IsAcquired);
