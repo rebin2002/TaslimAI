@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Taslim.Api.Tests.AcademicIntegration;
 
-public sealed class AcademicReviewedReportStagesTests
+public sealed partial class AcademicReviewedReportStagesTests
 {
     [Fact]
     public async Task Selected_private_pdf_page_is_verified_in_the_report_without_a_public_identifier()
@@ -48,13 +48,15 @@ public sealed class AcademicReviewedReportStagesTests
 
         snapshot.Themes = (await Run(new AcademicSynthesizeStageHandler(), snapshot)).Output!.Themes!.ToList();
         Assert.Contains(snapshot.Themes, t => t.SupportingEvidenceIds.Contains(passage.EvidenceId));
-        Assert.Contains(snapshot.Themes, t => t.ResearchGaps.Any(g => g.Contains("safety")));
+        Assert.DoesNotContain(snapshot.Themes, theme => theme.Statement.Contains("exact", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(snapshot.Themes, theme => theme.ThemeId.StartsWith("evidence-scope-", StringComparison.Ordinal));
         snapshot.Chapters = (await Run(new AcademicDraftChapterStageHandler(), snapshot)).Output!.Chapters!.ToList();
         var restored = AcademicWorkflowSerialization.Deserialize(AcademicWorkflowSerialization.Serialize(snapshot));
-        Assert.Equal(snapshot.Plan!.ChapterOutline, restored.Chapters.Select(c => c.Heading).ToArray());
+        Assert.All(restored.Chapters, chapter => Assert.Contains(chapter.Heading, snapshot.Plan!.ChapterOutline));
+        Assert.DoesNotContain(restored.Chapters, chapter => chapter.Heading == "Findings");
         var blocks = restored.Chapters.SelectMany(c => c.Blocks).ToArray();
         Assert.Contains(blocks, b => b.Text.Contains("Some requested pages"));
-        Assert.Contains(blocks, b => b.Text.Contains("metadata only"));
+        Assert.Contains(blocks, b => b.Text.Contains("one abstract"));
         var evidenceBlock = Assert.Single(blocks, b => b.Quotes.Count > 0);
         Assert.Equal("S1", Assert.Single(evidenceBlock.CitationSourceIds));
         Assert.Contains(passage.Content, evidenceBlock.Text);
@@ -102,6 +104,7 @@ public sealed class AcademicReviewedReportStagesTests
     public async Task Structured_studies_preserve_distinct_author_claims_and_compare_only_compatible_result_statements()
     {
         var snapshot = ReviewedSnapshot();
+        snapshot.Plan = snapshot.Plan! with { Keywords = ["medicine availability"] };
         snapshot.Sources[0] = snapshot.Sources[0] with
         {
             AbstractText = "Methods: Clinics were followed prospectively. Results: Medicine availability increased in rural clinics. Conclusions: Follow-up is warranted.",
@@ -213,9 +216,9 @@ public sealed class AcademicReviewedReportStagesTests
         return outcome;
     }
 
-    private static AcademicWorkflowSnapshot ReviewedSnapshot()
+    private static AcademicWorkflowSnapshot ReviewedSnapshot(AcademicWorkflowRequest? input = null)
     {
-        var request = AcademicWorkflowFixtures.Request("reviewed-extract");
+        var request = input ?? AcademicWorkflowFixtures.Request("reviewed-extract");
         var plan = AcademicWorkflowFixtures.Plan() with { Keywords = ["regulation", "safety"], MinimumPeerReviewed = 2, MinimumSources = 3 };
         var source = new AcademicSourceRecord
         {

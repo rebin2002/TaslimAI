@@ -106,6 +106,12 @@ public enum AcademicApprovalKind
     FinalVerification = 4,
 }
 
+public enum AcademicDeliverable
+{
+    EvidenceReview = 0,
+    ResearchProposal = 1,
+}
+
 public enum AcademicApprovalDecision
 {
     Approved = 0,
@@ -188,6 +194,10 @@ public sealed record AcademicWorkflowRequest
     public int MaxDiscoverySources { get; init; } = 120;
     public int MaxEvidencePerSource { get; init; } = 6;
     public IReadOnlyList<string> TargetChapterHeadings { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public AcademicDeliverable Deliverable { get; init; } = AcademicDeliverable.EvidenceReview;
+    public string? PlannedMethods { get; init; }
+    public string? ResearchRationale { get; init; }
     public string? WorkingTitle { get; init; }
     public string? GeographicScope { get; init; }
     public string? PopulationOrContext { get; init; }
@@ -235,6 +245,10 @@ public sealed record AcademicWorkflowRequest
             throw Invalid(nameof(TargetChapterHeadings), "A workflow may draft at most 24 chapters.");
         if (TargetChapterHeadings.Any(heading => string.IsNullOrWhiteSpace(heading) || heading.Length > 200))
             throw Invalid(nameof(TargetChapterHeadings), "Chapter headings must contain 1 to 200 characters.");
+        if (!Enum.IsDefined(Deliverable))
+            throw Invalid(nameof(Deliverable), "Choose an evidence review or a research proposal.");
+        if (PlannedMethods is { Length: > 4000 } || ResearchRationale is { Length: > 4000 })
+            throw Invalid(nameof(PlannedMethods), "Planned methods and research rationale may each contain up to 4,000 characters.");
         if (WorkingTitle is { Length: > 200 })
             throw Invalid(nameof(WorkingTitle), "The working title cannot exceed 200 characters.");
         if (GeographicScope is { Length: > 160 })
@@ -348,6 +362,10 @@ public sealed record AcademicResearchPlan
     public required IReadOnlyList<string> ExclusionCriteria { get; init; }
     public required IReadOnlyList<AcademicSearchSpecification> SearchStrategy { get; init; }
     public required IReadOnlyList<string> ChapterOutline { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public AcademicDeliverable Deliverable { get; init; } = AcademicDeliverable.EvidenceReview;
+    public string? PlannedMethods { get; init; }
+    public string? ResearchRationale { get; init; }
     public string? WorkingTitle { get; init; }
     public string? GeographicScope { get; init; }
     public string? PopulationOrContext { get; init; }
@@ -393,6 +411,7 @@ public sealed record AcademicSourceRecord
     public required string SourceId { get; init; }
     public required string Title { get; init; }
     public required IReadOnlyList<string> Authors { get; init; }
+    public IReadOnlyList<AcademicSources.AcademicByline>? AuthorByline { get; init; }
     public required string SourceType { get; init; }
     public required AcademicAccessLevel AccessLevel { get; init; }
     public required string DedupKey { get; init; }
@@ -483,6 +502,9 @@ public sealed record AcademicChapterBlock
     public required string Text { get; init; }
     public IReadOnlyList<string> CitationSourceIds { get; init; } = [];
     public IReadOnlyList<AcademicInlineQuote> Quotes { get; init; } = [];
+    /// <summary>Only authored synthesis permits placing a citation before its final sentence stop.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool GeneratedNarration { get; init; }
 }
 
 public enum AcademicBlockKind

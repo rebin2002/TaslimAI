@@ -32,10 +32,8 @@ public sealed class VoiceGenerationController(
             if (!await access.IsMemberAsync(GetUserId(), request.WorkspaceId, cancellationToken))
                 return Forbid();
 
-            if (!options.Value.Enabled
-                || string.IsNullOrWhiteSpace(options.Value.ProviderKey)
-                || string.Equals(options.Value.ProviderKey, "unconfigured", StringComparison.OrdinalIgnoreCase))
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "VOICE_STUDIO_UNAVAILABLE", "Voice generation is not available right now.");
+            if (GenerationStudioAvailability.ForVoice(options.Value) is { } unavailable)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = VoiceGenerationContractMapper.ToInput(request);
             VoiceGenerationRequestValidator.Validate(input, options.Value);
             // Refuse a request the configured provider can never synthesise before the cost

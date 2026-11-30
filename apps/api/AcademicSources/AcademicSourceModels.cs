@@ -41,6 +41,17 @@ public enum AcademicAccessLevel
     FullTextContent = 3,
 }
 
+/// <summary>The work's spelling of a contributor's name. Structured parts are recorded only when explicitly supplied.</summary>
+public sealed record AcademicByline(string Display, string? Family = null, string? Given = null)
+{
+    public static AcademicByline FromEnteredName(string name)
+    {
+        var parts = name.Split(',', StringSplitOptions.TrimEntries);
+        return parts is [ { Length: > 0 } family, { Length: > 0 } given ]
+            ? new(given + " " + family, family, given) : new(name.Trim());
+    }
+}
+
 /// <summary>
 /// A normalized scholarly source produced by exactly one provider. Identifiers (DOI, ISBN) carry
 /// only values the provider returned; titles, abstracts, pages and publication data are never
@@ -67,6 +78,7 @@ public sealed record AcademicSourceRecord
     public required string Title { get; init; }
 
     public IReadOnlyList<string> Authors { get; init; } = [];
+    public IReadOnlyList<AcademicByline>? AuthorByline { get; init; }
 
     public string? Publisher { get; init; }
 
