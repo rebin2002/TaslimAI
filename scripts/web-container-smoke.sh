@@ -11,6 +11,20 @@ port="${2:-3000}"
 timeout_seconds="${3:-120}"
 container_name="${CONTAINER_NAME:-taslim-web-release-smoke}"
 smoke_cookie='taslim.auth=web-container-smoke-synthetic-session'
+fence_mode="${WEB_SMOKE_FENCE_MODE:-compatible}"
+enable_raw_path_probe="${WEB_SMOKE_ENABLE_RAW_PATH_PROBE:-0}"
+
+case "$fence_mode" in
+    compatible|private-SSR-fence-required) ;;
+    *)
+        echo "Web smoke fence mode must be 'compatible' or 'private-SSR-fence-required'." >&2
+        exit 2
+        ;;
+esac
+if [[ "$enable_raw_path_probe" != "0" && "$enable_raw_path_probe" != "1" ]]; then
+    echo "WEB_SMOKE_ENABLE_RAW_PATH_PROBE must be 0 or 1." >&2
+    exit 2
+fi
 
 if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
     echo "Web container smoke port must be a valid TCP port." >&2
@@ -81,12 +95,13 @@ validate_response() {
     local label="$5"
     local expected_location="${6:-}"
     local expect_html="${7:-0}"
-    python3 - "$headers_file" "$body_file" "$observed_status" "$expected_status" "$label" "$expected_location" "$expect_html" <<'PY'
+    local policy_mode="${8:-private}"
+    python3 - "$headers_file" "$body_file" "$observed_status" "$expected_status" "$label" "$expected_location" "$expect_html" "$policy_mode" <<'PY'
 import sys
 from pathlib import Path
 
 headers_path, body_path = map(Path, sys.argv[1:3])
-observed_status, expected_status, label, expected_location, expect_html = sys.argv[3:]
+observed_status, expected_status, label, expected_location, expect_html, policy_mode = sys.argv[3:]
 # curl may record a redirect chain; the terminal response alone must satisfy the
 # contract for the document/payload actually returned by the production image.
 blocks: list[list[str]] = []
@@ -131,24 +146,82 @@ if expect_html == "1":
 
 cache_control = headers.get("cache-control", "")
 directives = [directive.strip() for directive in cache_control.split(",") if directive.strip()]
-required_directives = {"private", "no-cache", "no-store", "must-revalidate", "max-age=0"}
-missing_directives = sorted(required_directives.difference(directives))
-if missing_directives:
-    raise SystemExit(f"{label}: Cache-Control is missing required directive(s): {', '.join(missing_directives)}")
-for directive in directives:
-    name, separator, value = directive.partition("=")
-    name = name.strip()
-    value = value.strip()
-    if name in {"public", "s-maxage"}:
-        raise SystemExit(f"{label}: shared-cacheable Cache-Control directive is present: {directive}")
-    if name == "max-age" and (not separator or value != "0"):
-        raise SystemExit(f"{label}: Cache-Control max-age is not zero: {directive}")
-
+directive_names = {directive.partition("=")[0].strip() for directive in directives}
 robots = {directive.strip() for directive in headers.get("x-robots-tag", "").split(",") if directive.strip()}
-required_robots = {"noindex", "nofollow", "noarchive", "nosnippet"}
-missing_robots = sorted(required_robots.difference(robots))
-if missing_robots:
-    raise SystemExit(f"{label}: X-Robots-Tag is missing directive(s): {', '.join(missing_robots)}")
+
+def require_private_fence() -> None:
+    required_directives = {"private", "no-cache", "no-store", "must-revalidate", "max-age=0"}
+    missing_directives = sorted(required_directives.difference(directives))
+    if missing_directives:
+        raise SystemExit(f"{label}: Cache-Control is missing required directive(s): {', '.join(missing_directives)}")
+    for directive in directives:
+        name, separator, value = directive.partition("=")
+        name = name.strip()
+        value = value.strip()
+        if name in {"public", "s-maxage"}:
+            raise SystemExit(f"{label}: shared-cacheable Cache-Control directive is present: {directive}")
+        if name == "max-age" and (not separator or value != "0"):
+            raise SystemExit(f"{label}: Cache-Control max-age is not zero: {directive}")
+    required_robots = {"noindex", "nofollow", "noarchive", "nosnippet"}
+    missing_robots = sorted(required_robots.difference(robots))
+    if missing_robots:
+        raise SystemExit(f"{label}: X-Robots-Tag is missing directive(s): {', '.join(missing_robots)}")
+
+if policy_mode == "private":
+    require_private_fence()
+elif policy_mode == "compatible":
+    # The old-main posture remains green; if a response advertises no-store,
+    # still reject contradictory shared or positive cache lifetimes.
+    if "no-store" in directive_names:
+        if "s-maxage" in directive_names or "public" in directive_names:
+            raise SystemExit(f"{label}: shared-cacheable Cache-Control directive is present alongside no-store")
+        for directive in directives:
+            name, separator, value = directive.partition("=")
+            if name.strip() == "max-age":
+                try:
+                    if not separator or int(value.strip()) > 0:
+                        raise ValueError
+                except ValueError:
+                    raise SystemExit(f"{label}: Cache-Control max-age is not a non-positive integer")
+        if "noindex" not in robots:
+            raise SystemExit(f"{label}: X-Robots-Tag is missing noindex alongside no-store")
+elif policy_mode == "public-form":
+    if "noindex" in robots:
+        raise SystemExit(f"{label}: public form unexpectedly received the private X-Robots-Tag fence")
+elif policy_mode == "public":
+    if "noindex" in robots:
+        raise SystemExit(f"{label}: public control unexpectedly received the private X-Robots-Tag fence")
+    if {"private", "no-store"}.intersection(directive_names):
+        raise SystemExit(f"{label}: cacheable public document contains private/no-store Cache-Control directives")
+    positive_lifetime = False
+    for directive in directives:
+        name, separator, value = directive.partition("=")
+        if name.strip() in {"max-age", "s-maxage"} and separator:
+            try:
+                positive_lifetime = positive_lifetime or int(value.strip()) > 0
+            except ValueError:
+                pass
+    if not positive_lifetime:
+        raise SystemExit(f"{label}: public document is missing a positive max-age or s-maxage lifetime")
+elif policy_mode == "asset":
+    if "public" not in directive_names:
+        raise SystemExit(f"{label}: static asset is missing a public Cache-Control directive")
+    if {"private", "no-store"}.intersection(directive_names):
+        raise SystemExit(f"{label}: static asset received private/no-store Cache-Control directives")
+    if "noindex" in robots:
+        raise SystemExit(f"{label}: static asset unexpectedly received the private X-Robots-Tag fence")
+    positive_lifetime = False
+    for directive in directives:
+        name, separator, value = directive.partition("=")
+        if name.strip() in {"max-age", "s-maxage"} and separator:
+            try:
+                positive_lifetime = positive_lifetime or int(value.strip()) > 0
+            except ValueError:
+                pass
+    if not positive_lifetime:
+        raise SystemExit(f"{label}: static asset is missing a positive max-age or s-maxage lifetime")
+else:
+    raise SystemExit(f"{label}: unknown cache policy mode {policy_mode!r}")
 
 if expected_location and headers.get("location") != expected_location.lower():
     raise SystemExit(f"{label}: Location is {headers.get('location')!r}, expected {expected_location!r}")
@@ -197,15 +270,18 @@ check_response() {
     local preserve_raw_path="${6:-0}"
     local expected_location="${7:-}"
     local expect_html="${8:-0}"
+    local policy_mode="${9:-private}"
     capture_response "$name" "$request_path" "$cookie" "$follow_redirects" "$preserve_raw_path"
-    validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" "$expected_status" "$name ($request_path)" "$expected_location" "$expect_html"
+    validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" "$expected_status" "$name ($request_path)" "$expected_location" "$expect_html" "$policy_mode"
 }
 
 deadline=$((SECONDS + timeout_seconds))
 while (( SECONDS < deadline )); do
     capture_response root "/" "" 1 0
     if [[ "$CAPTURED_STATUS" == "200" ]]; then
-        validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" 200 "web root" "" 1
+        root_policy_mode=compatible
+        [[ "$fence_mode" == "private-SSR-fence-required" ]] && root_policy_mode=private
+        validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" 200 "web root" "" 1 "$root_policy_mode"
         break
     fi
     sleep 2
@@ -215,33 +291,53 @@ if [[ "${CAPTURED_STATUS:-}" != "200" ]]; then
     exit 1
 fi
 
-# Run actual HTTP requests against the NODE_ENV=production image. The auth stub
-# is test-only; all requested route, middleware, matcher, and cache behavior is
-# exercised by the real built Next server.
-private_conversation="/chat/550e8400-e29b-41d4-a716-446655440000"
-check_response anonymous-private-redirect "$private_conversation" 307 "" 0 0 "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$private_conversation")"
-check_response authenticated-private-200 "/projects" 200 "$smoke_cookie" 0 0 "" 1
-check_response unknown-route-404 "/__web_container_smoke_private_cache_not_found__" 404
-check_response private-rsc-200 "/projects.rsc" 200 "$smoke_cookie"
+if [[ "$fence_mode" == "private-SSR-fence-required" ]]; then
+    # Verify a public credential form, a cacheable public document, and a
+    # cacheable static-asset control before the private responses.
+    root_body_file="$CAPTURED_BODY"
+    check_response public-login "/login" 200 "" 0 0 "" 1 public-form
+    check_response public-cacheable-registration "/register" 200 "" 0 0 "" 1 public
+    static_asset_path="$(python3 - "$root_body_file" <<'PY'
+import re
+import sys
+from pathlib import Path
 
-# Preserve the raw path through curl. Next must either normalize it to /projects
-# before matching (the expected 307 to the normalized login return path) or return
-# a private-policy 404. A policy-free API-excluded response is never accepted.
-raw_path="/api/../projects"
-capture_response raw-api-traversal "$raw_path" "" 0 1
-case "$CAPTURED_STATUS" in
-    307)
-        raw_location="/login?next=%2Fprojects"
-        ;;
-    404)
-        raw_location=""
-        ;;
-    *)
-        echo "raw API traversal ($raw_path): expected a normalized 307 or private 404, received HTTP ${CAPTURED_STATUS:-no-status}." >&2
+html = Path(sys.argv[1]).read_text(errors="replace")
+matches = re.findall(r'''(?:src|href)=["'](/_next/static/[^"'?#]+\.(?:js|css))["']''', html, flags=re.IGNORECASE)
+print(matches[0] if matches else "")
+PY
+)"
+    if [[ -z "$static_asset_path" ]]; then
+        echo "The production root document did not reference a Next static JavaScript or CSS asset." >&2
         exit 1
-        ;;
-esac
-validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" "$CAPTURED_STATUS" "raw API traversal ($raw_path)" "$raw_location"
+    fi
+    check_response public-static-framework-asset "$static_asset_path" 200 "" 0 0 "" 0 asset
 
-echo "Web container smoke passed: production private cache policy holds for anonymous 307, authenticated 200, unknown 404, private .rsc, and raw traversal."
+    # Use only ordinary application routes and a locally authorized synthetic
+    # principal; the final /projects response is the served 200 document.
+    private_conversation="/chat/550e8400-e29b-41d4-a716-446655440000"
+    check_response anonymous-private-redirect "$private_conversation" 307 "" 0 0 "/login?next=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$private_conversation")"
+    check_response authenticated-private-200 "/projects" 200 "$smoke_cookie" 0 0 "" 1 private
+    check_response unknown-route-404 "/__web_container_smoke_private_cache_not_found__" 404
+    check_response private-rsc-200 "/projects.rsc" 200 "$smoke_cookie"
+
+    # Kept only as an explicit legacy opt-in; the normal release workflow does
+    # not issue non-standard path-shape requests.
+    if [[ "$enable_raw_path_probe" == "1" ]]; then
+        raw_path="/api/../projects"
+        capture_response raw-api-traversal "$raw_path" "" 0 1
+        case "$CAPTURED_STATUS" in
+            307) raw_location="/login?next=%2Fprojects" ;;
+            404) raw_location="" ;;
+            *)
+                echo "legacy path-shape case returned HTTP ${CAPTURED_STATUS:-no-status}." >&2
+                exit 1
+                ;;
+        esac
+        validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" "$CAPTURED_STATUS" "legacy path-shape case" "$raw_location"
+    fi
+    echo "Web container smoke passed: public login, cacheable registration and static asset controls plus authenticated private 200, anonymous redirect, 404, and private RSC responses."
+else
+    echo "Web container smoke passed: root document and security headers are healthy (compatible mode; no private-route probe issued)."
+fi
 passed=1

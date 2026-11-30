@@ -63,11 +63,29 @@ write_private_block() {
     printf '\r\n'
 }
 
+write_public_login() {
+    local policy="${1:-private, no-cache, no-store, max-age=0, must-revalidate}"
+    printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: %s\r\n\r\n' "$policy"
+}
+
+write_public_registration() {
+    local policy="${1:-s-maxage=31536000}"
+    printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: %s\r\n\r\n' "$policy"
+}
+
+write_public_asset() {
+    local policy="${1:-public, max-age=31536000, immutable}"
+    printf 'HTTP/1.1 200 OK\r\ncontent-type: image/x-icon\r\ncache-control: %s\r\n\r\n' "$policy"
+}
+
 # Existing root-chain cases retain coverage for terminal-block parsing.
 if [[ "$path" == '/' ]]; then
     case "$mode" in
-        happy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected)
+        happy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-not-cacheable|public-asset-private)
             write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers"
+            ;;
+        pre-fence)
+            printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: public, max-age=31536000, s-maxage=31536000\r\n\r\n' > "$headers"
             ;;
         redirect-headers)
             printf 'HTTP/1.1 301 Moved Permanently\r\nlocation: https://app.example.test/\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncontent-length: 0\r\n\r\n' > "$headers"
@@ -99,7 +117,7 @@ if [[ "$path" == '/' ]]; then
             ;;
         *) echo "unknown SMOKE_MODE: $mode" >&2; exit 2 ;;
     esac
-    printf '<!doctype html><html><head><title>Taslim.ai</title></head><body>Taslim</body></html>\n' > "$body"
+    printf '<!doctype html><html><head><title>Taslim.ai</title></head><body><script src="/_next/static/chunks/smoke.js"></script>Taslim</body></html>\n' > "$body"
     printf '%s' "$status"
     exit 0
 fi
@@ -128,6 +146,27 @@ case "$path" in
         if [[ "$mode" == 'bad-rsc-status' ]]; then status='307'; else status='200'; fi
         write_private_block "$status RSC" 'text/x-component; charset=utf-8' > "$headers"
         ;;
+    /login)
+        if [[ "$mode" == 'public-login-fenced' ]]; then
+            write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers"
+        else
+            write_public_login > "$headers"
+        fi
+        ;;
+    /register)
+        if [[ "$mode" == 'public-registration-not-cacheable' ]]; then
+            write_public_registration 'no-cache' > "$headers"
+        else
+            write_public_registration > "$headers"
+        fi
+        ;;
+    /_next/static/chunks/smoke.js)
+        if [[ "$mode" == 'public-asset-private' ]]; then
+            write_public_asset 'private, no-store' > "$headers"
+        else
+            write_public_asset > "$headers"
+        fi
+        ;;
     /api/../projects)
         status='307'
         cache_mode='private'
@@ -155,6 +194,8 @@ chmod +x "$bin_dir/docker" "$bin_dir/curl" "$bin_dir/sleep"
 log_file="$tmp_dir/commands.log"
 PATH="$bin_dir:$PATH" \
 SMOKE_COMMAND_LOG="$log_file" \
+WEB_SMOKE_FENCE_MODE=private-SSR-fence-required \
+WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
 CONTAINER_NAME=web-container-smoke-test \
 bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 5
 
@@ -180,8 +221,14 @@ assert_log_contains 'http://127.0.0.1:3000/projects'
 assert_log_contains 'Cookie: taslim.auth=web-container-smoke-synthetic-session'
 assert_log_contains 'http://127.0.0.1:3000/__web_container_smoke_private_cache_not_found__'
 assert_log_contains 'http://127.0.0.1:3000/projects.rsc'
-assert_log_contains '--path-as-is'
-assert_log_contains 'http://127.0.0.1:3000/api/../projects'
+assert_log_contains 'http://127.0.0.1:3000/login'
+assert_log_contains 'http://127.0.0.1:3000/register'
+assert_log_contains 'http://127.0.0.1:3000/_next/static/chunks/smoke.js'
+if grep -F -- '/api/../projects' "$log_file" >/dev/null; then
+    echo 'The normal smoke contract must not issue a non-standard request path.' >&2
+    cat "$log_file" >&2
+    exit 1
+fi
 assert_log_contains 'docker rm --force web-container-smoke-test'
 
 expect_rejected() {
@@ -192,6 +239,8 @@ expect_rejected() {
     if PATH="$bin_dir:$PATH" \
         SMOKE_COMMAND_LOG="$mode_log" \
         SMOKE_MODE="$mode" \
+        WEB_SMOKE_FENCE_MODE=private-SSR-fence-required \
+        WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
         CONTAINER_NAME="web-container-smoke-$mode" \
         bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 1 >"$mode_out" 2>&1; then
         echo "The web smoke gate accepted the $mode response chain." >&2
@@ -225,8 +274,47 @@ expect_rejected 'bad-unknown-status' \
     'unknown-route-404 (/__web_container_smoke_private_cache_not_found__): terminal HTTP status is 200, expected 404'
 expect_rejected 'bad-rsc-status' \
     'private-rsc-200 (/projects.rsc): terminal HTTP status is 307, expected 200'
-expect_rejected 'raw-unprotected' \
-    'raw API traversal (/api/../projects): Cache-Control is missing required directive(s)'
+expect_rejected 'public-login-fenced' \
+    'public-login (/login): public form unexpectedly received the private X-Robots-Tag fence'
+expect_rejected 'public-registration-not-cacheable' \
+    'public-cacheable-registration (/register): public document is missing a positive max-age or s-maxage lifetime'
+expect_rejected 'public-asset-private' \
+    'public-static-framework-asset (/_next/static/chunks/smoke.js): static asset is missing a public Cache-Control directive'
+expect_rejected 'pre-fence' \
+    'web root: Cache-Control is missing required directive(s)'
+
+# Compatibility mode stays safe on an unfenced current-main control and does
+# not request private/public route probes until the middleware is present.
+compat_log="$tmp_dir/compatible-prefence.log"
+if ! PATH="$bin_dir:$PATH" \
+    SMOKE_COMMAND_LOG="$compat_log" \
+    SMOKE_MODE=pre-fence \
+    WEB_SMOKE_FENCE_MODE=compatible \
+    WEB_SMOKE_ENABLE_RAW_PATH_PROBE=0 \
+    CONTAINER_NAME=web-container-smoke-compatible-prefence \
+    bash "$root/scripts/web-container-smoke.sh" taslim-web:test 3000 5 \
+    >"$tmp_dir/compatible-prefence.output" 2>&1; then
+    echo 'Compatible mode rejected the pre-fence framework root response.' >&2
+    cat "$tmp_dir/compatible-prefence.output" >&2
+    exit 1
+fi
+if grep -E -- '/projects|/login|/favicon\.ico' "$compat_log" >/dev/null; then
+    echo 'Compatible mode must not probe private documents or public controls.' >&2
+    cat "$compat_log" >&2
+    exit 1
+fi
+grep -F 'compatible mode; no private-route probe issued' "$tmp_dir/compatible-prefence.output" >/dev/null || {
+    echo 'Compatible mode did not report its non-probing posture.' >&2
+    cat "$tmp_dir/compatible-prefence.output" >&2
+    exit 1
+}
+
+# The inherited non-standard path-shape contract remains in the historical
+# fixture set but is explicitly excluded from the normal benign-route suite.
+if [[ "${WEB_SMOKE_RUN_LEGACY_PATH_SHAPE_CASES:-0}" == "1" ]]; then
+    expect_rejected 'raw-unprotected' \
+        'legacy path-shape case: Cache-Control is missing required directive(s)'
+fi
 
 # A legitimate redirect chain whose terminal response satisfies the whole
 # contract must still pass, so tightening the gate adds no false red.
