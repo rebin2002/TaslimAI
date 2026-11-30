@@ -243,6 +243,7 @@ public sealed class ChatController(
         ChatMessage? assistant = null;
         UsageTransaction? usageTransaction = null;
         var persisted = false;
+        AiUsageMetadata? providerReceipt = null;
         var isNewAssistantRow = false;
         try
         {
@@ -346,10 +347,10 @@ public sealed class ChatController(
             await WriteEventAsync("message.started", new { conversation = ToDto(conversation), userMessage = ToMessageDto(sourceUser), assistantMessage = ToMessageDto(assistant) }, cancellationToken);
 
             var context = await BuildContextAsync(conversation, sourceUser.Id, cancellationToken, sourceUser.Sequence);
-            var result = await StreamAuthorizedAsync(conversation, context, userId, sessionStamp,
+            var result = await StreamAuthorizedAsync(conversation, context, userId, sessionStamp, receipt => providerReceipt = receipt,
                 (delta, token) => WriteEventAsync("message.delta", new { messageId = assistant.Id, delta }, token),
                 cancellationToken);
-            await FinalizeAuthorizedStreamAsync(conversation, userId, sessionStamp, usageTransaction, result,
+            await FinalizeAuthorizedStreamAsync(conversation, assistant.Id, userId, sessionStamp, usageTransaction, result, cancellationToken,
                 () => PersistRegenerationSuccess(conversation, assistant, result),
                 async () =>
                 {
@@ -365,12 +366,16 @@ public sealed class ChatController(
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
             await WriteEventAsync("message.completed", new SendMessageResponse(ToDto(conversation), ToMessageDto(sourceUser), ToMessageDto(assistant, result.Usage.IsTestResponse)), cancellationToken);
         }
+        catch (ChatStreamCommitOutcomeUnknownException exception)
+        {
+            logger.LogError(exception, "Chat settlement could not be verified. UsageId={UsageId}; TraceId={TraceId}", usageTransaction?.Id, HttpContext.TraceIdentifier);
+        }
         catch (ChatStreamAuthorizationRevokedException exception)
         {
             if (!persisted && assistant is not null)
             {
                 await PersistRegenerationFailureAsync(conversation, assistant);
-                await RecordRevokedUsageAsync(usageTransaction, exception.Usage);
+                await RecordInterruptedUsageAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", providerReceipt ?? exception.Usage);
                 logger.LogInformation("Chat regeneration stopped after stream authorization changed. ConversationId={ConversationId}; TraceId={TraceId}", conversation.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -379,7 +384,7 @@ public sealed class ChatController(
             if (!persisted && assistant is not null)
             {
                 await PersistRegenerationFailureAsync(conversation, assistant);
-                if (usageTransaction is not null) await usageLedger.CancelAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), CancellationToken.None);
+                await RecordInterruptedUsageAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), providerReceipt);
                 logger.LogInformation("Chat regeneration cancelled. ConversationId={ConversationId}; TraceId={TraceId}", conversation.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -388,7 +393,7 @@ public sealed class ChatController(
             if (!persisted && assistant is not null)
             {
                 await PersistRegenerationFailureAsync(conversation, assistant);
-                if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
+                if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: providerReceipt ?? (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
                 LogGenerationFailure(exception, conversation.Id);
             }
             try { await WriteEventAsync("message.failed", new { code = "AI_GENERATION_FAILED", message = "Taslim could not regenerate a response right now." }, CancellationToken.None); } catch { /* client disconnected */ }
@@ -504,6 +509,7 @@ public sealed class ChatController(
         PreparedChat? prepared = null;
         UsageTransaction? usageTransaction = null;
         var persisted = false;
+        AiUsageMetadata? providerReceipt = null;
         var userId = GetUserId();
         var sessionStamp = CurrentSecurityStamp();
         try
@@ -531,10 +537,10 @@ public sealed class ChatController(
             }, cancellationToken);
 
             var context = await BuildContextAsync(prepared.Conversation!, prepared.UserMessage!.Id, cancellationToken);
-            var result = await StreamAuthorizedAsync(prepared.Conversation!, context, userId, sessionStamp,
+            var result = await StreamAuthorizedAsync(prepared.Conversation!, context, userId, sessionStamp, receipt => providerReceipt = receipt,
                 (delta, token) => WriteEventAsync("message.delta", new { messageId = prepared.AssistantMessage!.Id, delta }, token),
                 cancellationToken);
-            await FinalizeAuthorizedStreamAsync(prepared.Conversation!, userId, sessionStamp, usageTransaction, result,
+            await FinalizeAuthorizedStreamAsync(prepared.Conversation!, prepared.AssistantMessage!.Id, userId, sessionStamp, usageTransaction, result, cancellationToken,
                 () => PersistSuccess(prepared, result));
             persisted = true;
             if (!await IsStreamAuthorizedAsync(db, access, userId, prepared.Conversation!.WorkspaceId, sessionStamp, cancellationToken))
@@ -542,12 +548,16 @@ public sealed class ChatController(
             var finalResponse = new SendMessageResponse(ToDto(prepared.Conversation!), ToMessageDto(prepared.UserMessage!), ToMessageDto(prepared.AssistantMessage!, result.Usage.IsTestResponse));
             await WriteEventAsync("message.completed", finalResponse, cancellationToken);
         }
+        catch (ChatStreamCommitOutcomeUnknownException exception)
+        {
+            logger.LogError(exception, "Chat settlement could not be verified. UsageId={UsageId}; TraceId={TraceId}", usageTransaction?.Id, HttpContext.TraceIdentifier);
+        }
         catch (ChatStreamAuthorizationRevokedException exception)
         {
             if (!persisted && prepared is not null && prepared.ExistingResult is null)
             {
                 await PersistFailureAsync(prepared, exception);
-                await RecordRevokedUsageAsync(usageTransaction, exception.Usage);
+                await RecordInterruptedUsageAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", providerReceipt ?? exception.Usage);
                 logger.LogInformation("Chat generation stopped after stream authorization changed. ConversationId={ConversationId}; TraceId={TraceId}", prepared.Conversation!.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -556,7 +566,7 @@ public sealed class ChatController(
             if (!persisted && prepared is not null && prepared.ExistingResult is null)
             {
                 await PersistFailureAsync(prepared, new AiGenerationException("The generation request was cancelled."));
-                if (usageTransaction is not null) await usageLedger.CancelAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), CancellationToken.None);
+                await RecordInterruptedUsageAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), providerReceipt);
                 logger.LogInformation("Chat generation cancelled. ConversationId={ConversationId}; TraceId={TraceId}", prepared.Conversation!.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -574,7 +584,7 @@ public sealed class ChatController(
             if (!persisted && prepared is not null && prepared.ExistingResult is null)
             {
                 await PersistFailureAsync(prepared, exception);
-                if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
+                if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: providerReceipt ?? (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
                 LogGenerationFailure(exception, prepared.Conversation!.Id);
             }
             try { await WriteEventAsync("message.failed", new { code = "AI_GENERATION_FAILED", message = "Taslim could not generate a response right now. Your message was saved." }, CancellationToken.None); } catch { /* client disconnected */ }
@@ -632,6 +642,7 @@ public sealed class ChatController(
         AiChatRequest context,
         Guid userId,
         string? sessionStamp,
+        Action<AiUsageMetadata> recordReceipt,
         Func<string, CancellationToken, Task> emitDeltaAsync,
         CancellationToken requestCancellationToken)
     {
@@ -693,8 +704,12 @@ public sealed class ChatController(
             {
                 await foreach (var item in completion.StreamAsync(context, streamCancellation.Token).WithCancellation(streamCancellation.Token))
                 {
-                    if (item is AiMessageCompleted completed) usage = completed.Usage;
-                    if (!await RevalidateAsync(requestCancellationToken))
+                    if (item is AiMessageCompleted completed)
+                    {
+                        usage = completed.Usage;
+                        recordReceipt(usage);
+                    }
+                    if (!await RevalidateAsync(requestCancellationToken) || Volatile.Read(ref authorizationRevoked) != 0)
                     {
                         CancelForRevocation();
                         throw new ChatStreamAuthorizationRevokedException(usage);
@@ -716,53 +731,89 @@ public sealed class ChatController(
             {
                 throw new ChatStreamAuthorizationRevokedException(usage);
             }
-
-            if (usage is null) throw new AiGenerationException("AI response did not complete.");
-            return new AiGenerationResult(content.ToString(), usage);
         }
         finally
         {
             monitorCancellation.Cancel();
             await monitorTask;
         }
+
+        // The monitor can cancel while the final provider move completes normally.
+        if (Volatile.Read(ref authorizationRevoked) != 0) throw new ChatStreamAuthorizationRevokedException(usage);
+        streamCancellation.Token.ThrowIfCancellationRequested();
+        if (usage is null) throw new AiGenerationException("AI response did not complete.");
+        return new AiGenerationResult(content.ToString(), usage);
     }
 
     private async Task FinalizeAuthorizedStreamAsync(
         Conversation conversation,
+        Guid assistantId,
         Guid userId,
         string? sessionStamp,
         UsageTransaction usageTransaction,
         AiGenerationResult result,
+        CancellationToken cancellationToken,
         Action persistSuccess,
         Func<Task>? afterPersist = null)
     {
-        await using var finalization = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, CancellationToken.None);
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, HttpContext.RequestAborted);
+        var token = request.Token;
+        var commitStarted = false;
+        await using var finalization = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, token);
         try
         {
-            if (!await IsStreamAuthorizedAsync(db, access, userId, conversation.WorkspaceId, sessionStamp, CancellationToken.None))
+            if (!await IsStreamAuthorizedAsync(db, access, userId, conversation.WorkspaceId, sessionStamp, token))
                 throw new ChatStreamAuthorizationRevokedException(result.Usage);
             persistSuccess();
             await db.SaveChangesAsync(CancellationToken.None);
             if (afterPersist is not null) await afterPersist();
             await usageLedger.CompleteAsync(usageTransaction, result.Usage, CancellationToken.None);
+            token.ThrowIfCancellationRequested();
+            commitStarted = true;
             await finalization.CommitAsync(CancellationToken.None);
         }
         catch
         {
             try { await finalization.RollbackAsync(CancellationToken.None); } catch { /* preserve the original failure */ }
-            try { await db.Entry(usageTransaction).ReloadAsync(CancellationToken.None); } catch { /* preserve the original failure */ }
+            if (commitStarted)
+            {
+                // A lost commit acknowledgement must never downgrade a durably completed response.
+                try
+                {
+                    await using var scope = scopeFactory.CreateAsyncScope();
+                    var verification = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                    var resultState = await verification.UsageTransactions.AsNoTracking()
+                        .Where(item => item.Id == usageTransaction.Id)
+                        .Select(item => new
+                        {
+                            item.Status,
+                            AssistantCompleted = verification.ChatMessages.Any(message =>
+                                message.Id == assistantId && message.ConversationId == conversation.Id
+                                && message.Status == ChatMessageStatus.Completed),
+                        }).SingleAsync(CancellationToken.None);
+                    if (resultState.Status == UsageTransactionStatus.Completed && resultState.AssistantCompleted) return;
+                    if (resultState.Status != UsageTransactionStatus.Pending || resultState.AssistantCompleted)
+                        throw new InvalidOperationException("Chat settlement requires reconciliation.");
+                }
+                catch (Exception verificationError) { throw new ChatStreamCommitOutcomeUnknownException(verificationError); }
+            }
+            try { await db.Entry(usageTransaction).ReloadAsync(CancellationToken.None); }
+            catch (Exception verificationError) { throw new ChatStreamCommitOutcomeUnknownException(verificationError); }
             throw;
         }
     }
 
-    private async Task RecordRevokedUsageAsync(UsageTransaction? usageTransaction, AiUsageMetadata? usage)
+    private async Task RecordInterruptedUsageAsync(UsageTransaction? usageTransaction, string reason, AiUsageMetadata? usage)
     {
         if (usageTransaction is null) return;
         if (usage is null)
-            await usageLedger.CancelAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", CancellationToken.None);
+            await usageLedger.CancelAsync(usageTransaction, reason, CancellationToken.None);
         else
-            await usageLedger.FailAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", usage, CancellationToken.None);
+            await usageLedger.FailAsync(usageTransaction, reason, usage, CancellationToken.None);
     }
+
+    private sealed class ChatStreamCommitOutcomeUnknownException(Exception inner)
+        : Exception("The durable chat settlement could not be verified.", inner);
 
     private sealed class ChatStreamAuthorizationRevokedException(AiUsageMetadata? usage)
         : Exception("Chat stream authorization changed before generation completed.")

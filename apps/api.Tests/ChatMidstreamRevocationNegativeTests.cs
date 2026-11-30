@@ -1,3 +1,5 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
@@ -198,6 +200,61 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         Assert.Equal(1, evidence.BillableUsage);
     }
 
+    [Fact]
+    public async Task An_observed_stop_is_final_even_if_membership_returns_before_the_provider_exits()
+    {
+        factory.Provider.BeginScenario(pauseAfterFirstDelta: true, receiptBeforePause: true, waitForExplicitRelease: true);
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"stop-latch-{Guid.NewGuid():N}@example.test");
+        var conversation = await CreateConversation(client, auth.PersonalWorkspace.Id);
+        var streaming = StartStream(client, conversation.Id);
+        await factory.Provider.FirstDeltaObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var membership = await db.WorkspaceMembers.SingleAsync(x => x.UserId == auth.User.Id && x.WorkspaceId == auth.PersonalWorkspace.Id);
+        try
+        {
+            db.WorkspaceMembers.Remove(membership);
+            await db.SaveChangesAsync();
+            await factory.Provider.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            db.WorkspaceMembers.Add(membership);
+            await db.SaveChangesAsync();
+        }
+        finally { factory.Provider.Release(); }
+
+        var body = await streaming;
+        Assert.DoesNotContain("event: message.completed", body);
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(x => x.ConversationId == conversation.Id);
+        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(PausingChatCompletion.SyntheticReceiptCost, usage.ProviderCostUsd);
+        Assert.False(usage.IsBillable);
+        Assert.Equal(0m, usage.ChargedAmount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reported_cost_survives_a_rolled_back_or_acknowledgement_lost_commit(bool committed)
+    {
+        factory.Provider.BeginScenario(pauseAfterFirstDelta: false, receiptBeforePause: true);
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"settlement-{Guid.NewGuid():N}@example.test");
+        var conversation = await CreateConversation(client, auth.PersonalWorkspace.Id);
+        factory.Settlement.Arm(committed);
+        var body = await StartStream(client, conversation.Id);
+        Assert.True(factory.Settlement.Fired);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(x => x.ConversationId == conversation.Id);
+        var assistant = await db.ChatMessages.AsNoTracking().SingleAsync(x => x.ConversationId == conversation.Id && x.Role == ChatMessageRole.Assistant);
+        Assert.Equal(PausingChatCompletion.SyntheticReceiptCost, usage.ProviderCostUsd);
+        Assert.Equal(committed, usage.IsBillable);
+        Assert.Equal(committed, body.Contains("event: message.completed", StringComparison.Ordinal));
+        Assert.Equal(committed ? UsageTransactionStatus.Completed : UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(committed ? ChatMessageStatus.Completed : ChatMessageStatus.Failed, assistant.Status);
+        if (!committed) Assert.Equal(0m, usage.ChargedAmount);
+    }
+
     private async Task<string> StartStream(HttpClient client, Guid conversationId)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
@@ -281,6 +338,7 @@ public sealed class ChatRevocationAcceptanceFactory : WebApplicationFactory<Prog
 {
     private readonly SqliteConnection connection = new("DataSource=:memory:");
     public PausingChatCompletion Provider { get; } = new();
+    public ChatSettlementTestInterceptor Settlement { get; } = new();
 
     public ChatRevocationAcceptanceFactory() => connection.Open();
 
@@ -291,7 +349,7 @@ public sealed class ChatRevocationAcceptanceFactory : WebApplicationFactory<Prog
         {
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddSingleton(connection);
-            services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection));
+            services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection).AddInterceptors(Settlement));
             services.RemoveAll<IChatCompletionService>();
             services.AddSingleton<IChatCompletionService>(Provider);
         });
@@ -304,6 +362,43 @@ public sealed class ChatRevocationAcceptanceFactory : WebApplicationFactory<Prog
     }
 }
 
+public sealed class ChatSettlementTestInterceptor : DbTransactionInterceptor
+{
+    private bool armed;
+    private bool afterCommit;
+    public bool Fired { get; private set; }
+
+    public void Arm(bool afterCommit)
+    {
+        this.afterCommit = afterCommit;
+        Fired = false;
+        armed = true;
+    }
+
+    private void Check(DbContext? context, bool committed)
+    {
+        if (!armed || committed != afterCommit || context is null) return;
+        if (!context.ChangeTracker.Entries<UsageTransaction>().Any(x => x.Entity.Status == UsageTransactionStatus.Completed)) return;
+        armed = false;
+        Fired = true;
+        throw new IOException("Synthetic chat transaction acknowledgement failure.");
+    }
+
+    public override ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+        TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        Check(eventData.Context, false);
+        return ValueTask.FromResult(result);
+    }
+
+    public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        Check(eventData.Context, true);
+        return Task.CompletedTask;
+    }
+}
+
 public sealed class PausingChatCompletion : IChatCompletionService
 {
     private TaskCompletionSource<bool> firstDeltaObserved = NewSignal();
@@ -311,15 +406,20 @@ public sealed class PausingChatCompletion : IChatCompletionService
     private TaskCompletionSource<bool> cancellationObserved = NewSignal();
     private TaskCompletionSource<bool> enumerationDisposed = NewSignal();
     private int yieldedEventCount;
+    public const decimal SyntheticReceiptCost = 0.0123m;
     private bool pauseAfterFirstDelta;
+    private bool receiptBeforePause;
+    private bool waitForExplicitRelease;
 
     public TaskCompletionSource<bool> FirstDeltaObserved => firstDeltaObserved;
     public TaskCompletionSource<bool> CancellationObserved => cancellationObserved;
     public TaskCompletionSource<bool> EnumerationDisposed => enumerationDisposed;
     public int YieldedEventCount => Volatile.Read(ref yieldedEventCount);
 
-    public void BeginScenario(bool pauseAfterFirstDelta)
+    public void BeginScenario(bool pauseAfterFirstDelta, bool receiptBeforePause = false, bool waitForExplicitRelease = false)
     {
+        this.receiptBeforePause = receiptBeforePause;
+        this.waitForExplicitRelease = waitForExplicitRelease;
         this.pauseAfterFirstDelta = pauseAfterFirstDelta;
         firstDeltaObserved = NewSignal();
         release = NewSignal();
@@ -338,6 +438,15 @@ public sealed class PausingChatCompletion : IChatCompletionService
         {
             Interlocked.Increment(ref yieldedEventCount);
             yield return new AiMessageDelta("before-revocation");
+            if (receiptBeforePause)
+            {
+                yield return new AiMessageCompleted(new AiUsageMetadata("synthetic", "synthetic", null, null, null,
+                    SyntheticReceiptCost, SyntheticReceiptCost, 0, "synthetic", true));
+                firstDeltaObserved.TrySetResult(true);
+                if (pauseAfterFirstDelta)
+                    await release.Task.WaitAsync(TimeSpan.FromSeconds(10), waitForExplicitRelease ? CancellationToken.None : cancellationToken);
+                yield break;
+            }
             firstDeltaObserved.TrySetResult(true);
             if (pauseAfterFirstDelta) await release.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
             Interlocked.Increment(ref yieldedEventCount);
