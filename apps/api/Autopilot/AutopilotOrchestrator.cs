@@ -416,7 +416,7 @@ public sealed class AutopilotOrchestrator(
                 Record(context, AutopilotAuditFactory.Create(
                     AutopilotAuditActions.LockContended,
                     AutopilotAuditOutcomes.Contended,
-                    reason: isWatchdogRecovery ? "watchdog_wave_lease_contended" : "run_advance_wave_lease_contended",
+                    reason: lockHeldByWatchdog ? "watchdog_wave_lease_contended" : "run_advance_wave_lease_contended",
                     waveKey: run.WaveKey,
                     runState: run.State,
                     targetId: run.Id,
