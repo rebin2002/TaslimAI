@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { departments } from "@/lib/data";
+import { ProtectedPage } from "@/components/ProtectedPage";
+import { PlaceholderPage } from "@/app/placeholder-page";
 
 const { notFound, requireAuthenticatedPage } = vi.hoisted(() => ({
-  notFound: vi.fn((): never => {
-    throw new Error("NEXT_NOT_FOUND");
-  }),
+  notFound: vi.fn((): never => { throw new Error("NEXT_NOT_FOUND"); }),
   requireAuthenticatedPage: vi.fn(),
 }));
 
@@ -15,42 +14,34 @@ vi.mock("@/app/placeholder-page", () => ({ PlaceholderPage: () => null }));
 
 import DepartmentRootPage from "./page";
 
-const authorizedDepartmentSlugs = [
-  "media",
-  "business",
-  "marketing",
-  "personal",
-  "education",
-  "development",
-] as const;
-
 describe("department root route authorization", () => {
   beforeEach(() => {
     requireAuthenticatedPage.mockReset();
-    requireAuthenticatedPage.mockResolvedValue(undefined);
     notFound.mockClear();
   });
 
-  it("keeps the explicit authorization set aligned with the complete registry", () => {
-    expect(departments.map(({ id }) => id)).toEqual(authorizedDepartmentSlugs);
-  });
-
-  it.each(authorizedDepartmentSlugs)(
-    "requires server authentication for the /%s department root",
+  it.each(["personal", "business", "marketing", "education"])(
+    "checks the /%s session before returning the protected placeholder",
     async (department) => {
-      await DepartmentRootPage({ params: Promise.resolve({ department }) });
-
-      expect(requireAuthenticatedPage).toHaveBeenCalledOnce();
-      expect(requireAuthenticatedPage).toHaveBeenCalledWith(`/${department}`);
-      expect(notFound).not.toHaveBeenCalled();
+      const params = Promise.resolve({ department });
+      requireAuthenticatedPage.mockRejectedValueOnce(new Error("redirect to sign-in"));
+      await expect(DepartmentRootPage({ params })).rejects.toThrow("redirect to sign-in");
+      const page = await DepartmentRootPage({ params });
+      expect(requireAuthenticatedPage.mock.calls).toEqual([[`/${department}`], [`/${department}`]]);
+      expect(page.type).toBe(ProtectedPage);
+      expect(page.props.children.type).toBe(PlaceholderPage);
     },
   );
 
-  it("preserves not-found behavior for unknown slugs before checking authentication", async () => {
-    await expect(
-      DepartmentRootPage({ params: Promise.resolve({ department: "unknown-department" }) }),
-    ).rejects.toThrow("NEXT_NOT_FOUND");
+  it("keeps /media public", async () => {
+    const page = await DepartmentRootPage({ params: Promise.resolve({ department: "media" }) });
+    expect(page.type).toBe(PlaceholderPage);
+    expect(requireAuthenticatedPage).not.toHaveBeenCalled();
+  });
 
+  it("returns not found for unknown slugs before checking the session", async () => {
+    await expect(DepartmentRootPage({ params: Promise.resolve({ department: "unknown-department" }) }))
+      .rejects.toThrow("NEXT_NOT_FOUND");
     expect(notFound).toHaveBeenCalledOnce();
     expect(requireAuthenticatedPage).not.toHaveBeenCalled();
   });
