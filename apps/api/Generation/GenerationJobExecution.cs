@@ -1639,13 +1639,35 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
         catch (JsonException) { return null; }
     }
 
+    internal static AiUsageMetadata? NormalizeMovieOutputFailureUsage(AiUsageMetadata? usage)
+    {
+        if (usage is null) return null;
+
+        var isUsd = string.Equals(usage.Currency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase);
+        var actual = isUsd && usage.ActualCost is >= 0m
+            && string.Equals(usage.CostBasis, UsageCostBasis.Actual, StringComparison.OrdinalIgnoreCase)
+            ? usage.ActualCost : null;
+        var estimate = isUsd && usage.EstimatedCost is >= 0m ? usage.EstimatedCost : null;
+
+        return usage with
+        {
+            ActualCost = actual,
+            EstimatedCost = estimate,
+            Currency = isUsd ? UsageCurrencies.Usd : null,
+            CostBasis = actual.HasValue ? UsageCostBasis.Actual
+                : estimate.HasValue ? UsageCostBasis.Estimated : UsageCostBasis.Unknown,
+        };
+    }
+
     private static int? ReadDurationSeconds(string? metadataJson)
     {
         if (string.IsNullOrWhiteSpace(metadataJson)) return null;
         try
         {
             using var document = JsonDocument.Parse(metadataJson);
-            return document.RootElement.TryGetProperty("durationSeconds", out var value)
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("durationSeconds", out var value)
+                && value.ValueKind == JsonValueKind.Number
                 && value.TryGetInt32(out var duration)
                 && duration is > 0 and <= 3_600
                 ? duration
@@ -1755,6 +1777,13 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
                 && !result.Outputs.Any(output => output.Asset is not null
                     && (output.StoredFileId.HasValue || output.FileArtifact is not null || output.StreamArtifact is not null)))
                 throw new MovieVideoProviderOutputException();
+            if (GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType)
+                && !string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase))
+            {
+                var movieOutput = result.Outputs.FirstOrDefault(output => output.Asset is not null);
+                if (ReadDurationSeconds(movieOutput?.MetadataJson) is null)
+                    throw new MovieVideoProviderOutputException();
+            }
             var current = await db.GenerationJobs.FirstOrDefaultAsync(item => item.Id == claimedJob.Id, stoppingToken);
             if (current is null || current.Status != GenerationJobStatus.Running || current.ConcurrencyToken != claimedJob.ConcurrencyToken || current.CancellationRequested || cancellation.IsCancellationRequested)
             {
@@ -2001,10 +2030,14 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkFailedAsync(claimedJob.Id, failureCode, CancellationToken.None);
             var failureUsage = providerUsage ?? (exception as DocumentGenerationStageException)?.Usage;
+            failureUsage ??= (exception as MovieVideoProviderOutputException)?.Usage;
             failureUsage ??= (exception as PresentationGenerationStageException)?.Usage;
             failureUsage ??= (exception as ResearchGenerationStageException)?.Usage;
             failureUsage ??= (exception as SocialGenerationStageException)?.Usage;
             failureUsage ??= ResolveMovieDialogueFailureUsage(exception);
+            if (exception is MovieVideoProviderOutputException
+                && GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType))
+                failureUsage = NormalizeMovieOutputFailureUsage(failureUsage);
 var qualityFailure = exception as GenerationQualityControlException ?? exception.InnerException as GenerationQualityControlException;
             if (qualityFailure is not null)
             {

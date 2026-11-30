@@ -1,22 +1,23 @@
-# Academic Research — Integration Slice (issue #1267, Phase D-in-progress)
+# Academy Research integration
 
-Owner scope: **persistence and API orchestration** that connects the merged
-AcademicEvidence foundation (#1264, Phase B) and the AcademicWorkflow engine
-(#1263, Phase C) to authenticated, workspace-scoped academic projects.
+## Connected workflow for #1267
 
-This slice ships the rails: persisted research-plan intake, source screening and
-evidence matrices carried into the Phase B tables, approval gates, idempotent and
-resumable checkpointing, budget ceilings, and citation-verification boundaries
-across the seam. It deliberately does **not** connect discovery or extraction to
-any literature provider, and it does not touch the AcademicSources search
-endpoint or the AcademicTemplates/export integration, which are owned by other
-workers.
+The student opens Academy from Research, saves a Plan and approves it. The workflow searches the approved terms in the configured book and journal catalogs. It retains partial results and records the actual search coverage. Metadata-only records can appear in the library. The student selects eligible, traceable abstracts, reviews the evidence and approves the verified report. Completing the final checkpoint saves the report and cited sources in the same database transaction. Reopening the project links its owner to both exports of that report.
 
-Everything below is what the code in this repository actually does today. The
-"Honest status" table at the end lists what is *not* implemented. The deterministic
-Plan stage is available only when the API opts in. Downstream stages remain unconnected until they have real
-handlers, and the API reports the first missing stage (HTTP 501 with a machine-readable
-stage list).
+| Service | Release setting | Purpose |
+| --- | --- | --- |
+| API | `AcademicWorkflow__PlanEnabled=true` | Prepare and approve saved plans |
+| API | `AcademicWorkflow__DiscoveryEnabled=true` | Run discovery, review, drafting and verification |
+| API | `AcademicSourceDiscovery__Enabled=true`, `AcademicSourceDiscovery__OpenAlexEnabled=true`, `AcademicSourceDiscovery__OpenLibraryEnabled=true` | Search the works and book catalogs used by the staging journey |
+| Web builder | `NEXT_PUBLIC_ACADEMIC_RESEARCH_ENABLED=true` | Include the Academy entry and authenticated pages in the fresh Next.js build |
+
+The search allowance applies across terms, pages, retries and redirects. Discovery enforces up to three distinct queries and twelve network sends per attempt, the project's call ceiling and a twenty-second stage deadline. A Plan requiring reviewed full texts cannot complete on catalog abstracts alone. Report generation uses the reviewed passages. Template changes and repeat downloads use the saved report.
+
+The hosted staging scenario uses an isolated PostgreSQL database, a fresh Web build, real catalog adapters and a signed-in test user. It reopens the report and reads the downloaded DOCX and PDF. The ordinary browser suite also exercises the same journey against reproducible catalog responses. Record the staging result and the release checks for the exact candidate before cutover. Use `scripts/academy-signed-in-smoke.sh` with a dedicated acceptance account for the deployed Web. Roll back visibility with a fresh Web build and disable new discovery via the independent API switch. Saved checkpoints are preserved.
+
+## Earlier Plan-only rollout
+
+The following architecture, test counts and release notes document the original Plan-only release and its default-off downstream configuration.
 
 ## Architecture
 

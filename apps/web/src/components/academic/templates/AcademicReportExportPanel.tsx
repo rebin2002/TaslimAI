@@ -14,13 +14,14 @@
  * `AcademicReportExportView` is the presentational half — every string comes from
  * `academicExportCopy`, and the pure helpers below are unit-tested with it.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import {
   AcademicExportApiError,
   exportAcademicReport,
   getAcademicReportSummary,
+  getSavedResearchReport,
   listSavedResearchReports,
   type AcademicExportFormat,
   type AcademicReportSummary,
@@ -176,7 +177,7 @@ export function AcademicReportExportView({
         <select
           id="academic-export-report"
           value={selectedJobId ?? ""}
-          disabled={loadingReports || reports.length === 0}
+          disabled={busy || loadingReports || reports.length === 0}
           onChange={(event) => event.target.value && onSelectReport(event.target.value)}
         >
           <option value="">{loadingReports ? copy("reportsLoading") : copy("reportPlaceholder")}</option>
@@ -267,12 +268,17 @@ export type AcademicReportExportPanelProps = {
   store?: Store | null;
 };
 
-export function AcademicReportExportPanel({
+export function AcademicReportExportPanel(props: AcademicReportExportPanelProps = {}) {
+  const { user, workspace } = useAuth();
+  return <WorkspaceReportExport key={JSON.stringify([user?.id, workspace?.id, props.initialJobId])} {...props} workspaceId={workspace?.id ?? null} />;
+}
+
+function WorkspaceReportExport({
   initialJobId = null,
   localeOverride,
   store,
-}: AcademicReportExportPanelProps = {}) {
-  const { workspace } = useAuth();
+  workspaceId,
+}: AcademicReportExportPanelProps & { workspaceId: string | null }) {
   const { locale } = useLocale();
   // The shared web locale tag for Sorani Kurdish is "ku"; the template surface
   // (and the API) name it "ckb". One mapping, kept explicit.
@@ -280,20 +286,21 @@ export function AcademicReportExportPanel({
     localeOverride ?? (locale === "ar" ? "ar" : locale === "ku" || (locale as string) === "ckb" ? "ckb" : "en");
   const storage = store === undefined ? localStore() : store;
 
-  const workspaceId = workspace?.id ?? null;
   const [reports, setReports] = useState<SavedReportOption[]>([]);
   const [loadingReports, setLoadingReports] = useState(true);
   const [reportsError, setReportsError] = useState(false);
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(initialJobId);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [summary, setSummary] = useState<AcademicReportSummary | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [configuration, setConfiguration] = useState<AcademicTemplateConfiguration | null>(null);
   const [disclosureText, setDisclosureText] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<ExportStatus | null>(null);
-  // The workspace whose data is currently painted; a change wipes it before the next
-  // fetch resolves, so one student's list or summary is never shown under another.
-  const paintedWorkspaceRef = useRef<string | null | undefined>(undefined);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -308,21 +315,22 @@ export function AcademicReportExportPanel({
       }
       setLoadingReports(true);
       setReportsError(false);
-      if (paintedWorkspaceRef.current !== workspaceId) {
-        paintedWorkspaceRef.current = workspaceId;
-        setReports([]);
-        setSelectedJobId(null);
-        setSummary(null);
-      }
       listSavedResearchReports(workspaceId)
-        .then((items) => {
+        .then(async (items) => {
           if (cancelled) return;
+          let chosen = initialJobId ? items.find(item => item.jobId === initialJobId) : items[0];
+          if (initialJobId && !chosen) {
+            const exact = await getSavedResearchReport(workspaceId, initialJobId).catch(() => null);
+            if (cancelled) return;
+            if (exact) {
+              items = [exact, ...items];
+              chosen = exact;
+            } else {
+              setStatus({ kind: "error", messageKey: "errorNotFound" });
+            }
+          }
           setReports(items);
-          // A deep-linked job is honored only when it is actually one of this
-          // workspace's saved reports; anything else cannot reach another tenant.
-          setSelectedJobId((current) =>
-            current ?? items.find((item) => item.jobId === initialJobId)?.jobId ?? items[0]?.jobId ?? null,
-          );
+          setSelectedJobId(chosen?.jobId ?? null);
         })
         .catch(() => {
           if (!cancelled) {
@@ -371,7 +379,7 @@ export function AcademicReportExportPanel({
 
   const handleExport = useCallback(
     async (format: AcademicExportFormat) => {
-      if (!selectedJobId || !configuration) return;
+      if (!selectedJobId || summary?.jobId !== selectedJobId || !configuration || busy) return;
       setBusy(true);
       setStatus({ kind: "busy", messageKey: "exporting" });
       const previous = readExportMemory(selectedJobId, storage);
@@ -382,6 +390,7 @@ export function AcademicReportExportPanel({
           previousSnapshotJson: previous?.snapshotJson ?? null,
           aiDisclosureText: disclosureText.trim() ? disclosureText.trim() : null,
         });
+        if (!active.current) return;
         writeExportMemory(
           selectedJobId,
           { configurationId: configuration.configurationId, snapshotJson: result.snapshot ?? previous?.snapshotJson ?? "" },
@@ -391,13 +400,14 @@ export function AcademicReportExportPanel({
         setStatus({ kind, messageKey: kind === "same" ? "statusSame" : kind === "reformat" ? "statusReformat" : "statusFirst" });
         triggerDownload(result.blob, result.fileName);
       } catch (error) {
+        if (!active.current) return;
         const code = error instanceof AcademicExportApiError ? error.code : "ACADEMIC_EXPORT_NETWORK";
         setStatus({ kind: "error", messageKey: exportErrorCopyKey(code) });
       } finally {
-        setBusy(false);
+        if (active.current) setBusy(false);
       }
     },
-    [selectedJobId, configuration, disclosureText, storage],
+    [selectedJobId, summary, configuration, disclosureText, storage, busy],
   );
 
   return (
@@ -408,7 +418,7 @@ export function AcademicReportExportPanel({
       loadingReports={loadingReports}
       reportsError={reportsError}
       selectedJobId={selectedJobId}
-      summary={summary}
+      summary={summary?.jobId === selectedJobId ? summary : null}
       loadingSummary={loadingSummary}
       configuration={configuration}
       disclosureText={disclosureText}
@@ -416,6 +426,8 @@ export function AcademicReportExportPanel({
       status={status}
       onSelectReport={(jobId) => {
         setSelectedJobId(jobId);
+        setSummary(null);
+        setDisclosureText("");
         setConfiguration(null);
       }}
       onDisclosureChange={setDisclosureText}
