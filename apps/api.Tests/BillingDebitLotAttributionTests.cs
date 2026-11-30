@@ -657,6 +657,70 @@ public sealed class BillingDebitLotAttributionTests
     }
 
     [DisposablePostgresFact]
+    public async Task Postgres_concurrent_undelivered_refunds_replace_expired_split_credits_only_once()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(includedCredits: 30, purchasedCredits: 10);
+        var debit = await scenario.RecordDebitAsync(scenario.FirstUsageId, 40,
+            "pg-undelivered:debit", "Split debit for a failed generation");
+        Guid purchasedId;
+        await using (var setup = new TaslimDbContext(scenario.ContextOptions()))
+        {
+            var now = DateTime.UtcNow;
+            var job = new GenerationJob
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = scenario.WorkspaceId,
+                CreatedByUserId = scenario.UserId,
+                JobType = "synthetic-billing-refund-test",
+                Status = GenerationJobStatus.Failed,
+                Title = "Failed generation for concurrent refund",
+                InputJson = "{}",
+                CreatedAt = now,
+                FailedAt = now,
+            };
+            setup.GenerationJobs.Add(job);
+            var usage = await setup.UsageTransactions.SingleAsync(item => item.Id == scenario.FirstUsageId);
+            usage.GenerationJobId = job.Id;
+            var included = await setup.CreditEntitlements.SingleAsync(item => item.Id == scenario.IncludedEntitlementId);
+            included.ExpiresAt = now.AddMinutes(-1);
+            purchasedId = await setup.CreditEntitlements.Where(item =>
+                item.WorkspaceId == scenario.WorkspaceId && item.Type == CreditEntitlementType.Purchased)
+                .Select(item => item.Id).SingleAsync();
+            await setup.SaveChangesAsync();
+        }
+
+        var options = scenario.ContextOptions(new BothWritesBarrierInterceptor(participants: 2));
+        async Task<CreditMovementResult> AttemptAsync()
+        {
+            await using var db = new TaslimDbContext(options);
+            var ledger = new CreditLedgerService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = true }));
+            return await ledger.RefundUndeliveredUsageAsync(scenario.WorkspaceId, debit.Id,
+                "pg-undelivered:refund", "Confirmed failed generation");
+        }
+
+        var results = await Task.WhenAll(AttemptAsync(), AttemptAsync());
+        Assert.Single(results, result => result.Created);
+        Assert.Equal(results[0].Entry.Id, results[1].Entry.Id);
+
+        await using var verify = new TaslimDbContext(scenario.ContextOptions());
+        var refund = await verify.CreditLedgerEntries.SingleAsync(entry => entry.ReversesEntryId == debit.Id);
+        Assert.Equal(results[0].Entry.Id, refund.Id);
+        Assert.Equal(CreditLedgerEntryType.Refund, refund.Type);
+        Assert.Equal(40L, refund.Amount);
+        var replacement = await verify.CreditEntitlements.SingleAsync(item =>
+            item.WorkspaceId == scenario.WorkspaceId && item.Id != scenario.IncludedEntitlementId && item.Id != purchasedId);
+        Assert.Equal(CreditEntitlementType.IncludedMonthly, replacement.Type);
+        Assert.Equal(30L, replacement.GrantedCredits);
+        Assert.Null(replacement.ExpiresAt);
+        var parts = await verify.CreditLedgerAllocations.Where(item => item.CreditLedgerEntryId == refund.Id)
+            .ToDictionaryAsync(item => item.CreditEntitlementId, item => item.Amount);
+        Assert.Equal(2, parts.Count);
+        Assert.Equal(30L, parts[replacement.Id]);
+        Assert.Equal(10L, parts[purchasedId]);
+        Assert.Equal(0, await verify.PaymentAttempts.CountAsync(item => item.WorkspaceId == scenario.WorkspaceId));
+    }
+
+    [DisposablePostgresFact]
     public async Task Postgres_usage_debit_refuses_a_weaker_ambient_transaction()
     {
         await using var scenario = await PostgresBillingScenario.CreateAsync(includedCredits: 100, purchasedCredits: 0);
@@ -670,6 +734,29 @@ public sealed class BillingDebitLotAttributionTests
         Assert.Contains("Serializable", exception.Message, StringComparison.Ordinal);
         Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(item => item.WorkspaceId == scenario.WorkspaceId));
         Assert.Equal(0, await db.PaymentAttempts.CountAsync(item => item.WorkspaceId == scenario.WorkspaceId));
+    }
+
+    [DisposablePostgresFact]
+    public async Task Postgres_compensations_reject_weaker_caller_transactions_without_writing()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(includedCredits: 100, purchasedCredits: 0);
+        var debit = await scenario.RecordDebitAsync(scenario.FirstUsageId, 20, "ambient:debit", "Synthetic source");
+        await using var db = new TaslimDbContext(scenario.ContextOptions());
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var ledger = new CreditLedgerService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = true }));
+
+        var reverse = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ledger.ReverseAsync(scenario.WorkspaceId, debit.Id, "ambient:reverse", "Synthetic reversal"));
+        var refund = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ledger.RefundAsync(scenario.WorkspaceId, debit.Id, "ambient:refund", "Synthetic refund"));
+        var undelivered = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ledger.RefundUndeliveredUsageAsync(scenario.WorkspaceId, debit.Id, "ambient:undelivered", "Synthetic failed job"));
+        foreach (var rejection in new[] { reverse, refund, undelivered })
+            Assert.Contains("Serializable", rejection.Message, StringComparison.Ordinal);
+
+        Assert.Same(transaction, db.Database.CurrentTransaction);
+        Assert.Empty(await db.CreditLedgerEntries.Where(entry => entry.ReversesEntryId == debit.Id).ToListAsync());
+        Assert.Equal(2, await db.CreditLedgerEntries.CountAsync(entry => entry.WorkspaceId == scenario.WorkspaceId));
     }
 
     [DisposablePostgresFact]

@@ -219,9 +219,8 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
         var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
         var normalizedReason = NormalizeReason(reason);
         if (!settings.CustomerChargingEnabled) return null;
+        RequireSerializableCallerTransaction("Credit debit admission");
         var ownsTransaction = db.Database.CurrentTransaction is null;
-        if (!ownsTransaction && db.Database.CurrentTransaction!.GetDbTransaction().IsolationLevel != IsolationLevel.Serializable)
-            throw new InvalidOperationException("Credit debit admission requires a Serializable transaction.");
         await using var transaction = ownsTransaction
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
             : null;
@@ -338,6 +337,7 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
     {
         var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
         var normalizedReason = NormalizeReason(reason);
+        RequireSerializableCallerTransaction("Undelivered usage refund");
         var ownsTransaction = db.Database.CurrentTransaction is null;
         await using var transaction = ownsTransaction
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
@@ -481,6 +481,7 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
     {
         var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
         var normalizedReason = NormalizeReason(reason);
+        RequireSerializableCallerTransaction("Credit compensation");
         var ownsTransaction = db.Database.CurrentTransaction is null;
         await using var transaction = ownsTransaction
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
@@ -556,6 +557,13 @@ public sealed class CreditLedgerService(TaslimDbContext db, IOptions<BillingOpti
                 throw new InvalidOperationException("The credit ledger entry has already been reversed.");
             throw;
         }
+    }
+
+    private void RequireSerializableCallerTransaction(string operation)
+    {
+        var current = db.Database.CurrentTransaction;
+        if (current is not null && current.GetDbTransaction().IsolationLevel != IsolationLevel.Serializable)
+            throw new InvalidOperationException($"{operation} requires a Serializable transaction.");
     }
 
     private async Task<T> ExecuteWithSerializationRetryAsync<T>(Func<Task<T>> operation, CancellationToken cancellationToken)
