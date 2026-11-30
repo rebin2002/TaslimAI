@@ -254,6 +254,12 @@ public sealed class AutopilotOrchestrator(
         // keep the current-main provider-translation and attempt-budget safeguards.
         var terminalEventStatuses = AutopilotEventStatuses.Terminal.ToArray();
         var maxRunReconciliations = Math.Max(1, settings.MaxWatchdogReconciliations);
+        // A wave whose event was recovered in this pass already had its evidence
+        // reconciled. Let the next watchdog pass decide if the run is still stale.
+        var wavesWithRecoveredEvents = staleEvents.Concat(expiredClaims)
+            .Select(item => item.WaveKey?.Trim())
+            .Where(key => !string.IsNullOrEmpty(key))
+            .ToHashSet(StringComparer.Ordinal);
         var stalledRuns = await db.AutopilotRuns
             .Where(item => item.State == AutopilotRunStates.AwaitingEvents || item.State == AutopilotRunStates.InProgress)
             .Where(item => item.LastEventAt != null && item.LastEventAt < staleBefore)
@@ -264,6 +270,7 @@ public sealed class AutopilotOrchestrator(
 
         foreach (var run in stalledRuns)
         {
+            if (wavesWithRecoveredEvents.Contains(run.WaveKey.Trim())) continue;
             var hasPendingEvent = await db.AutopilotEvents.AsNoTracking()
                 .AnyAsync(item => item.WaveKey != null && item.WaveKey.Trim() == run.WaveKey
                     && !terminalEventStatuses.Contains(item.Status), cancellationToken);

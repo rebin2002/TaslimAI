@@ -3141,7 +3141,7 @@ public sealed class AutopilotNextWaveLaunchTests
             Task.FromResult(AutopilotLockHandle.NotAcquired(handle.ResourceKey, null, handle.ExpiresAt));
 
         public Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default) =>
-            Task.FromResult(false);
+            Task.FromResult(!string.Equals(handle.ResourceKey, AutopilotCompletionLaunchFence.ResourceKey, StringComparison.Ordinal));
     }
 
     private sealed class ExpireDuringProviderLockService : IAutopilotLockService, IAutopilotLockLeaseRenewalService
@@ -3181,7 +3181,7 @@ public sealed class AutopilotNextWaveLaunchTests
         }
 
         public Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default) =>
-            Task.FromResult(false);
+            Task.FromResult(!string.Equals(handle.ResourceKey, AutopilotCompletionLaunchFence.ResourceKey, StringComparison.Ordinal));
     }
 
     private sealed class RenewalStoreCancellationLockService : IAutopilotLockService, IAutopilotLockLeaseRenewalService
