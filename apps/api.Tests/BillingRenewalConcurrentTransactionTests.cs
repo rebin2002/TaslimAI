@@ -36,7 +36,7 @@ namespace Taslim.Api.Tests;
 // deliveries are admitted as two INDEPENDENT PostgreSQL transactions, can the workspace end up
 // with more than one BillingPeriod row and more than one `IncludedMonthly` grant?
 //
-// These two tests answer it on a disposable local PostgreSQL, one DbContext per transaction (so
+// These tests answer it on a disposable local PostgreSQL, one DbContext per transaction (so
 // two real server-side backends and two real transactions), with no payment provider, no customer
 // and no charging: BillingOptions.CustomerChargingEnabled stays at the shipped default of false and
 // every identifier below is synthetic.
@@ -44,7 +44,8 @@ namespace Taslim.Api.Tests;
 //   1. A service-level race: repeated rounds of two concurrent `RenewSubscriptionAsync` deliveries
 //      of the same renewal, asserting the invariant (at most one period, at most one grant, at most
 //      one allowance of credits) on every round whatever the interleaving and whichever transaction
-//      the database aborts.
+//      the database aborts. A companion case varies only the audit reason and verifies that a
+//      conflicting replay cannot change the winning grant or add another allowance.
 //   2. A deterministic admission barrier: both transactions are held until each has OBSERVED "no
 //      such period", then the loser writes against A's committed row. This forces the exact read
 //      window the sequential SQLite tests cannot enter, and pins that the two deliveries really did
@@ -101,8 +102,16 @@ public sealed class BillingRenewalConcurrentTransactionTests : IAsyncLifetime
     }
 
     [DisposablePostgresFact]
-    public async Task Concurrent_duplicate_renewal_deliveries_never_grant_the_included_allowance_twice()
+    public Task Concurrent_duplicate_renewal_deliveries_never_grant_the_included_allowance_twice() =>
+        AssertConcurrentRenewalsAsync("Provider renewal succeeded.", "Provider renewal succeeded.");
+
+    [DisposablePostgresFact]
+    public Task Concurrent_conflicting_renewals_preserve_the_winning_audit_reason_and_allowance() =>
+        AssertConcurrentRenewalsAsync("Provider renewal succeeded (delivery 1).", "Provider renewal succeeded (delivery 2).");
+
+    private async Task AssertConcurrentRenewalsAsync(string firstReason, string secondReason)
     {
+        var reasons = new[] { firstReason, secondReason };
         for (var round = 0; round < RaceRounds; round++)
         {
             // A fresh subscription per round keeps the invariant assertion unambiguous: any second
@@ -112,28 +121,37 @@ public sealed class BillingRenewalConcurrentTransactionTests : IAsyncLifetime
             var subscription = NewSubscription(workspace.Id, plan.Id);
             await SeedAsync(workspace, plan, subscription);
 
-            // Two independent deliveries of the SAME renewal: same workspace, same subscription,
-            // same period boundaries. Only the audit reason differs, which is what a redelivered
-            // provider event looks like from the application's side.
             var outcomes = await Task.WhenAll(
-                DeliverAsync(subscription, workspace, plan, "webhook:renewal-race-a", "Provider renewal succeeded (delivery 1)."),
-                DeliverAsync(subscription, workspace, plan, "webhook:renewal-race-b", "Provider renewal succeeded (delivery 2)."));
-
-            // The race is won by exactly one transaction. The loser is expected to be refused by the
-            // database (unique violation on the durable period key, serialisation failure or
-            // deadlock detection) - that refusal IS the guarantee. What must never happen is two
-            // paid-for allowances reaching the ledger, whether or not both calls returned.
-            foreach (var failure in outcomes.Where(item => item is not null))
-                Assert.True(IsAdmissibleRaceFailure(failure!), $"Unexpected failure in round {round}: {failure}");
+                DeliverAsync(subscription, workspace, plan, "webhook:renewal-race-a", firstReason),
+                DeliverAsync(subscription, workspace, plan, "webhook:renewal-race-b", secondReason));
+            Assert.Contains(outcomes, outcome => outcome is null);
 
             await using var probe = new TaslimDbContext(options);
 
             Assert.Equal(1, await probe.BillingPeriods.AsNoTracking()
                 .CountAsync(item => item.SubscriptionId == subscription.Id && item.StartsAt == PeriodStart));
 
-            Assert.Equal(1, await probe.CreditLedgerEntries.AsNoTracking()
-                .CountAsync(item => item.WorkspaceId == workspace.Id
-                    && item.IdempotencyKey.StartsWith($"included:{subscription.Id}:")));
+            var grant = await probe.CreditLedgerEntries.AsNoTracking()
+                .SingleAsync(item => item.WorkspaceId == workspace.Id
+                    && item.IdempotencyKey.StartsWith($"included:{subscription.Id}:"));
+            for (var index = 0; index < outcomes.Length; index++)
+            {
+                var failure = outcomes[index];
+                var expectedReason = $"subscription renewal: {reasons[index]}";
+                if (failure is null)
+                {
+                    Assert.Equal(expectedReason, grant.Reason);
+                    continue;
+                }
+
+                if (IsAdmissibleRaceFailure(failure)) continue;
+
+                // A delivery that reads the winner's committed grant takes the ledger replay path.
+                // Identical inputs must succeed there. Different audit text must be refused.
+                Assert.NotEqual(expectedReason, grant.Reason);
+                var mismatch = Assert.IsType<InvalidOperationException>(failure);
+                Assert.Equal("The credit grant idempotency key belongs to a different movement.", mismatch.Message);
+            }
 
             Assert.Equal(1, await probe.CreditEntitlements.AsNoTracking()
                 .CountAsync(item => item.WorkspaceId == workspace.Id && item.Type == CreditEntitlementType.IncludedMonthly));
