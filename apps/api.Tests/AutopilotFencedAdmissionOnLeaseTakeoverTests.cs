@@ -19,13 +19,82 @@ public sealed class AutopilotFencedAdmissionOnLeaseTakeoverTests
     private const string ScopeId = "taslimai-autopilot";
     private const string ResourceKey = "autopilot:completion-launch:test-fenced-admission";
 
+
+    private const string ApiTestDatabase =
+        "Host=localhost;Port=5432;Database=taslim_tests;Username=taslim;Password=change-me";
+    private const string MigrationTestDatabase =
+        "Host=localhost;Port=5432;Database=taslim_fresh;Username=taslim;Password=change-me";
+
+    // The API suite and the next-wave gate use separate disposable CI services.
+    // Return the known fixture string so caller-supplied options never reach Npgsql.
+    private static string ValidateDisposableDatabase(string configured, bool isActions, string? freshDatabase)
+    {
+        const string error = "Lease takeover tests require the disposable PostgreSQL fixture.";
+        var parsed = new System.Data.Common.DbConnectionStringBuilder();
+        try
+        {
+            parsed.ConnectionString = configured;
+        }
+        catch (ArgumentException)
+        {
+            throw new InvalidOperationException(error);
+        }
+
+        if (parsed.Count != 5 ||
+            !parsed.TryGetValue("Host", out var host) || !Equals(host, "localhost") ||
+            !parsed.TryGetValue("Port", out var port) || !Equals(port, "5432") ||
+            !parsed.TryGetValue("Username", out var user) || !Equals(user, "taslim") ||
+            !parsed.TryGetValue("Password", out var password) || !Equals(password, "change-me") ||
+            !parsed.TryGetValue("Database", out var database))
+            throw new InvalidOperationException(error);
+
+        if (Equals(database, "taslim_tests"))
+            return ApiTestDatabase;
+        if (Equals(database, "taslim_fresh") && isActions && freshDatabase == MigrationTestDatabase)
+            return MigrationTestDatabase;
+        throw new InvalidOperationException(error);
+    }
+
+    [Fact]
+    public void Only_the_pinned_disposable_connections_are_accepted()
+    {
+        Assert.Equal(ApiTestDatabase, ValidateDisposableDatabase(ApiTestDatabase, false, null));
+        Assert.Equal(MigrationTestDatabase, ValidateDisposableDatabase(MigrationTestDatabase, true, MigrationTestDatabase));
+        Assert.Throws<InvalidOperationException>(() => ValidateDisposableDatabase(MigrationTestDatabase, false, MigrationTestDatabase));
+        Assert.Throws<InvalidOperationException>(() => ValidateDisposableDatabase(MigrationTestDatabase, true, null));
+    }
+
+    [Theory]
+    [InlineData("localhost", "db.invalid")]
+    [InlineData("localhost", "localhost,db.invalid")]
+    [InlineData("5432", "5433")]
+    [InlineData("taslim_tests", "postgres")]
+    [InlineData("Username=taslim", "Username=other")]
+    [InlineData("Password=change-me", "Password=other")]
+    [InlineData("Port=5432;", "")]
+    [InlineData("Host=localhost;", "")]
+    [InlineData("Database=taslim_tests;", "")]
+    [InlineData("Username=taslim;", "")]
+    [InlineData(";Password=change-me", "")]
+    [InlineData("Host=", "Broken;")]
+    [InlineData("change-me", "change-me;Search Path=public")]
+    [InlineData(ApiTestDatabase, "")]
+    public void Unsafe_database_configuration_is_rejected_before_connecting(string original, string replacement)
+    {
+        var input = ApiTestDatabase.Replace(original, replacement, StringComparison.Ordinal);
+        Assert.Throws<InvalidOperationException>(() => ValidateDisposableDatabase(input, false, null));
+    }
+
     [Fact]
     public async Task PostgreSql_takeover_blocks_stale_replacement_and_retry_creates_only_once()
     {
-        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres");
+        var configured = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres");
         // Match the existing optional PostgreSQL integration-test convention: CI
         // supplies this connection string; local runs without it do not hit a live DB.
-        if (string.IsNullOrWhiteSpace(baseConnectionString)) return;
+        if (string.IsNullOrWhiteSpace(configured)) return;
+        var baseConnectionString = ValidateDisposableDatabase(configured,
+            Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true",
+            Environment.GetEnvironmentVariable("FRESH_DATABASE_URL"));
 
         var schemaName = $"fenced_admission_{Guid.NewGuid():N}";
         var adminConnectionString = new NpgsqlConnectionStringBuilder(baseConnectionString)
