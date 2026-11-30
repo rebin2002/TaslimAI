@@ -17,8 +17,10 @@ internal static class MovieJobAccess
 
     internal static async Task<IQueryable<GenerationJob>> WithPermissionAsync(
         TaslimDbContext db, IQueryable<GenerationJob> jobs, Guid userId, string permission, CancellationToken cancellationToken,
-        GenerationJob? singleJob = null)
+        GenerationJob? singleJob = null, Guid? projectScope = null)
     {
+        if (projectScope.HasValue)
+            jobs = jobs.Where(job => job.ProjectId == projectScope || !job.ProjectId.HasValue);
         var movies = db.Database.IsNpgsql()
             ? jobs.Where(job => EF.Functions.Collate(job.JobType, "C").ToLower().StartsWith("movie."))
             : jobs.Where(job => job.JobType.ToLower().StartsWith("movie."));
@@ -35,6 +37,8 @@ internal static class MovieJobAccess
         // Movie creation/admission also recognizes its actual project creator, including
         // historical projects without an owner team row. A former collaborator is not the project creator.
         var permittedMovies = db.MovieProjects.Where(movie => movie.CreatedByUserId == userId || permittedMemberProjects.Contains(movie.Id));
+        if (projectScope.HasValue)
+            permittedMovies = permittedMovies.Where(movie => movie.ProjectId == projectScope);
 
         // Use producer-owned links. Editable MovieTake and production-version references
         // are not authoritative evidence of which movie produced a job.
@@ -60,7 +64,7 @@ internal static class MovieJobAccess
             allowedLegacyJobIds = jobs.Where(job => movieId.HasValue
                 ? permittedMovies.Any(movie => movie.Id == movieId && movie.WorkspaceId == job.WorkspaceId
                     && (!job.ProjectId.HasValue || movie.ProjectId == job.ProjectId))
-                : job.CreatedByUserId == userId).Select(job => job.Id);
+                : job.CreatedByUserId == userId && (!projectScope.HasValue || job.ProjectId == projectScope)).Select(job => job.Id);
         }
         else
         {
@@ -74,7 +78,7 @@ internal static class MovieJobAccess
             {
                 if (ReadMovieId(job.InputJson) is Guid movieId)
                     referenced.Add((job.Id, job.WorkspaceId, job.ProjectId, movieId));
-                else if (job.CreatedByUserId == userId)
+                else if (job.CreatedByUserId == userId && (!projectScope.HasValue || job.ProjectId == projectScope))
                     allowedLegacyJobs.Add(job.Id);
             }
             if (referenced.Count != 0)
@@ -90,11 +94,12 @@ internal static class MovieJobAccess
 
         // Restrict before count and pagination; linked records retain a live permission check
         // even when this query is used by the conditional cancellation update.
-        return jobs.Where(job => !movieJobIds.Contains(job.Id)
-            || (targets.Any(target => target.JobId == job.Id) || allowedLegacyJobIds.Contains(job.Id))
+        return jobs.Where(job => movieJobIds.Contains(job.Id)
+            ? (targets.Any(target => target.JobId == job.Id) || allowedLegacyJobIds.Contains(job.Id))
                 && !targets.Any(target => target.JobId == job.Id && !permittedMovies.Any(movie =>
                     movie.Id == target.MovieId && movie.WorkspaceId == job.WorkspaceId
-                        && (!job.ProjectId.HasValue || movie.ProjectId == job.ProjectId))));
+                        && (!job.ProjectId.HasValue || movie.ProjectId == job.ProjectId)))
+            : !projectScope.HasValue || job.ProjectId == projectScope);
     }
 
     internal static Guid? ReadMovieId(string inputJson)

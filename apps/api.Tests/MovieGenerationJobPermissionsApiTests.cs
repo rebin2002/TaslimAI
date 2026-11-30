@@ -143,8 +143,9 @@ public sealed class MovieGenerationJobPermissionsApiTests : IClassFixture<Genera
         var workspaceOnlyAuth = await RegisterAsync(workspaceOnly, "Movie Metadata Workspace Only");
         await AddWorkspaceMemberAsync(setup.Owner.PersonalWorkspace.Id, workspaceOnlyAuth.User.Id);
 
-        var movieJobs = await SeedMovieJobFamiliesAsync(setup, GenerationJobStatus.Pending);
+        var movieJobs = await SeedMovieJobFamiliesAsync(setup, GenerationJobStatus.Pending, omitGenericProjectLink: true);
         var movieJobIds = movieJobs.Select(item => item.Id).ToHashSet();
+        movieJobIds.Add((await SeedLegacyMovieJobAsync(setup, GenerationJobStatus.Pending)).Id);
         var ownerActivity = await owner.GetFromJsonAsync<ActivityListDto>($"/api/activity?workspaceId={setup.Owner.PersonalWorkspace.Id}&pageSize=100");
         var viewerActivity = await viewer.GetFromJsonAsync<ActivityListDto>($"/api/activity?workspaceId={setup.Owner.PersonalWorkspace.Id}&pageSize=100");
         var workspaceOnlyActivity = await workspaceOnly.GetFromJsonAsync<ActivityListDto>($"/api/activity?workspaceId={setup.Owner.PersonalWorkspace.Id}&pageSize=100");
@@ -161,6 +162,23 @@ public sealed class MovieGenerationJobPermissionsApiTests : IClassFixture<Genera
         Assert.Equal(0, workspaceOnlyActivity.UnreadCount);
 
         var projectId = Assert.IsType<Guid>(setup.Movie.Project.ProjectId);
+        var other = await SendWithCsrfAsync<ProjectDto>(owner, HttpMethod.Post,
+            $"/api/workspaces/{setup.Owner.PersonalWorkspace.Id}/projects", new { name = "Second project" });
+        _ = await SendWithCsrfAsync<GenerationJobDto>(owner, HttpMethod.Post, "/api/generation/jobs",
+            new { workspaceId = setup.Owner.PersonalWorkspace.Id, jobType = GenerationJobTypes.SystemTest, inputJson = "{}" });
+        var filter = $"/api/generation/jobs?workspaceId={setup.Owner.PersonalWorkspace.Id}&projectId=";
+        foreach (var client in new[] { owner, viewer })
+        {
+            var inProject = (await client.GetFromJsonAsync<GenerationJobListDto>(filter + projectId))!;
+            Assert.Equal(movieJobIds.Count, inProject.TotalCount);
+            Assert.True(movieJobIds.SetEquals(inProject.Items.Select(job => job.Id)));
+            var inOther = (await client.GetFromJsonAsync<GenerationJobListDto>(filter + other.Id))!;
+            Assert.Equal(0, inOther.TotalCount);
+            Assert.Empty(inOther.Items);
+        }
+        var deniedList = (await workspaceOnly.GetFromJsonAsync<GenerationJobListDto>(filter + projectId))!;
+        Assert.Equal(0, deniedList.TotalCount);
+        Assert.Empty(deniedList.Items);
         var ownerOverview = await owner.GetFromJsonAsync<JsonElement>($"/api/projects/{projectId}/overview");
         var viewerOverview = await viewer.GetFromJsonAsync<JsonElement>($"/api/projects/{projectId}/overview");
         var workspaceOnlyOverview = await workspaceOnly.GetFromJsonAsync<JsonElement>($"/api/projects/{projectId}/overview");
@@ -335,6 +353,44 @@ public sealed class MovieGenerationJobPermissionsApiTests : IClassFixture<Genera
         using var deniedMutation = await SendWithCsrfAsync(formerMember, HttpMethod.Post, $"/api/generation/jobs/{target.Id}/cancel", null);
         Assert.Equal(HttpStatusCode.Forbidden, deniedMutation.StatusCode);
         await AssertJobAndMaterialStatusAsync(target, GenerationJobStatus.Pending, MovieClipStatuses.Queued);
+    }
+
+    [Fact]
+    public async Task Historical_unlinked_terminal_clip_can_be_retried_once_while_a_live_clip_cannot_be_claimed()
+    {
+        using var owner = factory.CreateClient();
+        var setup = await CreateMovieSetupAsync(owner);
+        var source = await SeedMovieClipJobAsync(setup, GenerationJobStatus.Failed, "Unlinked historical clip", omitGenericProjectLink: true);
+        var unsettled = await SeedMovieClipJobAsync(setup, GenerationJobStatus.Failed, "Still active clip");
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await db.MovieClips.Where(clip => clip.Id == source.MovieClipId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(clip => clip.GenerationJobId, (Guid?)null));
+            await db.MovieClips.Where(clip => clip.Id == unsettled.MovieClipId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(clip => clip.GenerationJobId, (Guid?)null)
+                    .SetProperty(clip => clip.Status, MovieClipStatuses.Queued));
+        }
+        var before = await CountMovieJobsAsync(setup.Owner.PersonalWorkspace.Id);
+        using var accepted = await SendWithCsrfAsync(owner, HttpMethod.Post,
+            $"/api/generation/jobs/{source.Id}/retry", null, $"historical-retry-{Guid.NewGuid():N}");
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        var retry = (await accepted.Content.ReadFromJsonAsync<GenerationJobDto>())!;
+        Assert.Equal(source.Id, retry.RetryOfJobId);
+        Assert.Equal(setup.Movie.Project.ProjectId, retry.ProjectId);
+        foreach (var id in new[] { source.Id, unsettled.Id })
+        {
+            using var rejected = await SendWithCsrfAsync(owner, HttpMethod.Post,
+                $"/api/generation/jobs/{id}/retry", null, $"different-retry-{Guid.NewGuid():N}");
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        }
+        using var check = factory.Services.CreateScope();
+        var persisted = check.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(retry.Id, await persisted.MovieClips.Where(clip => clip.Id == source.MovieClipId)
+            .Select(clip => clip.GenerationJobId).SingleAsync());
+        Assert.Null(await persisted.MovieClips.Where(clip => clip.Id == unsettled.MovieClipId)
+            .Select(clip => clip.GenerationJobId).SingleAsync());
+        Assert.Equal(before + 1, await CountMovieJobsAsync(setup.Owner.PersonalWorkspace.Id));
     }
 
     [Fact]

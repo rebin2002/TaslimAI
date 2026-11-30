@@ -16,9 +16,9 @@ public static class CreatorPrivacyFence
     public const string PostgreSqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
     internal static Task<IQueryable<GenerationJob>> VisibleJobsAsync(TaslimDbContext db,
-        IQueryable<GenerationJob> jobs, Guid userId, CancellationToken cancellationToken) =>
+        IQueryable<GenerationJob> jobs, Guid userId, CancellationToken cancellationToken, Guid? projectScope = null) =>
         MovieJobAccess.WithPermissionAsync(db, VisibleToMember(jobs, userId, db.Database.ProviderName),
-            userId, MoviePermissions.View, cancellationToken);
+            userId, MoviePermissions.View, cancellationToken, projectScope: projectScope);
 
     /// <summary>
     /// Research records remain creator-private even when project-scoped. Presentation and Social

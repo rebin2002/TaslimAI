@@ -755,10 +755,12 @@ public sealed class GenerationJobService(
             {
                 var sourceIsTerminal = await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.Id == retryOfJobId.Value
                     && item.WorkspaceId == request.WorkspaceId
+                    && (!item.ProjectId.HasValue || item.ProjectId == request.ProjectId)
                     && item.JobType == GenerationJobTypes.MovieClipGenerate
+                    && item.InputJson == request.InputJson
                     && (item.Status == GenerationJobStatus.Failed || item.Status == GenerationJobStatus.Cancelled), cancellationToken);
                 if (!sourceIsTerminal
-                    || clip.GenerationJobId != retryOfJobId
+                    || (clip.GenerationJobId.HasValue && clip.GenerationJobId != retryOfJobId)
                     || clip.Status is not (MovieClipStatuses.Failed or MovieClipStatuses.Cancelled))
                     throw new GenerationJobValidationException("MOVIE_CLIP_TARGET_INVALID", "The clip is not available for transfer from this failed or cancelled retry source.");
             }
@@ -817,11 +819,16 @@ public sealed class GenerationJobService(
             && item.MovieProject.ProjectId == job.ProjectId);
         if (job.RetryOfJobId is Guid retryOfJobId)
         {
-            target = target.Where(item => item.GenerationJobId == retryOfJobId
+            // A historical terminal clip may predate persistence of its owning job FK.
+            // Its unchanged source input, exact target and terminal states are checked again
+            // by the conditional transfer so two retries cannot acquire the same clip.
+            target = target.Where(item => (item.GenerationJobId == retryOfJobId || !item.GenerationJobId.HasValue)
                 && (item.Status == MovieClipStatuses.Failed || item.Status == MovieClipStatuses.Cancelled)
                 && db.GenerationJobs.Any(source => source.Id == retryOfJobId
                     && source.WorkspaceId == job.WorkspaceId
+                    && (!source.ProjectId.HasValue || source.ProjectId == job.ProjectId)
                     && source.JobType == GenerationJobTypes.MovieClipGenerate
+                    && source.InputJson == job.InputJson
                     && (source.Status == GenerationJobStatus.Failed || source.Status == GenerationJobStatus.Cancelled)));
         }
         else
@@ -1101,11 +1108,16 @@ public sealed class GenerationJobService(
         // project overview, including provider-specific deterministic JobType folding.
         var query = db.GenerationJobs.AsNoTracking().Where(job => job.WorkspaceId == filter.WorkspaceId);
         if (filter.Status.HasValue) query = query.Where(job => job.Status == filter.Status.Value);
-        if (filter.ProjectId.HasValue) query = query.Where(job => job.ProjectId == filter.ProjectId.Value);
         if (!string.IsNullOrWhiteSpace(filter.JobType)) query = query.Where(job => job.JobType == filter.JobType);
-        query = !string.IsNullOrWhiteSpace(filter.JobType) && !MovieJobAccess.IsMovie(filter.JobType)
-            ? CreatorPrivacyFence.VisibleToMember(query, userId, db.Database.ProviderName)
-            : await CreatorPrivacyFence.VisibleJobsAsync(db, query, userId, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(filter.JobType) && !MovieJobAccess.IsMovie(filter.JobType))
+        {
+            if (filter.ProjectId.HasValue) query = query.Where(job => job.ProjectId == filter.ProjectId);
+            query = CreatorPrivacyFence.VisibleToMember(query, userId, db.Database.ProviderName);
+        }
+        else
+        {
+            query = await CreatorPrivacyFence.VisibleJobsAsync(db, query, userId, cancellationToken, filter.ProjectId);
+        }
         var totalCount = await query.CountAsync(cancellationToken);
         var jobs = await query.Include(job => job.Outputs)
             .OrderByDescending(job => job.CreatedAt)
@@ -1128,6 +1140,9 @@ public sealed class GenerationJobService(
                 MovieJobAccess.ControlPermission(job.JobType), cancellationToken, job);
             if (!await cancellable.AnyAsync(cancellationToken)) return GenerationJobCancelResult.Forbidden;
         }
+        var isMovieClip = string.Equals(job.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase);
+        await using var cancellationTransaction = isMovieClip && db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         var now = DateTime.UtcNow;
         var immediate = await cancellable
             .Where(item => item.Status == GenerationJobStatus.Pending || item.Status == GenerationJobStatus.Queued)
@@ -1148,6 +1163,21 @@ public sealed class GenerationJobService(
                     await db.MovieClips.Where(clip => clip.GenerationJobId == job.Id)
                         .ExecuteUpdateAsync(setters => setters.SetProperty(clip => clip.Status, MovieClipStatuses.Cancelled).SetProperty(clip => clip.UpdatedAt, now), cancellationToken);
             }
+            if (isMovieClip)
+            {
+                // A user-editable take reference alone cannot authorize a side effect on another
+                // shot. Only cancel the active take on the clip this job actually owns.
+                await db.MovieTakes.Where(take => take.GenerationJobId == job.Id
+                        && (take.Status == MovieTakeStatuses.Queued || take.Status == MovieTakeStatuses.Planned
+                            || take.Status == MovieTakeStatuses.Running || take.Status == MovieTakeStatuses.LegacyDraft
+                            || take.Status == MovieTakeStatuses.LegacyGenerating)
+                        && db.MovieClips.Any(clip => clip.Id == take.MovieClipId && clip.GenerationJobId == job.Id
+                            && clip.MovieShotId == take.MovieShotId))
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(take => take.Status, MovieTakeStatuses.Cancelled)
+                        .SetProperty(take => take.StatusChangedAt, now)
+                        .SetProperty(take => take.StatusChangedByUserId, userId)
+                        .SetProperty(take => take.UpdatedAt, now), cancellationToken);
+            }
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(job.JobType))
                 await db.MovieDialogueTakes.Where(take => take.GenerationJobId == job.Id)
                     .ExecuteUpdateAsync(setters => setters.SetProperty(take => take.Status, MovieDialogueTakeStatuses.Cancelled).SetProperty(take => take.UpdatedAt, now), cancellationToken);
@@ -1155,12 +1185,14 @@ public sealed class GenerationJobService(
                 await db.MovieSoundTracks.Where(track => track.GenerationJobId == job.Id)
                     .ExecuteUpdateAsync(setters => setters.SetProperty(track => track.Status, MovieSoundStatuses.Cancelled).SetProperty(track => track.UpdatedAt, now), cancellationToken);
             await CancelUsageAsync(job, CancellationCode(job), cancellationToken);
+            if (cancellationTransaction is not null) await cancellationTransaction.CommitAsync(cancellationToken);
             return GenerationJobCancelResult.Cancelled;
         }
 
         var running = await cancellable
-            .Where(item => item.Status == GenerationJobStatus.Running)
+            .Where(item => item.Id == jobId && item.Status == GenerationJobStatus.Running)
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.CancellationRequested, true), cancellationToken);
+        if (cancellationTransaction is not null) await cancellationTransaction.CommitAsync(cancellationToken);
         return running > 0 ? GenerationJobCancelResult.CancellationRequested : GenerationJobCancelResult.Conflict;
     }
 

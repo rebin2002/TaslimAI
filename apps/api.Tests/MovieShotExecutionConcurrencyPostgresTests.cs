@@ -234,6 +234,16 @@ public sealed class MovieShotExecutionConcurrencyPostgresTests
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         using var cancelled = await MovieOperationalFixtures.SendWithCsrfAsync(ownerClient, HttpMethod.Post, $"{jobPath}/cancel", null);
         Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
+        using var verification = factory.Services.CreateScope();
+        var persisted = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var cancelledTake = await persisted.MovieTakes.AsNoTracking().SingleAsync(take => take.Id == collaboratorCandidate.TakeId);
+        Assert.Equal(MovieTakeStatuses.Cancelled, cancelledTake.Status);
+        Assert.Equal(fixture.Owner.User.Id, cancelledTake.StatusChangedByUserId);
+        Assert.NotNull(cancelledTake.StatusChangedAt);
+        Assert.Equal(MovieClipStatuses.Cancelled,
+            await persisted.MovieClips.Where(clip => clip.Id == collaboratorCandidate.ClipId).Select(clip => clip.Status).SingleAsync());
+        Assert.Equal(MovieTakeStatuses.Queued,
+            await persisted.MovieTakes.Where(take => take.Id == ownerCandidate.TakeId).Select(take => take.Status).SingleAsync());
     }
 
     private static async Task AssertConcurrentReplayAsync(
