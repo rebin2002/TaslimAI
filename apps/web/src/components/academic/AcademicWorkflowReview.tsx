@@ -1,0 +1,164 @@
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import type { AcademicProjectDto, AcademicWorkflowSource } from "@/lib/api";
+import { academicExportRoute } from "./academicRoutes";
+import { type AcademicStringKey, type AcademicTranslate } from "./academicStrings";
+import styles from "./AcademicResearchStudio.module.css";
+
+const approvals: Record<string, { title: AcademicStringKey; action: AcademicStringKey }> = {
+  Plan: { title: "workflow.reviewTitle", action: "workflow.approveAction" },
+  SourceLibrary: { title: "workflow.reviewSources", action: "workflow.approveSources" },
+  Synthesis: { title: "workflow.reviewEvidence", action: "workflow.approveEvidence" },
+  ChapterDraft: { title: "workflow.reviewDraft", action: "workflow.approveDraft" },
+  FinalVerification: { title: "workflow.reviewFinal", action: "workflow.approveFinal" },
+};
+
+function sourceLabel(source: AcademicWorkflowSource, t: AcademicTranslate) {
+  const kind = source.sourceType.replace(/[^a-z]/gi, "").toLowerCase();
+  if (kind === "book") return t("sourceType.book");
+  if (kind === "bookchapter") return t("sourceType.book_chapter");
+  if (kind === "journalarticle" || kind === "article") return t("sourceType.journal_article");
+  return t("sourceType.other");
+}
+
+function isSelectable(source: AcademicWorkflowSource) {
+  return source.screening === "Included" && !source.isRetracted && Boolean(source.abstract?.trim());
+}
+
+function sourceUrl(value: string | null) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function SourceDetails({ source, t }: { source: AcademicWorkflowSource; t: AcademicTranslate }) {
+  const url = sourceUrl(source.url);
+  return (
+    <>
+      <p className={styles.workflowSubtle}>
+        {sourceLabel(source, t)} · {source.abstract ? t("workflow.abstractAvailable") : t("access.metadata")}
+        {source.authors?.length ? ` · ${source.authors.join(", ")}` : null}
+        {source.year ? ` · ${source.year}` : null}
+        {source.doi ? ` · DOI ${source.doi}` : null}
+        {source.isbn ? ` · ISBN ${source.isbn}` : null}
+      </p>
+      {url ? <a href={url} target="_blank" rel="noopener noreferrer" className={styles.textLink}>{t("workflow.openSource")}</a> : null}
+      {source.abstract ? <details><summary>{t("workflow.readAbstract")}</summary><p>{source.abstract}</p></details> : null}
+      {source.accessNote ? <p className={styles.workflowSubtle}>{source.accessNote}</p> : null}
+      {source.screeningReason ? <p className={styles.workflowSubtle}>{source.screeningReason}</p> : null}
+    </>
+  );
+}
+
+export function AcademicWorkflowReview({ project, busy, onApprove, t }: {
+  project: AcademicProjectDto;
+  busy: boolean;
+  onApprove: (includedSourceIds?: string[]) => Promise<void>;
+  t: AcademicTranslate;
+}) {
+  // The host remounts this form for each server-issued approval key.
+  const [selected, setSelected] = useState<string[]>([]);
+  const kind = project.pendingApproval?.kind;
+  if (!kind || !Object.hasOwn(approvals, kind)) return null;
+  const { title, action } = approvals[kind];
+  const reviewingSources = kind === "SourceLibrary";
+  const sources = project.sources ?? [];
+  const selectedEligible = sources.filter(source => isSelectable(source) && selected.includes(source.sourceId)).map(source => source.sourceId);
+  const planSearch = kind === "Plan" && project.connectedStages.includes("Discover");
+  return (
+    <div className={styles.workflowApproval}>
+      <div>
+        <h5 className={styles.workflowSubheading}>{t(title)}</h5>
+        {kind === "Plan" ? <p>{t("workflow.reviewPrompt")}</p> : null}
+        {reviewingSources ? (
+          <fieldset disabled={busy}>
+            <legend>{t("workflow.reviewSources")}</legend>
+            <p>{t("workflow.sourceSelectionHint")}</p>
+            {sources.length ? sources.map(source => (
+              <div key={source.sourceId} className={styles.workflowArtifact}>
+                <label>
+                  <input type="checkbox" checked={selectedEligible.includes(source.sourceId)}
+                    disabled={!isSelectable(source)}
+                    onChange={event => {
+                      const checked = event.currentTarget.checked;
+                      setSelected(previous => checked ? [...previous, source.sourceId] : previous.filter(id => id !== source.sourceId));
+                    }} />
+                  {" "}{source.title}
+                </label>
+                <SourceDetails source={source} t={t} />
+              </div>
+            )) : <p>{t("workflow.noRecords")}</p>}
+            {sources.length > 0 && !sources.some(isSelectable) ? <p role="status">{t("workflow.noEligible")}</p> : null}
+          </fieldset>
+        ) : null}
+      </div>
+      <button type="button" className={styles.primaryButton}
+        onClick={() => void onApprove(reviewingSources ? selectedEligible : undefined)}
+        disabled={busy || (kind === "Plan" && !project.plan) || (reviewingSources && !selectedEligible.length)
+          || (kind === "FinalVerification" && project.verification?.reportPassed !== true)}>
+        {busy ? t("workflow.working") : t(planSearch ? "workflow.approveAndSearch" : action)}
+      </button>
+    </div>
+  );
+}
+
+export function AcademicWorkflowOutputs({ project, t }: { project: AcademicProjectDto; t: AcademicTranslate }) {
+  const sources = project.sources ?? [];
+  const sourceTitles = new Map(sources.map(source => [source.sourceId, source.title]));
+  const evidence = project.evidence ?? [];
+  const themes = project.themes ?? [];
+  const chapters = project.chapters ?? [];
+  const verified = project.verification;
+  const failedStage = project.stages.find(stage => stage.state === "Failed");
+  return (
+    <>
+      {failedStage ? <p className={styles.workflowError} role="alert">{t("workflow.stepFailed")}{failedStage.lastErrorDetail ? ` ${failedStage.lastErrorDetail}` : ""}</p> : null}
+      {project.discoveryPartial ? <p className={styles.workflowNotice} role="status">{t("workflow.partialDiscovery")}</p> : null}
+      {sources.length > 0 && project.pendingApproval?.kind !== "SourceLibrary" ? (
+        <details><summary>{t("workflow.sourceRecords")}</summary><ul>
+          {sources.map(source => <li key={source.sourceId}><strong>{source.title}</strong><SourceDetails source={source} t={t} /></li>)}
+        </ul></details>
+      ) : null}
+      {evidence.length || themes.length ? (
+        <section className={styles.workflowArtifact}>
+          <h5 className={styles.workflowSubheading}>{t("workflow.evidenceTitle")}</h5>
+          {evidence.map(item => (
+            <div key={item.evidenceId}><strong>{sourceTitles.get(item.sourceId)}</strong><p>{item.content}</p></div>
+          ))}
+          {themes.map(theme => <div key={theme.themeId}><p>{theme.statement}</p>
+            {theme.researchGaps?.length ? <ul>{theme.researchGaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul> : null}
+          </div>)}
+        </section>
+      ) : null}
+      {chapters.length > 0 ? (
+        <article className={styles.workflowArtifact}>
+          <h5 className={styles.workflowSubheading}>{t("workflow.reportTitle")}</h5>
+          {chapters.map(chapter => (
+            <section key={chapter.chapterId}><h6>{chapter.heading}</h6>
+              {chapter.blocks.map((block, i) => <div key={i}><p>{block.text}</p>
+                {block.citationSourceIds.length ? <ul aria-label={t("workflow.citations")}>
+                  {block.citationSourceIds.map(id => <li key={id}>{sourceTitles.get(id) ?? t("workflow.unresolvedCitation")}</li>)}
+                </ul> : null}
+              </div>)}
+            </section>
+          ))}
+        </article>
+      ) : null}
+      {verified && (verified.reportPassed != null || verified.findings?.length > 0) ? <div>
+        <strong>{t(verified.reportPassed ? "workflow.checksPassed" : "workflow.checksIncomplete")}</strong>
+        {verified.findings?.length ? <ul>{verified.findings.map((finding, i) => <li key={i}>{finding.detail}</li>)}</ul> : null}
+      </div> : null}
+      {project.project.state === "Completed" && project.reportJobId ? (
+        <Link className={styles.primaryButton} href={`${academicExportRoute}?job=${encodeURIComponent(project.reportJobId)}`}>
+          {t("workflow.exportReport")}
+        </Link>
+      ) : null}
+    </>
+  );
+}
