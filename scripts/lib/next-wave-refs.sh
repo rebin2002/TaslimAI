@@ -55,6 +55,15 @@ next_wave_classify_ref() {
     return 0
   fi
 
+  if [[ "$event_name" != "push" ]]; then
+    printf 'unexpected gate event: %s\n' "${event_name:-<none>}" >&2
+    return 1
+  fi
+  if [[ "$github_ref" != "refs/heads/$current_branch" ]]; then
+    printf 'push gate ref does not match branch: %s\n' "${github_ref:-<none>}" >&2
+    return 1
+  fi
+
   if [[ "$current_branch" != "$expected_branch" && "$current_branch" != "$expected_base" ]]; then
     printf 'unexpected branch: %s\n' "${current_branch:-<none>}" >&2
     return 1
