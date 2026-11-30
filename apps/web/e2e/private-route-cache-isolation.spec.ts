@@ -72,6 +72,32 @@ test.describe("authenticated SSR route cache isolation", () => {
     }
   });
 
+  test("protected pages keep their private policy after sign-in and redirect guests to their intended return path", async ({ authenticatedPage: page, browser }) => {
+    const origin = new URL(page.url()).origin;
+    for (const path of ["/create", "/create/movie", "/search", "/development/build", "/account/usage"]) {
+      const response = await page.goto(path);
+      expect(response, path).not.toBeNull();
+      expect(new URL(page.url()).pathname, path).toBe(path);
+      expect(response!.status(), path).toBe(200);
+      expectPrivateNoStoreResponse(response!.headers(), path);
+    }
+
+    const guest = await browser.newContext({ baseURL: origin });
+    try {
+      const guestPage = await guest.newPage();
+      for (const path of ["/create/movie", "/account/usage"]) {
+        const response = await guestPage.goto(path);
+        expect(response, path).not.toBeNull();
+        const destination = new URL(guestPage.url());
+        expect(destination.pathname, path).toBe("/login");
+        expect(destination.searchParams.get("next"), path).toBe(path);
+        expect(response!.headers()["x-robots-tag"] ?? "", path).toBe("");
+      }
+    } finally {
+      await guest.close();
+    }
+  });
+
   test("public credential forms stay outside the private policy", async ({ page }) => {
     const response = await page.goto("/register");
     expect(response).not.toBeNull();

@@ -201,4 +201,44 @@ describe("SSR cache isolation middleware", () => {
       expect(matcherAdmits(path), path).toBe(false);
     }
   });
+
+  it("applies the private cache policy to protected page routes", () => {
+    const protectedRoutes = [
+      "/account/admin/operations",
+      "/account/admin/usage",
+      "/account/usage",
+      "/create",
+      "/create/document",
+      "/create/health",
+      "/create/image",
+      "/create/movie",
+      "/create/music",
+      "/create/product-ad",
+      "/create/research",
+      "/create/social",
+      "/create/voice",
+      "/development",
+      "/development/build",
+      "/development/code",
+      "/development/debug",
+      "/development/learn",
+      "/development/projects",
+      "/personal/health",
+      "/projects",
+      "/search",
+      // Dynamic shapes, concretised the way the gated pages resolve them.
+      "/analytics/reporting", // /[department]/[feature]
+      "/chat/550e8400-e29b-41d4-a716-446655440000", // /chat/[conversationId]
+      "/projects/9f2c", // /projects/[projectId]
+    ];
+    for (const route of protectedRoutes) {
+      for (const path of [route, `${route}/`, `${route}.rsc`, `${route}?_rsc=0123`]) {
+        expect(matcherAdmits(requestFor(path).nextUrl.pathname), path).toBe(true);
+        const policy = policyFor(path);
+        expect(policy.cacheControl, path).toBe(PRIVATE_DOC_CACHE_CONTROL);
+        expect(policy.robots, path).toBe(PRIVATE_DOC_ROBOTS);
+      }
+      expect(isPublicDocPath(route), route).toBe(false);
+    }
+  });
 });
