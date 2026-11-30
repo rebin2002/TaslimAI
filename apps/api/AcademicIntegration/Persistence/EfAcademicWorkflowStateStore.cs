@@ -17,7 +17,7 @@ namespace Taslim.Api.AcademicIntegration.Persistence;
 /// whose <c>WorkspaceId</c> does not match the snapshot it was handed, so a forged
 /// snapshot cannot move another tenant's project even if the caller mis-scoped.
 /// </summary>
-public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkflowStateStore
+public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowReport? reports = null) : IAcademicWorkflowStateStore
 {
     private readonly DbContext _db = db ?? throw new ArgumentNullException(nameof(db));
 
@@ -186,7 +186,15 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
             }
 
             var now = DateTime.UtcNow;
-            var json = AcademicWorkflowSerialization.Serialize(snapshot);
+            var report = reports is not null && snapshot.State == AcademicProjectState.Completed && snapshot.ReportJobId is null
+                ? reports.Materialize(snapshot) : null;
+            var committed = snapshot;
+            if (report is not null)
+            {
+                committed = snapshot.Clone();
+                committed.ReportJobId = report.Id;
+            }
+            var json = AcademicWorkflowSerialization.Serialize(committed);
             var affected = await _db.Set<AcademicWorkflowProjectEntity>()
                 .Where(e => e.ProjectId == snapshot.ProjectId && e.Revision == expectedRevision)
                 .ExecuteUpdateAsync(setters => setters
@@ -204,6 +212,7 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
                 return new AcademicCommitOutcome(AcademicCommitStatus.RevisionConflict);
             }
 
+            if (report is not null) _db.Add(report);
             _db.Set<AcademicWorkflowCheckpointEntity>().Add(new AcademicWorkflowCheckpointEntity
             {
                 Id = DeriveCheckpointId(checkpointKey),
@@ -215,16 +224,20 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
             });
             await _db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            snapshot.ReportJobId = committed.ReportJobId;
             return new AcademicCommitOutcome(AcademicCommitStatus.Committed);
         }
         catch (DbUpdateException)
         {
-            // Lost the ledger race after the probe: the identical checkpoint was applied
+            // Check whether the ledger race was lost after the probe: the identical checkpoint was applied
             // concurrently. The project row was CAS-guarded, but the transaction is rolled
             // back anyway so the replay is reported as the duplicate it is.
             await transaction.RollbackAsync(cancellationToken);
             DetachAll();
-            return new AcademicCommitOutcome(AcademicCommitStatus.DuplicateCheckpoint);
+            if (await _db.Set<AcademicWorkflowCheckpointEntity>().AsNoTracking()
+                    .AnyAsync(e => e.CheckpointKey == checkpointKey, cancellationToken))
+                return new AcademicCommitOutcome(AcademicCommitStatus.DuplicateCheckpoint);
+            throw;
         }
     }
 
