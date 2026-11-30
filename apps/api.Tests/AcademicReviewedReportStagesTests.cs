@@ -107,6 +107,43 @@ public sealed class AcademicReviewedReportStagesTests
         Assert.DoesNotContain(revised, t => t.ContradictingEvidenceIds.Any());
     }
 
+    [Theory]
+    [InlineData("en", "same direction", "opposite directions", "neither pooled nor weighted")]
+    [InlineData("ar", "الاتجاه نفسه", "اتجاهات متعاكسة", "لا يمثل تقديراً إحصائياً مجمّعاً")]
+    [InlineData("ckb-IQ", "هەمان ئاراستە", "ئاراستەی پێچەوانە", "هەڵسەنگاندنێکی ئاماریی گشتی نین")]
+    [InlineData("zh-CN", "相同的方向", "方向相反", "不能作为合并估计")]
+    public void Revised_findings_keep_the_reviewed_direction_precision_and_evidence(string language,
+        string sameDirection, string opposingDirection, string rangeCaveat)
+    {
+        AcademicEvidenceItem Result(string id, string text) => new()
+        {
+            EvidenceId = id, SourceId = id, Topic = "Access", AbstractSection = "Results", Content = text, Verbatim = true,
+        };
+        var evidence = new[] {
+            Result("a", "Local medicine access increased in rural clinics."),
+            Result("b", "Local medicine access rose in rural clinics."),
+            Result("c", "Local medicine prices increased in rural clinics."),
+            Result("d", "Local medicine prices decreased in rural clinics."),
+            Result("e", "Coverage was 13.50% in rural clinics."),
+            Result("f", "Coverage was 30.05% in rural clinics."),
+            Result("g", "Coverage was 78% in urban clinics."),
+        };
+        var approved = AcademicOutcomeComparison.Compare(evidence, language);
+        var edits = AcademicOutcomeComparison.WritingAlternatives(evidence, approved, language);
+        Assert.Equal(3, edits.Count);
+        Assert.Contains(edits.Values, s => s.Contains("Local medicine access") && s.Contains(sameDirection));
+        Assert.Contains(edits.Values, s => s.Contains("Local medicine prices") && s.Contains(opposingDirection));
+        var range = Assert.Single(edits.Values, s => s.Contains("Coverage"));
+        Assert.Contains("13.50%", range);
+        Assert.Contains("30.05%", range);
+        Assert.DoesNotContain("78%", range);
+        Assert.Contains(rangeCaveat, range);
+        var modified = approved.Select(t => t with { Statement = t.Statement + " Additional interpretation." }).ToArray();
+        Assert.Empty(AcademicOutcomeComparison.WritingAlternatives(evidence, modified, language));
+        var differentSources = approved.Select(t => t with { SupportingEvidenceIds = ["different-evidence"] }).ToArray();
+        Assert.Empty(AcademicOutcomeComparison.WritingAlternatives(evidence, differentSources, language));
+    }
+
     [Fact]
     public void Percentages_compare_with_matching_denominators_and_never_pool_different_groups()
     {

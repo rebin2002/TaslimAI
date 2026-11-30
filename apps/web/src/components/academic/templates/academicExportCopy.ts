@@ -49,6 +49,7 @@ export type AcademicExportCopyKey =
   | "statusReformat"
   | "downloadCheck"
   | "errorGeneric"
+  | "errorContentChanged"
   | "errorIntegrity"
   | "errorDirection"
   | "errorNotFound"
@@ -56,6 +57,7 @@ export type AcademicExportCopyKey =
 
 const COPY: Record<AcademicExportCopyLocale, Record<AcademicExportCopyKey, string>> = {
   en: {
+    errorContentChanged: "The saved report changed. Review the latest wording before exporting again.",
     panelTitle: "Export a saved report with a template design",
     panelIntro:
       "Pick one of the saved research reports below, choose any of the {count} layout designs, and download the same report text as DOCX or PDF. The content is not rewritten and no new research is started. Exporting or changing the design is free.",
@@ -110,6 +112,7 @@ const COPY: Record<AcademicExportCopyLocale, Record<AcademicExportCopyKey, strin
       "Too many exports were asked for in a short time, so this one was not produced. Your saved report is untouched and no new research was started — wait a minute, then try again.",
   },
   ckb: {
+    errorContentChanged: "ڕاپۆرتی پاشەکەوتکراو گۆڕاوە. پێش هەناردەکردنەوە پێداچوونەوە بە دوا داڕشتن بکە.",
     panelTitle: "هەناردەکردنی ڕاپۆرتی پاشەکەوتکراو بە دیزاینی داڕشتەوە",
     panelIntro:
       "یەکێک لە ڕاپۆرتە توێژینەوە پاشەکەوتکراوەکان هەڵبژێرە، دیزاینی ڕازاندنەوەت لە نێو {count} داڕشتەدا هەڵبژێرە، و ڕاپۆرتەکە بە هەمان دەق وەکوو DOCX یان PDF دابەزێنە. دەق نوێنابێتەوە و توێژینەوەی نوێ دەست پێناکات. هەناردەکردن یان گۆڕینی دیزاین بەخۆڕاییە.",
@@ -160,6 +163,7 @@ const COPY: Record<AcademicExportCopyLocale, Record<AcademicExportCopyKey, strin
       "لە ماوەیەکی کورتدا هەناردەکردنی زۆرت داوا کردووە، بۆیە ئەمە دروست نەکرا. ڕاپۆرتی پاشەکەوتکراوەکەت دەست‌نەکراوەیە و هیچ لێکۆڵینەوەیەکی نوێ دەست پێنەکات — چەند خولەکێک چاوەڕێ بکە و دووبارە هەوڵ بدە.",
   },
   ar: {
+    errorContentChanged: "تغيّر التقرير المحفوظ. راجع أحدث صياغة قبل التصدير مجدداً.",
     panelTitle: "تصدير تقرير محفوظ بتصميم قالب",
     panelIntro:
       "اختر أحد تقارير البحث المحفوظة أدناه، ثم اختر واحدًا من {count} تصميمًا للصفحة، وحمّل نص التقرير نفسه بصيغة DOCX أو PDF. لا يُعاد كتابة المحتوى ولا يبدأ بحثٌ جديد. التصدير وتغيير التصميم مجانيان.",
