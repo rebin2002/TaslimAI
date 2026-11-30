@@ -21,10 +21,46 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(8);
 
     [Fact]
-    public async Task In_flight_sender_may_be_reclaimed_after_lease_expiry_but_stale_completion_cannot_overwrite_delivery()
+    public async Task Processing_entry_without_lease_is_reclaimed_and_delivered()
     {
         using var factory = new WorkerLeaseTestApiFactory();
         var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var sender = new SlowAcceptingEmailSender();
+        sender.ReleaseFirstResponse.TrySetResult(true);
+        var logger = factory.Services.GetRequiredService<ILogger<PasswordResetEmailWorker>>();
+        var userId = await CreateUserAndQueueAsync(
+            factory,
+            clock.UtcNow.UtcDateTime,
+            PasswordResetDeliveryStates.Processing,
+            leaseExpiresAt: null);
+        var worker = CreateWorker(factory, sender, clock: new TrackingTimeProvider(clock), logger: logger);
+        var started = false;
+
+        try
+        {
+            await worker.StartAsync(CancellationToken.None);
+            started = true;
+
+            var recovered = await WaitForDeliveredAsync(factory, userId, expectedAttemptCount: 1);
+            Assert.Equal(PasswordResetDeliveryStates.Delivered, recovered.Status);
+            Assert.Null(recovered.LeaseExpiresAt);
+            Assert.Equal(1, sender.AcceptedDeliveries);
+
+            await StopWorkerAsync(worker);
+            started = false;
+        }
+        finally
+        {
+            sender.ReleaseFirstResponse.TrySetResult(true);
+            if (started) await StopWorkerAsync(worker);
+        }
+    }
+
+    [Fact]
+    public async Task In_flight_sender_may_be_reclaimed_after_lease_expiry_but_stale_completion_cannot_overwrite_delivery()
+    {
+        using var factory = new WorkerLeaseTestApiFactory();
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch.AddTicks(7));
         var firstWorkerClock = new TrackingTimeProvider(clock);
         var recoveryWorkerClock = new TrackingTimeProvider(clock);
         var sender = new SlowAcceptingEmailSender();
@@ -44,7 +80,8 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
             var initialLease = await ReadEntryAsync(factory, userId);
             Assert.Equal(PasswordResetDeliveryStates.Processing, initialLease.Status);
             Assert.Equal(1, initialLease.AttemptCount);
-            Assert.True(initialLease.LeaseExpiresAt > clock.UtcNow.UtcDateTime);
+            Assert.Equal(DateTimeOffset.UnixEpoch.AddSeconds(PasswordRecoveryOptions.MinimumLeaseSeconds).UtcDateTime,
+                initialLease.LeaseExpiresAt);
 
             // Advance only this test's clock. The fake SMTP sender has already
             // accepted the first message but is still withholding its response.
@@ -166,7 +203,11 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
             clock,
             logger);
 
-    private static async Task<Guid> CreateUserAndQueueAsync(WorkerLeaseTestApiFactory factory, DateTime now)
+    private static async Task<Guid> CreateUserAndQueueAsync(
+        WorkerLeaseTestApiFactory factory,
+        DateTime now,
+        string status = PasswordResetDeliveryStates.Pending,
+        DateTime? leaseExpiresAt = null)
     {
         var email = $"lease-expiry-{Guid.NewGuid():N}@example.test";
         ApplicationUser user;
@@ -196,7 +237,8 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
                 UserId = user.Id,
                 LastRequestedAt = now,
                 NextAttemptAt = now,
-                Status = PasswordResetDeliveryStates.Pending,
+                LeaseExpiresAt = leaseExpiresAt,
+                Status = status,
             });
             await db.SaveChangesAsync();
         }
@@ -215,12 +257,13 @@ public sealed class PasswordResetEmailWorkerLeaseExpiryTests
 
     private static async Task<PasswordResetEmailOutboxEntry> WaitForDeliveredAsync(
         WorkerLeaseTestApiFactory factory,
-        Guid userId)
+        Guid userId,
+        int expectedAttemptCount = 2)
     {
         for (var attempt = 0; attempt < 80; attempt++)
         {
             var entry = await ReadEntryAsync(factory, userId);
-            if (entry.Status == PasswordResetDeliveryStates.Delivered && entry.AttemptCount == 2)
+            if (entry.Status == PasswordResetDeliveryStates.Delivered && entry.AttemptCount == expectedAttemptCount)
                 return entry;
             await Task.Delay(TimeSpan.FromMilliseconds(25));
         }

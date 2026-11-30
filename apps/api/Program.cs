@@ -570,6 +570,11 @@ ProductionConfigurationValidator.Validate(app.Configuration, app.Environment);
 // Must run before exception handling, CORS, authentication, and antiforgery
 // so Request.IsHttps reflects Railway's external HTTPS request.
 app.UseForwardedHeaders();
+if (app.Environment.IsStaging())
+{
+    // The public staging endpoint uses HTTPS even when the internal proxy hop uses HTTP.
+    app.UseCookiePolicy(new CookiePolicyOptions { Secure = CookieSecurePolicy.Always });
+}
 app.UseMiddleware<RequestCorrelationMiddleware>();
 
 if (!app.Environment.IsDevelopment())
