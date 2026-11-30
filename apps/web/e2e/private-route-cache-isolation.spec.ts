@@ -74,7 +74,7 @@ test.describe("authenticated SSR route cache isolation", () => {
 
   test("protected pages keep their private policy after sign-in and redirect guests to their intended return path", async ({ authenticatedPage: page, browser }) => {
     const origin = new URL(page.url()).origin;
-    for (const path of ["/create", "/create/movie", "/search", "/development/build", "/account/usage"]) {
+    for (const path of ["/", "/projects", "/activity", "/create", "/create/movie", "/search", "/development/build", "/account/usage"]) {
       const response = await page.goto(path);
       expect(response, path).not.toBeNull();
       expect(new URL(page.url()).pathname, path).toBe(path);
