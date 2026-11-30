@@ -45,14 +45,18 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         var revoke = await SendWithCsrf(revokingSession, HttpMethod.Post, "/api/auth/sessions/revoke", null);
         Assert.Equal(HttpStatusCode.OK, revoke.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await streamingSession.GetAsync("/api/auth/me")).StatusCode);
-        factory.Provider.Release();
+        // Keep the synthetic provider idle: revoked sessions must cancel even if no next event arrives.
+        await factory.Provider.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         var body = await streamTask;
+        await AssertProviderStoppedAsync();
         var evidence = await ReadEvidence(conversation.Id);
         Assert.DoesNotContain("after-revocation", body, StringComparison.Ordinal);
         Assert.DoesNotContain("event: message.completed", body, StringComparison.Ordinal);
         Assert.NotEqual(ChatMessageStatus.Completed, evidence.AssistantStatus);
         Assert.Equal(0, evidence.CompletedUsage);
+        Assert.Equal(0m, evidence.ChargedAmount);
+        Assert.Equal(0, evidence.BillableUsage);
     }
 
     [Fact]
@@ -78,11 +82,14 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         factory.Provider.Release();
 
         var body = await streamTask;
+        await AssertProviderStoppedAsync();
         var evidence = await ReadEvidence(conversation.Id);
         Assert.DoesNotContain("after-revocation", body, StringComparison.Ordinal);
         Assert.DoesNotContain("event: message.completed", body, StringComparison.Ordinal);
         Assert.NotEqual(ChatMessageStatus.Completed, evidence.AssistantStatus);
         Assert.Equal(0, evidence.CompletedUsage);
+        Assert.Equal(0m, evidence.ChargedAmount);
+        Assert.Equal(0, evidence.BillableUsage);
     }
 
     [Fact]
@@ -108,11 +115,14 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         factory.Provider.Release();
 
         var body = await regenerationTask;
+        await AssertProviderStoppedAsync();
         var evidence = await ReadEvidence(conversation.Id, requestId);
         Assert.DoesNotContain("after-revocation", body, StringComparison.Ordinal);
         Assert.DoesNotContain("event: message.completed", body, StringComparison.Ordinal);
         Assert.NotEqual(ChatMessageStatus.Completed, evidence.AssistantStatus);
         Assert.Equal(0, evidence.CompletedUsage);
+        Assert.Equal(0m, evidence.ChargedAmount);
+        Assert.Equal(0, evidence.BillableUsage);
     }
 
     [Fact]
@@ -141,11 +151,14 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         factory.Provider.Release();
 
         var body = await regenerationTask;
+        await AssertProviderStoppedAsync();
         var evidence = await ReadEvidence(conversation.Id, requestId);
         Assert.DoesNotContain("after-revocation", body, StringComparison.Ordinal);
         Assert.DoesNotContain("event: message.completed", body, StringComparison.Ordinal);
         Assert.NotEqual(ChatMessageStatus.Completed, evidence.AssistantStatus);
         Assert.Equal(0, evidence.CompletedUsage);
+        Assert.Equal(0m, evidence.ChargedAmount);
+        Assert.Equal(0, evidence.BillableUsage);
     }
 
     [Fact]
@@ -165,6 +178,7 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         Assert.Contains("event: message.completed", body);
         Assert.Equal(ChatMessageStatus.Completed, evidence.AssistantStatus);
         Assert.Equal(1, evidence.CompletedUsage);
+        Assert.Equal(1, evidence.BillableUsage);
     }
 
     [Fact]
@@ -181,6 +195,7 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         Assert.Contains("event: message.completed", body);
         Assert.Equal(ChatMessageStatus.Completed, evidence.AssistantStatus);
         Assert.Equal(1, evidence.CompletedUsage);
+        Assert.Equal(1, evidence.BillableUsage);
     }
 
     private async Task<string> StartStream(HttpClient client, Guid conversationId)
@@ -203,7 +218,7 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         return await response.Content.ReadAsStringAsync();
     }
 
-    private async Task<(ChatMessageStatus? AssistantStatus, int CompletedUsage)> ReadEvidence(Guid conversationId, string? requestId = null)
+    private async Task<(ChatMessageStatus? AssistantStatus, int CompletedUsage, decimal ChargedAmount, int BillableUsage)> ReadEvidence(Guid conversationId, string? requestId = null)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -214,7 +229,14 @@ public sealed class ChatMidstreamRevocationNegativeTests : IClassFixture<ChatRev
         var usageQuery = db.UsageTransactions.Where(item => item.ConversationId == conversationId);
         if (requestId is not null) usageQuery = usageQuery.Where(item => item.RequestId == requestId);
         var usage = await usageQuery.ToListAsync();
-        return (assistant?.Status, usage.Count(item => item.Status == UsageTransactionStatus.Completed));
+        return (assistant?.Status, usage.Count(item => item.Status == UsageTransactionStatus.Completed), usage.Sum(item => item.ChargedAmount), usage.Count(item => item.IsBillable));
+    }
+
+    private async Task AssertProviderStoppedAsync()
+    {
+        await factory.Provider.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await factory.Provider.EnumerationDisposed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.InRange(factory.Provider.YieldedEventCount, 1, 2);
     }
 
     private static JsonDocument ExtractEventData(string body, string eventName)
@@ -286,15 +308,24 @@ public sealed class PausingChatCompletion : IChatCompletionService
 {
     private TaskCompletionSource<bool> firstDeltaObserved = NewSignal();
     private TaskCompletionSource<bool> release = NewSignal();
+    private TaskCompletionSource<bool> cancellationObserved = NewSignal();
+    private TaskCompletionSource<bool> enumerationDisposed = NewSignal();
+    private int yieldedEventCount;
     private bool pauseAfterFirstDelta;
 
     public TaskCompletionSource<bool> FirstDeltaObserved => firstDeltaObserved;
+    public TaskCompletionSource<bool> CancellationObserved => cancellationObserved;
+    public TaskCompletionSource<bool> EnumerationDisposed => enumerationDisposed;
+    public int YieldedEventCount => Volatile.Read(ref yieldedEventCount);
 
     public void BeginScenario(bool pauseAfterFirstDelta)
     {
         this.pauseAfterFirstDelta = pauseAfterFirstDelta;
         firstDeltaObserved = NewSignal();
         release = NewSignal();
+        cancellationObserved = NewSignal();
+        enumerationDisposed = NewSignal();
+        Interlocked.Exchange(ref yieldedEventCount, 0);
         if (!pauseAfterFirstDelta) release.TrySetResult(true);
     }
 
@@ -302,11 +333,22 @@ public sealed class PausingChatCompletion : IChatCompletionService
 
     public async IAsyncEnumerable<AiStreamEvent> StreamAsync(AiChatRequest request, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        yield return new AiMessageDelta("before-revocation");
-        firstDeltaObserved.TrySetResult(true);
-        if (pauseAfterFirstDelta) await release.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
-        yield return new AiMessageDelta("after-revocation");
-        yield return new AiMessageCompleted(new AiUsageMetadata("synthetic", "synthetic", null, null, null, 0m, 0m, 0, "synthetic", true));
+        using var registration = cancellationToken.Register(() => cancellationObserved.TrySetResult(true));
+        try
+        {
+            Interlocked.Increment(ref yieldedEventCount);
+            yield return new AiMessageDelta("before-revocation");
+            firstDeltaObserved.TrySetResult(true);
+            if (pauseAfterFirstDelta) await release.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            Interlocked.Increment(ref yieldedEventCount);
+            yield return new AiMessageDelta("after-revocation");
+            Interlocked.Increment(ref yieldedEventCount);
+            yield return new AiMessageCompleted(new AiUsageMetadata("synthetic", "synthetic", null, null, null, 0m, 0m, 0, "synthetic", true));
+        }
+        finally
+        {
+            enumerationDisposed.TrySetResult(true);
+        }
     }
 
     public Task<AiGenerationResult> CompleteAsync(AiChatRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
