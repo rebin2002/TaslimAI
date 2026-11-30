@@ -130,17 +130,21 @@ function RecentPresentationCard({ asset }: { asset: Asset }) {
   );
 }
 
+export function PresentationRevokedSessionAlert() {
+  const { t } = useLocale();
+  return <section className="account-card presentation-generation-state presentation-terminal-state" role="alert" aria-live="assertive">
+    <LockKeyhole size={28} />
+    <h2>{t("presentation.pollError")}</h2>
+    <p>{t("presentation.privateWorkspace")}</p>
+  </section>;
+}
+
 // Remount on any authenticated principal/workspace transition so old drafts,
 // file selections, previews and in-flight UI responses cannot appear in a new session.
 export function PresentationStudioView() {
   const { user, workspace, loading, sessionInvalidatedPathname } = useAuth();
-  const { t } = useLocale();
   if (!user?.id && sessionInvalidatedPathname === "/create/presentation") {
-    return <section className="account-card presentation-generation-state presentation-terminal-state" role="alert" aria-live="assertive">
-      <LockKeyhole size={28} />
-      <h2>{t("presentation.pollError")}</h2>
-      <p>{t("presentation.privateWorkspace")}</p>
-    </section>;
+    return <PresentationRevokedSessionAlert />;
   }
   if (loading || !user?.id || !workspace?.id) return null;
   return <IdentityScopedPresentationStudioView key={`${encodeURIComponent(user.id)}:${encodeURIComponent(workspace.id)}`} userId={user.id} />;

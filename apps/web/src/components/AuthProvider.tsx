@@ -382,7 +382,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
 
   const navigationRevalidationPending = pathname !== validatedPathname;
   const visibleSession = navigationRevalidationPending ? null : session;
-  const privateContentUnavailable = navigationRevalidationPending || privateViewRevalidationPending;
+  const privateContentUnavailable = loading || navigationRevalidationPending || privateViewRevalidationPending;
   const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, sessionInvalidatedPathname, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, sessionInvalidatedPathname, signIn, signOut, updateProfile, visibleSession]);
   // A shared cookie can change outside this tab. Remount private client state
   // whenever the resolved identity changes, including the signed-out boundary.

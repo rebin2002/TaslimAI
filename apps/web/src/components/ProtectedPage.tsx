@@ -46,11 +46,14 @@ export function shouldArmBootstrapWatchdog(loading: boolean, hasHydratedSession:
   return loading && !hasHydratedSession;
 }
 
-export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode }>) {
-  const { user, loading } = useAuth();
+export function ProtectedPage({ children, sessionInvalidatedContent }: Readonly<{ children: React.ReactNode; sessionInvalidatedContent?: React.ReactNode }>) {
+  const { user, loading, sessionInvalidatedPathname } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const hasHydratedSession = protectedPageHasHydratedSession(user);
+  const showSessionInvalidatedContent = !loading && !hasHydratedSession
+    && sessionInvalidatedPathname === pathname
+    && sessionInvalidatedContent !== undefined;
 
   // The announcement starts on English so the first client render matches the
   // server-rendered shell, then takes the visitor's own language once the
@@ -68,8 +71,8 @@ export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode
     // A settled absence *or a malformed payload* is a settled absence of a
     // session: both return the visitor to /login rather than holding the
     // protected shell open.
-    if (!loading && !hasHydratedSession) router.replace(protectedPageLoginPath(pathname, window.location.search));
-  }, [hasHydratedSession, loading, pathname, router]);
+    if (!loading && !hasHydratedSession && !showSessionInvalidatedContent) router.replace(protectedPageLoginPath(pathname, window.location.search));
+  }, [hasHydratedSession, loading, pathname, router, showSessionInvalidatedContent]);
 
   useEffect(() => {
     if (!shouldArmBootstrapWatchdog(loading, hasHydratedSession)) return;
@@ -98,6 +101,7 @@ export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode
   // reader on a stalled or expiring session hears silence followed by an
   // unannounced route change; the sibling AdminPage boundary names the
   // identical class the same way.
+  if (!hasHydratedSession && showSessionInvalidatedContent) return <>{sessionInvalidatedContent}</>;
   if (!hasHydratedSession) return <div className="loading-state" role="status" aria-live="polite" aria-busy="true" aria-label={protectedPageBootstrapStatusText(bootstrapLocale)} lang={localeTag(bootstrapLocale)} dir={protectedPageBootstrapStatusDirection(bootstrapLocale)}><span className="loading-spinner" aria-hidden="true" /></div>;
   return <>{children}</>;
 }

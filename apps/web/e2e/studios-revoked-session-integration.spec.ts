@@ -755,7 +755,7 @@ async function installAccountSwitchNetworkGuard(
 
     const account = activeAccount();
     if (account === "loggedOut") {
-      await route.continue();
+      await continueWithCapturedResponse(route, monitor);
       return;
     }
     const workspaceId = workspaceIds[account];

@@ -206,6 +206,23 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-a")).toBe("PRIVATE_account-a");
   });
 
+  it("keeps the initial private tree hidden until its first session probe resolves", async () => {
+    const initialSession = deferred<AuthResponse>();
+    harness.me.mockReset().mockReturnValue(initialSession.promise);
+    await mountTab("tab-initial");
+
+    expect(privateContentBoundary("tab-initial")?.hidden).toBe(true);
+    expect(tabText("tab-initial")).toBe("SIGNED_OUT");
+
+    await act(async () => {
+      initialSession.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+
+    expect(privateContentBoundary("tab-initial")?.hidden).toBe(false);
+    expect(tabText("tab-initial")).toBe("PRIVATE_account-a");
+  });
+
   it("hides private component state while focus revalidation is pending, then restores a still-valid session", async () => {
     const validSessionProbe = deferred<AuthResponse>();
     await mountTab("tab-a");
