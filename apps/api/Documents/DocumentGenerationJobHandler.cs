@@ -23,6 +23,13 @@ public sealed class DocumentGenerationJobHandler(
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
+        // A job can already be Queued when an operator pulls the Document Studio
+        // kill switch, and cooperative cancellation does not cover a job that has
+        // not been claimed yet. Re-checking the switch here, before any read or
+        // provider call, is what makes the switch actually stop provider spend.
+        if (!settings.Enabled)
+            throw DocumentStudioAvailability.Unavailable();
+
         DocumentGenerationInput input;
         try
         {
@@ -168,14 +175,12 @@ public sealed class DocumentGenerationJobHandler(
                 index == 0 ? new GeneratedAssetDescriptor(input.Title, generated.Draft.Summary, AssetTypes.Document, metadata) : null));
         }
         progress.Report(90);
-        var result = JsonSerializer.Serialize(new
-        {
-            documentType = AssetTypes.Document,
-            title = generated.Draft.Title,
-            language = input.Language,
-            summary = generated.Draft.Summary,
-            sections = generated.Draft.Sections,
-        });
+        var result = DocumentGenerationContractMapper.SerializeResult(
+            AssetTypes.Document,
+            generated.Draft.Title,
+            input.Language,
+            generated.Draft.Summary,
+            generated.Draft.Sections);
         progress.Report(100);
         return new GenerationHandlerResult(result, outputs, generated.Usage);
     }
