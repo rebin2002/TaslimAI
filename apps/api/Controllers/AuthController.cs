@@ -70,6 +70,7 @@ public sealed class AuthController(
     [AllowAnonymous]
     [ValidateAntiForgeryToken]
     [EnableRateLimiting(RateLimiting.PasswordRecovery)]
+    [ServiceFilter(typeof(PasswordRecoveryAdmissionFilter))]
     public async Task<IActionResult> ForgotPassword(ForgotPasswordRequest request, CancellationToken cancellationToken)
     {
         SetNoStoreHeaders();
@@ -83,8 +84,11 @@ public sealed class AuthController(
         if (!ModelState.IsValid)
             return ApiResults.Validation(this, "Please enter a valid email address.");
 
-        var requestTimer = Stopwatch.StartNew();
-        var user = await userManager.FindByEmailAsync(request.Email.Trim());
+        var requestTimer = PasswordRecoveryAdmissionFilter.GetRequestTimer(HttpContext) ?? Stopwatch.StartNew();
+        if (PasswordRecoveryAdmissionFilter.IsRateLimited(HttpContext))
+            return await PasswordResetRequestAcceptedAsync(requestTimer, cancellationToken);
+
+        var user = PasswordRecoveryAdmissionFilter.GetResolvedUser(HttpContext);
         if (user is null || !user.IsActive)
             return await PasswordResetRequestAcceptedAsync(requestTimer, cancellationToken);
 
@@ -121,6 +125,7 @@ public sealed class AuthController(
     [AllowAnonymous]
     [ValidateAntiForgeryToken]
     [EnableRateLimiting(RateLimiting.PasswordRecovery)]
+    [ServiceFilter(typeof(PasswordRecoveryAdmissionFilter))]
     public async Task<IActionResult> ResetPassword(ResetPasswordRequest request, CancellationToken cancellationToken)
     {
         SetNoStoreHeaders();
@@ -133,7 +138,10 @@ public sealed class AuthController(
         if (!ModelState.IsValid)
             return ApiResults.Validation(this, "Please provide the reset link and a new password.");
 
-        var user = await userManager.FindByEmailAsync(request.Email.Trim());
+        if (PasswordRecoveryAdmissionFilter.IsRateLimited(HttpContext))
+            return InvalidPasswordReset();
+
+        var user = PasswordRecoveryAdmissionFilter.GetResolvedUser(HttpContext);
         if (user is null || !user.IsActive)
             return InvalidPasswordReset();
 
