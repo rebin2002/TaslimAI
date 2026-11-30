@@ -290,46 +290,12 @@ public sealed class MovieProductionGenerationOrchestrator(
             SelectedProviderModelKey: providerModelKey,
             QuoteFingerprint: quoteFingerprint);
 
-        GenerationJob job;
-        try
-        {
-            job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
-            {
-                WorkspaceId = shot.Scene.MovieProject.WorkspaceId,
-                ProjectId = shot.Scene.MovieProject.ProjectId,
-                JobType = GenerationJobTypes.MovieClipGenerate,
-                Title = string.IsNullOrWhiteSpace(request.Title) ? shot.Scene.MovieProject.Title : request.Title.Trim(),
-                InputJson = JsonSerializer.Serialize(input),
-                EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
-                InternalCostEstimate = estimate.ToGenerationCostEstimate(),
-                InternalCostEstimateJson = estimate.ToJson(),
-                ConfirmationAccepted = request.ConfirmationAccepted,
-            }, cancellationToken: cancellationToken, idempotencyKey: normalizedKey);
-        }
-        catch
-        {
-            db.MovieClips.Remove(clip);
-            await db.SaveChangesAsync(CancellationToken.None);
-            throw;
-        }
-
-        // CreateAsync is idempotent at the GenerationJob row, but the clip and
-        // production version are created before that row. Two identical requests
-        // can therefore both create provisional clips and then receive the same
-        // canonical job. Do not attach the losing request's clip/version to that
-        // job; replay the winner after its relationship rows become visible.
-        if (normalizedKey is not null && !JobTargetsClip(job, clip.Id))
-        {
-            db.MovieClips.Remove(clip);
-            await db.SaveChangesAsync(CancellationToken.None);
-            return await FindExistingAfterConcurrentCreateAsync(userId, request, normalizedKey, durationSeconds, cancellationToken);
-        }
-
-        clip.GenerationJobId = job.Id;
-        clip.GenerationJob = job;
+        // Preallocate the canonical job ID so every durable link can be staged in
+        // the same transaction that creates the unpublished, not-yet-queued job.
+        var pendingJobId = Guid.NewGuid();
+        var shotUpdatedAtBeforeRender = shot.UpdatedAt;
         clip.Status = MovieClipStatuses.Queued;
-        clip.UpdatedAt = DateTime.UtcNow;
-
+        clip.UpdatedAt = now;
         var version = new MovieProductionVersion
         {
             Id = Guid.NewGuid(),
@@ -349,7 +315,7 @@ public sealed class MovieProductionGenerationOrchestrator(
                 processingPath = plan.ProcessingPath,
             }),
             SourceVersionId = source.Id,
-            GenerationJobId = job.Id,
+            GenerationJobId = pendingJobId,
             CreatedByUserId = userId,
             CreatedAt = now,
             UpdatedAt = now,
@@ -358,8 +324,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             ContinuitySnapshotHash = snapshot.SnapshotHash,
             ContinuitySnapshotReferenceJson = JsonSerializer.Serialize(new { snapshotId = snapshot.SnapshotId, snapshot.Version, snapshot.SnapshotHash }),
         };
-        db.MovieProductionVersions.Add(version);
-        db.MovieProductionStageTransitions.Add(new MovieProductionStageTransition
+        var transition = new MovieProductionStageTransition
         {
             Id = Guid.NewGuid(),
             MovieShotId = shot.Id,
@@ -368,19 +333,76 @@ public sealed class MovieProductionGenerationOrchestrator(
             ToStage = MovieProductionStages.ProductionRender,
             EventType = "created",
             SourceVersionId = source.Id,
-            GenerationJobId = job.Id,
+            GenerationJobId = pendingJobId,
             ActorUserId = userId,
             CreatedAt = now,
             MetadataJson = version.StageProvenanceJson,
-        });
+        };
+        db.MovieProductionVersions.Add(version);
+        db.MovieProductionStageTransitions.Add(transition);
         shot.UpdatedAt = now;
-        await PersistProductionVersionWithRetryAsync(db, version, cancellationToken);
 
-        // A worker may complete between CreateAsync and the relationship update. Re-read
+        GenerationJob job;
+        try
+        {
+            job = await jobs.CreatePendingMovieProductionAsync(userId, new CreateGenerationJobRequest
+            {
+                WorkspaceId = shot.Scene.MovieProject.WorkspaceId,
+                ProjectId = shot.Scene.MovieProject.ProjectId,
+                JobType = GenerationJobTypes.MovieClipGenerate,
+                Title = string.IsNullOrWhiteSpace(request.Title) ? shot.Scene.MovieProject.Title : request.Title.Trim(),
+                InputJson = JsonSerializer.Serialize(input),
+                EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
+                InternalCostEstimate = estimate.ToGenerationCostEstimate(),
+                InternalCostEstimateJson = estimate.ToJson(),
+                ConfirmationAccepted = request.ConfirmationAccepted,
+                InternalGenerationJobId = pendingJobId,
+            }, idempotencyKey: normalizedKey ?? Guid.NewGuid().ToString("N"), cancellationToken: cancellationToken);
+        }
+        catch
+        {
+            await RemoveUnpublishedApprovedRenderRowsAsync(
+                db, clip, version, transition, shot, shotUpdatedAtBeforeRender);
+            throw;
+        }
+
+        // A concurrent idempotency winner owns a different clip. The pending-job
+        // transaction rolled back this request's staged version and transition;
+        // discard those tracked candidates and replay only the canonical records.
+        if (normalizedKey is not null && !JobTargetsClip(job, clip.Id))
+        {
+            await RemoveUnpublishedApprovedRenderRowsAsync(
+                db, clip, version, transition, shot, shotUpdatedAtBeforeRender);
+            return await FindExistingAfterConcurrentCreateAsync(userId, request, normalizedKey, durationSeconds, cancellationToken);
+        }
+
+        clip.GenerationJob = job;
+        version.GenerationJob = job;
+        GenerationJob publishedJob;
+        try
+        {
+            publishedJob = await jobs.PublishPendingMovieProductionAsync(userId, job.Id, cancellationToken)
+                ?? throw new MovieProductionValidationException(
+                    "MOVIE_PRODUCTION_TARGET_INVALID",
+                    "The approved production job could not be published.");
+        }
+        catch
+        {
+            await jobs.AbortPendingMovieProductionAsync(userId, job.Id, CancellationToken.None);
+            throw;
+        }
+
+        // Publication updates the durable queue state directly in SQL. Do not leave
+        // a tracked Pending snapshot that could overwrite a fast worker claim.
+        db.Entry(job).State = EntityState.Detached;
+        job.Status = publishedJob.Status;
+        job.QueuedAt = publishedJob.QueuedAt;
+
+        // A worker may complete immediately after publication. Re-read
         // the canonical job state and reconcile the clip so a fast disabled/fake adapter
         // cannot leave a queued clip after a terminal job.
-        await ReconcileFastTerminalAsync(clip, job.Id, cancellationToken);
-        var state = MovieProductionOrchestrationStateMachine.From(job.Status);
+        await ReconcileFastTerminalAsync(clip, publishedJob.Id, cancellationToken);
+        var state = MovieProductionOrchestrationStateMachine.From(publishedJob.Status);
         return new(version, job, clip, state, plan.SourceResolution, plan.TargetResolution, plan.ProcessingPath, estimate);
     }
 
@@ -391,6 +413,22 @@ public sealed class MovieProductionGenerationOrchestrator(
 
     public Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, string idempotencyKey, CancellationToken cancellationToken = default) =>
         jobs.RetryAsync(userId, jobId, cancellationToken, idempotencyKey);
+
+    private static async Task RemoveUnpublishedApprovedRenderRowsAsync(
+        TaslimDbContext db,
+        MovieClip clip,
+        MovieProductionVersion version,
+        MovieProductionStageTransition transition,
+        MovieShot shot,
+        DateTime originalShotUpdatedAt)
+    {
+        db.Entry(version).State = EntityState.Detached;
+        db.Entry(transition).State = EntityState.Detached;
+        shot.UpdatedAt = originalShotUpdatedAt;
+        db.Entry(shot).Property(item => item.UpdatedAt).IsModified = false;
+        db.MovieClips.Remove(clip);
+        await db.SaveChangesAsync(CancellationToken.None);
+    }
 
     private async Task<MovieProductionOrchestrationResult?> FindExistingAsync(
         Guid userId,
@@ -452,9 +490,9 @@ public sealed class MovieProductionGenerationOrchestrator(
             catch (MovieProductionValidationException exception)
                 when (exception.Code == "IDEMPOTENCY_INCOMPLETE" && attempt + 1 < maxAttempts)
             {
-                // The winning request commits the job before its version/clip
-                // relationship update. Give that short, durable write window a
-                // bounded replay path instead of surfacing a false incomplete error.
+                // The winning request commits its pending job and production links
+                // atomically; allow a short visibility window for databases whose
+                // concurrent idempotency winner has not finished committing yet.
                 await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken);
             }
         }

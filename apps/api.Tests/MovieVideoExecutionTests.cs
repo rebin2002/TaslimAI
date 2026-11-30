@@ -12,6 +12,15 @@ namespace Taslim.Api.Tests;
 public sealed class MovieVideoExecutionTests
 {
     [Fact]
+    public void Profile_only_video_provider_fails_closed_for_duration_aware_admission()
+    {
+        IMovieVideoProvider provider = new LegacyProfileOnlyMovieVideoProvider();
+
+        Assert.True(provider.SupportsSceneClipCostIntent("1080p", "1080p", "Standard", "native", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("1080p", "1080p", "Standard", "native", 24, "16:9"));
+    }
+
+    [Fact]
     public async Task Polling_timeout_cancels_remote_operation_and_marks_local_execution_timed_out()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -524,6 +533,31 @@ public sealed class MovieVideoExecutionTests
                 null,
                 null,
                 null));
+
+        public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class LegacyProfileOnlyMovieVideoProvider : IMovieVideoProvider
+    {
+        public string Key => "legacy-profile-only-test";
+        public bool IsAvailable => true;
+        public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+
+        public bool SupportsSceneClipCostIntent(
+            string sourceResolution,
+            string targetResolution,
+            string qualityTier,
+            string processingPath,
+            string aspectRatio) => true;
+
+        public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoSubmission>(new InvalidOperationException("The profile-only test provider must not submit work."));
+
+        public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoProviderStatus>(new InvalidOperationException("The profile-only test provider must not poll."));
+
+        public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoProviderOutput>(new InvalidOperationException("The profile-only test provider must not retrieve output."));
 
         public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
     }

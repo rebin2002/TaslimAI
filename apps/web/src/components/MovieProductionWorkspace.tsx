@@ -37,6 +37,7 @@ import {
 } from "@/lib/movieProductionWorkspace";
 import { hasActiveMovieProductionExecution, nextMovieProductionPollDelay } from "@/lib/movieProductionPolling";
 import { productionIntentForTier, type MovieResolutionTier } from "@/lib/movieProductionResolution";
+import { bindMovieProductionRenderQuote, formatMovieProductionRenderQuote, readMovieProductionRenderQuote, type MovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 import { buildMovieRegenerationConfirmation, confirmMovieRegenerationIfAllowed, formatMovieRegenerationCost, isDefinitiveMovieRegenerationRefusal, movieRegenerationAttemptIsCurrent, newMovieRegenerationKeys, retireMovieRegenerationAttempt, type MovieRegenerationAttempt, type MovieRegenerationConfirmationState } from "@/lib/movieRegenerationConfirmation";
 
 const filters: Array<{ id: ProductionWorkspaceFilter; label: string }> = [
@@ -63,7 +64,7 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
     createKeyframe: (shotId, sourceVersionId, compositionJson) => api.createMovieProductionVersion(shotId, { stage: "ProductionKeyframe", sourceVersionId, compositionJson, label: "Source frame" }),
     reviewVersion: (versionId, input) => api.reviewMovieProductionVersion(versionId, input),
     createMotionPreview: (shotId, sourceVersionId) => api.createMovieMotionPreview(shotId, { sourceVersionId, label: "Motion check" }),
-    queueRender: (shotId, sourceVersionId, retry, intent) => { const renderIntent = intent ?? productionIntentForTier("Master"); return api.queueMovieProductionRender(shotId, { sourceVersionId, targetResolution: renderIntent.targetResolution, qualityTier: renderIntent.qualityTier, label: retry ? "Master retry" : "Master pass" }); },
+    queueRender: (shotId, sourceVersionId, retry, intent, quote) => { const renderIntent = intent ?? productionIntentForTier("Master"); return api.queueMovieProductionRender(shotId, bindMovieProductionRenderQuote({ sourceVersionId, targetResolution: renderIntent.targetResolution, qualityTier: renderIntent.qualityTier, label: retry ? "Master retry" : "Master pass" }, quote)); },
     createTake: (versionId) => api.createMovieTakeFromProduction(versionId, { label: "Master take" }),
     approveTake: (takeId) => api.approveMovieTake(takeId, { decision: "Approved", comment: "Take approved in Production." }),
     selectTake: (takeId) => api.selectMovieTake(takeId),
@@ -72,7 +73,7 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
   };
 }
 
-type PendingProductionConfirmation = { key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; attempt?: MovieRegenerationAttempt };
+type PendingProductionConfirmation = { key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; renderQuote?: MovieProductionRenderQuote; attempt?: MovieRegenerationAttempt };
 
 function isExpensiveProductionAction(key: string) {
   return /:(keyframe|motion|render|retry|master|regenerate)(?:$|-)/.test(key);
@@ -184,14 +185,14 @@ export function MovieProductionWorkspace({ project, completionPercent, onRefresh
     }
   }
 
-  async function runAction(key: string, work: () => Promise<unknown>) {
+  async function runAction(key: string, work: () => Promise<unknown>, renderQuote?: MovieProductionRenderQuote) {
     if (isExpensiveProductionAction(key)) {
       if (key.includes(":regenerate")) {
         await prepareRegeneration(key, work);
         return;
       }
       const copy = confirmationCopy(key, t);
-      setConfirmation({ key, confirm: work, ...copy });
+      setConfirmation({ key, confirm: work, ...copy, ...(renderQuote ? { renderQuote } : {}) });
       return;
     }
     await executeAction(key, work);
@@ -265,7 +266,7 @@ export function MovieProductionWorkspace({ project, completionPercent, onRefresh
     <ProductionStageRail currentStage={model.currentStage} counts={model.counts} />
 
     <MovieBudgetReadinessPanel project={project} workspace={model} cost={cost} selectedTier={selectedTier} onTierChange={setSelectedTier} />
-    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {t("movieBody.production.nothingCharged")}</p>{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm); }}>{t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
+    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {t("movieBody.production.nothingCharged")}</p>{confirmation.renderQuote && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieProductionRenderQuote(confirmation.renderQuote, locale)}</strong><small>{t("movieBody.production.costEstimate")}</small></div>}{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm); }}>{t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
 
     <div className="movie-production-summary-grid" aria-label="Production summary">
       <SummaryMetric label="Shot plan" value={`${model.counts.shotPlanReady}/${model.counts.shots}`} detail="approved intent" />
@@ -293,9 +294,10 @@ function ProductionStageRail({ currentStage, counts }: { currentStage: Productio
   return <nav className="movie-production-stage-rail" aria-label="Production stages">{stageRail.map((stage, index) => { const complete = index < activeIndex || (stage.id === "timeline" && counts.readyForTimeline > 0 && counts.readyForTimeline === counts.shots); const active = index === activeIndex; return <div className={`movie-production-stage-step ${complete ? "is-complete" : ""} ${active ? "is-active" : ""}`} key={stage.id} aria-current={active ? "step" : undefined}><span className="movie-production-stage-index">{complete ? <Check size={13} /> : String(index + 1).padStart(2, "0")}</span><div><strong>{stage.label}</strong><small>{stage.detail}</small></div>{index < stageRail.length - 1 && <ChevronRight size={13} className="movie-production-stage-arrow" aria-hidden="true" />}</div>; })}</nav>;
 }
 
-function ProductionShotCard({ item, busyKey, selectedTier, adapter, onAction, onRegenerate }: { item: ProductionWorkspaceShot; busyKey: string; selectedTier: MovieResolutionTier; adapter: MovieProductionWorkspaceAdapter; onAction: (key: string, work: () => Promise<unknown>) => Promise<void>; onRegenerate: () => Promise<MovieSelectiveRegenerationResponse> }) {
+function ProductionShotCard({ item, busyKey, selectedTier, adapter, onAction, onRegenerate }: { item: ProductionWorkspaceShot; busyKey: string; selectedTier: MovieResolutionTier; adapter: MovieProductionWorkspaceAdapter; onAction: (key: string, work: () => Promise<unknown>, quote?: MovieProductionRenderQuote) => Promise<void>; onRegenerate: () => Promise<MovieSelectiveRegenerationResponse> }) {
   const { shot } = item;
   const sourceStoryboard = item.storyboard;
+  const [preparingQuote, setPreparingQuote] = useState(false);
   const isBusy = (action: string) => busyKey === `${shot.id}:${action}`;
   const renderFailed = item.render?.execution?.status === "Failed";
   const renderCancelled = item.render?.execution?.status === "Cancelled";
@@ -303,6 +305,26 @@ function ProductionShotCard({ item, busyKey, selectedTier, adapter, onAction, on
   const canCreateTake = Boolean(item.render && renderReady && !item.takes.some((take) => take.generationJobId === item.render?.generationJobId));
   const approvedTake = item.takes.find((take) => take.status === "Approved" || take.status === "Selected") ?? null;
   const masterAllowed = Boolean(item.selectedTake && (approvedTake || item.finalTake));
+  async function prepareRender() {
+    const motion = item.motion;
+    if (!motion || preparingQuote) return;
+    const intent = productionIntentForTier(selectedTier);
+    const retry = Boolean(item.render && (renderFailed || renderCancelled));
+    setPreparingQuote(true);
+    try {
+      const preflight = await api.getMovieProductionPreflight(shot.id, {
+        sourceVersionId: motion.id,
+        targetResolution: intent.targetResolution,
+        qualityTier: intent.qualityTier,
+      });
+      const quote = readMovieProductionRenderQuote(preflight);
+      await onAction(`${shot.id}:render`, () => adapter.queueRender(shot.id, motion.id, retry, intent, quote), quote);
+    } catch (cause) {
+      await onAction(`${shot.id}:quote`, () => Promise.reject(cause));
+    } finally {
+      setPreparingQuote(false);
+    }
+  }
   return <article className={`movie-production-shot-card is-${item.readiness}`} aria-labelledby={`production-shot-${shot.id}`}>
     <header className="movie-production-shot-card-header"><div className="movie-production-shot-title"><span className="movie-production-shot-kicker">Scene {String(item.sceneSequence).padStart(2, "0")} · {item.sceneTitle}</span><h4 id={`production-shot-${shot.id}`}>Shot {String(shot.sequence).padStart(2, "0")}</h4><p>{shot.description}</p></div><ReadinessBadge readiness={item.readiness} label={item.readinessLabel} /></header>
     <div className="movie-production-shot-context"><div><span>Approved shot plan</span><strong>{shot.planState === "Draft" ? "Draft" : "Ready"}</strong><small>{shot.durationSeconds ? `${shot.durationSeconds}s` : "Duration not set"}{shot.cameraAndFraming ? ` · ${shot.cameraAndFraming}` : ""}</small></div><div><span>Next step</span><strong>{item.nextAction}</strong><small>{shot.readiness.summary}</small></div>{item.selectedTake && <div className="is-selected-context"><span>Selected take</span><strong>{item.selectedTake.label}</strong><small>{item.finalTake ? "Final take recorded" : "Ready for finish review"}</small></div>}</div>
@@ -317,7 +339,7 @@ function ProductionShotCard({ item, busyKey, selectedTier, adapter, onAction, on
       {item.pendingKeyframe && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-keyframe`, () => adapter.reviewVersion(item.pendingKeyframe!.id, { approve: true, reason: "Source frame approved in Production." }))}>{isBusy("approve-keyframe") ? "Saving…" : "Approve source frame"}</button>}
       {item.keyframe && !item.motion && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:motion`, () => adapter.createMotionPreview(shot.id, item.keyframe!.id))}><Play size={14} /> Create motion check</button>}
       {item.motion?.status === "PendingApproval" && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-motion`, () => adapter.reviewVersion(item.motion!.id, { approve: true, reason: "Motion check approved in Production." }))}>{isBusy("approve-motion") ? "Saving…" : "Approve motion check"}</button>}
-      {item.motion?.status === "Approved" && (!item.render || renderFailed || renderCancelled) && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:render`, () => adapter.queueRender(shot.id, item.motion!.id, Boolean(item.render && (renderFailed || renderCancelled)), productionIntentForTier(selectedTier)))}><WandSparkles size={14} /> {renderFailed || renderCancelled ? "Retry master pass" : "Create master pass"}</button>}
+      {item.motion?.status === "Approved" && (!item.render || renderFailed || renderCancelled) && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey) || preparingQuote} onClick={() => void prepareRender()}><WandSparkles size={14} /> {preparingQuote ? "Checking quote…" : renderFailed || renderCancelled ? "Retry master pass" : "Create master pass"}</button>}
       {canCreateTake && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:take`, () => adapter.createTake(item.render!.id))}><CheckCircle2 size={14} /> Save as take</button>}
       {selectedTier === "Master" && item.selectedTake && <button type="button" className="movie-workspace-button is-finish" disabled={Boolean(busyKey) || !masterAllowed} onClick={() => void onAction(`${shot.id}:master`, () => adapter.requestMaster(item.selectedTake!.id))}><Flag size={14} /> Record master hand-off</button>}
       {renderFailed && <><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:regenerate`, onRegenerate)}><RefreshCw size={14} /> Regenerate failed pass</button><span className="movie-production-inline-recovery"><AlertTriangle size={13} /> Review the pass note before retrying.</span></>}

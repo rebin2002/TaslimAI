@@ -1302,7 +1302,7 @@ public sealed class GenerationJobService(
             userId,
             request,
             cancellationToken,
-            allowedLinkedGenerationJobId: existing?.Id);
+            allowedLinkedGenerationJobId: request.InternalGenerationJobId ?? existing?.Id);
         if (existing is not null)
         {
             var existingMarker = GenerationJobPublicationContract.ReadMarker(existing.InputJson);
@@ -1328,7 +1328,9 @@ public sealed class GenerationJobService(
         var now = DateTime.UtcNow;
         var job = new GenerationJob
         {
-            Id = Guid.NewGuid(),
+            Id = request.InternalGenerationJobId is { } preallocatedId && preallocatedId != Guid.Empty
+                ? preallocatedId
+                : Guid.NewGuid(),
             WorkspaceId = request.WorkspaceId,
             ProjectId = request.ProjectId,
             CreatedByUserId = userId,
@@ -1350,7 +1352,33 @@ public sealed class GenerationJobService(
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         try
         {
-            await db.SaveChangesAsync(cancellationToken);
+            var targetClip = await db.MovieClips.FirstOrDefaultAsync(
+                item => item.Id == input.MovieClipId,
+                cancellationToken);
+            if (targetClip is null
+                || (targetClip.GenerationJobId is not null && targetClip.GenerationJobId != job.Id))
+                throw new GenerationJobValidationException(
+                    "MOVIE_PRODUCTION_TARGET_INVALID",
+                    "The approved movie production clip is no longer available.");
+            targetClip.GenerationJobId = job.Id;
+
+            // Approved production rows staged by the orchestrator commit together
+            // with this unpublished job, before reservation or worker publication.
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException exception)
+                when (MovieProductionGenerationOrchestrator.IsVersionNumberUniqueViolation(exception))
+            {
+                var candidateVersion = db.ChangeTracker.Entries<MovieProductionVersion>()
+                    .FirstOrDefault(entry => entry.Entity.GenerationJobId == job.Id)?.Entity;
+                if (candidateVersion is null) throw;
+                candidateVersion.VersionNumber = (await db.MovieProductionVersions.AsNoTracking()
+                    .Where(item => item.MovieShotId == candidateVersion.MovieShotId)
+                    .MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
+                await db.SaveChangesAsync(cancellationToken);
+            }
             await usage.BeginAsync(job, request.EstimatedProviderCostUsd, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return job;

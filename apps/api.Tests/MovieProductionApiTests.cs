@@ -437,8 +437,25 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         }
         fakeProvider.SceneClipCostIntentSupported = true;
 
+        using (var pricingScope = renderFactory.Services.CreateScope())
+        {
+            var pricingDb = pricingScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+                pricingDb, "fake-movie", "fake-model", 0.01m, 0.02m, 0.01m, 0.02m);
+        }
+        var renderPreflight = await client.GetFromJsonAsync<JsonElement>(
+            $"/api/movie-studio/shots/{shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard");
+        var renderQuoteFingerprint = renderPreflight.GetProperty("quoteFingerprint").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(renderQuoteFingerprint), renderPreflight.GetRawText());
+
         var render = await SendWithCsrf<MovieProductionRenderResponse>(client, HttpMethod.Post,
-            $"/api/movie-studio/shots/{shot.Id}/production/render", new { sourceVersionId = approvedMotion.Id, label = "Explicit render" });
+            $"/api/movie-studio/shots/{shot.Id}/production/render", new
+            {
+                sourceVersionId = approvedMotion.Id,
+                label = "Explicit render",
+                confirmationAccepted = true,
+                expectedQuoteFingerprint = renderQuoteFingerprint,
+            });
         Assert.Equal(render.Job.Id, render.Version.GenerationJobId);
         Assert.NotEqual(Guid.Empty, render.ClipId);
         var production = await client.GetFromJsonAsync<MovieShotProductionDto>($"/api/movie-studio/shots/{shot.Id}/production");

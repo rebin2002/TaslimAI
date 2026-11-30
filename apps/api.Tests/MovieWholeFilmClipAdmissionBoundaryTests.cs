@@ -197,6 +197,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.NotEmpty(body);
+        using var preflight = System.Text.Json.JsonDocument.Parse(body);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, preflight.RootElement.GetProperty("quoteFingerprint").ValueKind);
         Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == fixture.Owner.PersonalWorkspace.Id));
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());

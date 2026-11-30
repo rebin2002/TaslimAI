@@ -242,7 +242,10 @@ public sealed class MovieProductionPreflightService(
             selectedProviderKey: provider.Key,
             selectedModelKey: providerModelKey,
             cancellationToken: cancellationToken);
-        var quoteFingerprint = estimate.MaximumAmountUsd is { } maximumAmountUsd && !string.IsNullOrWhiteSpace(providerModelKey)
+        var quoteFingerprint = providerAdmission.Satisfied
+            && clipDurationCheck.Satisfied
+            && estimate.MaximumAmountUsd is { } maximumAmountUsd
+            && !string.IsNullOrWhiteSpace(providerModelKey)
             ? MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, costRequest, maximumAmountUsd)
             : null;
         var guardrail = await costGuardrails.EvaluateAsync(

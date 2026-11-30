@@ -813,9 +813,7 @@ public interface IMovieVideoProvider
         string qualityTier,
         string processingPath,
         int durationSeconds,
-        string aspectRatio) =>
-        durationSeconds > 0
-        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
+        string aspectRatio) => false;
     Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken);
     Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken);
     Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken);

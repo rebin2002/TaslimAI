@@ -6,6 +6,7 @@ import type {
   MovieTake,
 } from "@/lib/api";
 import type { MovieRenderIntent } from "@/lib/movieProductionResolution";
+import type { MovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 
 export type ProductionWorkspaceFilter = "all" | "needs-review" | "ready" | "blocked";
 export type ProductionReadiness = "blocked" | "needs-review" | "in-progress" | "ready";
@@ -244,7 +245,7 @@ export type MovieProductionWorkspaceAdapter = {
   createKeyframe: (shotId: string, sourceVersionId: string, compositionJson: string) => Promise<unknown>;
   reviewVersion: (versionId: string, input: MovieProductionReviewInput) => Promise<unknown>;
   createMotionPreview: (shotId: string, sourceVersionId: string) => Promise<unknown>;
-  queueRender: (shotId: string, sourceVersionId: string, retry: boolean, intent?: MovieRenderIntent) => Promise<unknown>;
+  queueRender: (shotId: string, sourceVersionId: string, retry: boolean, intent: MovieRenderIntent | undefined, quote: MovieProductionRenderQuote) => Promise<unknown>;
   createTake: (versionId: string) => Promise<unknown>;
   approveTake: (takeId: string) => Promise<unknown>;
   selectTake: (takeId: string) => Promise<unknown>;

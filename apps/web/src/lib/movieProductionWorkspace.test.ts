@@ -157,7 +157,11 @@ describe("movie production workspace model", () => {
   it("uses a deterministic internal fake adapter without contacting a service", async () => {
     const adapter = createFakeMovieProductionWorkspaceAdapter();
     await adapter.reviewVersion("version-1", { approve: true, reason: "Looks good." });
-    await adapter.queueRender("shot-1", "motion-1", true);
+    await adapter.queueRender("shot-1", "motion-1", true, undefined, {
+      quoteFingerprint: "test-fingerprint",
+      estimatedProviderCostUsd: 0.1,
+      currency: "USD",
+    });
     await adapter.requestMaster("take-1");
     expect(adapter.calls).toEqual(["review:version-1", "retry:shot-1", "master:take-1"]);
   });
