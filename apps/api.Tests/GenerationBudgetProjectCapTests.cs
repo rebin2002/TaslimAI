@@ -208,6 +208,39 @@ public sealed class GenerationBudgetProjectCapTests
             shareWorkspace: false, shareUser: true, expectWait: true, rejectionCode: "USER_COST_CAP_EXCEEDED");
 
     [DisposablePostgresFact]
+    public Task Postgres_concurrent_workspace_requests_and_reported_overrun_share_one_limit() =>
+        CheckSharedOverrunAsync(new() { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 1m },
+            shareWorkspace: true, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED");
+
+    [DisposablePostgresFact]
+    public Task Postgres_concurrent_user_requests_and_reported_overrun_share_one_limit_across_workspaces() =>
+        CheckSharedOverrunAsync(new() { Enabled = true, UserEstimatedCostCeilingUsd = 1m },
+            shareWorkspace: false, "USER_COST_CAP_EXCEEDED");
+
+    private static Task CheckSharedOverrunAsync(GenerationBudgetOptions settings, bool shareWorkspace, string rejectionCode) =>
+        WithPostgresContextsAsync(async (firstDb, secondDb, observer, token) =>
+        {
+            var (first, second) = await SeedDifferentProjectsAsync(firstDb, shareWorkspace, shareUser: !shareWorkspace, token);
+            var budget = CreateService(firstDb, settings);
+            var otherBudget = CreateService(secondDb, settings);
+            var now = DateTime.UtcNow;
+            await using var transaction = await firstDb.Database.BeginTransactionAsync(token);
+            var attempt = await budget.BeginAttemptAsync(first, "synthetic", null, Estimate(0.60m, now), token);
+            var concurrent = otherBudget.BeginAttemptAsync(second, "synthetic", null, Estimate(0.60m, now), token);
+            await WaitForBudgetLockAsync(observer, firstDb, secondDb, concurrent, token);
+            await transaction.CommitAsync(token);
+            Assert.Equal(rejectionCode, (await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => concurrent)).Code);
+            Assert.Equal(1, await secondDb.GenerationProviderAttempts.CountAsync(token));
+
+            await budget.CompleteAttemptAsync(attempt, 0.80m, true, GenerationProviderAttemptStatus.Succeeded, cancellationToken: token);
+            var over = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                otherBudget.BeginAttemptAsync(second, "synthetic", null, Estimate(0.30m, now), token));
+            Assert.Equal(rejectionCode, over.Code);
+            await otherBudget.BeginAttemptAsync(second, "synthetic", null, Estimate(0.20m, now), token);
+            Assert.Equal(2, await secondDb.GenerationProviderAttempts.CountAsync(token));
+        });
+
+    [DisposablePostgresFact]
     public Task Postgres_rolled_back_reservation_releases_shared_caps() =>
         CheckSharedAdmissionsAsync(new() { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m, UserEstimatedCostCeilingUsd = 0.50m },
             shareWorkspace: true, shareUser: true, expectWait: true, rollBack: true);

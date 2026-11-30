@@ -16,15 +16,17 @@ public sealed class GenerationProjectExposureWorkerTests
 {
     private const decimal ActualCost = 0.80m;
 
-    [Fact]
-    public Task Returned_document_cost_blocks_project_admission_before_publication_and_survives_cancellation() =>
-        CheckPublicationInterleavingAsync(replaceClaim: false);
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Returned_document_cost_blocks_admission_before_publication_and_survives_cancellation(bool sharedOnly) =>
+        CheckPublicationInterleavingAsync(replaceClaim: false, sharedOnly: sharedOnly);
 
     [Fact]
     public Task Losing_the_claim_after_a_provider_receipt_preserves_the_old_attempt_and_replacement_job() =>
         CheckPublicationInterleavingAsync(replaceClaim: true);
 
-    private static async Task CheckPublicationInterleavingAsync(bool replaceClaim)
+    private static async Task CheckPublicationInterleavingAsync(bool replaceClaim, bool sharedOnly = false)
     {
         var publisher = new DelayedPublicationAssetPublisher();
         using var app = new GenerationJobsApiFactory();
@@ -37,7 +39,8 @@ public sealed class GenerationProjectExposureWorkerTests
             services.PostConfigure<GenerationBudgetOptions>(options =>
             {
                 options.Enabled = true;
-                options.ProjectEstimatedCostCeilingUsd = 1m;
+                if (sharedOnly) options.UserEstimatedCostCeilingUsd = 1m;
+                else options.ProjectEstimatedCostCeilingUsd = 1m;
             });
         }));
 
@@ -74,7 +77,7 @@ public sealed class GenerationProjectExposureWorkerTests
             var estimate = new GenerationCostEstimate(true, 0.30m, UsageCurrencies.Usd, "fixture", now, "fixture", []);
             var budget = concurrent.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
             var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(next, "fixture", "document", estimate));
-            Assert.Equal("PROJECT_COST_CAP_EXCEEDED", rejection.Code);
+            Assert.Equal(sharedOnly ? "USER_COST_CAP_EXCEEDED" : "PROJECT_COST_CAP_EXCEEDED", rejection.Code);
             Assert.False(await observer.GenerationProviderAttempts.AnyAsync(row => row.GenerationJobId == next.Id));
 
             if (replaceClaim)

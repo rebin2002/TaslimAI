@@ -80,7 +80,7 @@ public static class GenerationBudgetGuardrail
 
 public interface IGenerationBudgetService
 {
-    bool UsesProjectCap(GenerationJob job);
+    bool TracksProviderReceipts(GenerationJob job);
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
     Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default);
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
@@ -95,7 +95,9 @@ public sealed class GenerationBudgetService(
     private bool HasUserCeiling => settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue;
     private bool HasSharedCeiling => settings.WorkspaceInternalSafetyCeilingUsd.HasValue || HasUserCeiling;
 
-    public bool UsesProjectCap(GenerationJob job) => settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue;
+    private bool UsesProjectCap(GenerationJob job) => settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue;
+
+    public bool TracksProviderReceipts(GenerationJob job) => UsesProjectCap(job) || (settings.Enabled && HasSharedCeiling);
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
@@ -110,8 +112,10 @@ public sealed class GenerationBudgetService(
         var snapshot = new GenerationBudgetSnapshot(
             priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),
             priorAttempts.Where(item => item.EstimatedProviderCostKnown).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
-            await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken),
-            await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken),
+            settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue
+                ? await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken) : 0m,
+            settings.Enabled && HasUserCeiling
+                ? await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken) : 0m,
             projectCost);
         var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
         if (!decision.Allowed)
@@ -149,7 +153,7 @@ public sealed class GenerationBudgetService(
 
     public async Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default)
     {
-        if (!UsesProjectCap(job) || reportedUsd < 0m)
+        if (!TracksProviderReceipts(job) || reportedUsd < 0m)
             return;
 
         await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
@@ -173,14 +177,14 @@ public sealed class GenerationBudgetService(
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
     {
         IDbContextTransaction? transaction = null;
-        var cappedProject = false;
+        var tracksReceipts = false;
         if (settings.Enabled && (settings.ProjectEstimatedCostCeilingUsd.HasValue || HasSharedCeiling))
         {
             var scope = await db.GenerationJobs.AsNoTracking().Where(job => job.Id == attempt.GenerationJobId)
                 .Select(job => new { job.ProjectId, job.WorkspaceId, job.CreatedByUserId }).SingleOrDefaultAsync(cancellationToken);
             if (scope is not null)
             {
-                cappedProject = settings.ProjectEstimatedCostCeilingUsd.HasValue && scope.ProjectId.HasValue;
+                tracksReceipts = HasSharedCeiling || (settings.ProjectEstimatedCostCeilingUsd.HasValue && scope.ProjectId.HasValue);
                 transaction = await BeginAdmissionTransactionAsync(scope.ProjectId, scope.WorkspaceId, scope.CreatedByUserId, cancellationToken);
             }
         }
@@ -204,10 +208,10 @@ public sealed class GenerationBudgetService(
                 .ExecuteUpdateAsync(update => update
                     .SetProperty(row => row.Status, status)
                     .SetProperty(row => row.ActualProviderCostUsd, row => !known || (row.ActualProviderCostKnown && row.ActualProviderCostUsd.HasValue
-                        && (!cappedProject || (row.ActualProviderCostUsd >= 0m && row.Currency == UsageCurrencies.Usd)))
+                        && (!tracksReceipts || (row.ActualProviderCostUsd >= 0m && row.Currency == UsageCurrencies.Usd)))
                         ? row.ActualProviderCostUsd : actualProviderCostUsd)
                     .SetProperty(row => row.ActualProviderCostKnown, row => row.ActualProviderCostKnown || known)
-                    .SetProperty(row => row.Currency, row => cappedProject && known ? UsageCurrencies.Usd : row.Currency)
+                    .SetProperty(row => row.Currency, row => tracksReceipts && known ? UsageCurrencies.Usd : row.Currency)
                     .SetProperty(row => row.FailureCode, failureCode)
                     .SetProperty(row => row.ResultClassification, classification)
                     .SetProperty(row => row.RateLimited, rateLimited)
@@ -264,12 +268,21 @@ public sealed class GenerationBudgetService(
 
     private Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
     {
-        // Keep the established workspace/user reservation basis, including cancelled Presentation spend.
-        var estimates = attempts.Where(attempt => attempt.EstimatedProviderCostKnown
-                && !(attempt.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
-                    && attempt.GenerationJob.Status == GenerationJobStatus.Cancelled && attempt.Status == GenerationProviderAttemptStatus.Cancelled))
-            .Select(attempt => attempt.EstimatedProviderCostUsd ?? 0m);
-        return SumAmountsAsync(estimates.Concat(CancelledPresentationSpend.ReportedUsd(attempts)), cancellationToken);
+        // A shared ceiling reserves at least the estimate and includes any verified overrun.
+        // Cancelled Presentations use their lease-owned receipt exactly once.
+        var exposure = attempts.Where(item => !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                && item.GenerationJob.Status == GenerationJobStatus.Cancelled && item.Status == GenerationProviderAttemptStatus.Cancelled))
+            .Select(item => new
+            {
+                Reservation = item.EstimatedProviderCostKnown && item.EstimatedProviderCostUsd > 0m
+                    ? item.EstimatedProviderCostUsd!.Value : 0m,
+                Receipt = item.Status != GenerationProviderAttemptStatus.Rejected
+                    && !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate && item.Status == GenerationProviderAttemptStatus.Cancelled)
+                    && item.ActualProviderCostKnown && item.Currency == UsageCurrencies.Usd && item.ActualProviderCostUsd >= 0m
+                    ? item.ActualProviderCostUsd!.Value : 0m,
+            })
+            .Select(item => item.Receipt > item.Reservation ? item.Receipt : item.Reservation);
+        return SumAmountsAsync(exposure.Concat(CancelledPresentationSpend.ReportedUsd(attempts)), cancellationToken);
     }
 
     private Task<decimal> ProjectCostAsync(
