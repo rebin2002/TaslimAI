@@ -4,8 +4,10 @@
 // account reports all change actions unavailable, re-checked at browser zoom
 // levels and in English LTR / Arabic RTL. It never touches onboarding, never
 // enables charging, never asserts prices or credit values beyond their literal
-// round-trip, and calls no real API: every /api/ request is fulfilled locally.
-import { test, expect, type Locator, type Page } from "@playwright/test";
+// round-trip. A disposable E2E session passes the server gate; billing API calls
+// are fulfilled locally, so no production billing or charging endpoint is used.
+import { type Locator, type Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 const DISABLED_REASON = "Customer charging is disabled on this account.";
 
@@ -141,7 +143,7 @@ function intersects(a: { left: number; top: number; right: number; bottom: numbe
 }
 
 test.describe("Billing plan-change disabled-action semantics (#700 B)", () => {
-  test("keeps every change-plan control disabled and explains why, in LTR and RTL at browser zoom", async ({ page }) => {
+  test("keeps every change-plan control disabled and explains why, in LTR and RTL at browser zoom", async ({ authenticatedPage: page }) => {
     for (const locale of ["en", "ar"] as const) {
       for (const zoom of ["1", "1.25", "1.5"]) {
         await openBillingAccount(page, ALL_DISABLED, { locale, zoom });
@@ -161,7 +163,7 @@ test.describe("Billing plan-change disabled-action semantics (#700 B)", () => {
     }
   });
 
-  test("disabled controls stay inert across zoom and RTL: no API mutation traffic, no navigation", async ({ page }) => {
+  test("disabled controls stay inert across zoom and RTL: no API mutation traffic, no navigation", async ({ authenticatedPage: page }) => {
     for (const locale of ["en", "ar"] as const) {
       for (const zoom of ["1", "1.5"]) {
         const h = await openBillingAccount(page, ALL_DISABLED, { locale, zoom });
@@ -183,7 +185,7 @@ test.describe("Billing plan-change disabled-action semantics (#700 B)", () => {
     }
   });
 
-  test("disabled upgrade and downgrade actions remain separate, reachable elements in RTL and LTR at zoom", async ({ page }) => {
+  test("disabled upgrade and downgrade actions remain separate, reachable elements in RTL and LTR at zoom", async ({ authenticatedPage: page }) => {
     const viewports = [
       { width: 1440, height: 900, label: "desktop" },
       { width: 390, height: 844, label: "narrow" },
@@ -210,7 +212,7 @@ test.describe("Billing plan-change disabled-action semantics (#700 B)", () => {
     }
   });
 
-  test("enablement is flag-driven only: the same fixture with available actions flips controls to enabled", async ({ page }) => {
+  test("enablement is flag-driven only: the same fixture with available actions flips controls to enabled", async ({ authenticatedPage: page }) => {
     const h = await openBillingAccount(page, ALL_ENABLED, { locale: "ar", zoom: "1.25" });
     await expectEachState(page.locator(".billing-plan-option button"), true);
     await expectEachState(page.locator(".billing-grid button"), true);
