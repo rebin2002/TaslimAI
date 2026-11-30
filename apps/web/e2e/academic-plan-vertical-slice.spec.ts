@@ -333,6 +333,9 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
     await button("Load saved plan").click();
   }
 
+  // Saving the brief also runs Plan. Wait for that checkpoint so this listener
+  // captures discovery after approval and its actual source records.
+  await expect(button("Approve plan and search")).toBeVisible();
   const discovery = post("/run");
   await button("Approve plan and search").click();
   const discovered = await discovery;
