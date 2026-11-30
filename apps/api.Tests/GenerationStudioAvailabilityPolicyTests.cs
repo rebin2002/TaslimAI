@@ -49,7 +49,11 @@ public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool work
     }
 }
 
-public sealed class DisabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(false, false) { }
+public sealed class DisabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(false, false)
+{
+    // Document is an enabled positive control alongside the four disabled studios.
+    protected override bool DocumentEnabled => true;
+}
 public sealed class EnabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, false) { }
 public sealed class DisabledGenerationStudioWorkerFactory() : ConfiguredGenerationStudioApiFactory(false, true) { }
 public sealed class EnabledGenerationStudioWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, true) { }
