@@ -53,6 +53,11 @@ internal static class Program
         using var readiness = JsonDocument.Parse(await client.GetStringAsync("/health/ready"));
         Assert(readiness.RootElement.GetProperty("memoryLimitBytes").GetInt64() == 512L * 1024 * 1024, "Worker did not observe its 512 MiB container limit.");
 
+        Assert(readiness.RootElement.GetProperty("timeoutMilliseconds").GetInt32() == 10_000 &&
+            readiness.RootElement.GetProperty("maximumConcurrency").GetInt32() == 1 &&
+            !readiness.RootElement.GetProperty("timeoutAndConcurrencyAreUncalibratedCandidates").GetBoolean(),
+            "Worker defaults must match the staged single-parser profile.");
+
         foreach (var length in new long[] { 1_394_606, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024 })
         {
             var path = Path.Combine(fixtureRoot, $"http-{length}.pdf");

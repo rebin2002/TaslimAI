@@ -14,6 +14,14 @@ namespace Taslim.Api.Tests;
 public sealed class PdfExtractionWorkerClientTests
 {
     [Fact]
+    public void Worker_is_opt_in_with_the_staged_client_budget()
+    {
+        var settings = new PdfExtractionWorkerOptions();
+        Assert.False(settings.Enabled);
+        Assert.Equal(20_000, settings.TimeoutMilliseconds);
+    }
+
+    [Fact]
     public async Task Configured_worker_receives_bounded_benign_pdf_larger_than_256_kib_and_preserves_contract()
     {
         var pdf = CreateSyntheticPdf(1_394_606);
@@ -280,7 +288,7 @@ public sealed class PdfExtractionWorkerClientTests
         RecordingWorkerHandler? handler,
         long maxFileBytes = FileSettings.MaxUserUploadFileSizeBytes,
         int maxExtractedCharacters = 80_000,
-        int timeoutMilliseconds = PdfExtractionWorkerOptions.DefaultTimeoutMillisecondsCandidate,
+        int timeoutMilliseconds = PdfExtractionWorkerOptions.DefaultTimeoutMilliseconds,
         string? baseAddress = "http://pdf-worker.test")
     {
         var configurationValues = new Dictionary<string, string?>

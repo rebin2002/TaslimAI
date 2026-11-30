@@ -8,23 +8,34 @@ The worker stages at most the current **25 MiB** upload ceiling. Each parse runs
 
 A process boundary alone does not limit memory. Run this service as a dedicated, private container with a finite cgroup memory limit, so the worker host and every parser child share an OS-enforced memory budget. The readiness endpoint returns 503 and extraction fails closed when no finite cgroup v1/v2 memory limit is visible. If the container reaches its cgroup limit, the runtime may kill the worker; the deployment orchestrator must restart it and keep the API isolated from that cgroup.
 
-Example only (values below are **candidates**, not calibrated production settings):
+## Staged configuration
+
+Run one parser per worker with a 10,000 ms worker deadline and a 20,000 ms API deadline. Apply the 512 MiB memory limit to the worker container so it covers both the service and the parser child. The API uses its existing in-process parser until explicitly enabled.
 
 ```sh
-# Create/use a private container network first; do not publish this unauthenticated internal API publicly.
-docker run --rm --name taslim-pdf-worker \
+docker run --detach --name taslim-pdf-worker --restart unless-stopped \
   --network taslim-internal \
-  --read-only \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp:rw,noexec,nosuid,size=128m \
   --memory=512m --memory-swap=512m --cpus=1 --pids-limit=32 \
   -e PDF_WORKER_TIMEOUT_MS=10000 \
-  -e PDF_WORKER_MAX_CONCURRENCY=2 \
+  -e PDF_WORKER_MAX_CONCURRENCY=1 \
   taslim-pdf-extraction-worker:local
 ```
 
-The candidate values are: 10 seconds per request including input transfer, two concurrent parser children, and 512 MiB for the container memory limit. The 512 MiB value belongs to the OS/container runtime, not a .NET allocation check. None of these values is presented as staging-calibrated; calibrate them on staging against representative benign PDFs before promoting deployment configuration. The software bounds accepted input at 25 MiB, extracted output at 80,000 characters by default, timeout at 100–600,000 ms, and concurrency at 1–8.
+Use a private network shared with the API. The worker accepts unauthenticated internal requests and the command leaves its port unpublished. Before enabling extraction, check `GET /health/ready` from the API network. It should return a 536,870,912-byte memory limit, a 10,000 ms timeout and concurrency one. `GET /health/live` reports process liveness.
 
-`GET /health/live` checks process liveness. `GET /health/ready` exposes the observed cgroup memory limit and the candidate timeout/concurrency values; it refuses readiness if there is no finite OS limit. The worker accepts traffic only on the private service network in this design. Start a finite-memory worker there and verify readiness before configuring the API with `PdfExtractionWorker__Enabled=true` and its service origin in `PdfExtractionWorker__BaseAddress`. The API posts the document bytes to `/v1/extract` without cookies or credentials. `PdfExtractionWorker__TimeoutMilliseconds` sets the API budget from input readback through response validation. Explicitly enabled mode fails extraction if the worker is unavailable. The default uses the existing in-process PDF parser. Coordinate staging calibration and authorization review before enabling this setting in production.
+Set these variables on the API after the private worker is ready. The service name below assumes the Docker network in the example.
+
+```dotenv
+PdfExtractionWorker__Enabled=true
+PdfExtractionWorker__BaseAddress=http://taslim-pdf-worker:8080
+PdfExtractionWorker__TimeoutMilliseconds=20000
+```
+
+The API budget covers input readback, transfer, and validation of the worker's response. An unavailable private worker results in failed extraction when the integration is enabled. Each worker accepts PDFs up to 25 MiB and returns up to 80,000 characters by default.
+
+On one hosted Linux runner with one CPU allocated to the worker, the signed-in browser uploaded a 1,394,606-byte diagram in 813 ms and a 26,213,376-byte PDF in 5,599 ms. Both produced extracted text. The grounded Chat answer matched the randomized diagram. Highest sampled worker memory was 57.9 MiB and 83.5 MiB, respectively. A 4,096-byte controlled timeout returned a clear failure in 10,355 ms, stopped the parser and its child, and released the slot for the next valid upload. These single-upload measurements describe this host and workload. Measure concurrent demand and representative documents on the deployment host before increasing concurrency or changing its resource limits. [Hosted signed-in staging evidence](https://github.com/rebin2002/TaslimAI/actions/runs/46382932387/job/141726130009)
 
 ## Local deterministic process tests
 

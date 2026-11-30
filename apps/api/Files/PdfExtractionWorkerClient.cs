@@ -10,20 +10,18 @@ using Taslim.Api.Domain;
 namespace Taslim.Api.Files;
 
 /// <summary>
-/// Server-side, explicit opt-in for the isolated PDF extraction service. When disabled (the
-/// default), the API keeps its legacy in-process PdfPig path; that legacy mode is not a claim of
-/// parser isolation. The service address is deployment configuration only and is never selected
-/// from an upload, user, request header, storage record, or presigned URL. The timeout default is
-/// an uncalibrated candidate and must be measured on staging before activation.
+/// The isolated PDF extraction service is opt-in. The API uses its in-process parser by default.
+/// Deployment configuration supplies the private service address. The API deadline includes
+/// transferring the document and reading the response after the worker's 10-second deadline.
 /// </summary>
 public sealed class PdfExtractionWorkerOptions
 {
     public const string SectionName = "PdfExtractionWorker";
-    public const int DefaultTimeoutMillisecondsCandidate = 10_000;
+    public const int DefaultTimeoutMilliseconds = 20_000;
 
     public bool Enabled { get; set; }
     public string? BaseAddress { get; set; }
-    public int TimeoutMilliseconds { get; set; } = DefaultTimeoutMillisecondsCandidate;
+    public int TimeoutMilliseconds { get; set; } = DefaultTimeoutMilliseconds;
 }
 
 public interface IPdfExtractionWorkerClient

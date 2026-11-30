@@ -31,7 +31,10 @@ app.MapGet("/health/ready", (PdfExtractionSupervisor supervisor) =>
         maximumInputBytes = supervisor.MaximumInputBytes,
         timeoutMilliseconds = supervisor.TimeoutMilliseconds,
         maximumConcurrency = supervisor.MaximumConcurrency,
-        timeoutAndConcurrencyAreUncalibratedCandidates = true,
+        timeoutAndConcurrencyAreUncalibratedCandidates =
+            supervisor.TimeoutMilliseconds != PdfWorkerOptions.DefaultTimeoutMilliseconds
+            || supervisor.MaximumConcurrency != PdfWorkerOptions.DefaultMaxConcurrency
+            || memoryLimit != PdfWorkerOptions.StagedMemoryLimitBytes,
     }, PdfWorkerJson.Options);
 });
 
