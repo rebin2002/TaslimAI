@@ -117,16 +117,17 @@ function buttonNamed(container: HTMLElement, label: string): HTMLButtonElement {
   return button;
 }
 
-async function mountPanel() {
+async function mountPanel(canStart = true, initialProjectId?: string) {
   const translate = createAcademicTranslator("en");
   await act(async () => {
     root.render(
       <AcademicWorkflowPanel
         workspaceId={workspaceId}
+        initialProjectId={initialProjectId}
         brief={createDefaultBrief("masters")}
         chapterHeadings={[]}
         language="en"
-        canStart={true}
+        canStart={canStart}
         t={translate}
         labels={createAcademicLabels(translate)}
       />,
@@ -271,6 +272,61 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
     expect(create.mock.calls[1][1].requestKey).toBe(create.mock.calls[0][1].requestKey);
   });
 
+  it("retries with one key, starts the saved brief independently of the intake form, and keeps the completed report accessible", async () => {
+    const original = { ...approvedProject("finished", "Completed"), canStartRevision: true };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([original.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue(original);
+    const create = vi.spyOn(api, "createAcademicProject");
+    const revision = vi.spyOn(api, "startAcademicRevision")
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValueOnce(approvedProject("new-project", "Running"));
+    const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("new-project"));
+    const t = await mountPanel(false);
+    const select = container.querySelector("select")!;
+    const start = () => buttonNamed(container, t("intake.startRevision")).click();
+
+    await act(async () => { start(); });
+    expect(select.value).toBe("finished");
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    await act(async () => { start(); });
+    const key = revision.mock.calls[0][2];
+    expect(key).toBeTruthy();
+    const settings = { deliverable: "EvidenceReview", plannedMethods: "", researchRationale: "" };
+    expect(revision.mock.calls).toEqual([["finished", 2, key, settings], ["finished", 2, key, settings]]);
+    expect(create).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledExactlyOnceWith("new-project");
+    expect(select.value).toBe("new-project");
+    expect(container.textContent).toContain("Plan new-project");
+    expect(Array.from(select.options).some(option => option.value === "finished")).toBe(true);
+    expect(container.textContent).not.toContain(t("intake.startRevision"));
+  });
+
+  it("reopens the exact report from export and creates a proposal using the student's rationale and proposed methods", async () => {
+    const original = { ...approvedProject("older-project", "Completed"), canStartRevision: true };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([summary("most-recent")]);
+    const get = vi.spyOn(api, "getAcademicProject").mockResolvedValue(original);
+    const revision = vi.spyOn(api, "startAcademicRevision").mockResolvedValue(approvedProject("new-proposal", "Running"));
+    vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("new-proposal"));
+    const t = await mountPanel(false, "older-project");
+    expect(get).toHaveBeenCalledExactlyOnceWith("older-project");
+    const controls = Array.from(container.querySelectorAll("fieldset")).find(group => group.textContent?.includes(t("report.newVersion")))!;
+    const choice = controls.querySelector("select")!;
+    await act(async () => { choice.value = "ResearchProposal"; choice.dispatchEvent(new Event("change", { bubbles: true })); });
+    const [rationale, methods] = Array.from(controls.querySelectorAll("textarea"));
+    await act(async () => {
+      for (const [node, value] of [[rationale, "Understand a gap in access decisions."], [methods, "Plan purposive sampling and interviews."]] as const) {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(node, value);
+        node.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await act(async () => buttonNamed(controls, t("intake.startRevision")).click());
+    expect(revision).toHaveBeenCalledWith("older-project", 2, expect.any(String), {
+      deliverable: "ResearchProposal", researchRationale: "Understand a gap in access decisions.",
+      plannedMethods: "Plan purposive sampling and interviews.",
+    });
+    expect(container.querySelector("select")?.value).toBe("new-proposal");
+  });
+
   it("reloads after an approval 409 and replaces the stale approval action", async () => {
     const latest = deferred<AcademicProjectDto>();
     const getProject = vi.spyOn(api, "getAcademicProject")
@@ -362,6 +418,40 @@ describe("Academic discovery and evidence review", () => {
     await act(async () => { article.click(); });
     await act(async () => { buttonNamed(container, t("workflow.approveSources")).click(); });
     expect(approve).toHaveBeenLastCalledWith("review", "SourceLibrary", "review:library", 6, "Approved", null, ["article"]);
+  });
+
+  it("keeps the result and previous selections through a source save, while the new evidence choice stays unchecked", async () => {
+    const before = { ...reviewing, canEditSources: true };
+    const previous = before.sources![0];
+    const added = { ...previous, sourceId: "fresh", title: "Decision-making style and performance", doi: "10.1234/new" };
+    const after = { ...before, project: { ...base.project, revision: 7 }, sources: [previous, added],
+      pendingApproval: { ...before.pendingApproval!, approvalKey: "sources:7", checkpointRevision: 7 } };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([base.project]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValue(before);
+    vi.spyOn(api, "lookupAcademicSource").mockResolvedValue({ partial: false, candidates: [{ ...added,
+      publicationYear: null, isbn: null, authors: [], confirmationToken: "server-confirmation" }] });
+    vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(after);
+    const submit = vi.spyOn(api, "submitAcademicApproval").mockResolvedValue(after);
+    const t = await mountPanel();
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("#academic-source-article")!.click();
+      buttonNamed(container, t("intake.catalogTab")).click();
+    });
+    await act(async () => {
+      const query = container.querySelector<HTMLInputElement>('input[type="text"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(query, added.title);
+      query.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => buttonNamed(container, t("intake.find")).click());
+    await act(async () => buttonNamed(container, t("intake.addCatalog")).click());
+    const card = container.querySelector("article")!;
+    expect(buttonNamed(card, t("intake.added")).disabled).toBe(true);
+    expect(card.querySelector("a")?.getAttribute("href")).toBe("#academic-source-fresh");
+    expect(container.querySelector<HTMLInputElement>("#academic-source-article")?.checked).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#academic-source-fresh")?.checked).toBe(false);
+    expect(submit).not.toHaveBeenCalled();
+    await act(async () => buttonNamed(container, t("workflow.approveSources")).click());
+    expect(submit).toHaveBeenCalledWith("review", "SourceLibrary", "sources:7", 7, "Approved", null, ["article"]);
   });
 
   it("commits the saved report after final approval even when every stage is already complete", async () => {

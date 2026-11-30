@@ -49,6 +49,9 @@ public sealed record AcademicProjectCreateInput
     public int MaxDiscoverySources { get; init; } = 120;
     public int MaxEvidencePerSource { get; init; } = 6;
     public IReadOnlyList<string> TargetChapterHeadings { get; init; } = [];
+    public AcademicDeliverable Deliverable { get; init; }
+    public string? PlannedMethods { get; init; }
+    public string? ResearchRationale { get; init; }
     public string? WorkingTitle { get; init; }
     public string? GeographicScope { get; init; }
     public string? PopulationOrContext { get; init; }
@@ -92,7 +95,7 @@ public sealed record AcademicBudgetRaiseInput
 /// evidence projection watermark that keeps the Phase B tables consistent with the
 /// last committed snapshot.
 /// </summary>
-public sealed class AcademicProjectsService(
+public sealed partial class AcademicProjectsService(
     EfAcademicWorkflowStateStore store,
     AcademicWorkflowOrchestrator engine,
     AcademicEvidenceProjector projector,
@@ -136,6 +139,9 @@ public sealed class AcademicProjectsService(
             MaxDiscoverySources = input.MaxDiscoverySources,
             MaxEvidencePerSource = input.MaxEvidencePerSource,
             TargetChapterHeadings = input.TargetChapterHeadings,
+            Deliverable = input.Deliverable,
+            PlannedMethods = NormalizeOptionalText(input.PlannedMethods),
+            ResearchRationale = NormalizeOptionalText(input.ResearchRationale),
             WorkingTitle = input.WorkingTitle,
             GeographicScope = input.GeographicScope,
             PopulationOrContext = input.PopulationOrContext,
@@ -152,6 +158,36 @@ public sealed class AcademicProjectsService(
             MaxStageAttempts = input.MaxStageAttempts,
         };
 
+        return await CreateFromRequestAsync(request, createdByUserId, null, cancellationToken);
+    }
+
+    private static string? NormalizeOptionalText(string? text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+
+    internal Task<AcademicProjectServiceResult> StartRevisionAsync(AcademicWorkflowSnapshot original, Guid requestKey,
+        Guid userId, CancellationToken cancellationToken, AcademicDeliverable? deliverable = null,
+        string? plannedMethods = null, string? researchRationale = null)
+    {
+        if (!AcademicWorkflowReport.HasVerifiedReport(original) || !connectedStages.Contains(AcademicStage.Plan) ||
+            (original.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(original) != userId))
+            return Task.FromResult(Conflict("ACADEMIC_REVISION_UNAVAILABLE", "A saved, verified report is required to start a revision."));
+        var opaqueKey = AcademicWorkflowOrchestrator.DeriveProjectId(original.ProjectId, $"{userId:N}|{requestKey:N}");
+        var key = $"revision-{opaqueKey:N}";
+        var brief = original.Request;
+        var request = brief with
+        {
+            RequestKey = key,
+            Deliverable = deliverable ?? brief.Deliverable,
+            PlannedMethods = plannedMethods is null ? brief.PlannedMethods : NormalizeOptionalText(plannedMethods),
+            ResearchRationale = researchRationale is null ? brief.ResearchRationale : NormalizeOptionalText(researchRationale),
+            TargetChapterHeadings = deliverable is not null && deliverable != brief.Deliverable ? [] : brief.TargetChapterHeadings,
+        };
+        return CreateFromRequestAsync(request, userId, original, cancellationToken);
+    }
+
+    private async Task<AcademicProjectServiceResult> CreateFromRequestAsync(AcademicWorkflowRequest request,
+        Guid? createdByUserId, AcademicWorkflowSnapshot? original, CancellationToken cancellationToken)
+    {
+        var workspaceId = request.WorkspaceId;
         try
         {
             request.Validate();
@@ -170,6 +206,8 @@ public sealed class AcademicProjectsService(
         {
             ProjectId = AcademicWorkflowOrchestrator.DeriveProjectId(workspaceId, request.RequestKey),
             CreatedByUserId = createdByUserId,
+            CopiedFromProjectId = original?.ProjectId,
+            RestrictToCreator = original?.HasPrivateSourceHistory == true,
             WorkspaceId = workspaceId,
             RequestKey = request.RequestKey,
             Request = request,
@@ -179,7 +217,9 @@ public sealed class AcademicProjectsService(
             UpdatedAtUtc = now,
         };
 
-        if (!await store.TryCreateAsync(snapshot, cancellationToken))
+        var created = original is null ? await store.TryCreateAsync(snapshot, cancellationToken) :
+            await store.TryCreateRevisionAsync(snapshot, original.ProjectId, original.Revision, cancellationToken);
+        if (!created)
         {
             var existing = await store.FindByRequestKeyAsync(workspaceId, request.RequestKey, cancellationToken);
             if (existing is null)
@@ -189,6 +229,14 @@ public sealed class AcademicProjectsService(
                     Code = "STATE_STORE_CONFLICT",
                     Detail = "Intake collided with an existing request key but the project could not be loaded.",
                 };
+            if (original is not null && (existing.CopiedFromProjectId != original.ProjectId || existing.CreatedByUserId != createdByUserId))
+                return Conflict("ACADEMIC_REVISION_CONFLICT", "The revision request key is already in use.");
+            if (existing.HasPrivateSourceHistory &&
+                (createdByUserId is null || AcademicWorkflowReport.OwnerUserId(existing) != createdByUserId))
+                return AcademicProjectServiceResult.NotFound();
+            if (existing.Request.Deliverable != request.Deliverable || existing.Request.PlannedMethods != request.PlannedMethods
+                || existing.Request.ResearchRationale != request.ResearchRationale)
+                return Conflict("ACADEMIC_BRIEF_CONFLICT", "This request key was already used for a different research brief.");
             return new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,

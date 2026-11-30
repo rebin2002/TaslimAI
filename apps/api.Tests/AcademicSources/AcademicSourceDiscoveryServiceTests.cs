@@ -44,7 +44,7 @@ public sealed class AcademicSourceDiscoveryServiceTests
         public string ProviderKey => "crossref";
         public bool IsConfigured { get; } = true;
         public int CallCount { get; private set; }
-        public Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default)
+        public Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
         {
             CallCount++;
             return behavior(doi);
@@ -73,7 +73,7 @@ public sealed class AcademicSourceDiscoveryServiceTests
         public bool IsConfigured { get; } = true;
         public int CallCount { get; private set; }
 
-        public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default)
+        public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
         {
             CallCount++;
             await Task.Delay(delay, cancellationToken);

@@ -14,10 +14,12 @@
  * reads, requests or displays provider, model, routing or billing data.
  */
 import { API_URL } from "./apiBase";
-import type { AcademicWritingMode, GenerationJob, GenerationJobList } from "./api";
+import type { AcademicDeliverable, AcademicReportAssessment, AcademicWritingMode, GenerationJob, GenerationJobList } from "./api";
 
 /** One source row of the saved report, exactly as the summary endpoint returns it. */
 export type AcademicExportSource = {
+  inTextCitation?: string | null;
+  referenceText?: string | null;
   citationId: string;
   title: string;
   url: string | null;
@@ -46,6 +48,8 @@ export function clearAcademicExportMemory(jobId: string) {
 }
 
 export type AcademicReportSummary = {
+  deliverable?: AcademicDeliverable | null;
+  assessment?: AcademicReportAssessment | null;
   academicProjectId?: string | null;
   writingMode?: AcademicWritingMode | null;
   jobId: string;

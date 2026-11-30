@@ -235,11 +235,11 @@ describe("AcademicResearchStudio with a filled brief", () => {
     expect(filledText).toContain("you have recorded 1");
   });
 
-  it("shows the doctoral chapter skeleton", () => {
+  it("uses review sections for a doctoral evidence review", () => {
     // Section titles live in input values, so the markup is checked directly.
     const chaptersHtml = renderTab({ ...filledState, tab: "chapters" });
-    expect(chaptersHtml).toContain('value="Original Contribution to Knowledge"');
-    expect(chaptersHtml).toContain('value="Theoretical Framework"');
+    expect(chaptersHtml).toContain('value="Review question and scope"');
+    expect(chaptersHtml).toContain('value="Evidence from the literature"');
     expect(chaptersHtml).toContain("Chapter plan — Doctoral");
     expect(chaptersHtml).toMatch(/<input\b(?=[^>]*\bid="[^"]+-title")(?=[^>]*\bmaxlength="200")[^>]*>/i);
   });

@@ -14,6 +14,7 @@ using Taslim.Api.AcademicIntegration.Persistence;
 using Taslim.Api.AcademicWorkflow;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Contracts;
+using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 using Xunit;
 
@@ -36,7 +37,7 @@ public sealed class AcademicPlanApiFactory : TaslimApiFactory
 /// honest staging contract — intake persists and replays idempotently, Plan is saved and
 /// gated for approval, and the next missing stage remains an explicit resumable 501.
 /// </summary>
-public class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFactory>
+public partial class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFactory>
 {
     private readonly TaslimApiFactory _factory;
 
@@ -118,6 +119,37 @@ public class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFactory>
         Assert.Equal(0, checkpoints.Single().Revision);
     }
 
+    [Theory]
+    [InlineData(null, "EvidenceReview")]
+    [InlineData("ResearchProposal", "ResearchProposal")]
+    public async Task Reopened_plan_keeps_the_requested_deliverable_and_student_supplied_design(string? choice, string expected)
+    {
+        var (client, workspaceId) = await RegisterAsync();
+        const string methods = "Invite regulatory affairs staff to semi-structured interviews.";
+        const string rationale = "Explore how product teams use regulatory advice.";
+        var request = new
+        {
+            requestKey = Guid.NewGuid().ToString("N"), researchQuestion = "How are market entry decisions made?",
+            discipline = "Business", deliverable = choice, plannedMethods = methods, researchRationale = rationale,
+        };
+        var response = await PostCreateAsync(client, workspaceId, request);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var project = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(expected, project.GetProperty("deliverable").GetString());
+        var path = $"/api/academic-projects/{project.GetProperty("project").GetProperty("projectId").GetGuid()}";
+        var run = await PostJsonAsync(client, path + "/run", new { });
+        Assert.Equal(HttpStatusCode.OK, run.StatusCode);
+        var reopened = await client.GetFromJsonAsync<JsonElement>(path);
+        var plan = reopened.GetProperty("plan");
+        Assert.Equal(expected, plan.GetProperty("deliverable").GetString());
+        Assert.Equal(methods, plan.GetProperty("plannedMethods").GetString());
+        Assert.Equal(rationale, plan.GetProperty("researchRationale").GetString());
+        var headings = plan.GetProperty("chapterOutline").Deserialize<string[]>()!;
+        Assert.Equal(choice is null ? AcademicReportQuality.ReviewOutline("en") : AcademicReportQuality.ProposalOutline("en"), headings);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostCreateAsync(client, workspaceId, request with { deliverable = "Presentation" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostCreateAsync(client, workspaceId, request with { researchRationale = new string('x', 4001) })).StatusCode);
+    }
+
     [Fact]
     public void Enabled_composition_registers_only_the_deterministic_plan_handler()
     {
@@ -161,6 +193,43 @@ public class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFactory>
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Equal(1, await db.Set<AcademicWorkflowProjectEntity>().CountAsync(e => e.ProjectId == firstId));
         Assert.Equal(1, await db.Set<AcademicWorkflowCheckpointEntity>().CountAsync(e => e.ProjectId == firstId));
+    }
+
+    [Fact]
+    public async Task Private_pdf_project_refuses_workspace_peer_on_intake_replay_and_evidence_reads()
+    {
+        var (owner, workspaceId) = await RegisterAsync();
+        var (peer, peerWorkspaceId) = await RegisterAsync();
+        var payload = new { requestKey = $"private-pdf-{Guid.NewGuid():N}", researchQuestion = "Which application decisions are reported?", discipline = "Management" };
+        using var create = await PostCreateAsync(owner, workspaceId, payload);
+        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+        var id = (await create.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid();
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var peerId = await db.WorkspaceMembers.Where(m => m.WorkspaceId == peerWorkspaceId).Select(m => m.UserId).SingleAsync();
+            db.WorkspaceMembers.Add(new WorkspaceMember { Id = Guid.NewGuid(), WorkspaceId = workspaceId, UserId = peerId, Role = WorkspaceRole.Member, JoinedAt = DateTime.UtcNow });
+            var row = await db.Set<AcademicWorkflowProjectEntity>().SingleAsync(p => p.ProjectId == id);
+            var snapshot = AcademicWorkflowSerialization.Deserialize(row.SnapshotJson);
+            snapshot.Sources.Add(new AcademicSourceRecord
+            {
+                SourceId = "S1", Title = "An author's private study", SourceType = "report", Authors = ["Test Author"],
+                AccessLevel = AcademicAccessLevel.FullText, DedupKey = "private-test-pdf",
+                ReviewedPdf = new AcademicReviewedPdf(Guid.NewGuid(), "private-study.pdf", 2, "This is a user-selected passage."),
+            });
+            row.SnapshotJson = AcademicWorkflowSerialization.Serialize(snapshot);
+            await db.SaveChangesAsync();
+        }
+
+        using var peerReplay = await PostCreateAsync(peer, workspaceId, payload);
+        Assert.Equal(HttpStatusCode.NotFound, peerReplay.StatusCode);
+        Assert.DoesNotContain("private study", await peerReplay.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.NotFound, (await peer.GetAsync($"/api/academic-projects/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await peer.GetAsync($"/api/academic-projects/{id}/evidence-matrix")).StatusCode);
+        using var ownerReplay = await PostCreateAsync(owner, workspaceId, payload);
+        Assert.Equal(HttpStatusCode.OK, ownerReplay.StatusCode);
+        Assert.Contains("private study", await ownerReplay.Content.ReadAsStringAsync());
     }
 
     [Fact]
@@ -459,7 +528,11 @@ public class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFactory>
             item.GetString()!.Contains("scholarly books", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.GetProperty("inclusionCriteria").EnumerateArray(), item =>
             item.GetString()!.Contains("journal articles", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(6, plan.GetProperty("searchStrategy").GetArrayLength());
+        var searches = plan.GetProperty("searchStrategy").EnumerateArray()
+            .GroupBy(item => item.GetProperty("query").GetString()).ToArray();
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan Region of Iraq", "pharmaceutical market access", "medicine regulation" },
+            searches.Select(group => group.Key));
+        Assert.All(searches, group => Assert.Equal(3, group.Count()));
         Assert.Equal("ScholarlyRecords", plan.GetProperty("searchStrategy")[0].GetProperty("collection").GetString());
         Assert.Equal("JournalAndIdentifierRecords", plan.GetProperty("searchStrategy")[1].GetProperty("collection").GetString());
         Assert.Equal("BookRecords", plan.GetProperty("searchStrategy")[2].GetProperty("collection").GetString());
