@@ -843,6 +843,22 @@ export type AcademicWorkflowSource = {
   isRetracted?: boolean;
   accessNote?: string | null;
 };
+export type AcademicWritingMode = "original" | "humanized";
+export type AcademicWritingPreview = {
+  projectId: string;
+  reportJobId: string;
+  revision: number;
+  previewToken: string;
+  mode: AcademicWritingMode;
+  changes: {
+    chapterId: string;
+    heading: string;
+    blockId: string;
+    originalText: string;
+    humanizedText: string;
+    citationIds: string[];
+  }[];
+};
 export type AcademicProjectDto = {
   project: AcademicProjectSummary;
   stages: AcademicProjectStage[];
@@ -868,6 +884,7 @@ export type AcademicProjectDto = {
   themes?: { themeId: string; statement: string; researchGaps: string[] }[];
   chapters?: { chapterId: string; heading: string; blocks: { text: string; citationSourceIds: string[] }[] }[];
   reportJobId?: string | null;
+  writingMode?: AcademicWritingMode | null;
   plan?: AcademicResearchPlan | null;
   code: string | null;
 };
@@ -1759,6 +1776,12 @@ export const api = {
     true,
   ),
   getAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}`),
+  getAcademicWriting: (projectId: string) =>
+    request<AcademicWritingPreview>(`/api/academic-projects/${encodeURIComponent(projectId)}/writing`, { cache: "no-store" }),
+  setAcademicWriting: (projectId: string, mode: AcademicWritingMode, expectedRevision: number, previewToken: string) =>
+    request<AcademicWritingPreview>(`/api/academic-projects/${encodeURIComponent(projectId)}/writing`, {
+      method: "POST", body: JSON.stringify({ mode, expectedRevision, previewToken }),
+    }, true),
   runAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}/run`, { method: "POST", body: "{}" }, true),
   submitAcademicApproval: (
     projectId: string,

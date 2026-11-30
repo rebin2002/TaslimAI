@@ -19,6 +19,7 @@ import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import {
   AcademicExportApiError,
+  academicExportMemoryKey,
   exportAcademicReport,
   getAcademicReportSummary,
   getSavedResearchReport,
@@ -27,6 +28,8 @@ import {
   type AcademicReportSummary,
   type SavedReportOption,
 } from "@/lib/academicExportApi";
+import { AcademicWritingReview } from "../AcademicWritingReview";
+import { createAcademicTranslator } from "../academicStrings";
 import { AcademicTemplateGalleryContainer } from "./AcademicTemplateGalleryContainer";
 import { bundledCatalog } from "./academicTemplateCatalog";
 import { academicExportCopy, type AcademicExportCopyKey, type AcademicExportCopyLocale } from "./academicExportCopy";
@@ -36,13 +39,12 @@ import type { AcademicTemplateConfiguration } from "./academicTemplateTypes";
 export type ExportMemory = {
   configurationId: string;
   snapshotJson: string;
+  sourceContentHash?: string;
 };
 
 export type ExportStatusKind = "busy" | "first" | "same" | "reformat" | "error";
 
 export type ExportStatus = { kind: ExportStatusKind; messageKey: AcademicExportCopyKey };
-
-const memoryKey = (jobId: string) => `taslim.academic-export.memory.${jobId}`;
 
 type Store = { getItem(key: string): string | null; setItem(key: string, value: string): void };
 
@@ -56,14 +58,22 @@ function localStore(): Store | null {
 }
 
 /** Read the remembered export state for a report; corrupt entries are ignored. */
-export function readExportMemory(jobId: string, store: Store | null = localStore()): ExportMemory | null {
+export function readExportMemory(jobId: string, store: Store | null = localStore(), expectedSourceContentHash?: string): ExportMemory | null {
   if (!jobId || !store) return null;
   try {
-    const raw = store.getItem(memoryKey(jobId));
+    const raw = store.getItem(academicExportMemoryKey(jobId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ExportMemory>;
     if (typeof parsed.configurationId === "string" && typeof parsed.snapshotJson === "string") {
-      return { configurationId: parsed.configurationId, snapshotJson: parsed.snapshotJson };
+      if (expectedSourceContentHash) {
+        // Older browsers stored the same hash only inside the server-issued snapshot.
+        const savedHash = parsed.sourceContentHash ?? (JSON.parse(parsed.snapshotJson) as { sourceContentHash?: string }).sourceContentHash;
+        if (savedHash !== expectedSourceContentHash) return null;
+      }
+      return {
+        configurationId: parsed.configurationId, snapshotJson: parsed.snapshotJson,
+        ...(typeof parsed.sourceContentHash === "string" ? { sourceContentHash: parsed.sourceContentHash } : {}),
+      };
     }
     return null;
   } catch {
@@ -74,7 +84,7 @@ export function readExportMemory(jobId: string, store: Store | null = localStore
 export function writeExportMemory(jobId: string, memory: ExportMemory, store: Store | null = localStore()): void {
   if (!jobId || !store) return;
   try {
-    store.setItem(memoryKey(jobId), JSON.stringify(memory));
+    store.setItem(academicExportMemoryKey(jobId), JSON.stringify(memory));
   } catch {
     // Storage can be full or blocked; the export itself already succeeded.
   }
@@ -101,6 +111,8 @@ export function exportErrorCopyKey(code: string): AcademicExportCopyKey {
   switch (code) {
     case "ACADEMIC_BIBLIOGRAPHY_INTEGRITY":
       return "errorIntegrity";
+    case "ACADEMIC_EXPORT_CONTENT_CHANGED":
+      return "errorContentChanged";
     case "ACADEMIC_EXPORT_DIRECTION_MISMATCH":
       return "errorDirection";
     case "ACADEMIC_EXPORT_NOT_FOUND":
@@ -143,6 +155,8 @@ export type AcademicReportExportViewProps = {
   onSelectReport: (jobId: string) => void;
   onDisclosureChange: (value: string) => void;
   onConfigurationSelected: (configuration: AcademicTemplateConfiguration) => void;
+  writingControls?: React.ReactNode;
+  writingBusy?: boolean;
   onExport: (format: AcademicExportFormat) => void;
 };
 
@@ -160,13 +174,15 @@ export function AcademicReportExportView({
   disclosureText,
   busy,
   status,
+  writingControls,
+  writingBusy = false,
   onSelectReport,
   onDisclosureChange,
   onConfigurationSelected,
   onExport,
 }: AcademicReportExportViewProps) {
   const copy = (key: AcademicExportCopyKey, vars?: Record<string, string | number>) => academicExportCopy(locale, key, vars);
-  const canExport = Boolean(summary && configuration && !busy);
+  const canExport = Boolean(summary && configuration && !busy && !writingBusy);
   return (
     <section className="academic-export-panel" aria-labelledby="academic-export-title">
       <h2 id="academic-export-title">{copy("panelTitle")}</h2>
@@ -177,7 +193,7 @@ export function AcademicReportExportView({
         <select
           id="academic-export-report"
           value={selectedJobId ?? ""}
-          disabled={busy || loadingReports || reports.length === 0}
+          disabled={busy || writingBusy || loadingReports || reports.length === 0}
           onChange={(event) => event.target.value && onSelectReport(event.target.value)}
         >
           <option value="">{loadingReports ? copy("reportsLoading") : copy("reportPlaceholder")}</option>
@@ -211,6 +227,7 @@ export function AcademicReportExportView({
           </ul>
           {summary.metadataOnlySourceCount > 0 ? <p className="academic-export-warning">{copy("metadataWarning")}</p> : null}
 
+          {writingControls}
           <div className="academic-export-disclosure">
             <h3>{copy("disclosureHeading")}</h3>
             <p>{copy("disclosureBody")}</p>
@@ -295,8 +312,11 @@ function WorkspaceReportExport({
   const [configuration, setConfiguration] = useState<AcademicTemplateConfiguration | null>(null);
   const [disclosureText, setDisclosureText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [writingBusy, setWritingBusy] = useState(false);
   const [status, setStatus] = useState<ExportStatus | null>(null);
   const active = useRef(false);
+  const selectedReport = useRef(selectedJobId);
+  useLayoutEffect(() => { selectedReport.current = selectedJobId; }, [selectedJobId]);
   useLayoutEffect(() => {
     active.current = true;
     return () => { active.current = false; };
@@ -377,23 +397,42 @@ function WorkspaceReportExport({
     };
   }, [selectedJobId]);
 
+  const reloadSummary = useCallback(async () => {
+    if (!selectedJobId) return;
+    try {
+      const latest = await getAcademicReportSummary(selectedJobId);
+      if (!active.current || selectedReport.current !== selectedJobId) return;
+      if (latest.jobId !== selectedJobId) throw new Error("Report mismatch");
+      setSummary(latest);
+      setStatus(null);
+    } catch (error) {
+      if (active.current && selectedReport.current === selectedJobId) {
+        setSummary(null);
+        setWritingBusy(false);
+        setStatus({ kind: "error", messageKey: "summaryFailed" });
+      }
+      throw error;
+    }
+  }, [selectedJobId]);
+
   const handleExport = useCallback(
     async (format: AcademicExportFormat) => {
-      if (!selectedJobId || summary?.jobId !== selectedJobId || !configuration || busy) return;
+      if (!selectedJobId || summary?.jobId !== selectedJobId || !configuration || busy || writingBusy) return;
       setBusy(true);
       setStatus({ kind: "busy", messageKey: "exporting" });
-      const previous = readExportMemory(selectedJobId, storage);
+      const previous = readExportMemory(selectedJobId, storage, summary.sourceContentHash);
       try {
         const result = await exportAcademicReport(selectedJobId, {
           configurationId: configuration.configurationId,
           format,
+          expectedSourceContentHash: summary.sourceContentHash,
           previousSnapshotJson: previous?.snapshotJson ?? null,
           aiDisclosureText: disclosureText.trim() ? disclosureText.trim() : null,
         });
         if (!active.current) return;
         writeExportMemory(
           selectedJobId,
-          { configurationId: configuration.configurationId, snapshotJson: result.snapshot ?? previous?.snapshotJson ?? "" },
+          { configurationId: configuration.configurationId, snapshotJson: result.snapshot ?? previous?.snapshotJson ?? "", sourceContentHash: summary.sourceContentHash },
           storage,
         );
         const kind = resolveExportStatusKind(result.mode, previous, configuration.configurationId);
@@ -402,12 +441,16 @@ function WorkspaceReportExport({
       } catch (error) {
         if (!active.current) return;
         const code = error instanceof AcademicExportApiError ? error.code : "ACADEMIC_EXPORT_NETWORK";
+        if (code === "ACADEMIC_EXPORT_CONTENT_CHANGED") {
+          await reloadSummary().catch(() => {});
+          if (!active.current) return;
+        }
         setStatus({ kind: "error", messageKey: exportErrorCopyKey(code) });
       } finally {
         if (active.current) setBusy(false);
       }
     },
-    [selectedJobId, summary, configuration, disclosureText, storage, busy],
+    [selectedJobId, summary, configuration, disclosureText, storage, busy, writingBusy, reloadSummary],
   );
 
   return (
@@ -424,6 +467,12 @@ function WorkspaceReportExport({
       disclosureText={disclosureText}
       busy={busy}
       status={status}
+      writingBusy={writingBusy}
+      writingControls={summary?.jobId === selectedJobId && summary?.academicProjectId && summary.writingMode ? (
+        <AcademicWritingReview key={summary.jobId} projectId={summary.academicProjectId} reportJobId={summary.jobId}
+          mode={summary.writingMode} t={createAcademicTranslator(copyLocale === "ckb" ? "ku" : copyLocale)}
+          disabled={busy} onReload={reloadSummary} onSavingChange={setWritingBusy} />
+      ) : null}
       onSelectReport={(jobId) => {
         setSelectedJobId(jobId);
         setSummary(null);
