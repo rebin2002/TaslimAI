@@ -547,7 +547,9 @@ public sealed class GenerationJobService(
         {
             // Approved production publishes a version and stage transition for each job.
             // A generic clip retry has neither and cannot take ownership of this clip.
-            if (GenerationJobPublicationContract.ReadMarker(source.InputJson).HasMarker)
+            if (GenerationJobPublicationContract.ReadMarker(source.InputJson).HasMarker
+                || await db.MovieProductionVersions.AnyAsync(version => version.GenerationJobId == source.Id
+                    && version.Stage == MovieProductionStages.ProductionRender, cancellationToken))
                 throw new GenerationJobValidationException("MOVIE_JOB_TARGET_INVALID", "This movie production job cannot be retried through the ordinary clip queue.");
 
             MovieGenerationInput? input;

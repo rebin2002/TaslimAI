@@ -112,7 +112,10 @@ public sealed class MovieClipPublicationApiFactory : MovieClipIdempotencyNoWorke
         base.ConfigureWebHost(builder);
         builder.ConfigureServices(services =>
         {
-            services.AddDbContext<TaslimDbContext>(options => options.AddInterceptors(VersionCancellation));
+            services.RemoveAll<DbContextOptions<TaslimDbContext>>();
+            services.AddDbContext<TaslimDbContext>(options => options
+                .UseSqlite($"Data Source={databasePath};Cache=Shared;Default Timeout=30")
+                .AddInterceptors(VersionCancellation));
             services.RemoveAll<IGenerationJobQueue>();
             services.AddSingleton(Probe);
             services.AddScoped<IGenerationJobQueue, MovieClipPublicationObservedQueue>();

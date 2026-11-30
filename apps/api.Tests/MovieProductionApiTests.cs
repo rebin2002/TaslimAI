@@ -408,6 +408,8 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         // that authorize a production render to publish. Its source retains the clip.
         await db.GenerationJobs.Where(item => item.Id == render.Job.Id)
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, GenerationJobStatus.Failed));
+        await db.MovieClips.Where(item => item.Id == render.ClipId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, MovieClipStatuses.Failed));
         var jobsBefore = await db.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
         var usageBefore = await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
         var versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id);
