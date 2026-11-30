@@ -861,8 +861,10 @@ public sealed class MovieDirectorService(
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         // Serialize stale decisions on the proposal before touching its individual actions.
-        if (expireProposal && !await MarkProposalExpiredAsync(db, action.Proposal, result.CreatedAt, cancellationToken, action.Id))
-            return false;
+        var expiryEvent = expireProposal
+            ? await MarkProposalExpiredAsync(db, action.Proposal, result.CreatedAt, cancellationToken, action.Id)
+            : null;
+        if (expireProposal && expiryEvent is null) return false;
         var affected = await db.DirectorActions
             .Where(item => item.Id == action.Id && item.Status == expectedStatus
                 && (expireProposal || expectedStatus != DirectorActionStatuses.Ready || item.Proposal.Status == DirectorProposalStatuses.Approved)
@@ -873,6 +875,7 @@ public sealed class MovieDirectorService(
                 .SetProperty(item => item.CompletedAt, result.CreatedAt), cancellationToken);
         if (affected != 1) return false;
 
+        if (expiryEvent is not null) db.DirectorHistoryEvents.Add(expiryEvent);
         await db.Entry(action).ReloadAsync(cancellationToken);
         db.DirectorActionResults.Add(result);
         db.DirectorHistoryEvents.Add(new DirectorHistoryEvent
@@ -1129,28 +1132,28 @@ public sealed class MovieDirectorService(
     private async Task ExpireStaleProposalAsync(DirectorProposal proposal, CancellationToken cancellationToken)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        await MarkProposalExpiredAsync(db, proposal, DateTime.UtcNow, cancellationToken);
+        var expiryEvent = await MarkProposalExpiredAsync(db, proposal, DateTime.UtcNow, cancellationToken);
+        if (expiryEvent is not null) db.DirectorHistoryEvents.Add(expiryEvent);
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
 
-    private static async Task<bool> MarkProposalExpiredAsync(TaslimDbContext db, DirectorProposal proposal, DateTime now, CancellationToken cancellationToken, Guid? preserveActionId = null)
+    private static async Task<DirectorHistoryEvent?> MarkProposalExpiredAsync(TaslimDbContext db, DirectorProposal proposal, DateTime now, CancellationToken cancellationToken, Guid? preserveActionId = null)
     {
         var expired = await db.DirectorProposals
             .Where(item => item.Id == proposal.Id && (item.Status == DirectorProposalStatuses.PendingApproval || item.Status == DirectorProposalStatuses.Approved))
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, DirectorProposalStatuses.Expired)
                 .SetProperty(item => item.RejectedAt, now), cancellationToken);
-        if (expired == 0) return false;
+        if (expired == 0) return null;
         await db.DirectorActions.Where(item => item.DirectorProposalId == proposal.Id && item.Id != preserveActionId
                 && (item.Status == DirectorActionStatuses.PendingApproval || item.Status == DirectorActionStatuses.Ready))
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, DirectorActionStatuses.Cancelled)
                 .SetProperty(item => item.FailureCode, "DIRECTOR_PROPOSAL_STALE"), cancellationToken);
-        db.DirectorHistoryEvents.Add(new DirectorHistoryEvent
+        return new DirectorHistoryEvent
         {
             Id = Guid.NewGuid(), WorkspaceId = proposal.WorkspaceId, DirectorProposalId = proposal.Id,
             EventType = DirectorHistoryEventTypes.ProposalExpired, SafeDetailsJson = JsonSerializer.Serialize(new { reason = "context_changed" }), CreatedAt = now,
-        });
-        return true;
+        };
     }
 
     private static void EnsureActionIntegrity(DirectorAction action)
