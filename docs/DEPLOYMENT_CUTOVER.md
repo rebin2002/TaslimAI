@@ -224,9 +224,9 @@ domain exposes no candidate revision identity, so an unverified green remains
 shape-only and cannot authorize promotion. No Railway action or production probe is
 recorded by this historical qualification.
 
-### 1.5 Current PR/base qualification (2026-11-28)
+### 1.5 Pre-repair qualification on 28 November 2026
 
-The live existing PR #1277 was rechecked before this update: it is open and draft,
+On 28 November, PR #1277 was open and draft
 at head `ccf493f0d1a9512ceedd75df769dd4659c38577c`, based on `main`
 `14848b17c70397aacb29a65145db21d5e864b9af`. Its source diff contains the workflow
 file, this runbook, and the two readiness-gate scripts; this update changes only the
@@ -813,7 +813,7 @@ files, and no startup duration or 60 s timeout margin has been measured on it. T
 provisional timeout requires staged measurement before reliance. Container-backed
 smoke remains a hosted-runner verification, not a current-base timing measurement.
 
-### 7.5 Current exact-head verification boundary (2026-11-28)
+### 7.5 Historical verification on 28 November 2026
 
 The initial verification for this repair began from PR head
 `ccf493f0d1a9512ceedd75df769dd4659c38577c` and base
@@ -822,8 +822,23 @@ The initial verification for this repair began from PR head
 loopback suite passes **90/90**, including positive/negative app-503 schema cases,
 app-shaped 502/504 responses, full-SHA matches/mismatches/prefix rejection, advisory
 worker behavior, and API/Web shared-deadline and in-flight bounds; Bash syntax checks
-also pass. New hosted checks must complete on the eventual pushed head before it is
-described as CI-green. Neither
-hosted CI nor loopback tests qualify staging healthcheck settings, startup duration,
-release-record provenance, candidate identity on the production service domain, or
-formal release-owner approval.
+also passed. The subsequent head `6aa8173fe1ea2ce9d8f7da55e2ed5a2ca481324a`
+passed all seven standard hosted jobs and 100 loopback cases. The Railway staging
+rehearsal in §3.3 and release-owner acceptance are separate steps.
+
+### 7.6 Release record reconciliation on 30 November 2026
+
+The two SHA values reported on 28 November identify successive public releases.
+The 27 November Movie route release merged at `382a825244f0012941b84ce76c6cf13aecbb4d0e`
+at 18:39 UTC. The Presentation accounting release merged at
+`14848b17c70397aacb29a65145db21d5e864b9af` at 21:04 UTC. The earlier SHA is
+an ancestor of the later one by 23 commits. The second release record confirms the
+later commit on both Railway services. [Movie release](https://github.com/rebin2002/TaslimAI/pull/855#issuecomment-7226290807)
+· [Presentation release](https://github.com/rebin2002/TaslimAI/pull/1020#issuecomment-7228560958)
+· [GitHub comparison](https://github.com/rebin2002/TaslimAI/compare/382a825244f0012941b84ce76c6cf13aecbb4d0e...14848b17c70397aacb29a65145db21d5e864b9af).
+
+For each rollout, take the expected commit from its own merged release, compare both
+Railway deployment records to that commit, and preserve the existing public recovery
+target before promotion. The 30 November Chat release at `5be14e9f22d7e70cd0d5e723f5045c64470bd875`
+includes the Web and API deployment IDs and public readiness results.
+[Chat release](https://github.com/rebin2002/TaslimAI/pull/130#issuecomment-7272517240).
