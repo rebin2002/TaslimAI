@@ -71,7 +71,7 @@ export function AcademicManuscriptSources({project, busy, commit, refresh, openC
     return saved;
   };
   return <section className={view.content}>
-    <header className={view.heading}><h3>{copy.manuscriptSources}</h3><p>{copy.manuscriptHint}</p></header>
+    <header className={view.sectionIntro}><h4>{copy.manuscriptSources}</h4><p>{copy.manuscriptHint}</p></header>
     <div className={view.nav}>
       <button type="button" className={styles.secondaryButton} aria-expanded={mode === "catalog"} onClick={() => setMode("catalog")} disabled={busy}>{t("intake.catalogTab")}</button>
       <button type="button" className={styles.secondaryButton} aria-expanded={mode === "pdf"} onClick={() => setMode("pdf")} disabled={busy}>{t("intake.pdfTab")}</button>
@@ -95,7 +95,7 @@ export function AcademicManuscriptSources({project, busy, commit, refresh, openC
         const valid = passage.length > 0 && passage.length <= 400 && passage.split(" ").length <= 25 && abstract.includes(passage);
         const allowed = !source.isRetracted && !source.needsEditorialReview && !project.plan?.requireFullText && Boolean(abstract);
         return <article className={view.record} key={source.sourceId}>
-          <strong>{source.title}</strong><p>{[source.authors.join(", "), source.publicationYear, source.doi || source.isbn].filter(Boolean).join(" · ")}</p>
+          <h5 className={view.recordTitle}>{source.title}</h5><p className={view.recordMeta}>{[source.authors.join(", "), source.publicationYear, source.doi || source.isbn].filter(Boolean).join(" · ")}</p>
           {allowed ? <>
             <label className={view.passageField}>{t("workflow.readAbstract")}
               <textarea value={abstract} dir="auto" className={styles.control} readOnly rows={5}
@@ -115,7 +115,7 @@ export function AcademicManuscriptSources({project, busy, commit, refresh, openC
       })}
     </> : null}
     {project.manuscriptSources?.map(source => <div className={view.record} key={source.evidenceId}>
-      <strong>{source.title}</strong><p dir="auto">{source.passage}</p><small>{source.locator || t("workflow.abstractAvailable")}</small>
+      <h5 className={view.recordTitle}>{source.title}</h5><p dir="auto" className={view.excerpt}>{source.passage}</p><small>{source.locator || t("workflow.abstractAvailable")}</small>
     </div>)}
   </section>;
 }

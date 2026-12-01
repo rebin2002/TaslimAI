@@ -48,20 +48,36 @@
 .stage[aria-selected="true"] .stageIcon { color: #fff; background: #246b6c; }
 .private { display: flex; align-items: flex-start; gap: 8px; border-top: 1px solid #e4ebef; padding-top: 13px; margin: 15px 6px 0; color: #657b89; font-size: 11px; line-height: 1.5; }
 .private svg { flex-shrink: 0; margin-block-start: 2px; }
-.paper { scroll-margin-block-start: 76px; overflow-wrap: anywhere; padding: clamp(17px, 2.6vw, 36px); box-shadow: 0 5px 18px rgb(22 50 67 / 3%); }
+/* Type roles are shared only inside the active workflow panel. */
+.paper {
+  --academic-step-size: 1.5rem;
+  --academic-project-size: 1.125rem;
+  --academic-section-size: 1.125rem;
+  --academic-item-size: 1rem;
+  --academic-body-size: 1rem;
+  --academic-control-size: .875rem;
+  --academic-meta-size: .8125rem;
+  --academic-ink: #183448;
+  --academic-muted: #4d6472;
+  --academic-line: var(--studio-line);
+  scroll-margin-block-start: 76px;
+  overflow-wrap: anywhere;
+  padding: clamp(1.125rem, 2.25vw, 2rem);
+  box-shadow: 0 5px 18px rgb(22 50 67 / 3%);
+}
 .paperHeader, .paperTitle, .draftActions, .saveDraft { display: flex; align-items: center; }
-.paperHeader { justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--studio-line); }
+.paperHeader { justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 1rem; margin-bottom: 1.125rem; border-bottom: 1px solid var(--studio-line); }
 .paperTitle { gap: 11px; }
-.paperTitle h2 { margin: 0; color: #152f41; font-size: clamp(21px, 2.1vw, 29px); font-weight: 680; line-height: 1.2; letter-spacing: -.035em; }
-.stepIndex { display: grid; place-items: center; width: 32px; height: 32px; color: #1d6667; background: #edf6f4; border: 1px solid #d0e5e0; border-radius: 50%; font-size: 11px; font-weight: 760; font-variant-numeric: tabular-nums; }
+.paperTitle h2 { margin: 0; color: var(--academic-ink); font-size: var(--academic-step-size); font-weight: 700; line-height: 1.25; letter-spacing: -.025em; }
+.stepIndex { display: grid; place-items: center; width: 1.875rem; height: 1.875rem; flex: none; color: #1d6667; background: #edf6f4; border: 1px solid #d0e5e0; border-radius: 50%; font-size: var(--academic-meta-size); font-weight: 650; font-variant-numeric: tabular-nums; }
 .draftActions { color: #304b5e; border: 1px solid #cfdae1; border-radius: 8px; }
 .saveDraft, .more summary { min-height: 36px; }
-.saveDraft { padding: 0 10px; gap: 6px; border: 0; background: transparent; font-size: 12px; font-weight: 650; color: inherit; cursor: pointer; }
+.saveDraft { padding: 0 10px; gap: 6px; border: 0; background: transparent; font-size: var(--academic-control-size); font-weight: 600; color: inherit; cursor: pointer; }
 .more { position: relative; border-inline-start: 1px solid #d7e1e6; }
 .more summary { display: grid; place-items: center; list-style: none; width: 29px; cursor: pointer; }
 .more summary::-webkit-details-marker { display: none; }
-.more button { position: absolute; z-index: 2; inset-inline-end: 0; top: 100%; min-width: max-content; margin-top: 4px; padding: 9px 13px; border: 1px solid #ccd8df; border-radius: 6px; background: white; color: #693832; font-size: 12px; }
-.feedback { margin: 0 0 10px; color: #175c55; font-size: 12px; }
+.more button { position: absolute; z-index: 2; inset-inline-end: 0; top: 100%; min-width: max-content; margin-top: 4px; padding: 9px 13px; border: 1px solid #ccd8df; border-radius: 6px; background: white; color: #693832; font-size: var(--academic-control-size); }
+.feedback { margin: 0 0 10px; color: #175c55; font-size: var(--academic-control-size); }
 .page :where(a,button,summary,[role="tabpanel"]):focus-visible { outline: 3px solid #438db8; outline-offset: 3px; }
 @media (max-width: 780px) {
   .page { padding-block-start: 5px; }
@@ -74,11 +90,11 @@
   .stage { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 1px; text-align: center; border-radius: 7px; }
   .stageIcon, .stage[aria-selected="true"] .stageIcon { flex-basis: 22px; width: 23px; height: 22px; color: currentColor; background: transparent; }
   .stageLabel strong { font-size: 11px; }
-  .paper { padding: 17px; border-radius: 11px; }
+  .paper { --academic-step-size: 1.375rem; padding: 1rem; border-radius: 11px; }
   .paperHeader { margin-bottom: 16px; padding-bottom: 13px; }
 }
 .emptyStep { display: grid; gap: 13px; justify-items: start; }
-.emptyStep p { margin: 0; color: #4c6473; font-size: 14px; line-height: 1.6; }
+.emptyStep p { margin: 0; color: var(--academic-muted); font-size: var(--academic-body-size); line-height: 1.6; }
 .emptyStep details { width: 100%; margin-top: 8px; }
 .projectHero { align-items: center; padding: 19px clamp(20px, 2.5vw, 36px); border-radius: 14px; }
 .projectHero h1 { max-width: none; margin: 7px 0 0; font-size: clamp(25px, 2.5vw, 37px); }

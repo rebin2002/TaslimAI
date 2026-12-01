@@ -1,6 +1,55 @@
-.design { border-block: 1px solid var(--line, #dce3eb); padding-block: .85rem; min-width: 0; }
-.design summary { cursor: pointer; color: var(--text, #192936); font-size: .92rem; font-weight: 650; }
-.design summary span { margin-inline-start: .65rem; color: var(--muted, #566777); font-weight: 400; overflow-wrap: anywhere; }
-.options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .85rem; padding-block-start: .9rem; }
-.options label { display: grid; gap: .35rem; min-width: 0; font-size: .81rem; font-weight: 600; }
-.options select { width: 100%; min-width: 0; background: var(--surface, #fff); color: inherit; font: inherit; border: 1px solid var(--line, #dce3eb); border-radius: .55rem; padding: .6rem .65rem; }
+.design {
+  min-width: 0;
+  border: 1px solid var(--academic-line);
+  border-radius: .625rem;
+}
+.design > summary {
+  padding: .625rem .875rem;
+  cursor: pointer;
+  color: var(--academic-ink);
+  font-size: var(--academic-item-size);
+  font-weight: 600;
+  line-height: 1.5;
+}
+.design > summary::marker { color: var(--academic-muted); }
+.design summary span {
+  margin-inline-start: .625rem;
+  color: var(--academic-muted);
+  font-size: var(--academic-control-size);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.design[open] > summary { border-block-end: 1px solid var(--academic-line); }
+.options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: .75rem;
+  padding: .875rem;
+}
+.options label {
+  display: grid;
+  align-content: start;
+  gap: .375rem;
+  min-width: 0;
+  color: var(--academic-ink);
+  font-size: var(--academic-control-size);
+  font-weight: 600;
+  line-height: 1.5;
+}
+.design .options select {
+  width: 100%;
+  min-width: 0;
+  color: var(--academic-ink);
+  font-size: var(--academic-control-size);
+  font-weight: 400;
+  line-height: 1.5;
+}
+.design > p, .design > button {
+  margin: .875rem;
+  font-size: var(--academic-control-size);
+  line-height: 1.5;
+}
+
+@media (max-width: 560px) {
+  .design .options select { font-size: var(--academic-body-size); }
+}
