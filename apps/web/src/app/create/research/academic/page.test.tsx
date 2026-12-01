@@ -13,18 +13,18 @@ describe("Academic Research Studio route authentication boundary", () => {
   const route = readFileSync(new URL("./page.tsx", import.meta.url), "utf8");
 
   it("checks the session on the server before rendering the academic studio", () => {
-    expect(route).toContain('import { requireAuthenticatedPage } from "@/lib/serverAuth";');
+    expect(route).toContain('import { internalReturnPath, requireAuthenticatedPage } from "@/lib/serverAuth";');
     expect(route).toContain('import { isAcademicResearchVisible } from "@/lib/academicResearchVisibility";');
     expect(route).toContain('import { notFound } from "next/navigation";');
     expect(route).toContain('export const dynamic = "force-dynamic";');
-    expect(route).toContain("await requireAuthenticatedPage(academicRoute);");
-    const authenticated = route.indexOf("await requireAuthenticatedPage(academicRoute);");
+    expect(route).toContain("await requireAuthenticatedPage(internalReturnPath(academicRoute, query));");
+    const authenticated = route.indexOf("await requireAuthenticatedPage(internalReturnPath(academicRoute, query));");
     const visibilityGate = route.indexOf("if (!isAcademicResearchVisible()) notFound();");
     expect(visibilityGate).toBeGreaterThan(authenticated);
     expect(route).toContain('import { academicRoute } from "@/components/academic/academicRoutes";');
-    expect(route).toContain("export default async function AcademicResearchStudioPage()");
+    expect(route).toContain("export default async function AcademicResearchStudioPage(");
     expect(route).toContain("<ProtectedPage>");
-    expect(route).toContain("<AcademicResearchStudio />");
+    expect(route).toContain("<AcademicResearchStudio initialProjectId={initialProjectId} />");
   });
 
   it("is a sibling route that leaves standard research in place", () => {
