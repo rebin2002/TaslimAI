@@ -11,16 +11,16 @@ const run = promisify(execFile);
 const hosted = process.env.ACADEMY_E2E_HOSTED === "1";
 const liveCatalogs = hosted || process.env.ACADEMY_E2E_LIVE_CATALOGS === "1";
 const journalTitle = "Access to medicines in the study region";
-const bookTitle = "A catalogue guide to medicine access";
+const bookTitle = "A catalogue guide to pharmaceutical market access";
 
 function normalize(text: string) {
   // PDF line wrapping and discretionary hyphens depend on the chosen design.
   return text.normalize("NFKC").replace(/[\s\u00ad]+/g, "");
 }
 
-async function documentText(path: string, format: "docx" | "pdf") {
+async function documentText(path: string, format: "docx" | "pdf", firstPage = false) {
   if (format === "pdf") {
-    const { stdout } = await run("pdftotext", ["-raw", path, "-"]);
+    const { stdout } = await run("pdftotext", [...(firstPage ? ["-f", "1", "-l", "1"] : []), "-raw", path, "-"]);
     return stdout.split("\f").map((page, index) => {
       const lines = page.trimEnd().split("\n");
       // A page footer may fall between two lines of the same paragraph.
@@ -32,9 +32,12 @@ async function documentText(path: string, format: "docx" | "pdf") {
     "import sys, zipfile, xml.etree.ElementTree as ET",
     "with zipfile.ZipFile(sys.argv[1]) as archive:",
     "    root = ET.fromstring(archive.read('word/document.xml'))",
-    "    print(' '.join(node.text or '' for node in root.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t')))",
+    "    w = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'",
+    "    for paragraph in root.find(w + 'body'):",
+    "        if sys.argv[2] == 'first' and any(br.get(w + 'type') == 'page' for br in paragraph.iter(w + 'br')): break",
+    "        print(' '.join(node.text or '' for node in paragraph.iter(w + 't')))",
   ].join("\n");
-  return (await run("python3", ["-c", script, path])).stdout;
+  return (await run("python3", ["-c", script, path, firstPage ? "first" : "all"])).stdout;
 }
 
 if (hosted) test.use({ screenshot: "off", video: "off", trace: "off" });
@@ -145,7 +148,7 @@ test("signed-in Academy research saves, revises and restores the same report wit
   await expect(reviews.getByText(/^Journal article · /i).first()).toBeVisible();
   if (!liveCatalogs) {
     await expect(reviews.getByRole("checkbox", { name: bookTitle, exact: true })).toBeDisabled();
-    await expect(reviews.getByRole("checkbox", { name: "Essential medicines policy handbook", exact: true })).toBeDisabled();
+    await expect(reviews.getByRole("checkbox", { name: "Pharmaceutical market access policy handbook", exact: true })).toBeDisabled();
   }
   const source = liveCatalogs ? reviews.locator('input[type="checkbox"]:enabled').first()
     : reviews.getByRole("checkbox", { name: journalTitle, exact: true });
@@ -337,9 +340,12 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   await page.getByRole("checkbox", { name: "Qualitative", exact: false }).check();
   await page.getByLabel("Working title", { exact: true }).fill(workingTitle);
   await page.getByLabel(/research question/i).fill(
-    "How do pharmaceutical companies and regulatory authorities inform strategic market-access decisions in the Kurdistan Region of Iraq?");
+    "How do Regulatory Affairs professionals and interactions with regulatory authorities inform pharmaceutical companies’ strategic decision-making for market access in the Kurdistan Region of Iraq?");
   await page.getByLabel("Geographic scope", { exact: true }).fill("Kurdistan Region of Iraq");
-  await page.getByLabel("Keywords", { exact: true }).fill("pharmaceutical market access, regulatory affairs");
+  await page.getByLabel("Population or context", { exact: true }).fill(
+    "Pharmaceutical company Regulatory Affairs staff, commercial and market-access managers, and Kurdistan Medicines Control Authority officials and policymakers.");
+  await page.getByLabel("Keywords", { exact: true }).fill(
+    "pharmaceutical market access, regulatory affairs, Kurdistan Region of Iraq, strategic decision-making, pharmaceutical companies, regulatory authorities, stakeholder engagement, Kurdistan Medicines Control Authority");
   const created = page.waitForResponse(response => response.request().method() === "POST"
     && /\/workspaces\/[^/]+\/academic-projects$/.test(new URL(response.url()).pathname));
   await button("Save and prepare plan").click();
@@ -362,11 +368,25 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   expect(discovered.status()).toBe(200);
   const firstReview = await discovered.json() as AcademicProjectDto;
   if (liveCatalogs) {
+    const automatic = firstReview.sources ?? [];
+    const subject = /pharma(?:ceutical|cy|cies)|medicines?|medications?|drugs?/i;
+    const policy = /regulat|market|registration|pricing|access|procurement|reimbursement|polic(?:y|ies)/i;
+    const geography = /\b(?:Iraq(?:i)?|Kurdist[aâ]n|Erbil|D[uo]h[ou]k|Sul[ae]imani\w*)\b/i;
+    const sectorLeads = automatic.filter(source => subject.test(source.title) && policy.test(source.title));
+    const regionalLeads = sectorLeads.filter(source => geography.test(source.title + " " + (source.abstract ?? "")));
+    const describe = (source: (typeof automatic)[number]) => ({
+      title: source.title, doi: source.doi, isbn: source.isbn, url: source.url, accessLevel: source.accessLevel,
+    });
     await writeFile(testInfo.outputPath("automatic-catalog-records.json"), JSON.stringify({
-      geographicScope: firstReview.plan?.geographicScope,
-      searchQueries: firstReview.plan?.searchStrategy,
-      records: (firstReview.sources ?? []).slice(0, 4).map(source => ({ title: source.title, doi: source.doi })),
+      geographicScope: firstReview.plan?.geographicScope, searchQueries: firstReview.plan?.searchStrategy,
+      sourceCount: automatic.length, partial: firstReview.discoveryPartial,
+      records: automatic.slice(0, 4).map(describe), regionalLeads: regionalLeads.map(describe),
+      topicLeads: sectorLeads.slice(0, 6).map(describe),
     }, null, 2));
+    expect(automatic.length).toBeLessThanOrEqual(firstReview.maxDiscoverySources!);
+    expect(automatic.every(source => !source.userProvided)).toBe(true);
+    expect(regionalLeads.some(source => source.doi || source.isbn || source.url),
+      "Plan approval should find a verifiable Iraqi medicines-policy or pharmaceutical-market work before anyone adds a source.").toBe(true);
   }
 
   // Use both public lookup paths. Select the exact work, even if discovery also
@@ -519,6 +539,7 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
   expect(saved.sources.find(s => s.citationId === pdfSource!.sourceId)?.fullTextAccessed).toBe(true);
   expect(saved.assessment?.kind).toBe("ResearchProposal");
   expect(saved.assessment?.reviewedSourceCount).toBe(2);
+  expect(saved.assessment?.isPreliminary).toBe(true);
   await page.getByRole("button", { name: /synthetic layout preview for/i }).first().click();
   for (const format of ["docx", "pdf"] as const) {
     const downloaded = page.waitForEvent("download");
@@ -526,6 +547,9 @@ test("saved Academy project replaces reviewed sources by exact title or DOI and 
     const file = testInfo.outputPath(`project-sources.${format}`);
     await (await downloaded).saveAs(file);
     const output = normalize(await documentText(file, format));
+    const cover = normalize(await documentText(file, format, true));
+    expect(cover).toContain(normalize(saved.title));
+    expect(cover).toContain(normalize("Research proposal · The evidence is preliminary."));
     expect(output).toContain(normalize(passage));
     expect(output).not.toContain(normalize(unrelated));
     expect(output).toContain(normalize(pdfTitle));

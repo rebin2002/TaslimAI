@@ -59,7 +59,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
         if (!string.IsNullOrWhiteSpace(request.ProgrammeRequirements))
             inclusion.Add("Check the student's programme notes before finalizing scope: " + request.ProgrammeRequirements.Trim());
 
-        var queries = new AcademicSearchTopics(request.Keywords, request.GeographicScope).Queries(request);
+        var queries = AcademicPlanSearchQueries.Build(request);
         var filters = new List<string>
         {
             "Verify source type, publication details, and access level before citing.",

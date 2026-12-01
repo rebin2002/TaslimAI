@@ -145,8 +145,8 @@ public static class AcademicReportPdfRenderer
                             });
                             text.Span(spec.H1Uppercase ? report.Title.ToUpperInvariant() : report.Title);
                         });
-                        if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                            column.Item().AlignCenter().Text(report.Subtitle!);
+                        if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                            column.Item().AlignCenter().Text(report.CoverSubtitle!);
                         column.Item().AlignCenter().Text(report.SavedDate);
                         column.Item().PageBreak();
                     }
@@ -159,8 +159,8 @@ public static class AcademicReportPdfRenderer
                             text.DefaultTextStyle(style => style.FontFamily(headingFont).FontSize((float)spec.HeadingSizePt(1)).FontColor(textColor));
                             text.Span(spec.H1Uppercase ? report.Title.ToUpperInvariant() : report.Title);
                         });
-                        if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                            column.Item().AlignCenter().Text(report.Subtitle!);
+                        if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                            column.Item().AlignCenter().Text(report.CoverSubtitle!);
                     }
 
                     if (spec.IncludesApprovalPage)
