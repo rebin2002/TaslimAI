@@ -75,6 +75,55 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
     }
 
     [Fact]
+    public async Task Source_case_variant_manual_replay_gets_duplicate_and_conflict_acks_without_second_event_or_launch()
+    {
+        var previous = Environment.GetEnvironmentVariable(SecretVariable);
+        Environment.SetEnvironmentVariable(SecretVariable, Secret);
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory();
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            var externalId = $"evt-case-replay-{Guid.NewGuid():N}";
+            var payload = Payload(externalId);
+            using var firstRequest = Request(externalId, payload);
+            using var first = await client.SendAsync(firstRequest);
+            Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
+            using var accepted = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
+            var internalId = accepted.RootElement.GetProperty("eventId").GetString();
+
+            using var replayRequest = Request(externalId, payload, ManusBridgeWaveLaunchProvider.Key.ToUpperInvariant());
+            using var replay = await client.SendAsync(replayRequest);
+            Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+            using var duplicate = JsonDocument.Parse(await replay.Content.ReadAsStringAsync());
+            Assert.Equal("duplicate", duplicate.RootElement.GetProperty("status").GetString());
+            Assert.Equal(externalId, duplicate.RootElement.GetProperty("externalEventId").GetString());
+            Assert.Equal(internalId, duplicate.RootElement.GetProperty("eventId").GetString());
+
+            var changedPayload = MutatedPayloadForSameReceiptId(externalId);
+            using var conflictRequest = Request(externalId, changedPayload, ManusBridgeWaveLaunchProvider.Key.ToUpperInvariant());
+            using var conflict = await client.SendAsync(conflictRequest);
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            using var conflictBody = JsonDocument.Parse(await conflict.Content.ReadAsStringAsync());
+            Assert.Equal("payload_conflict", conflictBody.RootElement.GetProperty("status").GetString());
+            Assert.Equal(externalId, conflictBody.RootElement.GetProperty("externalEventId").GetString());
+            Assert.Equal(internalId, conflictBody.RootElement.GetProperty("eventId").GetString());
+            Assert.Equal("idempotency_key_payload_conflict", conflictBody.RootElement.GetProperty("reason").GetString());
+
+            Assert.Equal(0, isolatedFactory.ProviderProbe.ProviderCalls);
+            using var scope = isolatedFactory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().Where(item => item.ExternalEventId == externalId).ToListAsync());
+            Assert.Equal(ManusBridgeWaveLaunchProvider.Key, stored.SourceSystem);
+            Assert.Equal(payload, stored.SignalJson);
+            Assert.Empty(await db.AutopilotWaveLaunchTasks.ToListAsync());
+        }
+        finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
+    }
+
+    [Fact]
     public async Task Legacy_experimental_not_accepted_v2_hmac_is_not_accepted_by_the_current_v1_http_receiver()
     {
         var previous = Environment.GetEnvironmentVariable(SecretVariable);
@@ -419,7 +468,7 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
         })
     });
 
-    private static HttpRequestMessage Request(string externalId, string payload)
+    private static HttpRequestMessage Request(string externalId, string payload, string sourceSystem = ManusBridgeWaveLaunchProvider.Key)
     {
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
         var signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(Secret), Encoding.UTF8.GetBytes($"{timestamp}.{payload}"));
@@ -427,7 +476,7 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
-        request.Headers.Add("X-Autopilot-Source", ManusBridgeWaveLaunchProvider.Key);
+        request.Headers.Add("X-Autopilot-Source", sourceSystem);
         request.Headers.Add("X-Autopilot-Event-Id", externalId);
         request.Headers.Add("X-Autopilot-Event-Type", AutopilotEventTypes.WaveTaskCompleted);
         request.Headers.Add("X-Autopilot-Timestamp", timestamp);

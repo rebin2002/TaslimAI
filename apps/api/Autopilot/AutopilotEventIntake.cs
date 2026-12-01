@@ -151,8 +151,7 @@ public sealed class AutopilotEventIntake(
         var payloadHash = authenticator.ComputePayloadHash(request.PayloadJson);
         var idempotencyKey = BuildIdempotencyKey(source, externalId);
 
-        var existing = await db.AutopilotEvents.AsNoTracking()
-            .FirstOrDefaultAsync(item => item.SourceSystem == source && item.ExternalEventId == externalId, cancellationToken);
+        var existing = await FindByIdentityAsync(idempotencyKey, cancellationToken);
 
         if (existing is not null)
         {
@@ -258,8 +257,7 @@ public sealed class AutopilotEventIntake(
         {
             // A concurrent delivery won the race; the queue already holds one copy.
             db.Entry(intakeEvent).State = EntityState.Detached;
-            var winner = await db.AutopilotEvents.AsNoTracking()
-                .FirstOrDefaultAsync(item => item.SourceSystem == source && item.ExternalEventId == externalId, cancellationToken);
+            var winner = await FindByIdentityAsync(idempotencyKey, cancellationToken);
             if (winner is null) throw;
             if (!string.Equals(winner.PayloadHash, payloadHash, StringComparison.Ordinal))
             {
@@ -350,8 +348,7 @@ public sealed class AutopilotEventIntake(
         var payloadHash = authenticator.ComputePayloadHash(payload);
         var idempotencyKey = BuildIdempotencyKey(source, externalId);
 
-        var existing = await db.AutopilotEvents.AsNoTracking()
-            .FirstOrDefaultAsync(item => item.SourceSystem == source && item.ExternalEventId == externalId, cancellationToken);
+        var existing = await FindByIdentityAsync(idempotencyKey, cancellationToken);
         if (existing is not null)
         {
             // A repeated poll of the same terminal state is acknowledged and never re-applied.
@@ -399,8 +396,7 @@ public sealed class AutopilotEventIntake(
         catch (DbUpdateException)
         {
             db.Entry(intakeEvent).State = EntityState.Detached;
-            var winner = await db.AutopilotEvents.AsNoTracking()
-                .FirstOrDefaultAsync(item => item.SourceSystem == source && item.ExternalEventId == externalId, cancellationToken);
+            var winner = await FindByIdentityAsync(idempotencyKey, cancellationToken);
             if (winner is null) throw;
             if (!string.Equals(winner.PayloadHash, payloadHash, StringComparison.Ordinal))
                 return new AutopilotIntakeResult(AutopilotIntakeOutcomes.PayloadConflict, winner.Id, "idempotency_key_payload_conflict");
@@ -594,8 +590,13 @@ public sealed class AutopilotEventIntake(
         return count == 1;
     }
 
+    // Source identity is case-insensitive, while external event IDs remain case-sensitive.
     public static string BuildIdempotencyKey(string sourceSystem, string externalEventId) =>
         $"autopilot:{sourceSystem.Trim().ToLowerInvariant()}:{externalEventId.Trim()}";
+
+    private Task<AutopilotEvent?> FindByIdentityAsync(string idempotencyKey, CancellationToken cancellationToken) =>
+        db.AutopilotEvents.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.IdempotencyKey == idempotencyKey, cancellationToken);
 
     private static string Bounded(string? value, int max)
     {
