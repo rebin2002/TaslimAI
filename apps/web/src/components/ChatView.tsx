@@ -51,7 +51,10 @@ function formatFileSize(sizeBytes: number) {
 }
 
 export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
-  const { workspace } = useAuth();
+  const { user, workspace } = useAuth();
+  const userId = user?.id;
+  const workspaceId = workspace?.id;
+  const workspaceRole = workspace?.role;
   const { t } = useLocale();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -99,19 +102,22 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
   const selectedProject = useMemo(() => projects.find((project) => project.id === (selected?.projectId ?? selectedProjectId)) ?? null, [projects, selected?.projectId, selectedProjectId]);
 
   const loadConversations = useCallback(async (signal?: AbortSignal) => {
-    if (!workspace) return;
-    return api.listConversations(workspace.id, "Active", signal);
-  }, [workspace]);
+    if (!workspaceId) return;
+    return api.listConversations(workspaceId, "Active", signal);
+  }, [workspaceId]);
 
   useEffect(() => {
-    if (!workspace) return;
+    if (!workspaceId) return;
     let active = true;
     const controller = new AbortController();
-    void api.listProjects(workspace.id, "Active", controller.signal)
-      .then((items) => { if (active) setProjects(items); })
-      .catch((caught) => { if (active && !isAbortError(caught)) setProjects([]); });
+    queueMicrotask(() => {
+      if (!active) return;
+      void api.listProjects(workspaceId, "Active", controller.signal)
+        .then((items) => { if (active) setProjects(items); })
+        .catch((caught) => { if (active && !isAbortError(caught)) setProjects([]); });
+    });
     return () => { active = false; controller.abort(); };
-  }, [workspace]);
+  }, [userId, workspaceId, workspaceRole]);
 
   useEffect(() => {
     cancelActiveStream();
@@ -130,7 +136,8 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
     });
     const controller = new AbortController();
     // Loading persisted conversation state is an external synchronization.
-    void (async () => {
+    queueMicrotask(async () => {
+      if (!active) return;
       try {
         const items = await loadConversations(controller.signal);
         if (!active) return;
@@ -156,9 +163,9 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
       } finally {
         if (active) setLoading(false);
       }
-    })();
+    });
     return () => { active = false; controller.abort(); };
-  }, [cancelActiveStream, conversationId, loadConversations, requestedProjectId, t]);
+  }, [cancelActiveStream, conversationId, loadConversations, requestedProjectId, t, userId, workspaceRole]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: generating ? "auto" : "smooth", block: "end" });
