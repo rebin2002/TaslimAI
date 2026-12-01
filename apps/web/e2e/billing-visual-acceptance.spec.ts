@@ -1,4 +1,4 @@
-import { type Page, type Route } from "@playwright/test";
+import type { Page, Route, TestInfo } from "@playwright/test";
 import { test, expect } from "./fixtures";
 import { appendFileSync, copyFileSync, mkdirSync } from "node:fs";
 
@@ -344,30 +344,39 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
     test.skip(BASELINE, "cross-route walk only applies to the fixed head build");
     await page.addInitScript(() => window.localStorage.setItem("taslim-locale", "en"));
     await mockBillingSurface(page);
-    await page.setViewportSize({ width: 1440, height: 900 });
-    const snapshot = async () => page.evaluate(() => {
-      const serialize = (el: Element) => {
-        const r = (el as HTMLElement).getBoundingClientRect();
-        const styles = getComputedStyle(el as HTMLElement);
-        return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}|${styles.display}|${styles.padding}|${styles.margin}|${styles.fontSize}`;
-      };
-      const cards = Array.from(document.querySelectorAll(".account-card")).map(serialize);
-      const header = document.querySelector("h1") ? serialize(document.querySelector("h1") as Element) : "";
-      return JSON.stringify({ scrollWidth: document.documentElement.scrollWidth, header, cards });
-    });
-    await page.goto("/account");
-    await expect(page.getByRole("heading", { name: /^account$/i })).toBeVisible();
-    const before = await snapshot();
-    await page.goto("/account/billing");
-    await expect(page.locator(".billing-page")).toBeVisible();
-    await page.goto("/account");
-    await expect(page.getByRole("heading", { name: /^account$/i })).toBeVisible();
-    const after = await snapshot();
-    expect(after, "geometry and computed styles of /account match the pre-billing-visit capture").toBe(before);
-    const billingRoots = await page.locator(".billing-page").count();
-    expect(billingRoots, "billing route root class is not present off-route").toBe(0);
-    const shotPath = testInfo.outputPath("billing-cross-route-walk-account.png");
-    await page.screenshot({ path: shotPath, fullPage: true });
-    await testInfo.attach("billing-cross-route-walk-account", { path: shotPath, contentType: "image/png" });
+    await verifyCrossRouteGeometry(page, testInfo);
+  });
+
+  test("cross-route CSS collision walk with the signed-in API session", async ({ authenticatedPage: page }, testInfo) => {
+    await page.addInitScript(() => window.localStorage.setItem("taslim-locale", "en"));
+    await verifyCrossRouteGeometry(page, testInfo);
   });
 });
+
+async function verifyCrossRouteGeometry(page: Page, testInfo: TestInfo) {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const snapshot = async () => page.evaluate(() => {
+    const serialize = (el: Element) => {
+      const r = (el as HTMLElement).getBoundingClientRect();
+      const styles = getComputedStyle(el as HTMLElement);
+      return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}|${styles.display}|${styles.padding}|${styles.margin}|${styles.fontSize}`;
+    };
+    const cards = Array.from(document.querySelectorAll(".account-card")).map(serialize);
+    const header = document.querySelector("h1") ? serialize(document.querySelector("h1") as Element) : "";
+    return JSON.stringify({ scrollWidth: document.documentElement.scrollWidth, header, cards });
+  });
+  await page.goto("/account");
+  await expect(page.getByRole("heading", { name: /^account$/i })).toBeVisible();
+  const before = await snapshot();
+  await page.goto("/account/billing");
+  await expect(page.locator(".billing-page")).toBeVisible();
+  await page.goto("/account");
+  await expect(page.getByRole("heading", { name: /^account$/i })).toBeVisible();
+  const after = await snapshot();
+  expect(after, "geometry and computed styles of /account match the pre-billing-visit capture").toBe(before);
+  const billingRoots = await page.locator(".billing-page").count();
+  expect(billingRoots, "billing route root class is not present off-route").toBe(0);
+  const shotPath = testInfo.outputPath("billing-cross-route-walk-account.png");
+  await page.screenshot({ path: shotPath, fullPage: true });
+  await testInfo.attach("billing-cross-route-walk-account", { path: shotPath, contentType: "image/png" });
+}
