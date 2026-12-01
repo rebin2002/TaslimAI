@@ -67,13 +67,13 @@ public sealed class AcademicDiscoveryWorkflowTests
             return AcademicFixture.Json(filter switch
             {
                 "type:book" => """
-                    {"results":[{"id":"https://openalex.org/W10","title":"A scholarly monograph","type":"book","doi":"https://doi.org/10.5555/monograph","publication_year":2021}]}
+                    {"results":[{"id":"https://openalex.org/W10","title":"Essential medicines: a scholarly monograph","type":"book","doi":"https://doi.org/10.5555/monograph","publication_year":2021}]}
                     """,
                 "type:book-chapter" => """
-                    {"results":[{"id":"https://openalex.org/W11","title":"A review chapter","type":"book-chapter","doi":"https://doi.org/10.5555/chapter"}]}
+                    {"results":[{"id":"https://openalex.org/W11","title":"Essential medicines review chapter","type":"book-chapter","doi":"https://doi.org/10.5555/chapter"}]}
                     """,
                 _ => """
-                    {"results":[{"id":"https://openalex.org/W12","title":"A journal study","type":"article","doi":"https://doi.org/10.5555/journal","abstract_inverted_index":{"Study":[0],"findings":[1]}}]}
+                    {"results":[{"id":"https://openalex.org/W12","title":"Essential medicines journal study","type":"article","doi":"https://doi.org/10.5555/journal","abstract_inverted_index":{"Study":[0],"findings":[1]}},{"id":"https://openalex.org/W19","title":"Primary care geography","type":"article","doi":"https://doi.org/10.5555/off-topic","abstract_inverted_index":{"Unrelated":[0],"topic":[1]}}]}
                     """,
             });
         });
@@ -83,7 +83,7 @@ public sealed class AcademicDiscoveryWorkflowTests
         var service = new AcademicSourceDiscoveryService([works], [books], [], options, AcademicFixture.Logger<AcademicSourceDiscoveryService>());
         var request = AcademicWorkflowFixtures.Request("focused") with
         {
-            Keywords = ["essential medicines"], AllowedSourceTypes = includeBooks ? ["journal_article", "book", "book_chapter"] : ["journal_article"],
+            Keywords = ["essential medicines"], GeographicScope = "Iraq", AllowedSourceTypes = includeBooks ? ["journal_article", "book", "book_chapter"] : ["journal_article"],
         };
         var snapshot = new AcademicWorkflowSnapshot
         {
@@ -103,6 +103,8 @@ public sealed class AcademicDiscoveryWorkflowTests
         Assert.InRange(result.Usage.ProviderCalls, 1, 12);
         var sources = result.Output!.Sources!;
         Assert.Contains(sources, source => source.SourceType == "journal_article" && source.AbstractText == "Study findings");
+        Assert.DoesNotContain(sources, source => source.IdentifierValue == "10.5555/off-topic");
+        Assert.Equal("essential medicines Iraq", requests.First(item => item.filter is null).search);
         if (includeBooks)
         {
             Assert.Equal(("essential medicines", "type:book"), requests[0]);
@@ -118,6 +120,30 @@ public sealed class AcademicDiscoveryWorkflowTests
             Assert.Equal(0, bookHttp.RequestCount);
             Assert.Single(sources);
         }
+    }
+
+    [Theory]
+    [InlineData("Medicinal plants used on Safeen Mountain in the Kurdistan Region of Iraq", "Different preparations are used by herbalists.", false)]
+    [InlineData("Commercial tomato paste in Kurdistan Region of Iraq", "A study of market standards and the quality of local food products.", false)]
+    [InlineData("The adoption of healthcare information systems in Kurdistan Region of Iraq", "Adoption of hospital software and information systems.", false)]
+    [InlineData("Water quality in the Kurdistan Region of Iraq", "Screening rivers for pollution.", false)]
+    [InlineData("Industry interactions and registration", "Regulatory affairs staff described market access decisions at multinational companies.", true)]
+    public void Regional_overlap_alone_cannot_qualify_a_catalog_abstract(string title, string summary, bool relevant)
+    {
+        var topics = new AcademicSearchTopics(["pharmaceutical market access", "regulatory affairs", "Kurdistan Region of Iraq",
+            "strategic decision-making", "pharmaceutical companies", "regulatory authorities", "stakeholder engagement",
+            "Kurdistan Medicines Control Authority"], "Kurdistan Region of Iraq");
+        var record = new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W10", Title = title, SourceType = "journal_article", AccessLevel = CatalogAccess.Abstract, Abstract = summary };
+        Assert.Equal(relevant, topics.Relevance(record) > 0);
+    }
+
+    [Theory]
+    [InlineData("سياسة الدواء", "تأثير سياسة الدواء على المرضى")]
+    [InlineData("医药监管", "地方医药监管与社会发展")]
+    public void Subject_matching_accepts_non_latin_research_terms(string keyword, string title)
+    {
+        var topics = new AcademicSearchTopics([keyword], null);
+        Assert.True(topics.Relevance(new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W10", Title = title, SourceType = "book", AccessLevel = CatalogAccess.Metadata }) > 0);
     }
 
     [Fact]

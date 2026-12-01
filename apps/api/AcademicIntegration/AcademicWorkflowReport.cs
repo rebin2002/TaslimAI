@@ -52,13 +52,15 @@ public sealed class AcademicWorkflowReport
         var rank = 0;
         foreach (var source in snapshot.Sources.Where(source => cited.Contains(source.SourceId)))
         {
-            if (source.IsRetracted || !AcademicAccessRules.MayCarryContent(source.AccessLevel) || string.IsNullOrWhiteSpace(source.AbstractText)
+            var pdf = source.ReviewedPdf;
+            if (source.IsRetracted || !AcademicAccessRules.MayCarryContent(source.AccessLevel)
+                || (pdf is null ? string.IsNullOrWhiteSpace(source.AbstractText) : !AcademicPdfEvidence.HasReviewedPassage(source))
                 || string.IsNullOrWhiteSpace(source.SourceId) || source.SourceId.Length > 16)
-                throw new InvalidOperationException("The academic report citation does not match a reviewed scholarly abstract.");
+                throw new InvalidOperationException("The academic report citation has no reviewed source content.");
 
             var url = source.Url?.Length <= 2_000 && ResearchCitationUrlPolicy.IsSafe(source.Url) ? source.Url : null;
             var citation = AcademicScholarlyCitation.FromSource(source, snapshot.Plan?.CitationStyle ?? snapshot.Request.CitationStyle);
-            if (url is null && citation.Doi is null && citation.Isbn is null)
+            if (pdf is null && url is null && citation.Doi is null && citation.Isbn is null)
                 throw new InvalidOperationException("The academic report reference has no usable public identifier.");
             job.ResearchSources.Add(new ResearchSource
             {
@@ -73,8 +75,8 @@ public sealed class AcademicWorkflowReport
                 Domain = url is null ? string.Empty : Bounded(new Uri(url).IdnHost, 160),
                 PublishedAt = source.PublicationYear is int year ? new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Utc) : null,
                 RetrievedAt = snapshot.Stage(AcademicStage.Discover).CompletedAtUtc ?? snapshot.UpdatedAtUtc,
-                // Preserve the actual abstract as abstract content. Never mark it as a held source document.
-                ExtractedText = Bounded(source.AbstractText, 20_000),
+                StoredFileId = pdf?.FileId,
+                ExtractedText = Bounded(pdf?.Passage ?? source.AbstractText!, 20_000),
                 MetadataJson = JsonSerializer.Serialize(citation, AcademicReportPayload.Json),
                 Rank = ++rank,
                 IsSelected = true,
