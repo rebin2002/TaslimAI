@@ -3,7 +3,10 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
@@ -474,8 +477,11 @@ public sealed class AutopilotEventDispatchIntegrationTests
     [Theory]
     [InlineData("unsigned", 401)]
     [InlineData("bad_mac", 401)]
+    [InlineData("malformed_signature", 401)]
     [InlineData("malformed_timestamp", 401)]
     [InlineData("stale_timestamp", 400)]
+    [InlineData("stale_timestamp_10m", 400)]
+    [InlineData("future_timestamp", 400)]
     [InlineData("out_of_range_timestamp", 400)]
     public async Task Invalid_signature_or_timestamp_is_rejected_before_fence_acquisition(string mode, int expectedStatus)
     {
@@ -498,6 +504,8 @@ public sealed class AutopilotEventDispatchIntegrationTests
             {
                 "malformed_timestamp" => "not-a-unix-timestamp",
                 "stale_timestamp" => DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds().ToString(),
+                "stale_timestamp_10m" => DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds().ToString(),
+                "future_timestamp" => DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds().ToString(),
                 "out_of_range_timestamp" => "9223372036854775807",
                 _ => DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),
             };
@@ -508,22 +516,36 @@ public sealed class AutopilotEventDispatchIntegrationTests
             content.Headers.Add("X-Autopilot-Timestamp", timestamp);
             if (!string.Equals(mode, "unsigned", StringComparison.Ordinal))
             {
-                var signature = string.Equals(mode, "bad_mac", StringComparison.Ordinal)
-                    ? new string('0', 64)
-                    : ComputeSignature(timestamp, payload);
+                var signature = mode switch
+                {
+                    "bad_mac" => new string('0', 64),
+                    "malformed_signature" => "not-a-hex-signature",
+                    _ => ComputeSignature(timestamp, payload),
+                };
                 content.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
             }
 
             using (var response = await client.PostAsync("/api/autopilot/events", content))
             {
                 Assert.Equal((HttpStatusCode)expectedStatus, response.StatusCode);
+                if (expectedStatus == (int)HttpStatusCode.BadRequest)
+                {
+                    using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                    Assert.Equal("AUTOPILOT_EVENT_REJECTED",
+                        error.RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
             }
 
             Assert.Equal(0, locks.AcquireCalls);
             using var verify = factory.Services.CreateScope();
             var db = verify.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            Assert.Empty(await db.AutopilotEvents.ToListAsync());
-            Assert.Empty(await db.AutopilotAuditEvents.ToListAsync());
+            Assert.Empty(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotAuditEvents.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotRuns.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotWaveTasks.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotGateEvaluations.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotWaveLaunchBatches.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotWaveLaunchTasks.AsNoTracking().ToListAsync());
         }
         finally
         {
@@ -789,6 +811,218 @@ public sealed class AutopilotEventDispatchIntegrationTests
         }
         finally
         {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previousSecret);
+        }
+    }
+
+    [Fact]
+    public async Task Twenty_concurrent_identical_signed_deliveries_share_one_durable_event_under_the_fence()
+    {
+        var previousSecret = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", SigningSecret);
+        var locks = new FirstRenewalBlockingFenceLockService(expectedContenders: 19, failFirstRelease: false);
+        Task<(HttpStatusCode StatusCode, string Body)[]>? deliveries = null;
+        try
+        {
+            using var factory = new DispatchTestFactory
+            {
+                DisableRateLimitsForSyntheticBurst = true,
+                LockServiceOverride = _ => locks,
+            };
+            using var client = factory.CreateClient();
+            using (var setup = factory.Services.CreateScope())
+                await setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+
+            var eventId = $"evt-fenced-identical-{Guid.NewGuid():N}";
+            var payload = ReceiverContractPayload(
+                eventId,
+                $"wave-fenced-identical-{Guid.NewGuid():N}",
+                $"task-fenced-identical-{Guid.NewGuid():N}");
+            var rawBody = Encoding.UTF8.GetBytes(payload);
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var signature = ComputeSignature(timestamp, rawBody);
+
+            deliveries = Task.WhenAll(Enumerable.Range(0, 20).Select(async _ =>
+            {
+                using var request = CreateSignedByteRequest(rawBody, timestamp, signature, eventId);
+                using var response = await client.SendAsync(request);
+                return (response.StatusCode, await response.Content.ReadAsStringAsync());
+            }));
+
+            await locks.WaitForExpectedContendersAsync();
+            locks.ContinueFirstRenewal();
+            var responses = await deliveries;
+            Assert.Equal(1, responses.Count(item => item.StatusCode == HttpStatusCode.Accepted));
+            Assert.Equal(19, responses.Count(item => item.StatusCode == HttpStatusCode.ServiceUnavailable));
+            Assert.DoesNotContain(responses, item => item.StatusCode == HttpStatusCode.OK);
+            Assert.All(responses.Where(item => item.StatusCode == HttpStatusCode.ServiceUnavailable), item =>
+                Assert.Contains("AUTOPILOT_EVENT_RETRY", item.Body, StringComparison.Ordinal));
+
+            using (var retryRequest = CreateSignedByteRequest(rawBody, timestamp, signature, eventId))
+            using (var retry = await client.SendAsync(retryRequest))
+            {
+                Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+                using var acknowledgement = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
+                Assert.Equal("duplicate", acknowledgement.RootElement.GetProperty("status").GetString());
+            }
+
+            using var verify = factory.Services.CreateScope();
+            var db = verify.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().Where(item =>
+                item.SourceSystem == ManusBridgeWaveLaunchProvider.Key && item.ExternalEventId == eventId).ToListAsync());
+            Assert.Equal(payload, stored.SignalJson);
+            Assert.Equal(rawBody, Encoding.UTF8.GetBytes(stored.SignalJson!));
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(rawBody)).ToLowerInvariant(), stored.PayloadHash);
+            Assert.Equal(AutopilotEventStatuses.Queued, stored.Status);
+            Assert.True(stored.SignatureVerified);
+            Assert.True(stored.ReplayProtected);
+            Assert.Equal(1, await db.AutopilotEvents.CountAsync(item => item.ExternalEventId == eventId));
+            await AssertNoWaveLaunchSideEffectsAsync(factory);
+        }
+        finally
+        {
+            locks.ContinueFirstRenewal();
+            if (deliveries is not null)
+            {
+                try { _ = await deliveries.WaitAsync(TimeSpan.FromSeconds(20)); }
+                catch { }
+            }
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previousSecret);
+        }
+    }
+
+    [Fact]
+    public async Task Twenty_concurrent_distinct_signed_retries_get_503_then_terminal_409_and_same_body_retry_gets_200()
+    {
+        var previousSecret = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", SigningSecret);
+        var locks = new FirstRenewalBlockingFenceLockService(expectedContenders: 20, failFirstRelease: true);
+        Task<HttpResponseMessage>? originalResponseTask = null;
+        Task<(HttpStatusCode StatusCode, string Body)[]>? conflictingDeliveries = null;
+        try
+        {
+            using var factory = new DispatchTestFactory
+            {
+                DisableRateLimitsForSyntheticBurst = true,
+                LockServiceOverride = _ => locks,
+            };
+            using var client = factory.CreateClient();
+            using (var setup = factory.Services.CreateScope())
+                await setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+
+            var eventId = $"evt-fenced-conflict-{Guid.NewGuid():N}";
+            var originalWaveKey = $"wave-fenced-original-{Guid.NewGuid():N}";
+            var originalTaskId = $"task-fenced-original-{Guid.NewGuid():N}";
+            var originalPayload = ReceiverContractPayload(eventId, originalWaveKey, originalTaskId);
+            var conflictingPayload = ReceiverContractPayload(
+                eventId,
+                $"wave-fenced-conflict-{Guid.NewGuid():N}",
+                $"task-fenced-conflict-{Guid.NewGuid():N}");
+            var originalBytes = Encoding.UTF8.GetBytes(originalPayload);
+            var conflictingBytes = Encoding.UTF8.GetBytes(conflictingPayload);
+            Assert.NotEqual(originalBytes, conflictingBytes);
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var originalSignature = ComputeSignature(timestamp, originalBytes);
+            var conflictingSignature = ComputeSignature(timestamp, conflictingBytes);
+            Assert.NotEqual(originalSignature, conflictingSignature);
+
+            using var originalRequest = CreateSignedByteRequest(originalBytes, timestamp, originalSignature, eventId);
+            originalResponseTask = client.SendAsync(originalRequest);
+            await locks.FirstRenewalStarted.WaitAsync(TimeSpan.FromSeconds(15));
+
+            conflictingDeliveries = Task.WhenAll(Enumerable.Range(0, 20).Select(async _ =>
+            {
+                using var request = CreateSignedByteRequest(conflictingBytes, timestamp, conflictingSignature, eventId);
+                using var response = await client.SendAsync(request);
+                return (response.StatusCode, await response.Content.ReadAsStringAsync());
+            }));
+            await locks.WaitForExpectedContendersAsync();
+            var blockedConflicts = await conflictingDeliveries;
+            Assert.All(blockedConflicts, item =>
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, item.StatusCode);
+                Assert.Contains("AUTOPILOT_EVENT_RETRY", item.Body, StringComparison.Ordinal);
+            });
+
+            using (var beforeCommit = factory.Services.CreateScope())
+            {
+                var db = beforeCommit.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                Assert.Empty(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+                Assert.Empty(await db.AutopilotAuditEvents.AsNoTracking().ToListAsync());
+            }
+
+            locks.ContinueFirstRenewal();
+            using (var uncertainAccepted = await originalResponseTask)
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, uncertainAccepted.StatusCode);
+                var responseText = await uncertainAccepted.Content.ReadAsStringAsync();
+                Assert.Contains("AUTOPILOT_EVENT_RETRY", responseText, StringComparison.Ordinal);
+                Assert.Contains("acknowledgement is uncertain", responseText, StringComparison.Ordinal);
+            }
+
+            using (var afterCommit = factory.Services.CreateScope())
+            {
+                var db = afterCommit.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().Where(item =>
+                    item.SourceSystem == ManusBridgeWaveLaunchProvider.Key && item.ExternalEventId == eventId).ToListAsync());
+                Assert.Equal(originalPayload, stored.SignalJson);
+                Assert.Equal(originalWaveKey, stored.WaveKey);
+                Assert.Equal(originalTaskId, stored.TaskId);
+                Assert.Equal(originalBytes, Encoding.UTF8.GetBytes(stored.SignalJson!));
+                Assert.Equal(Convert.ToHexString(SHA256.HashData(originalBytes)).ToLowerInvariant(), stored.PayloadHash);
+                Assert.Equal(AutopilotEventStatuses.Queued, stored.Status);
+                Assert.True(stored.SignatureVerified);
+                Assert.True(stored.ReplayProtected);
+            }
+
+            for (var retry = 0; retry < 20; retry++)
+            {
+                using var conflictRequest = CreateSignedByteRequest(conflictingBytes, timestamp, conflictingSignature, eventId);
+                using var conflict = await client.SendAsync(conflictRequest);
+                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+                using var conflictBody = JsonDocument.Parse(await conflict.Content.ReadAsStringAsync());
+                Assert.Equal("payload_conflict", conflictBody.RootElement.GetProperty("status").GetString());
+                Assert.Equal(eventId, conflictBody.RootElement.GetProperty("externalEventId").GetString());
+                Assert.Equal("idempotency_key_payload_conflict", conflictBody.RootElement.GetProperty("reason").GetString());
+                Assert.NotEqual("accepted", conflictBody.RootElement.GetProperty("status").GetString());
+                Assert.NotEqual("duplicate", conflictBody.RootElement.GetProperty("status").GetString());
+            }
+
+            using (var sameBodyRetryRequest = CreateSignedByteRequest(originalBytes, timestamp, originalSignature, eventId))
+            using (var sameBodyRetry = await client.SendAsync(sameBodyRetryRequest))
+            {
+                Assert.Equal(HttpStatusCode.OK, sameBodyRetry.StatusCode);
+                using var duplicate = JsonDocument.Parse(await sameBodyRetry.Content.ReadAsStringAsync());
+                Assert.Equal("duplicate", duplicate.RootElement.GetProperty("status").GetString());
+            }
+
+            using var finalScope = factory.Services.CreateScope();
+            var finalDb = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var finalEvent = Assert.Single(await finalDb.AutopilotEvents.AsNoTracking().Where(item =>
+                item.SourceSystem == ManusBridgeWaveLaunchProvider.Key && item.ExternalEventId == eventId).ToListAsync());
+            Assert.Equal(originalPayload, finalEvent.SignalJson);
+            Assert.Equal(originalWaveKey, finalEvent.WaveKey);
+            Assert.Equal(originalTaskId, finalEvent.TaskId);
+            Assert.Equal(originalBytes, Encoding.UTF8.GetBytes(finalEvent.SignalJson!));
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(originalBytes)).ToLowerInvariant(), finalEvent.PayloadHash);
+            Assert.Equal(1, await finalDb.AutopilotEvents.CountAsync(item => item.ExternalEventId == eventId));
+            await AssertNoWaveLaunchSideEffectsAsync(factory);
+        }
+        finally
+        {
+            locks.ContinueFirstRenewal();
+            if (originalResponseTask is not null && !originalResponseTask.IsCompleted)
+            {
+                try { using var abandoned = await originalResponseTask.WaitAsync(TimeSpan.FromSeconds(20)); }
+                catch { }
+            }
+            if (conflictingDeliveries is not null)
+            {
+                try { _ = await conflictingDeliveries.WaitAsync(TimeSpan.FromSeconds(20)); }
+                catch { }
+            }
             Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previousSecret);
         }
     }
@@ -1182,6 +1416,53 @@ public sealed class AutopilotEventDispatchIntegrationTests
         return await client.PostAsync("/api/autopilot/events", content);
     }
 
+    private static HttpRequestMessage CreateSignedByteRequest(byte[] rawBody, string timestamp, string signature, string eventId)
+    {
+        var content = new ByteArrayContent(rawBody);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
+        {
+            CharSet = "utf-8",
+        };
+        content.Headers.Add("X-Autopilot-Source", ManusBridgeWaveLaunchProvider.Key);
+        content.Headers.Add("X-Autopilot-Event-Id", eventId);
+        content.Headers.Add("X-Autopilot-Event-Type", AutopilotEventTypes.WaveTaskCompleted);
+        content.Headers.Add("X-Autopilot-Timestamp", timestamp);
+        content.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
+        return new HttpRequestMessage(HttpMethod.Post, "/api/autopilot/events") { Content = content };
+    }
+
+    private static string ReceiverContractPayload(string eventId, string waveKey, string taskId)
+    {
+        var receipt = JsonSerializer.Serialize(new
+        {
+            kind = AutopilotGlobalTaskDetailTerminalReceipt.RequiredKind,
+            task_id = "ABCDEFGHIJKLMNOPQRSTUV",
+            agent_status = "stopped",
+            stop_reason = "finish",
+            has_running_background_jobs = false,
+            event_id = eventId,
+        });
+        return JsonSerializer.Serialize(new
+        {
+            waveKey,
+            taskId,
+            outcome = AutopilotTaskOutcomes.Succeeded,
+            evidence = receipt,
+        });
+    }
+
+    private static async Task AssertNoWaveLaunchSideEffectsAsync(DispatchTestFactory factory)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Empty(await db.AutopilotRuns.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveTasks.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotGateEvaluations.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveLaunchBatches.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveLaunchTasks.AsNoTracking().ToListAsync());
+        Assert.Empty(factory.Provider.Launches);
+    }
+
     private static async Task<HttpResponseMessage> PostSignedEventWithFenceRetryAsync(
         HttpClient client,
         string payload,
@@ -1207,12 +1488,23 @@ public sealed class AutopilotEventDispatchIntegrationTests
         return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
     }
 
+    private static string ComputeSignature(string timestamp, byte[] rawBody)
+    {
+        var prefix = Encoding.UTF8.GetBytes($"{timestamp}.");
+        var signedBytes = new byte[prefix.Length + rawBody.Length];
+        Buffer.BlockCopy(prefix, 0, signedBytes, 0, prefix.Length);
+        Buffer.BlockCopy(rawBody, 0, signedBytes, prefix.Length, rawBody.Length);
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(SigningSecret));
+        return Convert.ToHexString(hmac.ComputeHash(signedBytes)).ToLowerInvariant();
+    }
+
     private sealed class DispatchTestFactory : WebApplicationFactory<Program>
     {
         private readonly string databasePath = Path.Combine(Path.GetTempPath(), $"taslim-event-dispatch-{Guid.NewGuid():N}.db");
         public FakeWaveLaunchProvider Provider { get; } = new();
         public WatchdogWakeLogger WatchdogLogger { get; } = new();
         public Func<TaslimDbContext, IAutopilotLockService>? LockServiceOverride { get; init; }
+        public bool DisableRateLimitsForSyntheticBurst { get; init; }
         public Action? NotifyCommittedEventOverride { get; init; }
         public SaveChangesInterceptor? SaveChangesInterceptorOverride { get; init; }
 
@@ -1241,6 +1533,18 @@ public sealed class AutopilotEventDispatchIntegrationTests
             });
             builder.ConfigureTestServices(services =>
             {
+                if (DisableRateLimitsForSyntheticBurst)
+                {
+                    services.RemoveAll<IConfigureOptions<RateLimiterOptions>>();
+                    services.Configure<RateLimiterOptions>(options =>
+                    {
+                        options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(
+                            _ => RateLimitPartition.GetNoLimiter("receiver-contract-test"));
+                        options.AddPolicy(Taslim.Api.Infrastructure.RateLimiting.Generation,
+                            _ => RateLimitPartition.GetNoLimiter("receiver-contract-test"));
+                    });
+                }
+
                 foreach (var hostedWatchdog in services.Where(descriptor =>
                              descriptor.ServiceType == typeof(IHostedService)
                              && descriptor.ImplementationType == typeof(AutopilotWatchdogService)).ToArray())
@@ -1303,6 +1607,72 @@ public sealed class AutopilotEventDispatchIntegrationTests
         {
             if (throwOnRelease) throw new InvalidOperationException("Synthetic release failure.");
             return Task.FromResult(false);
+        }
+    }
+
+    private sealed class FirstRenewalBlockingFenceLockService(int expectedContenders, bool failFirstRelease)
+        : IAutopilotLockService, IAutopilotLockLeaseRenewalService
+    {
+        private readonly TaskCompletionSource<bool> initialRenewalGate =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> initialRenewalStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> expectedContendersReached =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int held;
+        private long fencingToken;
+        private int renewalCalls;
+        private int releaseCalls;
+        private int contendedAcquisitions;
+
+        public Task FirstRenewalStarted => initialRenewalStarted.Task;
+
+        public void ContinueFirstRenewal() => initialRenewalGate.TrySetResult(true);
+
+        public Task WaitForExpectedContendersAsync() => expectedContendersReached.Task.WaitAsync(TimeSpan.FromSeconds(20));
+
+        public Task<AutopilotLockHandle> AcquireAsync(
+            string resourceKey,
+            string heldBy,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.CompareExchange(ref held, 1, 0) != 0)
+            {
+                var contention = Interlocked.Increment(ref contendedAcquisitions);
+                if (contention >= expectedContenders)
+                    expectedContendersReached.TrySetResult(true);
+                return Task.FromResult(AutopilotLockHandle.NotAcquired(
+                    resourceKey, "synthetic-fence-owner", DateTime.UtcNow.AddMinutes(1)));
+            }
+
+            var token = Interlocked.Increment(ref fencingToken);
+            return Task.FromResult(new AutopilotLockHandle(
+                resourceKey,
+                Guid.NewGuid().ToString("N"),
+                token,
+                true,
+                heldBy,
+                DateTime.UtcNow.AddMinutes(10)));
+        }
+
+        public async Task<AutopilotLockHandle> RenewAsync(
+            AutopilotLockHandle handle,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref renewalCalls) == 1)
+            {
+                initialRenewalStarted.TrySetResult(true);
+                await initialRenewalGate.Task.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken);
+            }
+
+            return handle with { ExpiresAt = DateTime.UtcNow.AddMinutes(10) };
+        }
+
+        public Task<bool> ReleaseAsync(AutopilotLockHandle handle, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Exchange(ref held, 0);
+            var release = Interlocked.Increment(ref releaseCalls);
+            return Task.FromResult(!(failFirstRelease && release == 1));
         }
     }
 

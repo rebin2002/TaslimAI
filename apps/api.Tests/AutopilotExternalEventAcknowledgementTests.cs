@@ -41,7 +41,8 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
             using var client = factory.CreateClient();
             var externalId = $"evt-ack-{Guid.NewGuid():N}";
             var payload = Payload(externalId);
-            using var firstRequest = Request(padHeader ? $" {externalId} " : externalId, payload);
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+            using var firstRequest = Request(padHeader ? $" {externalId} " : externalId, payload, timestamp: timestamp);
             using var first = await client.SendAsync(firstRequest);
             Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
             using var accepted = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
@@ -52,7 +53,9 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
             Assert.NotEqual(Guid.Empty, internalId);
             Assert.NotEqual(externalId, internalText);
 
-            using var duplicateRequest = Request(externalId, payload);
+            using var duplicateRequest = Request(externalId, payload, timestamp: timestamp);
+            Assert.Equal(firstRequest.Headers.GetValues("X-Autopilot-Signature").Single(),
+                duplicateRequest.Headers.GetValues("X-Autopilot-Signature").Single());
             using var duplicate = await client.SendAsync(duplicateRequest);
             Assert.Equal(HttpStatusCode.OK, duplicate.StatusCode);
             using var replay = JsonDocument.Parse(await duplicate.Content.ReadAsStringAsync());
@@ -64,12 +67,120 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().Where(item =>
                 item.SourceSystem == ManusBridgeWaveLaunchProvider.Key && item.ExternalEventId == externalId).ToListAsync());
+            Assert.Equal(AutopilotEventTypes.WaveTaskCompleted, stored.EventType);
             Assert.Equal(internalId, stored.Id);
             Assert.Equal(payload, stored.SignalJson);
             Assert.True(stored.SignatureVerified);
             Assert.True(stored.ReplayProtected);
             Assert.Equal(AutopilotEventStatuses.Queued, stored.Status);
             Assert.Empty(await db.AutopilotWaveLaunchTasks.ToListAsync());
+        }
+        finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
+    }
+
+    [Fact]
+    public async Task Missing_signing_secret_rejects_a_validly_signed_delivery_without_persistence_or_launch()
+    {
+        var previous = Environment.GetEnvironmentVariable(SecretVariable);
+        Environment.SetEnvironmentVariable(SecretVariable, null);
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory();
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            var externalId = $"evt-missing-secret-{Guid.NewGuid():N}";
+            using var request = Request(externalId, Payload(externalId));
+            using var response = await client.SendAsync(request);
+
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            await AssertNoAcceptedSideEffectsAsync(isolatedFactory);
+        }
+        finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
+    }
+
+    [Theory]
+    [InlineData("X-Autopilot-Signature", 401)]
+    [InlineData("X-Autopilot-Timestamp", 401)]
+    [InlineData("X-Autopilot-Source", 400)]
+    [InlineData("X-Autopilot-Event-Id", 400)]
+    [InlineData("X-Autopilot-Event-Type", 400)]
+    public async Task Missing_required_header_is_rejected_without_persistence_or_launch(
+        string missingHeader,
+        int expectedStatusCode)
+    {
+        var previous = Environment.GetEnvironmentVariable(SecretVariable);
+        Environment.SetEnvironmentVariable(SecretVariable, Secret);
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory();
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            var externalId = $"evt-missing-header-{Guid.NewGuid():N}";
+            using var request = Request(externalId, Payload(externalId));
+            Assert.True(request.Headers.Remove(missingHeader));
+
+            using var response = await client.SendAsync(request);
+
+            Assert.Equal((HttpStatusCode)expectedStatusCode, response.StatusCode);
+            await AssertNoAcceptedSideEffectsAsync(isolatedFactory);
+        }
+        finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
+    }
+
+    [Fact]
+    public async Task Tampered_body_with_original_valid_hmac_is_rejected_without_persistence_or_launch()
+    {
+        var previous = Environment.GetEnvironmentVariable(SecretVariable);
+        Environment.SetEnvironmentVariable(SecretVariable, Secret);
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory();
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            var externalId = $"evt-tampered-body-{Guid.NewGuid():N}";
+            var signedPayload = Payload(externalId);
+            var transmittedPayload = MutatedPayloadForSameReceiptId(externalId);
+            Assert.NotEqual(signedPayload, transmittedPayload);
+            using var request = Request(externalId, signedPayload);
+            request.Content!.Dispose();
+            request.Content = new StringContent(transmittedPayload, Encoding.UTF8, "application/json");
+
+            using var response = await client.SendAsync(request);
+
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            await AssertNoAcceptedSideEffectsAsync(isolatedFactory);
+        }
+        finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
+    }
+
+    [Fact]
+    public async Task Malformed_json_with_a_valid_hmac_is_rejected_without_persistence_or_launch()
+    {
+        var previous = Environment.GetEnvironmentVariable(SecretVariable);
+        Environment.SetEnvironmentVariable(SecretVariable, Secret);
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory();
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            const string malformedPayload = "{\"waveKey\":";
+            var externalId = $"evt-malformed-json-{Guid.NewGuid():N}";
+            using var request = Request(externalId, malformedPayload);
+            using var response = await client.SendAsync(request);
+
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("AUTOPILOT_EVENT_REJECTED",
+                body.RootElement.GetProperty("error").GetProperty("code").GetString());
+            await AssertNoAcceptedSideEffectsAsync(isolatedFactory);
         }
         finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
     }
@@ -339,7 +450,14 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
                 item.SourceSystem == ManusBridgeWaveLaunchProvider.Key && item.ExternalEventId == externalId).ToListAsync());
             Assert.Equal(internalId, stored.Id);
             Assert.Equal(originalPayload, stored.SignalJson);
+            Assert.Equal("wave-ack-contract", stored.WaveKey);
+            Assert.Equal("logical-ack-task", stored.TaskId);
             Assert.Equal(AutopilotEventStatuses.Queued, stored.Status);
+            Assert.True(stored.SignatureVerified);
+            Assert.True(stored.ReplayProtected);
+            Assert.Empty(await db.AutopilotRuns.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotWaveTasks.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.AutopilotGateEvaluations.AsNoTracking().ToListAsync());
             Assert.Empty(await db.AutopilotWaveLaunchTasks.AsNoTracking().ToListAsync());
         }
         finally { Environment.SetEnvironmentVariable(SecretVariable, previous); }
@@ -431,13 +549,13 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
         })
     });
 
-    // Same receipt-bound identity as Payload but a different logical task, so a
-    // replayed signed event id with changed content deterministically reaches
+    // Same receipt-bound event ID but different wave/task identities, so a
+    // replayed signed event ID with changed content deterministically reaches
     // the intake's idempotency-key conflict path instead of being rejected at
     // the receipt-binding preflight.
     private static string MutatedPayloadForSameReceiptId(string? receiptId) => JsonSerializer.Serialize(new
     {
-        waveKey = "wave-ack-contract",
+        waveKey = "wave-ack-contract-mutated",
         taskId = "logical-ack-task-mutated",
         outcome = "succeeded",
         evidence = JsonSerializer.Serialize(new
@@ -468,9 +586,13 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
         })
     });
 
-    private static HttpRequestMessage Request(string externalId, string payload, string sourceSystem = ManusBridgeWaveLaunchProvider.Key)
+    private static HttpRequestMessage Request(
+        string externalId,
+        string payload,
+        string sourceSystem = ManusBridgeWaveLaunchProvider.Key,
+        string? timestamp = null)
     {
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        timestamp ??= DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
         var signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(Secret), Encoding.UTF8.GetBytes($"{timestamp}.{payload}"));
         var request = new HttpRequestMessage(HttpMethod.Post, "/api/autopilot/events")
         {
@@ -482,6 +604,20 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
         request.Headers.Add("X-Autopilot-Timestamp", timestamp);
         request.Headers.Add("X-Autopilot-Signature", $"sha256={Convert.ToHexString(signature).ToLowerInvariant()}");
         return request;
+    }
+
+    private static async Task AssertNoAcceptedSideEffectsAsync(AutopilotAcknowledgementFactory isolatedFactory)
+    {
+        using var scope = isolatedFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Empty(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotAuditEvents.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotRuns.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveTasks.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotGateEvaluations.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveLaunchBatches.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveLaunchTasks.AsNoTracking().ToListAsync());
+        Assert.Equal(0, isolatedFactory.ProviderProbe.ProviderCalls);
     }
 }
 
