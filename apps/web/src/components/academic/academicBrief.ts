@@ -271,7 +271,7 @@ export const briefLimits = {
 export function createDefaultBrief(level: AcademicLevel = "masters"): AcademicBrief {
   return {
     mode: "academic",
-    deliverable: "EvidenceReview",
+    deliverable: "Dissertation",
     plannedMethods: "",
     researchRationale: "",
     level,

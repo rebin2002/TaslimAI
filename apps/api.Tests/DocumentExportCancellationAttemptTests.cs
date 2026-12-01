@@ -40,18 +40,19 @@ public sealed class DocumentExportCancellationGate
     private readonly TaskCompletionSource publisherStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource publisherRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource successfulAttemptFinalizationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource successfulAttemptReconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<(decimal? Cost, bool Known)> successfulAttemptReconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int successfulAttemptInterruptionClaimed;
     private int successfulAttemptInterruptionInjected;
 
     public Task ProviderStarted => providerStarted.Task;
     public Task PublisherStarted => publisherStarted.Task;
     public Task SuccessfulAttemptFinalizationStarted => successfulAttemptFinalizationStarted.Task;
-    public Task SuccessfulAttemptReconciled => successfulAttemptReconciled.Task;
+    public Task<(decimal? Cost, bool Known)> SuccessfulAttemptReconciled => successfulAttemptReconciled.Task;
 
     // Only the linked-token regression should abort the synthetic provider on cancellation.
     // Other tests intentionally model a provider returning after cancellation to exercise
     // the publication-fence finalizer rather than the existing exception handler.
+    public decimal? ReturnedActualCost { get; set; } = 0.0012m;
     public bool HonorProviderCancellation { get; set; }
     public bool InterruptNextSuccessfulAttemptFinalization { get; set; }
     public bool CommitSuccessfulAttemptBeforeInterruption { get; set; }
@@ -67,7 +68,7 @@ public sealed class DocumentExportCancellationGate
         Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
     public void MarkSuccessfulAttemptInterruptionInjected() => Interlocked.Exchange(ref successfulAttemptInterruptionInjected, 1);
     public bool SuccessfulAttemptInterruptionWasInjected => Volatile.Read(ref successfulAttemptInterruptionInjected) == 1;
-    public void SignalSuccessfulAttemptReconciled() => successfulAttemptReconciled.TrySetResult();
+    public void SignalSuccessfulAttemptReconciled(decimal? cost, bool known) => successfulAttemptReconciled.TrySetResult((cost, known));
 
     public async Task<bool> WaitForProviderReleaseAsync(CancellationToken cancellationToken)
     {
@@ -139,7 +140,7 @@ internal sealed class PublicationFenceInterruptionBudgetService(
 
         await inner.CompleteAttemptAsync(attempt, actualProviderCostUsd, actualCostKnown, status, failureCode, cancellationToken);
         if (status == GenerationProviderAttemptStatus.Succeeded && gate.SuccessfulAttemptInterruptionWasInjected)
-            gate.SignalSuccessfulAttemptReconciled();
+            gate.SignalSuccessfulAttemptReconciled(actualProviderCostUsd, actualCostKnown);
     }
 
     private static void ResetTrackedAttemptToStarted(GenerationProviderAttempt attempt)
@@ -177,7 +178,7 @@ internal sealed class GatedDocumentProvider(DocumentExportCancellationGateHolder
                 },
             ],
         };
-        var usage = new AiUsageMetadata("document-gate", "document-gate", 80, null, 120, 0.0012m, 0.0012m, 8, "completed", false, PricingVersion: "document-gate-v1", Currency: "USD", CostBasis: UsageCostBasis.Actual);
+        var usage = new AiUsageMetadata("document-gate", "document-gate", 80, null, 120, 0.0012m, holder.Gate.ReturnedActualCost, 8, "completed", false, PricingVersion: "document-gate-v1", Currency: "USD", CostBasis: UsageCostBasis.Actual);
         return new DocumentProviderResult(draft, usage);
     }
 }
@@ -429,9 +430,11 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     }
 
     [Theory(Timeout = 90_000)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Shutdown_interruption_after_publication_commit_reconciles_success_and_preserves_the_receipt(bool successCasCommittedBeforeInterruption)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Shutdown_interruption_after_publication_commit_reconciles_success_and_preserves_the_receipt(
+        bool successCasCommittedBeforeInterruption, bool receiptArrivesAfterPublication)
     {
         using var isolatedFactory = new DocumentExportCancellationAttemptApiFactory();
         isolatedFactory.EnableSharedUserCap = true;
@@ -441,6 +444,9 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var gate = isolatedFactory.InstallGate();
         gate.InterruptNextSuccessfulAttemptFinalization = true;
         gate.CommitSuccessfulAttemptBeforeInterruption = successCasCommittedBeforeInterruption;
+        if (receiptArrivesAfterPublication) gate.ReturnedActualCost = null;
+        const decimal durableReceipt = 0.0047m;
+        var expectedCost = receiptArrivesAfterPublication ? durableReceipt : 0.0012m;
         using var client = isolatedFactory.CreateClient();
         var auth = await Register(client);
         var created = await CreateDocumentJob(client, auth.PersonalWorkspace.Id);
@@ -454,9 +460,10 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             var receipt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
             Assert.Equal(GenerationProviderAttemptStatus.Started, receipt.Status);
-            Assert.Equal(0.0012m, receipt.ActualProviderCostUsd);
-            Assert.True(receipt.ActualProviderCostKnown);
-            Assert.Equal(UsageCurrencies.Usd, receipt.Currency);
+            Assert.Equal(gate.ReturnedActualCost, receipt.ActualProviderCostUsd);
+            Assert.Equal(gate.ReturnedActualCost.HasValue, receipt.ActualProviderCostKnown);
+            if (gate.ReturnedActualCost.HasValue)
+                Assert.Equal(UsageCurrencies.Usd, receipt.Currency);
         }
         gate.ReleasePublisher();
         await gate.SuccessfulAttemptFinalizationStarted.WaitAsync(TimeSpan.FromSeconds(20));
@@ -468,13 +475,28 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
             Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            if (receiptArrivesAfterPublication)
+            {
+                Assert.False(attempt.ActualProviderCostKnown);
+                Assert.Null(attempt.ActualProviderCostUsd);
+                // The provider omitted its cost. Its receipt arrives in a separate scope
+                // after publication, while the first success finalization is paused.
+                var updated = await db.GenerationProviderAttempts
+                    .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(item => item.ActualProviderCostUsd, (decimal?)durableReceipt)
+                        .SetProperty(item => item.ActualProviderCostKnown, true));
+                Assert.Equal(1, updated);
+            }
         }
 
         // Disposing this isolated host cancels the worker's stopping token while the
         // success-attempt CAS is held, after publication has durably committed.
         var stopTask = isolatedFactory.StopHostAsync();
-        await gate.SuccessfulAttemptReconciled.WaitAsync(TimeSpan.FromSeconds(20));
+        var recoveredReceipt = await gate.SuccessfulAttemptReconciled.WaitAsync(TimeSpan.FromSeconds(20));
         await stopTask.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.True(recoveredReceipt.Known);
+        Assert.Equal(expectedCost, recoveredReceipt.Cost);
 
         using (var db = isolatedFactory.CreateVerificationContext())
         {
@@ -484,7 +506,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
             Assert.Equal("Succeeded", attempt.ResultClassification);
             Assert.Null(attempt.FailureCode);
-            Assert.Equal(0.0012m, attempt.ActualProviderCostUsd);
+            Assert.Equal(expectedCost, attempt.ActualProviderCostUsd);
             Assert.True(attempt.ActualProviderCostKnown);
             Assert.NotNull(attempt.CompletedAt);
         }

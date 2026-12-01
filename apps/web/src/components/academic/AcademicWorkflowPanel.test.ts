@@ -38,6 +38,7 @@ describe("Academic workflow panel request projection", () => {
     expect(input.citationStyle).toBe("Vancouver");
     expect(input.geographicScope).toBe("Kurdistan Region of Iraq");
     expect(input.allowedSourceTypes).toEqual(["journal_article", "book"]);
+    expect(input.universityWordLimit).toBe(40000);
     expect(input.minimumSources).toBe(60);
     expect(input.minimumPeerReviewed).toBe(40);
     expect(input.requireFullText).toBe(true);
