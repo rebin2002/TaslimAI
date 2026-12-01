@@ -79,7 +79,7 @@ export function AcademicManuscriptSources({project, busy, commit, refresh, openC
     {problem && <p className={styles.workflowError} role="alert">{problem}</p>}
     {notice && <div className={view.meta}><p className={view.hint} role="status">{notice}</p>
       <button type="button" className={styles.secondaryButton} onClick={openChapters}>{copy.chapters}</button></div>}
-    {mode === "pdf" ? <AcademicPdfSourceForm key={revision} projectId={projectId} revision={revision}
+    {mode === "pdf" ? <AcademicPdfSourceForm key={projectId} projectId={projectId} revision={revision}
       busy={busy} commit={savePassage} onConflict={refresh} t={t} forManuscript /> : null}
     {mode === "catalog" ? <>
       <form onSubmit={search} className={styles.workflowControls}>
