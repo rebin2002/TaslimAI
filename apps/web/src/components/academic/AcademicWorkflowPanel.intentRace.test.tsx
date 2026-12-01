@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, type AcademicProjectDto, type AcademicProjectSummary } from "@/lib/api";
+import { manuscriptApi } from "@/lib/academicManuscriptApi";
 import { createDefaultBrief } from "./academicBrief";
 import { createAcademicLabels, createAcademicTranslator } from "./academicStrings";
 import { AcademicWorkflowPanel, type AcademicWorkflowPanelProps } from "./AcademicWorkflowPanel";
@@ -513,5 +514,59 @@ describe("Academic discovery and evidence review", () => {
     expect(report?.textContent).toContain("Article with reviewed abstract");
     expect(container.querySelector('a[href*="?job="]')?.getAttribute("href"))
       .toBe("/create/research/academic/export?job=8e2ea012-f29b-42a7-8294-95df50fe685d");
+  });
+});
+
+describe("saved-plan deletion in two tabs", () => {
+  it("keeps unsaved writing from the open plan when another tab deletes it during a different deletion", async () => {
+    const channel = {
+      onmessage: null as ((event: {data: string}) => Promise<void>) | null,
+      close: vi.fn(), postMessage: vi.fn(),
+    };
+    vi.stubGlobal("BroadcastChannel", class { constructor() { return channel; } });
+    const opened = approvedProject("opened", "Completed");
+    const picked = { ...summary("picked"), canDelete: true, revision: 7 };
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValueOnce([opened.project, picked])
+      .mockResolvedValueOnce([picked]).mockResolvedValue([]);
+    vi.spyOn(api, "getAcademicProject").mockResolvedValueOnce(opened)
+      .mockRejectedValue(new ApiError(404, "Plan deleted", undefined, "PROJECT_NOT_FOUND"));
+    vi.spyOn(manuscriptApi, "get").mockResolvedValue({
+      projectId: "opened", title: "Open manuscript", language: "en", revision: 2, targetWords: 20000, wordCount: 0,
+      sources: [], chapters: [{id: "intro", heading: "Introduction", text: "", targetWords: 2000, wordCount: 0}],
+    });
+    const deleting = deferred<void>();
+    const remove = vi.spyOn(api, "deleteAcademicProject").mockReturnValue(deleting.promise);
+    await mountPanel(true, "opened", {section: "chapters"});
+    const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Chapter text"]');
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+      expect(editor()).not.toBeNull();
+    });
+    const passage = "My unsaved interview analysis.";
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor(), passage);
+      editor()!.dispatchEvent(new Event("input", {bubbles: true}));
+    });
+    const picker = container.querySelector("select")!;
+    await act(async () => {
+      picker.value = "picked";
+      picker.dispatchEvent(new Event("change", {bubbles: true}));
+    });
+    await act(async () => buttonNamed(container, "Delete saved plan").click());
+    await act(async () => buttonNamed(container, "Delete plan").click());
+    expect(remove).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith("picked", 7);
+
+    expect(channel.onmessage).toBeTypeOf("function");
+    await act(async () => channel.onmessage!({data: "opened"}));
+    expect(buttonNamed(container, "Cancel").disabled).toBe(true);
+    const recovered = container.querySelector<HTMLTextAreaElement>('[aria-label="Unsaved writing"] textarea');
+    expect(recovered?.value).toBe(passage);
+    expect(recovered?.readOnly).toBe(true);
+    await act(async () => deleting.resolve());
+    expect(channel.postMessage).toHaveBeenCalledWith("picked");
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector('option[value="picked"], option[value="opened"]')).toBeNull();
+    expect(recovered?.isConnected).toBe(true);
   });
 });
