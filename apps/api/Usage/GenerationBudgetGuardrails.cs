@@ -295,8 +295,8 @@ public sealed class GenerationBudgetService(
                     && attempt.GenerationJob.Status == GenerationJobStatus.Cancelled
                     && attempt.Status == GenerationProviderAttemptStatus.Cancelled))
             .Select(attempt => attempt.EstimatedProviderCostUsd ?? 0m);
-        // Replace the cancelled attempt's reservation estimate with its reported actual at most once.
-        var amounts = estimates.Concat(CancelledGenerationSpend.ReportedUsd(attempts));
+        // Canceled attempts contribute one settled actual or known-estimate fallback.
+        var amounts = estimates.Concat(CancelledGenerationSpend.ExposureUsd(attempts));
         if (db.Database.IsNpgsql())
             return await amounts.SumAsync(cancellationToken);
 
