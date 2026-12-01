@@ -99,6 +99,21 @@ describe("AcademicReportExportView", () => {
     expect(html).not.toContain("hash-not-shown-to-students");
   });
 
+  it("distinguishes the evidence classification from the selected design and links back to the exact project", () => {
+    const academicProjectId = "55555555-6666-7777-8888-999999999999";
+    const legacy = renderToStaticMarkup(<AcademicReportExportView {...viewProps({ summary: { ...summary, academicProjectId }, configuration })} />);
+    expect(legacy).toContain(`?project=${academicProjectId}#academic-workflow-heading`);
+    expect(legacy).not.toContain("Preliminary evidence brief");
+    const html = renderToStaticMarkup(<AcademicReportExportView {...viewProps({ configuration, summary: {
+      ...summary, academicProjectId, deliverable: "EvidenceReview", assessment: { kind: "PreliminaryEvidenceBrief", isPreliminary: true,
+        reviewedSourceCount: 1, reviewedPdfSourceCount: 0, hasCrossSourceComparison: false },
+    } })} />);
+    expect(html).toContain("Preliminary evidence brief");
+    expect(html).toContain("Sources contributing reviewed passages: 1.");
+    expect(html).toContain("Word and PDF use this saved report");
+    expect(html).toContain("Classic Thesis");
+  });
+
   it("keeps the disclosure field visible and flags it when incomplete", () => {
     const html = renderToStaticMarkup(<AcademicReportExportView {...viewProps()} />);
     expect(html).toContain('id="academic-export-disclosure"');
