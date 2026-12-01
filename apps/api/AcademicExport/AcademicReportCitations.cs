@@ -197,6 +197,12 @@ public sealed class AcademicReportCitations
         return prose + " " + marker + ".";
     }
 
+    public string ParagraphText(AcademicReportBlockModel block) =>
+        block.InlineCitations
+            ? AcademicIntegration.AcademicManuscripts.CitationToken().Replace(block.Text ?? "",
+                match => Markers([match.Groups[1].Value]))
+            : WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
+
     public IEnumerable<string> CitedPassages(AcademicReportBlockModel block)
     {
         if (block.CitationIds.Count == 0) yield break;
@@ -204,7 +210,7 @@ public sealed class AcademicReportCitations
         {
             foreach (var item in block.Items) yield return WithCitations(item, block.CitationIds, block.GeneratedNarration);
         }
-        else if (!string.IsNullOrWhiteSpace(block.Text)) yield return WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
+        else if (!string.IsNullOrWhiteSpace(block.Text)) yield return ParagraphText(block);
         else yield return Markers(block.CitationIds);
     }
 }

@@ -58,6 +58,7 @@ public sealed record AcademicProjectCreateInput
     public string? TimePeriod { get; init; }
     public IReadOnlyList<string> SubQuestions { get; init; } = [];
     public IReadOnlyList<string> Keywords { get; init; } = [];
+    public int? UniversityWordLimit { get; init; }
     public int? MinimumSources { get; init; }
     public int? MinimumPeerReviewed { get; init; }
     public IReadOnlyList<string> AllowedSourceTypes { get; init; } = [];
@@ -148,6 +149,7 @@ public sealed partial class AcademicProjectsService(
             TimePeriod = input.TimePeriod,
             SubQuestions = input.SubQuestions,
             Keywords = input.Keywords,
+            UniversityWordLimit = input.UniversityWordLimit,
             MinimumSources = input.MinimumSources,
             MinimumPeerReviewed = input.MinimumPeerReviewed,
             AllowedSourceTypes = input.AllowedSourceTypes,

@@ -29,6 +29,7 @@
  * `AcademicScholarlySearchResults.test.tsx`, `api.academicSources.test.ts` and the
  * API integration tests under `apps/api.Tests/AcademicSources`.
  */
+import { randomUUID } from "node:crypto";
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -38,7 +39,7 @@ const webRoot = process.cwd();
 const harnessCache = path.resolve(webRoot, "../../node_modules/.cache/taslim-academic-harness");
 // Playwright runs specs in parallel workers, so each worker builds into its own
 // directory: two concurrent `vite build` calls must not write one output tree.
-const harnessOut = path.join(harnessCache, `worker-${process.pid}`);
+const harnessOut = path.join(harnessCache, `worker-${randomUUID()}`);
 const harnessOrigin = "https://academic-harness.test";
 
 /** Synthetic identities. Both are fictitious; neither names a real account. */
@@ -63,7 +64,7 @@ const questionField = (page: Page): Locator => page.getByLabel("Research questio
 const sourceTitleField = (page: Page): Locator => page.locator('[id$="-source-title"]');
 const sourceAuthorsField = (page: Page): Locator => page.locator('[id$="-source-authors"]');
 const chapterNoteField = (page: Page): Locator => page.getByLabel("Notes for section 1", { exact: false });
-const saveDraftButton = (page: Page): Locator => page.getByRole("button", { name: "Save draft", exact: true });
+const saveDraftButton = (page: Page): Locator => page.getByRole("button", { name: "Save local draft", exact: true });
 const searchField = (page: Page): Locator => page.getByLabel("Search scholarly records", { exact: false });
 const searchSubmit = (page: Page): Locator => page.getByRole("button", { name: "Search", exact: true });
 
@@ -177,8 +178,10 @@ async function addSource(page: Page, title: string, authors: string): Promise<vo
   await expect(page.getByText(title).first()).toBeVisible();
 }
 
-function openTab(page: Page, name: RegExp): Promise<void> {
-  return page.getByRole("tab", { name }).click();
+async function openTab(page: Page, name: RegExp): Promise<void> {
+  await page.getByRole("tab", { name }).click();
+  const notebook = page.locator("details:not([open]) > summary").filter({ hasText: "Notebook on this device" });
+  if (await notebook.isVisible()) await notebook.click();
 }
 
 /** The search surface sits behind a tab in the mounted-container modes and is the whole page in `panel`. */
@@ -423,6 +426,7 @@ for (const mode of ["studio", "workspace"] as const) {
 
       // Same user, same workspace, a brand-new object - e.g. a session refresh.
       await setIdentity(page, { ...studentA });
+      await openTab(page, /^Plan/);
 
       await expect(questionField(page)).toHaveValue(MARK_A_QUESTION);
       await openTab(page, /^Sources/);

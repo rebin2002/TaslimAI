@@ -146,6 +146,11 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
             expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
     }
 
+    internal Task<AcademicCommitOutcome> TryCommitManuscriptAsync(AcademicWorkflowSnapshot snapshot,
+        long expectedRevision, Guid ownerId, CancellationToken cancellationToken) =>
+        TryCommitCoreAsync(snapshot, expectedRevision, $"manuscript:{snapshot.ProjectId:N}:{snapshot.Revision}",
+            expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
+
     public Task<AcademicCommitOutcome> TryCommitAttemptAsync(
         AcademicWorkflowSnapshot snapshot,
         long expectedRevision,

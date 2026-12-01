@@ -20,6 +20,7 @@ import { useLocale } from "@/components/LocaleProvider";
 import {
   AcademicExportApiError,
   academicExportMemoryKey,
+  downloadFile,
   exportAcademicReport,
   getAcademicReportSummary,
   getSavedResearchReport,
@@ -454,7 +455,7 @@ function WorkspaceReportExport({
         );
         const kind = resolveExportStatusKind(result.mode, previous, configuration.configurationId);
         setStatus({ kind, messageKey: kind === "same" ? "statusSame" : kind === "reformat" ? "statusReformat" : "statusFirst" });
-        triggerDownload(result.blob, result.fileName);
+        downloadFile(result.blob, result.fileName);
       } catch (error) {
         if (!active.current) return;
         const code = error instanceof AcademicExportApiError ? error.code : "ACADEMIC_EXPORT_NETWORK";
@@ -501,16 +502,4 @@ function WorkspaceReportExport({
       onExport={(format) => void handleExport(format)}
     />
   );
-}
-
-function triggerDownload(blob: Blob, fileName: string): void {
-  if (typeof document === "undefined") return;
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = fileName;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }

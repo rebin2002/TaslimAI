@@ -110,6 +110,7 @@ public enum AcademicDeliverable
 {
     EvidenceReview = 0,
     ResearchProposal = 1,
+    Dissertation = 2,
 }
 
 public enum AcademicApprovalDecision
@@ -204,6 +205,7 @@ public sealed record AcademicWorkflowRequest
     public string? TimePeriod { get; init; }
     public IReadOnlyList<string> SubQuestions { get; init; } = [];
     public IReadOnlyList<string> Keywords { get; init; } = [];
+    public int? UniversityWordLimit { get; init; }
     public int? MinimumSources { get; init; }
     public int? MinimumPeerReviewed { get; init; }
     public IReadOnlyList<string> AllowedSourceTypes { get; init; } = [];
@@ -246,7 +248,7 @@ public sealed record AcademicWorkflowRequest
         if (TargetChapterHeadings.Any(heading => string.IsNullOrWhiteSpace(heading) || heading.Length > 200))
             throw Invalid(nameof(TargetChapterHeadings), "Chapter headings must contain 1 to 200 characters.");
         if (!Enum.IsDefined(Deliverable))
-            throw Invalid(nameof(Deliverable), "Choose an evidence review or a research proposal.");
+            throw Invalid(nameof(Deliverable), "Choose a dissertation, research proposal, or evidence review.");
         if (PlannedMethods is { Length: > 4000 } || ResearchRationale is { Length: > 4000 })
             throw Invalid(nameof(PlannedMethods), "Planned methods and research rationale may each contain up to 4,000 characters.");
         if (WorkingTitle is { Length: > 200 })
@@ -261,6 +263,8 @@ public sealed record AcademicWorkflowRequest
             throw Invalid(nameof(SubQuestions), "A project may contain up to 4 sub-questions of 1 to 300 characters each.");
         if (Keywords.Count > 12 || Keywords.Any(keyword => string.IsNullOrWhiteSpace(keyword) || keyword.Length > 120))
             throw Invalid(nameof(Keywords), "A project may contain up to 12 keywords of 1 to 120 characters each.");
+        if (UniversityWordLimit is < 1_000 or > 200_000)
+            throw Invalid(nameof(UniversityWordLimit), "The university word limit must be between 1,000 and 200,000 words.");
         if (MinimumSources is int minimum && (minimum < 0 || minimum > MaxDiscoverySources))
             throw Invalid(nameof(MinimumSources), $"The minimum source count must be between 0 and the discovery limit of {MaxDiscoverySources}.");
         if (MinimumPeerReviewed is int peerMinimum && (peerMinimum < 0 || peerMinimum > (MinimumSources ?? MaxDiscoverySources)))
@@ -372,6 +376,7 @@ public sealed record AcademicResearchPlan
     public string? TimePeriod { get; init; }
     public IReadOnlyList<string> SubQuestions { get; init; } = [];
     public IReadOnlyList<string> Keywords { get; init; } = [];
+    public int? UniversityWordLimit { get; init; }
     public int? MinimumSources { get; init; }
     public int? MinimumPeerReviewed { get; init; }
     public IReadOnlyList<string> AllowedSourceTypes { get; init; } = [];

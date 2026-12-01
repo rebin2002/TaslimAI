@@ -89,9 +89,12 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             .ToArray();
         if (outline.Length == 0)
         {
-            outline = request.Deliverable == AcademicDeliverable.ResearchProposal
-                ? [.. AcademicReportQuality.ProposalOutline(request.Language)]
-                : [.. AcademicReportQuality.ReviewOutline(request.Language)];
+            outline = request.Deliverable switch
+            {
+                AcademicDeliverable.Dissertation => [.. AcademicDissertationOutline.Headings(request.Level, request.Language)],
+                AcademicDeliverable.ResearchProposal => [.. AcademicReportQuality.ProposalOutline(request.Language)],
+                _ => [.. AcademicReportQuality.ReviewOutline(request.Language)],
+            };
         }
 
         var plan = new AcademicResearchPlan
@@ -121,6 +124,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             TimePeriod = NullIfBlank(request.TimePeriod),
             SubQuestions = request.SubQuestions,
             Keywords = request.Keywords,
+            UniversityWordLimit = request.UniversityWordLimit,
             MinimumSources = request.MinimumSources,
             MinimumPeerReviewed = request.MinimumPeerReviewed,
             AllowedSourceTypes = request.AllowedSourceTypes,

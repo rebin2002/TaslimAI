@@ -8,6 +8,7 @@ import type { AcademicTranslate } from "./academicStrings";
 import styles from "./AcademicResearchStudio.module.css";
 
 export function deliverableLabel(deliverable: AcademicDeliverable, t: AcademicTranslate) {
+  if (deliverable === "Dissertation") return t("report.dissertation");
   return t(deliverable === "ResearchProposal" ? "report.proposal" : "report.review");
 }
 
@@ -18,18 +19,21 @@ export function AcademicDeliverableFields({ values, onChange, t, revision = fals
   revision?: boolean;
 }) {
   const id = useFieldId("deliverable");
+  const dissertation = values.deliverable === "Dissertation";
   const proposal = values.deliverable === "ResearchProposal";
   return <>
     <div className={styles.field}>
       <label htmlFor={id} className={styles.labelText}>{t(revision ? "report.revisionDeliverable" : "report.deliverable")}</label>
       <select id={id} value={values.deliverable} className={styles.control} aria-describedby={`${id}-hint`}
-        onChange={event => onChange({ deliverable: event.target.value === "ResearchProposal" ? "ResearchProposal" : "EvidenceReview" })}>
+        onChange={event => onChange({ deliverable: event.target.value as AcademicDeliverable })}>
+        <option value="Dissertation">{t("report.dissertation")}</option>
         <option value="EvidenceReview">{t("report.review")}</option>
         <option value="ResearchProposal">{t("report.proposal")}</option>
       </select>
-      <p id={`${id}-hint`} className={styles.fieldHint}>{t(proposal ? "report.proposalHint" : "report.reviewHint")}</p>
+      <p id={`${id}-hint`} className={styles.fieldHint}>{t(dissertation ? "report.dissertationHint" : proposal ? "report.proposalHint" : "report.reviewHint")}</p>
     </div>
-    {proposal ? <>
+    {dissertation || proposal ? <details className={styles.workflowArtifact} open={proposal || undefined}>
+      <summary>{t("report.studyDesign")}</summary>
       <div className={styles.field}>
         <label htmlFor={`${id}-researchRationale`} className={styles.labelText}>{t("report.rationale")}</label>
         <span id={`${id}-researchRationale-hint`} className={styles.fieldHint}>{t("report.rationaleHint")}</span>
@@ -42,7 +46,7 @@ export function AcademicDeliverableFields({ values, onChange, t, revision = fals
         <textarea id={`${id}-plannedMethods`} aria-describedby={`${id}-plannedMethods-hint`} className={styles.control} maxLength={briefLimits.proposalText.max}
           rows={3} dir="auto" value={values.plannedMethods} onChange={event => onChange({ plannedMethods: event.target.value })} />
       </div>
-    </> : null}
+    </details> : null}
   </>;
 }
 
