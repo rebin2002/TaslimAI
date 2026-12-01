@@ -8,6 +8,7 @@ using Taslim.Api.Documents;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
+using Taslim.Api.Social;
 
 namespace Taslim.Api.Controllers;
 
@@ -16,7 +17,8 @@ namespace Taslim.Api.Controllers;
 public sealed class GenerationJobsController(
     IGenerationJobService jobs,
     IOptions<ImageGenerationOptions> imageOptions,
-    IOptions<DocumentGenerationOptions> documentOptions) : ControllerBase
+    IOptions<DocumentGenerationOptions> documentOptions,
+    IOptions<SocialGenerationOptions> socialOptions) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -33,6 +35,28 @@ public sealed class GenerationJobsController(
         // studio is disabled.
         if (string.Equals(request.JobType.Trim(), GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase) && !documentOptions.Value.Enabled)
             return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
+        // The generic job entry accepts Social input as JSON, so it must pass through
+        // the same mapper and validator as Social Studio before CreateAsync can reserve
+        // usage or put work on the queue. Bind the embedded scope to the outer job too;
+        // the studio route naturally keeps these values identical.
+        if (string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!SocialGenerationContractMapper.TryDeserializeRequestInput(request.InputJson, out var socialInput) || socialInput is null)
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.SocialRequestInvalid, "The social request is invalid.");
+            try
+            {
+                SocialGenerationRequestValidator.Validate(socialInput, socialOptions.Value);
+                if (socialInput.WorkspaceId != request.WorkspaceId)
+                    throw new SocialRequestValidationException("WORKSPACE_MISMATCH", "The selected workspace is not available.");
+                if (socialInput.ProjectId != request.ProjectId)
+                    throw new SocialRequestValidationException(GenerationJobErrorCodes.SocialRequestInvalid, "The selected project does not match the Social job scope.");
+                request.InputJson = SocialGenerationContractMapper.SerializeInput(socialInput);
+            }
+            catch (SocialRequestValidationException exception)
+            {
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
+            }
+        }
         try
         {
             var job = await jobs.CreateAsync(GetUserId(), request, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);

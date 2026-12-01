@@ -8,6 +8,7 @@ using Taslim.Api.Domain;
 using Taslim.Api.Documents;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
+using Taslim.Api.Social;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -52,7 +53,8 @@ public sealed class GenerationJobQueueStatusFilterTests
         var controller = new GenerationJobsController(
             service,
             Options.Create(new ImageGenerationOptions()),
-            Options.Create(new DocumentGenerationOptions()))
+            Options.Create(new DocumentGenerationOptions()),
+            Options.Create(new SocialGenerationOptions()))
         {
             ControllerContext = new ControllerContext
             {
