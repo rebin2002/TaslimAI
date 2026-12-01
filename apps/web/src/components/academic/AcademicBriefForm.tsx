@@ -20,7 +20,6 @@ import {
   citationStyles,
   disciplines,
   methodologyOptions,
-  findDiscipline,
   parseKeywords,
   type AcademicBrief,
   type AcademicLevel,
@@ -33,10 +32,13 @@ import { AcademicField, fieldDescribedBy, fieldHasError, fieldHintId, useFieldId
 import { AcademicDeliverableFields } from "./AcademicDeliverableFields";
 import { AcademicRequirementsEditor } from "./AcademicRequirementsEditor";
 import { asKey, type AcademicLabelers, type AcademicTranslate } from "./academicStrings";
+import { ChevronDown, SlidersHorizontal, GraduationCap, ScanSearch } from "lucide-react";
+import { academicStudioShellCopy } from "./academicStudioShellCopy";
 import styles from "./AcademicResearchStudio.module.css";
 
 export type AcademicBriefFormProps = {
   brief: AcademicBrief;
+  language?: string;
   issues: readonly BriefIssue[];
   onChange: (patch: Partial<AcademicBrief>) => void;
   onRequirementsChange: (patch: Partial<AcademicBrief["requirements"]>) => void;
@@ -45,7 +47,7 @@ export type AcademicBriefFormProps = {
   labels: AcademicLabelers;
 };
 
-export function AcademicBriefForm({ brief, issues, onChange, onRequirementsChange, onApplyDisciplineDefaults, t, labels }: AcademicBriefFormProps) {
+export function AcademicBriefForm({ brief, language = "en", issues, onChange, onRequirementsChange, onApplyDisciplineDefaults, t, labels }: AcademicBriefFormProps) {
   const questionId = useFieldId("question");
   const titleId = useFieldId("title");
   const disciplineId = useFieldId("discipline");
@@ -68,8 +70,12 @@ export function AcademicBriefForm({ brief, issues, onChange, onRequirementsChang
     setKeywordText(brief.keywords.join(", "));
   }, [inSync, brief.keywords]);
 
-  const issuesFor = (field: string) => issues.filter((issue) => issue.field === field);
-  const discipline = findDiscipline(brief.discipline);
+  const copy = academicStudioShellCopy(language);
+  const [touched, setTouched] = useState<ReadonlySet<string>>(new Set());
+  const displayIssues = issues.filter(issue => issue.severity === "error" && (
+    !["researchQuestion", "methodologies"].includes(issue.field) || touched.has(issue.field)
+  ));
+  const issuesFor = (field: string) => displayIssues.filter(issue => issue.field === field);
 
   function toggleMethodology(methodology: Methodology) {
     const next = brief.methodologies.includes(methodology)
@@ -79,81 +85,27 @@ export function AcademicBriefForm({ brief, issues, onChange, onRequirementsChang
   }
 
   return (
-    <form className={styles.form} onSubmit={(event) => event.preventDefault()} noValidate>
-      <AcademicDeliverableFields values={brief} onChange={onChange} t={t} />
-      <AcademicField controlId={levelId} fieldName="level" label={t("field.level")} as="group" t={t}>
-        <div className={styles.radioRow}>
-          {(["masters", "doctoral"] as AcademicLevel[]).map((level) => (
-            <label key={level} className={`${styles.choiceCard} ${brief.level === level ? styles.choiceCardActive : ""}`}>
-              <input type="radio" name={`${levelId}-radio`} value={level} checked={brief.level === level} onChange={() => onChange({ level })} />
-              <span className={styles.choiceText}>
-                <strong>{labels.level(level)}</strong>
-                <span>{level === "masters" ? t("field.levelMastersHint") : t("field.levelDoctoralHint")}</span>
-              </span>
-            </label>
-          ))}
-        </div>
-      </AcademicField>
-
-      <div className={styles.grid}>
-        <AcademicField controlId={disciplineId} fieldName="discipline" label={t("field.discipline")} hint={t("field.disciplineHint")} required issues={issuesFor("discipline")} t={t}>
-          <select
-            id={disciplineId}
-            className={styles.control}
-            value={brief.discipline}
-            aria-describedby={fieldDescribedBy(disciplineId, { hint: true, issues: issuesFor("discipline") })}
-            aria-invalid={fieldHasError(issuesFor("discipline")) || undefined}
-            onChange={(event) => onChange({ discipline: event.target.value as DisciplineId })}
-          >
-            {disciplines.map((entry) => (
-              <option key={entry.id} value={entry.id}>
-                {labels.discipline(entry.id)}
-              </option>
-            ))}
-          </select>
+    <form className={styles.form} onBlur={(event) => {
+      const field = event.target.closest<HTMLElement>("[data-academic-field]")?.dataset.academicField;
+      if (field && !event.target.closest("[data-academic-field]")?.contains(event.relatedTarget)) {
+        setTouched(previous => previous.has(field) ? previous : new Set([...previous, field]));
+      }
+    }} onSubmit={(event) => event.preventDefault()} noValidate>
+      <div className={styles.briefMain}>
+        <AcademicField controlId={questionId} fieldName="researchQuestion" label={t("field.question")} required issues={issuesFor("researchQuestion")} t={t}>
+          <textarea
+            id={questionId}
+            className={`${styles.control} ${styles.textarea}`}
+            rows={3}
+            maxLength={briefLimits.researchQuestion.max}
+            value={brief.researchQuestion}
+            placeholder={copy.questionHint}
+            aria-describedby={fieldDescribedBy(questionId, { issues: issuesFor("researchQuestion") })}
+            aria-invalid={fieldHasError(issuesFor("researchQuestion")) || undefined}
+            aria-required="true"
+            onChange={(event) => onChange({ researchQuestion: event.target.value })}
+          />
         </AcademicField>
-
-        <AcademicField controlId={styleId} fieldName="citationStyle" label={t("field.citationStyle")} hint={t("field.citationStyleHint")} required issues={issuesFor("citationStyle")} t={t}>
-          <select
-            id={styleId}
-            className={styles.control}
-            value={brief.citationStyle}
-            aria-describedby={fieldDescribedBy(styleId, { hint: true, issues: issuesFor("citationStyle") })}
-            aria-invalid={fieldHasError(issuesFor("citationStyle")) || undefined}
-            onChange={(event) => onChange({ citationStyle: event.target.value as CitationStyleId })}
-          >
-            {citationStyles.map((entry) => (
-              <option key={entry} value={entry}>
-                {labels.style(entry)}
-              </option>
-            ))}
-          </select>
-        </AcademicField>
-      </div>
-
-      <div className={styles.inlineAction}>
-        <button type="button" className={styles.secondaryButton} onClick={onApplyDisciplineDefaults}>
-          {t("action.applyDiscipline")}
-        </button>
-        <span className={styles.inlineHint}>{t("action.applyDisciplineHint")}</span>
-      </div>
-
-      <AcademicField controlId={questionId} fieldName="researchQuestion" label={t("field.question")} hint={t("field.questionHint")} required issues={issuesFor("researchQuestion")} t={t}>
-        <textarea
-          id={questionId}
-          className={`${styles.control} ${styles.textarea}`}
-          rows={3}
-          maxLength={briefLimits.researchQuestion.max}
-          value={brief.researchQuestion}
-          placeholder={t("field.questionPlaceholder")}
-          aria-describedby={fieldDescribedBy(questionId, { hint: true, issues: issuesFor("researchQuestion") })}
-          aria-invalid={fieldHasError(issuesFor("researchQuestion")) || undefined}
-          aria-required="true"
-          onChange={(event) => onChange({ researchQuestion: event.target.value })}
-        />
-      </AcademicField>
-
-      <div className={styles.grid}>
         <AcademicField controlId={titleId} fieldName="workingTitle" label={t("field.workingTitle")} issues={issuesFor("workingTitle")} t={t}>
           <input
             id={titleId}
@@ -167,93 +119,162 @@ export function AcademicBriefForm({ brief, issues, onChange, onRequirementsChang
             onChange={(event) => onChange({ workingTitle: event.target.value })}
           />
         </AcademicField>
-
-        <AcademicField controlId={scopeId} fieldName="geographicScope" label={t("field.geographicScope")} issues={issuesFor("geographicScope")} t={t}>
-          <input
-            id={scopeId}
-            className={styles.control}
-            type="text"
-            maxLength={briefLimits.geographicScope.max}
-            value={brief.geographicScope}
-            placeholder={t("field.geographicScopePlaceholder")}
-            aria-describedby={fieldDescribedBy(scopeId, { issues: issuesFor("geographicScope") })}
-            onChange={(event) => onChange({ geographicScope: event.target.value })}
-          />
+        <AcademicDeliverableFields values={brief} onChange={onChange} t={t} />
+        <AcademicField controlId={methodsId} fieldName="methodologies" label={t("field.methodologies")} hint={t("field.methodologiesHint")} required issues={issuesFor("methodologies")} as="group" t={t}>
+          <div className={styles.methodList} aria-labelledby={fieldHintId(methodsId)}>
+            {methodologyOptions.map((methodology) => {
+              const selected = brief.methodologies.includes(methodology);
+              return (
+                <label key={methodology} className={`${styles.checkCard} ${selected ? styles.methodSelected : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={brief.methodologies.includes(methodology)}
+                    aria-invalid={fieldHasError(issuesFor("methodologies")) || undefined}
+                    aria-describedby={fieldDescribedBy(methodsId, { hint: true, issues: issuesFor("methodologies") })}
+                    onChange={() => toggleMethodology(methodology)}
+                  />
+                  <span>{labels.methodology(methodology)}</span>
+                </label>
+              );
+            })}
+          </div>
         </AcademicField>
       </div>
-
-      <div className={styles.grid}>
-        <AcademicField controlId={populationId} fieldName="populationOrContext" label={t("field.population")} t={t}>
-          <input
-            id={populationId}
-            className={styles.control}
-            type="text"
-            maxLength={briefLimits.populationOrContext.max}
-            value={brief.populationOrContext}
-            placeholder={t("field.populationPlaceholder")}
-            onChange={(event) => onChange({ populationOrContext: event.target.value })}
-          />
-        </AcademicField>
-
-        <AcademicField controlId={periodId} fieldName="timePeriod" label={t("field.timePeriod")} t={t}>
-          <input
-            id={periodId}
-            className={styles.control}
-            type="text"
-            maxLength={briefLimits.timePeriod.max}
-            value={brief.timePeriod}
-            placeholder={t("field.timePeriodPlaceholder")}
-            onChange={(event) => onChange({ timePeriod: event.target.value })}
-          />
-        </AcademicField>
-      </div>
-
-      <AcademicField controlId={methodsId} fieldName="methodologies" label={t("field.methodologies")} hint={t("field.methodologiesHint")} required issues={issuesFor("methodologies")} as="group" t={t}>
-        <div className={styles.checkGrid} aria-labelledby={fieldHintId(methodsId)}>
-          {methodologyOptions.map((methodology) => {
-            const suggested = discipline.suggestedMethodologies.includes(methodology);
-            return (
-              <label key={methodology} className={`${styles.checkCard} ${suggested ? styles.checkCardSuggested : ""}`}>
+      <div className={styles.briefOptions}>
+        <details className={styles.briefDisclosure}>
+          <summary><ScanSearch size={17} aria-hidden="true" />{copy.scope}<ChevronDown size={16} aria-hidden="true" /></summary>
+          <div>
+            <div className={styles.grid}>
+              <AcademicField controlId={scopeId} fieldName="geographicScope" label={t("field.geographicScope")} issues={issuesFor("geographicScope")} t={t}>
                 <input
-                  type="checkbox"
-                  checked={brief.methodologies.includes(methodology)}
-                  aria-invalid={fieldHasError(issuesFor("methodologies")) || undefined}
-                  aria-describedby={fieldDescribedBy(methodsId, { hint: true, issues: issuesFor("methodologies") })}
-                  onChange={() => toggleMethodology(methodology)}
+                  id={scopeId}
+                  className={styles.control}
+                  type="text"
+                  maxLength={briefLimits.geographicScope.max}
+                  value={brief.geographicScope}
+                  aria-describedby={fieldDescribedBy(scopeId, { issues: issuesFor("geographicScope") })}
+                  onChange={(event) => onChange({ geographicScope: event.target.value })}
                 />
-                <span>{labels.methodology(methodology)}</span>
-                {suggested ? <span className={styles.suggestedTag}>{t("tag.commonInField")}</span> : null}
-              </label>
-            );
-          })}
-        </div>
-      </AcademicField>
+              </AcademicField>
+            </div>
 
-      <ReviewQuestionEditor brief={brief} issues={issues} t={t} onChange={onChange} />
+            <div className={styles.grid}>
+              <AcademicField controlId={populationId} fieldName="populationOrContext" label={t("field.population")} t={t}>
+                <input
+                  id={populationId}
+                  className={styles.control}
+                  type="text"
+                  maxLength={briefLimits.populationOrContext.max}
+                  value={brief.populationOrContext}
+                  onChange={(event) => onChange({ populationOrContext: event.target.value })}
+                />
+              </AcademicField>
 
-      <AcademicField controlId={keywordsId} fieldName="keywords" label={t("field.keywords")} hint={t("field.keywordsHint")} issues={issuesFor("keywords")} t={t}>
-        <input
-          id={keywordsId}
-          className={styles.control}
-          type="text"
-          value={keywordText}
-          placeholder={t("field.keywordsPlaceholder")}
-          aria-describedby={fieldDescribedBy(keywordsId, { hint: true, issues: issuesFor("keywords") })}
-          aria-invalid={fieldHasError(issuesFor("keywords")) || undefined}
-          onChange={(event) => {
-            setKeywordText(event.target.value);
-            onChange({ keywords: parseKeywords(event.target.value) });
-          }}
-        />
-      </AcademicField>
+              <AcademicField controlId={periodId} fieldName="timePeriod" label={t("field.timePeriod")} t={t}>
+                <input
+                  id={periodId}
+                  className={styles.control}
+                  type="text"
+                  maxLength={briefLimits.timePeriod.max}
+                  value={brief.timePeriod}
+                  onChange={(event) => onChange({ timePeriod: event.target.value })}
+                />
+              </AcademicField>
+            </div>
+            <ReviewQuestionEditor brief={brief} issues={displayIssues} t={t} onChange={onChange} />
 
-      <AcademicRequirementsEditor
-        requirements={brief.requirements}
-        issues={issues}
-        onChange={onRequirementsChange}
-        t={t}
-        labels={labels}
-      />
+            <AcademicField controlId={keywordsId} fieldName="keywords" label={t("field.keywords")} hint={t("field.keywordsHint")} issues={issuesFor("keywords")} t={t}>
+              <input
+                id={keywordsId}
+                className={styles.control}
+                type="text"
+                value={keywordText}
+                placeholder={copy.keyHint}
+                aria-describedby={fieldDescribedBy(keywordsId, { hint: true, issues: issuesFor("keywords") })}
+                aria-invalid={fieldHasError(issuesFor("keywords")) || undefined}
+                onChange={(event) => {
+                  setKeywordText(event.target.value);
+                  onChange({ keywords: parseKeywords(event.target.value) });
+                }}
+              />
+            </AcademicField>
+
+          </div>
+        </details>
+        <details className={styles.briefDisclosure}>
+          <summary><SlidersHorizontal size={17} aria-hidden="true" />{copy.settings}<ChevronDown size={16} aria-hidden="true" /></summary>
+          <div>
+            <AcademicField controlId={levelId} fieldName="level" label={t("field.level")} as="group" t={t}>
+              <div className={styles.radioRow}>
+                {(["masters", "doctoral"] as AcademicLevel[]).map((level) => (
+                  <label key={level} className={`${styles.choiceCard} ${brief.level === level ? styles.choiceCardActive : ""}`}>
+                    <input type="radio" name={`${levelId}-radio`} value={level} checked={brief.level === level} onChange={() => onChange({ level })} />
+                    <span className={styles.choiceText}>
+                      <strong>{labels.level(level)}</strong>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </AcademicField>
+
+            <div className={styles.grid}>
+              <AcademicField controlId={disciplineId} fieldName="discipline" label={t("field.discipline")} hint={t("field.disciplineHint")} required issues={issuesFor("discipline")} t={t}>
+                <select
+                  id={disciplineId}
+                  className={styles.control}
+                  value={brief.discipline}
+                  aria-describedby={fieldDescribedBy(disciplineId, { hint: true, issues: issuesFor("discipline") })}
+                  aria-invalid={fieldHasError(issuesFor("discipline")) || undefined}
+                  onChange={(event) => onChange({ discipline: event.target.value as DisciplineId })}
+                >
+                  {disciplines.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {labels.discipline(entry.id)}
+                    </option>
+                  ))}
+                </select>
+              </AcademicField>
+
+              <AcademicField controlId={styleId} fieldName="citationStyle" label={t("field.citationStyle")} hint={t("field.citationStyleHint")} required issues={issuesFor("citationStyle")} t={t}>
+                <select
+                  id={styleId}
+                  className={styles.control}
+                  value={brief.citationStyle}
+                  aria-describedby={fieldDescribedBy(styleId, { hint: true, issues: issuesFor("citationStyle") })}
+                  aria-invalid={fieldHasError(issuesFor("citationStyle")) || undefined}
+                  onChange={(event) => onChange({ citationStyle: event.target.value as CitationStyleId })}
+                >
+                  {citationStyles.map((entry) => (
+                    <option key={entry} value={entry}>
+                      {labels.style(entry)}
+                    </option>
+                  ))}
+                </select>
+              </AcademicField>
+            </div>
+
+            <div className={styles.inlineAction}>
+              <button type="button" className={styles.secondaryButton} onClick={onApplyDisciplineDefaults}>
+                {t("action.applyDiscipline")}
+              </button>
+              <span className={styles.inlineHint}>{t("action.applyDisciplineHint")}</span>
+            </div>
+
+          </div>
+        </details>
+        <details className={styles.briefDisclosure}>
+          <summary><GraduationCap size={17} aria-hidden="true" />{t("field.requirements")}<ChevronDown size={16} aria-hidden="true" /></summary>
+          <div>
+            <AcademicRequirementsEditor
+              requirements={brief.requirements}
+              issues={displayIssues}
+              onChange={onRequirementsChange}
+              t={t}
+              labels={labels}
+            />
+          </div>
+        </details>
+      </div>
     </form>
   );
 }
@@ -286,7 +307,6 @@ function ReviewQuestionEditor({ brief, issues, t, onChange }: {
                 type="text"
                 maxLength={briefLimits.reviewQuestion.max}
                 value={question}
-                placeholder={t("field.reviewQuestionPlaceholder")}
                 aria-invalid={fieldHasError(rowIssues) || undefined}
                 aria-describedby={fieldDescribedBy(id, { issues: rowIssues })}
                 onChange={(event) => {

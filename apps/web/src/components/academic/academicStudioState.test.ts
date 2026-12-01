@@ -130,7 +130,7 @@ describe("draft persistence", () => {
     const restored = readWorkspaceDraft(fixturePrincipal, store);
     expect(restored?.brief.researchQuestion).toBe(state.brief.researchQuestion);
     expect(restored?.tab).toBe("sources");
-    expect(restored?.chapters).toHaveLength(chapterTemplate("doctoral", "EvidenceReview").length);
+    expect(restored?.chapters).toHaveLength(chapterTemplate("doctoral", "Dissertation").length);
     expect(restored?.sources.map((source) => source.id)).toEqual(["src-fixture-1"]);
 
     expect(clearWorkspaceDraft(fixturePrincipal, store)).toBe(true);
@@ -158,6 +158,16 @@ describe("draft persistence", () => {
 });
 
 describe("parseWorkspaceState", () => {
+  it("starts new work as a dissertation and preserves the deliverable of saved briefs", () => {
+    const initial = createInitialWorkspaceState("masters");
+    expect(initial.brief.deliverable).toBe("Dissertation");
+    expect(initial.chapters.map(chapter => chapter.title)).toEqual(chapterTemplate("masters", "Dissertation"));
+    for (const deliverable of ["EvidenceReview", "ResearchProposal", "Dissertation"]) {
+      expect(parseWorkspaceState({ brief: { ...initial.brief, deliverable } })?.brief.deliverable).toBe(deliverable);
+    }
+    expect(parseWorkspaceState({ brief: { researchQuestion: "An earlier review" } })?.brief.deliverable).toBe("EvidenceReview");
+  });
+
   it("accepts a well-formed payload", () => {
     const parsed = parseWorkspaceState({
       brief: { ...createDefaultBrief(), researchQuestion: "x" },

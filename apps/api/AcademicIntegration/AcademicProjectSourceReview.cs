@@ -23,7 +23,7 @@ public sealed partial class AcademicProjectsController
     }
 
     private async Task<(AcademicWorkflowSnapshot? Snapshot, IActionResult? Failure)> LoadSourceReviewAsync(
-        Guid projectId, long? expectedRevision, CancellationToken cancellationToken)
+        Guid projectId, long? expectedRevision, CancellationToken cancellationToken, bool forManuscript = false)
     {
         var (snapshot, failure) = await FencedLoadAsync(projectId, cancellationToken);
         if (failure is not null) return (null, failure);
@@ -33,7 +33,9 @@ public sealed partial class AcademicProjectsController
             return (null, ApiResults.Validation(this, "The saved project's current revision is required."));
         if (snapshot!.Revision != expectedRevision)
             return (null, ApiResults.Error(this, 409, "ACADEMIC_SOURCE_REVIEW_CONFLICT", "This project changed. Reopen it and review the current source selection."));
-        if (!service.CanEditSources(snapshot, GetUserId()))
+        if (forManuscript && !AcademicWorkflowReport.HasVerifiedReport(snapshot))
+            return (null, ApiResults.Error(this, 409, "ACADEMIC_SOURCE_REVIEW_UNAVAILABLE", "Use the active project source review until the report has been saved."));
+        if (!forManuscript && !service.CanEditSources(snapshot, GetUserId()))
             return (null, ApiResults.Error(this, 409, "ACADEMIC_SOURCE_REVIEW_UNAVAILABLE", "Sources can be edited after approved discovery and before the report is saved."));
         return (snapshot, null);
     }

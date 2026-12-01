@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using DocumentFormat.OpenXml.Packaging;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Taslim.Api.AcademicEvidence.Persistence;
 using Taslim.Api.AcademicIntegration;
 using Taslim.Api.AcademicIntegration.Persistence;
 using Taslim.Api.AcademicWorkflow;
@@ -91,6 +92,57 @@ public sealed partial class AcademicExportIntegrationTests
             await db.ResearchSources.Where(source => source.Id == row.Id).ExecuteUpdateAsync(update => update.SetProperty(source => source.MetadataJson, oldMetadata));
         }
         return id;
+    }
+
+    [Fact]
+    public async Task Delete_plan_preserves_the_archived_asset_and_the_saved_report_with_citations_in_both_exports()
+    {
+        var owner = await RegisterAsync("Archive owner");
+        var id = await CreateCompletedWritingProject(owner);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var store = scope.ServiceProvider.GetRequiredService<IAcademicWorkflowStateStore>();
+        var state = (await store.LoadAsync(id, default))!;
+        var service = scope.ServiceProvider.GetRequiredService<AcademicProjectsService>();
+        Assert.True(await service.ProjectEvidenceAsync(state, default));
+        Assert.True(await db.Set<AcademicSourceEntity>().AnyAsync(row => row.ProjectId == id));
+        var archive = new Asset
+        {
+            Id = Guid.NewGuid(), CreatedByUserId = Guid.Parse(owner.UserId), WorkspaceId = owner.WorkspaceId,
+            SourceGenerationJobId = id, Name = "Reported changes in library hours", Status = AssetStatus.Archived,
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow, ArchivedAt = DateTime.UtcNow,
+        };
+        db.Assets.Add(archive);
+        await db.SaveChangesAsync();
+        var reportPath = $"/api/academic-export/jobs/{id}/report";
+        var previous = await owner.Client.GetFromJsonAsync<JsonElement>(reportPath);
+        var hash = previous.GetProperty("sourceContentHash").GetString();
+        var detail = await owner.Client.GetFromJsonAsync<JsonElement>($"/api/academic-projects/{id}");
+        var revision = detail.GetProperty("project").GetProperty("revision").GetInt64();
+        var csrf = await owner.Client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var delete = new HttpRequestMessage(HttpMethod.Delete, $"/api/academic-projects/{id}?expectedRevision={revision}");
+        delete.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
+        using var deleted = await owner.Client.SendAsync(delete);
+        Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+
+        Assert.False(await service.ProjectEvidenceAsync(state, default));
+        Assert.False(await db.Set<AcademicSourceEntity>().AnyAsync(row => row.ProjectId == id));
+        Assert.False(await db.Set<AcademicWorkflowCheckpointEntity>().AnyAsync(row => row.ProjectId == id));
+        var reopened = await owner.Client.GetFromJsonAsync<JsonElement>(reportPath);
+        Assert.Equal(hash, reopened.GetProperty("sourceContentHash").GetString());
+        Assert.Equal(previous.GetProperty("sources").GetRawText(), reopened.GetProperty("sources").GetRawText());
+        var asset = await db.Assets.AsNoTracking().SingleAsync(item => item.Id == archive.Id);
+        Assert.Equal(AssetStatus.Archived, asset.Status);
+        Assert.Equal(id, asset.SourceGenerationJobId);
+        foreach (var format in new[] { "docx", "pdf" })
+        {
+            using var export = await ExportFileAsync(owner, id, "classic-thesis.times.150.classic.center", format,
+                expectedSourceContentHash: hash);
+            Assert.Equal(HttpStatusCode.OK, export.StatusCode);
+            var text = format == "pdf" ? PdfText(await export.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(export));
+            Assert.Contains(Collapse(StudentParagraph + " (Reader, 2024)"), text);
+            Assert.Contains(Collapse("ISBN 9780306406157"), text);
+        }
     }
 
     private static async Task<HttpResponseMessage> SetWriting(HttpClient client, Guid id, string mode, JsonElement preview)

@@ -54,7 +54,10 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
         var opening = proposal ? text.ProposalBasis : assessment.IsPreliminary ? text.BriefBasis : text.ReviewBasis;
         Add(intro, string.Format(opening, plan.ResearchQuestion));
         if (plan.ResearchRationale is { Length: > 0 } rationale)
+        {
+            Add(intro, text.StudentRationale);
             Add(intro, rationale);
+        }
         if (proposal) Add(intro, AcademicReportQuality.ProposalAim(plan, language));
         var scope = new[] { plan.GeographicScope, plan.TimePeriod }.Where(s => !string.IsNullOrWhiteSpace(s)).ToArray();
         if (scope.Length > 0) Add(intro, string.Format(copy.Scope, string.Join(" · ", scope).TrimEnd('.', '。')));
