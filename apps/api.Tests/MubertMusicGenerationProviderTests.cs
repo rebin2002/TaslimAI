@@ -287,25 +287,37 @@ public sealed class MubertMusicGenerationProviderTests
     }
 
     [Fact]
-    public async Task User_cancellation_before_the_create_is_answered_stays_an_ordinary_cancellation()
+    public async Task Cancellation_before_dispatch_is_ordinary_and_sends_no_create()
     {
-        // The required contrast case: while the billable create POST is still unanswered, acceptance is
-        // NOT established, so this stays the deliberate-abort posture the retry path treats as safe. The
-        // typed unconfirmed cancellation must not leak into the pre-submission stage, or a member who
-        // cancels too early would be stranded behind a refusal for a job that never reached anyone.
-        var handler = new MubertHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        var handler = new MubertHandler((_, _) => throw new InvalidOperationException("Unexpected request"));
+        var provider = CreateProvider(handler);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.GenerateAsync(Input(), cancellation.Token));
+        Assert.IsNotType<MusicProviderCancellationWithAcceptedSubmissionException>(error);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Cancellation_during_an_unanswered_create_preserves_unknown_outcome_without_a_second_post()
+    {
+        var dispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new MubertHandler((_, _) =>
         {
-            Content = new StreamContent(new BlockingStream()),
+            dispatched.TrySetResult();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BlockingStream()) };
         });
         var provider = CreateProvider(handler);
         using var cancellation = new CancellationTokenSource();
         var generation = provider.GenerateAsync(Input(), cancellation.Token);
-        await handler.WaitForRequestAsync(1);
+        await dispatched.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancellation.Cancel();
 
-        var failure = await Record.ExceptionAsync(() => generation);
-        Assert.IsAssignableFrom<OperationCanceledException>(failure);
-        Assert.IsNotType<MusicProviderCancellationWithAcceptedSubmissionException>(failure);
+        var error = await Assert.ThrowsAsync<MusicProviderCancellationWithAcceptedSubmissionException>(() => generation);
+        Assert.False(error.OutputConfirmedComplete);
+        Assert.Null(error.ProviderOperationId);
+        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
     [Fact]

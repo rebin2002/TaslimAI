@@ -464,24 +464,37 @@ public sealed class StableAudioMusicGenerationProviderTests
     }
 
     [Fact]
-    public async Task User_cancellation_before_the_generation_is_answered_stays_an_ordinary_cancellation()
+    public async Task Cancellation_before_dispatch_is_ordinary_and_sends_no_create()
     {
-        // F-36 required separation: cancellation while the billable POST is still unanswered proves
-        // nothing was accepted, so the ordinary cancellation posture - which RetryAsync still permits -
-        // must survive untouched.
-        var handler = new StableAudioHandler((_, _) => new HttpResponseMessage(HttpStatusCode.Accepted)
-        {
-            Content = new StreamContent(new HangingStream()),
-        });
-        var provider = CreateProvider(handler, maxPollAttempts: 3, pollIntervalMilliseconds: 1);
+        var handler = new StableAudioHandler((_, _) => throw new InvalidOperationException("Unexpected request"));
+        var provider = CreateProvider(handler);
         using var cancellation = new CancellationTokenSource();
-        var generation = provider.GenerateAsync(Input(), cancellation.Token);
-        await Task.Delay(50);
         cancellation.Cancel();
 
-        var failure = await Record.ExceptionAsync(() => generation);
-        Assert.IsAssignableFrom<OperationCanceledException>(failure);
-        Assert.IsNotType<MusicProviderCancellationWithAcceptedSubmissionException>(failure);
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.GenerateAsync(Input(), cancellation.Token));
+        Assert.IsNotType<MusicProviderCancellationWithAcceptedSubmissionException>(error);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Cancellation_during_an_unanswered_create_preserves_unknown_outcome_without_a_second_post()
+    {
+        var dispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StableAudioHandler((_, _) =>
+        {
+            dispatched.TrySetResult();
+            return new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StreamContent(new HangingStream()) };
+        });
+        var provider = CreateProvider(handler);
+        using var cancellation = new CancellationTokenSource();
+        var generation = provider.GenerateAsync(Input(), cancellation.Token);
+        await dispatched.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+
+        var error = await Assert.ThrowsAsync<MusicProviderCancellationWithAcceptedSubmissionException>(() => generation);
+        Assert.False(error.OutputConfirmedComplete);
+        Assert.Null(error.ProviderOperationId);
+        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
     [Theory]

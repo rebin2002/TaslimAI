@@ -79,7 +79,9 @@ public sealed class StableAudioMusicGenerationProvider(
             // marker is the only evidence that a paid submission may have been accepted. A failure to
             // write it aborts before the transport is called, so a later retry cannot duplicate a
             // request that never left this process.
+            cancellationToken.ThrowIfCancellationRequested();
             if (onDispatchSubmitting is not null) await onDispatchSubmitting();
+            cancellationToken.ThrowIfCancellationRequested();
             dispatchStarted = true;
 
             var stopwatch = Stopwatch.StartNew();
@@ -241,6 +243,11 @@ public sealed class StableAudioMusicGenerationProvider(
                 stopwatch.ElapsedMilliseconds,
                 pollAttempts);
             return new MusicProviderResult(output, normalizedContentType, format, request.DurationSeconds, usage);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && dispatchStarted && !providerSubmissionAccepted)
+        {
+            // An unanswered create may already be billable. Preserve that uncertainty for the caller.
+            throw new MusicProviderCancellationWithAcceptedSubmissionException(null, outputConfirmedComplete: false);
         }
         catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested && providerSubmissionAccepted)
         {
