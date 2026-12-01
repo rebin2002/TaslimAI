@@ -379,10 +379,16 @@ test("signed-in Academy research saves, revises and restores the same report wit
   expect(restored.sourceContentHash).toBe(saved.sourceContentHash);
   expect(restored.sources).toEqual(saved.sources);
   expect(await exportAccounting()).toEqual(beforeExport);
-  const invalidExport = await page.request.post(`${E2E_API_URL}/api/academic-export/jobs/${jobId}/export`, {
-    data: { format: "pdf", configurationId: "missing-token" },
+  const savedExportPath = `${E2E_API_URL}/api/academic-export/jobs/${jobId}/export`;
+  const missingToken = await page.request.post(savedExportPath, { data: { format: "pdf", configurationId: "unknown-template" } });
+  expect(missingToken.status()).toBe(400);
+  const csrf = await apiJson<{ token: string }>(page.request, "GET", "/api/auth/csrf");
+  const invalidTemplate = await page.request.post(savedExportPath, {
+    data: { format: "pdf", configurationId: "unknown-template" }, headers: { "X-CSRF-TOKEN": csrf.token },
   });
-  expect(invalidExport.status()).toBe(400);
+  expect(invalidTemplate.status()).toBe(404);
+  expect((await invalidTemplate.json()).error.code).toBe("ACADEMIC_TEMPLATE_NOT_FOUND");
+  expect(await exportAccounting()).toEqual(beforeExport);
 });
 
 test("saved Academy project replaces reviewed sources by exact title or DOI and a verified PDF page", async ({ page }, testInfo) => {
@@ -813,6 +819,12 @@ test("a signed-in researcher writes, reopens and exports the same 20,006-word di
 
   await step(page, "Export").click();
   await studioScreenshots(page, "manuscript-export");
+  const csrf = await apiJson<{ token: string }>(page.request, "GET", "/api/auth/csrf");
+  const staleExport = await page.request.post(`${E2E_API_URL}${path}/export`, {
+    data: { expectedRevision: initial.revision, format: "pdf" }, headers: { "X-CSRF-TOKEN": csrf.token },
+  });
+  expect(staleExport.status()).toBe(409);
+  expect((await staleExport.json()).error.code).toBe("ACADEMIC_MANUSCRIPT_CONFLICT");
   for (const [format, action] of [["docx", "Export Word"], ["pdf", "Export PDF"]] as const) {
     const response = page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === `${path}/export`);
     const download = page.waitForEvent("download");

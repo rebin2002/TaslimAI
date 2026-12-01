@@ -406,8 +406,9 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
         setError(t("workflow.accessChanged"));
         return;
       }
-      remember(latest, !keepSourceCard || !latest.canEditSources);
-      if (!keepSourceCard || !latest.canEditSources) setError(t("workflow.conflictReloaded"));
+      const canContinueReview = latest.canEditSources || (latest.project.state === "Completed" && Boolean(latest.reportJobId));
+      remember(latest, !keepSourceCard || !canContinueReview);
+      if (!keepSourceCard || !canContinueReview) setError(t("workflow.conflictReloaded"));
     } catch {
       if (isCurrentOperation()) {
         setProject(null);
