@@ -1,9 +1,10 @@
+import type { Dispatch, SetStateAction } from "react";
 import { describe, expect, it } from "vitest";
-import { dailyCostMaximum, inspectableTransaction, isAdminUsageRequestCurrent, presetRange, reportHasProviderDetails, startAdminUsageRequest } from "./adminUsageState";
+import { dailyCostMaximum, inspectAdminUsageTransaction, inspectableTransaction, isAdminUsageRequestCurrent, presetRange, reportHasProviderDetails, startAdminUsageRequest } from "./adminUsageState";
 import type { AdminUsageReport, AdminUsageTransaction } from "./api";
 
 const transaction: AdminUsageTransaction = {
-  id: "tx-1", createdAt: "2026-09-22T00:00:00Z", completedAt: "2026-09-22T00:00:01Z", workspaceId: "ws-1", workspaceName: "Workspace", userId: "u-1", userEmail: "admin@example.com", userDisplayName: "Admin", projectId: null, conversationId: null, generationJobId: null, feature: "Image", status: "Completed", provider: "openai", model: "gpt-image-2.5-sunburst", inputTokens: 10, cachedInputTokens: 0, outputTokens: 0, imageInputTokens: null, imageOutputTokens: 100, latencyMs: 500, estimatedProviderCostUsd: 0.001, providerCostUsd: 0.002, chargedAmount: 0, currency: "USD", costBasis: "Actual", pricingVersion: "pricing-v1", pricingSnapshotJson: "{\"version\":\"pricing-v1\"}", safeMetadataJson: null, failureCode: null, isAnomalous: false, anomalyCode: null, refundedAt: null,
+  id: "tx-1", createdAt: "2026-09-22T00:00:00Z", completedAt: "2026-09-22T00:00:01Z", workspaceId: "ws-1", workspaceName: "Workspace", userId: "u-1", userEmail: "admin@example.com", userDisplayName: "Admin", projectId: null, conversationId: null, generationJobId: null, feature: "Image", status: "Completed", provider: "openai", model: "gpt-image-2.5-sunburst", inputTokens: 10, cachedInputTokens: 0, outputTokens: 0, imageInputTokens: null, imageOutputTokens: 100, latencyMs: 500, estimatedProviderCostUsd: 0.001, providerCostUsd: 0.002, chargedAmount: 0, grossChargedAmount: 0, reversedAmount: 0, currency: "USD", costBasis: "Actual", pricingVersion: "pricing-v1", pricingSnapshotJson: "{\"version\":\"pricing-v1\"}", safeMetadataJson: null, failureCode: null, isAnomalous: false, anomalyCode: null, refundedAt: null,
 };
 
 const report: AdminUsageReport = {
@@ -38,5 +39,48 @@ describe("admin usage request ordering", () => {
     const range = { fromUtc: "2026-10-01T00:00:00.000Z", toUtc: "2026-10-31T23:59:59.999Z" };
     const request = startAdminUsageRequest(3, range);
     expect(request).toEqual({ sequence: 4, range });
+  });
+});
+
+describe("admin transaction inspection", () => {
+  const laterRow = { ...transaction, id: "tx-2", grossChargedAmount: 7, reversedAmount: 3, chargedAmount: 4 };
+
+  function selectionState() {
+    let current: AdminUsageTransaction | null = null;
+    const select: Dispatch<SetStateAction<AdminUsageTransaction | null>> = (update) => {
+      current = typeof update === "function" ? update(current) : update;
+    };
+    return { select, current: () => current };
+  }
+
+  it.each(["success", "failure"])("keeps the later selection when the older request finishes with %s", async (outcome) => {
+    const selection = selectionState();
+    let finishEarlier!: () => void;
+    const earlierDetail = new Promise<AdminUsageTransaction>((resolve, reject) => {
+      finishEarlier = () => {
+        if (outcome === "success") resolve(transaction);
+        else reject(new Error("Unavailable"));
+      };
+    });
+    const earlier = inspectAdminUsageTransaction(transaction, () => earlierDetail, selection.select);
+    const laterDetail = { ...laterRow, model: "audited-model" };
+    await inspectAdminUsageTransaction(laterRow, async () => laterDetail, selection.select);
+    finishEarlier();
+    await earlier;
+    expect(selection.current()).toEqual(laterDetail);
+  });
+
+  it("keeps the selected summary when its detail request fails", async () => {
+    const selection = selectionState();
+    await inspectAdminUsageTransaction(laterRow, async () => { throw new Error("Unavailable"); }, selection.select);
+    expect(selection.current()).toEqual(laterRow);
+  });
+
+  it("keeps a refreshed report's inspector closed when an earlier detail arrives", async () => {
+    const selection = selectionState();
+    const inspection = inspectAdminUsageTransaction(transaction, async () => transaction, selection.select);
+    selection.select(null);
+    await inspection;
+    expect(selection.current()).toBeNull();
   });
 });
