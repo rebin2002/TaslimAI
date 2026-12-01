@@ -230,9 +230,13 @@ public sealed class AuthController(
     private async Task<IActionResult> PasswordResetRequestAcceptedAsync(Stopwatch requestTimer, CancellationToken cancellationToken)
     {
         var privacyFloor = TimeSpan.FromMilliseconds(200);
-        var remaining = privacyFloor - requestTimer.Elapsed;
-        if (remaining > TimeSpan.Zero)
+        // The admission filter starts this stopwatch before the Identity lookup, so
+        // the floor applies to the observable lookup-to-response path, not just the handler.
+        while (requestTimer.Elapsed < privacyFloor)
+        {
+            var remaining = privacyFloor - requestTimer.Elapsed;
             await Task.Delay(remaining, cancellationToken);
+        }
         return Accepted(new { message = "If an account matches that email, password reset instructions will be sent." });
     }
 

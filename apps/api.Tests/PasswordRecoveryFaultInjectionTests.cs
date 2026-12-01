@@ -32,6 +32,34 @@ namespace Taslim.Api.Tests;
 /// </summary>
 public sealed class PasswordRecoveryFaultInjectionTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Forgot_timing_floor_covers_lookup_through_response_for_active_and_missing_accounts(bool activeAccountExists)
+    {
+        using var factory = new FaultInjectionApiFactory();
+        var email = $"timing-{Guid.NewGuid():N}@example.test";
+        if (activeAccountExists)
+            await CreateActiveUserAsync(factory, email);
+
+        using var client = factory.CreateClient();
+        var csrf = await GetCsrfAsync(client);
+        factory.DelayLookupForEmail(email, TimeSpan.FromMilliseconds(350));
+
+        using var response = await SendForgotAsync(client, csrf, email);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var lookupStartedAt = factory.LastUserLookupStartedTimestamp;
+        Assert.True(lookupStartedAt > 0, "The timed request did not execute an Identity lookup.");
+        var lookupToResponse = Stopwatch.GetElapsedTime(lookupStartedAt);
+        Assert.True(
+            lookupToResponse >= TimeSpan.FromMilliseconds(200),
+            $"The lookup-to-response path returned before the 200 ms floor: {lookupToResponse}.");
+        Assert.True(
+            lookupToResponse < TimeSpan.FromMilliseconds(500),
+            $"The 200 ms floor appears to have been applied after the 350 ms Identity lookup: {lookupToResponse}.");
+    }
+
     [Fact]
     public async Task Forgot_hides_an_outbox_storage_fault_behind_the_same_masked_acceptance()
     {
@@ -546,6 +574,8 @@ public sealed class PasswordRecoveryFaultInjectionTests
         public CapturingLoggerProvider Logs { get; } = new();
 
         public void ArmLookupFault() => userLookupInterceptor.Arm();
+        public void DelayLookupForEmail(string email, TimeSpan delay) => userLookupInterceptor.DelayLookupForEmail(email, delay);
+        public long LastUserLookupStartedTimestamp => userLookupInterceptor.LastUserLookupStartedTimestamp;
         public void ArmOutboxWriteFault() => outboxWriteInterceptor.Arm();
 
         public FaultInjectionApiFactory(bool outboxStorageUnavailable = false, string? failLookupForEmail = null)
@@ -651,24 +681,48 @@ public sealed class PasswordRecoveryFaultInjectionTests
     private sealed class FaultingUserLookupInterceptor(string? failureEmail) : DbCommandInterceptor
     {
         private int armed;
+        private string? delayedEmail;
+        private int lookupDelayMilliseconds;
+        private long lastUserLookupStartedTimestamp;
+
+        public long LastUserLookupStartedTimestamp => Interlocked.Read(ref lastUserLookupStartedTimestamp);
 
         public void Arm() => Interlocked.Exchange(ref armed, 1);
 
-        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+        public void DelayLookupForEmail(string email, TimeSpan delay)
+        {
+            Volatile.Write(ref delayedEmail, email);
+            Volatile.Write(ref lookupDelayMilliseconds, (int)delay.TotalMilliseconds);
+            Interlocked.Exchange(ref lastUserLookupStartedTimestamp, 0);
+        }
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command,
             CommandEventData eventData,
             InterceptionResult<DbDataReader> result,
             CancellationToken cancellationToken = default)
         {
-            var isUserLookup = command.CommandText.Contains("AspNetUsers", StringComparison.OrdinalIgnoreCase)
-                && command.Parameters.Cast<DbParameter>().Any(parameter =>
-                    parameter.Value is string value
-                    && string.Equals(value, failureEmail, StringComparison.OrdinalIgnoreCase));
+            var isAspNetUsersQuery = command.CommandText.Contains("AspNetUsers", StringComparison.OrdinalIgnoreCase);
+            var isUserLookup = isAspNetUsersQuery && HasEmailParameter(command, failureEmail);
+            var isDelayedLookup = isAspNetUsersQuery && HasEmailParameter(command, Volatile.Read(ref delayedEmail));
+
+            if (isDelayedLookup)
+            {
+                Interlocked.Exchange(ref lastUserLookupStartedTimestamp, Stopwatch.GetTimestamp());
+                await Task.Delay(Volatile.Read(ref lookupDelayMilliseconds), cancellationToken);
+            }
+
             if (Volatile.Read(ref armed) == 1 && !string.IsNullOrWhiteSpace(failureEmail) && isUserLookup)
                 throw new InvalidOperationException("Synthetic user lookup failure.");
 
-            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+            return await base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
         }
+
+        private static bool HasEmailParameter(DbCommand command, string? email) =>
+            !string.IsNullOrWhiteSpace(email)
+            && command.Parameters.Cast<DbParameter>().Any(parameter =>
+                parameter.Value is string value
+                && string.Equals(value, email, StringComparison.OrdinalIgnoreCase));
     }
 
     private sealed class CapturingLoggerProvider : ILoggerProvider
