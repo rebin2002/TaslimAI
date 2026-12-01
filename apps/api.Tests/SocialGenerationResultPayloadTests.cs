@@ -31,6 +31,7 @@ public sealed class SocialGenerationResultPayloadTests : IClassFixture<SocialGen
 {
     private static readonly string[] CanonicalResultProperties = ["socialType", "platform", "title", "language", "postCount", "posts"];
     private static readonly string[] CanonicalPostProperties = ["order", "hook", "body", "callToAction", "hashtags", "altText", "visualDirection", "assetRefs"];
+    private static readonly string[] CanonicalDraftProperties = ["title", "platform", "socialType", "language", "posts"];
 
     private readonly SocialGenerationApiFactory factory;
 
@@ -57,6 +58,7 @@ public sealed class SocialGenerationResultPayloadTests : IClassFixture<SocialGen
         var rootNames = PropertyNames(root);
         foreach (var name in CanonicalResultProperties.Concat(new[] { "assetId" }))
             Assert.Contains(name, rootNames);
+        Assert.DoesNotContain("generationJobId", rootNames);
 
         var posts = root.GetProperty("posts");
         Assert.Equal(JsonValueKind.Array, posts.ValueKind);
@@ -79,8 +81,13 @@ public sealed class SocialGenerationResultPayloadTests : IClassFixture<SocialGen
 
         using var resultDocument = JsonDocument.Parse(job.ResultJson!);
         using var draftDocument = JsonDocument.Parse(draftJson);
+        var draftRoot = draftDocument.RootElement;
+        Assert.Equal(job.Id, draftRoot.GetProperty("generationJobId").GetGuid());
+        Assert.Equal(CanonicalDraftProperties.OrderBy(name => name),
+            PropertyNames(draftRoot).Where(name => name != "generationJobId").OrderBy(name => name));
+        Assert.False(resultDocument.RootElement.TryGetProperty("generationJobId", out _));
         var resultPost = resultDocument.RootElement.GetProperty("posts")[0];
-        var draftPost = draftDocument.RootElement.GetProperty("posts")[0];
+        var draftPost = draftRoot.GetProperty("posts")[0];
 
         // The Studio preview and the downloadable draft artifact are two renderings of
         // the same canonical post. A naming divergence between them means one reader is

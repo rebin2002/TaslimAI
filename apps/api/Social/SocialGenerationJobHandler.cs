@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -109,7 +110,7 @@ public sealed class SocialGenerationJobHandler(
             selectedSourceCount = input.AttachmentIds.Count,
             generatedAt = DateTime.UtcNow,
         });
-        var draftJson = JsonSerializer.Serialize(generated.Draft, new JsonSerializerOptions(CanonicalJsonOptions) { WriteIndented = true });
+        var draftJson = SerializePrivateDraft(generated.Draft, job.Id);
         var safeName = BuildFileName(generated.Draft.Title);
         var artifact = new GeneratedFileArtifact(safeName, "application/json", Encoding.UTF8.GetBytes(draftJson), metadata);
         var asset = new GeneratedAssetDescriptor(generated.Draft.Title, generated.Draft.Posts.FirstOrDefault()?.Hook, AssetTypes.Social, metadata);
@@ -198,5 +199,18 @@ public sealed class SocialGenerationJobHandler(
         var safe = new string(title.Trim().Where(character => char.IsLetterOrDigit(character) || character is '-' or '_' or ' ').ToArray()).Trim().Replace(' ', '-');
         if (string.IsNullOrWhiteSpace(safe)) safe = "social-content";
         return $"{safe[..Math.Min(80, safe.Length)]}.json";
+    }
+
+    private static string SerializePrivateDraft(SocialDraft draft, Guid generationJobId)
+    {
+        // Keep the downloadable artifact's canonical SocialDraft fields intact while
+        // giving byte-identical drafts a stable, additive per-job provenance identity.
+        // This prevents workspace content deduplication from binding another owner's
+        // private Social output to the current job; the public ResultJson stays unchanged.
+        var options = new JsonSerializerOptions(CanonicalJsonOptions) { WriteIndented = true };
+        if (JsonSerializer.SerializeToNode(draft, options) is not JsonObject json)
+            throw new InvalidOperationException("The Social draft could not be serialized.");
+        json.Add("generationJobId", generationJobId);
+        return json.ToJsonString(options);
     }
 }

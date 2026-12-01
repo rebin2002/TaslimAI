@@ -54,7 +54,8 @@ public sealed class GenerationJobQueueStatusFilterTests
             service,
             Options.Create(new ImageGenerationOptions()),
             Options.Create(new DocumentGenerationOptions()),
-            Options.Create(new SocialGenerationOptions()))
+            Options.Create(new SocialGenerationOptions()),
+            null!) // These unit cases call List only; they never enter the access-checked Create path.
         {
             ControllerContext = new ControllerContext
             {

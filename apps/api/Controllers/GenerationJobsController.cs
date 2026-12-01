@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Documents;
@@ -18,7 +19,8 @@ public sealed class GenerationJobsController(
     IGenerationJobService jobs,
     IOptions<ImageGenerationOptions> imageOptions,
     IOptions<DocumentGenerationOptions> documentOptions,
-    IOptions<SocialGenerationOptions> socialOptions) : ControllerBase
+    IOptions<SocialGenerationOptions> socialOptions,
+    WorkspaceAccessService access) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -35,6 +37,16 @@ public sealed class GenerationJobsController(
         // studio is disabled.
         if (string.Equals(request.JobType.Trim(), GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase) && !documentOptions.Value.Enabled)
             return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
+        // Match the Social kill-switch precedence of its dedicated route, but keep the
+        // generic entry point's workspace authorization boundary ahead of availability.
+        // An authorized caller receives the existing 503 even when the embedded payload
+        // is empty or malformed; an unrelated workspace member still receives Forbid.
+        if (string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await access.IsMemberAsync(GetUserId(), request.WorkspaceId, cancellationToken)) return Forbid();
+            if (GenerationStudioAvailability.ForSocial(socialOptions.Value) is { } unavailable)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
+        }
         // The generic job entry accepts Social input as JSON, so it must pass through
         // the same mapper and validator as Social Studio before CreateAsync can reserve
         // usage or put work on the queue. Bind the embedded scope to the outer job too;
