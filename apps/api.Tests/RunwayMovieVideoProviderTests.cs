@@ -162,7 +162,7 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.True(provider.IsAvailable);
         Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "16:9"));
 
-        var submission = await provider.SubmitAsync(Request(), CancellationToken.None);
+        var submission = await provider.SubmitAsync(BoundSceneClipRequest(), CancellationToken.None);
 
         Assert.Equal(TaskId.ToString(), submission.ProviderJobId);
         var outbound = Assert.Single(handler.Requests);
@@ -242,7 +242,7 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.Equal("gen4.5", provider.SceneClipPricingModelKey);
         // Fake HTTP only: accepted admission must serialize the same duration,
         // aspect and fixed 720p output that was admitted and priced.
-        await provider.SubmitAsync(Request(durationSeconds: durationSeconds, aspectRatio: aspectRatio), CancellationToken.None);
+        await provider.SubmitAsync(BoundSceneClipRequest(durationSeconds: durationSeconds, aspectRatio: aspectRatio), CancellationToken.None);
         Assert.EndsWith("/text_to_video", Assert.Single(handler.Requests).RequestUri!.AbsoluteUri);
         using var payload = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
         Assert.Equal(durationSeconds, payload.RootElement.GetProperty("duration").GetInt32());
@@ -341,7 +341,7 @@ public sealed class RunwayMovieVideoProviderTests
         var provider = CreateProvider(handler, EnabledOptions(), urlPolicy);
 
         var error = await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(
-            Request(sourceImageUri: "https://assets.example.test/frame.png"), CancellationToken.None));
+            BoundSceneClipRequest(sourceImageUri: "https://assets.example.test/frame.png"), CancellationToken.None));
 
         Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, error.Code);
         Assert.False(provider.SupportsSceneClipSourceImageCostIntent);
@@ -760,9 +760,9 @@ public sealed class RunwayMovieVideoProviderTests
     {
         var provider = CreateProvider(new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}")), EnabledOptions());
 
-        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(Request(durationSeconds: 30), CancellationToken.None));
-        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(Request(aspectRatio: "4:5"), CancellationToken.None));
-        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(Request(continuationProviderJobId: TaskId.ToString()), CancellationToken.None));
+        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(BoundSceneClipRequest(durationSeconds: 30), CancellationToken.None));
+        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(BoundSceneClipRequest(aspectRatio: "4:5"), CancellationToken.None));
+        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(BoundSceneClipRequest(continuationProviderJobId: TaskId.ToString()), CancellationToken.None));
     }
 
     [Theory]
@@ -783,7 +783,7 @@ public sealed class RunwayMovieVideoProviderTests
         var provider = CreateProvider(handler, EnabledOptions(), new ProviderUrlPolicy());
 
         var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
-            () => provider.SubmitAsync(Request(sourceImageUri: sourceImageUri), CancellationToken.None));
+            () => provider.SubmitAsync(QuickMovieImageRequest(sourceImageUri), CancellationToken.None));
 
         Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
         Assert.False(exception.IsTransient);
@@ -800,7 +800,7 @@ public sealed class RunwayMovieVideoProviderTests
         var provider = CreateProvider(handler, EnabledOptions(), new ProviderUrlPolicy(new SocketErrorProviderHostResolver(socketError)));
 
         var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
-            () => provider.SubmitAsync(Request(sourceImageUri: "https://assets.example.test/frame.png"), CancellationToken.None));
+            () => provider.SubmitAsync(QuickMovieImageRequest("https://assets.example.test/frame.png"), CancellationToken.None));
 
         Assert.Equal(GenerationJobErrorCodes.MovieProviderUnavailable, exception.Code);
         Assert.True(exception.IsTransient);
@@ -815,7 +815,7 @@ public sealed class RunwayMovieVideoProviderTests
         var provider = CreateProvider(handler, EnabledOptions(), policy);
 
         var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
-            () => provider.SubmitAsync(Request(sourceImageUri: "https://assets.example.test/frame.png"), CancellationToken.None));
+            () => provider.SubmitAsync(QuickMovieImageRequest("https://assets.example.test/frame.png"), CancellationToken.None));
 
         Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
         Assert.False(exception.IsTransient);
@@ -831,7 +831,7 @@ public sealed class RunwayMovieVideoProviderTests
         var provider = CreateProvider(handler, EnabledOptions(), new ProviderUrlPolicy(new CancelledProviderHostResolver()));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => provider.SubmitAsync(Request(sourceImageUri: "https://assets.example.test/frame.png"), cancellation.Token));
+            () => provider.SubmitAsync(QuickMovieImageRequest("https://assets.example.test/frame.png"), cancellation.Token));
 
         Assert.Empty(handler.Requests);
     }
@@ -843,7 +843,7 @@ public sealed class RunwayMovieVideoProviderTests
         var provider = CreateProvider(handler, EnabledOptions(), new ProviderUrlPolicy());
 
         var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
-            () => provider.SubmitAsync(Request(sourceImageUri: "http://assets.example.test/frame.png"), CancellationToken.None));
+            () => provider.SubmitAsync(QuickMovieImageRequest("http://assets.example.test/frame.png"), CancellationToken.None));
 
         Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
         Assert.False(exception.IsTransient);
@@ -856,7 +856,7 @@ public sealed class RunwayMovieVideoProviderTests
         var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}"));
         var provider = CreateProvider(handler, EnabledOptions(), new ProviderUrlPolicy(new PublicAddressResolver()));
 
-        var submission = await provider.SubmitAsync(Request(sourceImageUri: "https://assets.example.test/frame.png"), CancellationToken.None);
+        var submission = await provider.SubmitAsync(QuickMovieImageRequest("https://assets.example.test/frame.png"), CancellationToken.None);
 
         Assert.Equal(TaskId.ToString(), submission.ProviderJobId);
         // Only the POST to the configured Runway base URL leaves the adapter;
@@ -984,13 +984,36 @@ public sealed class RunwayMovieVideoProviderTests
         MaxTransientRetries = 0,
     };
 
+    private static MovieVideoGenerationRequest BoundSceneClipRequest(
+        int durationSeconds = 5,
+        string aspectRatio = "16:9",
+        string? sourceImageUri = null,
+        string? continuationProviderJobId = null) =>
+        Request(durationSeconds: durationSeconds, aspectRatio: aspectRatio,
+            sourceImageUri: sourceImageUri, continuationProviderJobId: continuationProviderJobId) with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+
+    private static MovieVideoGenerationRequest QuickMovieImageRequest(string sourceImageUri) =>
+        Request(sourceImageUri: sourceImageUri, sourceResolution: string.Empty, targetResolution: string.Empty,
+            qualityTier: string.Empty, processingPath: string.Empty) with
+        {
+            Operation = MovieStudioOperations.QuickMovie,
+        };
+
     private static MovieVideoGenerationRequest Request(
         int durationSeconds = 5,
         string aspectRatio = "16:9",
         string? sourceImageUri = null,
         string? continuationProviderJobId = null,
-        string sourceResolution = "720p",
-        string targetResolution = "720p",
+        string sourceResolution = "1080p",
+        string targetResolution = "1080p",
         string qualityTier = "Standard",
         string processingPath = "native") => new(
             MovieStudioOperations.SceneClip,
