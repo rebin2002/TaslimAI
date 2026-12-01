@@ -14,7 +14,7 @@ internal static partial class AcademicPlanSearchQueries
     {
         var topics = new AcademicSearchTopics(brief.Keywords, brief.GeographicScope);
         var phrases = topics.SubjectPhrases;
-        var lead = phrases.FirstOrDefault() ?? string.Join(" ", topics.SubjectWords(brief.ResearchQuestion).Take(12));
+        var lead = phrases.FirstOrDefault() ?? string.Join(" ", topics.QuestionSubjectWords(brief.ResearchQuestion).Take(12));
         if (lead.Length == 0) lead = brief.ResearchQuestion.Trim();
 
         string? secondary = phrases.Count > 1 ? string.Join(" ", phrases.Skip(1).Take(2)) : null;
