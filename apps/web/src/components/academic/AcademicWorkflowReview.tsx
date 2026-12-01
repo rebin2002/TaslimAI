@@ -44,7 +44,7 @@ function SourceDetails({ source, t, language }: { source: AcademicWorkflowSource
   const url = sourceUrl(source.url);
   return (
     <>
-      <p className={styles.workflowSubtle}>
+      <p className={view.recordMeta}>
         {source.userProvided ? `${t("intake.fromStudent")} · ` : ""}{sourceLabel(source, t)} · {source.reviewedPdf ? t("intake.pdfPage", { page: String(source.reviewedPdf.pageNumber) }) : source.abstract ? t("workflow.abstractAvailable") : t("access.metadata")}
         {source.authors?.length ? ` · ${source.authors.join(", ")}` : null}
         {source.year ? ` · ${source.year}` : null}
@@ -158,7 +158,7 @@ export function AcademicWorkflowOutputs({ project, section, t, language = "en" }
         <section className={view.content} aria-label={t("workflow.sourceRecords")}>
           <h4 className={styles.workflowSubheading}>{t("workflow.sourceRecords")} · {sources.length}</h4>
           <div className={view.recordList}>{sources.map(source => <div key={source.sourceId} className={view.record}>
-            <strong>{source.title}</strong><SourceDetails source={source} language={language} t={t} />
+            <h5 className={view.recordTitle}>{source.title}</h5><SourceDetails source={source} language={language} t={t} />
           </div>)}</div>
         </section>
       ) : null}
@@ -167,10 +167,10 @@ export function AcademicWorkflowOutputs({ project, section, t, language = "en" }
         <section className={view.content}>
           <h4 className={styles.workflowSubheading}>{t("workflow.evidenceTitle")} · {evidence.length + extra.length}</h4>
           {evidence.map(item => (
-            <div key={item.evidenceId} className={view.record}><strong>{sourceTitles.get(item.sourceId)}</strong><p dir="auto">{item.content}</p></div>
+            <div key={item.evidenceId} className={view.record}><h5 className={view.recordTitle}>{sourceTitles.get(item.sourceId)}</h5><p dir="auto" className={view.excerpt}>{item.content}</p></div>
           ))}
-          {extra.map(source => <div key={source.evidenceId} className={view.record}><strong>{source.title}</strong>
-            <p dir="auto">{source.passage}</p><small>{source.locator ?? t("workflow.abstractAvailable")}</small></div>)}
+          {extra.map(source => <div key={source.evidenceId} className={view.record}><h5 className={view.recordTitle}>{source.title}</h5>
+            <p dir="auto" className={view.excerpt}>{source.passage}</p><small>{source.locator ?? t("workflow.abstractAvailable")}</small></div>)}
           {themes.length > 0 && <details className={view.disclosure}>
             <summary>{copy.comparisons} · {themes.length}</summary><div className={view.inner}>
             {themes.map(theme => {
