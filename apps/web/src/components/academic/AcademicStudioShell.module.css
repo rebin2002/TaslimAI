@@ -1,0 +1,109 @@
+/* The studio shares Movie Studio's ink, teal accent and compact production rail.
+   A light writing surface keeps long chapters readable against that frame. */
+.page {
+  --studio-night: #0a1c2c;
+  --studio-mint: #6bdfcf;
+  --studio-line: #dce5eb;
+  box-sizing: border-box;
+  width: min(100%, 1400px);
+  margin-inline: auto;
+  padding-block: 12px 48px;
+  color: #142c40;
+}
+.hero {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 32px;
+  padding: clamp(28px, 3.5vw, 50px);
+  border: 1px solid #1a3948;
+  border-radius: 22px;
+  color: #eff9fc;
+  background: radial-gradient(ellipse at 92% -74%, #286571 0%, transparent 65%), linear-gradient(112deg, #091a2a 0%, #102c3d 100%);
+}
+.heroCopy { min-width: 0; }
+.breadcrumb { display: flex; align-items: center; gap: 10px; color: #b0c7d5; font-size: 10px; font-weight: 750; letter-spacing: .11em; text-transform: uppercase; }
+.breadcrumb a { color: var(--studio-mint); text-decoration: none; }
+.breadcrumb a:hover { text-decoration: underline; }
+.breadcrumb > span[aria-hidden] { width: 24px; height: 1px; background: #467074; }
+.hero h1 { color: #f4f8f9; max-width: 22ch; margin: 17px 0 12px; font-size: clamp(34px, 4.3vw, 62px); font-weight: 660; letter-spacing: -.055em; line-height: 1.04; }
+.hero p { max-width: 63ch; margin: 0; color: #b7cbd7; font-size: clamp(13px, 1.2vw, 16px); line-height: 1.52; }
+.heroLinks { display: flex; flex-wrap: wrap; gap: 7px; justify-content: end; }
+.heroLinks a { display: inline-flex; align-items: center; gap: 7px; padding: 8px 10px; border: 1px solid #406070; border-radius: 8px; color: #e9f4f5; font-size: 12px; line-height: 1.5; text-decoration: none; white-space: nowrap; }
+.heroLinks a:hover { color: #fff; background: #224457; }
+.layout { display: grid; grid-template-columns: clamp(205px, 20vw, 246px) minmax(0,1fr); gap: clamp(14px, 2vw, 28px); align-items: start; margin-top: 22px; }
+.rail, .paper { min-width: 0; border: 1px solid var(--studio-line); border-radius: 15px; background: #fff; }
+.rail { position: sticky; top: 85px; padding: 20px 12px 14px; }
+.railTitle { display: flex; align-items: center; gap: 9px; margin: 0 8px 17px; color: #316062; }
+.railTitle h2 { color: #153447; font-size: 14px; font-weight: 750; margin: 0; }
+.stageNav { display: grid; gap: 4px; }
+.stage { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 8px; min-height: 52px; text-align: start; border: 1px solid transparent; border-radius: 9px; background: transparent; color: #476174; font-family: inherit; cursor: pointer; }
+.stage:hover { background: #f4f7f9; }
+.stageIcon { flex: 0 0 31px; height: 31px; display: grid; place-items: center; border-radius: 8px; background: #eff4f6; color: #53717f; }
+.stageLabel { display: grid; gap: 2px; }
+.stageLabel strong { font-size: 13.5px; font-weight: 680; color: #223c4c; }
+.stageLabel small { color: #5c7181; font-size: 11.5px; line-height: 1.35; }
+.stage[aria-selected="true"] { background: #e7f4f2; border-color: #c1dfda; }
+.stage[aria-selected="true"] strong { color: #0d5053; }
+.stage[aria-selected="true"] .stageIcon { color: #fff; background: #246b6c; }
+.private { display: flex; align-items: flex-start; gap: 8px; border-top: 1px solid #e4ebef; padding-top: 13px; margin: 15px 6px 0; color: #657b89; font-size: 11px; line-height: 1.5; }
+.private svg { flex-shrink: 0; margin-block-start: 2px; }
+/* Type roles are shared only inside the active workflow panel. */
+.paper {
+  --academic-step-size: 1.5rem;
+  --academic-project-size: 1.125rem;
+  --academic-section-size: 1.125rem;
+  --academic-item-size: 1rem;
+  --academic-body-size: 1rem;
+  --academic-control-size: .875rem;
+  --academic-meta-size: .8125rem;
+  --academic-ink: #183448;
+  --academic-muted: #4d6472;
+  --academic-line: var(--studio-line);
+  scroll-margin-block-start: 76px;
+  overflow-wrap: anywhere;
+  padding: clamp(1.125rem, 2.25vw, 2rem);
+  box-shadow: 0 5px 18px rgb(22 50 67 / 3%);
+}
+.paperHeader, .paperTitle, .draftActions, .saveDraft { display: flex; align-items: center; }
+.paperHeader { justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 1rem; margin-bottom: 1.125rem; border-bottom: 1px solid var(--studio-line); }
+.paperTitle { gap: 11px; }
+.paperTitle h2 { margin: 0; color: var(--academic-ink); font-size: var(--academic-step-size); font-weight: 700; line-height: 1.25; letter-spacing: -.025em; }
+.stepIndex { display: grid; place-items: center; width: 1.875rem; height: 1.875rem; flex: none; color: #1d6667; background: #edf6f4; border: 1px solid #d0e5e0; border-radius: 50%; font-size: var(--academic-meta-size); font-weight: 650; font-variant-numeric: tabular-nums; }
+.draftActions { color: #304b5e; border: 1px solid #cfdae1; border-radius: 8px; }
+.saveDraft, .more summary { min-height: 36px; }
+.saveDraft { padding: 0 10px; gap: 6px; border: 0; background: transparent; font-size: var(--academic-control-size); font-weight: 600; color: inherit; cursor: pointer; }
+.more { position: relative; border-inline-start: 1px solid #d7e1e6; }
+.more summary { display: grid; place-items: center; list-style: none; width: 29px; cursor: pointer; }
+.more summary::-webkit-details-marker { display: none; }
+.more button { position: absolute; z-index: 2; inset-inline-end: 0; top: 100%; min-width: max-content; margin-top: 4px; padding: 9px 13px; border: 1px solid #ccd8df; border-radius: 6px; background: white; color: #693832; font-size: var(--academic-control-size); }
+.feedback { margin: 0 0 10px; color: #175c55; font-size: var(--academic-control-size); }
+.page :where(a,button,summary,[role="tabpanel"]):focus-visible { outline: 3px solid #438db8; outline-offset: 3px; }
+@media (max-width: 780px) {
+  .page { padding-block-start: 5px; }
+  .hero { align-items: start; flex-direction: column; gap: 17px; padding: 24px; border-radius: 15px; }
+  .heroLinks { justify-content: start; }
+  .layout { grid-template-columns: minmax(0,1fr); gap: 10px; margin-top: 12px; }
+  .rail { position: static; padding: 4px; border-radius: 11px; }
+  .stageNav { grid-template-columns: repeat(5,minmax(0,1fr)); gap: 2px; }
+  .railTitle, .private, .stageLabel small { display: none; }
+  .stage { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 1px; text-align: center; border-radius: 7px; }
+  .stageIcon, .stage[aria-selected="true"] .stageIcon { flex-basis: 22px; width: 23px; height: 22px; color: currentColor; background: transparent; }
+  .stageLabel strong { font-size: 11px; }
+  .paper { --academic-step-size: 1.375rem; padding: 1rem; border-radius: 11px; }
+  .paperHeader { margin-bottom: 16px; padding-bottom: 13px; }
+}
+.emptyStep { display: grid; gap: 13px; justify-items: start; }
+.emptyStep p { margin: 0; color: var(--academic-muted); font-size: var(--academic-body-size); line-height: 1.6; }
+.emptyStep details { width: 100%; margin-top: 8px; }
+.projectHero { align-items: center; padding: 19px clamp(20px, 2.5vw, 36px); border-radius: 14px; }
+.projectHero h1 { max-width: none; margin: 7px 0 0; font-size: clamp(25px, 2.5vw, 37px); }
+@media (max-width: 780px) {
+  .projectHero { flex-direction: row; gap: 10px; padding: 15px 13px; border-radius: 10px; }
+  .projectHero h1 { margin-top: 3px; font-size: clamp(20px, 4.8vw, 27px); letter-spacing: -.04em; }
+  .projectHero .breadcrumb { font-size: 8px; }
+  .projectHero .heroLinks { flex-shrink: 0; gap: 5px; }
+  .projectHero .heroLinks a { min-width: 35px; min-height: 35px; justify-content: center; padding: 6px; }
+  .projectHero .heroLinks span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+  .projectHero .heroLinks svg:last-child { display: none; }
+}

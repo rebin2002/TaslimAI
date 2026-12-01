@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, type AcademicProjectDto, type AcademicCatalogCandidate, type AcademicWorkflowSource } from "@/lib/api";
+import { AcademicManuscriptSources } from "./AcademicManuscriptSources";
 import { AcademicProjectSourceIntake } from "./AcademicProjectSourceIntake";
 import { AcademicWorkflowOutputs } from "./AcademicWorkflowReview";
 import { createAcademicTranslator } from "./academicStrings";
@@ -129,6 +130,24 @@ describe("saved project source intake", () => {
     expect(add).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("can refresh a legacy byline by matching DOI, with a previously reviewed PDF: %s", async hasPdf => {
+    const saved = { ...record, accessLevel: hasPdf ? "FullText" : "Abstract",
+      reviewedPdf: hasPdf ? { fileName: "reviewed.pdf", pageNumber: 4, passage: "A reviewed passage." } : null };
+    const updated = { ...withSource, sources: [{ ...saved, hasAuthorByline: true }] };
+    const add = vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(updated);
+    await render({ ...current, sourceCount: 1, sources: [saved] });
+    const card = await lookup({ ...article, doi: article.doi!.toUpperCase(), hasAuthorByline: true });
+    expect(findButton("Update source").disabled).toBe(false);
+    expect(card.textContent).toContain("publisher lists the author names");
+    await click("Update source");
+    expect(add).toHaveBeenCalledWith("p1", article.doi!.toUpperCase(), article.sourceId, 8, article.confirmationToken);
+    await render(updated);
+    expect(findButton("Source updated").disabled).toBe(true);
+    await lookup({ ...article, hasAuthorByline: true });
+    expect(findButton("Already in project").disabled).toBe(true);
+    expect(add).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["isRetracted", "needsEditorialReview"] as const)("updates a newly discovered %s warning and keeps a previously saved warning", async flag => {
     const warned = { ...withSource, sources: [{ ...record, [flag]: true }] };
     const add = vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(warned);
@@ -179,9 +198,36 @@ describe("saved project source intake", () => {
     await act(async () => { pages.value = "2"; pages.dispatchEvent(new Event("change", { bubbles: true })); });
     expect(input("Passage to cite").value).toBe("");
     await enter(input("Passage to cite"), "relevant evidence");
+    await enter(input("Authors"), "Fernández Montero, Ana\nSmith, Alex; Kurdistan Medicines Control Authority؛ Lee, Lin");
+    expect(host.textContent).toContain("For a compound surname");
     await click("Add PDF to project");
     expect(add).toHaveBeenCalledWith("p1", expect.objectContaining({ fileId: "f", title: "Research", pageNumber: 2,
+      authors: ["Fernández Montero, Ana", "Smith, Alex", "Kurdistan Medicines Control Authority", "Lee, Lin"],
       passage: "relevant evidence", expectedRevision: 8 }));
+  });
+
+  it("requires a reviewed abstract passage before adding a source to an existing manuscript", async () => {
+    const passage = "They compared reimbursement policies before deciding.";
+    const candidate: AcademicCatalogCandidate = {
+      sourceId: "S000000000001", title: "A study of market access", authors: ["Researcher"],
+      publicationYear: 2025, doi: "10.1000/passage", isbn: null, url: null, sourceType: "article", accessLevel: "Abstract",
+      abstractText: passage, confirmationToken: "signed-match",
+    };
+    const lookup = vi.spyOn(api, "lookupAcademicSource").mockResolvedValue({ candidates: [candidate], partial: false });
+    const add = vi.spyOn(api, "addAcademicCatalogSource").mockResolvedValue(project);
+    await act(async () => root.render(<AcademicManuscriptSources project={project} busy={false} commit={complete}
+      refresh={async () => {}} openChapters={() => {}} language="en" t={t} />));
+    await click("Find by title or DOI");
+    await enter(host.querySelector("input")!, candidate.title);
+    await click("Find source");
+    expect(lookup).toHaveBeenCalledWith("p1", candidate.title, 8, expect.any(AbortSignal), true);
+    expect(findButton("Save reviewed passage").disabled).toBe(true);
+    await enter(host.querySelector("textarea:not([readonly])")!, "Different text");
+    expect(findButton("Save reviewed passage").disabled).toBe(true);
+    await enter(host.querySelector("textarea:not([readonly])")!, passage);
+    await click("Save reviewed passage");
+    expect(add).toHaveBeenCalledWith("p1", candidate.title, candidate.sourceId, 8, "signed-match", passage);
+    expect(host.textContent).toContain("Available in the chapter editor");
   });
 
   it("shows a repeated saved research gap once while keeping distinct gaps", async () => {

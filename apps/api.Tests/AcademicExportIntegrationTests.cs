@@ -146,8 +146,216 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
             using var download = await ExportFileAsync(owner, projectId, "classic-thesis.times.150.classic.center", format);
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
             var text = format == "pdf" ? PdfText(await download.Content.ReadAsByteArrayAsync()) : Collapse(await DocxBodyText(download));
-            foreach (var expected in new[] { "The study compared evening library hours. [S7]", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
+            foreach (var expected in new[] { "The study compared evening library hours. (Reader, n.d.)", "Reader, A.", "ISBN 9780306406157", "Abstract reviewed.", "Retraction status unverified." })
                 Assert.Contains(Collapse(expected), text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Preliminary_evidence_brief_prints_the_limitation_and_apa_reference_in_both_artifacts()
+    {
+        const string title = "A strategic management process: the role of decision-making style and organisational performance";
+        const string finding = "Research limitations/implications This research results in a conceptual model only; it remains to be tested in actual practice.";
+        const string doi = "10.1108/jwam-10-2022-0074";
+        const string sourceId = "S5A404DD34111";
+        var owner = await RegisterAsync("Evidence brief author");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var project = Guid.NewGuid();
+        var job = new GenerationJob
+        {
+            Id = project, WorkspaceId = owner.WorkspaceId, CreatedByUserId = Guid.Parse(owner.UserId),
+            JobType = GenerationJobTypes.ResearchGenerate, Status = GenerationJobStatus.Succeeded,
+            RequestId = $"academic-project:{project:N}", Title = "Market access decisions",
+            CreatedAt = DateTime.UtcNow, CompletedAt = DateTime.UtcNow,
+            ResultJson = JsonSerializer.Serialize(new
+            {
+                title = "Market access decisions", language = "en", subtitle = "Preliminary evidence brief", deliverable = "EvidenceReview",
+                assessment = new { kind = "PreliminaryEvidenceBrief", isPreliminary = true, reviewedSourceCount = 1,
+                    reviewedPdfSourceCount = 0, hasCrossSourceComparison = false },
+                sections = new[] { new { heading = "Limitations", blocks = new[] {
+                    new { type = "paragraph", text = $"The authors report a limitation: “{finding}”", citationIds = new[] { sourceId } } } } },
+            }),
+        };
+        var source = new AcademicSourceRecord
+        {
+            SourceId = sourceId, DedupKey = doi, Title = title, Authors = ["Tamilarasu Sinnaiah", "Sabrinah Adam", "Batiah Mahadi"],
+            SourceType = "journal_article", AccessLevel = AcademicAccessLevel.Abstract, PublicationYear = 2023,
+            ContainerTitle = "Journal of Work-Applied Management", Volume = "15", Issue = "1", PageRange = "37–50",
+            IdentifierKind = AcademicIdentifierKind.Doi, IdentifierValue = doi,
+        };
+        job.ResearchSources.Add(new ResearchSource
+        {
+            Id = Guid.NewGuid(), WorkspaceId = owner.WorkspaceId, GenerationJobId = project, CitationId = sourceId,
+            Title = title, SourceType = "journal_article", PublishedAt = new DateTime(2023, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+            IsSelected = true, Rank = 1, RetrievedAt = DateTime.UtcNow, ExtractedText = finding,
+            MetadataJson = JsonSerializer.Serialize(AcademicScholarlyCitation.FromSource(source, AcademicCitationStyle.Apa7)),
+        });
+        db.GenerationJobs.Add(job);
+        await db.SaveChangesAsync();
+        var summary = await owner.Client.GetFromJsonAsync<JsonElement>($"/api/academic-export/jobs/{project}/report");
+        Assert.Equal("PreliminaryEvidenceBrief", summary.GetProperty("assessment").GetProperty("kind").GetString());
+        Assert.Equal("(Sinnaiah et al., 2023)", summary.GetProperty("sources")[0].GetProperty("inTextCitation").GetString());
+        foreach (var format in new[] { "docx", "pdf" })
+        {
+            using var download = await ExportFileAsync(owner, project, "classic-thesis.times.150.classic.center", format);
+            Assert.True(download.IsSuccessStatusCode, await download.Content.ReadAsStringAsync());
+            var bytes = await download.Content.ReadAsByteArrayAsync();
+            var text = format == "pdf" ? PdfText(bytes) : Collapse(await DocxBodyText(download));
+            Assert.Contains(Collapse("Preliminary evidence brief"), text);
+            Assert.Contains(Collapse($"“{finding}” (Sinnaiah et al., 2023)"), text);
+            Assert.Contains(Collapse("Sinnaiah, T., Adam, S., & Mahadi, B. (2023)."), text);
+            Assert.Contains(Collapse("https://doi.org/" + doi), text);
+            Assert.DoesNotContain(sourceId, text);
+            Assert.Contains(Collapse("Evidence cited in this document comes from 1 abstract."), text);
+            Assert.DoesNotContain(Collapse("Academic policy normally requires"), text);
+            if (format == "docx")
+            {
+                using var document = WordprocessingDocument.Open(new MemoryStream(bytes), false);
+                Assert.Contains(document.MainDocumentPart!.HyperlinkRelationships, link => link.Uri.ToString() == "https://doi.org/" + doi);
+                Assert.Contains(document.MainDocumentPart.Document!.Descendants<Run>(), run =>
+                    run.RunProperties?.Italic is not null && run.InnerText == "Journal of Work-Applied Management, 15");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    public void Proposal_title_pages_reflect_only_the_saved_evidence_assessment(bool? preliminary, bool coverless)
+    {
+        const string subtitle = "Research proposal";
+        const string status = "The evidence is preliminary.";
+        var id = Guid.NewGuid();
+        var payload = new Dictionary<string, object>
+        {
+            ["title"] = "A local access study", ["language"] = "en", ["subtitle"] = subtitle,
+            ["deliverable"] = "ResearchProposal", ["sections"] = Array.Empty<object>(),
+        };
+        if (preliminary.HasValue)
+            payload["assessment"] = new { kind = "ResearchProposal", isPreliminary = preliminary.Value,
+                reviewedSourceCount = 1, reviewedPdfSourceCount = 0, hasCrossSourceComparison = false };
+        var job = new GenerationJob
+        {
+            Id = id, RequestId = $"academic-project:{id:N}", ResultJson = JsonSerializer.Serialize(payload), CreatedAt = DateTime.UtcNow,
+        };
+        var report = AcademicSavedReportReader.Read(job, []);
+        var spec = AcademicTemplateRegistry.Configurations.First(c => c.ConfigurationId == "classic-thesis.times.150.classic.center").Spec;
+        if (coverless) spec = spec with { CoverStyle = "none" };
+        using var package = WordprocessingDocument.Open(new MemoryStream(AcademicReportDocxRenderer.Render(spec, report, null)), false);
+        var titleParagraphs = package.MainDocumentPart!.Document!.Body!.Elements<Paragraph>().Take(2);
+        using var pdf = UglyToad.PdfPig.PdfDocument.Open(AcademicReportPdfRenderer.Render(spec, report, null));
+        var expected = preliminary == true ? subtitle + " · " + status : subtitle;
+        foreach (var titleArea in new[] { string.Concat(titleParagraphs.Select(p => p.InnerText)), pdf.GetPage(1).Text })
+        {
+            Assert.Contains(Collapse(expected), Collapse(titleArea));
+            Assert.Equal(preliminary == true, Collapse(titleArea).Contains(Collapse(status), StringComparison.Ordinal));
+        }
+        // Adding a note on re-export must never rewrite a student's saved report.
+        Assert.Equal(subtitle, report.Subtitle);
+        Assert.Equal(JsonSerializer.Serialize(payload), job.ResultJson);
+    }
+
+    [Fact]
+    public void Apa_collisions_are_distinguished_in_the_actual_documents_and_map_to_the_references()
+    {
+        var cases = new (string Title, string[] Authors, string Marker, string Reference)[]
+        {
+            ("Eastern interviews", ["Alex Smith", "Jo Jones", "Bea Brown"], "(A. Smith, Jones, & Brown, 2024)", "Smith, A., Jones, J., & Brown, B. (2024)."),
+            ("Western interviews", ["Alex Smith", "Lin Lee", "Geoff Green"], "(A. Smith, Lee, & Green, 2024)", "Smith, A., Lee, L., & Green, G. (2024)."),
+            ("First solo study", ["Alex Smith"], "(A. Smith, 2024a)", "Smith, A. (2024a)."),
+            ("Second solo study", ["Alex Smith"], "(A. Smith, 2024b)", "Smith, A. (2024b)."),
+            ("Independent study", ["Nancy Smith"], "(N. Smith, 2024)", "Smith, N. (2024)."),
+        };
+        var rows = cases.Select((item, i) =>
+        {
+            var source = new AcademicSourceRecord
+            {
+                SourceId = $"S{i}", DedupKey = item.Title, Title = item.Title, Authors = item.Authors,
+                PublicationYear = 2024, SourceType = "book", AccessLevel = AcademicAccessLevel.Abstract,
+            };
+            return new AcademicReportSourceRow(source.SourceId, item.Title, null, null, "2024", "book",
+                true, "extracted_text", false, "Abstract reviewed.", AcademicScholarlyCitation.FromSource(source, AcademicCitationStyle.Apa7));
+        }).ToArray();
+        var blocks = rows.Select(row => new AcademicReportBlockModel("paragraph", row.Title + ".", null, null, [row.CitationId], true)).ToArray();
+        var report = new AcademicSavedReport
+        {
+            JobId = Guid.NewGuid(), Title = "Study comparisons", Language = "en", ExecutiveSummary = "", Conclusion = "",
+            GeneratedAtUtc = DateTime.UtcNow, SourceContentHash = "fixture", Sources = rows.Reverse().ToArray(),
+            CitedCitationIds = rows.Select(row => row.CitationId).ToArray(), Sections = [new("Evidence", blocks)],
+        };
+        var spec = AcademicTemplateRegistry.Configurations.First(config => config.ConfigurationId == "classic-thesis.times.150.classic.center").Spec;
+        var docx = AcademicReportDocxRenderer.Render(spec, report, null);
+        var pdf = AcademicReportPdfRenderer.Render(spec, report, null);
+        using var package = WordprocessingDocument.Open(new MemoryStream(docx), false);
+        foreach (var text in new[] { Collapse(DocxText(package)), PdfText(pdf) })
+            foreach (var item in cases)
+            {
+                Assert.Contains(Collapse(item.Title + " " + item.Marker + "."), text);
+                Assert.Contains(Collapse(item.Reference + " " + item.Title), text);
+            }
+    }
+
+    [Fact]
+    public void Chinese_saved_report_keeps_its_language_and_prints_its_front_matter_in_Word()
+    {
+        var job = new GenerationJob
+        {
+            ResultJson = """{"title":"研究计划","language":"zh-CN","sections":[]}""", CreatedAt = DateTime.UtcNow,
+        };
+        var report = AcademicSavedReportReader.Read(job, []);
+        Assert.Equal("zh", report.Language);
+        var spec = AcademicTemplateRegistry.Configurations.First(config => config.ConfigurationId == "classic-thesis.times.150.classic.center").Spec;
+        using var document = WordprocessingDocument.Open(new MemoryStream(AcademicReportDocxRenderer.Render(spec, report, null)), false);
+        var text = DocxText(document);
+        Assert.Contains("参考文献", text);
+        Assert.Contains("生成式人工智能使用声明", text);
+        Assert.Contains("保存日期", text);
+        Assert.DoesNotContain("Statement of Generative-AI Use", text);
+    }
+
+    [Theory]
+    [InlineData(AcademicCitationStyle.Apa7, "en", "(Fernández Montero, 2024, PDF p. 4)")]
+    [InlineData(AcademicCitationStyle.Harvard, "en", "(Fernández Montero, 2024, PDF p. 4)")]
+    [InlineData(AcademicCitationStyle.Chicago, "en", "(Fernández Montero 2024, PDF p. 4)")]
+    [InlineData(AcademicCitationStyle.Mla9, "en", "(Fernández Montero, PDF p. 4)")]
+    [InlineData(AcademicCitationStyle.Ieee, "en", "[1, PDF p. 4]")]
+    [InlineData(AcademicCitationStyle.Vancouver, "en", "(1, PDF p. 4)")]
+    [InlineData(AcademicCitationStyle.Apa7, "ar", "(Fernández Montero, 2024، صفحة 4 من ملف PDF)")]
+    [InlineData(AcademicCitationStyle.Apa7, "ku", "(Fernández Montero, 2024، لاپەڕەی 4ی PDF)")]
+    [InlineData(AcademicCitationStyle.Apa7, "zh", "(Fernández Montero, 2024，PDF 第 4 页)")]
+    public void Locator_identifies_the_physical_pdf_page_independently_of_publication_pagination(AcademicCitationStyle style,
+        string language, string expected)
+    {
+        const string title = "Test article with separate PDF and journal pagination";
+        const string passage = "The report describes the review.";
+        var source = new AcademicSourceRecord
+        {
+            SourceId = "S1", DedupKey = "pdf-pagination-fixture", Title = title, SourceType = "journal_article",
+            Authors = ["Fernández Montero, A."], PublicationYear = 2024, ContainerTitle = "Test Journal", PageRange = "457–469",
+            AccessLevel = AcademicAccessLevel.FullText, ReviewedPdf = new(Guid.NewGuid(), "paper.pdf", 4, passage),
+        };
+        var row = new AcademicReportSourceRow("S1", title, null, null, "2024", "journal_article", true, "full_text", true,
+            AcademicScholarlyCitation.PdfNote(language, 4), AcademicScholarlyCitation.FromSource(source, style));
+        var report = new AcademicSavedReport
+        {
+            JobId = Guid.NewGuid(), Title = "Pagination fixture", Language = language, ExecutiveSummary = "", Conclusion = "",
+            GeneratedAtUtc = DateTime.UtcNow, SourceContentHash = "fixture", Sources = [row], CitedCitationIds = ["S1"],
+            Sections = [new("Review", [new("paragraph", passage, null, null, ["S1"])])],
+        };
+        var layout = new AcademicReportCitations(report);
+        Assert.Equal(expected, layout.Markers(["S1"]));
+        Assert.Contains("457–469", layout.BibliographyLine(row));
+        if (style != AcademicCitationStyle.Apa7 || language != "en") return;
+        var spec = AcademicTemplateRegistry.Configurations.First(c => c.ConfigurationId == "classic-thesis.times.150.classic.center").Spec;
+        using var docx = WordprocessingDocument.Open(new MemoryStream(AcademicReportDocxRenderer.Render(spec, report, null)), false);
+        foreach (var artifact in new[] { Collapse(DocxText(docx)), PdfText(AcademicReportPdfRenderer.Render(spec, report, null)) })
+        {
+            Assert.Contains(Collapse(passage + " " + expected), artifact);
+            Assert.Contains(Collapse("457–469"), artifact);
+            Assert.DoesNotContain(Collapse("p. 460"), artifact);
         }
     }
 
@@ -199,6 +407,42 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
             Assert.Contains(Collapse(quote + " [S1]"), text, StringComparison.Ordinal);
             Assert.Contains(Collapse("Selected passage verified in the uploaded PDF, p. 2."), text, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public void Publisher_byline_preserves_compound_surnames_and_legacy_unstructured_names_stay_intact()
+    {
+        Taslim.Api.AcademicSources.AcademicByline[] deposited =
+        [
+            new("María Cristina Fernández Montero", "Fernández Montero", "María Cristina"),
+            new("Hannie de Munnik", "de Munnik", "Hannie"),
+            new("Agnieszka Sondej", "Sondej", "Agnieszka"),
+            new("Ana Pérez Domínguez", "Pérez Domínguez", "Ana"),
+        ];
+        var work = new AcademicSourceRecord
+        {
+            SourceId = "S1", Title = "Pricing and reimbursement of orphan medicinal products", SourceType = "journal_article",
+            DedupKey = "doi:10.1007/s40290-026-00632-y", PublicationYear = 2026, AccessLevel = AcademicAccessLevel.Abstract,
+            Authors = deposited.Select(name => name.Display).ToArray(), AuthorByline = deposited,
+        };
+        var cited = AcademicScholarlyCitation.FromSource(work, AcademicCitationStyle.Apa7);
+        Assert.Equal("Fernández Montero et al.", cited.InTextAuthor);
+        Assert.Equal("M. C.", cited.LeadInitials);
+        Assert.False(cited.NeedsAuthorReview);
+        Assert.StartsWith("Fernández Montero, M. C., de Munnik, H., Sondej, A., & Pérez Domínguez, A. (2026).", cited.ReferenceText);
+        var legacy = AcademicScholarlyCitation.FromSource(work with { AuthorByline = null }, AcademicCitationStyle.Apa7);
+        Assert.Equal("María Cristina Fernández Montero et al.", legacy.InTextAuthor);
+        Assert.True(legacy.NeedsAuthorReview);
+        Assert.Contains("Ana Pérez Domínguez", legacy.ReferenceText);
+        Assert.DoesNotContain("Domínguez, A. P.", legacy.ReferenceText);
+
+        var other = work with { PageRange = "54-54", Authors = ["Talita da Silva Ferreira", "Giovanni M. Pauletti", "Luis Vázquez-Suárez"],
+            AuthorByline = [new("Talita da Silva Ferreira", "Ferreira", "Talita da Silva"), new("Giovanni M. Pauletti", "Pauletti", "Giovanni M."),
+                new("Luis Vázquez-Suárez", "Vázquez-Suárez", "Luis")] };
+        var citation = AcademicScholarlyCitation.FromSource(other, AcademicCitationStyle.Apa7);
+        Assert.StartsWith("Ferreira, T. d. S., Pauletti, G. M., & Vázquez-Suárez, L.", citation.ReferenceText);
+        Assert.EndsWith("54.", citation.ReferenceText);
+        Assert.DoesNotContain("54-54", citation.ReferenceText);
     }
 
     [Theory]

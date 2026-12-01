@@ -83,6 +83,8 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Install multilingual PDF fonts and extraction tools
+        run: sudo apt-get install -y --no-install-recommends poppler-utils fonts-noto-cjk
       - name: Audit production NuGet dependencies
         shell: bash
         run: |
@@ -209,7 +211,7 @@ jobs:
       - name: Build API before the health window
         run: dotnet build scripts/academic-e2e-host/Taslim.AcademicE2e.csproj --nologo -v q
       - name: Install PDF text reader for download assertions
-        run: sudo apt-get install -y --no-install-recommends poppler-utils
+        run: sudo apt-get install -y --no-install-recommends poppler-utils fonts-noto-cjk
       - name: Start API
         env:
           # Widen the wait budget (120 x 2s = 240s) so a slow-but-healthy
@@ -426,7 +428,7 @@ jobs:
         run: bash scripts/autopilot-next-wave-gate.sh
 
   academy-staging:
-    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || github.head_ref == 'academy/humanize-writing' || github.head_ref == 'academy/project-source-intake' || github.head_ref == 'academy/catalog-add-confirmation') && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || startsWith(github.head_ref, 'academy/')) && github.event.pull_request.head.repo.full_name == github.repository }}
     concurrency:
       group: academy-staging-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -464,7 +466,7 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
         working-directory: apps/web
-      - run: sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: sudo apt-get install -y --no-install-recommends poppler-utils fonts-noto-cjk
       - name: Build the API and visible Web from the candidate
         run: |
           dotnet build apps/api/Taslim.Api.csproj --nologo -v q
@@ -494,6 +496,7 @@ jobs:
           AcademicSourceDiscovery__Enabled: "true"
           AcademicSourceDiscovery__OpenAlexEnabled: "true"
           AcademicSourceDiscovery__OpenLibraryEnabled: "true"
+          AcademicSourceDiscovery__CrossrefEnabled: "true"
           AcademicSourceDiscovery__MaxPages: "1"
           AcademicSourceDiscovery__MaxResultsPerProvider: "10"
           AcademicSourceDiscovery__MaxPerPage: "10"
@@ -523,7 +526,7 @@ jobs:
         run: |
           nohup npm run start --workspace @taslim/web -- --port 3000 > "$RUNNER_TEMP/academy-web.log" 2>&1 &
           curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://localhost:3000/login >/dev/null
-      - name: Verify report editing, project source intake and both citation-bearing downloads
+      - name: Verify project source intake, saved reports and 20,006-word dissertation exports
         env:
           ACADEMY_E2E_LIVE_CATALOGS: "1"
           E2E_WEB_URL: http://localhost:3000
@@ -535,7 +538,7 @@ jobs:
           if [[ -f "$RUNNER_TEMP/academy-api.log" ]]; then
             # Emit only fixed catalog/status names and a numeric count. The raw
             # log includes other application events and is never uploaded.
-            grep -Eo 'Academic catalog outcome\. Catalog=(openalex|openlibrary) Status=(ok|empty|partial|failed|disabled) Records=[0-9]{1,3}$' \
+            grep -Eo 'Academic catalog outcome\. Catalog=(openalex|openlibrary|crossref) Status=(ok|empty|partial|failed|disabled) Records=[0-9]{1,3}$' \
               "$RUNNER_TEMP/academy-api.log" | sort | uniq -c | head -40 || true
           fi
       - if: always()

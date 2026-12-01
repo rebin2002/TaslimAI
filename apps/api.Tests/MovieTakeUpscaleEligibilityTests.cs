@@ -253,6 +253,7 @@ public sealed class MovieTakeUpscaleEligibilityTests
         // Resolve only the synthetic extra audit; preserve its history.
         duplicate.Status = MovieTakeUpscaleAuditStatuses.Cancelled;
         await db.SaveChangesAsync();
+        await VerifyLegacyIndexPreflightAsync(db, before);
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
         var after = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
@@ -265,6 +266,43 @@ public sealed class MovieTakeUpscaleEligibilityTests
             SELECT count(*)::integer AS "Value" FROM pg_indexes
             WHERE schemaname = current_schema() AND indexname = 'UX_MovieTakeUpscaleAudit_Active'
             """).SingleAsync());
+    }
+
+    private static async Task VerifyLegacyIndexPreflightAsync(TaslimDbContext db, string[] originalHistory)
+    {
+        const string retiredId = "20261024231054_EnforceMovieTakeUpscaleActiveRequest";
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"INSERT INTO \"__EFMigrationsHistory\" (\"MigrationId\", \"ProductVersion\") VALUES ({retiredId}, '8.0.11')");
+        var legacyHistory = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        Assert.Contains(retiredId, legacyHistory);
+
+        // If the legacy history row survives an incomplete restore, even a missing
+        // physical index must not silently acquire a second migration owner.
+        var missingIndex = await Assert.ThrowsAsync<PostgresException>(() => db.Database.MigrateAsync());
+        Assert.Equal(PostgresErrorCodes.RaiseException, missingIndex.SqlState);
+        Assert.Contains(retiredId, missingIndex.MessageText);
+        Assert.Equal(legacyHistory, (await db.Database.GetAppliedMigrationsAsync()).ToArray());
+
+        await db.Database.ExecuteSqlRawAsync(FutureIndexSql);
+        const string readIndexId = """
+            SELECT '"UX_MovieTakeUpscaleAudit_Active"'::regclass::oid::bigint AS "Value"
+            """;
+        var legacyIndex = await db.Database.SqlQueryRaw<long>(readIndexId).SingleAsync();
+        var existingIndex = await Assert.ThrowsAsync<PostgresException>(() => db.Database.MigrateAsync());
+        Assert.Equal(PostgresErrorCodes.RaiseException, existingIndex.SqlState);
+        Assert.Equal(legacyHistory, (await db.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(legacyIndex, await db.Database.SqlQueryRaw<long>(readIndexId).SingleAsync());
+
+        // Simulate an untracked index in this fixture. The canonical migration must
+        // refuse to adopt an existing object by name alone.
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"DELETE FROM \"__EFMigrationsHistory\" WHERE \"MigrationId\" = {retiredId}");
+        var untrackedIndex = await Assert.ThrowsAsync<PostgresException>(() => db.Database.MigrateAsync());
+        Assert.Equal(PostgresErrorCodes.DuplicateTable, untrackedIndex.SqlState);
+        Assert.Equal(originalHistory, (await db.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(legacyIndex, await db.Database.SqlQueryRaw<long>(readIndexId).SingleAsync());
+        Assert.Equal(3, await db.MovieTakeUpscaleAudits.CountAsync());
+        await db.Database.ExecuteSqlRawAsync("""DROP INDEX "UX_MovieTakeUpscaleAudit_Active" """);
     }
 
     private sealed class ConcurrentTakeLockBarrier : DbCommandInterceptor

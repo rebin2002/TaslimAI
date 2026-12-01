@@ -33,6 +33,26 @@ public sealed class AcademicSourceMergerTests
         };
 
     [Fact]
+    public void Exact_publisher_byline_survives_abstract_preference_and_repeat_merges_without_interleaving_authors()
+    {
+        const string doi = "10.5555/publisher-order";
+        var indexed = Record("openalex", "W1", "Market research", doi: doi, abstractText: "Abstract from the index.", year: 2023)
+            with { Authors = ["T. Ferreira", "L. Vázquez-Suárez"] };
+        var registration = Record("crossref", doi, "Market research", doi: doi) with
+        {
+            AuthorByline = [new("Talita da Silva Ferreira", "Ferreira", "Talita da Silva"), new("Research Consortium")],
+            Authors = ["Talita da Silva Ferreira", "Research Consortium"],
+        };
+        var enriched = Assert.Single(AcademicSourceMerger.Merge([indexed, registration], 2));
+        Assert.Equal(indexed.ProviderKey, enriched.ProviderKey);
+        Assert.Equal(indexed.Abstract, enriched.Abstract);
+        Assert.Equal(registration.Authors, enriched.Authors);
+        var repeated = Assert.Single(AcademicSourceMerger.Merge([indexed, enriched], 1));
+        Assert.Equal(registration.AuthorByline, repeated.AuthorByline);
+        Assert.Equal(registration.Authors, repeated.Authors);
+    }
+
+    [Fact]
     public void Collapses_records_with_equal_doi_across_providers_and_spelling_variants()
     {
         var merged = AcademicSourceMerger.Merge([

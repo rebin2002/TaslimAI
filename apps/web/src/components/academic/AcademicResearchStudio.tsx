@@ -1,49 +1,14 @@
 "use client";
-/**
- * Issue #1259 (Academic Research Studio) — Phase A container.
- *
- * Owns the academic workspace state and wires the four review tabs to it:
- *
- *   Plan      brief review, readiness, blocking issues, staged workflow status
- *   Sources   verified source library, filters, citations in the chosen style
- *   Evidence  manual evidence matrix keyed to the brief's sub-questions
- *   Chapters  level-appropriate chapter skeleton with a personal word plan
- *
- * Standard/business research is untouched: it stays at `/create/research` and is
- * offered here as the other entry, so the academic surface extends the product
- * instead of replacing it.
- *
- * Scope discipline (deliberate, and asserted by the tests):
- * - Network calls are explicit: the Sources tab's read-only scholarly search and the Plan
- *   tab's authenticated workspace-scoped create/load/run/approval actions. The Plan action
- *   prepares the Plan. Approving connected checkpoints runs discovery and prepares the reviewed
- *   report. Exports reopen the completed report through its stable report identifier.
- * - No provider, model or cost information anywhere in customer-facing copy.
- * - Drafts persist through the privacy-scoped session draft store, keyed by user
- *   and workspace, and are never read across identities.
- *
- * Principal binding (privacy, operator review of #1261):
- * - The workspace state lives in an identity-keyed subtree, so a user or
- *   workspace change under a live instance destroys the previous student's
- *   brief, sources, evidence notes, chapter plan, nested input buffers and
- *   draft status synchronously, before the next paint.
- * - Every read and write of the draft store is fenced on the owner the state
- *   was created for: a mismatch renders nothing and refuses to persist, so a
- *   stale in-memory draft can never be written under a new principal's key.
- * - The tab revalidates its session when it returns to the foreground, in the
- *   same shape as `app/account/memory/layout.tsx`, because a second same-origin
- *   tab can replace the shared cookie-backed session underneath this one.
- */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useId, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
-import { BookOpenCheck, FileDown, FileText, ShieldCheck } from "lucide-react";
+import { ArrowUpRight, BookOpen, BookOpenCheck, ChevronDown, Compass, FileDown, FilePenLine, Globe2, ListChecks, NotebookPen, Search, ShieldCheck } from "lucide-react";
+import type { AcademicProjectDto } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import { createAcademicLabels, createAcademicTranslator } from "./academicStrings";
-import { academicAssetsRoute, academicExportRoute, academicStandardRoute, academicTemplatesRoute } from "./academicRoutes";
+import { academicAssetsRoute, academicStandardRoute } from "./academicRoutes";
 import {
   applyDisciplineDefaults,
-  countAccessLevels,
   hasBlockingIssue,
   validateAcademicBrief,
   type AcademicBrief,
@@ -60,18 +25,34 @@ import {
   type AcademicTab,
   type AcademicWorkspaceState,
 } from "./academicStudioState";
-import { AcademicModeSelector } from "./AcademicModeSelector";
-import { AcademicTabs } from "./AcademicTabs";
+import { academicStudioShellCopy } from "./academicStudioShellCopy";
 import { AcademicBriefForm } from "./AcademicBriefForm";
-import { AcademicPlanPanel } from "./AcademicPlanPanel";
+import { AcademicWorkflowPanel, type AcademicWorkflowSection } from "./AcademicWorkflowPanel";
 import { AcademicSourcesPanel } from "./AcademicSourcesPanel";
 import { AcademicEvidencePanel } from "./AcademicEvidencePanel";
 import { AcademicChaptersPanel } from "./AcademicChaptersPanel";
 import styles from "./AcademicResearchStudio.module.css";
+import shell from "./AcademicStudioShell.module.css";
+
+const sections = [
+  { id: "plan", icon: Compass },
+  { id: "sources", icon: Search },
+  { id: "evidence", icon: ListChecks },
+  { id: "chapters", icon: NotebookPen },
+  { id: "export", icon: FileDown },
+] as const;
+
+const mobileQuery = "(max-width: 780px)";
+function trackLayout(update: () => void) {
+  const media = window.matchMedia(mobileQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
 
 export type AcademicResearchStudioProps = {
   /** Optional host override for tests and embedding. */
   initialState?: AcademicWorkspaceState;
+  initialProjectId?: string;
 };
 
 /** The authenticated scope a draft belongs to: user identity plus workspace. */
@@ -89,7 +70,7 @@ function academicOwnerKey(principal: AcademicDraftPrincipal): string {
   return `${principal.userId ?? "anon"}::${principal.workspaceId ?? "none"}`;
 }
 
-export function AcademicResearchStudio({ initialState }: AcademicResearchStudioProps = {}) {
+export function AcademicResearchStudio({ initialState, initialProjectId }: AcademicResearchStudioProps = {}) {
   const { user, workspace, refresh } = useAuth();
 
   const principal = useMemo(
@@ -122,15 +103,16 @@ export function AcademicResearchStudio({ initialState }: AcademicResearchStudioP
   // Identity-keyed subtree: the workspace state is not merely cleared, it is
   // unmounted, so no child component keeps an input buffer of the previous
   // student's private brief.
-  return <AcademicWorkspace key={academicOwnerKey(principal)} principal={principal} initialState={initialState} />;
+  return <AcademicWorkspace key={JSON.stringify([academicOwnerKey(principal), initialProjectId])} principal={principal} initialState={initialState} initialProjectId={initialProjectId} />;
 }
 
 type AcademicWorkspaceProps = {
   principal: AcademicDraftPrincipal;
   initialState?: AcademicWorkspaceState;
+  initialProjectId?: string;
 };
 
-export function AcademicWorkspace({ principal, initialState }: AcademicWorkspaceProps) {
+export function AcademicWorkspace({ principal, initialState, initialProjectId }: AcademicWorkspaceProps) {
   const { locale } = useLocale();
   const ta = useMemo(() => createAcademicTranslator(locale), [locale]);
   const labels = useMemo(() => createAcademicLabels(ta), [ta]);
@@ -157,6 +139,16 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
   const [state, setState] = useState<AcademicWorkspaceState>(() => initialState ?? createInitialWorkspaceState());
   const [draftStatus, setDraftStatus] = useState("");
   const sources = state.sources;
+  const [project, setProject] = useState<AcademicProjectDto | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const manuscriptDirty = useRef(false);
+  const setManuscriptDirty = useCallback((dirty: boolean) => { manuscriptDirty.current = dirty; }, []);
+  const section: AcademicWorkflowSection = exportOpen ? "export" : state.tab;
+  const copy = academicStudioShellCopy(locale);
+  const tabPrefix = useId();
+  const panelRef = useRef<HTMLElement>(null);
+  const previousSection = useRef(section);
+  const mobile = useSyncExternalStore(trackLayout, () => window.matchMedia(mobileQuery).matches, () => false);
 
   /**
    * Live owner, as of the last commit. Handlers and deferred reads compare against it so
@@ -175,10 +167,20 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
     setSeedConsumed(false);
     setState(createInitialWorkspaceState());
     setDraftStatus("");
+    setProject(null);
+    setExportOpen(false);
   }
 
   useEffect(() => {
+    if (previousSection.current !== section && panelRef.current && panelRef.current.getBoundingClientRect().top < 0) {
+      panelRef.current.scrollIntoView({block: "start", behavior: "instant"});
+    }
+    previousSection.current = section;
+  }, [section]);
+
+  useEffect(() => {
     liveOwnerRef.current = ownerKey;
+    manuscriptDirty.current = false;
   }, [ownerKey]);
 
   const stateBelongsToPrincipal = useCallback(
@@ -202,17 +204,16 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
     queueMicrotask(() => {
       if (cancelled || scheduledFor !== liveOwnerRef.current) return;
       const restored = readWorkspaceDraft(principal);
-      if (restored && liveOwnerRef.current === scheduledFor) setState(restored);
+      if (restored && liveOwnerRef.current === scheduledFor) setState({ ...restored, tab: "plan" });
     });
     return () => {
       cancelled = true;
     };
-  }, [initialState, seedConsumed, ownerKey, principal]);
+  }, [initialState, initialProjectId, seedConsumed, ownerKey, principal]);
 
   const brief = state.brief;
   const issues = useMemo(() => validateAcademicBrief(brief), [brief]);
   const blocked = hasBlockingIssue(issues);
-  const access = useMemo(() => countAccessLevels(sources), [sources]);
 
   /**
    * Single mutation entry point: it re-asserts that the value being written
@@ -232,7 +233,8 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
   const updateBrief = useCallback((patch: Partial<AcademicBrief>) => {
     mutate((current) => {
       const nextBrief = { ...current.brief, ...patch };
-      const chapters = patch.level && patch.level !== current.brief.level ? resizeChapterPlan(current.chapters, patch.level) : current.chapters;
+      const chapters = nextBrief.level !== current.brief.level || nextBrief.deliverable !== current.brief.deliverable
+        ? resizeChapterPlan(current.chapters, nextBrief.level, nextBrief.deliverable) : current.chapters;
       return { ...current, brief: nextBrief, chapters };
     });
   }, [mutate]);
@@ -250,9 +252,20 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
     setDraftStatus(ta("plan.disciplineApplied"));
   }, [mutate, stateBelongsToPrincipal, ta]);
 
-  function selectTab(tab: AcademicTab) {
-    mutate((current) => ({ ...current, tab }));
-  }
+  const canLeaveProject = useCallback(() => {
+    if (!manuscriptDirty.current) return true;
+    if (!window.confirm(copy.discard)) return false;
+    setManuscriptDirty(false);
+    return true;
+  }, [copy.discard, setManuscriptDirty]);
+
+  const selectSection = useCallback((next: AcademicWorkflowSection) => {
+    if (next === section) return true;
+    if (!canLeaveProject()) return false;
+    setExportOpen(next === "export");
+    if (next !== "export") mutate(current => ({ ...current, tab: next }));
+    return true;
+  }, [canLeaveProject, mutate, section]);
 
   const saveDraft = useCallback(() => {
     // Fail closed: state that is not provably this principal's is never written
@@ -270,29 +283,11 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
       setDraftStatus(ta("draft.identityChanged"));
       return;
     }
+    if (!window.confirm(copy.reset)) return;
     clearWorkspaceDraft(principal);
     setState(createInitialWorkspaceState());
     setDraftStatus(ta("draft.cleared"));
-  }, [principal, stateBelongsToPrincipal, ta]);
-
-  const jumpToField = useCallback((field: string) => {
-    if (typeof document === "undefined") return;
-    const safe = /^[a-zA-Z0-9-]+$/.test(field) ? field : "";
-    const container = safe ? document.querySelector(`[data-academic-field="${safe}"]`) : null;
-    const control = container?.querySelector("input, select, textarea") as HTMLElement | null;
-    if (control) {
-      control.focus();
-      control.scrollIntoView({ block: "center" });
-      return;
-    }
-    (document.querySelector("textarea, input") as HTMLElement | null)?.focus();
-  }, []);
-
-  const tabCounts: Partial<Record<AcademicTab, string>> = {
-    sources: String(sources.length),
-    evidence: String(Object.keys(state.evidenceNotes).length),
-    chapters: String(state.chapters.length),
-  };
+  }, [principal, stateBelongsToPrincipal, ta, copy.reset]);
 
   const panelFor = (tab: AcademicTab) => {
     if (tab === "sources") {
@@ -330,120 +325,106 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
         <AcademicChaptersPanel
           chapters={state.chapters}
           level={brief.level}
+          deliverable={brief.deliverable}
           wordCountLimit={brief.requirements.wordCount}
           onChange={(chapters) => mutate((current) => ({ ...current, chapters }))}
           t={ta}
         />
       );
     }
-    return (
-      <AcademicPlanPanel
-        brief={brief}
-        issues={issues}
-        sourceCount={sources.length}
-        fullTextCount={access.full_text}
-        peerReviewedCount={sources.filter((source) => source.peerReviewed).length}
-        t={ta}
-        labels={labels}
-        onJumpToField={jumpToField}
-        workspaceId={principal.workspaceId}
-        chapterHeadings={state.chapters.map((chapter) => chapter.title)}
-        language={locale}
-      />
-    );
+    return null;
   };
 
+  const briefForm = (
+    <AcademicBriefForm
+      brief={brief} language={locale} issues={issues} onChange={updateBrief}
+      onRequirementsChange={updateRequirements} onApplyDisciplineDefaults={applyDiscipline}
+      t={ta} labels={labels}
+    />
+  );
+  const fallback = section !== "plan" && (
+    <div className={shell.emptyStep}>
+      <p>{copy.ready}</p>
+      <button type="button" className={styles.primaryButton} onClick={() => selectSection("plan")}>{copy.backToPlan}</button>
+      {section !== "export" && <details className={styles.briefDisclosure}>
+        <summary><NotebookPen size={16} aria-hidden="true" />{copy.notebook}<ChevronDown size={15} aria-hidden="true" /></summary>
+        <div>{panelFor(section)}</div>
+      </details>}
+    </div>
+  );
+  const guardLink = (event: { preventDefault(): void }) => { if (!canLeaveProject()) event.preventDefault(); };
+  const sectionNames = { plan: ta("tab.plan"), sources: ta("tab.sources"), evidence: ta("tab.evidence"), chapters: ta("tab.chapters"), export: copy.export };
+
   return (
-    <div className={`${styles.page} academic-studio-page`}>
-      <header className={styles.header}>
-        <p className={styles.eyebrow}>
-          <BookOpenCheck size={14} aria-hidden="true" /> {ta("page.eyebrow")}
-        </p>
-        <h1 className={styles.title}>{ta("page.title")}</h1>
-        <p className={styles.lead}>{ta("page.subtitle")}</p>
-        <p className={styles.privacyLine}>
-          <ShieldCheck size={14} aria-hidden="true" /> {ta("page.privacyLine")}
-        </p>
+    <div className={`${shell.page} academic-studio-page`}>
+      <header className={`${shell.hero} ${project ? shell.projectHero : ""}`}>
+        <div className={shell.heroCopy}>
+          <div className={shell.breadcrumb}>
+            <Link href="/create" onNavigate={guardLink}>{copy.create}</Link><span aria-hidden="true" /><span aria-current="page">{ta("page.eyebrow")}</span>
+          </div>
+          <h1>{ta("page.title")}</h1>
+          {!project && <p>{copy.intro}</p>}
+        </div>
+        <div className={shell.heroLinks}>
+          <Link href={academicAssetsRoute} onNavigate={guardLink}><BookOpen size={15} aria-hidden="true" /><span>{copy.savedReports}</span><ArrowUpRight size={13} aria-hidden="true" /></Link>
+          <Link href={academicStandardRoute} onNavigate={guardLink}><Globe2 size={15} aria-hidden="true" /><span>{ta("mode.standardTitle")}</span><ArrowUpRight size={13} aria-hidden="true" /></Link>
+        </div>
       </header>
 
-      <AcademicModeSelector t={ta} academic />
+      <div className={shell.layout}>
+        <aside className={shell.rail}>
+          <div className={shell.railTitle}><BookOpenCheck size={17} aria-hidden="true" /><h2>{copy.journey}</h2></div>
+          <div className={shell.stageNav} role="tablist" aria-label={copy.journey} aria-orientation={mobile ? "horizontal" : "vertical"}>
+            {sections.map(({ id, icon: Icon }, index) => (
+              <button type="button" key={id} role="tab" aria-label={sectionNames[id]} aria-selected={section === id}
+                id={`${tabPrefix}-${id}`} aria-controls={`${tabPrefix}-panel`} tabIndex={section === id ? 0 : -1}
+                className={shell.stage} onClick={() => selectSection(id)}
+                onKeyDown={event => {
+                  const rtl = event.currentTarget.closest("[dir]")?.getAttribute("dir") === "rtl";
+                  const forward = mobile ? (rtl ? "ArrowLeft" : "ArrowRight") : "ArrowDown";
+                  const back = mobile ? (rtl ? "ArrowRight" : "ArrowLeft") : "ArrowUp";
+                  const offset = event.key === forward ? 1 : event.key === back ? -1 : 0;
+                  if (!offset && event.key !== "Home" && event.key !== "End") return;
+                  event.preventDefault();
+                  const targetIndex = event.key === "Home" ? 0 : event.key === "End" ? sections.length - 1 : (index + offset + sections.length) % sections.length;
+                  const next = sections[targetIndex].id;
+                  if (selectSection(next)) document.getElementById(`${tabPrefix}-${next}`)?.focus();
+                }}>
+                <span className={shell.stageIcon}><Icon size={17} strokeWidth={1.7} aria-hidden="true" /></span>
+                <span className={shell.stageLabel}><strong>{sectionNames[id]}</strong><small>{id === "export" ? copy.exportHint : copy[id]}</small></span>
+              </button>
+            ))}
+          </div>
+          <p className={shell.private}><ShieldCheck size={14} aria-hidden="true" />{ta("page.privacyLine")}</p>
+        </aside>
 
-      <div className={styles.stickyBar}>
-        <p className={styles.completeness}>
-          {blocked ? ta("bar.blocked") : ta("bar.readyForReview")}
-          <span className={styles.completenessDetail}>
-            {ta("bar.counts", { sources: String(sources.length), readable: String(access.full_text) })}
-          </span>
-        </p>
-        <div className={styles.barActions}>
-          <button type="button" className={styles.primaryButton} onClick={saveDraft}>
-            {ta("action.saveDraft")}
-          </button>
-          <button type="button" className={styles.secondaryButton} onClick={resetDraft}>
-            {ta("action.reset")}
-          </button>
-          <Link href={academicStandardRoute} className={styles.textLink}>
-            {ta("action.openStandard")}
-          </Link>
-        </div>
-        <p className={styles.srStatus} role="status" aria-live="polite" aria-atomic="true">
-          {draftStatus}
-        </p>
+        <section ref={panelRef} className={shell.paper} role="tabpanel" id={`${tabPrefix}-panel`} aria-labelledby={`${tabPrefix}-${section}`} tabIndex={0}>
+          <div className={shell.paperHeader}>
+            <div className={shell.paperTitle}>
+              <span className={shell.stepIndex}>{new Intl.NumberFormat(locale, {minimumIntegerDigits: 2}).format(sections.findIndex(step => step.id === section) + 1)}</span>
+              <h2>{section === "plan" && !project ? ta("setup.heading") : sectionNames[section]}</h2>
+            </div>
+            {!project && (
+              <div className={shell.draftActions}>
+                <button type="button" className={shell.saveDraft} onClick={saveDraft}><FilePenLine size={14} aria-hidden="true" />{ta("action.saveDraft")}</button>
+                <details className={shell.more}>
+                  <summary aria-label={ta("action.reset")}><ChevronDown size={14} aria-hidden="true" /></summary>
+                  <button type="button" onClick={resetDraft}>{ta("action.reset")}</button>
+                </details>
+              </div>
+            )}
+          </div>
+          {draftStatus && !project ? <p className={shell.feedback} role="status">{draftStatus}</p> : null}
+          <AcademicWorkflowPanel key={ownerKey}
+            workspaceId={principal.workspaceId} initialProjectId={initialProjectId} brief={brief}
+            chapterHeadings={state.chapters.some(chapter => !chapter.fromTemplate) ? state.chapters.map(chapter => chapter.title) : []}
+            language={locale} t={ta} labels={labels} canStart={!blocked}
+            section={section} onSectionChange={selectSection} onProjectChange={setProject}
+            canLeaveProject={canLeaveProject} onManuscriptDirtyChange={setManuscriptDirty}
+            briefForm={briefForm} sectionFallback={fallback}
+          />
+        </section>
       </div>
-
-      <section className={styles.setupSection} aria-labelledby="academic-setup-heading">
-        <h2 id="academic-setup-heading" className={styles.sectionHeading}>
-          {ta("setup.heading")}
-        </h2>
-        <p className={styles.sectionIntro}>{ta("setup.intro")}</p>
-        <AcademicBriefForm
-          brief={brief}
-          issues={issues}
-          onChange={updateBrief}
-          onRequirementsChange={updateRequirements}
-          onApplyDisciplineDefaults={applyDiscipline}
-          t={ta}
-          labels={labels}
-        />
-      </section>
-
-      <section className={styles.workspaceSection} aria-labelledby="academic-workspace-heading">
-        <h2 id="academic-workspace-heading" className={styles.sectionHeading}>
-          {ta("workspace.heading")}
-        </h2>
-        <p className={styles.sectionIntro}>{ta("workspace.intro")}</p>
-        <AcademicTabs
-          tab={state.tab}
-          onSelect={selectTab}
-          t={ta}
-          labels={{
-            plan: ta("tab.plan"),
-            sources: ta("tab.sources"),
-            evidence: ta("tab.evidence"),
-            chapters: ta("tab.chapters"),
-          }}
-          counts={tabCounts}
-          renderPanel={panelFor}
-        />
-      </section>
-
-      <footer className={styles.footer}>
-        <p>{ta("footer.note")}</p>
-        <Link href={academicAssetsRoute} className={styles.textLink}>
-          <FileText size={14} aria-hidden="true" /> {ta("footer.assets")}
-        </Link>
-        <Link href={academicTemplatesRoute} className={styles.textLink}>
-          <BookOpenCheck size={14} aria-hidden="true" /> {ta("footer.templates")}
-        </Link>
-        <Link href={academicExportRoute} className={styles.textLink}>
-          <FileDown size={14} aria-hidden="true" /> {ta("footer.export")}
-        </Link>
-      </footer>
     </div>
   );
 }
-
-/**
- * Option labels for the domain catalogues. Built once per locale so the panels
- * stay presentational and the copy lives only in `academicStrings`.
- */

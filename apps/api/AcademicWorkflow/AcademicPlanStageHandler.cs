@@ -26,7 +26,9 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             : "Identify and compare relevant scholarly books and journal articles, then verify each source before it is used as evidence.";
         var objectives = new List<string>
         {
-            $"Answer the research question within the stated discipline ({request.Discipline}).",
+            request.Deliverable == AcademicDeliverable.ResearchProposal
+                ? "Explain how the proposed study will investigate the research question."
+                : $"Answer the research question within the stated discipline ({request.Discipline}).",
             sourceObjective,
         };
         objectives.AddRange(request.SubQuestions.Select(questionText => $"Address the sub-question: {questionText.Trim()}"));
@@ -57,7 +59,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
         if (!string.IsNullOrWhiteSpace(request.ProgrammeRequirements))
             inclusion.Add("Check the student's programme notes before finalizing scope: " + request.ProgrammeRequirements.Trim());
 
-        var queries = new AcademicSearchTopics(request.Keywords, request.GeographicScope).Queries(request);
+        var queries = AcademicPlanSearchQueries.Build(request);
         var filters = new List<string>
         {
             "Verify source type, publication details, and access level before citing.",
@@ -87,14 +89,20 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             .ToArray();
         if (outline.Length == 0)
         {
-            outline = request.Level == AcademicResearchLevel.Doctoral
-                ? ["Introduction and Research Problem", "Literature Review", "Methodology", "Findings", "Discussion and Contribution", "Conclusion"]
-                : ["Introduction", "Literature Review", "Methodology", "Findings and Discussion", "Conclusion"];
+            outline = request.Deliverable switch
+            {
+                AcademicDeliverable.Dissertation => [.. AcademicDissertationOutline.Headings(request.Level, request.Language)],
+                AcademicDeliverable.ResearchProposal => [.. AcademicReportQuality.ProposalOutline(request.Language)],
+                _ => [.. AcademicReportQuality.ReviewOutline(request.Language)],
+            };
         }
 
         var plan = new AcademicResearchPlan
         {
             PlanVersion = 1,
+            Deliverable = request.Deliverable,
+            PlannedMethods = NullIfBlank(request.PlannedMethods),
+            ResearchRationale = NullIfBlank(request.ResearchRationale),
             ResearchQuestion = question,
             Level = request.Level,
             Method = request.Method,
@@ -116,6 +124,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             TimePeriod = NullIfBlank(request.TimePeriod),
             SubQuestions = request.SubQuestions,
             Keywords = request.Keywords,
+            UniversityWordLimit = request.UniversityWordLimit,
             MinimumSources = request.MinimumSources,
             MinimumPeerReviewed = request.MinimumPeerReviewed,
             AllowedSourceTypes = request.AllowedSourceTypes,

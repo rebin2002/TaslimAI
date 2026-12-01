@@ -25,7 +25,8 @@ public partial class AcademicProjectsApiTests
         const string doi = "10.1108/jwam-10-2022-0074";
         var catalog = new SingleLookupCatalog(new CatalogRecord
         {
-            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Sinniah"],
+            ProviderKey = "works", ProviderWorkId = "test-2023", Title = title, Doi = doi, Authors = ["Tamilarasu Sinnaiah"],
+            AuthorByline = [new("Tamilarasu Sinnaiah", "Sinnaiah", "Tamilarasu")],
             SourceType = AcademicSourceTypes.JournalArticle, AccessLevel = Taslim.Api.AcademicSources.AcademicAccessLevel.Abstract,
             PublicationYear = 2023, Abstract = "Synthetic abstract for this test.", LandingUrl = "https://doi.org/" + doi, FlaggedRetracted = flagged,
         });
@@ -74,6 +75,8 @@ public partial class AcademicProjectsApiTests
         Assert.True(source.UserProvided);
         Assert.Equal(flagged, source.IsRetracted);
         Assert.Equal(flagged, reopened.Screening.Single().Decision == AcademicScreeningDecision.Excluded);
+        Assert.Equal("Sinnaiah", Assert.Single(source.AuthorByline!).Family);
+        Assert.Equal("Tamilarasu Sinnaiah", Assert.Single(source.Authors));
         Assert.Equal(WorkflowAccessLevel.Abstract, source.AccessLevel);
         Assert.Equal("Synthetic abstract for this test.", source.AbstractText);
         Assert.Equal("https://doi.org/" + doi, source.Url);
@@ -81,6 +84,96 @@ public partial class AcademicProjectsApiTests
         Assert.DoesNotContain("Metadata only.", source.AccessNote);
         Assert.Equal(AcademicApprovalKind.SourceLibrary, reopened.PendingApproval!.Kind);
         Assert.Equal(1, catalog.Requests);
+    }
+
+    [Fact]
+    public async Task Completed_project_adds_a_reviewed_catalog_passage_without_changing_the_report_or_manuscript()
+    {
+        const string title = "Regulatory team decisions in pharmaceutical companies";
+        const string passage = "Teams reviewed the reimbursement evidence before launch.";
+        var catalog = new SingleLookupCatalog(new CatalogRecord
+        {
+            ProviderKey = "works", ProviderWorkId = "extra-source", Title = title, Doi = "10.1000/manuscript-source",
+            Authors = ["Alex Researcher"], SourceType = AcademicSourceTypes.JournalArticle, PublicationYear = 2024,
+            AccessLevel = Taslim.Api.AcademicSources.AcademicAccessLevel.Abstract, Abstract = passage,
+            LandingUrl = "https://doi.org/10.1000/manuscript-source",
+        });
+        using var factory = _factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddSingleton<IAcademicSourceDiscoveryService>(catalog);
+            services.PostConfigure<AcademicSourceDiscoveryOptions>(options => options.Enabled = true);
+        }));
+        using var client = factory.CreateClient();
+        var (_, workspaceId) = await RegisterAsync(client);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var owner = await db.WorkspaceMembers.Where(m => m.WorkspaceId == workspaceId).Select(m => m.UserId).SingleAsync();
+        var state = SourceReviewFixture(workspaceId, owner);
+        var originalId = "S000000000001";
+        state.Sources = [state.Sources[0] with { SourceId = originalId, AccessLevel = WorkflowAccessLevel.Abstract }];
+        state.Screening = [state.Screening[0] with { SourceId = originalId }];
+        state.Evidence = [state.Evidence[0] with { SourceId = originalId, Locator = null }];
+        state.State = AcademicProjectState.Completed;
+        state.PendingApproval = null;
+        state.Verification = new() { Passed = true, ChecksRun = AcademicIntegrityGuard.RequiredVerificationChecks };
+        state.Chapters = [new() { ChapterId = "review", Heading = "Literature", Blocks = [new() {
+            BlockId = "review-1", Kind = AcademicBlockKind.Paragraph, Text = "Original report.", CitationSourceIds = [state.Sources[0].SourceId],
+        }] }];
+        state.Manuscript = new(20000, [new("chapter-1", "Introduction", "My saved text.")]);
+        var report = new AcademicWorkflowReport().Materialize(state);
+        db.GenerationJobs.Add(report);
+        await db.SaveChangesAsync();
+        state.ReportJobId = report.Id;
+        var store = scope.ServiceProvider.GetRequiredService<IAcademicWorkflowStateStore>();
+        Assert.True(await store.TryCreateAsync(state, default));
+        var path = $"/api/academic-projects/{state.ProjectId}/sources";
+        var lookup = await PostJsonAsync(client, path + "/lookup", new { query = title, expectedRevision = state.Revision, forManuscript = true });
+        Assert.True(lookup.IsSuccessStatusCode, await lookup.Content.ReadAsStringAsync());
+        var candidate = (await lookup.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("candidates")[0];
+        Assert.Equal(passage, candidate.GetProperty("abstractText").GetString());
+        var token = candidate.GetProperty("confirmationToken").GetString();
+        var sourceId = candidate.GetProperty("sourceId").GetString();
+        Task<HttpResponseMessage> Add(string excerpt) => PostJsonAsync(client, path + "/catalog", new
+        { query = title, sourceId, expectedRevision = state.Revision, confirmationToken = token, forManuscript = true, passage = excerpt });
+        Assert.Equal(HttpStatusCode.BadRequest, (await Add("Fabricated data")).StatusCode);
+        var saved = await Add(passage);
+        Assert.True(saved.IsSuccessStatusCode, await saved.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.Conflict, (await Add(passage)).StatusCode);
+        var latest = (await store.LoadAsync(state.ProjectId, default))!;
+        Assert.Single(latest.Sources);
+        Assert.Equal(state.Evidence.Count, latest.Evidence.Count);
+        Assert.Equal(state.ReportJobId, latest.ReportJobId);
+        Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
+        Assert.Equal("My saved text.", latest.Manuscript!.Chapters[0].Text);
+        Assert.Equal(passage, Assert.Single(latest.ManuscriptSources).Evidence.Content);
+        Assert.Contains(AcademicManuscripts.Read(latest).Sources, src => src.Id == sourceId);
+        Assert.Contains(AcademicManuscripts.ReviewedPassages(latest), row => row.Evidence.Content == passage);
+
+        // A PDF enriches the original abstract under its existing citation identity.
+        var service = scope.ServiceProvider.GetRequiredService<AcademicProjectsService>();
+        var original = latest.Sources.Single();
+        var fileId = Guid.NewGuid();
+        async Task<AcademicWorkflowSnapshot> AttachPage(int page, string quote)
+        {
+            var current = (await store.LoadAsync(state.ProjectId, default))!;
+            var input = original with { AccessLevel = WorkflowAccessLevel.FullText, ReviewedPdf = new(fileId, "review.pdf", page, quote) };
+            var outcome = await service.AddManuscriptSourceAsync(current, input, quote, owner, default);
+            Assert.Equal(AcademicProjectServiceStatus.Ok, outcome.Status);
+            return outcome.Snapshot!;
+        }
+        var withFirstPage = await AttachPage(1, "One excerpt from page one.");
+        var withSecondPage = await AttachPage(2, "Another excerpt from page two.");
+        var duplicate = await AttachPage(2, "Another excerpt from page two.");
+        Assert.True(withFirstPage.Revision < withSecondPage.Revision);
+        Assert.Equal(withSecondPage.Revision, duplicate.Revision);
+        Assert.Single(AcademicManuscripts.Read(duplicate).Sources, work => work.Id == original.SourceId);
+        var pages = duplicate.ManuscriptSources.Where(entry => entry.Source.SourceId == original.SourceId).ToArray();
+        Assert.Equal(2, pages.Length);
+        Assert.Equal(2, pages.Select(entry => entry.Evidence.EvidenceId).Distinct().Count());
+        Assert.Equal(new[] { "PDF p. 1", "PDF p. 2" }, pages.Select(entry => entry.Evidence.Locator));
+        Assert.Null(duplicate.Sources.Single().ReviewedPdf);
+        Assert.Equal("My saved text.", duplicate.Manuscript!.Chapters[0].Text);
+        Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
     }
 
     private sealed class SingleLookupCatalog(CatalogRecord source) : IAcademicSourceDiscoveryService
@@ -266,6 +359,18 @@ public partial class AcademicProjectsApiTests
         var replay = await PostJsonAsync(client, path, request);
         Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
         Assert.Equal(id, (await replay.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid());
+        var proposalRequest = new { requestKey = Guid.NewGuid(), expectedRevision = state.Revision,
+            deliverable = "ResearchProposal", plannedMethods = "Interview market access teams.", researchRationale = "Investigate a local evidence gap." };
+        var proposalReply = await PostJsonAsync(client, path, proposalRequest);
+        Assert.Equal(HttpStatusCode.Created, proposalReply.StatusCode);
+        var proposalId = (await proposalReply.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("project").GetProperty("projectId").GetGuid();
+        var proposalPath = $"/api/academic-projects/{proposalId}";
+        Assert.Equal(HttpStatusCode.OK, (await PostJsonAsync(client, proposalPath + "/run", new { })).StatusCode);
+        var proposal = await client.GetFromJsonAsync<JsonElement>(proposalPath);
+        Assert.Equal("ResearchProposal", proposal.GetProperty("plan").GetProperty("deliverable").GetString());
+        Assert.Equal(proposalRequest.researchRationale, proposal.GetProperty("researchRationale").GetString());
+        Assert.Equal(proposalRequest.plannedMethods, proposal.GetProperty("plannedMethods").GetString());
+        Assert.Equal(HttpStatusCode.Conflict, (await PostJsonAsync(client, path, proposalRequest with { deliverable = "EvidenceReview" })).StatusCode);
         Assert.Equal(original, AcademicWorkflowSerialization.Serialize((await store.LoadAsync(state.ProjectId, default))!));
         Assert.Equal(report.ResultJson, await db.GenerationJobs.AsNoTracking().Where(j => j.Id == report.Id).Select(j => j.ResultJson).SingleAsync());
     }

@@ -5,6 +5,7 @@ using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 using Taslim.Api.Domain;
 
 namespace Taslim.Api.Files;
@@ -276,7 +277,8 @@ public sealed class FileContentExtractor : IFileContentExtractor
             builder.AppendLine($"[Page {page.Number}]");
             // Reserved labels only count as page boundaries when emitted here.
             // The extra leading space preserves the words of marker-shaped document text.
-            using var lines = new StringReader(page.Text);
+            // Word spaces can be expressed as glyph offsets, with no literal space in page.Text.
+            using var lines = new StringReader(ContentOrderTextExtractor.GetText(page));
             while (lines.ReadLine() is { } line)
             {
                 if (line.StartsWith("[Page ", StringComparison.Ordinal) || line.StartsWith("[Document content truncated", StringComparison.Ordinal))

@@ -28,6 +28,7 @@ public static class AcademicIntegrationServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(configuration);
 
         // The Phase B extensions resolve a bare DbContext against the shared context.
+        services.TryAddScoped<AcademicChapterSuggestionService>();
         services.TryAddScoped<DbContext>(provider => provider.GetRequiredService<TaslimDbContext>());
 
         services.AddAcademicEvidence();
