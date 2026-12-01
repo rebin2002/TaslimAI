@@ -176,9 +176,14 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
     }
 
     [Theory]
-    [InlineData(GenerationJobTypes.ResearchGenerate)]
-    [InlineData(GenerationJobTypes.SocialGenerate)]
-    public async Task Expired_paid_provider_attempt_with_unknown_cost_is_not_redispatched_or_manually_retried(string jobType)
+    [InlineData(GenerationJobTypes.ResearchGenerate, false, 0)]
+    [InlineData(GenerationJobTypes.SocialGenerate, false, 0)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, true, 0)]
+    [InlineData(GenerationJobTypes.SocialGenerate, true, 0)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, false, 3)]
+    [InlineData(GenerationJobTypes.SocialGenerate, false, 3)]
+    public async Task Expired_paid_provider_attempt_with_unknown_cost_is_not_redispatched_or_manually_retried(
+        string jobType, bool cancellationRequested, int priorRetries)
     {
         using var client = factory.CreateClient();
         var workspaceId = await RegisterAsync(client);
@@ -194,6 +199,8 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
             job.Status = GenerationJobStatus.Running;
             job.StartedAt = claimStart.AddMinutes(-5);
             job.ProgressPercent = 35;
+            job.CancellationRequested = cancellationRequested;
+            job.RetryCount = priorRetries;
             job.ClaimExpiresAt = claimStart.AddMinutes(-1);
             staleToken = job.ConcurrencyToken;
             db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
@@ -228,7 +235,7 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
             // synthetic handler records that duplicate dispatch without any provider call.
             var recovered = await WaitForFailureOrDuplicateDispatchAsync(client, stalled.Id, handler);
             Assert.Equal(0, handler.DispatchCount(stalled.Id));
-            Assert.Equal("Failed", recovered.Status);
+            Assert.Equal(cancellationRequested ? "Cancelled" : "Failed", recovered.Status);
             Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, recovered.ErrorCode);
 
             using (var scope = factory.Services.CreateScope())
@@ -241,16 +248,16 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
                     .Where(item => item.GenerationJobId == stalled.Id || item.RequestId == $"generation:{stalled.Id:N}")
                     .ToListAsync();
 
-                Assert.Equal(GenerationJobStatus.Failed, durable.Status);
+                Assert.Equal(cancellationRequested ? GenerationJobStatus.Cancelled : GenerationJobStatus.Failed, durable.Status);
                 Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, durable.ErrorCode);
-                Assert.False(durable.CancellationRequested);
+                Assert.Equal(cancellationRequested, durable.CancellationRequested);
                 Assert.Null(durable.ClaimExpiresAt);
                 Assert.NotEqual(staleToken, durable.ConcurrencyToken);
                 Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
                 Assert.False(attempt.ActualProviderCostKnown);
                 Assert.Null(attempt.ActualProviderCostUsd);
                 Assert.NotEmpty(usageRows);
-                Assert.Contains(usageRows, item => item.Status == UsageTransactionStatus.Failed);
+                Assert.Contains(usageRows, item => item.Status == (cancellationRequested ? UsageTransactionStatus.Cancelled : UsageTransactionStatus.Failed));
                 Assert.All(usageRows, item => Assert.Equal(0m, item.ChargedAmount));
             }
 
@@ -315,6 +322,37 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         }
     }
 
+    [Theory]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    public async Task Provider_attempt_reservation_requires_the_original_live_claim(
+        bool expired, bool cancellationRequested, bool replaced, bool expected)
+    {
+        using var client = factory.CreateClient();
+        var workspaceId = await RegisterAsync(client);
+        var created = await CreateJobAsync(client, workspaceId, "provider reservation fence", GenerationJobTypes.ResearchGenerate);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var claimed = await db.GenerationJobs.SingleAsync(job => job.Id == created.Id);
+        claimed.Status = GenerationJobStatus.Running;
+        claimed.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(expired ? -1 : 1);
+        claimed.CancellationRequested = cancellationRequested;
+        await db.SaveChangesAsync();
+        db.Entry(claimed).State = EntityState.Detached;
+        if (replaced)
+        {
+            var nextClaim = Guid.NewGuid();
+            await db.GenerationJobs.Where(job => job.Id == claimed.Id)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(job => job.ConcurrencyToken, nextClaim));
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        Assert.Equal(expected, await GenerationProviderRecovery.LockClaimAsync(db, claimed, expired: false, CancellationToken.None));
+        await transaction.RollbackAsync();
+    }
+
     private GenerationJobWorker CreateWorker(int maxAutomaticRetries, GenerationJobLeaseRecoveryStateFactory? testFactory = null)
         => new(
             (testFactory ?? factory).Services.GetRequiredService<IServiceScopeFactory>(),
@@ -356,7 +394,7 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         {
             var job = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{jobId}");
             Assert.NotNull(job);
-            if (job.Status == "Failed" || handler.DispatchCount(jobId) > 0) return job;
+            if (job.Status is "Failed" or "Cancelled" || handler.DispatchCount(jobId) > 0) return job;
             await Task.Delay(50);
         }
 
