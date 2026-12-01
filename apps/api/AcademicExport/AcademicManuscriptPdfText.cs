@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Taslim.Api.AcademicExport;
 
@@ -69,9 +70,12 @@ internal static class AcademicManuscriptPdfText
     internal static IReadOnlyList<string> Readings(string text, string title)
     {
         if (text.Length == 0) return [];
+        // Shaped Arabic can be split into clusters whose first extracted character is the
+        // vowel mark of the following base. Keep all printed marks, including in author prose.
+        var logical = Regex.Replace(text, @"(\s)([\u064B-\u065F\u0670]+)([\u0621-\u063A\u0641-\u064A\u0671-\u06D3])", "$1$3$2");
         var expectedHeader = Normalize(title);
         var body = new StringBuilder();
-        foreach (var page in text.Split('\f'))
+        foreach (var page in logical.Split('\f'))
         {
             var lines = page.Split('\n').Select(Normalize).Where(line => line.Length > 0).ToArray();
             if (lines.Length == 0) continue;
@@ -79,7 +83,7 @@ internal static class AcademicManuscriptPdfText
             var end = lines[^1].All(char.IsDigit) ? lines.Length - 1 : lines.Length;
             for (var i = start; i < end; i++) body.Append(lines[i]);
         }
-        return [Normalize(text), body.ToString()];
+        return [Normalize(text), Normalize(logical), body.ToString()];
     }
 
     // Poppler emits visual spaces between shaped glyphs and bidi controls around runs.

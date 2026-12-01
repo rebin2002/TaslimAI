@@ -197,11 +197,20 @@ public sealed class AcademicReportCitations
         return prose + " " + marker + ".";
     }
 
-    public string ParagraphText(AcademicReportBlockModel block) =>
-        block.InlineCitations
-            ? AcademicIntegration.AcademicManuscripts.CitationToken().Replace(block.Text ?? "",
-                match => Markers([match.Groups[1].Value]))
-            : WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
+    public string ParagraphText(AcademicReportBlockModel block, bool rtlPdf = false)
+    {
+        if (!block.InlineCitations) return WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
+        return AcademicIntegration.AcademicManuscripts.CitationToken().Replace(block.Text ?? "", match =>
+        {
+            var marker = Markers([match.Groups[1].Value]);
+            if (!rtlPdf) return marker;
+            // Give an embedded Latin/numeric citation its own direction so both bracket glyphs
+            // travel with the author and year in the PDF's selectable text.
+            var lead = marker.FirstOrDefault(char.IsLetter);
+            var rightToLeft = lead is >= '\u0590' and <= '\u08FF' or >= '\uFB1D' and <= '\uFDFF' or >= '\uFE70' and <= '\uFEFC';
+            return rightToLeft ? marker : "\u200E" + marker + "\u200E";
+        });
+    }
 
     public IEnumerable<string> CitedPassages(AcademicReportBlockModel block)
     {

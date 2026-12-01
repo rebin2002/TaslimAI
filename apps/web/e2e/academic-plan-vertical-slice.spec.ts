@@ -117,7 +117,7 @@ test.beforeEach(async ({ page, testUser }, testInfo) => {
 });
 
 test("signed-in Academy research saves, revises and restores the same report with reviewed citations in Word and PDF", async ({ page }, testInfo) => {
-  test.setTimeout(liveCatalogs ? 240_000 : 120_000);
+  test.setTimeout(liveCatalogs ? 320_000 : 180_000);
   const auth = await apiJson<{ personalWorkspace: { id: string } }>(page.request, "GET", "/api/auth/me");
   const invalidSearch = await page.request.get(`${E2E_API_URL}/api/workspaces/${auth.personalWorkspace.id}/academic-sources/search`, {
     params: { q: "medicines", pageSize: 26 },
@@ -383,9 +383,18 @@ test("signed-in Academy research saves, revises and restores the same report wit
   const missingToken = await page.request.post(savedExportPath, { data: { format: "pdf", configurationId: "unknown-template" } });
   expect(missingToken.status()).toBe(400);
   const csrf = await apiJson<{ token: string }>(page.request, "GET", "/api/auth/csrf");
-  const invalidTemplate = await page.request.post(savedExportPath, {
+  const submitUnknownTemplate = () => page.request.post(savedExportPath, {
     data: { format: "pdf", configurationId: "unknown-template" }, headers: { "X-CSRF-TOKEN": csrf.token },
   });
+  let invalidTemplate = await submitUnknownTemplate();
+  if (invalidTemplate.status() === 429) {
+    expect((await invalidTemplate.json()).error.code).toBe("RATE_LIMITED");
+    const seconds = Number(invalidTemplate.headers()["retry-after"]);
+    expect(seconds).toBeGreaterThan(0);
+    expect(seconds).toBeLessThanOrEqual(60);
+    await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+    invalidTemplate = await submitUnknownTemplate();
+  }
   expect(invalidTemplate.status()).toBe(404);
   expect((await invalidTemplate.json()).error.code).toBe("ACADEMIC_TEMPLATE_NOT_FOUND");
   expect(await exportAccounting()).toEqual(beforeExport);
@@ -789,6 +798,7 @@ test("a signed-in researcher writes, reopens and exports the same 20,006-word di
     await expect(button("Save chapter")).toBeDisabled();
     if (index === 2) {
       await page.reload();
+      await expect(button("Approve evidence and draft report")).toBeVisible();
       await step(page, "Chapters").click();
       await chapterButton(initial.chapters[0].heading).click();
       await expect(field).toHaveValue(/w02001[\s\S]*⟦\d+⟧/);

@@ -115,11 +115,15 @@ public partial class AcademicProjectsApiTests
     public void Manuscript_scripts_roundtrip_through_the_selected_writing_direction(string language, string heading, string passage, string template)
     {
         var request = AcademicWorkflowFixtures.Request("translated") with { Language = language, WorkingTitle = heading };
+        var half = string.Join(' ', Enumerable.Repeat(passage, 240));
         var state = new AcademicWorkflowSnapshot
         {
             ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, CreatedAtUtc = DateTime.UtcNow, UpdatedAtUtc = DateTime.UtcNow,
             RequestKey = request.RequestKey, Request = request,
-            Manuscript = new(20_000, [new("chapter-1", heading, string.Join(' ', Enumerable.Repeat(passage, 480)))]),
+            Sources = [AcademicWorkflowFixtures.Sources()[0] with { SourceId = "S1" }],
+            Evidence = [AcademicWorkflowFixtures.Evidence()[0] with { SourceId = "S1" }],
+            Screening = [AcademicWorkflowFixtures.Screening()[0] with { SourceId = "S1" }],
+            Manuscript = new(20_000, [new("chapter-1", heading, half + " [[cite:S1]] " + half)]),
         };
         var manuscript = AcademicManuscripts.Read(state.Clone());
         Assert.Equal(480 * (language == "zh" ? 4 : 2), manuscript.WordCount);
@@ -137,6 +141,10 @@ public partial class AcademicProjectsApiTests
         changed.Manuscript = new(20_000, [new("chapter-1", heading, "Missing edited passage")]);
         var mismatch = AcademicManuscripts.Export(changed, AcademicManuscripts.Read(changed));
         Assert.False(AcademicExportFileValidator.ValidatePdf(pdf, mismatch).Passed);
+        var wrongYear = state.Clone();
+        wrongYear.Sources[0] = wrongYear.Sources[0] with { PublicationYear = 1991 };
+        var altered = AcademicManuscripts.Export(wrongYear, AcademicManuscripts.Read(wrongYear));
+        Assert.False(AcademicExportFileValidator.ValidatePdf(pdf, altered).Passed);
     }
 
     [Fact]
@@ -168,7 +176,7 @@ public partial class AcademicProjectsApiTests
         Assert.True(checkedWord.Passed, string.Join(", ", checkedWord.Violations));
         Assert.True(checkedPdf.Passed, string.Join(", ", checkedPdf.Violations));
         using var document = WordprocessingDocument.Open(new MemoryStream(word), false);
-        var paragraphs = document.MainDocumentPart!.Document.Body!.Descendants<Paragraph>().Select(p => p.InnerText).ToArray();
+        var paragraphs = document.MainDocumentPart!.Document!.Body!.Descendants<Paragraph>().Select(p => p.InnerText).ToArray();
         Assert.Equal(200, paragraphs.Count(p => p == paragraph));
         Assert.Contains(cited, paragraphs);
         Assert.Contains(state.Manuscript.Chapters.Last().Text, paragraphs);

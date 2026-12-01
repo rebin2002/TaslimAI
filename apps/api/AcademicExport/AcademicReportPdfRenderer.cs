@@ -336,7 +336,7 @@ public static class AcademicReportPdfRenderer
                 });
                 break;
             default:
-                var text = citationLayout.ParagraphText(block);
+                var text = citationLayout.ParagraphText(block, rtlPdf: spec.IsRtl);
                 if (!string.IsNullOrWhiteSpace(text)) container.Text(text);
                 break;
         }
