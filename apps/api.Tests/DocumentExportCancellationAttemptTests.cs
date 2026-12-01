@@ -100,6 +100,15 @@ internal sealed class PublicationFenceInterruptionBudgetService(
         CancellationToken cancellationToken = default) =>
         inner.BeginAttemptAsync(job, provider, model, estimate, cancellationToken);
 
+    public bool TracksProviderReceipts(GenerationJob job) => inner.TracksProviderReceipts(job);
+
+    public Task RecordReportedCostAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        decimal reportedUsd,
+        CancellationToken cancellationToken = default) =>
+        inner.RecordReportedCostAsync(job, attempt, reportedUsd, cancellationToken);
+
     public async Task CompleteAttemptAsync(
         GenerationProviderAttempt attempt,
         decimal? actualProviderCostUsd,
@@ -207,6 +216,7 @@ internal sealed class GatedDocumentAssetPublisher(
 public class DocumentExportCancellationAttemptApiFactory : GenerationJobsApiFactory
 {
     private readonly DocumentExportCancellationGateHolder holder = new();
+    public bool EnableSharedUserCap { get; set; }
 
     public DocumentExportCancellationGate InstallGate()
     {
@@ -237,6 +247,12 @@ public class DocumentExportCancellationAttemptApiFactory : GenerationJobsApiFact
             services.AddScoped<GenerationBudgetService>();
             services.AddScoped<IGenerationBudgetService>(provider =>
                 new PublicationFenceInterruptionBudgetService(provider.GetRequiredService<GenerationBudgetService>(), holder));
+            if (EnableSharedUserCap)
+                services.PostConfigure<GenerationBudgetOptions>(options =>
+                {
+                    options.Enabled = true;
+                    options.UserEstimatedCostCeilingUsd = 5m;
+                });
             services.RemoveAll<IDocumentGenerationProvider>();
             services.AddSingleton<IDocumentGenerationProvider, GatedDocumentProvider>();
             services.RemoveAll<IGeneratedAssetPublisher>();
@@ -421,6 +437,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         bool successCasCommittedBeforeInterruption, bool receiptArrivesAfterPublication)
     {
         using var isolatedFactory = new DocumentExportCancellationAttemptApiFactory();
+        isolatedFactory.EnableSharedUserCap = true;
         using (var setupScope = isolatedFactory.Services.CreateScope())
             setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
 
@@ -437,6 +454,17 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         await gate.ProviderStarted.WaitAsync(TimeSpan.FromSeconds(20));
         gate.ReleaseProvider();
         await gate.PublisherStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        using (var scope = isolatedFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var receipt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+            Assert.Equal(GenerationProviderAttemptStatus.Started, receipt.Status);
+            Assert.Equal(gate.ReturnedActualCost, receipt.ActualProviderCostUsd);
+            Assert.Equal(gate.ReturnedActualCost.HasValue, receipt.ActualProviderCostKnown);
+            if (gate.ReturnedActualCost.HasValue)
+                Assert.Equal(UsageCurrencies.Usd, receipt.Currency);
+        }
         gate.ReleasePublisher();
         await gate.SuccessfulAttemptFinalizationStarted.WaitAsync(TimeSpan.FromSeconds(20));
 

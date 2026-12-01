@@ -92,7 +92,8 @@ public sealed class UsageCostControl(
             .Where(row => row.WorkspaceId == workspaceId && row.CreatedAt >= start && row.CreatedAt < end);
         var amounts = window.Select(row => new
         {
-            Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed
+            // A refund reverses customer billing, not provider spend.
+            Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Refunded
                 ? row.ProviderCostKnown ? row.ProviderCostUsd : 0m
                 : row.Status == UsageTransactionStatus.Pending ? row.EstimatedProviderCostUsd ?? 0m : 0m,
             Unknown = row.Status != UsageTransactionStatus.Cancelled
@@ -100,7 +101,9 @@ public sealed class UsageCostControl(
         });
         var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, window)
             .Select(cost => new { Cost = cost, Unknown = false });
-        var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
+        var cancelledDocuments = CancelledDocumentSpend.ForCancelledReservations(db, window)
+            .Select(cost => new { Cost = cost, Unknown = false });
+        var rows = await amounts.Concat(cancelled).Concat(cancelledDocuments).ToListAsync(cancellationToken);
         return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
     }
 

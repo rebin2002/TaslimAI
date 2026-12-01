@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
@@ -14,6 +15,8 @@ public sealed class GenerationBudgetOptions
     public decimal? WorkspaceInternalSafetyCeilingUsd { get; set; }
     public decimal? UserInternalSafetyCeilingUsd { get; set; }
     public decimal? UserEstimatedCostCeilingUsd { get; set; }
+    // Admission exposure: active attempts reserve estimates; settled attempts use known actuals.
+    // This cannot guarantee a provider will not bill more than an estimate before that actual is reported.
     public decimal? ProjectEstimatedCostCeilingUsd { get; set; }
     public decimal? ExpensiveGenerationWarningThresholdUsd { get; set; }
     public bool RequireConfirmationForExpensiveGeneration { get; set; } = true;
@@ -26,6 +29,7 @@ public sealed record GenerationBudgetSnapshot(
     decimal CumulativeEstimatedCostUsd,
     decimal WorkspaceEstimatedCostUsd,
     decimal UserEstimatedCostUsd,
+    // For admission, known actual cost replaces the estimate; otherwise the estimate remains reserved.
     decimal ProjectEstimatedCostUsd = 0m);
 
 public sealed record GenerationBudgetDecision(
@@ -76,7 +80,11 @@ public static class GenerationBudgetGuardrail
 
 public interface IGenerationBudgetService
 {
+    // Preserve existing test and extension implementations that do not use the durable
+    // shared-cap receipt path; the production GenerationBudgetService overrides this.
+    bool TracksProviderReceipts(GenerationJob job) => false;
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
+    Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
 }
 
@@ -86,15 +94,31 @@ public sealed class GenerationBudgetService(
     ILogger<GenerationBudgetService> logger) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
+    private bool HasUserCeiling => settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue;
+    private bool HasSharedCeiling => settings.WorkspaceInternalSafetyCeilingUsd.HasValue || HasUserCeiling;
+
+    private bool UsesProjectCap(GenerationJob job) => settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue;
+
+    public bool TracksProviderReceipts(GenerationJob job) => UsesProjectCap(job) || (settings.Enabled && HasSharedCeiling);
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
-        var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
+        await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+
+        var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
+        var projectCost = UsesProjectCap(job)
+            ? await ProjectCostAsync(db.GenerationProviderAttempts.Where(attempt =>
+                attempt.GenerationJob.WorkspaceId == job.WorkspaceId && attempt.GenerationJob.ProjectId == job.ProjectId), cancellationToken)
+            : 0m;
         var snapshot = new GenerationBudgetSnapshot(
             priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),
             priorAttempts.Where(item => item.EstimatedProviderCostKnown).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
-            await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken),
-            await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken));
+            settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue
+                ? await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken) : 0m,
+            settings.Enabled && HasUserCeiling
+                ? await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken) : 0m,
+            projectCost);
         var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
         if (!decision.Allowed)
         {
@@ -124,154 +148,174 @@ public sealed class GenerationBudgetService(
         };
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null)
+            await transaction.CommitAsync(cancellationToken);
         return attempt;
+    }
+
+    public async Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default)
+    {
+        if (!TracksProviderReceipts(job) || reportedUsd < 0m)
+            return;
+
+        await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+        var now = DateTime.UtcNow;
+        // A receipt belongs to the original attempt, even if publication later loses its claim.
+        // Presentation evidence is owned by the live lease under its existing cancellation contract.
+        await db.GenerationProviderAttempts.Where(row => row.Id == attempt.Id && row.GenerationJobId == job.Id
+                && row.JobConcurrencyToken == job.ConcurrencyToken && row.GenerationJob.ProjectId == job.ProjectId
+                && row.GenerationJob.WorkspaceId == job.WorkspaceId && row.Status != GenerationProviderAttemptStatus.Rejected
+                && (!row.ActualProviderCostKnown || !row.ActualProviderCostUsd.HasValue || row.ActualProviderCostUsd < 0m || row.Currency != UsageCurrencies.Usd)
+                && (row.GenerationJob.JobType != GenerationJobTypes.PresentationGenerate
+                    || (row.GenerationJob.Status == GenerationJobStatus.Running
+                        && row.GenerationJob.ConcurrencyToken == row.JobConcurrencyToken && row.GenerationJob.ClaimExpiresAt > now)))
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(row => row.ActualProviderCostUsd, reportedUsd)
+                .SetProperty(row => row.ActualProviderCostKnown, true)
+                .SetProperty(row => row.Currency, UsageCurrencies.Usd), cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
     }
 
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
     {
-        if (attempt.Status is GenerationProviderAttemptStatus.Succeeded or GenerationProviderAttemptStatus.Failed or GenerationProviderAttemptStatus.Cancelled) return;
-
-        var finalStatus = status;
-        var finalActualCost = actualCostKnown ? actualProviderCostUsd : null;
-        var finalActualCostKnown = actualCostKnown && actualProviderCostUsd.HasValue;
-        var preserveExistingReceiptOnUnknownCancellation = status == GenerationProviderAttemptStatus.Cancelled && !actualCostKnown;
-        var finalFailureCode = failureCode;
-        var finalClassification = status.ToString();
-        var finalRateLimited = HasFailureToken(failureCode, "RATE_LIMIT");
-        var finalTimedOut = HasFailureToken(failureCode, "TIMEOUT") || HasFailureToken(failureCode, "TIMED_OUT");
-        var finalQualityRejected = HasFailureToken(failureCode, "QUALITY")
-            || HasFailureToken(failureCode, "OUTPUT_INVALID")
-            || HasFailureToken(failureCode, "CITATION_VALIDATION");
-        var finalCompletedAt = DateTime.UtcNow;
-
-        // Atomic compare-and-set against the durable row. The UPDATE only lands while
-        // the attempt is still Started, so concurrent finalizers - a late provider
-        // success, a resilience-layer failure and a cancellation fence - elect exactly
-        // one winner: on PostgreSQL the loser blocks on the row lock, its
-        // Status = Started predicate is re-evaluated against the committed row and
-        // matches zero rows, so a stale reader can never overwrite the committed
-        // terminal status or misattribute the winning finalization's provider cost.
-        // The previous read-check-write guarded only on the caller's in-memory copy,
-        // which let two contexts that had each observed Started last-write-win the row.
-        var affectedRows = await db.GenerationProviderAttempts
-            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(item => item.Status, finalStatus)
-                .SetProperty(item => item.ActualProviderCostUsd, item => preserveExistingReceiptOnUnknownCancellation ? item.ActualProviderCostUsd : finalActualCost)
-                .SetProperty(item => item.ActualProviderCostKnown, item => preserveExistingReceiptOnUnknownCancellation ? item.ActualProviderCostKnown : finalActualCostKnown)
-                .SetProperty(item => item.FailureCode, finalFailureCode)
-                .SetProperty(item => item.ResultClassification, finalClassification)
-                .SetProperty(item => item.RateLimited, finalRateLimited)
-                .SetProperty(item => item.TimedOut, finalTimedOut)
-                .SetProperty(item => item.QualityControlRejected, finalQualityRejected)
-                .SetProperty(item => item.CompletedAt, finalCompletedAt),
-                cancellationToken);
-
-        if (affectedRows == 1)
+        IDbContextTransaction? transaction = null;
+        var tracksReceipts = false;
+        if (settings.Enabled && (settings.ProjectEstimatedCostCeilingUsd.HasValue || HasSharedCeiling))
         {
-            if (preserveExistingReceiptOnUnknownCancellation)
+            var scope = await db.GenerationJobs.AsNoTracking().Where(job => job.Id == attempt.GenerationJobId)
+                .Select(job => new { job.ProjectId, job.WorkspaceId, job.CreatedByUserId }).SingleOrDefaultAsync(cancellationToken);
+            if (scope is not null)
             {
-                // The receipt may have been recorded after this scope loaded the attempt.
-                // Adopt the durable values before SaveChanges so the stale tracked copy
-                // cannot erase spend evidence used by shared-budget admission.
-                var committedReceipt = await db.GenerationProviderAttempts
-                    .AsNoTracking()
-                    .Where(item => item.Id == attempt.Id)
-                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown })
-                    .SingleAsync(cancellationToken);
-                finalActualCost = committedReceipt.ActualProviderCostUsd;
-                finalActualCostKnown = committedReceipt.ActualProviderCostKnown;
-            }
-
-            // This finalization is the committed winner; mirror it onto the local copy
-            // so the caller and any later flush of this context agree with the database.
-            ApplyFinalization(attempt, finalStatus, finalActualCost, finalActualCostKnown, finalFailureCode, finalClassification, finalRateLimited, finalTimedOut, finalQualityRejected, finalCompletedAt);
-        }
-        else
-        {
-            // Explicit zero-row behaviour: another finalizer committed a terminal
-            // outcome between this context's read and the compare-and-set. Adopt the
-            // durable winner so the tracked copy - and the flush below - repeats the
-            // committed outcome instead of overwriting it.
-            var committed = await db.GenerationProviderAttempts
-                .AsNoTracking()
-                .Where(item => item.Id == attempt.Id)
-                .Select(item => new
-                {
-                    item.Status,
-                    item.ActualProviderCostUsd,
-                    item.ActualProviderCostKnown,
-                    item.FailureCode,
-                    item.ResultClassification,
-                    item.RateLimited,
-                    item.TimedOut,
-                    item.QualityControlRejected,
-                    item.CompletedAt,
-                })
-                .SingleOrDefaultAsync(cancellationToken);
-            if (committed is not null)
-            {
-                logger.LogInformation(
-                    "Provider attempt finalization lost the finalization race; adopting the committed outcome. AttemptId={AttemptId}; JobId={JobId}; CommittedStatus={CommittedStatus}; SupersededStatus={SupersededStatus}",
-                    attempt.Id, attempt.GenerationJobId, committed.Status, status);
-                ApplyFinalization(attempt, committed.Status, committed.ActualProviderCostUsd, committed.ActualProviderCostKnown, committed.FailureCode, committed.ResultClassification, committed.RateLimited, committed.TimedOut, committed.QualityControlRejected, committed.CompletedAt);
-            }
-            else
-            {
-                // The row is not durable yet (an attempt its owning context has not
-                // saved). Preserve the previous behaviour and let the flush below
-                // persist this finalization together with the row.
-                ApplyFinalization(attempt, finalStatus, finalActualCost, finalActualCostKnown, finalFailureCode, finalClassification, finalRateLimited, finalTimedOut, finalQualityRejected, finalCompletedAt);
+                tracksReceipts = HasSharedCeiling || (settings.ProjectEstimatedCostCeilingUsd.HasValue && scope.ProjectId.HasValue);
+                transaction = await BeginAdmissionTransactionAsync(scope.ProjectId, scope.WorkspaceId, scope.CreatedByUserId, cancellationToken);
             }
         }
 
-        await db.SaveChangesAsync(cancellationToken);
+        // A caller may finalize an Added attempt. Publish its insert and terminal election atomically.
+        if (db.Entry(attempt).State == EntityState.Added && db.Database.CurrentTransaction is null)
+            transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await using (transaction)
+        {
+            var known = actualCostKnown && actualProviderCostUsd >= 0m;
+            var classification = status.ToString();
+            var rateLimited = HasFailureToken(failureCode, "RATE_LIMIT");
+            var timedOut = HasFailureToken(failureCode, "TIMEOUT") || HasFailureToken(failureCode, "TIMED_OUT");
+            var qualityRejected = HasFailureToken(failureCode, "QUALITY") || HasFailureToken(failureCode, "OUTPUT_INVALID")
+                || HasFailureToken(failureCode, "CITATION_VALIDATION");
+            var now = DateTime.UtcNow;
+            // #1077's durable Started-to-terminal election. A known receipt survives an unknown
+            // cancellation and a competing terminal writer can never change the winning outcome.
+            if (db.Entry(attempt).State == EntityState.Added) await db.SaveChangesAsync(cancellationToken);
+            await db.GenerationProviderAttempts.Where(row => row.Id == attempt.Id && row.Status == GenerationProviderAttemptStatus.Started)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(row => row.Status, status)
+                    .SetProperty(row => row.ActualProviderCostUsd, row => !known || (row.ActualProviderCostKnown && row.ActualProviderCostUsd.HasValue
+                        && (!tracksReceipts || (row.ActualProviderCostUsd >= 0m && row.Currency == UsageCurrencies.Usd)))
+                        ? row.ActualProviderCostUsd : actualProviderCostUsd)
+                    .SetProperty(row => row.ActualProviderCostKnown, row => row.ActualProviderCostKnown || known)
+                    .SetProperty(row => row.Currency, row => tracksReceipts && known ? UsageCurrencies.Usd : row.Currency)
+                    .SetProperty(row => row.FailureCode, failureCode)
+                    .SetProperty(row => row.ResultClassification, classification)
+                    .SetProperty(row => row.RateLimited, rateLimited)
+                    .SetProperty(row => row.TimedOut, timedOut)
+                    .SetProperty(row => row.QualityControlRejected, qualityRejected)
+                    .SetProperty(row => row.CompletedAt, now), cancellationToken);
+            await db.Entry(attempt).ReloadAsync(cancellationToken);
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        }
     }
 
-    private static void ApplyFinalization(
-        GenerationProviderAttempt attempt,
-        GenerationProviderAttemptStatus status,
-        decimal? actualProviderCostUsd,
-        bool actualCostKnown,
-        string? failureCode,
-        string resultClassification,
-        bool rateLimited,
-        bool timedOut,
-        bool qualityControlRejected,
-        DateTime? completedAt)
+    private async Task<IDbContextTransaction?> BeginAdmissionTransactionAsync(
+        Guid? projectId,
+        Guid workspaceId,
+        Guid userId,
+        CancellationToken cancellationToken)
     {
-        attempt.Status = status;
-        attempt.ActualProviderCostUsd = actualProviderCostUsd;
-        attempt.ActualProviderCostKnown = actualCostKnown;
-        attempt.FailureCode = failureCode;
-        attempt.ResultClassification = resultClassification;
-        attempt.RateLimited = rateLimited;
-        attempt.TimedOut = timedOut;
-        attempt.QualityControlRejected = qualityControlRejected;
-        attempt.CompletedAt = completedAt;
+        var lockProject = settings.ProjectEstimatedCostCeilingUsd.HasValue && projectId.HasValue;
+        if (!settings.Enabled || (!lockProject && !HasSharedCeiling))
+            return null;
+
+        var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        try
+        {
+            // Admissions and receipts take configured rows in the same order before reading or
+            // writing exposure. An existing caller transaction retains the locks until it ends.
+            if (lockProject)
+            {
+                var locked = await db.Projects.Where(project => project.Id == projectId && project.WorkspaceId == workspaceId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(project => project.UpdatedAt, project => project.UpdatedAt), cancellationToken);
+                if (locked != 1) throw new InvalidOperationException("The generation budget project could not be locked.");
+            }
+            if (settings.WorkspaceInternalSafetyCeilingUsd.HasValue)
+            {
+                var locked = await db.Workspaces.Where(workspace => workspace.Id == workspaceId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(workspace => workspace.UpdatedAt, workspace => workspace.UpdatedAt), cancellationToken);
+                if (locked != 1) throw new InvalidOperationException("The generation budget workspace could not be locked.");
+            }
+            if (HasUserCeiling)
+            {
+                // A user's existing exposure includes jobs from all workspaces.
+                var locked = await db.Users.Where(user => user.Id == userId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(user => user.UpdatedAt, user => user.UpdatedAt), cancellationToken);
+                if (locked != 1) throw new InvalidOperationException("The generation budget user could not be locked.");
+            }
+            return transaction;
+        }
+        catch
+        {
+            if (transaction is not null) await transaction.DisposeAsync();
+            throw;
+        }
+    }
+
+    private Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
+    {
+        // A shared ceiling reserves at least the estimate and includes any verified overrun.
+        // Cancelled Presentations use their lease-owned receipt exactly once.
+        var exposure = attempts.Where(item => !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                && item.GenerationJob.Status == GenerationJobStatus.Cancelled && item.Status == GenerationProviderAttemptStatus.Cancelled))
+            .Select(item => new
+            {
+                Reservation = item.EstimatedProviderCostKnown && item.EstimatedProviderCostUsd > 0m
+                    ? item.EstimatedProviderCostUsd!.Value : 0m,
+                Receipt = item.Status != GenerationProviderAttemptStatus.Rejected
+                    && !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate && item.Status == GenerationProviderAttemptStatus.Cancelled)
+                    && item.ActualProviderCostKnown && item.Currency == UsageCurrencies.Usd && item.ActualProviderCostUsd >= 0m
+                    ? item.ActualProviderCostUsd!.Value : 0m,
+            })
+            .Select(item => item.Receipt > item.Reservation ? item.Receipt : item.Reservation);
+        return SumAmountsAsync(exposure.Concat(CancelledPresentationSpend.ReportedUsd(attempts)), cancellationToken);
+    }
+
+    private Task<decimal> ProjectCostAsync(
+        IQueryable<GenerationProviderAttempt> attempts,
+        CancellationToken cancellationToken)
+    {
+        var costs = attempts.AsNoTracking()
+            .Where(item => item.Status != GenerationProviderAttemptStatus.Rejected
+                && !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                    && item.GenerationJob.Status == GenerationJobStatus.Cancelled && item.Status == GenerationProviderAttemptStatus.Cancelled))
+            // A cancelled Presentation attempt on a recovered job keeps its original reservation.
+            .Select(item => !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate && item.Status == GenerationProviderAttemptStatus.Cancelled)
+                && item.ActualProviderCostKnown && item.ActualProviderCostUsd >= 0m && item.Currency == UsageCurrencies.Usd
+                ? item.ActualProviderCostUsd!.Value
+                : item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd ?? 0m : 0m)
+            .Select(cost => cost < 0m ? 0m : cost)
+            .Concat(CancelledPresentationSpend.ReportedUsd(attempts));
+        return SumAmountsAsync(costs, cancellationToken);
+    }
+
+    private async Task<decimal> SumAmountsAsync(IQueryable<decimal> amounts, CancellationToken cancellationToken)
+    {
+        if (db.Database.IsNpgsql()) return await amounts.SumAsync(cancellationToken);
+        // SQLite cannot aggregate decimals exactly. Keep the exact sum and bounded memory.
+        var total = 0m;
+        await foreach (var cost in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken)) total += cost;
+        return total;
     }
 
     private static bool HasFailureToken(string? value, string token) =>
         value?.Contains(token, StringComparison.OrdinalIgnoreCase) == true;
-
-    private async Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
-    {
-        var estimates = attempts.Where(attempt => attempt.EstimatedProviderCostKnown
-                && !(attempt.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
-                    && attempt.GenerationJob.Status == GenerationJobStatus.Cancelled
-                    && attempt.Status == GenerationProviderAttemptStatus.Cancelled))
-            .Select(attempt => attempt.EstimatedProviderCostUsd ?? 0m);
-        // Replace the cancelled attempt's reservation estimate with its reported actual at most once.
-        var amounts = estimates.Concat(CancelledPresentationSpend.ReportedUsd(attempts));
-        if (db.Database.IsNpgsql())
-            return await amounts.SumAsync(cancellationToken);
-
-        // SQLite has no exact decimal aggregate.
-        var total = 0m;
-        await foreach (var amount in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken))
-            total += amount;
-        return total;
-    }
 }
 
 public sealed class GenerationBudgetRejectedException(string code, string message) : Exception(message)
