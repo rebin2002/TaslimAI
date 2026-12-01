@@ -217,6 +217,44 @@ public sealed class GenerationBudgetProjectCapTests
         CheckSharedOverrunAsync(new() { Enabled = true, UserEstimatedCostCeilingUsd = 1m },
             shareWorkspace: false, "USER_COST_CAP_EXCEEDED");
 
+    [DisposablePostgresFact]
+    public Task Postgres_recovered_started_reservation_blocks_shared_user_spend_across_workspaces() =>
+        WithPostgresContextsAsync(async (recoveryDb, admissionDb, _, token) =>
+        {
+            var (interruptedJob, nextWorkspaceJob) = await SeedDifferentProjectsAsync(
+                recoveryDb, shareWorkspace: false, shareUser: true, token);
+            var now = DateTime.UtcNow;
+            var originalClaim = interruptedJob.ConcurrencyToken;
+            var reservation = CreateAttempt(
+                interruptedJob, 1, 0.80m, GenerationProviderAttemptStatus.Started, now);
+
+            // Recovery has moved the job beyond the provider claim, but it cannot release
+            // the old provider exposure without a provider receipt or proven non-dispatch.
+            interruptedJob.Status = GenerationJobStatus.Failed;
+            interruptedJob.FailedAt = now;
+            interruptedJob.ConcurrencyToken = Guid.NewGuid();
+            recoveryDb.GenerationProviderAttempts.Add(reservation);
+            await recoveryDb.SaveChangesAsync(token);
+
+            var budget = CreateService(admissionDb, new GenerationBudgetOptions
+            {
+                Enabled = true,
+                UserEstimatedCostCeilingUsd = 1m,
+            });
+            var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                budget.BeginAttemptAsync(nextWorkspaceJob, "synthetic", null, Estimate(0.30m, now), token));
+
+            Assert.Equal("USER_COST_CAP_EXCEEDED", rejection.Code);
+            Assert.Equal(1, await admissionDb.GenerationProviderAttempts.CountAsync(token));
+            var durable = await admissionDb.GenerationProviderAttempts.AsNoTracking()
+                .SingleAsync(attempt => attempt.Id == reservation.Id, token);
+            Assert.Equal(originalClaim, durable.JobConcurrencyToken);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, durable.Status);
+            Assert.Equal(0.80m, durable.EstimatedProviderCostUsd);
+            Assert.False(await admissionDb.GenerationProviderAttempts.AnyAsync(
+                attempt => attempt.GenerationJobId == nextWorkspaceJob.Id, token));
+        });
+
     private static Task CheckSharedOverrunAsync(GenerationBudgetOptions settings, bool shareWorkspace, string rejectionCode) =>
         WithPostgresContextsAsync(async (firstDb, secondDb, observer, token) =>
         {
