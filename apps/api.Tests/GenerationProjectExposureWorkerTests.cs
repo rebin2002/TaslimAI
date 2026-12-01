@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Assets;
 using Taslim.Api.Domain;
@@ -246,6 +248,43 @@ public sealed class GenerationProjectExposureWorkerTests
         Assert.Equal(replaceClaim ? UsageTransactionStatus.Pending : UsageTransactionStatus.Cancelled, usage.Status);
         Assert.False(usage.IsBillable);
         Assert.Equal(0m, usage.ChargedAmount);
+        if (replaceClaim)
+        {
+            var estimate = new GenerationCostEstimate(true, 0.30m, UsageCurrencies.Usd, "fixture", now, "fixture", []);
+            var workspaceBudget = new GenerationBudgetService(durable, Options.Create(new GenerationBudgetOptions
+            {
+                Enabled = true,
+                WorkspaceInternalSafetyCeilingUsd = 1m,
+            }), NullLogger<GenerationBudgetService>.Instance);
+            var workspaceRejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                workspaceBudget.BeginAttemptAsync(next, "fixture", "document", estimate, timeout.Token));
+            Assert.Equal("WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED", workspaceRejection.Code);
+            Assert.False(await durable.GenerationProviderAttempts.AnyAsync(attempt => attempt.GenerationJobId == next.Id, timeout.Token));
+
+            var secondWorkspace = new Workspace
+            {
+                Id = Guid.NewGuid(), Name = "Cross-workspace user cap", Slug = Guid.NewGuid().ToString("N"),
+                Type = WorkspaceType.Personal, CreatedAt = now, UpdatedAt = now,
+            };
+            var crossWorkspaceCandidate = new GenerationJob
+            {
+                Id = Guid.NewGuid(), WorkspaceId = secondWorkspace.Id, CreatedByUserId = user.Id,
+                JobType = GenerationJobTypes.DocumentGenerate, Status = GenerationJobStatus.Pending,
+                RequestId = Guid.NewGuid().ToString("N"), InputJson = "{}", ConcurrencyToken = Guid.NewGuid(),
+                EstimatedProviderCostKnown = true, EstimatedProviderCostUsd = 0.30m, CreatedAt = now, QueuedAt = now,
+            };
+            durable.AddRange(secondWorkspace, crossWorkspaceCandidate);
+            await durable.SaveChangesAsync(timeout.Token);
+            var userBudget = new GenerationBudgetService(durable, Options.Create(new GenerationBudgetOptions
+            {
+                Enabled = true,
+                UserEstimatedCostCeilingUsd = 1m,
+            }), NullLogger<GenerationBudgetService>.Instance);
+            var userRejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                userBudget.BeginAttemptAsync(crossWorkspaceCandidate, "fixture", "document", estimate, timeout.Token));
+            Assert.Equal("USER_COST_CAP_EXCEEDED", userRejection.Code);
+            Assert.False(await durable.GenerationProviderAttempts.AnyAsync(attempt => attempt.GenerationJobId == crossWorkspaceCandidate.Id, timeout.Token));
+        }
         Assert.False(await durable.GenerationJobOutputs.AnyAsync(row => row.GenerationJobId == first.Id));
         Assert.False(await durable.Assets.AnyAsync(row => row.SourceGenerationJobId == first.Id));
         Assert.Equal(1, publisher.DiscardCallCount);

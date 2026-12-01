@@ -9,8 +9,8 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
+using Taslim.Api.Voice;
 using Xunit;
-
 namespace Taslim.Api.Tests;
 
 public sealed class GenerationBudgetProjectCapTests
@@ -323,6 +323,57 @@ public sealed class GenerationBudgetProjectCapTests
                 admission.BeginAttemptAsync(otherJob, "synthetic", null, Estimate(0.36m, DateTime.UtcNow), token));
             Assert.Equal("USER_INTERNAL_SAFETY_CEILING_EXCEEDED", rejection.Code);
             Assert.Equal(2, await admissionDb.GenerationProviderAttempts.CountAsync(token));
+        });
+
+    [DisposablePostgresFact]
+    public Task PostgreSql_cancelled_voice_job_keeps_verified_overrun_in_shared_workspace_admission() =>
+        WithPostgresContextsAsync(async (receiptDb, admissionDb, _, token) =>
+        {
+            var now = DateTime.UtcNow;
+            var fixture = CreateProjectFixture(2, now);
+            var voiceJob = fixture.Jobs[0];
+            voiceJob.JobType = GenerationJobTypes.VoiceGenerate;
+            voiceJob.EstimatedProviderCostKnown = true;
+            voiceJob.EstimatedProviderCostUsd = 0.10m;
+            voiceJob.InputJson = VoiceGenerationContractMapper.SerializeInput(new VoiceGenerationInput(
+                voiceJob.WorkspaceId, voiceJob.ProjectId, "مرحبا بكم في تسليم", "ar",
+                VoiceGenerationValues.Warm, VoiceGenerationValues.Clear, "Speak clearly.", null));
+            receiptDb.AddRange(fixture.Workspace, fixture.User, fixture.Project);
+            receiptDb.GenerationJobs.AddRange(fixture.Jobs);
+            await receiptDb.SaveChangesAsync(token);
+
+            var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 1m };
+            var budget = CreateService(receiptDb, settings);
+            Assert.True(budget.TracksProviderReceipts(voiceJob));
+            var attempt = await budget.BeginAttemptAsync(voiceJob, "voice-fixture", "voice-model", Estimate(0.10m, now), token);
+
+            var handler = new VoiceGenerationJobHandler(
+                [new CostedVoiceProvider(1m)],
+                Options.Create(new VoiceGenerationOptions { Enabled = true, ProviderKey = "voice-fixture" }),
+                NullLogger<VoiceGenerationJobHandler>.Instance);
+            var handlerResult = await handler.ExecuteAsync(voiceJob, new Progress<int>(), token);
+            Assert.NotNull(handlerResult.Usage);
+            var reportedUsd = GenerationJobWorker.ReportedAttemptUsd(handlerResult.Usage!);
+            Assert.Equal(1m, reportedUsd);
+            await budget.RecordReportedCostAsync(voiceJob, attempt, reportedUsd!.Value, token);
+
+            voiceJob.Status = GenerationJobStatus.Cancelled;
+            voiceJob.CancelledAt = DateTime.UtcNow;
+            await receiptDb.SaveChangesAsync(token);
+            await budget.CompleteAttemptAsync(attempt, null, false, GenerationProviderAttemptStatus.Cancelled,
+                "JOB_CANCELLED", token);
+
+            var persisted = await admissionDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == attempt.Id, token);
+            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, persisted.Status);
+            Assert.True(persisted.ActualProviderCostKnown);
+            Assert.Equal(1m, persisted.ActualProviderCostUsd);
+            Assert.Equal(UsageCurrencies.Usd, persisted.Currency);
+            Assert.Equal(0.10m, persisted.EstimatedProviderCostUsd);
+
+            var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                CreateService(admissionDb, settings).BeginAttemptAsync(fixture.Jobs[1], "synthetic", null, Estimate(0.30m, now), token));
+            Assert.Equal("WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED", rejection.Code);
+            Assert.Equal(1, await admissionDb.GenerationProviderAttempts.CountAsync(token));
         });
 
     private static Task CheckSharedAdmissionsAsync(GenerationBudgetOptions settings, bool shareWorkspace, bool shareUser,
@@ -735,4 +786,15 @@ public sealed class GenerationBudgetProjectCapTests
         ApplicationUser User,
         Project Project,
         GenerationJob[] Jobs);
+
+    private sealed class CostedVoiceProvider(decimal actualUsd) : IVoiceGenerationProvider
+    {
+        public string Key => "voice-fixture";
+
+        public Task<VoiceProviderResult> GenerateAsync(VoiceGenerationInput request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new VoiceProviderResult(
+                new byte[320], "audio/mpeg", "mp3", 1800, 44100,
+                new VoiceProviderUsage("voice-fixture-model", request.Text.Length, 320, actualUsd, 12,
+                    Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual, EstimatedCostUsd: 0.10m)));
+    }
 }

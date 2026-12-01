@@ -294,7 +294,8 @@ public sealed class GenerationBudgetService(
                 Reservation = item.EstimatedProviderCostKnown && item.EstimatedProviderCostUsd > 0m
                     ? item.EstimatedProviderCostUsd!.Value : 0m,
                 Receipt = item.Status != GenerationProviderAttemptStatus.Rejected
-                    && item.Status != GenerationProviderAttemptStatus.Cancelled
+                    && !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                        && item.Status == GenerationProviderAttemptStatus.Cancelled)
                     && item.ActualProviderCostKnown && item.Currency == UsageCurrencies.Usd && item.ActualProviderCostUsd >= 0m
                     ? item.ActualProviderCostUsd!.Value : 0m,
             })
