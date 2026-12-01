@@ -31,6 +31,8 @@ public sealed class GenerationJobLeaseRecoveryStateFactory : GenerationJobsApiFa
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
+        builder.UseSetting("ResearchGeneration:Enabled", "true");
+        builder.UseSetting("SocialGeneration:Enabled", "true");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
