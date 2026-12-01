@@ -372,7 +372,10 @@ describe("Music Studio in-flight status poll failure", () => {
 
     expect(panel().textContent).toContain(translate("en", "music.deliveryFailedTitle"));
     expect(panel().textContent).toContain(failed.id);
-    const [refresh] = findByClass(panel(), "music-action-button");
+    const actions = findByClass(panel(), "music-action-button");
+    expect(actions).toHaveLength(1);
+    expect(panel().textContent).not.toContain(translate("en", "music.retry"));
+    const [refresh] = actions;
     expect(refresh.getAttribute("data-action")).toBe("recheck-original-job");
     h.getGenerationJob.mockResolvedValueOnce(failed);
     const reads = h.getGenerationJob.mock.calls.length;
@@ -394,7 +397,11 @@ describe("Music Studio in-flight status poll failure", () => {
     h.retryMusicGenerationJob.mockRejectedValueOnce(refusal);
     await mountWithInFlightJob();
     await runQueuedTimers();
-    const retry = findByClass(panel(), "music-action-button").find((node) => node.nodeName === "BUTTON");
+    const availableActions = findByClass(panel(), "music-action-button");
+    expect(availableActions).toHaveLength(1);
+    expect(availableActions[0].textContent).toContain(translate("en", "music.retry"));
+    expect(availableActions[0].getAttribute("data-action")).not.toBe("recheck-original-job");
+    const retry = availableActions.find((node) => node.nodeName === "BUTTON");
     if (!retry) throw new Error("Expected the retry action for the initial outage.");
     await act(async () => {
       retry.dispatchEvent({ type: "click", bubbles: true });
