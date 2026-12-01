@@ -16,8 +16,12 @@ using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Movies;
+using Taslim.Api.Music;
 using Taslim.Api.Persistence;
+using Taslim.Api.Research;
+using Taslim.Api.Social;
 using Taslim.Api.Usage;
+using Taslim.Api.Voice;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -309,7 +313,10 @@ public sealed partial class MovieFinalAssemblyQueueRedrive696Tests
         var access = new WorkspaceAccessService(db);
         return new GenerationJobService(db, access, queue, new GenerationJobUsageService(ledger),
             new GenerationCostGuardrailService(db, Options.Create(new GenerationBudgetOptions())), new HttpContextAccessor(),
-            Options.Create(new ImageGenerationOptions()), Options.Create(new DocumentGenerationOptions()), movieCollaboration: new MovieCollaborationAccess(db, access));
+            Options.Create(new ImageGenerationOptions()), Options.Create(new DocumentGenerationOptions()),
+            Options.Create(new ResearchGenerationOptions()), Options.Create(new SocialGenerationOptions()),
+            Options.Create(new VoiceGenerationOptions()), Options.Create(new MusicGenerationOptions()),
+            movieCollaboration: new MovieCollaborationAccess(db, access));
     }
 
     private sealed class ObservedAssemblyQueue(TaslimDbContext db, PublicationCommit commit) : IGenerationJobQueue

@@ -19,6 +19,7 @@ public static class AcademicIntegrationModelBuilderExtensions
         {
             project.ToTable("AcademicWorkflowProjects");
             project.HasKey(e => e.ProjectId);
+            project.HasQueryFilter(e => e.State != AcademicWorkflowProjectEntity.DeletedState);
 
             project.Property(e => e.RequestKey).HasMaxLength(200).IsRequired();
             project.Property(e => e.State).HasMaxLength(32).IsRequired();
