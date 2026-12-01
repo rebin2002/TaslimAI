@@ -779,6 +779,7 @@ export type AcademicSourceSearchParams = {
   isbns?: string[];
 };
 export type AcademicProjectSummary = {
+  canDelete?: boolean;
   projectId: string;
   workspaceId: string;
   requestKey: string;
@@ -803,7 +804,25 @@ export type AcademicProjectStage = {
 };
 export type AcademicProjectApproval = { kind: string; checkpointRevision: number; requestedAtUtc?: string; decision?: string; notes?: string | null; decidedAtUtc?: string };
 export type AcademicSearchSpecification = { collection: string; query: string; filters: string[] };
-export type AcademicResearchPlan = {
+export type AcademicDeliverable = "EvidenceReview" | "ResearchProposal" | "Dissertation";
+export type AcademicDeliverableSettings = {
+  deliverable: AcademicDeliverable;
+  researchRationale: string;
+  plannedMethods: string;
+};
+export type AcademicReportAssessment = {
+  kind: "EvidenceReview" | "ResearchProposal" | "PreliminaryEvidenceBrief";
+  isPreliminary: boolean;
+  reviewedSourceCount: number;
+  reviewedPdfSourceCount: number;
+  hasCrossSourceComparison: boolean;
+};
+type AcademicSavedDeliverable = {
+  deliverable?: AcademicDeliverable | null;
+  researchRationale?: string | null;
+  plannedMethods?: string | null;
+};
+export type AcademicResearchPlan = AcademicSavedDeliverable & {
   planVersion: number;
   researchQuestion: string;
   workingTitle: string | null;
@@ -821,13 +840,53 @@ export type AcademicResearchPlan = {
   timePeriod: string | null;
   subQuestions: string[];
   keywords: string[];
+  universityWordLimit?: number | null;
   minimumSources: number | null;
   minimumPeerReviewed: number | null;
   allowedSourceTypes: string[];
   requireFullText: boolean;
   programmeRequirements: string | null;
 };
+export type AcademicCatalogCandidate = {
+  abstractText?: string | null;
+  hasAuthorByline?: boolean;
+  confirmationToken?: string;
+  isRetracted?: boolean;
+  needsEditorialReview?: boolean;
+  sourceId: string;
+  title: string;
+  authors: string[];
+  publicationYear: number | null;
+  sourceType: string;
+  doi: string | null;
+  isbn: string | null;
+  url: string | null;
+  accessLevel: string;
+};
+export type AcademicCatalogLookup = { candidates: AcademicCatalogCandidate[]; partial: boolean };
+export type AcademicPdfPreview = {
+  fileId: string;
+  fileName: string;
+  pages: { pageNumber: number; text: string }[];
+  bounded: boolean;
+};
+export type AcademicPdfCitation = {
+  forManuscript?: boolean;
+  fileId: string;
+  expectedRevision: number;
+  pageNumber: number;
+  passage: string;
+  title: string;
+  authors?: string[];
+  publicationYear?: number;
+  doi?: string;
+  url?: string;
+  sourceType?: string;
+};
 export type AcademicWorkflowSource = {
+  hasAuthorByline?: boolean;
+  userProvided?: boolean;
+  reviewedPdf?: { fileName: string; pageNumber: number; passage: string } | null;
   sourceId: string;
   title: string;
   sourceType: string;
@@ -841,6 +900,7 @@ export type AcademicWorkflowSource = {
   authors?: string[];
   year?: number | null;
   isRetracted?: boolean;
+  needsEditorialReview?: boolean;
   accessNote?: string | null;
 };
 export type AcademicWritingMode = "original" | "humanized";
@@ -859,7 +919,12 @@ export type AcademicWritingPreview = {
     citationIds: string[];
   }[];
 };
-export type AcademicProjectDto = {
+export type AcademicProjectDto = AcademicSavedDeliverable & {
+  manuscriptSources?: { evidenceId: string; sourceId: string; title: string; passage: string; locator: string | null }[] | null;
+  assessment?: AcademicReportAssessment | null;
+  canEditSources?: boolean;
+  canStartRevision?: boolean;
+  maxDiscoverySources?: number;
   project: AcademicProjectSummary;
   stages: AcademicProjectStage[];
   activeAttemptId: string | null;
@@ -888,7 +953,7 @@ export type AcademicProjectDto = {
   plan?: AcademicResearchPlan | null;
   code: string | null;
 };
-export type AcademicProjectCreateInput = {
+export type AcademicProjectCreateInput = AcademicSavedDeliverable & {
   requestKey: string;
   researchQuestion: string;
   discipline: string;
@@ -904,6 +969,7 @@ export type AcademicProjectCreateInput = {
   timePeriod: string | null;
   subQuestions: string[];
   keywords: string[];
+  universityWordLimit?: number | null;
   minimumSources: number | null;
   minimumPeerReviewed: number | null;
   allowedSourceTypes: string[];
@@ -1005,7 +1071,7 @@ async function parseError(response: Response) {
   return await response.json().catch(() => null) as ErrorBody | null;
 }
 
-async function request<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
   if (withCsrf) headers.set("X-CSRF-TOKEN", csrfToken ?? await csrf());
@@ -1780,7 +1846,31 @@ export const api = {
     generationInit({ method: "POST", body: JSON.stringify(input) }, input.requestKey),
     true,
   ),
+  deleteAcademicProject: (projectId: string, expectedRevision: number) => request<void>(
+    `/api/academic-projects/${encodeURIComponent(projectId)}?expectedRevision=${expectedRevision}`, { method: "DELETE" }, true),
   getAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}`),
+  startAcademicRevision: (id: string, expectedRevision: number, requestKey: string, settings?: AcademicDeliverableSettings) =>
+    request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/revision`,
+      generationInit({ method: "POST", body: JSON.stringify({ expectedRevision, requestKey, ...settings }) }, requestKey), true),
+  lookupAcademicSource: (id: string, query: string, expectedRevision: number, signal?: AbortSignal, forManuscript?: boolean) =>
+    request<AcademicCatalogLookup>(`/api/academic-projects/${encodeURIComponent(id)}/sources/lookup`,
+      { method: "POST", body: JSON.stringify({ query, expectedRevision, forManuscript }), signal }, true),
+  addAcademicCatalogSource: (id: string, query: string, sourceId: string, expectedRevision: number, confirmationToken?: string, passage?: string) =>
+    request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/sources/catalog`,
+      { method: "POST", body: JSON.stringify({ query, sourceId, expectedRevision, confirmationToken, passage, forManuscript: passage !== undefined || undefined }) }, true),
+  reviewAcademicSources: (id: string, expectedRevision: number, removeSourceId?: string) =>
+    request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/sources/review`,
+      { method: "POST", body: JSON.stringify({ expectedRevision, removeSourceId }) }, true),
+  previewAcademicPdf: (id: string, file: File, expectedRevision: number, forManuscript?: boolean) => {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("expectedRevision", String(expectedRevision));
+    if (forManuscript) form.append("forManuscript", "true");
+    return requestForm<AcademicPdfPreview>(`/api/academic-projects/${encodeURIComponent(id)}/sources/pdf/preview`, form, true);
+  },
+  addAcademicPdf: (id: string, citation: AcademicPdfCitation) =>
+    request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/sources/pdf`,
+      { method: "POST", body: JSON.stringify(citation) }, true),
   getAcademicWriting: (projectId: string) =>
     request<AcademicWritingPreview>(`/api/academic-projects/${encodeURIComponent(projectId)}/writing`, { cache: "no-store" }),
   setAcademicWriting: (projectId: string, mode: AcademicWritingMode, expectedRevision: number, previewToken: string) =>

@@ -8,7 +8,7 @@ namespace Taslim.Api.AcademicWorkflow;
 /// actual passage. No statistical, causal or quality judgment is inferred.</summary>
 internal static partial class AcademicOutcomeComparison
 {
-    private sealed record Observation(AcademicEvidenceItem Evidence, string Outcome, string ComparisonKey, int Direction);
+    private sealed record Observation(AcademicEvidenceItem Evidence, string Outcome, string ComparisonKey, int Direction, string Verb, string Conditions);
 
     public static IReadOnlyList<AcademicTheme> Compare(IReadOnlyList<AcademicEvidenceItem> evidence, string language)
         => Compare(evidence, language, null);
@@ -42,6 +42,9 @@ internal static partial class AcademicOutcomeComparison
         foreach (var group in observations.GroupBy(o => o.ComparisonKey, StringComparer.OrdinalIgnoreCase))
         {
             if (group.Select(o => o.Evidence.SourceId).Distinct().Count() < 2) continue;
+            // A study reporting a change in both directions cannot be counted on one side
+            // of a cross-study comparison unless the underlying conditions are disambiguated.
+            if (group.GroupBy(o => o.Evidence.SourceId).Any(work => work.Select(o => o.Direction).Distinct().Count() > 1)) continue;
             var first = group.First();
             var aligned = group.Where(o => o.Direction == first.Direction).ToArray();
             var opposite = group.Where(o => o.Direction != first.Direction &&
@@ -58,16 +61,28 @@ internal static partial class AcademicOutcomeComparison
                 (_, true) => "The abstracts report opposing findings for “{0}” in otherwise matching outcome statements. Check samples and measurement periods in the full studies before interpreting this as a disagreement between studies.",
                 _ => "The abstracts report concordant findings for “{0}” in otherwise matching outcome statements. Their estimates have not been pooled.",
             };
+            var reported = opposite.Length == 0 ? $"“{first.Verb}”" : $"“{first.Verb}” / “{opposite[0].Verb}”";
+            var details = (language.Split('-', '_')[0].ToLowerInvariant(), first.Conditions.Length > 0) switch
+            {
+                ("ar", true) => $" الاتجاه المبلّغ عنه: {reported}. سياق المقارنة: «{first.Conditions}».",
+                ("ku" or "ckb", true) => $" ئاراستەی باسکراو: {reported}. مەرجی بەراورد: «{first.Conditions}».",
+                ("zh", true) => $" 报告的方向为 {reported}。比较条件为“{first.Conditions}”。",
+                (_, true) => $" The reported change was {reported} under the stated conditions “{first.Conditions}”.",
+                ("ar", false) => $" الاتجاه المبلّغ عنه: {reported}.",
+                ("ku" or "ckb", false) => $" ئاراستەی باسکراو: {reported}.",
+                ("zh", false) => $" 报告的方向为 {reported}。",
+                _ => $" The reported change was {reported}.",
+            };
             var theme = new AcademicTheme
             {
                 ThemeId = $"outcome-comparison-{comparisons.Count + 1}",
-                Statement = string.Format(statement, first.Outcome),
+                Statement = string.Format(statement, first.Outcome) + details,
                 SupportingEvidenceIds = aligned.Select(o => o.Evidence.EvidenceId).ToArray(),
                 ContradictingEvidenceIds = opposite.Select(o => o.Evidence.EvidenceId).ToArray(),
             };
             comparisons.Add(theme);
             offerRevision?.Invoke(theme, string.Format(CultureInfo.InvariantCulture,
-                DirectionWriting(language, opposite.Length > 0), first.Outcome));
+                DirectionWriting(language, opposite.Length > 0), first.Outcome) + details);
         }
         AddPercentageComparisons(evidence, language, comparisons, offerRevision);
         return comparisons;
@@ -151,7 +166,7 @@ internal static partial class AcademicOutcomeComparison
         // Improved/worsened are ordinal judgments. Never equate improvement with an
         // increase in a raw metric: improvement in mortality usually means a decrease.
         if (verb is "improved" or "worsened") relation = "assessment";
-        return new(evidence, outcome, relation + "|" + outcome + "|" + tail, direction);
+        return new(evidence, outcome, relation + "|" + outcome + "|" + tail, direction, verb, tail);
     }
 
     [GeneratedRegex(@"^(?:we (?:found|observed|reported) (?:that )?|the (?:authors|study) (?:found|observed|reported) (?:that )?)?(?<outcome>[\p{L}\p{N}\-]+(?: [\p{L}\p{N}\-]+){0,7}?)\s+(?<verb>increased|decreased|rose|declined|improved|worsened)\b(?<tail>.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
