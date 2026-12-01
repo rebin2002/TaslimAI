@@ -79,7 +79,11 @@ public sealed class AutopilotIntakeController(
 
         if (!verification.Valid)
         {
-            if (string.Equals(verification.FailureReason, "timestamp_out_of_tolerance", StringComparison.Ordinal))
+            // Both stale timestamps and Unix values outside DateTimeOffset's
+            // supported range are rejected as malformed/replayed event input.
+            // Keep the original #718 400 envelope and return before taking the fence.
+            if (string.Equals(verification.FailureReason, "timestamp_out_of_tolerance", StringComparison.Ordinal)
+                || string.Equals(verification.FailureReason, "timestamp_invalid", StringComparison.Ordinal))
                 return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
 
             return Unauthorized(new { error = new { code = "AUTOPILOT_EVENT_UNAUTHENTICATED", message = "The event could not be authenticated." } });

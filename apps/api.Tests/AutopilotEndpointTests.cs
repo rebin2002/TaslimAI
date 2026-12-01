@@ -74,12 +74,12 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
 
             using var response = await client.PostAsync("/api/autopilot/events", content);
             var body = await response.Content.ReadAsStringAsync();
-            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
             Assert.DoesNotContain(timestamp, body);
             Assert.DoesNotContain(signature, body);
             var json = JsonSerializer.Deserialize<JsonElement>(body);
-            Assert.Equal("AUTOPILOT_EVENT_UNAUTHENTICATED", json.GetProperty("error").GetProperty("code").GetString());
-            Assert.Equal("The event could not be authenticated.", json.GetProperty("error").GetProperty("message").GetString());
+            Assert.Equal("AUTOPILOT_EVENT_REJECTED", json.GetProperty("error").GetProperty("code").GetString());
+            Assert.Equal("The event was rejected.", json.GetProperty("error").GetProperty("message").GetString());
 
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();

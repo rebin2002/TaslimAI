@@ -122,9 +122,14 @@ public sealed class AutopilotEventIntake(
         {
             // A stale timestamp is a replay, not an authentication failure.
             var isReplay = string.Equals(verification.FailureReason, "timestamp_out_of_tolerance", StringComparison.Ordinal);
+            var isInvalidTimestamp = string.Equals(verification.FailureReason, "timestamp_invalid", StringComparison.Ordinal);
             return await RejectAsync(
                 request,
-                isReplay ? AutopilotEventStatuses.RejectedReplay : AutopilotEventStatuses.RejectedUnsigned,
+                isReplay
+                    ? AutopilotEventStatuses.RejectedReplay
+                    : isInvalidTimestamp
+                        ? AutopilotEventStatuses.RejectedInvalid
+                        : AutopilotEventStatuses.RejectedUnsigned,
                 verification.FailureReason ?? "signature_invalid",
                 cancellationToken);
         }
