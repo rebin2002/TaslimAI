@@ -165,6 +165,8 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
   briefForm, sectionFallback }: AcademicWorkflowPanelProps) {
   const [localSection, setLocalSection] = useState<AcademicWorkflowSection>("plan");
   const section = controlledSection ?? localSection;
+  const sectionGenerationRef = useRef(0);
+  useLayoutEffect(() => { sectionGenerationRef.current += 1; }, [section]);
   const copy = workflowCopy(language);
   const navigateRef = useRef(onSectionChange);
   useLayoutEffect(() => { navigateRef.current = onSectionChange; }, [onSectionChange]);
@@ -227,6 +229,7 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
   useEffect(() => {
     let active = true;
     if (!workspaceId) return () => { active = false; };
+    const initialSectionGeneration = sectionGenerationRef.current;
     const operationWorkspaceGeneration = workspaceGenerationRef.current;
     const operationIntentGeneration = intentGenerationRef.current;
     const isCurrentOperation = () => active && isCurrentAcademicProjectIntent(
@@ -248,7 +251,8 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
       const loaded = await api.getAcademicProject(target);
       if (!isCurrentOperation() || selectedIdRef.current !== target) return;
       if (loaded.project.projectId === target && loaded.project.workspaceId === workspaceId) {
-        remember(loaded, true);
+        // Resume the saved stage only when the researcher hasn't already chosen another.
+        remember(loaded, sectionGenerationRef.current === initialSectionGeneration);
       } else setError(translateRef.current("workflow.accessChanged"));
     }).catch(() => {
       if (isCurrentOperation()) {
@@ -601,6 +605,9 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
         </details> : toolbar
       ) : null}
       {error ? <p className={styles.workflowError} role="alert">{error}</p> : null}
+      {workspaceId && listing && !displayedProject && !selectedId ? (
+        <p className={view.hint} role="status">{t("workflow.loadingProjects")}</p>
+      ) : null}
       {!workspaceId ? <p className={styles.workflowNotice} role="status">{t("workflow.workspaceRequired")}</p> : null}
       {!displayedProject && !selectedId && (!listing || !workspaceId) ? section === "plan" ? <>
         {briefForm}

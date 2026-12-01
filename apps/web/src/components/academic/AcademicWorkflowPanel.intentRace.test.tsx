@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, type AcademicProjectDto, type AcademicProjectSummary } from "@/lib/api";
 import { createDefaultBrief } from "./academicBrief";
 import { createAcademicLabels, createAcademicTranslator } from "./academicStrings";
-import { AcademicWorkflowPanel } from "./AcademicWorkflowPanel";
+import { AcademicWorkflowPanel, type AcademicWorkflowPanelProps } from "./AcademicWorkflowPanel";
 
 const workspaceId = "synthetic-workspace";
 const now = "2026-11-25T00:00:00Z";
@@ -117,13 +117,14 @@ function buttonNamed(container: HTMLElement, label: string): HTMLButtonElement {
   return button;
 }
 
-async function mountPanel(canStart = true, initialProjectId?: string) {
+async function mountPanel(canStart = true, initialProjectId?: string, navigation?: Pick<AcademicWorkflowPanelProps, "section" | "onSectionChange">) {
   const translate = createAcademicTranslator("en");
   await act(async () => {
     root.render(
       <AcademicWorkflowPanel
         workspaceId={workspaceId}
         initialProjectId={initialProjectId}
+        {...navigation}
         brief={createDefaultBrief("masters")}
         chapterHeadings={[]}
         language="en"
@@ -155,6 +156,20 @@ afterEach(() => {
 });
 
 describe("Academic workflow latest-intent guard", () => {
+  it("honours a stage selected while the latest project is reopening", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([summary("project-a")]);
+    const loading = deferred<AcademicProjectDto>();
+    vi.spyOn(api, "getAcademicProject").mockReturnValue(loading.promise);
+    const onSectionChange = vi.fn();
+
+    await mountPanel(true, undefined, { section: "plan", onSectionChange });
+    await mountPanel(true, undefined, { section: "sources", onSectionChange });
+    await act(async () => loading.resolve(project("project-a")));
+
+    expect(container.textContent).toContain("Plan project-a");
+    expect(onSectionChange).not.toHaveBeenCalled();
+  });
+
   it("keeps Plan B selected and approves B when the automatic get(A) resolves late", async () => {
     const initialProjectA = deferred<AcademicProjectDto>();
     const projects = [summary("project-a"), summary("project-b")];
