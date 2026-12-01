@@ -171,10 +171,14 @@ public interface IGenerationJobService
     Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null);
     Task<GenerationJob?> FindExistingSocialReplayAsync(Guid userId, CreateGenerationJobRequest request, string? idempotencyKey, CancellationToken cancellationToken = default) =>
         Task.FromResult<GenerationJob?>(null);
+    Task<GenerationJob?> FindExistingSocialRetryReplayAsync(Guid userId, Guid jobId, string? idempotencyKey, CancellationToken cancellationToken = default) =>
+        Task.FromResult<GenerationJob?>(null);
     Task<GenerationJob> CreatePendingMovieProductionAsync(Guid userId, CreateGenerationJobRequest request, string idempotencyKey, CancellationToken cancellationToken = default, string? requestId = null);
     Task<GenerationJob?> PublishPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<bool> AbortPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null);
+    Task<GenerationJob?> RetrySocialAsync(Guid userId, Guid jobId, decimal? estimatedProviderCostUsd, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) =>
+        throw new NotSupportedException("Social retry admission requires a current cost preflight.");
     Task<GenerationJob?> GetAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     /// <summary>
     /// <see cref="GetAsync"/> plus the live downloadability of exactly the renditions this job's
@@ -419,6 +423,33 @@ public sealed class GenerationJobService(
             : null;
     }
 
+    public async Task<GenerationJob?> FindExistingSocialRetryReplayAsync(
+        Guid userId,
+        Guid jobId,
+        string? idempotencyKey,
+        CancellationToken cancellationToken = default)
+    {
+        var source = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
+        if (source is null
+            || !await access.IsMemberAsync(userId, source.WorkspaceId, cancellationToken)
+            || IsPrivateExecutionRecord(source, userId)) return null;
+        if (!string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)) return null;
+        if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
+            throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
+        if (GenerationStudioAvailability.ForJobType(source.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
+        var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
+        if (normalizedKey is null)
+            throw new GenerationJobValidationException("RETRY_IDEMPOTENCY_REQUIRED", "A retry idempotency key is required.");
+
+        var existingJob = await db.GenerationJobs.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
+        if (existingJob is null) return null;
+        if (!IsSocialRetryReplay(existingJob, source))
+            throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
+        return existingJob;
+    }
+
     public async Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null)
     {
         if (!GenerationJobTypes.Supported.Contains(request.JobType.Trim()))
@@ -561,10 +592,24 @@ public sealed class GenerationJobService(
         }
     }
 
-    public async Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null)
+    public Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) =>
+        RetryCoreAsync(userId, jobId, cancellationToken, idempotencyKey, requestId, currentSocialEstimateUsd: null, socialPreflightCompleted: false);
+
+    public Task<GenerationJob?> RetrySocialAsync(Guid userId, Guid jobId, decimal? estimatedProviderCostUsd, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) =>
+        RetryCoreAsync(userId, jobId, cancellationToken, idempotencyKey, requestId, estimatedProviderCostUsd, socialPreflightCompleted: true);
+
+    private async Task<GenerationJob?> RetryCoreAsync(
+        Guid userId,
+        Guid jobId,
+        CancellationToken cancellationToken,
+        string? idempotencyKey,
+        string? requestId,
+        decimal? currentSocialEstimateUsd,
+        bool socialPreflightCompleted)
     {
         var source = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
         if (source is null || !await access.IsMemberAsync(userId, source.WorkspaceId, cancellationToken) || IsPrivateExecutionRecord(source, userId)) return null;
+        var isSocialRetry = string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         var retryProjectId = source.ProjectId;
         if (MovieJobAccess.IsMovie(source.JobType))
         {
@@ -596,6 +641,13 @@ public sealed class GenerationJobService(
         // still cannot resume provider spend while the studio is disabled.
         if (string.Equals(source.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase) && !documentOptions.Value.Enabled)
             throw new GenerationJobValidationException(DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
+        if (isSocialRetry && !socialPreflightCompleted)
+            throw new GenerationJobValidationException("SOCIAL_RETRY_PREFLIGHT_REQUIRED", "Social retry work requires current cost preflight.");
+        if (!isSocialRetry && socialPreflightCompleted)
+            throw new GenerationJobValidationException("RETRY_SOURCE_TYPE_MISMATCH", "This retry is not a Social generation job.");
+        if (isSocialRetry && socialPreflightCompleted
+            && await FindExistingSocialRetryReplayAsync(userId, jobId, idempotencyKey, cancellationToken) is { } socialReplay)
+            return socialReplay;
 
         var retryInputJson = source.InputJson;
         MovieDialogueTake? pendingDialogueTake = null;
@@ -673,8 +725,8 @@ public sealed class GenerationJobService(
                 JobType = source.JobType,
                 Title = source.Title,
                 InputJson = retryInputJson,
-                EstimatedProviderCostUsd = source.EstimatedProviderCostUsd,
-                InternalCostEstimate = ParseCostEstimate(source.CostEstimateJson),
+                EstimatedProviderCostUsd = isSocialRetry ? currentSocialEstimateUsd : source.EstimatedProviderCostUsd,
+                InternalCostEstimate = isSocialRetry ? null : ParseCostEstimate(source.CostEstimateJson),
                 InternalMovieClipPublicationTarget = pendingClipPublication,
             }, cancellationToken, idempotencyKey, requestId, jobId);
         }
@@ -808,6 +860,14 @@ public sealed class GenerationJobService(
             || (existingJob.Title is null && string.Equals(normalizedTitle, derivedTitle, StringComparison.Ordinal))
             || (normalizedTitle is null && string.Equals(existingJob.Title, derivedTitle, StringComparison.Ordinal));
     }
+
+    private static bool IsSocialRetryReplay(GenerationJob existingJob, GenerationJob sourceJob) =>
+        existingJob.RetryOfJobId == sourceJob.Id
+        && existingJob.WorkspaceId == sourceJob.WorkspaceId
+        && existingJob.ProjectId == sourceJob.ProjectId
+        && string.Equals(existingJob.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(existingJob.Title, string.IsNullOrWhiteSpace(sourceJob.Title) ? null : sourceJob.Title.Trim(), StringComparison.Ordinal)
+        && string.Equals(existingJob.InputJson, sourceJob.InputJson, StringComparison.Ordinal);
 
     private static GenerationCostEstimate? ParseCostEstimate(string? json)
     {

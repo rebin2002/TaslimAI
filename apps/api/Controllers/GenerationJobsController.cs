@@ -125,7 +125,8 @@ public sealed class GenerationJobsController(
     [EnableRateLimiting(RateLimiting.Generation)]
     public async Task<IActionResult> Retry(Guid id, CancellationToken cancellationToken)
     {
-        var source = await jobs.GetAsync(GetUserId(), id, cancellationToken);
+        var userId = GetUserId();
+        var source = await jobs.GetAsync(userId, id, cancellationToken);
         if (source is not null && !imageOptions.Value.Enabled && string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.ImageStudioUnavailable, "Image generation is not available right now.");
         // A retry resumes provider work, so it is gated by the same kill switch as
@@ -139,7 +140,34 @@ public sealed class GenerationJobsController(
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
         try
         {
-            var job = await jobs.RetryAsync(GetUserId(), id, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
+            if (source is not null && string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+            {
+                var replay = await jobs.FindExistingSocialRetryReplayAsync(userId, id, idempotencyKey, cancellationToken);
+                if (replay is not null)
+                    return Accepted(GenerationJobContractMapper.ToDto(replay));
+
+                var preflight = await costControl.CheckPreflightAsync(
+                    source.WorkspaceId,
+                    UsageFeature.Social,
+                    SocialGenerationCostEstimator.Estimate(socialOptions.Value),
+                    cancellationToken);
+                if (!preflight.Allowed)
+                    return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+
+                var socialJob = await jobs.RetrySocialAsync(
+                    userId,
+                    id,
+                    preflight.EstimatedProviderCostUsd,
+                    cancellationToken,
+                    idempotencyKey,
+                    HttpContext.TraceIdentifier);
+                return socialJob is null
+                    ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
+                    : Accepted(GenerationJobContractMapper.ToDto(socialJob));
+            }
+
+            var job = await jobs.RetryAsync(userId, id, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return job is null
                 ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
                 : Accepted(GenerationJobContractMapper.ToDto(job));

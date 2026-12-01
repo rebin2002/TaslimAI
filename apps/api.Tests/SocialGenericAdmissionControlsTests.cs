@@ -122,6 +122,117 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
     }
 
     [Fact]
+    public async Task Generic_social_retry_rejection_uses_current_estimate_and_never_reserves_again()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "social-retry-preflight-denied");
+        var input = Input(auth.PersonalWorkspace.Id);
+        using var createdResponse = await SendGeneric(client, input, "social-retry-preflight-source");
+        Assert.Equal(HttpStatusCode.Created, createdResponse.StatusCode);
+        var source = await createdResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(source);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var sourceJob = await db.GenerationJobs.SingleAsync(item => item.Id == source!.Id);
+            sourceJob.Status = GenerationJobStatus.Failed;
+            sourceJob.EstimatedProviderCostUsd = 0.123m;
+            sourceJob.EstimatedProviderCostKnown = true;
+            await db.SaveChangesAsync();
+        }
+
+        var fake = CostControl;
+        var before = fake.Calls.Count;
+        fake.RejectPreflight = true;
+        HttpResponseMessage retryResponse;
+        try
+        {
+            retryResponse = await SendRetry(client, source!.Id, "social-retry-preflight-rejected");
+        }
+        finally
+        {
+            fake.RejectPreflight = false;
+        }
+        using (retryResponse)
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, retryResponse.StatusCode);
+            var body = await retryResponse.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("SYNTHETIC_SOCIAL_COST_REJECTED", body.GetProperty("error").GetProperty("code").GetString());
+        }
+
+        var call = Assert.Single(fake.Calls.Skip(before));
+        Assert.Equal(auth.PersonalWorkspace.Id, call.WorkspaceId);
+        Assert.Equal(UsageFeature.Social, call.Feature);
+        Assert.Equal(0.004m, call.EstimatedProviderCostUsd);
+        using var afterScope = factory.Services.CreateScope();
+        var afterDb = afterScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(1, await afterDb.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+        Assert.Equal(1, await afterDb.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+    }
+
+    [Fact]
+    public async Task Generic_social_retry_uses_current_estimate_and_same_key_replay_skips_preflight_and_second_reservation()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "social-retry-replay");
+        var input = Input(auth.PersonalWorkspace.Id);
+        using var createdResponse = await SendGeneric(client, input, "social-retry-replay-source");
+        Assert.Equal(HttpStatusCode.Created, createdResponse.StatusCode);
+        var source = await createdResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(source);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var sourceJob = await db.GenerationJobs.SingleAsync(item => item.Id == source!.Id);
+            sourceJob.Status = GenerationJobStatus.Failed;
+            sourceJob.EstimatedProviderCostUsd = 0.123m;
+            sourceJob.EstimatedProviderCostKnown = true;
+            sourceJob.CostEstimateJson = JsonSerializer.Serialize(new GenerationCostEstimate(true, 0.123m, UsageCurrencies.Usd, null, null, null, []));
+            await db.SaveChangesAsync();
+        }
+
+        const string retryKey = "social-retry-replay-key";
+        var fake = CostControl;
+        var beforeNewRetry = fake.Calls.Count;
+        using var firstRetryResponse = await SendRetry(client, source!.Id, retryKey);
+        Assert.Equal(HttpStatusCode.Accepted, firstRetryResponse.StatusCode);
+        var firstRetry = await firstRetryResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(firstRetry);
+        var preflight = Assert.Single(fake.Calls.Skip(beforeNewRetry));
+        Assert.Equal(UsageFeature.Social, preflight.Feature);
+        Assert.Equal(0.004m, preflight.EstimatedProviderCostUsd);
+
+        var beforeReplay = fake.Calls.Count;
+        fake.RejectPreflight = true;
+        try
+        {
+            using var replayResponse = await SendRetry(client, source.Id, retryKey);
+            Assert.Equal(HttpStatusCode.Accepted, replayResponse.StatusCode);
+            var replay = await replayResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+            Assert.Equal(firstRetry!.Id, replay!.Id);
+        }
+        finally
+        {
+            fake.RejectPreflight = false;
+        }
+        Assert.Equal(beforeReplay, fake.Calls.Count);
+
+        using var afterScope = factory.Services.CreateScope();
+        var afterDb = afterScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var retryJob = await afterDb.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == firstRetry!.Id);
+        Assert.Equal(source.Id, retryJob.RetryOfJobId);
+        Assert.Equal(0.004m, retryJob.EstimatedProviderCostUsd);
+        Assert.Null(retryJob.CostEstimateJson);
+        Assert.Equal(2, await afterDb.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+        var usage = await afterDb.UsageTransactions.AsNoTracking().Where(item => item.WorkspaceId == auth.PersonalWorkspace.Id).ToListAsync();
+        Assert.Equal(2, usage.Count);
+        Assert.All(usage, item => Assert.Equal(UsageFeature.Social, item.Feature));
+        Assert.Contains(usage, item => item.GenerationJobId == firstRetry.Id && item.EstimatedProviderCostUsd == 0.004m);
+    }
+
+    [Fact]
     public async Task Generic_and_dedicated_routes_replay_one_key_without_a_second_reservation_and_reject_changed_intent()
     {
         using var client = factory.CreateClient();
@@ -311,6 +422,60 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
         Assert.Equal(1, await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.Feature == UsageFeature.Generation));
     }
 
+    [Fact]
+    public async Task Generic_social_retry_joins_dedicated_and_generic_expensive_ai_quota_while_replay_is_not_new_work()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "social-retry-cross-route-quota");
+        var sourceInput = Input(auth.PersonalWorkspace.Id, prompt: "Quota source that will be retried.");
+        using var sourceResponse = await SendGeneric(client, sourceInput, "social-retry-quota-source");
+        Assert.Equal(HttpStatusCode.Created, sourceResponse.StatusCode);
+        var source = await sourceResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(source);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var sourceJob = await db.GenerationJobs.SingleAsync(item => item.Id == source!.Id);
+            sourceJob.Status = GenerationJobStatus.Failed;
+            await db.SaveChangesAsync();
+        }
+
+        for (var index = 1; index < 9; index++)
+        {
+            var input = Input(auth.PersonalWorkspace.Id, prompt: $"Quota fixture retry route request {index:D2}.");
+            using var response = index % 2 == 1
+                ? await SendDedicated(client, ToRequest(input), $"social-retry-quota-{index:D2}")
+                : await SendGeneric(client, input, $"social-retry-quota-{index:D2}");
+            Assert.Equal(index % 2 == 1 ? HttpStatusCode.Accepted : HttpStatusCode.Created, response.StatusCode);
+        }
+
+        using var ordinaryResponse = await SendOrdinaryGeneric(client, auth.PersonalWorkspace.Id);
+        Assert.Equal(HttpStatusCode.Created, ordinaryResponse.StatusCode);
+
+        const string retryKey = "social-retry-quota-final";
+        using var retryResponse = await SendRetry(client, source!.Id, retryKey);
+        Assert.Equal(HttpStatusCode.Accepted, retryResponse.StatusCode);
+        var retry = await retryResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(retry);
+
+        using var replayResponse = await SendRetry(client, source.Id, retryKey);
+        Assert.Equal(HttpStatusCode.Accepted, replayResponse.StatusCode);
+        var replay = await replayResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.Equal(retry!.Id, replay!.Id);
+
+        using var overQuota = await SendDedicated(client, ToRequest(Input(auth.PersonalWorkspace.Id, prompt: "The eleventh new Social request.")), "social-retry-quota-over-limit");
+        Assert.Equal(HttpStatusCode.TooManyRequests, overQuota.StatusCode);
+        var limitBody = await overQuota.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("RATE_LIMITED", limitBody.GetProperty("error").GetProperty("code").GetString());
+
+        using var afterScope = factory.Services.CreateScope();
+        var afterDb = afterScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(10, await afterDb.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.JobType == GenerationJobTypes.SocialGenerate));
+        Assert.Equal(1, await afterDb.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.JobType == GenerationJobTypes.SystemTest));
+        Assert.Equal(10, await afterDb.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.Feature == UsageFeature.Social));
+        Assert.Equal(1, await afterDb.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.Feature == UsageFeature.Generation));
+    }
+
     private CountingSocialUsageCostControl CostControl => factory.Services.GetRequiredService<CountingSocialUsageCostControl>();
 
     private async Task AssertNoAdmission(Guid workspaceId)
@@ -399,6 +564,15 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
         request.Headers.Add("Idempotency-Key", key);
         request.Content = CreateJsonContent(input, utf16);
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<HttpResponseMessage> SendRetry(HttpClient client, Guid jobId, string key)
+    {
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/generation/jobs/{jobId}/retry");
+        request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
+        request.Headers.Add("Idempotency-Key", key);
         return await client.SendAsync(request);
     }
 

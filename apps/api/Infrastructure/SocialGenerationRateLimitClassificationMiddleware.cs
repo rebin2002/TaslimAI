@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
@@ -6,18 +7,21 @@ using Microsoft.AspNetCore.Mvc.Formatters;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Generation;
 
 namespace Taslim.Api.Infrastructure;
 
 /// <summary>
-/// The generic generation endpoint accepts multiple job types, but Social must use the
-/// same expensive-AI rate-limit policy as the dedicated Social endpoint. Routing and
-/// authentication have completed by this point. Request inspection is bounded to the
-/// default Kestrel request-body ceiling and uses MVC's actual JSON input formatter so
-/// policy selection agrees with the later model binding, including supported charsets.
+/// The generic generation endpoint accepts multiple job types, but new Social creation
+/// and retry work must use the same expensive-AI policy as the dedicated Social endpoint.
+/// Matching authorized retry replays remain on the ordinary request policy and do not
+/// consume new-work quota. Routing and authentication have completed by this point.
+/// Request inspection is bounded and uses MVC's JSON formatter so classification agrees
+/// with later model binding, including supported charsets.
 /// </summary>
 public sealed class SocialGenerationRateLimitClassificationMiddleware(
     RequestDelegate next,
@@ -47,6 +51,30 @@ public sealed class SocialGenerationRateLimitClassificationMiddleware(
             // ExpensiveAi policy used by SocialGenerationController. This avoids
             // charging a request to both buckets.
             context.SetEndpoint(WithRateLimitPolicy(endpoint, RateLimiting.ExpensiveAi));
+        }
+        else if (context.User.Identity?.IsAuthenticated == true
+            && HttpMethods.IsPost(context.Request.Method)
+            && endpoint?.Metadata.GetMetadata<ControllerActionDescriptor>() is
+                { ControllerName: "GenerationJobs", ActionName: "Retry" }
+            && Guid.TryParse(context.Request.RouteValues["id"]?.ToString(), out var jobId)
+            && Guid.TryParse(context.User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
+        {
+            var jobs = context.RequestServices.GetRequiredService<IGenerationJobService>();
+            var source = await jobs.GetAsync(userId, jobId, context.RequestAborted);
+            if (source is not null && string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+            {
+                var idempotencyKey = context.Request.Headers["Idempotency-Key"].FirstOrDefault();
+                try
+                {
+                    var replay = await jobs.FindExistingSocialRetryReplayAsync(userId, jobId, idempotencyKey, context.RequestAborted);
+                    context.SetEndpoint(WithRateLimitPolicy(endpoint, replay is null ? RateLimiting.ExpensiveAi : RateLimiting.Generation));
+                }
+                catch (GenerationJobValidationException)
+                {
+                    // Invalid or ineligible retries remain governed by the endpoint's
+                    // original policy; the controller returns the canonical response.
+                }
+            }
         }
 
         await next(context);
