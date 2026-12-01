@@ -2,6 +2,11 @@ import { test, expect } from "./fixtures";
 import { apiJson } from "./fixtures";
 import { seedMovieOperationalRecords } from "./movie-v2-operational-fixtures";
 import type { MovieProductionVersion, MovieProject } from "../src/lib/api";
+import { languagePackIds, legacyLocaleForLanguagePack, translateLanguagePack } from "../src/lib/languagePackRegistry";
+import type { LanguagePackId } from "../src/lib/languagePackTypes";
+
+const quoteLocales: LanguagePackId[] = ["ar", "ku", "zh-CN", "en"];
+const localeTags: Record<LanguagePackId, string> = { en: "en", ar: "ar", ku: "ckb", "zh-CN": "zh-CN" };
 
 function deferred() {
   let resolve: (() => void) | undefined;
@@ -46,11 +51,15 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
     if (route.request().method() !== "GET") return route.continue();
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(project) });
   });
-  const preflightStarted = deferred();
-  const allowPreflightResponse = deferred();
+  let preflightStarted = deferred();
+  let allowPreflightResponse = deferred();
+  let preflightCallCount = 0;
   await page.route(`**/api/movie-studio/shots/${fixture.shotId}/production/preflight**`, async (route) => {
-    preflightStarted.resolve();
-    await allowPreflightResponse.promise;
+    const started = preflightStarted;
+    const allowResponse = allowPreflightResponse;
+    preflightCallCount += 1;
+    started.resolve();
+    await allowResponse.promise;
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -74,26 +83,46 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
   const upgradeTier = tierGroup.getByRole("button", { name: /Upgrade/ });
   await upgradeTier.click();
   await expect(upgradeTier).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "Create master pass" }).click();
-
-  await preflightStarted.promise;
-  try {
+  expect(languagePackIds).toEqual(["en", "ar", "ku", "zh-CN"]);
+  for (const packId of quoteLocales) {
+    preflightStarted = deferred();
+    allowPreflightResponse = deferred();
+    const previousPreflightCalls = preflightCallCount;
+    await page.locator(".language-select select").first().selectOption(packId);
+    await expect(page.locator("html")).toHaveAttribute("lang", localeTags[packId]);
+    const createButton = page.getByRole("button", { name: "Create master pass" });
+    await createButton.click();
+    await preflightStarted.promise;
+    const checkingQuote = translateLanguagePack(packId, "movieBody.production.checkingQuote");
+    const pendingButton = page.getByRole("button", { name: checkingQuote });
+    await expect(pendingButton).toBeVisible();
+    await expect(pendingButton).toBeDisabled();
     await expect(upgradeTier).toBeDisabled();
     await expect(tierGroup.getByRole("button", { name: /Master/ })).toBeDisabled();
+    await pendingButton.evaluate((button: HTMLButtonElement) => button.click());
+    expect(preflightCallCount).toBe(previousPreflightCalls + 1);
     expect(queuedInput).toBeNull();
-  } finally {
+
     allowPreflightResponse.resolve();
+    const confirmationTitle = translateLanguagePack(packId, "movieBody.production.confirmPass");
+    const confirmation = page.getByRole("dialog", { name: confirmationTitle });
+    await expect(confirmation).toBeVisible();
+    await expect(confirmation).toContainText(translateLanguagePack(packId, "movieBody.production.renderQuoteDetail", { resolution: "1080p", quality: "Cinematic" }));
+    await expect(confirmation.getByText(translateLanguagePack(packId, "movieBody.production.maximumEstimatedPrice"), { exact: true })).toBeVisible();
+    const browserFormattedAmount = await page.evaluate(({ locale, amount, currency }) => new Intl.NumberFormat(locale, { style: "currency", currency, maximumFractionDigits: 8 }).format(amount), { locale: legacyLocaleForLanguagePack(packId), amount: 0.15, currency: "USD" });
+    await expect(confirmation.locator(".movie-production-confirmation-preview strong").first()).toHaveText(browserFormattedAmount);
+    await expect(page.getByRole("button", { name: "Create master pass" })).toBeDisabled();
+
+    const confirmLabel = translateLanguagePack(packId, "movieBody.production.confirmAndQueue");
+    await expect(confirmation.getByRole("button", { name: confirmLabel })).toBeEnabled();
+    if (packId === "en") {
+      await confirmation.getByRole("button", { name: confirmLabel }).click();
+    } else {
+      await confirmation.getByRole("button", { name: translateLanguagePack(packId, "movieBody.production.notNow") }).click();
+      expect(queuedInput).toBeNull();
+    }
   }
 
-  const confirmation = page.getByRole("dialog", { name: "Confirm this production pass" });
-  await expect(confirmation).toBeVisible();
-  await expect(confirmation).toContainText("Quoted profile: 1080p · Cinematic");
-  expect(queuedInput).toBeNull();
-  await expect(tierGroup.getByRole("button", { name: /Master/ })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Create master pass" })).toBeDisabled();
-  await expect(confirmation.getByRole("button", { name: "Confirm and queue" })).toBeEnabled();
-
-  await confirmation.getByRole("button", { name: "Confirm and queue" }).click();
   await expect.poll(() => queuedInput).not.toBeNull();
   expect(queuedInput).toMatchObject({
     targetResolution: "1080p",
