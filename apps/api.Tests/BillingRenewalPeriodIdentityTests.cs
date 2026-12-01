@@ -82,7 +82,7 @@ public sealed class BillingRenewalPeriodIdentityTests : IAsyncLifetime
             await create.ExecuteNonQueryAsync();
         }
         options = new DbContextOptionsBuilder<TaslimDbContext>()
-            .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+            .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString)
             .Options;
         await using var db = new TaslimDbContext(options);
         await db.Database.EnsureCreatedAsync();
@@ -263,7 +263,7 @@ public sealed class BillingRenewalPeriodIdentityTests : IAsyncLifetime
     private async Task<(int RemovedCount, int RemainingCount, string Instances)> DropRenewalUniqueIndexAsync()
     {
         var found = new List<string>();
-        await using var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString);
+        await using var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString);
         await connection.OpenAsync();
         await using (var find = connection.CreateCommand())
         {

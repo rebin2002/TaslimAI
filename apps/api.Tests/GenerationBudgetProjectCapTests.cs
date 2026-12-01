@@ -451,7 +451,7 @@ public sealed class GenerationBudgetProjectCapTests
             await create.ExecuteNonQueryAsync();
         try
         {
-            var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
             await using var first = new TaslimDbContext(options);
             await using var second = new TaslimDbContext(options);

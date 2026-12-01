@@ -620,7 +620,7 @@ public sealed class FreeTierUsageAdmissionContractTests
             await create.ExecuteNonQueryAsync();
         }
 
-        var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+        var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(builder.ConnectionString).Options;
         await using var db = new TaslimDbContext(options);
         await db.Database.EnsureCreatedAsync();
