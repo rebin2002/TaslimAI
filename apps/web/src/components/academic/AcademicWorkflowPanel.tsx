@@ -618,8 +618,8 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
       </> : sectionFallback : null}
       {!displayedProject && selectedId ? <p role="status" className={view.hint}>{copy.waiting}</p> : null}
       {displayedProject ? (
-        <div className={view.content} key={displayedProject.project.projectId}>
-          <header className={view.heading}>
+        <div className={view.project} key={displayedProject.project.projectId}>
+          <header className={view.projectHeading}>
             <h3>{plan?.workingTitle || displayedProject.project.researchQuestion}</h3>
             <p>{labels.discipline(displayedProject.project.discipline)} · {t(displayedProject.project.level === "Doctoral" ? "level.doctoral" : "level.masters")}
               {plan?.deliverable ? ` · ${deliverableLabel(plan.deliverable, t)}` : ""}</p>
@@ -714,7 +714,7 @@ function PlanArtifact({ plan, language, t, labels }: { plan: AcademicResearchPla
   const keywords = formatPlanKeywords(plan);
   return (
     <div className={styles.workflowArtifact}>
-      <h5 className={styles.workflowSubheading}>{t("workflow.planArtifact")}</h5>
+      <h4 className={styles.workflowSubheading}>{t("workflow.planArtifact")}</h4>
       <p><strong>{t("workflow.question")}</strong> {plan.researchQuestion}</p>
       <p><strong>{t("workflow.methodAndStyle")}</strong> {methodologies || labels.methodology("narrative_review")} · {citationStyle}</p>
       <details className={view.disclosure}><summary>{copy.planDetails}</summary><div className={view.inner}>
@@ -752,5 +752,5 @@ function PlanArtifact({ plan, language, t, labels }: { plan: AcademicResearchPla
 }
 
 function PlanList({ title, items }: { title: string; items: string[] }) {
-  return <div className={styles.workflowListBlock}><h6>{title}</h6><ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>;
+  return <div className={styles.workflowListBlock}><h5>{title}</h5><ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>;
 }

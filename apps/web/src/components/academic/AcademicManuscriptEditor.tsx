@@ -202,7 +202,7 @@ function ManuscriptWorkspace({projectId, language, view = "chapters", onDirtyCha
   </div>;
   return <section className={styles.workspace} aria-label={c.manuscript}>
     <header className={styles.progressHeader}>
-      <div className={styles.progressTop}><div className={styles.progressLabel}><BookOpen size={18} aria-hidden />{c.progress}</div>
+      <div className={styles.progressTop}><h3 className={styles.progressLabel}><BookOpen size={18} aria-hidden />{c.progress}</h3>
         <button type="button" className={styles.link} disabled={busy} aria-expanded={targetInput !== null}
           onClick={() => setTargetInput(targetInput === null ? String(doc.targetWords) : null)}><Pencil size={13} aria-hidden />{c.editTarget}</button></div>
       {targetInput !== null && <form className={styles.targetForm} onSubmit={e => { e.preventDefault(); saveTarget(); }}>

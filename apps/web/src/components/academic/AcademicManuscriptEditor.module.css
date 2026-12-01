@@ -10,19 +10,22 @@
 .workspace button, .load button { font: inherit; cursor: pointer; }
 .workspace button:disabled { cursor: default; opacity: .58; }
 .workspace :focus-visible { outline: 3px solid #28898d; outline-offset: 3px; }
-.progressHeader { padding: 18px 20px; border-radius: 13px; border: 1px solid #cbe1e1; background: linear-gradient(105deg,#eef7f5,#f8fbfb); }
+.progressHeader { padding: 1rem 1.125rem; border-radius: 12px; border: 1px solid #cbe1e1; background: linear-gradient(105deg,#eef7f5,#f8fbfb); }
 .progressTop,.progressLabel,.wordSummary,.targetForm,.saveBar,.tools,.tool,.link,.primary,.secondary,.exportActions,.feedback,.chapters h3 { display: flex; align-items: center; }
 .progressTop,.saveBar,.chapterHeading { justify-content: space-between; gap: 12px; }
-.progressLabel { gap: 8px; color: var(--writing-teal); font-size: .83rem; font-weight: 700; }
-.wordSummary { flex-wrap: wrap; gap: 8px; margin: 6px 0 11px; font-size: .82rem; color: var(--writing-muted); }
-.wordSummary strong { color: var(--writing-ink); font-size: 1.85rem; font-weight: 680; letter-spacing: -.035em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.progressTop { flex-wrap: wrap; gap: .25rem .75rem; }
+.progressLabel { gap: .5rem; margin: 0; color: var(--writing-teal); font-size: var(--academic-item-size); font-weight: 650; line-height: 1.4; }
+.progressLabel svg, .progressTop button svg { flex-shrink: 0; }
+.wordSummary { flex-wrap: wrap; align-items: baseline; gap: .375rem; margin-block: .25rem .75rem; font-size: var(--academic-control-size); line-height: 1.5; color: var(--academic-muted); font-variant-numeric: tabular-nums; }
+.wordSummary strong { color: var(--academic-ink); font-size: 1.375rem; font-weight: 650; line-height: 1.25; }
 .track { height: 5px; background: #d8e7e7; border-radius: 5px; overflow: hidden; }
 .track span { height: 100%; display: block; border-radius: inherit; background: #2b8581; }
 .workspace .link,.workspace .tool { border: 0; background: transparent; min-height: 30px; color: var(--writing-teal); font-size: .8rem; font-weight: 660; line-height: 1.35; gap: 7px; padding: 3px; }
 .workspace .link:hover,.workspace .tool:hover { text-decoration: underline; }
-.targetForm { flex-wrap: wrap; margin-block: 8px 14px; gap: 8px; font-size: .85rem; }
+.targetForm { flex-wrap: wrap; margin-block: .5rem .875rem; gap: .5rem; color: var(--academic-ink); font-size: var(--academic-control-size); line-height: 1.5; }
+.targetForm label { font-weight: 600; }
 .workspace input,.workspace select,.workspace textarea:not(.paper) { display: block; min-width: 0; width: 100%; padding: 9px 11px; border: 1px solid #b9cad2; border-radius: 7px; background: #fff; color: var(--writing-ink); font: inherit; }
-.workspace .targetForm input { width: 7em; }
+.workspace .targetForm input { width: 7em; font-size: var(--academic-body-size); }
 .workspace .primary,.workspace .secondary,.load .secondary { width: auto; justify-content: center; gap: 7px; padding: 8px 13px; min-height: 37px; font-family: inherit; font-size: .82rem; font-weight: 670; line-height: 1.35; border: 1px solid #b8ccd2; border-radius: 8px; background: #fff; color: #224656; }
 .workspace .primary { background: #154b53; color: #fff; border-color: #154b53; }
 .workspace .primary:hover:enabled { background: #0e393f; }
@@ -40,7 +43,7 @@
 .chapter { min-width: 0; border: 1px solid var(--writing-border); border-radius: 12px; background: #fff; overflow: hidden; }
 .chapterHeading { display: flex; flex-wrap: wrap; align-items: flex-end; padding: 17px 20px; border-bottom: 1px solid #e1eaed; }
 .chapterHeading span { color: var(--writing-teal); font-size: .75rem; font-weight: 680; }
-.chapterHeading h3,.exportPanel h3 { margin: 4px 0 0; font-size: clamp(1.18rem,2.2vw,1.62rem); letter-spacing: -.025em; line-height: 1.24; color: var(--writing-ink); }
+.chapterHeading h3 { margin: 4px 0 0; font-size: clamp(1.18rem,2.2vw,1.62rem); letter-spacing: -.025em; line-height: 1.24; color: var(--writing-ink); }
 .chapterHeading small { font-size: .72rem; color: var(--writing-muted); font-variant-numeric: tabular-nums; }
 .workspace .paper { width: 100%; min-height: 350px; resize: vertical; padding: 19px 20px; display: block; border: 0; border-radius: 0; background: #fff; color: #253f4e; font-size: 1.04rem; line-height: 1.8; font-family: Georgia, "Times New Roman", serif; }
 .workspace .paper:focus-visible { outline-offset: -2px; }
@@ -50,8 +53,8 @@
 .tools :is(.citations,.composer):has([aria-expanded="true"]) { width: 100%; }
 .composerForm,.citationPicker { display: grid; gap: 10px; margin: 8px 0; padding: 14px; border: 1px solid var(--writing-border); background: #f6f9fa; border-radius: 8px; }
 .citationPicker .secondary { justify-self: start; }
-.composerForm label,.citationPicker label,.inputLabel { display: grid; gap: 7px; font-size: .85rem; color: var(--writing-ink); font-weight: 630; }
-.composerForm :is(input,textarea),.inputLabel textarea { font-weight: 400; }
+.composerForm label,.citationPicker label { display: grid; gap: 7px; font-size: .85rem; color: var(--writing-ink); font-weight: 630; }
+.composerForm :is(input,textarea) { font-weight: 400; }
 .composerForm details,.conflict details { font-size: .83rem; }
 .composerForm summary,.conflict summary { cursor: pointer; color: var(--writing-teal); }
 .composerForm details label { margin-block-start: 9px; }
@@ -65,12 +68,18 @@
 .conflict { margin-inline: 14px; }
 .conflict strong,.conflict details { margin-block-end: 8px; display: block; }
 .conflict button { display: inline-flex !important; margin-inline-end: 8px; }
-.exportPanel { margin-top: 20px; }
-.exportPanel > p,.citationPicker p { color: var(--writing-muted); font-size: .9rem; line-height: 1.55; margin: 6px 0; }
-.metrics { display: flex; flex-wrap: wrap; gap: 12px 30px; margin: 18px 0; padding-block: 15px; border-block: 1px solid var(--writing-border); }
-.metrics dt { font-size: .8rem; color: var(--writing-muted); }
-.metrics dd { margin: 5px 0 0; font-size: 1.1rem; font-weight: 650; }
-.exportActions { flex-wrap: wrap; gap: 8px; margin-block: 15px 5px; }
+.exportPanel { margin-block-start: 1.5rem; }
+.exportPanel h3 { margin: 0; color: var(--academic-ink); font-size: var(--academic-section-size); line-height: 1.4; font-weight: 650; }
+.exportPanel > h3 + p { margin: .375rem 0 0; color: var(--academic-muted); font-size: var(--academic-body-size); line-height: 1.55; }
+.citationPicker p { color: var(--writing-muted); font-size: .9rem; line-height: 1.55; margin: 6px 0; }
+.metrics { display: flex; flex-wrap: wrap; gap: .75rem 2rem; margin-block: 1rem; padding-block: .75rem; border-block: 1px solid var(--academic-line); }
+.metrics dt { color: var(--academic-muted); font-size: var(--academic-meta-size); line-height: 1.5; }
+.metrics dd { margin: .125rem 0 0; color: var(--academic-ink); font-size: var(--academic-item-size); font-weight: 650; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.inputLabel { display: grid; gap: .375rem; margin-block-start: 1rem; color: var(--academic-ink); font-size: var(--academic-control-size); font-weight: 600; line-height: 1.5; }
+.workspace .inputLabel textarea { font-size: var(--academic-body-size); font-weight: 400; line-height: 1.55; }
+.exportActions { flex-wrap: wrap; gap: .5rem; margin-block-start: 1rem; }
+.exportPanel > .feedback { margin: .375rem 0 0; color: var(--academic-muted); font-size: var(--academic-control-size); line-height: 1.5; }
+.workspace .progressHeader button, .workspace .exportActions button { min-height: 2.25rem; font-size: var(--academic-control-size); font-weight: 600; }
 .load { display: flex; gap: 12px; align-items: center; padding: 20px 0; }
 @media (max-width: 1000px) {
   .writingLayout { grid-template-columns: 1fr; }
