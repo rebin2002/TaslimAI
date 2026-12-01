@@ -49,7 +49,11 @@ public sealed partial class AcademicReviewedReportStagesTests
         Assert.True((await Run(new AcademicVerifyStageHandler(), snapshot)).Output!.Verification!.Passed);
         var blocks = snapshot.Chapters.SelectMany(chapter => chapter.Blocks).ToArray();
         Assert.Single(blocks, block => block.Text.Contains("one abstract"));
-        Assert.Single(blocks, block => block.Text == rationale && !block.GeneratedNarration);
+        var studentRationale = Assert.Single(blocks, block => block.Text == rationale && !block.GeneratedNarration);
+        var rationaleIndex = Array.IndexOf(blocks, studentRationale);
+        Assert.True(rationaleIndex > 0);
+        Assert.Equal("Research rationale and expected contribution — from the student’s brief", blocks[rationaleIndex - 1].Text);
+        Assert.Empty(studentRationale.CitationSourceIds);
         Assert.Single(blocks, block => block.Text == "Study population and context — " + population);
         Assert.DoesNotContain(AcademicWritingStyle.Rewrite(snapshot), change => change.OriginalText == rationale || change.OriginalText == methods);
         Assert.Contains(blocks, block => block.Text.Contains("model that still requires empirical testing") && block.CitationSourceIds.Contains("S1"));

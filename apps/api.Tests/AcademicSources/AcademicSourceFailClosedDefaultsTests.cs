@@ -133,7 +133,7 @@ public sealed class AcademicSourceFailClosedDefaultsTests
         // with no configuration section present at all.
         Assert.IsType<SystemAcademicHostResolver>(provider.GetRequiredService<IAcademicHostResolver>());
         Assert.NotNull(provider.GetRequiredService<IAcademicSourceDiscoveryService>());
-        Assert.Equal(2, provider.GetRequiredService<IEnumerable<IAcademicWorkSearchProvider>>().Count());
+        Assert.Equal(3, provider.GetRequiredService<IEnumerable<IAcademicWorkSearchProvider>>().Count());
         Assert.Equal(2, provider.GetRequiredService<IEnumerable<IAcademicBookCatalogProvider>>().Count());
         Assert.Single(provider.GetRequiredService<IEnumerable<IAcademicDoiValidator>>());
 

@@ -22,7 +22,7 @@ public sealed partial class AcademicProjectsController
         if (request.ExpectedRevision != original!.Revision)
             return ApiResults.Error(this, 409, "ACADEMIC_REVISION_CONFLICT", "The report changed. Reopen it before starting a revision.");
         if (!TryReadDeliverable(request.Deliverable, out var deliverable))
-            return ApiResults.Validation(this, "Choose an evidence review or a research proposal.");
+            return ApiResults.Validation(this, "Choose a dissertation, research proposal, or evidence review.");
         var outcome = await service.StartRevisionAsync(original, request.RequestKey, GetUserId(), cancellationToken,
             deliverable, request.PlannedMethods, request.ResearchRationale);
         return outcome.Status switch

@@ -198,7 +198,7 @@ export function createInitialWorkspaceState(level: AcademicLevel = "masters"): A
   return {
     brief: createDefaultBrief(level),
     tab: defaultAcademicTab,
-    chapters: createChapterPlan(level, "EvidenceReview"),
+    chapters: createChapterPlan(level, "Dissertation"),
     evidenceNotes: {},
     sources: [],
   };
@@ -219,7 +219,7 @@ export function parseWorkspaceState(value: unknown): AcademicWorkspaceState | nu
     brief: {
       ...base,
       ...brief,
-      deliverable: brief.deliverable === "ResearchProposal" ? "ResearchProposal" : "EvidenceReview",
+      deliverable: brief.deliverable === "Dissertation" || brief.deliverable === "ResearchProposal" ? brief.deliverable : "EvidenceReview",
       plannedMethods: typeof brief.plannedMethods === "string" ? brief.plannedMethods : "",
       researchRationale: typeof brief.researchRationale === "string" ? brief.researchRationale : "",
       requirements: { ...base.requirements, ...(brief.requirements ?? {}) },
