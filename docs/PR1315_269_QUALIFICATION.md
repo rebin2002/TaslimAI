@@ -2,6 +2,16 @@
 
 This qualification covers the existing branch `ci/movie-priced-intent-269-qualification`, starting from authorized head `89538fbdb77aa599ed2b337253b9a740f85584b4`. The acceptance context and requested dependency are recorded in the PR comment and the qualified #269 source commit [1] [2].
 
+## Current-main reconciliation and qualified candidate
+
+The qualified code candidate is `1d8b3034efa3eb11cb92e157b1cd2e8bbe82572b` on the existing #269 branch `fix/movie-idempotent-clip-reconciliation`. Its merge ancestry preserves #269 remote head `f24b08b51ec503ae389b25947a6c204a661c1626`, #1315 remote head `e867bb291d418f4395f0ed1e0982ac5b105910cc`, and refreshed `main` `8ba73f3ebbafdbce73620585ddc426bcbad745de`. Local merge `959f076768eef32cc35be4b0c37aa5c51e794dd0` preserves #1315 as a distinct parent; `1d8b3034` then merges the latest `main` change (#1325). The protected `main` ref was not modified.
+
+The exact candidate tree built with 0 errors and 83 warnings. The focused API matrix passed **50/50 with zero skips**, including the latest-main `MovieProviderFakeFinalizationE2ETests` change. Its PostgreSQL suites passed `MovieClipRetryPostgresTests` **4/4**, `ApprovedMovieRenderPersistencePostgresTests` **6/6**, and `ApprovedMovieRenderCommitBoundaryPostgresTests` **5/5**. Tests used only disposable `taslim_tests`, synthetic role `taslim_test_runner`, synthetic users, and fake providers. The web unit suite passed **2,628/2,628 tests across 345 files**; scoped TypeScript checking for the changed Movie files passed; ESLint had 0 errors and 3 warnings in untouched files. Full `pnpm typecheck` remains blocked by the unrelated existing missing `vite` dependency imported by `apps/web/e2e/academic-identity-mount/vite.harness.config.ts`.
+
+The planned publication target is the existing #269 branch only, and the candidate is a forward-only descendant of its remote head. The remote #1315 branch remains at `e867bb29` and is not synchronized or closed; this is an explicit residual branch difference, not a claim that the two PR branches are identical. No push has occurred yet. No new PR, PR closure/merge, deployment, or release-workflow dispatch has occurred.
+
+Security evidence remains finding-specific and refers to an older head, so it is not blanket acceptance of this candidate. Finance acceptance is not present and remains outstanding; Migration Safety acceptance remains applicable. Preserve the #1077-first financial order and keep #1242 Story/timeline work separate. These are review/release gates; only the three authorized release workflows may be considered after current approvals and hosted checks.
+
 ## Changes and invariants
 
 The approved-render path now persists the pending job, provisional clip, continuity snapshot, production version, stage transition, and zero-charge usage reservation as one coordinated publication flow. Durable read-back verifies the exact job fingerprint and complete clip/snapshot/version/transition/reservation graph after ambiguous transaction outcomes. If the outcome cannot be proven, the flow preserves the unknown state rather than deleting potentially committed records or dispatching a second job. Same-key replay reuses the canonical pending job and only publishes after its durable links are verified.
@@ -12,7 +22,7 @@ The PostgreSQL regression suites assert exact persisted fingerprints, one canoni
 
 No external accounting rule was needed. Runtime duration remains fail-closed: missing measured provider duration prevents clip publication. The provider adapter’s existing 10-second accepted / 11-second rejected boundary is unchanged. Only the fake accounting providers explicitly declare the test-only synthetic range of 1–60 seconds; the 24- and 60-second cases are supported and 61 seconds is rejected.
 
-## Verification
+## Historical verification evidence (earlier head)
 
 The two approved-render PostgreSQL suites passed **11/11** tests. They cover same-key replay, concurrent equal requests and loser cleanup, cancellation before publication, unknown-price rollback, retry lineage, exact fingerprint persistence, and ambiguous commit recovery. The no-charge persistence rollback test passed **1/1** and confirms the continuity-snapshot count returns to its baseline.
 
@@ -36,7 +46,7 @@ The hosted API job supplied for qualification was on the original authorized hea
 
 ## Release state
 
-Work remains limited to the existing PR branch. No new PR was created and `main` was not merged or modified. No live provider, paid activity, production configuration, or non-test database was used. Review the updated branch’s hosted checks before merging; the sandbox-only full-suite limitations above remain explicit.
+Work remains limited to existing PR branches. No new PR was created, closed, or merged, and no protected `main` ref was modified; latest `main` was merged only into the #269 candidate branch. No live provider, paid activity, production configuration, or non-test database was used. The full API suite was not rerun on the candidate, and its updated hosted checks remain outstanding; the sandbox-only full-suite limitations above remain explicit. The #1315 branch remains separate at `e867bb29` pending owner review of the documented residual.
 
 ## References
 
