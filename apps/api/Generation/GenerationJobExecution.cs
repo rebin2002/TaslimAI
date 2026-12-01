@@ -1843,13 +1843,43 @@ public sealed class GenerationJobWorker(
         AiUsageMetadata? providerUsage = null;
         GenerationProviderAttempt? providerAttempt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
-        Task CancelExecutionAsync(CancellationToken token, OperationCanceledException? error = null)
+        async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
+            if (providerAttempt is null) return;
+
+            var actualCostUsd = providerUsage?.ActualCost;
+            var actualCostKnown = actualCostUsd.HasValue;
+            if (!actualCostKnown)
+            {
+                var receipt = await db.GenerationProviderAttempts.AsNoTracking()
+                    .Where(item => item.Id == providerAttempt.Id)
+                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown })
+                    .SingleAsync(cancellationToken);
+                if (receipt.ActualProviderCostKnown && receipt.ActualProviderCostUsd.HasValue)
+                {
+                    actualCostUsd = receipt.ActualProviderCostUsd;
+                    actualCostKnown = true;
+                }
+            }
+
+            await budget.CompleteAttemptAsync(providerAttempt, actualCostUsd, actualCostKnown,
+                GenerationProviderAttemptStatus.Succeeded, cancellationToken: cancellationToken);
+        }
+        async Task CancelExecutionAsync(CancellationToken token, OperationCanceledException? error = null)
+        {
+            if (!presentation && providerAttempt is not null)
+            {
+                if (publicationCommitted)
+                    await CompletePublishedAttemptAsync(CancellationToken.None);
+                else
+                    await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
+                        GenerationJobErrorCodes.Cancelled, CancellationToken.None);
+            }
             var attempt = presentation ? providerAttempt : null;
             var reportedUsd = presentation
                 ? (error as PresentationCancellationException)?.ReportedCostUsd ?? PresentationCancellationException.ReportedUsd(providerUsage)
                 : null;
-            return CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken, presentation ? CancellationToken.None : token, budget, attempt, reportedUsd);
+            await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken, presentation ? CancellationToken.None : token, budget, attempt, reportedUsd);
         }
 
         var executionStarted = Stopwatch.GetTimestamp();
@@ -2061,7 +2091,13 @@ public sealed class GenerationJobWorker(
                 }
             }
             if (providerAttempt is not null)
-                await budget.CompleteAttemptAsync(providerAttempt, result.Usage?.ActualCost, result.Usage?.ActualCost.HasValue == true, GenerationProviderAttemptStatus.Succeeded, cancellationToken: stoppingToken);
+            {
+                if (presentation)
+                    await budget.CompleteAttemptAsync(providerAttempt, result.Usage?.ActualCost, result.Usage?.ActualCost.HasValue == true,
+                        GenerationProviderAttemptStatus.Succeeded, cancellationToken: stoppingToken);
+                else
+                    await CompletePublishedAttemptAsync(stoppingToken);
+            }
             logger.LogInformation(
                 "Generation job execution completed. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; ProviderKey={ProviderKey}; ProviderModel={ProviderModel}; ElapsedMs={ElapsedMs}; UsageFinalized={UsageFinalized}",
                 claimedJob.Id, claimedJob.JobType, claimedJob.RequestId, result.Usage?.ProviderKey, result.Usage?.ModelKey,
@@ -2116,9 +2152,6 @@ public sealed class GenerationJobWorker(
             }
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkCancelledAsync(claimedJob.Id, CancellationToken.None);
-            if (!presentation && providerAttempt is not null)
-                await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
-                    GenerationJobErrorCodes.Cancelled, CancellationToken.None);
 
             // The monitor also cancels a worker that lost its claim. Presentation spend,
             // the job update and the zero-charge ledger settle only for the winning owner.
