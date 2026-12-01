@@ -53,6 +53,8 @@ app.MapPost("/v1/extract", async (HttpRequest request, PdfExtractionSupervisor s
         request.HttpContext.Response.Headers.RetryAfter = "1";
         return Results.StatusCode(StatusCodes.Status429TooManyRequests);
     }
+    if (result.Status == PdfExtractionStatus.Ready)
+        request.HttpContext.Response.Headers["X-Taslim-Pdf-Page-Format"] = "escaped-v1";
     return Results.Json(result, PdfWorkerJson.Options);
 });
 

@@ -293,6 +293,11 @@ public sealed class MovieDirectorScenePlanningTests : IClassFixture<ScenePlanApi
         using (var recoverScope = factory.Services.CreateScope())
             Assert.False(await MovieDirectorService.TryRecoverStaleRunningActionAsync(recoverScope.ServiceProvider.GetRequiredService<TaslimDbContext>(), actionId, DateTime.UtcNow, CancellationToken.None));
 
+        using var retry = await SendWithCsrf(client, HttpMethod.Post, $"/api/movie-director/actions/{actionId}/execute", null);
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        var response = await retry.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("DIRECTOR_ACTION_ALREADY_RUNNING", response.GetProperty("error").GetProperty("code").GetString());
+
         using var verifyScope = factory.Services.CreateScope();
         var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var stored = await db.DirectorActions.AsNoTracking().SingleAsync(item => item.Id == actionId);

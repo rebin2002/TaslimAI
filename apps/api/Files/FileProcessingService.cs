@@ -234,7 +234,11 @@ public sealed class FileProcessingService(
         }
     }
 
-    public async Task<StoredFile> UploadAsync(Guid workspaceId, Guid userId, Guid? projectId, Guid? conversationId, IFormFile upload, CancellationToken cancellationToken)
+    public async Task<StoredFile> UploadAsync(Guid workspaceId, Guid userId, Guid? projectId, Guid? conversationId, IFormFile upload, CancellationToken cancellationToken) =>
+        (await UploadWithExtractionAsync(workspaceId, userId, projectId, conversationId, upload, cancellationToken)).File;
+
+    internal async Task<(StoredFile File, bool TrustedPdfPageLabels)> UploadWithExtractionAsync(
+        Guid workspaceId, Guid userId, Guid? projectId, Guid? conversationId, IFormFile upload, CancellationToken cancellationToken)
     {
         var validated = await validation.ValidateAsync(upload, cancellationToken);
         var id = Guid.NewGuid();
@@ -265,6 +269,7 @@ public sealed class FileProcessingService(
         await db.SaveChangesAsync(cancellationToken);
 
         var extractionStarted = false;
+        var trustedPdfPageLabels = false;
         try
         {
             logger.LogInformation("File upload started. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; Extension={Extension}; SizeBytes={SizeBytes}", file.Id, workspaceId, storage.ProviderKey, file.Extension, file.SizeBytes);
@@ -290,6 +295,7 @@ public sealed class FileProcessingService(
                 await using var input = await RunStorageOperationAsync("read", token => storage.OpenReadAsync(storageKey, token), cancellationToken) ?? throw new FileStorageUnavailableException();
                 extractionStarted = true;
                 var result = await extractor.ExtractAsync(file.Extension, input, cancellationToken);
+                trustedPdfPageLabels = result.TrustedPdfPageLabels;
                 file.TextExtractionStatus = result.Status;
                 file.ExtractedText = result.ExtractedText;
                 file.ExtractedTextLength = result.ExtractedTextLength;
@@ -305,7 +311,7 @@ public sealed class FileProcessingService(
                 file.Status = StoredFileStatus.Ready;
             }
             await db.SaveChangesAsync(cancellationToken);
-            return file;
+            return (file, trustedPdfPageLabels);
         }
         catch (PdfExtractionBusyException)
         {
@@ -365,7 +371,7 @@ public sealed class FileProcessingService(
             await db.SaveChangesAsync(CancellationToken.None);
             await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
             logger.LogWarning("File processing failed without logging file contents. FileId={FileId}; WorkspaceId={WorkspaceId}", file.Id, workspaceId);
-            if (extractionStarted) return file;
+            if (extractionStarted) return (file, false);
             throw new FileStorageOperationException();
         }
     }

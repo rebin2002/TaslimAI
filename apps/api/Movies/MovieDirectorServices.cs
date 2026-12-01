@@ -800,8 +800,12 @@ public sealed class MovieDirectorService(
         var action = await db.DirectorActions.Include(item => item.Proposal).Include(item => item.Results).FirstOrDefaultAsync(item => item.Id == actionId, cancellationToken);
         if (action is null || !await authorization.CanAsync(userId, action.MovieProjectId, MovieOperationalActions.DirectorProposalExecution, cancellationToken)) return null;
         EnsureActionIntegrity(action);
-        if (action.Status == DirectorActionStatuses.Running && await TryRecoverStaleRunningActionAsync(db, action.Id, DateTime.UtcNow, cancellationToken))
-            throw new DirectorActionExecutionException(InterruptedFailureCode, "The previous run of this Director action was interrupted before it could finish. Review the Director history and create a new proposal to try again.");
+        if (action.Status == DirectorActionStatuses.Running)
+        {
+            if (await TryRecoverStaleRunningActionAsync(db, action.Id, DateTime.UtcNow, cancellationToken))
+                throw new DirectorActionExecutionException(InterruptedFailureCode, "The previous run of this Director action was interrupted before it could finish. Review the Director history and create a new proposal to try again.");
+            throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
+        }
         if (action.Status != DirectorActionStatuses.Ready || action.Proposal.Status != DirectorProposalStatuses.Approved) throw new DirectorActionNotApprovedException();
         if (!await IsProposalCurrentAsync(action.Proposal, userId, cancellationToken))
         {
