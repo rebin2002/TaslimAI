@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { BrowserContext, Locator, Page, Request, Route } from "@playwright/test";
 import { test, expect, apiJson, E2E_API_URL, loginInUi, registerInUi, type TestUser } from "./fixtures";
+import { observeFlightNetwork } from "./flight-network-evidence";
 
 const webUrl = process.env.E2E_WEB_URL ?? "http://localhost:3000";
 const syntheticSessionMode = process.env.E2E_SYNTHETIC_AUTH === "1";
@@ -93,7 +94,8 @@ type RequestRow = {
   bodyBytes?: number;
   body?: Promise<string>;
   bodyReadStatus?: "pending" | "read" | "timeout" | "error";
-  bodyCaptureSource?: "response-body-api" | "route-fetch" | "test-fixture";
+  bodyCaptureSource?: "response-body-api" | "route-fetch" | "test-fixture" | "browser-network";
+  readFlightEvidence?: Awaited<ReturnType<typeof observeFlightNetwork>>;
   bodyReadError?: string;
   browserResponseBodyReadStatus?: "pending" | "read" | "timeout" | "error";
   browserResponseBodyReadError?: string;
@@ -359,6 +361,24 @@ async function collectResponseBodies(rows: RequestRow[]) {
       settleResponseBodyCapture(row, "error", "<unreadable-response-body>", "no response body or request-failure event was captured");
     }
     if (row.browserResponseBodyCapture) await row.browserResponseBodyCapture;
+    if (row.rsc && row.browserStatus === 200 && row.browserTerminalEvent === "requestfailed"
+      && row.failure === "net::ERR_ABORTED" && row.bodyCaptureSource === "response-body-api"
+      && row.browserResponseBodyComplete !== true && row.readFlightEvidence) {
+      const evidence = row.readFlightEvidence(row.request);
+      const bytes = evidence.body;
+      if (bytes) {
+        const body = bytes.toString("utf8");
+        row.browserResponseBodyText = body;
+        row.browserResponseBodyBytes = row.bodyBytes = bytes.byteLength;
+        row.browserResponseBodyComplete = true;
+        row.browserResponseBodyReadStatus = row.bodyReadStatus = "read";
+        row.browserResponseBodyReadError = row.bodyReadError = undefined;
+        row.bodyCaptureSource = "browser-network";
+        row.body = Promise.resolve(body);
+      } else {
+        row.browserResponseBodyReadError = JSON.stringify({ reason: evidence.reason, readerBytes: evidence.readerBytes, timingBytes: evidence.timingBytes });
+      }
+    }
     return { row, body: await row.body! };
   }));
 }
@@ -427,8 +447,12 @@ async function continueWithCapturedResponse(route: Route, monitor: Monitor, acco
   }
 }
 
-function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => AccountState) {
-  page.on("request", request => { ensureObservedRequestRow(monitor, request, accountAtRequest); });
+async function observePage(page: Page, monitor: Monitor, accountAtRequest?: () => AccountState) {
+  const readFlightEvidence = await observeFlightNetwork(page, maxCapturedResponseBodyBytes);
+  page.on("request", request => {
+    const row = ensureObservedRequestRow(monitor, request, accountAtRequest);
+    if (row.rsc) row.readFlightEvidence = readFlightEvidence;
+  });
   const captureResponse = (request: Request, response: import("@playwright/test").Response) => {
     const row = findObservedRequest(monitor, request);
     if (!row) return;
@@ -1050,14 +1074,14 @@ for (const studio of studios) {
       const auth = await apiJson<{ personalWorkspace: { id: string } }>(pageA.request, "GET", "/api/auth/me");
       const workspaceId = auth.personalWorkspace.id;
       await installLocalOnlyRoutes(context, monitor, studio, workspaceId, () => revoked);
-      observePage(pageA, monitor);
+      await observePage(pageA, monitor);
 
       const authorizedResponse = await pageA.goto(studio.path);
       expect(authorizedResponse?.status()).toBe(200);
       await expect.poll(async () => (await markerText(pageA)).includes(studio.markers[0]), { timeout: 15_000 }).toBe(true);
 
       const pageB = await context.newPage();
-      observePage(pageB, monitor);
+      await observePage(pageB, monitor);
       const pageBResponse = await pageB.goto(studio.sourcePath);
       expect(pageBResponse?.status()).toBe(200);
       const controlB = await targetControl(pageB, studio);
@@ -1081,7 +1105,7 @@ for (const studio of studios) {
       revokerContext = await browser.newContext({ baseURL: webUrl, ignoreHTTPSErrors: syntheticSessionMode, viewport: { width: 1365, height: 900 } });
       await addExternalEgressBlock(revokerContext, monitor);
       const revokerPage = await revokerContext.newPage();
-      observePage(revokerPage, monitor);
+      await observePage(revokerPage, monitor);
       if (syntheticSessionMode) {
         const revokerToken = await seedSyntheticAccount(request, testUser, "A");
         await revokerContext.addCookies([{ name: "taslim.auth", value: revokerToken, url: webUrl, httpOnly: true, sameSite: "Lax" }]);
@@ -1144,7 +1168,7 @@ for (const studio of studios) {
       await flushPostRevocationBodies();
 
       const pageC = await context.newPage();
-      observePage(pageC, monitor);
+      await observePage(pageC, monitor);
       if (studio.navKind === "link") {
         await pageC.goto(studio.sourcePath);
         const controlC = await targetControl(pageC, studio);
@@ -1302,7 +1326,7 @@ test("exact Chat chargeable POST paths are observed and blocked before API/provi
     }
     await installAccountSwitchNetworkGuard(context, monitor, studios[0], () => "loggedOut", { A: "", B: "" });
     const page = await context.newPage();
-    observePage(page, monitor);
+    await observePage(page, monitor);
     await page.goto("/");
 
     for (const path of chargeableChatPostPaths) expect(isGenerationPost("POST", path), `${path} must be classified as chargeable Chat dispatch`).toBe(true);
@@ -1427,8 +1451,8 @@ for (const studio of studios) {
       }
       const pageA = await context.newPage();
       const pageB = await context.newPage();
-      observePage(pageA, monitor, () => activeAccount);
-      observePage(pageB, monitor, () => activeAccount);
+      await observePage(pageA, monitor, () => activeAccount);
+      await observePage(pageB, monitor, () => activeAccount);
 
       await createSession(pageA, request, testUser);
       const authA = await apiJson<{ user: { email: string }; personalWorkspace: { id: string } }>(pageA.request, "GET", "/api/auth/me");
@@ -1774,7 +1798,7 @@ for (const studio of studios) {
       const token = await createSession(page, request, testUser);
       const auth = await apiJson<{ personalWorkspace: { id: string } }>(page.request, "GET", "/api/auth/me");
       await installLocalOnlyRoutes(context, monitor, studio, auth.personalWorkspace.id, () => revoked);
-      observePage(page, monitor);
+      await observePage(page, monitor);
 
       const authorizedResponse = await page.goto(studio.path);
       expect(authorizedResponse?.status()).toBe(200);
@@ -2036,7 +2060,7 @@ test("response-capture controls detect late private bytes and fail closed on una
     if (!fixtureCaptureRow) throw new Error("The fixture response row was not captured before page observation.");
     expect(fixtureCaptureRow.bodyReadStatus).toBe("read");
     expect(fixtureCaptureRow.bodyCaptureSource).toBe("test-fixture");
-    observePage(page, monitor);
+    await observePage(page, monitor);
     releaseRouteCapture();
     releaseFixtureCapture();
     const [routeCaptureResults, fixtureCaptureResult] = await Promise.all([repeatedRouteCapture, lateFixtureCapture]);
