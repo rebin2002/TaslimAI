@@ -2201,8 +2201,6 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                     SafeMetadataJson = qualityMetadata,
                 };
             }
-            if (providerAttempt is not null && !presentation)
-                await budget.CompleteAttemptAsync(providerAttempt, failureUsage?.ActualCost, failureUsage?.ActualCost.HasValue == true, GenerationProviderAttemptStatus.Failed, failureCode, CancellationToken.None);
             if (string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase))
             {
                 var stage = (exception as DocumentGenerationStageException)?.Stage ?? DocumentGenerationStages.Execution;
@@ -2296,7 +2294,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                     claimedJob.Id, claimedJob.WorkspaceId, claimedJob.JobType, claimedJob.RequestId, failureCode, failureClassification.Category, failureClassification.Retryable, exception.GetType().Name,
                     (long)Stopwatch.GetElapsedTime(executionStarted).TotalMilliseconds, true);
             }
-            if (!await FailAsync(db, usage, claimedJob, failureCode, FailureMessage(failureCode), failureUsage, claimedJob.ConcurrencyToken, stoppingToken, budget, presentation ? providerAttempt : null))
+            if (!await FailAsync(db, usage, claimedJob, failureCode, FailureMessage(failureCode), failureUsage, claimedJob.ConcurrencyToken, stoppingToken, budget, providerAttempt))
                 return;
             logger.LogInformation(
                 "Generation job failure finalized. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; FailureCode={FailureCode}; UsageFinalized={UsageFinalized}",
@@ -2573,7 +2571,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
 
     internal static async Task<bool> FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job,
         string code, string message, AiUsageMetadata? providerUsage, Guid concurrencyToken, CancellationToken cancellationToken,
-        IGenerationBudgetService budget, GenerationProviderAttempt? presentationAttempt = null)
+        IGenerationBudgetService budget, GenerationProviderAttempt? providerAttempt = null)
     {
         var now = DateTime.UtcNow;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -2594,21 +2592,24 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             var cancellationRecorded = await db.GenerationJobs.AsNoTracking().AnyAsync(item =>
                 item.Id == job.Id && item.CancellationRequested &&
                 item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken, cancellationToken);
+            var cancellationCostUsd = job.JobType == GenerationJobTypes.PresentationGenerate
+                ? PresentationCancellationException.ReportedUsd(providerUsage)
+                : providerUsage?.ActualCost;
             if (cancellationRecorded && await CancelRunningAsync(db, usage, job, concurrencyToken, cancellationToken,
-                    budget, presentationAttempt, PresentationCancellationException.ReportedUsd(providerUsage)))
+                    budget, providerAttempt, cancellationCostUsd))
                 return false;
-            if (presentationAttempt is not null)
+            if (providerAttempt is not null)
             {
                 // Keep the existing failure receipt if a different terminal write or an expired
                 // lease prevented this attempt from settling. Never replace a settled attempt.
-                await db.Entry(presentationAttempt).ReloadAsync(cancellationToken);
-                await budget.CompleteAttemptAsync(presentationAttempt, providerUsage?.ActualCost, providerUsage?.ActualCost.HasValue == true,
+                await db.Entry(providerAttempt).ReloadAsync(cancellationToken);
+                await budget.CompleteAttemptAsync(providerAttempt, providerUsage?.ActualCost, providerUsage?.ActualCost.HasValue == true,
                     GenerationProviderAttemptStatus.Failed, code, cancellationToken);
             }
             return false;
         }
-        if (presentationAttempt is not null)
-            await budget.CompleteAttemptAsync(presentationAttempt, providerUsage?.ActualCost, providerUsage?.ActualCost.HasValue == true,
+        if (providerAttempt is not null)
+            await budget.CompleteAttemptAsync(providerAttempt, providerUsage?.ActualCost, providerUsage?.ActualCost.HasValue == true,
                 GenerationProviderAttemptStatus.Failed, code, cancellationToken);
         if (GenerationJobTypes.MovieSoundTypes.Contains(job.JobType))
             await db.MovieSoundTracks.Where(track => track.GenerationJobId == job.Id)
