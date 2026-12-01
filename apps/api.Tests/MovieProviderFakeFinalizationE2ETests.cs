@@ -434,15 +434,23 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
                 includeApprovedSoundtrackCues = true,
             },
             idempotencyKey: "movie-fake-final-assembly-1");
-        Assert.Equal(MovieAssemblyStatuses.Queued, assembly.Status);
+        // The POST reads the committed assembly while its worker can already be rendering or finished.
+        Assert.NotNull(assembly.GenerationJobId);
+        Assert.Contains(assembly.Status,
+            new[] { MovieAssemblyStatuses.Queued, MovieAssemblyStatuses.Assembling, MovieAssemblyStatuses.Ready });
+        var expectedQc = assembly.Status == MovieAssemblyStatuses.Ready
+            ? MovieFinalAssemblyQcStatuses.Passed
+            : MovieFinalAssemblyQcStatuses.NotRun;
+        Assert.Equal(expectedQc, assembly.QcStatus);
         Assert.Equal(2, assembly.TimelineItemCount);
         Assert.Equal(2, assembly.AudioMixInputCount);
-        Assert.Equal(MovieFinalAssemblyQcStatuses.NotRun, assembly.QcStatus);
         Assert.Contains(firstVideo.Take.Id, assembly.SourceTakeIds);
         Assert.Contains(secondVideo.Take.Id, assembly.SourceTakeIds);
 
         var ready = await WaitForAssemblyAsync(client, assembly.Id);
         Assert.Equal(MovieAssemblyStatuses.Ready, ready.Status);
+        Assert.Equal(assembly.GenerationJobId, ready.GenerationJobId);
+        Assert.Equal(1, ready.AttemptCount);
         Assert.Equal(MovieFinalAssemblyQcStatuses.Passed, ready.QcStatus);
         Assert.Equal(100, ready.ProgressPercent);
         Assert.NotNull(ready.OutputAssetId);

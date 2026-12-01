@@ -111,7 +111,8 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
             },
             idempotencyKey: "final-assembly-export-1");
 
-        Assert.Equal(MovieAssemblyStatuses.Queued, assembly.Status);
+        Assert.Contains(assembly.Status,
+            new[] { MovieAssemblyStatuses.Queued, MovieAssemblyStatuses.Assembling, MovieAssemblyStatuses.Ready });
         Assert.NotNull(assembly.GenerationJobId);
         Assert.Equal(MovieFinalAssemblyProfiles.Hd1080p, assembly.ResolutionProfile);
         Assert.Equal(1_920, assembly.OutputWidth);

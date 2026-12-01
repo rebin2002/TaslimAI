@@ -160,6 +160,7 @@ public static class GenerationJobErrorCodes
     public const string ImageSafetyRefusal = "IMAGE_SAFETY_REFUSAL";
     public const string ImageReferenceNotSupported = "IMAGE_REFERENCE_NOT_SUPPORTED";
     public const string DocumentRequestInvalid = "DOCUMENT_REQUEST_INVALID";
+    public const string DocumentStudioUnavailable = "DOCUMENT_STUDIO_UNAVAILABLE";
     public const string DocumentAttachmentUnavailable = "DOCUMENT_ATTACHMENT_UNAVAILABLE";
     public const string DocumentAttachmentExtractionFailed = "DOCUMENT_ATTACHMENT_EXTRACTION_FAILED";
     public const string DocumentContextTooLarge = "DOCUMENT_CONTEXT_TOO_LARGE";
@@ -188,6 +189,7 @@ public static class GenerationJobErrorCodes
     public const string PresentationStorageFailed = "PRESENTATION_STORAGE_FAILED";
     public const string PresentationCancelled = "PRESENTATION_CANCELLED";
     public const string ResearchRequestInvalid = "RESEARCH_REQUEST_INVALID";
+    public const string ResearchStudioUnavailable = "RESEARCH_STUDIO_UNAVAILABLE";
     public const string ResearchSourceUnavailable = "RESEARCH_SOURCE_UNAVAILABLE";
     public const string ResearchWebSourcesUnavailable = "RESEARCH_WEB_SOURCES_UNAVAILABLE";
     public const string ResearchUserSourcesUnavailable = "RESEARCH_USER_SOURCES_UNAVAILABLE";
@@ -204,6 +206,7 @@ public static class GenerationJobErrorCodes
     public const string ResearchStorageFailed = "RESEARCH_STORAGE_FAILED";
     public const string ResearchCancelled = "RESEARCH_CANCELLED";
     public const string SocialRequestInvalid = "SOCIAL_REQUEST_INVALID";
+    public const string SocialStudioUnavailable = "SOCIAL_STUDIO_UNAVAILABLE";
     public const string SocialContextUnavailable = "SOCIAL_CONTEXT_UNAVAILABLE";
     public const string SocialContextTooLarge = "SOCIAL_CONTEXT_TOO_LARGE";
     public const string SocialProviderUnavailable = "SOCIAL_PROVIDER_UNAVAILABLE";
@@ -231,7 +234,8 @@ public static class GenerationJobErrorCodes
     public const string MovieGenerationFailed = "MOVIE_GENERATION_FAILED";
     public const string MovieOutputInvalid = "MOVIE_OUTPUT_INVALID";
     public const string MovieOutputStorageFailed = "MOVIE_OUTPUT_STORAGE_FAILED";
-public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
+    public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
+    public const string MusicStudioUnavailable = "MUSIC_STUDIO_UNAVAILABLE";
     public const string MusicGenreUnsupported = "MUSIC_GENRE_UNSUPPORTED";
     public const string MusicMoodUnsupported = "MUSIC_MOOD_UNSUPPORTED";
     public const string MusicDurationUnsupported = "MUSIC_DURATION_UNSUPPORTED";
@@ -257,13 +261,14 @@ public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
     public const string MovieSoundOutputStorageFailed = "MOVIE_SOUND_OUTPUT_STORAGE_FAILED";
     public const string MovieSoundGenerationFailed = "MOVIE_SOUND_GENERATION_FAILED";
     public const string MovieSoundCancelled = "MOVIE_SOUND_CANCELLED";
-	public const string VoiceRequestInvalid = "VOICE_REQUEST_INVALID";
-	    public const string VoiceProviderUnavailable = "VOICE_PROVIDER_UNAVAILABLE";
-	    public const string VoiceProviderAuthentication = "VOICE_PROVIDER_AUTHENTICATION_FAILED";
-	    public const string VoiceProviderRateLimited = "VOICE_PROVIDER_RATE_LIMITED";
-	    public const string VoiceProviderTimeout = "VOICE_PROVIDER_TIMEOUT";
-	    public const string VoiceProviderInvalidInput = "VOICE_PROVIDER_INVALID_INPUT";
-	    public const string VoiceProviderFailed = "VOICE_PROVIDER_FAILED";
+    public const string VoiceRequestInvalid = "VOICE_REQUEST_INVALID";
+    public const string VoiceStudioUnavailable = "VOICE_STUDIO_UNAVAILABLE";
+    public const string VoiceProviderUnavailable = "VOICE_PROVIDER_UNAVAILABLE";
+    public const string VoiceProviderAuthentication = "VOICE_PROVIDER_AUTHENTICATION_FAILED";
+    public const string VoiceProviderRateLimited = "VOICE_PROVIDER_RATE_LIMITED";
+    public const string VoiceProviderTimeout = "VOICE_PROVIDER_TIMEOUT";
+    public const string VoiceProviderInvalidInput = "VOICE_PROVIDER_INVALID_INPUT";
+    public const string VoiceProviderFailed = "VOICE_PROVIDER_FAILED";
     public const string VoiceProviderUnsupportedRequest = "VOICE_PROVIDER_UNSUPPORTED_REQUEST";
     public const string VoiceLanguageUnsupported = "VOICE_LANGUAGE_UNSUPPORTED";
     public const string VoiceOutputInvalid = "VOICE_OUTPUT_INVALID";
@@ -546,6 +551,7 @@ public sealed class ChatMessage
     public DateTime CreatedAt { get; set; }
     public long Sequence { get; set; }
     public string? RequestId { get; set; }
+    public Guid? RegenerationTargetMessageId { get; set; }
 
     // Reserved for future attachment manifests stored outside PostgreSQL.
     public string? AttachmentManifestJson { get; set; }

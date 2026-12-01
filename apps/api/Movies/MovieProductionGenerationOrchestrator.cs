@@ -224,6 +224,15 @@ public sealed class MovieProductionGenerationOrchestrator(
                 "MOVIE_PRODUCTION_QUOTE_STALE",
                 "The selected adapter or maximum USD price changed after preview. Refresh the quote before queueing.");
 
+        await referenceReadiness.EnsureCanGenerateAsync(
+            userId,
+            shot.Id,
+            request.AllowReferenceReadinessOverride,
+            request.ReferenceReadinessOverrideReason,
+            MovieReferenceReadinessOverrideSources.ProductionRender,
+            cancellationToken);
+
+        var plan = BuildPlan(shot, request);
         var estimate = await costEstimator.EstimateAsync(
             new MovieGenerationCostRequest(
                 durationSeconds,
@@ -375,7 +384,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         {
             db.MovieClips.Remove(clip);
             await db.SaveChangesAsync(CancellationToken.None);
-            return await FindExistingAfterConcurrentCreateAsync(userId, shot, request, normalizedKey, cancellationToken);
+            return await FindExistingAfterConcurrentCreateAsync(userId, request, normalizedKey, durationSeconds, cancellationToken);
         }
 
         clip.GenerationJobId = job.Id;
@@ -427,7 +436,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             MetadataJson = version.StageProvenanceJson,
         });
         shot.UpdatedAt = now;
-        await db.SaveChangesAsync(cancellationToken);
+        await PersistProductionVersionWithRetryAsync(db, version, cancellationToken);
 
         // A worker may complete between CreateAsync and the relationship update. Re-read
         // the canonical job state and reconcile the clip so a fast disabled/fake adapter
@@ -450,6 +459,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         MovieShot shot,
         MovieProductionGenerationRequest request,
         string? idempotencyKey,
+        int requestedClipDurationSeconds,
         CancellationToken cancellationToken)
     {
         if (idempotencyKey is null) return null;
@@ -504,6 +514,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         MovieShot shot,
         MovieProductionGenerationRequest request,
         string idempotencyKey,
+        int requestedClipDurationSeconds,
         CancellationToken cancellationToken)
     {
         const int maxAttempts = 20;
@@ -511,7 +522,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         {
             try
             {
-                return await FindExistingAsync(userId, shot, request, idempotencyKey, cancellationToken);
+                return await FindExistingAsync(userId, request, idempotencyKey, requestedClipDurationSeconds, cancellationToken);
             }
             catch (MovieProductionValidationException exception)
                 when (exception.Code == "IDEMPOTENCY_INCOMPLETE" && attempt + 1 < maxAttempts)

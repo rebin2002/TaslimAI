@@ -515,6 +515,26 @@ public sealed class MovieProductionPreflightService(
         return new(MovieProductionPreflightCheckKeys.ReferencePackage, "Reference package", satisfied, true, detail);
     }
 
+    internal static MovieProductionPreflightCheckDto BuildClipDurationCheck(
+        int? shotDurationSeconds, int? sceneDurationSeconds, int movieDurationSeconds)
+    {
+        var selectedDuration = shotDurationSeconds ?? sceneDurationSeconds ?? Math.Min(movieDurationSeconds, 60);
+        var valid = selectedDuration is >= 1 and <= 3_600;
+        return new(MovieProductionPreflightCheckKeys.ClipDuration, "Single production clip duration", valid, true,
+            valid
+                ? "The selected shot is within the platform's single-clip duration ceiling. Provider-specific limits are checked separately."
+                : "The selected shot or scene duration cannot be rendered as one clip. Create shorter shots or use a validated segmentation workflow.");
+    }
+
+    internal static MovieProductionPreflightCheckDto BuildProviderAdmissionCheck(bool available, bool supportsSceneClip)
+    {
+        var satisfied = available && supportsSceneClip;
+        return new(MovieProductionPreflightCheckKeys.ProviderAdmission, "Video generation availability", satisfied, true,
+            satisfied
+                ? "An enabled video route supports scene clips. The queue still validates priced output and duration capabilities."
+                : "No enabled video route can generate scene clips. Configure an approved video provider before production.");
+    }
+
     private static IReadOnlyList<MovieProductionPreflightRecommendationDto> BuildRecommendations(
         MovieShotReadinessDto readiness,
         bool approvedStoryboard,

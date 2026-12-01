@@ -98,7 +98,7 @@ public sealed class FileProcessingService(
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Generated file storage failed. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; FailureCategory={FailureCategory}", file.Id, workspaceId, storage.ProviderKey, exception is FileStorageUnavailableException ? "unavailable" : "operation_failed");
+            logger.LogError("Generated file storage failed. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; FailureCategory={FailureCategory}", file.Id, workspaceId, storage.ProviderKey, exception is FileStorageUnavailableException ? "unavailable" : "operation_failed");
             file.Status = StoredFileStatus.Failed;
             file.ProcessedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
@@ -110,7 +110,7 @@ public sealed class FileProcessingService(
     private async Task TryDeleteGeneratedObjectAsync(string storageKey, Guid fileId, Guid workspaceId)
     {
         try { await RunStorageOperationAsync("delete", token => storage.DeleteAsync(storageKey, token), CancellationToken.None); }
-        catch (Exception exception) { logger.LogWarning(exception, "Generated file cleanup failed. FileId={FileId}; WorkspaceId={WorkspaceId}", fileId, workspaceId); }
+        catch (Exception exception) { logger.LogWarning("Generated file cleanup failed. FileId={FileId}; WorkspaceId={WorkspaceId}; FailureCategory={FailureCategory}", fileId, workspaceId, exception is FileStorageUnavailableException ? "unavailable" : "operation_failed"); }
     }
 
     private async Task<GeneratedFileStorageResult> FinalizeGeneratedFileAsync(StoredFile file, string storageKey, CancellationToken cancellationToken)
@@ -195,10 +195,12 @@ public sealed class FileProcessingService(
         {
             logger.LogInformation("Generated stream storage started. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; SizeBytes={SizeBytes}", file.Id, workspaceId, storage.ProviderKey, sizeBytes);
             await using var input = await openReadAsync(cancellationToken);
-            await using var bounded = new CountingReadStream(input, Math.Max(1, settings.MaxGeneratedVideoBytes));
+            // Propagate the known generated-stream length to non-seekable S3 PUTs.
+            // Post-upload verification must also probe EOF: the SDK may stop
+            // reading at Content-Length and otherwise hide trailing bytes.
+            await using var bounded = new CountingReadStream(input, Math.Max(1, settings.MaxGeneratedVideoBytes), sizeBytes);
             await RunStorageOperationAsync("store", token => storage.StoreAsync(storageKey, bounded, token), cancellationToken);
-            if (bounded.BytesRead != sizeBytes)
-                throw new FileUploadValidationException("Generated video output size did not match its declared size.");
+            await bounded.VerifyExactLengthAsync(sizeBytes, cancellationToken);
             var inspection = GeneratedMediaInspector.Inspect(descriptor, bounded.Prefix.Span, streamMetadata, bounded.Sha256Hex);
             file.ContentHashSha256 = bounded.Sha256Hex;
             file.ContainerFormat = inspection.ContainerFormat;
@@ -221,7 +223,9 @@ public sealed class FileProcessingService(
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Generated stream storage failed. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; FailureCategory={FailureCategory}", file.Id, workspaceId, storage.ProviderKey, exception is FileStorageUnavailableException ? "unavailable" : "operation_failed");
+            // Do not pass an arbitrary source/provider exception to structured logging:
+            // exception messages may contain signed URLs, object paths, or provider secrets.
+            logger.LogError("Generated stream storage failed. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; FailureCategory={FailureCategory}", file.Id, workspaceId, storage.ProviderKey, exception is FileStorageUnavailableException ? "unavailable" : "operation_failed");
             file.Status = StoredFileStatus.Failed;
             file.ProcessedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
@@ -230,7 +234,11 @@ public sealed class FileProcessingService(
         }
     }
 
-    public async Task<StoredFile> UploadAsync(Guid workspaceId, Guid userId, Guid? projectId, Guid? conversationId, IFormFile upload, CancellationToken cancellationToken)
+    public async Task<StoredFile> UploadAsync(Guid workspaceId, Guid userId, Guid? projectId, Guid? conversationId, IFormFile upload, CancellationToken cancellationToken) =>
+        (await UploadWithExtractionAsync(workspaceId, userId, projectId, conversationId, upload, cancellationToken)).File;
+
+    internal async Task<(StoredFile File, bool TrustedPdfPageLabels)> UploadWithExtractionAsync(
+        Guid workspaceId, Guid userId, Guid? projectId, Guid? conversationId, IFormFile upload, CancellationToken cancellationToken)
     {
         var validated = await validation.ValidateAsync(upload, cancellationToken);
         var id = Guid.NewGuid();
@@ -261,14 +269,19 @@ public sealed class FileProcessingService(
         await db.SaveChangesAsync(cancellationToken);
 
         var extractionStarted = false;
+        var trustedPdfPageLabels = false;
         try
         {
             logger.LogInformation("File upload started. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}; Extension={Extension}; SizeBytes={SizeBytes}", file.Id, workspaceId, storage.ProviderKey, file.Extension, file.SizeBytes);
             await using (var input = new CountingReadStream(upload.OpenReadStream(), settings.MaxFileSizeBytes, validated.SizeBytes))
             {
                 await RunStorageOperationAsync("store", token => storage.StoreAsync(storageKey, input, token), cancellationToken);
-                if (input.BytesRead != validated.SizeBytes)
-                    throw new FileUploadValidationException("The uploaded file changed while it was being stored.");
+                // S3 clients can stop reading at Content-Length. Counting the
+                // accepted bytes alone cannot detect a source that grew since
+                // validation, so probe EOF before publishing the file.
+                await input.VerifyExactLengthAsync(
+                    validated.SizeBytes, cancellationToken,
+                    "The uploaded file changed while it was being stored.");
             }
 
             file.Status = StoredFileStatus.Processing;
@@ -282,6 +295,7 @@ public sealed class FileProcessingService(
                 await using var input = await RunStorageOperationAsync("read", token => storage.OpenReadAsync(storageKey, token), cancellationToken) ?? throw new FileStorageUnavailableException();
                 extractionStarted = true;
                 var result = await extractor.ExtractAsync(file.Extension, input, cancellationToken);
+                trustedPdfPageLabels = result.TrustedPdfPageLabels;
                 file.TextExtractionStatus = result.Status;
                 file.ExtractedText = result.ExtractedText;
                 file.ExtractedTextLength = result.ExtractedTextLength;
@@ -297,7 +311,18 @@ public sealed class FileProcessingService(
                 file.Status = StoredFileStatus.Ready;
             }
             await db.SaveChangesAsync(cancellationToken);
-            return file;
+            return (file, trustedPdfPageLabels);
+        }
+        catch (PdfExtractionBusyException)
+        {
+            // This attempt never reached a parser. Hide its temporary upload record
+            // before deleting the object so a retry only exposes the accepted file.
+            file.Status = StoredFileStatus.Deleted;
+            file.DeletedAt = DateTime.UtcNow;
+            file.TextExtractionStatus = FileExtractionStatus.NotStarted;
+            await db.SaveChangesAsync(CancellationToken.None);
+            await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
+            throw;
         }
         catch (OperationCanceledException)
         {
@@ -318,9 +343,9 @@ public sealed class FileProcessingService(
             await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
             throw;
         }
-        catch (FileStorageOperationException exception)
+        catch (FileStorageOperationException)
         {
-            logger.LogWarning(exception, "File storage operation failed. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}", file.Id, workspaceId, storage.ProviderKey);
+            logger.LogWarning("File storage operation failed. FileId={FileId}; WorkspaceId={WorkspaceId}; StorageProvider={StorageProvider}", file.Id, workspaceId, storage.ProviderKey);
             file.Status = StoredFileStatus.Failed;
             file.TextExtractionStatus = FileExtractionStatus.Failed;
             file.ProcessedAt = DateTime.UtcNow;
@@ -328,25 +353,25 @@ public sealed class FileProcessingService(
             await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
             throw;
         }
-        catch (FileUploadValidationException exception)
+        catch (FileUploadValidationException)
         {
             file.Status = StoredFileStatus.Failed;
             file.TextExtractionStatus = FileExtractionStatus.Failed;
             file.ProcessedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
             await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
-            logger.LogWarning(exception, "File upload validation failed after storage began. FileId={FileId}; WorkspaceId={WorkspaceId}", file.Id, workspaceId);
+            logger.LogWarning("File upload validation failed after storage began. FileId={FileId}; WorkspaceId={WorkspaceId}", file.Id, workspaceId);
             throw;
         }
-        catch (Exception exception)
+        catch (Exception)
         {
             file.Status = StoredFileStatus.Failed;
             file.TextExtractionStatus = FileExtractionStatus.Failed;
             file.ProcessedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
             await TryDeleteGeneratedObjectAsync(storageKey, file.Id, workspaceId);
-            logger.LogWarning(exception, "File processing failed without logging file contents. FileId={FileId}; WorkspaceId={WorkspaceId}", file.Id, workspaceId);
-            if (extractionStarted) return file;
+            logger.LogWarning("File processing failed without logging file contents. FileId={FileId}; WorkspaceId={WorkspaceId}", file.Id, workspaceId);
+            if (extractionStarted) return (file, false);
             throw new FileStorageOperationException();
         }
     }
@@ -398,6 +423,20 @@ internal sealed class CountingReadStream(Stream inner, long maxBytes, long? expe
     // Uploaded file sizes are validated before storage; expose the declared length
     // to S3 without making this hash/counting stream seekable.
     internal long? ExpectedContentLength => expectedContentLength;
+    internal async Task VerifyExactLengthAsync(
+        long expectedBytes, CancellationToken cancellationToken = default, string? errorMessage = null)
+    {
+        var error = errorMessage ?? "Generated video output size did not match its declared size.";
+        if (BytesRead != expectedBytes)
+            throw new FileUploadValidationException(error);
+
+        // Content-Length may make a destination stop before reading EOF.
+        // Probe the source once to reject extra bytes and finalize its hash,
+        // while keeping the payload streamed rather than buffered.
+        var trailing = new byte[1];
+        if (await ReadAsync(trailing.AsMemory(), cancellationToken) != 0)
+            throw new FileUploadValidationException(error);
+    }
     private readonly byte[] prefix = new byte[64];
     private readonly IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     private bool hashFinalized;
@@ -412,6 +451,13 @@ internal sealed class CountingReadStream(Stream inner, long maxBytes, long? expe
 
     public override int Read(byte[] buffer, int offset, int count)
     {
+        // A zero-length read is not EOF. In particular, it must not finalize
+        // the streaming hash before the SDK has read the payload.
+        if (count == 0)
+        {
+            _ = buffer.AsSpan(offset, count); // Retain range validation.
+            return 0;
+        }
         var read = inner.Read(buffer, offset, Math.Min(count, RemainingBufferSize(count)));
         Record(read, buffer.AsSpan(offset, read));
         return read;
@@ -419,6 +465,7 @@ internal sealed class CountingReadStream(Stream inner, long maxBytes, long? expe
 
     public override int Read(Span<byte> buffer)
     {
+        if (buffer.IsEmpty) return 0;
         var read = inner.Read(buffer[..Math.Min(buffer.Length, RemainingBufferSize(buffer.Length))]);
         Record(read, buffer);
         return read;
@@ -426,6 +473,13 @@ internal sealed class CountingReadStream(Stream inner, long maxBytes, long? expe
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        // AWS SDK callers may issue an empty read even at Content-Length.
+        // Never consume a trailing source byte (or finalize SHA-256) for it.
+        if (buffer.IsEmpty)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return 0;
+        }
         if (BytesRead >= maxBytes)
         {
             var probe = new byte[1];
