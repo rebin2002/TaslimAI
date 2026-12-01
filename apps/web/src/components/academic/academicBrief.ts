@@ -10,6 +10,7 @@
  * presented as suggestions. A student's actual institutional rules belong to
  * the university requirements, which this module never invents.
  */
+import type { AcademicDeliverableSettings } from "@/lib/api";
 import type { AccessLevel, AcademicSourceType, CitationStyleId } from "./academicSourceLibrary";
 
 export type AcademicMode = "standard" | "academic";
@@ -233,7 +234,7 @@ export type UniversityRequirements = {
   referencingGuideNotes: string;
 };
 
-export type AcademicBrief = {
+export type AcademicBrief = AcademicDeliverableSettings & {
   mode: AcademicMode;
   level: AcademicLevel;
   discipline: DisciplineId;
@@ -253,6 +254,7 @@ export type AcademicBrief = {
 export const briefLimits = {
   researchQuestion: { min: 12, max: 1500 },
   workingTitle: { max: 200 },
+  proposalText: { max: 4000 },
   geographicScope: { max: 160 },
   populationOrContext: { max: 240 },
   timePeriod: { max: 120 },
@@ -269,6 +271,9 @@ export const briefLimits = {
 export function createDefaultBrief(level: AcademicLevel = "masters"): AcademicBrief {
   return {
     mode: "academic",
+    deliverable: "Dissertation",
+    plannedMethods: "",
+    researchRationale: "",
     level,
     discipline: "other",
     citationStyle: "apa7",
