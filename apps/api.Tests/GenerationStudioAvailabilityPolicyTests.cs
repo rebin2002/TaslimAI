@@ -1,0 +1,710 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Taslim.Api.Ai;
+using Taslim.Api.Assets;
+using Taslim.Api.Contracts;
+using Taslim.Api.Domain;
+using Taslim.Api.Generation;
+using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
+using Xunit;
+
+namespace Taslim.Api.Tests;
+
+public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool workerEnabled, string providerKey = "synthetic") : GenerationJobsApiFactory
+{
+    protected override bool WorkerEnabled => workerEnabled;
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        var enabled = studiosEnabled ? "true" : "false";
+        builder.UseSetting("ResearchGeneration:Enabled", enabled);
+        builder.UseSetting("SocialGeneration:Enabled", enabled);
+        builder.UseSetting("VoiceGeneration:Enabled", enabled);
+        builder.UseSetting("MusicGeneration:Enabled", enabled);
+        builder.UseSetting("VoiceGeneration:ProviderKey", providerKey);
+        builder.UseSetting("MusicGeneration:ProviderKey", providerKey);
+        builder.UseSetting("Files:StorageProvider", "Local");
+        builder.UseSetting("Files:LocalRootPath", Path.Combine(Path.GetTempPath(), $"taslim-studio-availability-{Guid.NewGuid():N}"));
+
+        if (workerEnabled)
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IGenerationJobHandler>();
+                services.RemoveAll<IGenerationBudgetService>();
+                services.AddSingleton<GenerationStudioDispatchProbe>();
+                services.AddSingleton<IGenerationJobHandler, GenerationStudioSyntheticHandler>();
+                services.AddSingleton<IGenerationBudgetService, GenerationStudioSyntheticBudget>();
+            });
+        }
+    }
+}
+
+public sealed class DisabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(false, false)
+{
+    // Document is an enabled positive control alongside the four disabled studios.
+    protected override bool DocumentEnabled => true;
+}
+public sealed class EnabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, false) { }
+public sealed class DisabledGenerationStudioWorkerFactory() : ConfiguredGenerationStudioApiFactory(false, true) { }
+public sealed class EnabledGenerationStudioWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, true) { }
+public sealed class EnabledVoiceMusicUnconfiguredFactory() : ConfiguredGenerationStudioApiFactory(true, false, "unconfigured") { }
+
+public sealed class ProductionLikeGenerationStudioApiFactory() : ConfiguredGenerationStudioApiFactory(true, false)
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("VoiceGeneration:Enabled", "false");
+        builder.UseSetting("MusicGeneration:Enabled", "false");
+        builder.UseSetting("VoiceGeneration:ProviderKey", "openai");
+        builder.UseSetting("MusicGeneration:ProviderKey", "mubert");
+    }
+}
+
+public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<DisabledGenerationStudioNoWorkerFactory>
+{
+    private readonly DisabledGenerationStudioNoWorkerFactory factory;
+
+    public GenerationStudioDisabledAdmissionTests(DisabledGenerationStudioNoWorkerFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    [InlineData(GenerationJobTypes.VoiceGenerate)]
+    [InlineData(GenerationJobTypes.MusicGenerate)]
+    public async Task Disabled_dedicated_and_generic_create_return_the_same_unavailable_policy_before_enqueue(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"module-disabled-create-{jobType}-{Guid.NewGuid():N}@example.com");
+        var idempotencyKey = $"disabled-create-{Guid.NewGuid():N}";
+
+        using var generic = await SendWithCsrf(client, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType,
+            inputJson = "{}",
+        }, idempotencyKey);
+        using var dedicated = await SendWithCsrf(client, HttpMethod.Post, DedicatedRoute(jobType), DedicatedPayload(jobType, auth.PersonalWorkspace.Id), $"dedicated-{idempotencyKey}");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, generic.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, dedicated.StatusCode);
+        var genericError = await ReadError(generic);
+        var dedicatedError = await ReadError(dedicated);
+        Assert.Equal(ExpectedUnavailableCode(jobType), genericError.Code);
+        Assert.Equal(genericError.Code, dedicatedError.Code);
+        Assert.Equal(genericError.Message, dedicatedError.Message);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.CreatedByUserId == auth.User.Id));
+        Assert.False(await db.UsageTransactions.AsNoTracking().AnyAsync(transaction => transaction.UserId == auth.User.Id));
+
+        var service = scope.ServiceProvider.GetRequiredService<IGenerationJobService>();
+        var serviceFailure = await Assert.ThrowsAsync<GenerationJobValidationException>(() => service.CreateAsync(auth.User.Id, new CreateGenerationJobRequest
+        {
+            WorkspaceId = auth.PersonalWorkspace.Id,
+            JobType = jobType,
+            InputJson = "{}",
+        }));
+        Assert.Equal(ExpectedUnavailableCode(jobType), serviceFailure.Code);
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.CreatedByUserId == auth.User.Id));
+        Assert.False(await db.UsageTransactions.AsNoTracking().AnyAsync(transaction => transaction.UserId == auth.User.Id));
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    [InlineData(GenerationJobTypes.VoiceGenerate)]
+    [InlineData(GenerationJobTypes.MusicGenerate)]
+    public async Task Disabled_retry_rejects_without_creating_a_child_or_consuming_the_key(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"module-disabled-retry-{jobType}-{Guid.NewGuid():N}@example.com");
+        var sourceId = await SeedFailedSource(factory.Services, auth, jobType);
+        var retryKey = $"disabled-retry-{Guid.NewGuid():N}";
+
+        using var first = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, retryKey);
+        using var replay = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, retryKey);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, first.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, replay.StatusCode);
+        Assert.Equal(ExpectedUnavailableCode(jobType), (await ReadError(first)).Code);
+        Assert.Equal(ExpectedUnavailableCode(jobType), (await ReadError(replay)).Code);
+
+        using var scope = factory.Services.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<IGenerationJobService>();
+        var serviceFailure = await Assert.ThrowsAsync<GenerationJobValidationException>(() => service.RetryAsync(auth.User.Id, sourceId, idempotencyKey: retryKey));
+        Assert.Equal(ExpectedUnavailableCode(jobType), serviceFailure.Code);
+
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(1, await db.GenerationJobs.AsNoTracking().CountAsync(job => job.CreatedByUserId == auth.User.Id));
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.CreatedByUserId == auth.User.Id && job.IdempotencyKey == retryKey));
+        Assert.False(await db.UsageTransactions.AsNoTracking().AnyAsync(transaction => transaction.UserId == auth.User.Id));
+    }
+
+    [Fact]
+    public async Task Disabled_generic_create_and_retry_do_not_change_workspace_permission_responses()
+    {
+        using var ownerClient = factory.CreateClient();
+        var owner = await Register(ownerClient, $"module-disabled-owner-{Guid.NewGuid():N}@example.com");
+        using var otherClient = factory.CreateClient();
+        var other = await Register(otherClient, $"module-disabled-other-{Guid.NewGuid():N}@example.com");
+        var sourceId = await SeedFailedSource(factory.Services, owner, GenerationJobTypes.ResearchGenerate);
+
+        using var create = await SendWithCsrf(otherClient, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = owner.PersonalWorkspace.Id,
+            jobType = GenerationJobTypes.ResearchGenerate,
+            inputJson = "{}",
+        }, $"unauthorized-create-{Guid.NewGuid():N}");
+        using var retry = await SendWithCsrf(otherClient, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, $"unauthorized-retry-{Guid.NewGuid():N}");
+
+        Assert.Equal(HttpStatusCode.Forbidden, create.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, retry.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.DocumentGenerate)]
+    [InlineData(GenerationJobTypes.PresentationGenerate)]
+    public async Task Studio_switches_do_not_block_other_supported_generic_job_types(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"non-studio-control-{jobType}-{Guid.NewGuid():N}@example.com");
+        using var response = await SendWithCsrf(client, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType,
+            inputJson = "{}",
+        }, $"non-studio-control-{Guid.NewGuid():N}");
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    internal static string DedicatedRoute(string jobType) => jobType switch
+    {
+        GenerationJobTypes.ResearchGenerate => "/api/research-generation/jobs",
+        GenerationJobTypes.SocialGenerate => "/api/social-generation/jobs",
+        GenerationJobTypes.VoiceGenerate => "/api/voice-generation/jobs",
+        GenerationJobTypes.MusicGenerate => "/api/music-generation/jobs",
+        _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
+    };
+
+    internal static object DedicatedPayload(string jobType, Guid workspaceId) => jobType switch
+    {
+        GenerationJobTypes.ResearchGenerate => new { workspaceId, question = "A synthetic question for the availability policy.", depth = "standard", reportType = "research_report", language = "en", useWebSources = true, attachmentIds = Array.Empty<Guid>() },
+        GenerationJobTypes.SocialGenerate => new { workspaceId, prompt = "Write a synthetic launch announcement.", socialType = "announcement", platform = "linkedin", tone = "professional", language = "en", includeHashtags = true, includeEmojis = false, generateVariants = true, assetIds = Array.Empty<Guid>(), attachmentIds = Array.Empty<Guid>() },
+        GenerationJobTypes.VoiceGenerate => new { workspaceId, text = "Synthetic voice availability check.", language = "en", voiceStyle = "warm", speakingStyle = "clear", instructions = "Speak clearly." },
+        GenerationJobTypes.MusicGenerate => new { workspaceId, description = "A synthetic ambient track.", purpose = "Availability fixture", genre = "cinematic", mood = "calm", durationSeconds = 60, vocalPreference = "instrumental", language = "auto" },
+        _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
+    };
+
+    private static string ExpectedUnavailableCode(string jobType) => jobType switch
+    {
+        GenerationJobTypes.ResearchGenerate => GenerationJobErrorCodes.ResearchStudioUnavailable,
+        GenerationJobTypes.SocialGenerate => GenerationJobErrorCodes.SocialStudioUnavailable,
+        GenerationJobTypes.VoiceGenerate => GenerationJobErrorCodes.VoiceStudioUnavailable,
+        GenerationJobTypes.MusicGenerate => GenerationJobErrorCodes.MusicStudioUnavailable,
+        _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
+    };
+
+    internal static async Task<AuthResponse> Register(HttpClient client, string email)
+    {
+        using var response = await SendWithCsrf(client, HttpMethod.Post, "/api/auth/register", new
+        {
+            displayName = "Synthetic Studio Availability",
+            email,
+            password = "StrongPassword!123",
+            preferredLanguage = "en",
+        });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<AuthResponse>())!;
+    }
+
+    internal static async Task<Guid> SeedFailedSource(IServiceProvider services, AuthResponse auth, string jobType)
+    {
+        var sourceId = Guid.NewGuid();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.GenerationJobs.Add(NewFailedJob(sourceId, auth.User.Id, auth.PersonalWorkspace.Id, jobType));
+        await db.SaveChangesAsync();
+        return sourceId;
+    }
+
+    internal static GenerationJob NewFailedJob(Guid id, Guid userId, Guid workspaceId, string jobType) => new()
+    {
+        Id = id,
+        WorkspaceId = workspaceId,
+        CreatedByUserId = userId,
+        JobType = jobType,
+        Status = GenerationJobStatus.Failed,
+        InputJson = "{}",
+        ErrorCode = "synthetic_failure",
+        ErrorMessage = "Synthetic source failure.",
+        CreatedAt = DateTime.UtcNow.AddMinutes(-1),
+        FailedAt = DateTime.UtcNow.AddSeconds(-30),
+        ConcurrencyToken = Guid.NewGuid(),
+    };
+
+    internal static async Task<HttpResponseMessage> SendWithCsrf(HttpClient client, HttpMethod method, string path, object? payload = null, string? idempotencyKey = null)
+    {
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var request = new HttpRequestMessage(method, path);
+        request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
+        if (idempotencyKey is not null) request.Headers.Add("Idempotency-Key", idempotencyKey);
+        if (payload is not null) request.Content = JsonContent.Create(payload);
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<(string Code, string Message)> ReadError(HttpResponseMessage response)
+    {
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        return (body.GetProperty("error").GetProperty("code").GetString()!, body.GetProperty("error").GetProperty("message").GetString()!);
+    }
+}
+
+public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<EnabledGenerationStudioNoWorkerFactory>
+{
+    private readonly EnabledGenerationStudioNoWorkerFactory factory;
+
+    public GenerationStudioEnabledAdmissionTests(EnabledGenerationStudioNoWorkerFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    [InlineData(GenerationJobTypes.VoiceGenerate)]
+    [InlineData(GenerationJobTypes.MusicGenerate)]
+    public async Task Enabled_module_generic_create_and_retry_remain_available(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-enabled-{jobType}-{Guid.NewGuid():N}@example.com");
+        var createKey = $"enabled-create-{Guid.NewGuid():N}";
+        using var create = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(client, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType,
+            inputJson = "{}",
+        }, createKey);
+        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+        var queued = (await create.Content.ReadFromJsonAsync<GenerationJobDto>())!;
+        Assert.Equal("Queued", queued.Status);
+
+        var sourceId = await GenerationStudioDisabledAdmissionTests.SeedFailedSource(factory.Services, auth, jobType);
+        var retryKey = $"enabled-retry-{Guid.NewGuid():N}";
+        using var retry = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, retryKey);
+        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
+        var retried = (await retry.Content.ReadFromJsonAsync<GenerationJobDto>())!;
+        Assert.Equal("Queued", retried.Status);
+        Assert.Equal(sourceId, retried.RetryOfJobId);
+        Assert.Equal(1, retried.RetryCount);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.True(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.Id == queued.Id && job.IdempotencyKey == createKey));
+        Assert.True(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.Id == retried.Id && job.IdempotencyKey == retryKey));
+        var usageTransactions = await db.UsageTransactions.AsNoTracking()
+            .Where(transaction => transaction.GenerationJobId == queued.Id || transaction.GenerationJobId == retried.Id)
+            .ToListAsync();
+        Assert.Equal(2, usageTransactions.Count);
+        Assert.All(usageTransactions, transaction => Assert.Equal(0m, transaction.ChargedAmount));
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    [InlineData(GenerationJobTypes.VoiceGenerate)]
+    [InlineData(GenerationJobTypes.MusicGenerate)]
+    public async Task Enabled_dedicated_route_remains_available_with_configured_provider_readiness(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"dedicated-enabled-{jobType}-{Guid.NewGuid():N}@example.com");
+        using var response = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
+            client,
+            HttpMethod.Post,
+            GenerationStudioDisabledAdmissionTests.DedicatedRoute(jobType),
+            GenerationStudioDisabledAdmissionTests.DedicatedPayload(jobType, auth.PersonalWorkspace.Id),
+            $"dedicated-enabled-{Guid.NewGuid():N}");
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        using var scope = factory.Services.CreateScope();
+        Assert.True(await scope.ServiceProvider.GetRequiredService<TaslimDbContext>().GenerationJobs.AsNoTracking()
+            .AnyAsync(job => job.CreatedByUserId == auth.User.Id && job.JobType == jobType));
+    }
+}
+
+public sealed class GenerationStudioProviderReadinessTests : IClassFixture<EnabledVoiceMusicUnconfiguredFactory>
+{
+    private readonly EnabledVoiceMusicUnconfiguredFactory factory;
+
+    public GenerationStudioProviderReadinessTests(EnabledVoiceMusicUnconfiguredFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.VoiceGenerate)]
+    [InlineData(GenerationJobTypes.MusicGenerate)]
+    public async Task Voice_and_music_require_the_same_configured_provider_key_on_dedicated_and_generic_routes(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-provider-missing-{jobType}-{Guid.NewGuid():N}@example.com");
+        using var generic = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(client, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType,
+            inputJson = "{}",
+        }, $"provider-missing-{Guid.NewGuid():N}");
+        using var dedicated = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(client, HttpMethod.Post,
+            jobType == GenerationJobTypes.VoiceGenerate ? "/api/voice-generation/jobs" : "/api/music-generation/jobs",
+            GenerationStudioDisabledAdmissionTests.DedicatedPayload(jobType, auth.PersonalWorkspace.Id), $"dedicated-provider-missing-{Guid.NewGuid():N}");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, generic.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, dedicated.StatusCode);
+        var genericBody = await generic.Content.ReadFromJsonAsync<JsonElement>();
+        var dedicatedBody = await dedicated.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(ExpectedCode(jobType), genericBody.GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal(genericBody.GetProperty("error").GetProperty("code").GetString(), dedicatedBody.GetProperty("error").GetProperty("code").GetString());
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.CreatedByUserId == auth.User.Id));
+        Assert.False(await db.UsageTransactions.AsNoTracking().AnyAsync(transaction => transaction.UserId == auth.User.Id));
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    public async Task Enabled_research_and_social_remain_admissible_without_a_voice_or_music_provider_key(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"enabled-other-module-{jobType}-{Guid.NewGuid():N}@example.com");
+        using var response = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(client, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType,
+            inputJson = "{}",
+        }, $"enabled-other-{Guid.NewGuid():N}");
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    private static string ExpectedCode(string jobType) => jobType == GenerationJobTypes.VoiceGenerate
+        ? GenerationJobErrorCodes.VoiceStudioUnavailable
+        : GenerationJobErrorCodes.MusicStudioUnavailable;
+}
+
+public sealed class GenerationStudioProductionPolicyParityTests : IClassFixture<ProductionLikeGenerationStudioApiFactory>
+{
+    private readonly ProductionLikeGenerationStudioApiFactory factory;
+
+    public GenerationStudioProductionPolicyParityTests(ProductionLikeGenerationStudioApiFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    [InlineData(GenerationJobTypes.VoiceGenerate)]
+    [InlineData(GenerationJobTypes.MusicGenerate)]
+    public async Task Production_like_switches_match_between_generic_and_dedicated_routes(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"production-policy-{jobType}-{Guid.NewGuid():N}@example.com");
+        using var generic = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(client, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType,
+            inputJson = "{}",
+        }, $"production-generic-{Guid.NewGuid():N}");
+        using var dedicated = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
+            client,
+            HttpMethod.Post,
+            GenerationStudioDisabledAdmissionTests.DedicatedRoute(jobType),
+            GenerationStudioDisabledAdmissionTests.DedicatedPayload(jobType, auth.PersonalWorkspace.Id),
+            $"production-dedicated-{Guid.NewGuid():N}");
+
+        var enabled = jobType is GenerationJobTypes.ResearchGenerate or GenerationJobTypes.SocialGenerate;
+        Assert.Equal(enabled ? HttpStatusCode.Created : HttpStatusCode.ServiceUnavailable, generic.StatusCode);
+        Assert.Equal(enabled ? HttpStatusCode.Accepted : HttpStatusCode.ServiceUnavailable, dedicated.StatusCode);
+        if (!enabled)
+        {
+            var genericBody = await generic.Content.ReadFromJsonAsync<JsonElement>();
+            var dedicatedBody = await dedicated.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(ExpectedUnavailableCode(jobType), genericBody.GetProperty("error").GetProperty("code").GetString());
+            Assert.Equal(genericBody.GetProperty("error").GetProperty("code").GetString(), dedicatedBody.GetProperty("error").GetProperty("code").GetString());
+        }
+        using var scope = factory.Services.CreateScope();
+        var jobs = await scope.ServiceProvider.GetRequiredService<TaslimDbContext>().GenerationJobs.AsNoTracking()
+            .Where(job => job.CreatedByUserId == auth.User.Id).ToListAsync();
+        Assert.Equal(enabled ? 2 : 0, jobs.Count);
+    }
+
+    private static string ExpectedUnavailableCode(string jobType) => jobType switch
+    {
+        GenerationJobTypes.VoiceGenerate => GenerationJobErrorCodes.VoiceStudioUnavailable,
+        GenerationJobTypes.MusicGenerate => GenerationJobErrorCodes.MusicStudioUnavailable,
+        _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
+    };
+}
+
+public sealed class GenerationStudioDisabledWorkerTests : IClassFixture<DisabledGenerationStudioWorkerFactory>
+{
+    private readonly DisabledGenerationStudioWorkerFactory factory;
+
+    public GenerationStudioDisabledWorkerTests(DisabledGenerationStudioWorkerFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Disabled_queued_and_recovered_jobs_fail_before_budget_handler_or_synthetic_provider_dispatch()
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-disabled-worker-{Guid.NewGuid():N}@example.com");
+        var jobIds = new List<(string JobType, Guid Id)>();
+        var now = DateTime.UtcNow;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            foreach (var jobType in ModuleTypes())
+            {
+                var queuedId = Guid.NewGuid();
+                var expiredId = Guid.NewGuid();
+                db.GenerationJobs.Add(NewQueuedJob(queuedId, auth, jobType, now));
+                db.GenerationJobs.Add(NewExpiredRunningJob(expiredId, auth, jobType, now.AddMilliseconds(1)));
+                jobIds.Add((jobType, queuedId));
+                jobIds.Add((jobType, expiredId));
+            }
+            await db.SaveChangesAsync();
+        }
+
+        foreach (var (jobType, id) in jobIds)
+        {
+            var terminal = await WaitForTerminal(client, id);
+            Assert.Equal("Failed", terminal.Status);
+            Assert.Equal(ExpectedUnavailableCode(jobType), terminal.ErrorCode);
+        }
+
+        var probe = factory.Services.GetRequiredService<GenerationStudioDispatchProbe>();
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        foreach (var (_, id) in jobIds)
+        {
+            Assert.Equal(new StudioDispatchCounts(0, 0, 0), probe.Snapshot(id));
+            var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
+            Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+            Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(await verifyDb.GenerationProviderAttempts.AsNoTracking().AnyAsync(attempt => attempt.GenerationJobId == id));
+        }
+    }
+
+    private static IEnumerable<string> ModuleTypes() =>
+    [
+        GenerationJobTypes.ResearchGenerate,
+        GenerationJobTypes.SocialGenerate,
+        GenerationJobTypes.VoiceGenerate,
+        GenerationJobTypes.MusicGenerate,
+    ];
+
+    internal static GenerationJob NewQueuedJob(Guid id, AuthResponse auth, string jobType, DateTime queuedAt) => new()
+    {
+        Id = id,
+        WorkspaceId = auth.PersonalWorkspace.Id,
+        CreatedByUserId = auth.User.Id,
+        JobType = jobType,
+        Status = GenerationJobStatus.Queued,
+        InputJson = "{}",
+        CreatedAt = queuedAt,
+        QueuedAt = queuedAt,
+        RequestId = $"generation:{id:N}",
+    };
+
+    private static GenerationJob NewExpiredRunningJob(Guid id, AuthResponse auth, string jobType, DateTime createdAt) => new()
+    {
+        Id = id,
+        WorkspaceId = auth.PersonalWorkspace.Id,
+        CreatedByUserId = auth.User.Id,
+        JobType = jobType,
+        Status = GenerationJobStatus.Running,
+        InputJson = "{}",
+        CreatedAt = createdAt,
+        StartedAt = createdAt,
+        ClaimExpiresAt = DateTime.UtcNow.AddMinutes(-1),
+        ConcurrencyToken = Guid.NewGuid(),
+        RequestId = $"generation:{id:N}",
+    };
+
+    private static string ExpectedUnavailableCode(string jobType) => jobType switch
+    {
+        GenerationJobTypes.ResearchGenerate => GenerationJobErrorCodes.ResearchStudioUnavailable,
+        GenerationJobTypes.SocialGenerate => GenerationJobErrorCodes.SocialStudioUnavailable,
+        GenerationJobTypes.VoiceGenerate => GenerationJobErrorCodes.VoiceStudioUnavailable,
+        GenerationJobTypes.MusicGenerate => GenerationJobErrorCodes.MusicStudioUnavailable,
+        _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
+    };
+
+    private static async Task<GenerationJobDto> WaitForTerminal(HttpClient client, Guid id)
+    {
+        for (var attempt = 0; attempt < 240; attempt++)
+        {
+            var job = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{id}");
+            Assert.NotNull(job);
+            if (job!.Status is "Succeeded" or "Failed" or "Cancelled") return job;
+            await Task.Delay(50);
+        }
+        throw new TimeoutException($"Synthetic job {id} did not reach a terminal state.");
+    }
+}
+
+public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGenerationStudioWorkerFactory>
+{
+    private readonly EnabledGenerationStudioWorkerFactory factory;
+
+    public GenerationStudioEnabledWorkerTests(EnabledGenerationStudioWorkerFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Enabled_queued_jobs_reach_the_synthetic_handler_and_publish_controls_successfully()
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-enabled-worker-{Guid.NewGuid():N}@example.com");
+        var jobIds = new List<(string JobType, Guid Id)>();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            foreach (var jobType in new[] { GenerationJobTypes.ResearchGenerate, GenerationJobTypes.SocialGenerate, GenerationJobTypes.VoiceGenerate, GenerationJobTypes.MusicGenerate })
+            {
+                var id = Guid.NewGuid();
+                db.GenerationJobs.Add(GenerationStudioDisabledWorkerTests.NewQueuedJob(id, auth, jobType, DateTime.UtcNow));
+                jobIds.Add((jobType, id));
+            }
+            await db.SaveChangesAsync();
+        }
+
+        foreach (var (jobType, id) in jobIds)
+        {
+            var terminal = await WaitForTerminal(client, id);
+            Assert.Equal("Succeeded", terminal.Status);
+            Assert.Null(terminal.ErrorCode);
+            Assert.Contains("synthetic", terminal.ResultJson, StringComparison.OrdinalIgnoreCase);
+            var counts = factory.Services.GetRequiredService<GenerationStudioDispatchProbe>().Snapshot(id);
+            Assert.Equal(new StudioDispatchCounts(1, 1, 1), counts);
+        }
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        foreach (var (_, id) in jobIds)
+        {
+            var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
+            Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+            Assert.Equal(0m, usage.ChargedAmount);
+            Assert.True(await verifyDb.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == id));
+        }
+    }
+
+    private static async Task<GenerationJobDto> WaitForTerminal(HttpClient client, Guid id)
+    {
+        for (var attempt = 0; attempt < 240; attempt++)
+        {
+            var job = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{id}");
+            Assert.NotNull(job);
+            if (job!.Status is "Succeeded" or "Failed" or "Cancelled") return job;
+            await Task.Delay(50);
+        }
+        throw new TimeoutException($"Synthetic job {id} did not reach a terminal state.");
+    }
+}
+
+public sealed record StudioDispatchCounts(int HandlerCalls, int BudgetBeginCalls, int ProviderCalls);
+
+public sealed class GenerationStudioDispatchProbe
+{
+    private readonly ConcurrentDictionary<Guid, int> handlers = new();
+    private readonly ConcurrentDictionary<Guid, int> budgets = new();
+    private readonly ConcurrentDictionary<Guid, int> providers = new();
+
+    public void RecordHandler(Guid id) => handlers.AddOrUpdate(id, 1, (_, count) => count + 1);
+    public void RecordBudget(Guid id) => budgets.AddOrUpdate(id, 1, (_, count) => count + 1);
+    public void RecordProvider(Guid id) => providers.AddOrUpdate(id, 1, (_, count) => count + 1);
+    public StudioDispatchCounts Snapshot(Guid id) => new(handlers.GetValueOrDefault(id), budgets.GetValueOrDefault(id), providers.GetValueOrDefault(id));
+}
+
+public sealed class GenerationStudioSyntheticHandler(GenerationStudioDispatchProbe probe) : IGenerationJobHandler
+{
+    public bool CanHandle(string jobType) => ModuleTypes().Contains(jobType, StringComparer.OrdinalIgnoreCase);
+
+    public Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        probe.RecordHandler(job.Id);
+        probe.RecordProvider(job.Id);
+        progress.Report(100);
+        const string resultJson = "{\"synthetic\":true}";
+        var metadata = JsonSerializer.Serialize(new { synthetic = true });
+        var artifact = new GeneratedFileArtifact("synthetic-generation-result.json", "application/json", Encoding.UTF8.GetBytes(resultJson));
+        var asset = new GeneratedAssetDescriptor("Synthetic generation result", "Provider-free availability test output.", AssetTypes.File, metadata);
+        return Task.FromResult(new GenerationHandlerResult(
+            resultJson,
+            [new GenerationHandlerOutput(GenerationJobOutputTypes.StoredFile, null, metadata, artifact, asset)],
+            new AiUsageMetadata("synthetic", "studio-availability-test", null, null, null, 0m, 0m, 0, "completed", true)));
+    }
+
+    private static string[] ModuleTypes() =>
+    [
+        GenerationJobTypes.ResearchGenerate,
+        GenerationJobTypes.SocialGenerate,
+        GenerationJobTypes.VoiceGenerate,
+        GenerationJobTypes.MusicGenerate,
+    ];
+}
+
+public sealed class GenerationStudioSyntheticBudget(GenerationStudioDispatchProbe probe) : IGenerationBudgetService
+{
+    public Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
+    {
+        probe.RecordBudget(job.Id);
+        return Task.FromResult(new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = job.Id,
+            JobConcurrencyToken = job.ConcurrencyToken,
+            IdempotencyKey = $"synthetic:{job.Id:N}",
+            Capability = job.JobType,
+            AttemptNumber = 1,
+            Provider = "synthetic",
+            Status = GenerationProviderAttemptStatus.Started,
+            ResultClassification = "Started",
+            StartedAt = DateTime.UtcNow,
+        });
+    }
+
+    public Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+}
