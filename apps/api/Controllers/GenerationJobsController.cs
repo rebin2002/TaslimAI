@@ -39,7 +39,11 @@ public sealed class GenerationJobsController(
             return CreatedAtAction(nameof(Get), new { id = job.Id }, GenerationJobContractMapper.ToDto(job));
         }
         catch (GenerationJobForbiddenException) { return Forbid(); }
-        catch (GenerationJobValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
+        catch (GenerationJobValidationException exception)
+        {
+            var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
+            return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
     }
 
     [HttpGet("api/generation/jobs/{id:guid}")]
@@ -82,7 +86,11 @@ public sealed class GenerationJobsController(
                 : Accepted(GenerationJobContractMapper.ToDto(job));
         }
         catch (GenerationJobForbiddenException) { return Forbid(); }
-        catch (GenerationJobValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
+        catch (GenerationJobValidationException exception)
+        {
+            var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
+            return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
     }
 
     [HttpGet("api/generation/jobs")]
@@ -127,6 +135,12 @@ public sealed class GenerationJobsController(
             _ => ApiResults.Error(this, 409, GenerationJobErrorCodes.NotCancellable, "This job can no longer be cancelled."),
         };
     }
+
+    private static bool IsStudioUnavailableCode(string code) => code is
+        GenerationJobErrorCodes.ResearchStudioUnavailable or
+        GenerationJobErrorCodes.SocialStudioUnavailable or
+        GenerationJobErrorCodes.VoiceStudioUnavailable or
+        GenerationJobErrorCodes.MusicStudioUnavailable;
 
     private Guid GetUserId() => Guid.Parse(User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? throw new InvalidOperationException("Authenticated user identifier is missing."));
 }

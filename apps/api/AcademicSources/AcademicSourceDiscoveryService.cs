@@ -48,13 +48,16 @@ public sealed class AcademicSourceDiscoveryService(
         // this query at all, and an ordinary empty batch would let the studio say "no records
         // matched" about a deployment that has no records to match against. Say what is true: there
         // is no capable source, and the caller turns that into an unavailable response.
-        var textWorkProviders = workSearchProviders.Where(provider => provider.IsConfigured && (normalized.Scope switch
+        var textWorkProviders = workSearchProviders.Where(provider => provider.IsConfigured &&
+            !(normalized.OpenAccessOnly && provider.ProviderKey == CrossrefDoiAdapter.Key) && (normalized.Scope switch
         {
-            AcademicCatalogSearchScope.OpenAlexBooks or AcademicCatalogSearchScope.OpenAlexBookChapters => provider.ProviderKey == OpenAlexWorksAdapter.Key,
+            AcademicCatalogSearchScope.ExactDoi or AcademicCatalogSearchScope.OpenAlexWorks or AcademicCatalogSearchScope.OpenAlexBooks or AcademicCatalogSearchScope.OpenAlexBookChapters => provider.ProviderKey == OpenAlexWorksAdapter.Key,
+            AcademicCatalogSearchScope.CrossrefWorks => provider.ProviderKey == CrossrefDoiAdapter.Key,
+            AcademicCatalogSearchScope.BookCatalogs => false,
             AcademicCatalogSearchScope.NonBookCatalogs => provider.ProviderKey != GoogleBooksAdapter.Key,
             _ => true,
         })).ToArray();
-        var textBookProviders = normalized.Scope == AcademicCatalogSearchScope.All
+        var textBookProviders = normalized.Scope is AcademicCatalogSearchScope.All or AcademicCatalogSearchScope.BookCatalogs
             ? bookCatalogProviders.Where(provider => provider.IsConfigured).ToArray() : [];
         var canAnswerTerm = normalized.SearchTerm is not null
             && (textWorkProviders.Length > 0 || textBookProviders.Length > 0);
@@ -147,7 +150,7 @@ public sealed class AcademicSourceDiscoveryService(
             }
             try
             {
-                var result = await validator.ValidateAsync(doi, participantToken);
+                var result = await validator.ValidateAsync(doi, participantToken, normalized.Allowance);
                 validations.Add(result with { SubmittedDoi = result.SubmittedDoi ?? doi });
                 if (result.IsRegistered && result.Source is { } source) records.AddRange(RequireOpenLocation([source]));
             }
@@ -199,7 +202,8 @@ public sealed class AcademicSourceDiscoveryService(
         // A budget that expired is the third way the answer is "not everything".
         var capped = merged.Count >= options.MaxCombinedResults
             || deadlineReached
-            || outcomes.Any(outcome => outcome.Status == AcademicProviderOutcomeStatus.Ok && outcome.SourceCount >= normalized.MaxResults);
+            || outcomes.Any(outcome => (outcome.Status is AcademicProviderOutcomeStatus.Ok or AcademicProviderOutcomeStatus.Empty) && outcome.Truncated
+                || outcome.Status == AcademicProviderOutcomeStatus.Ok && outcome.SourceCount >= normalized.MaxResults);
 
         foreach (var outcome in outcomes)
             logger.LogDebug("Academic catalog outcome. Catalog={Catalog} Status={Status} Records={Records}",
@@ -224,7 +228,10 @@ public sealed class AcademicSourceDiscoveryService(
         {
             var sources = await action();
             var status = sources.Count == 0 ? AcademicProviderOutcomeStatus.Empty : AcademicProviderOutcomeStatus.Ok;
-            return (sources, new AcademicProviderOutcome { ProviderKey = providerKey, Status = status, SourceCount = sources.Count });
+            return (sources, new AcademicProviderOutcome
+            {
+                ProviderKey = providerKey, Status = status, SourceCount = sources.Count, Truncated = sources is AcademicCappedSearchResults,
+            });
         }
         catch (AcademicPartialSearchException partial)
         {
