@@ -61,11 +61,11 @@ export async function observeFlightNetwork(page: Page, maxBytes: number) {
         if (this.bodyUsed || stream.locked) return stream;
         // Observe only an original default reader acquired by the application.
         // No extra read, clone, or tee may consume bytes after cancellation.
-        const response = this;
+        const bodyIsUnused = () => !this.bodyUsed;
         let acquired = false;
         const getReader = stream.getReader;
         Object.defineProperty(stream, "getReader", { configurable: true, value: function(options?: { mode?: string }) {
-          const eligible = this === stream && !options?.mode && !acquired && !response.bodyUsed && !stream.locked;
+          const eligible = this === stream && !options?.mode && !acquired && bodyIsUnused() && !stream.locked;
           const reader = Reflect.apply(getReader, this, options ? [options] : []);
           if (this === stream) acquired = true;
           if (!eligible) return reader;
