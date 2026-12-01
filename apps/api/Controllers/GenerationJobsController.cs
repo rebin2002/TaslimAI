@@ -10,6 +10,7 @@ using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Social;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Controllers;
 
@@ -20,7 +21,8 @@ public sealed class GenerationJobsController(
     IOptions<ImageGenerationOptions> imageOptions,
     IOptions<DocumentGenerationOptions> documentOptions,
     IOptions<SocialGenerationOptions> socialOptions,
-    WorkspaceAccessService access) : ControllerBase
+    WorkspaceAccessService access,
+    IUsageCostControl costControl) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -28,6 +30,7 @@ public sealed class GenerationJobsController(
     public async Task<IActionResult> Create(CreateGenerationJobRequest request, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid) return ApiResults.Validation(this);
+        var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
         if (string.Equals(request.JobType.Trim(), GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
         // The dedicated Document Studio route honours the kill switch, but a
@@ -46,6 +49,8 @@ public sealed class GenerationJobsController(
             if (!await access.IsMemberAsync(GetUserId(), request.WorkspaceId, cancellationToken)) return Forbid();
             if (GenerationStudioAvailability.ForSocial(socialOptions.Value) is { } unavailable)
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
+            if (string.IsNullOrWhiteSpace(idempotencyKey))
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, "IDEMPOTENCY_KEY_REQUIRED", "A unique Idempotency-Key header is required for social generation.");
         }
         // The generic job entry accepts Social input as JSON, so it must pass through
         // the same mapper and validator as Social Studio before CreateAsync can reserve
@@ -68,10 +73,19 @@ public sealed class GenerationJobsController(
             {
                 return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
             }
+
+            var preflight = await costControl.CheckPreflightAsync(
+                socialInput.WorkspaceId,
+                UsageFeature.Social,
+                SocialGenerationCostEstimator.Estimate(socialOptions.Value),
+                cancellationToken);
+            if (!preflight.Allowed)
+                return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+            request.EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd;
         }
         try
         {
-            var job = await jobs.CreateAsync(GetUserId(), request, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);
+            var job = await jobs.CreateAsync(GetUserId(), request, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return CreatedAtAction(nameof(Get), new { id = job.Id }, GenerationJobContractMapper.ToDto(job));
         }
         catch (GenerationJobForbiddenException) { return Forbid(); }

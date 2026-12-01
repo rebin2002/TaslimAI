@@ -87,6 +87,17 @@ public static class SocialGenerationContractMapper
     public static string? NormalizeOptional(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     public static string SerializeInput(SocialGenerationInput input) => JsonSerializer.Serialize(input);
 
+    // Job titles derive from the user prompt. Cutting at the 160-character
+    // boundary must never split a surrogate pair or persist invalid JSON text.
+    public static string BuildJobTitle(string prompt)
+    {
+        if (prompt.Length <= 160) return prompt;
+        var length = 160;
+        if (char.IsHighSurrogate(prompt[length - 1]) && length < prompt.Length && char.IsLowSurrogate(prompt[length]))
+            length -= 1;
+        return prompt[..length];
+    }
+
     public static bool TryDeserializeInput(string json, out SocialGenerationInput? input)
     {
         try

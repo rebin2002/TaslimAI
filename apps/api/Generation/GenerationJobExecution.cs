@@ -422,7 +422,7 @@ public sealed class GenerationJobService(
         var requestFingerprint = ComputeRequestFingerprint(request.WorkspaceId, request.ProjectId, normalizedJobType, normalizedTitle, request.InputJson, request.EstimatedProviderCostUsd, retryOfJobId);
         if (existingJob is not null)
         {
-            if (!string.Equals(existingJob.RequestFingerprint, requestFingerprint, StringComparison.Ordinal))
+            if (!IsRequestReplay(existingJob, requestFingerprint, request, normalizedJobType, normalizedTitle, retryOfJobId))
                 throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
             return existingJob;
         }
@@ -503,7 +503,7 @@ public sealed class GenerationJobService(
                 db.Entry(candidateTake).State = EntityState.Detached;
             var existing = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
             if (existing is null) throw;
-            if (!string.Equals(existing.RequestFingerprint, requestFingerprint, StringComparison.Ordinal))
+            if (!IsRequestReplay(existing, requestFingerprint, request, normalizedJobType, normalizedTitle, retryOfJobId))
                 throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
             return existing;
         }
@@ -717,6 +717,45 @@ public sealed class GenerationJobService(
             estimatedProviderCostUsd,
             retryOfJobId,
         }))));
+
+    private static bool IsRequestReplay(
+        GenerationJob existingJob,
+        string requestedFingerprint,
+        CreateGenerationJobRequest request,
+        string normalizedJobType,
+        string? normalizedTitle,
+        Guid? retryOfJobId)
+    {
+        if (string.Equals(existingJob.RequestFingerprint, requestedFingerprint, StringComparison.Ordinal)) return true;
+        if (!string.Equals(normalizedJobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+            || retryOfJobId.HasValue
+            || existingJob.RetryOfJobId.HasValue
+            || existingJob.WorkspaceId != request.WorkspaceId
+            || existingJob.ProjectId != request.ProjectId
+            || !string.Equals(existingJob.JobType, normalizedJobType, StringComparison.OrdinalIgnoreCase)
+            || !SocialGenerationContractMapper.TryDeserializeRequestInput(existingJob.InputJson, out var storedInput)
+            || storedInput is null
+            || !SocialGenerationContractMapper.TryDeserializeRequestInput(request.InputJson, out var requestedInput)
+            || requestedInput is null)
+        {
+            return false;
+        }
+
+        // Historical generic Social rows may have stored request-shaped JSON, may
+        // have no request fingerprint, or may have fingerprinted a different server
+        // estimate. Compare normalized provider intent rather than letting that
+        // metadata force a second reservation; malformed or changed input still fails closed.
+        var sameInput = string.Equals(
+            SocialGenerationContractMapper.SerializeInput(storedInput),
+            SocialGenerationContractMapper.SerializeInput(requestedInput),
+            StringComparison.Ordinal);
+        if (!sameInput) return false;
+
+        var derivedTitle = SocialGenerationContractMapper.BuildJobTitle(requestedInput.Prompt);
+        return string.Equals(existingJob.Title, normalizedTitle, StringComparison.Ordinal)
+            || (existingJob.Title is null && string.Equals(normalizedTitle, derivedTitle, StringComparison.Ordinal))
+            || (normalizedTitle is null && string.Equals(existingJob.Title, derivedTitle, StringComparison.Ordinal));
+    }
 
     private static GenerationCostEstimate? ParseCostEstimate(string? json)
     {

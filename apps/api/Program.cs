@@ -621,6 +621,7 @@ app.Use(async (context, next) =>
     await next();
 });
 app.UseAuthentication();
+app.UseMiddleware<SocialGenerationRateLimitClassificationMiddleware>();
 app.UseRateLimiter();
 app.UseMiddleware<AntiforgeryValidationMiddleware>();
 app.UseAuthorization();
