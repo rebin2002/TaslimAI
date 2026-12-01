@@ -18,6 +18,13 @@ internal sealed partial class AcademicSearchTopics
     private static readonly HashSet<string> Connectives = new(StringComparer.OrdinalIgnoreCase)
         { "a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with", "what", "when", "where", "which", "why", "how", "do", "does", "did", "is", "are", "has", "have", "في", "من", "على", "و", "لە", "وە" };
 
+    // These words frame a research question. A deliberately supplied keyword stays literal.
+    private static readonly HashSet<string> QuestionFraming = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "study", "studies", "research", "evidence", "evaluate", "evaluates", "evaluated",
+        "examine", "examines", "examined", "investigate", "investigates", "investigated",
+    };
+
     public AcademicSearchTopics(IReadOnlyList<string> keywords, string? geographicScope, params string?[] fallback)
     {
         var scope = geographicScope?.Trim() ?? "";
@@ -34,7 +41,7 @@ internal sealed partial class AcademicSearchTopics
             .GroupBy(word => word, StringComparer.OrdinalIgnoreCase).Where(group => group.Count() > 1)
             .Select(group => group.Key).ToArray();
         fallbackWords = terms.Length > 0 ? [] : fallback.OfType<string>()
-            .Select(value => SubjectWords(value).SelectMany(FallbackParts).Distinct(StringComparer.OrdinalIgnoreCase).Take(60).ToArray())
+            .Select(value => QuestionSubjectWords(value).SelectMany(FallbackParts).Distinct(StringComparer.OrdinalIgnoreCase).Take(60).ToArray())
             .FirstOrDefault(words => words.Length > 0) ?? [];
 
     }
@@ -49,6 +56,8 @@ internal sealed partial class AcademicSearchTopics
 
     internal IReadOnlyList<string> SubjectPhrases => keywords;
     internal IEnumerable<string> SubjectWords(string text) => Words(text).Where(IsSubjectWord);
+
+    internal IEnumerable<string> QuestionSubjectWords(string text) => SubjectWords(text).Where(word => !QuestionFraming.Contains(word));
 
     private IEnumerable<string> FallbackParts(string word)
     {

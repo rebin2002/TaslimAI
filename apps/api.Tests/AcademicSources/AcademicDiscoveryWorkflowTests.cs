@@ -130,7 +130,7 @@ public sealed class AcademicDiscoveryWorkflowTests
     {
         const string subject = "pharmaceutical market access";
         const string regional = "pharmaceutical market access Kurdistan";
-        const string contextTerm = "pharmaceutical regulatory Iraq";
+        const string contextTerm = "pharmaceutical regulation Iraq";
         var request = AcademicWorkflowFixtures.Request("catalog-fairness") with
         {
             Keywords = [subject, "regulatory affairs"], GeographicScope = "Kurdistan Region of Iraq",
@@ -234,6 +234,39 @@ public sealed class AcademicDiscoveryWorkflowTests
         var york = new AcademicSearchTopics(["access"], "New York");
         Assert.Equal(0, york.GeographicFocus(book with { Title = "A new approach to pharmacy" }));
         Assert.Equal(2, york.GeographicFocus(book with { Title = "A New York pharmacy" }));
+    }
+
+    [Fact]
+    public void One_direct_local_study_is_visible_in_the_first_three_without_reordering_other_candidates()
+    {
+        var topics = new AcademicSearchTopics(["pharmaceutical market access", "regulatory affairs", "regulatory authorities"],
+            "Kurdistan Region of Iraq");
+        var article = new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W1",
+            Title = "Pharmaceutical market access in emerging markets", SourceType = "journal_article", AccessLevel = CatalogAccess.Abstract };
+        var book = article with { ProviderWorkId = "W2", Title = "Pharmaceutical market access in developed markets", SourceType = "book" };
+        var comparator = article with { ProviderWorkId = "W3", Title = "Pharmaceutical market access in Türkiye" };
+        var weakTitle = article with { ProviderWorkId = "W4", Title = "Microbial safety of products in Iraq",
+            Abstract = "The introduction mentions pharmaceutical market access and regulatory affairs." };
+        var metadata = article with { ProviderWorkId = "W5", Title = "Challenges of Iraq Pharmaceutical Market Post-2003" };
+        var studied = article with { ProviderWorkId = "W6", Title = "Pharmaceutical regulations in Iraq",
+            Abstract = "We examined regulations and the role of regulatory authorities in market access." };
+        var all = new[] { article, book, comparator, weakTitle, metadata, studied };
+        Assert.Equal(new[] { article, book, studied, comparator, weakTitle, metadata },
+            AcademicDiscoverStageHandler.SelectWithinLimit(all, topics, all.Length));
+        Assert.Equal(new[] { article }, AcademicDiscoverStageHandler.SelectWithinLimit(all, topics, 1));
+        Assert.Equal(new[] { article, book, comparator, weakTitle },
+            AcademicDiscoverStageHandler.SelectWithinLimit(all[..4], topics, 4));
+    }
+
+    [Fact]
+    public void A_single_subject_in_a_question_does_not_need_to_match_the_research_framing_words()
+    {
+        var topics = new AcademicSearchTopics([], null, "Which studies evaluate teamwork?");
+        var book = new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W1", SourceType = "book",
+            AccessLevel = CatalogAccess.Abstract, Title = "Teamwork in education", Abstract = "Students reported greater participation." };
+        Assert.True(topics.Relevance(book) > 0);
+        Assert.Equal(0, topics.Relevance(book with { Title = "Studies that evaluate participation" }));
+        Assert.True(new AcademicSearchTopics(["research"], null).Relevance(book with { Title = "Research in education" }) > 0);
     }
 
     [Theory]

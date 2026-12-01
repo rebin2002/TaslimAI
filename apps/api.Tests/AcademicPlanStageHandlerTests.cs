@@ -174,8 +174,22 @@ public sealed class AcademicPlanStageHandlerTests
                 "stakeholder engagement", "Kurdistan Medicines Control Authority"],
             PopulationOrContext = "Purposive sampling and semi-structured interviews with company employees.",
         };
-        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "pharmaceutical regulatory Iraq",
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "pharmaceutical regulation Iraq",
             "pharmaceutical market access" }, AcademicPlanSearchQueries.Build(brief));
+        Assert.Contains("regulatory affairs", brief.Keywords);
+    }
+
+    [Fact]
+    public void A_literal_regulatory_phrase_stays_intact_in_scoped_and_global_queries()
+    {
+        var brief = AcademicWorkflowFixtures.Request("energy-question") with
+        {
+            Keywords = ["renewable energy", "regulatory affairs"], GeographicScope = "Kenya",
+        };
+        Assert.Equal(new[] { "renewable energy Kenya", "regulatory affairs Kenya", "renewable energy" },
+            AcademicPlanSearchQueries.Build(brief));
+        Assert.Equal(new[] { "regulatory affairs Kenya", "regulatory affairs" },
+            AcademicPlanSearchQueries.Build(brief with { Keywords = ["regulatory affairs"] }));
     }
 
     [Theory]

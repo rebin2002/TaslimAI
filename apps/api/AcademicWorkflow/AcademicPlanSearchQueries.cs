@@ -26,7 +26,16 @@ internal static partial class AcademicPlanSearchQueries
                 .GroupBy(word => word, StringComparer.OrdinalIgnoreCase)
                 .Where(group => group.Count() > 1).Select(group => group.Key).Take(3).ToArray();
             if (recurring.Length >= 2 && !recurring.SequenceEqual(topics.SubjectWords(lead), StringComparer.OrdinalIgnoreCase))
+            {
                 secondary = string.Join(" ", recurring);
+                // A detached trailing adjective names a process in a compact catalog search.
+                // Keep the student's literal phrases (such as "regulatory affairs") intact.
+                if (recurring[^1] == "regulatory" && !phrases.Contains(secondary, StringComparer.OrdinalIgnoreCase))
+                {
+                    recurring[^1] = "regulation";
+                    secondary = string.Join(" ", recurring);
+                }
+            }
         }
 
         var scope = brief.GeographicScope?.Trim();

@@ -181,7 +181,29 @@ public sealed class AcademicDiscoverStageHandler(
     internal static IReadOnlyList<CatalogRecord> SelectWithinLimit(CatalogRecord[] eligible, AcademicSearchTopics topics, int limit)
     {
         var selected = eligible.Take(limit).ToList();
-        if (selected.Count < 2 || eligible.Length <= limit) return selected;
+        if (selected.Count < 2) return selected;
+        // Surface one directly local work when its title independently addresses the
+        // approved subject. A generic local title with a passing abstract match stays in
+        // the ordinary ranking. Prefer a reviewable abstract to a reading lead.
+        var localTitle = eligible.Where(source => !source.FlaggedRetracted && topics.GeographicFocus(source) == 2 &&
+                topics.Relevance(source with { Abstract = null }) > 0)
+            .OrderByDescending(source => !string.IsNullOrWhiteSpace(source.Abstract))
+            .ThenByDescending(topics.Relevance).FirstOrDefault();
+        if (localTitle is not null)
+        {
+            var index = selected.IndexOf(localTitle);
+            if (index is >= 0 and < 3) return selected;
+            if (index < 0)
+            {
+                index = selected.FindLastIndex(source => IsBook(source) == IsBook(localTitle));
+                if (index < 0) index = selected.Count - 1;
+            }
+            selected.RemoveAt(index);
+            selected.Insert(Math.Min(2, index), localTitle);
+            return selected;
+        }
+
+        if (eligible.Length <= limit) return selected;
         var bestSelectedFocus = selected.Max(topics.GeographicFocus);
         if (bestSelectedFocus == 2) return selected;
 
