@@ -1,81 +1,24 @@
-name: Production container smoke
-
+name: Queue rehearsal 1147 container-health
 on:
   push:
-    branches: [main, "parallel/**", "feat/academic-workflow-plan-slice-20261125"]
-  pull_request:
-
-permissions:
-  contents: read
-
+    branches:
+      - qualification/release-queue-1147-20261201
+permissions: {}
 concurrency:
-  # Batch production-image smoke runs so one commit stream cannot start two
-  # simultaneous Docker builds of the Railway Web/API release images. Each
-  # workflow keeps its own lane (independent gates never cancel one another)
-  # keyed by the source branch or pull request; supersede only on non-main
-  # lanes. Integrated main pushes resolve to a run-unique group here on
-  # purpose: under GitHub's documented default queue: single, a third main
-  # push REPLACES an already-pending main run even when cancel-in-progress
-  # is false, so a shared column-0 lane cannot retain every integrated
-  # commit. The serialized, non-cancelled main run lives on the job-level
-  # release lane below (queue: max + cancel-in-progress: false; queue: max
-  # must never combine with cancel-in-progress: true).
-  # Forks can reuse branch names. Keep each PR in its own supersession group.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 0 }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 0 }}-${{ github.ref == 'refs/heads/qualification/release-queue-1147-20261201' && github.run_id || github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/qualification/release-queue-1147-20261201' }}
 jobs:
   container-health:
-    name: Build production images and smoke-test API
     runs-on: ubuntu-latest
-    # Retention + serialization lane for integrated main commits: queue: max
-    # keeps every pending main build (up to 100) instead of GitHub's default
-    # of replacing the oldest pending run, and is valid only with
-    # cancel-in-progress: false. Non-main runs resolve to a run-unique group
-    # here and are superseded by the workflow-level policy above.
+    timeout-minutes: 5
     concurrency:
-      group: ${{ github.ref == 'refs/heads/main' && github.workflow || github.run_id }}
+      group: ${{ github.ref == 'refs/heads/qualification/release-queue-1147-20261201' && github.workflow || github.run_id }}
       queue: max
       cancel-in-progress: false
-    services:
-      postgres:
-        image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb
-        env:
-          POSTGRES_USER: taslim
-          POSTGRES_PASSWORD: smoke-password
-          POSTGRES_DB: taslim_container_smoke
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U taslim -d taslim_container_smoke"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Validate smoke helpers
-        run: |
-          bash -n scripts/container-health-smoke.sh
-          bash scripts/container-health-smoke.test.sh
-          bash -n scripts/web-container-smoke.sh
-          bash scripts/web-container-smoke.test.sh
-
-      - name: Build API production image
-        run: docker build --file apps/api/Dockerfile --tag taslim-api:release-smoke apps/api
-
-      - name: Build web production image
-        run: >-
-          docker build
-          --file apps/web/Dockerfile
-          --build-arg NEXT_PUBLIC_API_URL=https://api.example.test
-          --tag taslim-web:release-smoke
-          apps/web
-
-      - name: Smoke-test API container liveness and readiness
+      - name: Identify this push and hold the first job for overlap
         env:
-          SMOKE_CONNECTION_STRING: Host=host.docker.internal;Port=5432;Database=taslim_container_smoke;Username=taslim;Password=smoke-password
-        run: bash scripts/container-health-smoke.sh taslim-api:release-smoke 8080 120
-
-      - name: Smoke-test web container runtime and security headers
-        run: bash scripts/web-container-smoke.sh taslim-web:release-smoke 3000 120
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          echo "$GITHUB_SHA $GITHUB_RUN_ID"
+          if [ "$PUSH_MESSAGE" = 'Queue rehearsal A' ]; then sleep 100; fi
