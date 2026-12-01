@@ -254,6 +254,19 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
             : null;
         var subscription = await GetSubscriptionAsync(workspaceId, subscriptionId, cancellationToken);
+        if (periodEnd < subscription.CurrentPeriodEnd)
+        {
+            // A late renewal remains a real historical payment: record its audit and provision
+            // its period/credit lot, but do not let it reactivate, cancel, or otherwise rewrite
+            // the subscription state that already describes a newer billing period.
+            var historicalPlan = await db.Plans.SingleAsync(item => item.Id == subscription.PlanId, cancellationToken);
+            AddLifecycleEvent(subscription, SubscriptionLifecycleEventType.Renewed, "payment", reason);
+            await db.SaveChangesAsync(cancellationToken);
+            await EnsurePeriodAndGrantAsync(subscription, historicalPlan, periodStart, periodEnd,
+                $"subscription renewal: {reason}", cancellationToken);
+            if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
+            return subscription;
+        }
         if (subscription.CancelAtPeriodEnd)
         {
             subscription.Status = SubscriptionStatus.Cancelled;

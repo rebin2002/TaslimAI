@@ -50,8 +50,10 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
     [DisposablePostgresFact]
     public async Task Cancelled_document_receipts_count_once_for_daily_and_monthly_limits_without_changing_quotes_or_refunds()
     {
-        var now = DateTime.UtcNow;
-        var reservedAt = new DateTime(now.Ticks / 10 * 10, DateTimeKind.Utc).AddMinutes(-2);
+        var now = new DateTime(DateTime.UtcNow.Ticks / 10 * 10, DateTimeKind.Utc);
+        // Anchor the canonical reservation at this UTC day's inclusive start. Subtracting a short
+        // offset from UtcNow can cross midnight and turn the intended daily-window row into yesterday's.
+        var reservedAt = now.Date;
         await using (var seed = new TaslimDbContext(options))
         {
             var (user, workspace) = AddOwner(seed);
@@ -66,9 +68,9 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
                 Status = UsageTransactionStatus.Cancelled, CreatedAt = reservedAt,
             });
             AddAttempt(seed, cancelled.Job, 1, 0.30m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled,
-                startedAt: reservedAt.AddSeconds(1), completedAt: reservedAt.AddMinutes(1));
+                startedAt: reservedAt, completedAt: now);
             AddAttempt(seed, cancelled.Job, 2, 0.10m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled,
-                startedAt: reservedAt.AddMinutes(1), completedAt: reservedAt.AddMinutes(2));
+                startedAt: reservedAt, completedAt: now);
             // Only a confirmed, nonnegative USD receipt is eligible, matching the established
             // cancelled-Presentation path; unknown, malformed, and non-USD reports are not amounts.
             AddAttempt(seed, cancelled.Job, 3, 5m, false, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now);
@@ -87,15 +89,15 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
             refunded.Reservation.BillableAt = reservedAt;
             refunded.Reservation.CompletedAt = reservedAt;
             refunded.Reservation.ActualRecordedAt = reservedAt;
-            refunded.Reservation.RefundedAt = reservedAt.AddMinutes(1);
+            refunded.Reservation.RefundedAt = now;
             AddAttempt(seed, refunded.Job, 1, 0.15m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Succeeded,
-                reservedAt, reservedAt.AddMinutes(1));
+                reservedAt, now);
             seed.UsageTransactionAdjustments.Add(new UsageTransactionAdjustment
             {
                 Id = Guid.NewGuid(), WorkspaceId = workspace, UsageTransactionId = refunded.Reservation.Id,
                 Type = UsageTransactionAdjustmentType.Refund, AmountUsd = RefundCharge, Currency = UsageCurrencies.Usd,
                 IdempotencyKey = $"usage:{refunded.Reservation.Id:N}:refund", Reason = "Synthetic customer refund",
-                CreatedAt = reservedAt.AddMinutes(1),
+                CreatedAt = now,
             });
             await seed.SaveChangesAsync();
 
@@ -129,7 +131,7 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
             Assert.True(refundedRow.ProviderCostKnown);
             Assert.Equal(RefundCharge, refundedRow.ChargedAmount);
             Assert.Equal(RefundCharge, refundedRow.ReversedAmount);
-            Assert.Equal(reservedAt.AddMinutes(1), refundedRow.RefundedAt);
+            Assert.Equal(now, refundedRow.RefundedAt);
             var adjustment = await seed.UsageTransactionAdjustments.AsNoTracking().SingleAsync(row => row.UsageTransactionId == refunded.Reservation.Id);
             Assert.Equal(UsageTransactionAdjustmentType.Refund, adjustment.Type);
             Assert.Equal(RefundCharge, adjustment.AmountUsd);

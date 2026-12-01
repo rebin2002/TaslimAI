@@ -26,6 +26,8 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
     private static readonly DateTime PeriodTwoEnd = new(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
     private static readonly DateTime PeriodThreeStart = new(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
     private static readonly DateTime PeriodThreeEnd = new(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime PeriodFourStart = new(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime PeriodFourEnd = new(2026, 5, 1, 0, 0, 0, DateTimeKind.Utc);
     private const long Allowance = 500;
 
     private readonly string schema = $"late_renewal_{Guid.NewGuid():N}";
@@ -68,9 +70,13 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
         await RenewAsync(first, PeriodThreeStart, PeriodThreeEnd, "provider:p3:first");
         await RenewAsync(unrelated, PeriodTwoStart, PeriodTwoEnd, "provider:unrelated:p2");
 
-        // P2 arrives after P3 and is redelivered under a second delivery identity.
-        await RenewAsync(first, PeriodTwoStart, PeriodTwoEnd, "provider:p2:late");
-        await RenewAsync(first, PeriodTwoStart, PeriodTwoEnd, "provider:p2:duplicate");
+        // P2 arrives after P3 through the real webhook dispatcher and is redelivered with the
+        // same provider event identity. The event ledger, renewal audit and credit grant stay once.
+        var lateDelivery = await DeliverRenewalWebhookAsync(first, PeriodTwoStart, PeriodTwoEnd, "evt-p2-late");
+        var duplicate = await DeliverRenewalWebhookAsync(first, PeriodTwoStart, PeriodTwoEnd, "evt-p2-late", lateDelivery.PaymentAttemptId);
+        Assert.True(lateDelivery.Result.Accepted, lateDelivery.Result.Code);
+        Assert.True(duplicate.Result.Duplicate);
+        Assert.Equal("WEBHOOK_DUPLICATE", duplicate.Result.Code);
 
         await using var verify = new TaslimDbContext(options);
         var current = await verify.Subscriptions.AsNoTracking().SingleAsync(row => row.Id == first.Subscription.Id);
@@ -96,6 +102,141 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
         Assert.Equal(PeriodTwoEnd, unrelatedCurrent.CurrentPeriodEnd);
         Assert.Equal(PeriodTwoEnd, unrelatedCurrent.NextRenewalAt);
         Assert.Equal(2, await verify.BillingPeriods.CountAsync(row => row.SubscriptionId == unrelated.Subscription.Id));
+        Assert.Single(await verify.PaymentEvents.Where(row => row.SubscriptionId == first.Subscription.Id).ToListAsync());
+        Assert.Equal(2, await verify.SubscriptionLifecycleEvents.CountAsync(row =>
+            row.SubscriptionId == first.Subscription.Id && row.Type == SubscriptionLifecycleEventType.Renewed));
+    }
+
+    [DisposablePostgresFact]
+    public async Task Older_P2_webhooks_do_not_reactivate_past_due_paused_or_cancelled_P3_subscriptions()
+    {
+        foreach (var status in new[] { SubscriptionStatus.PastDue, SubscriptionStatus.Paused, SubscriptionStatus.Cancelled })
+        {
+            var subscription = await SeedSubscriptionAsync($"late-state-{status}");
+            await ActivateAsync(subscription);
+            var p3 = await DeliverRenewalWebhookAsync(subscription, PeriodThreeStart, PeriodThreeEnd, $"evt-p3-state-{status}");
+            Assert.True(p3.Result.Accepted, p3.Result.Code);
+
+            var statusUpdatedAt = PeriodThreeEnd.AddDays(2);
+            await SetSubscriptionStateAsync(subscription.Subscription.Id, status, cancelAtPeriodEnd: false, statusUpdatedAt);
+            var late = await DeliverRenewalWebhookAsync(subscription, PeriodTwoStart, PeriodTwoEnd, $"evt-p2-state-{status}");
+            Assert.True(late.Result.Accepted, late.Result.Code);
+            var duplicate = await DeliverRenewalWebhookAsync(subscription, PeriodTwoStart, PeriodTwoEnd,
+                $"evt-p2-state-{status}", late.PaymentAttemptId);
+            Assert.True(duplicate.Result.Duplicate);
+
+            await using var verify = new TaslimDbContext(options);
+            var current = await verify.Subscriptions.AsNoTracking().SingleAsync(row => row.Id == subscription.Subscription.Id);
+            Assert.Equal(status, current.Status);
+            Assert.False(current.CancelAtPeriodEnd);
+            Assert.Equal(PeriodThreeStart, current.CurrentPeriodStart);
+            Assert.Equal(PeriodThreeEnd, current.CurrentPeriodEnd);
+            Assert.Equal(PeriodThreeEnd, current.NextRenewalAt);
+            Assert.Equal(statusUpdatedAt, current.UpdatedAt);
+
+            var p2 = await verify.BillingPeriods.AsNoTracking().SingleAsync(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodTwoStart);
+            Assert.Equal(BillingPeriodStatus.Expired, p2.Status);
+            Assert.Equal(PeriodTwoEnd, p2.ClosedAt);
+            var p3Period = await verify.BillingPeriods.AsNoTracking().SingleAsync(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodThreeStart);
+            Assert.Equal(BillingPeriodStatus.Open, p3Period.Status);
+            Assert.Null(p3Period.ClosedAt);
+            Assert.Equal(3, await verify.BillingPeriods.CountAsync(row => row.SubscriptionId == subscription.Subscription.Id));
+            Assert.Equal(3, await verify.CreditLedgerEntries.CountAsync(row => row.WorkspaceId == subscription.Workspace.Id));
+            Assert.Equal(Allowance * 3, await verify.CreditLedgerEntries.Where(row => row.WorkspaceId == subscription.Workspace.Id)
+                .SumAsync(row => (long?)row.Amount) ?? 0);
+            Assert.Equal(2, await verify.PaymentEvents.CountAsync(row => row.SubscriptionId == subscription.Subscription.Id));
+            Assert.Equal(2, await verify.SubscriptionLifecycleEvents.CountAsync(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.Type == SubscriptionLifecycleEventType.Renewed));
+            Assert.Equal(PaymentAttemptStatus.Succeeded, (await verify.PaymentAttempts.AsNoTracking()
+                .SingleAsync(row => row.Id == late.PaymentAttemptId)).Status);
+        }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Older_P2_webhook_preserves_P3_scheduled_cancellation_but_timely_P4_still_cancels()
+    {
+        var subscription = await SeedSubscriptionAsync("late-scheduled-cancel");
+        await ActivateAsync(subscription);
+        var p3 = await DeliverRenewalWebhookAsync(subscription, PeriodThreeStart, PeriodThreeEnd, "evt-p3-scheduled-cancel");
+        Assert.True(p3.Result.Accepted, p3.Result.Code);
+        await using (var cancellationRequest = new TaslimDbContext(options))
+        {
+            await NewLifecycle(cancellationRequest).SetCancelAtPeriodEndAsync(
+                subscription.Workspace.Id, subscription.Subscription.Id, true, "Synthetic user cancellation request.");
+        }
+        DateTime scheduledAt;
+        await using (var snapshot = new TaslimDbContext(options))
+            scheduledAt = await snapshot.Subscriptions.AsNoTracking().Where(row => row.Id == subscription.Subscription.Id)
+                .Select(row => row.UpdatedAt).SingleAsync();
+
+        var late = await DeliverRenewalWebhookAsync(subscription, PeriodTwoStart, PeriodTwoEnd, "evt-p2-scheduled-cancel");
+        Assert.True(late.Result.Accepted, late.Result.Code);
+        var duplicate = await DeliverRenewalWebhookAsync(subscription, PeriodTwoStart, PeriodTwoEnd,
+            "evt-p2-scheduled-cancel", late.PaymentAttemptId);
+        Assert.True(duplicate.Result.Duplicate);
+
+        await using (var verify = new TaslimDbContext(options))
+        {
+            var current = await verify.Subscriptions.AsNoTracking().SingleAsync(row => row.Id == subscription.Subscription.Id);
+            Assert.Equal(SubscriptionStatus.Active, current.Status);
+            Assert.True(current.CancelAtPeriodEnd);
+            Assert.Equal(PeriodThreeStart, current.CurrentPeriodStart);
+            Assert.Equal(PeriodThreeEnd, current.CurrentPeriodEnd);
+            Assert.Equal(PeriodThreeEnd, current.NextRenewalAt);
+            Assert.Equal(scheduledAt, current.UpdatedAt);
+            var p2 = await verify.BillingPeriods.AsNoTracking().SingleAsync(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodTwoStart);
+            Assert.Equal(BillingPeriodStatus.Expired, p2.Status);
+            Assert.Equal(PeriodTwoEnd, p2.ClosedAt);
+            var p3Period = await verify.BillingPeriods.AsNoTracking().SingleAsync(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodThreeStart);
+            Assert.Equal(BillingPeriodStatus.Open, p3Period.Status);
+            Assert.Equal(3, await verify.CreditLedgerEntries.CountAsync(row => row.WorkspaceId == subscription.Workspace.Id));
+            Assert.Equal(2, await verify.SubscriptionLifecycleEvents.CountAsync(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.Type == SubscriptionLifecycleEventType.Renewed));
+            Assert.Empty(await verify.SubscriptionLifecycleEvents.Where(row =>
+                row.SubscriptionId == subscription.Subscription.Id && row.Type == SubscriptionLifecycleEventType.Cancelled).ToListAsync());
+            Assert.Equal(2, await verify.PaymentEvents.CountAsync(row => row.SubscriptionId == subscription.Subscription.Id));
+        }
+
+        // A real timely P4 renewal still executes the existing cancel-at-period-end transition.
+        var p4 = await DeliverRenewalWebhookAsync(subscription, PeriodFourStart, PeriodFourEnd, "evt-p4-cancel");
+        Assert.True(p4.Result.Accepted, p4.Result.Code);
+        await using var final = new TaslimDbContext(options);
+        var cancelled = await final.Subscriptions.AsNoTracking().SingleAsync(row => row.Id == subscription.Subscription.Id);
+        Assert.Equal(SubscriptionStatus.Cancelled, cancelled.Status);
+        Assert.True(cancelled.CancelAtPeriodEnd);
+        Assert.False(await final.BillingPeriods.AnyAsync(row =>
+            row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodFourStart));
+        Assert.Equal(3, await final.CreditLedgerEntries.CountAsync(row => row.WorkspaceId == subscription.Workspace.Id));
+    }
+
+    [DisposablePostgresFact]
+    public async Task Equal_P3_webhook_retains_current_equal_period_recovery_and_does_not_double_grant()
+    {
+        var subscription = await SeedSubscriptionAsync("equal-p3-recovery");
+        await ActivateAsync(subscription);
+        var p3 = await DeliverRenewalWebhookAsync(subscription, PeriodThreeStart, PeriodThreeEnd, "evt-p3-equal-first");
+        Assert.True(p3.Result.Accepted, p3.Result.Code);
+        var statusUpdatedAt = DateTime.UtcNow.AddHours(-1);
+        await SetSubscriptionStateAsync(subscription.Subscription.Id, SubscriptionStatus.PastDue, false, statusUpdatedAt);
+
+        var equal = await DeliverRenewalWebhookAsync(subscription, PeriodThreeStart, PeriodThreeEnd, "evt-p3-equal-replay");
+        Assert.True(equal.Result.Accepted, equal.Result.Code);
+
+        await using var verify = new TaslimDbContext(options);
+        var current = await verify.Subscriptions.AsNoTracking().SingleAsync(row => row.Id == subscription.Subscription.Id);
+        Assert.Equal(SubscriptionStatus.Active, current.Status);
+        Assert.Equal(PeriodThreeStart, current.CurrentPeriodStart);
+        Assert.Equal(PeriodThreeEnd, current.CurrentPeriodEnd);
+        Assert.Equal(PeriodThreeEnd, current.NextRenewalAt);
+        Assert.True(current.UpdatedAt > statusUpdatedAt);
+        Assert.Equal(2, await verify.BillingPeriods.CountAsync(row => row.SubscriptionId == subscription.Subscription.Id));
+        Assert.Equal(2, await verify.CreditLedgerEntries.CountAsync(row => row.WorkspaceId == subscription.Workspace.Id));
+        Assert.Equal(2, await verify.SubscriptionLifecycleEvents.CountAsync(row =>
+            row.SubscriptionId == subscription.Subscription.Id && row.Type == SubscriptionLifecycleEventType.Renewed));
     }
 
     [DisposablePostgresFact]
@@ -194,6 +335,36 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
             start, end, deliveryKey, reason);
     }
 
+    private async Task SetSubscriptionStateAsync(Guid subscriptionId, SubscriptionStatus status,
+        bool cancelAtPeriodEnd, DateTime updatedAt)
+    {
+        await using var db = new TaslimDbContext(options);
+        var subscription = await db.Subscriptions.SingleAsync(row => row.Id == subscriptionId);
+        subscription.Status = status;
+        subscription.CancelAtPeriodEnd = cancelAtPeriodEnd;
+        subscription.UpdatedAt = updatedAt;
+        await db.SaveChangesAsync();
+    }
+
+    private async Task<(WebhookProcessingResult Result, Guid PaymentAttemptId)> DeliverRenewalWebhookAsync(
+        (Workspace Workspace, Plan Plan, Subscription Subscription) seeded,
+        DateTime periodStart, DateTime periodEnd, string providerEventReference, Guid? existingPaymentAttemptId = null)
+    {
+        await using var db = new TaslimDbContext(options);
+        var lifecycle = NewLifecycle(db);
+        var paymentAttemptId = existingPaymentAttemptId ?? (await lifecycle.RecordPaymentAttemptAsync(
+            seeded.Workspace.Id, "fake", $"attempt:{providerEventReference}", 9m, "USD",
+            subscriptionId: seeded.Subscription.Id)).Id;
+        var providerEvent = new ProviderPaymentEvent(
+            providerEventReference, PaymentEventType.RenewalSucceeded, seeded.Workspace.Id, seeded.Subscription.Id,
+            null, paymentAttemptId, $"payment:{providerEventReference}", 9m, "USD", DateTime.UtcNow,
+            "Synthetic provider renewal delivery.", null, periodStart, periodEnd, false);
+        var webhook = new PaymentWebhookService(db, [new SyntheticPaymentProvider(providerEvent)], lifecycle,
+            NullLogger<PaymentWebhookService>.Instance);
+        var result = await webhook.ProcessAsync("fake", "synthetic-webhook-payload", "valid");
+        return (result, paymentAttemptId);
+    }
+
     private static PaymentLifecycleService NewLifecycle(TaslimDbContext db) => new(
         db,
         new CreditLedgerService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = false })),
@@ -253,5 +424,20 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
         public Task CreateGenerationFailedAsync(Guid jobId, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task CreateGenerationAttentionAsync(Guid jobId, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task CreateBillingPaymentFailedAsync(Guid workspaceId, Guid paymentAttemptId, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class SyntheticPaymentProvider(ProviderPaymentEvent paymentEvent) : IPaymentProvider
+    {
+        public string Key => "fake";
+        public IWebhookSignatureVerifier WebhookSignatureVerifier { get; } = new SyntheticSignatureVerifier();
+        public Task<ProviderCheckoutSessionResult> CreateCheckoutSessionAsync(
+            ProviderCheckoutRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ProviderCheckoutSessionResult("synthetic-session", "https://example.test/checkout", DateTime.UtcNow.AddMinutes(10)));
+        public ProviderPaymentEvent ParseWebhook(string rawPayload) => paymentEvent;
+    }
+
+    private sealed class SyntheticSignatureVerifier : IWebhookSignatureVerifier
+    {
+        public bool Verify(string rawPayload, string signature) => signature == "valid";
     }
 }
