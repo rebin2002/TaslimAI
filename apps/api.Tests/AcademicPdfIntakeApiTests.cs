@@ -50,7 +50,14 @@ public partial class AcademicProjectsApiTests
         var pdf = new PdfDocumentBuilder();
         var font = pdf.AddStandard14Font(Standard14Font.Helvetica);
         pdf.AddPage(300, 120).AddText("Cover", 10, new PdfPoint(10, 80), font);
-        pdf.AddPage(300, 120).AddText(passage, 10, new PdfPoint(10, 80), font);
+        // Visual word gaps in many publisher PDFs come from independently positioned
+        // text runs. The page can be quoted normally even though it encodes no space glyphs.
+        var page = pdf.AddPage(300, 120);
+        page.AddText("The", 10, new PdfPoint(10, 80), font);
+        page.AddText("team", 10, new PdfPoint(32, 80), font);
+        page.AddText("reviewed", 10, new PdfPoint(60, 80), font);
+        page.AddText("market", 10, new PdfPoint(105, 80), font);
+        page.AddText("access.", 10, new PdfPoint(145, 80), font);
         using var form = new MultipartFormDataContent();
         var bytes = new ByteArrayContent(pdf.Build());
         bytes.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
@@ -67,7 +74,11 @@ public partial class AcademicProjectsApiTests
         Assert.Null(stored.ProjectId);
         Assert.Null(stored.ConversationId);
 
-        object Selection(long expectedRevision, int pageNumber) => new { fileId, expectedRevision, pageNumber, passage, title = "Test research source" };
+        object Selection(long expectedRevision, int pageNumber) => new
+        {
+            fileId, expectedRevision, pageNumber, passage, title = "Test research source",
+            authors = new[] { "Fernández Montero, María Cristina", "de Munnik, Hannie", "Sondej, Agnieszka", "Pérez Domínguez, Ana" },
+        };
         using var otherProject = await PostJsonAsync(client, secondPath + "/pdf", Selection(second.Revision, 2));
         Assert.Equal(HttpStatusCode.NotFound, otherProject.StatusCode);
         using var incorrectPage = await PostJsonAsync(client, firstPath + "/pdf", Selection(revision, 1));
@@ -75,6 +86,9 @@ public partial class AcademicProjectsApiTests
         using var attached = await PostJsonAsync(client, firstPath + "/pdf", Selection(revision, 2));
         Assert.True(attached.IsSuccessStatusCode, await attached.Content.ReadAsStringAsync());
         var source = Assert.Single((await store.LoadAsync(first.ProjectId, default))!.Sources);
+        Assert.Equal("Fernández Montero", source.AuthorByline![0].Family);
+        Assert.Equal("María Cristina Fernández Montero", source.Authors[0]);
+        Assert.Equal("Pérez Domínguez", source.AuthorByline[^1].Family);
         Assert.Null(source.AbstractText);
         Assert.Equal(passage, source.ReviewedPdf!.Passage);
         Assert.Equal(2, source.ReviewedPdf.PageNumber);

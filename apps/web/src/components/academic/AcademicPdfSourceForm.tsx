@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, ApiError, type AcademicPdfPreview } from "@/lib/api";
 import type { SourceChange } from "./AcademicProjectSourceIntake";
 import { asKey, type AcademicTranslate } from "./academicStrings";
@@ -9,7 +9,8 @@ import styles from "./AcademicResearchStudio.module.css";
 const pdfTypes = ["other", "journal_article", "book", "book_chapter", "report", "thesis"] as const;
 const normalize = (value: string) => value.trim().replace(/\s+/gu, " ");
 
-export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onConflict, t }: {
+export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onConflict, t, forManuscript = false }: {
+  forManuscript?: boolean;
   projectId: string;
   revision: number;
   busy: boolean;
@@ -25,6 +26,7 @@ export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onCon
   const [passage, setPassage] = useState("");
   const [title, setTitle] = useState("");
   const [authors, setAuthors] = useState("");
+  const authorHelpId = useId();
   const [year, setYear] = useState("");
   const [doi, setDoi] = useState("");
   const [url, setUrl] = useState("");
@@ -45,7 +47,7 @@ export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onCon
     }
     setLoading(true);
     try {
-      const result = await api.previewAcademicPdf(projectId, file, revision);
+      const result = await (forManuscript ? api.previewAcademicPdf(projectId, file, revision, true) : api.previewAcademicPdf(projectId, file, revision));
       if (!live.current) return;
       setPreview(result);
       setPage(result.pages[0]?.pageNumber ?? 0);
@@ -71,8 +73,8 @@ export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onCon
   function add(event: FormEvent) {
     event.preventDefault();
     if (!preview || !valid || !title.trim() || busy) return;
-    void commit(() => api.addAcademicPdf(projectId, { expectedRevision: revision, fileId: preview.fileId, pageNumber: page,
-      passage: words, title: title.trim(), sourceType, authors: authors.split(/[;؛]/u).map(name => name.trim()).filter(Boolean),
+    void commit(() => api.addAcademicPdf(projectId, { expectedRevision: revision, ...(forManuscript ? {forManuscript: true} : {}), fileId: preview.fileId, pageNumber: page,
+      passage: words, title: title.trim(), sourceType, authors: authors.split(/[\r\n;؛]+/u).map(name => name.trim()).filter(Boolean),
       publicationYear: year ? Number(year) : undefined, doi: doi.trim() || undefined, url: url.trim() || undefined }));
   }
   return <>
@@ -117,9 +119,13 @@ export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onCon
               {pdfTypes.map(kind => <option key={kind} value={kind}>{t(asKey(`sourceType.${kind}`))}</option>)}
             </select>
           </label>
-          <label className={styles.field}><span className={styles.labelText}>{t("intake.authors")}</span>
-            <input className={styles.control} value={authors} maxLength={4500} placeholder={t("intake.authorHint")} onChange={event => setAuthors(event.target.value)} />
-          </label>
+          <div className={styles.field}>
+            <label className={styles.field}><span className={styles.labelText}>{t("intake.authors")}</span>
+              <textarea className={styles.control} value={authors} rows={2} maxLength={4500}
+                aria-describedby={authorHelpId} onChange={event => setAuthors(event.target.value)} />
+            </label>
+            <small id={authorHelpId}>{t("intake.authorHint")}</small>
+          </div>
           <label className={styles.field}><span className={styles.labelText}>{t("intake.year")}</span>
             <input className={styles.control} type="number" min={1000} max={2100} value={year} onChange={event => setYear(event.target.value)} />
           </label>

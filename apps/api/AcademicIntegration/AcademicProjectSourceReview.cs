@@ -23,7 +23,7 @@ public sealed partial class AcademicProjectsController
     }
 
     private async Task<(AcademicWorkflowSnapshot? Snapshot, IActionResult? Failure)> LoadSourceReviewAsync(
-        Guid projectId, long? expectedRevision, CancellationToken cancellationToken)
+        Guid projectId, long? expectedRevision, CancellationToken cancellationToken, bool forManuscript = false)
     {
         var (snapshot, failure) = await FencedLoadAsync(projectId, cancellationToken);
         if (failure is not null) return (null, failure);
@@ -33,7 +33,9 @@ public sealed partial class AcademicProjectsController
             return (null, ApiResults.Validation(this, "The saved project's current revision is required."));
         if (snapshot!.Revision != expectedRevision)
             return (null, ApiResults.Error(this, 409, "ACADEMIC_SOURCE_REVIEW_CONFLICT", "This project changed. Reopen it and review the current source selection."));
-        if (!service.CanEditSources(snapshot, GetUserId()))
+        if (forManuscript && !AcademicWorkflowReport.HasVerifiedReport(snapshot))
+            return (null, ApiResults.Error(this, 409, "ACADEMIC_SOURCE_REVIEW_UNAVAILABLE", "Use the active project source review until the report has been saved."));
+        if (!forManuscript && !service.CanEditSources(snapshot, GetUserId()))
             return (null, ApiResults.Error(this, 409, "ACADEMIC_SOURCE_REVIEW_UNAVAILABLE", "Sources can be edited after approved discovery and before the report is saved."));
         return (snapshot, null);
     }
@@ -100,19 +102,34 @@ public sealed partial class AcademicProjectsService
                 if (saved.ReviewedPdf is not null && source.ReviewedPdf is not null && saved.ReviewedPdf != source.ReviewedPdf)
                     return Conflict("ACADEMIC_PDF_ALREADY_REVIEWED", "This work already has a reviewed PDF passage.");
                 // Trusted catalogue warnings survive an attached PDF, and new alerts override eligibility.
+                // Keep the publisher byline when a PDF supplies only a partial or unstructured list.
+                // An explicit, complete PDF byline can resolve an older catalog's ambiguous display strings.
+                var useNewByline = source.AuthorByline is { Count: > 0 } byline &&
+                    (source.ReviewedPdf is null || saved.AuthorByline is null && byline.Count >= saved.Authors.Count) &&
+                    (saved.AuthorByline is null || !byline.SequenceEqual(saved.AuthorByline));
+                var addsAbstract = string.IsNullOrWhiteSpace(saved.AbstractText) && !string.IsNullOrWhiteSpace(source.AbstractText);
+                var addsWarning = (source.IsRetracted && !saved.IsRetracted) || (source.NeedsEditorialReview && !saved.NeedsEditorialReview);
+                var additionalNotices = source.RegistryNotices.Except(saved.RegistryNotices).ToArray();
+                var updateStatus = addsWarning || additionalNotices.Length > 0;
+                var useIncomingNote = source.ReviewedPdf is not null ||
+                    (saved.ReviewedPdf is null && (addsAbstract || updateStatus || saved.AccessNote is null));
                 var revised = saved with
                 {
                     UserProvided = true,
+                    AuthorByline = useNewByline ? source.AuthorByline : saved.AuthorByline,
+                    Authors = useNewByline || saved.Authors.Count == 0 ? source.Authors : saved.Authors,
                     ReviewedPdf = saved.ReviewedPdf ?? source.ReviewedPdf,
                     AccessLevel = saved.AccessLevel >= source.AccessLevel ? saved.AccessLevel : source.AccessLevel,
-                    AbstractText = saved.AbstractText ?? source.AbstractText,
-                    AccessNote = source.ReviewedPdf is not null ? source.AccessNote : saved.AccessNote,
+                    AbstractText = addsAbstract ? source.AbstractText : saved.AbstractText,
+                    AccessNote = useIncomingNote ? source.AccessNote ?? saved.AccessNote : saved.AccessNote,
+                    Url = saved.Url ?? source.Url,
                     IdentifierKind = saved.IdentifierKind ?? source.IdentifierKind,
                     IdentifierValue = saved.IdentifierValue ?? source.IdentifierValue,
                     IsRetracted = saved.IsRetracted || source.IsRetracted,
                     NeedsEditorialReview = saved.NeedsEditorialReview || source.NeedsEditorialReview,
-                    RegistryNotices = source.RegistryNotices.Count == 0 ? saved.RegistryNotices :
-                        saved.RegistryNotices.Concat(source.RegistryNotices).Distinct().ToArray(),
+                    RegistryNotices = additionalNotices.Length == 0 ? saved.RegistryNotices : [.. saved.RegistryNotices, .. additionalNotices],
+                    RegistryCheckedAtUtc = updateStatus ? source.RegistryCheckedAtUtc ?? saved.RegistryCheckedAtUtc
+                        : saved.RegistryCheckedAtUtc ?? source.RegistryCheckedAtUtc,
                 };
                 if (revised == saved && loaded.PendingApproval?.Kind == AcademicApprovalKind.SourceLibrary)
                     return new() { Status = AcademicProjectServiceStatus.Ok, Snapshot = loaded, Code = "ACADEMIC_SOURCE_ALREADY_PRESENT" };

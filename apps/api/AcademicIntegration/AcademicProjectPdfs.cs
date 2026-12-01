@@ -19,7 +19,7 @@ namespace Taslim.Api.AcademicIntegration;
 public sealed record AcademicPdfPage(int PageNumber, string Text);
 public sealed record AcademicPdfSourceInput(Guid FileId, long? ExpectedRevision, int PageNumber, string? Passage,
     string? Title, IReadOnlyList<string>? Authors = null, int? PublicationYear = null,
-    string? Doi = null, string? Url = null, string? SourceType = null);
+    string? Doi = null, string? Url = null, string? SourceType = null, bool ForManuscript = false);
 
 public sealed partial class AcademicProjectsController
 {
@@ -33,9 +33,9 @@ public sealed partial class AcademicProjectsController
     [RequestSizeLimit(Taslim.Api.Files.FileOptions.MaxUserUploadFileSizeBytes + Taslim.Api.Files.FileOptions.MultipartFormOverheadBytes)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> PreviewPdfSource(Guid projectId, [FromForm] long? expectedRevision, [FromForm] IFormFile? file,
-        [FromServices] FileProcessingService processing, CancellationToken cancellationToken)
+        [FromServices] FileProcessingService processing, CancellationToken cancellationToken, [FromForm] bool forManuscript = false)
     {
-        var (snapshot, failure) = await LoadSourceReviewAsync(projectId, expectedRevision, cancellationToken);
+        var (snapshot, failure) = await LoadSourceReviewAsync(projectId, expectedRevision, cancellationToken, forManuscript);
         if (failure is not null) return failure;
         if (file is null || file.Length <= 0 || file.Length > Taslim.Api.Files.FileOptions.MaxUserUploadFileSizeBytes
             || !Path.GetExtension(file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
@@ -92,7 +92,7 @@ public sealed partial class AcademicProjectsController
     public async Task<IActionResult> AddPdfSource(Guid projectId, AcademicPdfSourceInput input,
         [FromServices] CatalogRegistry registry, CancellationToken cancellationToken)
     {
-        var (snapshot, failure) = await LoadSourceReviewAsync(projectId, input.ExpectedRevision, cancellationToken);
+        var (snapshot, failure) = await LoadSourceReviewAsync(projectId, input.ExpectedRevision, cancellationToken, input.ForManuscript);
         if (failure is not null) return failure;
         var userId = GetUserId();
         var stored = await db.Set<StoredFile>().AsNoTracking().SingleOrDefaultAsync(f =>
@@ -119,10 +119,13 @@ public sealed partial class AcademicProjectsController
             (!string.IsNullOrWhiteSpace(input.Doi) && (doi is null || doi.Length > 512 || !AcademicIdentifierValidator.IsValidDoi(doi))) ||
             (url is not null && (url.Length > 2000 || !ResearchCitationUrlPolicy.IsSafe(url))))
             return ApiResults.Validation(this, "Check the title, authors, year, source type, DOI and source link.");
+        var enteredNames = authors.Select(AcademicSources.AcademicByline.FromEnteredName).ToArray();
         var identity = new CatalogRecord
         {
             ProviderKey = "private-pdf", ProviderWorkId = metadata.Sha256, Title = title,
-            Authors = authors.Select(a => a.Trim()).ToArray(), PublicationYear = input.PublicationYear,
+            Authors = enteredNames.Select(name => name.Display).ToArray(),
+            AuthorByline = enteredNames.Any(name => name.Family is not null) ? enteredNames : null,
+            PublicationYear = input.PublicationYear,
             SourceType = sourceType, Doi = doi, LandingUrl = url, AccessLevel = AcademicSources.AcademicAccessLevel.Metadata,
         };
         CatalogRegistry.RegistryIndex? index;
@@ -138,7 +141,9 @@ public sealed partial class AcademicProjectsController
             ReviewedPdf = new(stored.Id, stored.OriginalFileName, input.PageNumber, passage),
             AccessNote = "The student reviewed a passage from this uploaded PDF. Citation details were supplied by the student; publication and reuse rights require independent checks.",
         };
-        return await CommitSourceReviewAsync(snapshot!, source, cancellationToken);
+        return input.ForManuscript
+            ? await CommitManuscriptSourceAsync(snapshot!, source, passage, cancellationToken)
+            : await CommitSourceReviewAsync(snapshot!, source, cancellationToken);
     }
 
     private static PdfReviewMetadata? ReadPdfMetadata(string? json)
