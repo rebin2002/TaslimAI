@@ -463,6 +463,18 @@ public sealed class StableAudioMusicGenerationProviderTests
         Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.RequestTimeout)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.OK)]
+    public async Task Ambiguous_create_status_keeps_the_original_submission_unconfirmed(HttpStatusCode status)
+    {
+        var handler = new StableAudioHandler((_, _) => new HttpResponseMessage(status));
+        var provider = CreateProvider(handler);
+        await Assert.ThrowsAsync<MusicProviderSubmissionUnconfirmedException>(() => provider.GenerateAsync(Input()));
+        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
     [Fact]
     public async Task Cancellation_before_dispatch_is_ordinary_and_sends_no_create()
     {

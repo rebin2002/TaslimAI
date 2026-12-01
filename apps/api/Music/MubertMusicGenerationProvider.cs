@@ -335,6 +335,8 @@ public sealed class MubertMusicGenerationProvider(
 
             using (response)
             {
+                if (method == HttpMethod.Post && (response.StatusCode == HttpStatusCode.RequestTimeout || (int)response.StatusCode >= 500))
+                    throw new MusicProviderSubmissionUnconfirmedException();
                 var body = await response.Content.ReadAsStringAsync(cancellationToken);
                 if (response.IsSuccessStatusCode) return body;
                 if (IsTransient(response.StatusCode) && attempt < maxRetries)

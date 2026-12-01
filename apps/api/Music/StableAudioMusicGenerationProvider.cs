@@ -332,7 +332,11 @@ public sealed class StableAudioMusicGenerationProvider(
             using (response)
             {
                 if (response.StatusCode != HttpStatusCode.Accepted)
+                {
+                    if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.RequestTimeout || (int)response.StatusCode >= 500)
+                        throw new MusicProviderSubmissionUnconfirmedException();
                     throw MapFailure(response, preSubmissionCreateResponse: true);
+                }
                 return await response.Content.ReadAsStringAsync(cancellationToken);
             }
         }

@@ -53,7 +53,7 @@ public sealed class MubertMusicGenerationProviderTests
             });
         var provider = CreateProvider(handler, retryAttempts: 1, retryDelayMilliseconds: 25);
 
-        await Assert.ThrowsAsync<MusicProviderUnavailableException>(() => provider.GenerateAsync(Input()));
+        await Assert.ThrowsAsync<MusicProviderSubmissionUnconfirmedException>(() => provider.GenerateAsync(Input()));
         Assert.Single(handler.Requests);
     }
 
@@ -283,6 +283,17 @@ public sealed class MubertMusicGenerationProviderTests
         // at most the one generation it accepted.
         Assert.DoesNotContain("generated", failure.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("completed", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.RequestTimeout)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task Ambiguous_create_status_keeps_the_original_submission_unconfirmed(HttpStatusCode status)
+    {
+        var handler = new MubertHandler((_, _) => new HttpResponseMessage(status));
+        var provider = CreateProvider(handler);
+        await Assert.ThrowsAsync<MusicProviderSubmissionUnconfirmedException>(() => provider.GenerateAsync(Input()));
         Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
