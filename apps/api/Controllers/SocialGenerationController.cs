@@ -29,7 +29,8 @@ public sealed class SocialGenerationController(
     {
         try
         {
-            if (!options.Value.Enabled) return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "SOCIAL_STUDIO_UNAVAILABLE", "Social content generation is not available right now.");
+            if (GenerationStudioAvailability.ForSocial(options.Value) is { } unavailable)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
             if (string.IsNullOrWhiteSpace(idempotencyKey)) return ApiResults.Error(this, StatusCodes.Status400BadRequest, "IDEMPOTENCY_KEY_REQUIRED", "A unique Idempotency-Key header is required for social generation.");
             var input = SocialGenerationContractMapper.ToInput(request);

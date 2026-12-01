@@ -361,6 +361,10 @@ public sealed class GenerationJobService(
     IHttpContextAccessor httpContextAccessor,
     IOptions<ImageGenerationOptions> imageOptions,
     IOptions<DocumentGenerationOptions> documentOptions,
+    IOptions<ResearchGenerationOptions> researchOptions,
+    IOptions<SocialGenerationOptions> socialOptions,
+    IOptions<VoiceGenerationOptions> voiceOptions,
+    IOptions<MusicGenerationOptions> musicOptions,
     MovieCollaborationAccess? movieCollaboration = null) : IGenerationJobService
 {
     public async Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null)
@@ -369,6 +373,8 @@ public sealed class GenerationJobService(
             throw new GenerationJobValidationException(GenerationJobErrorCodes.TypeNotSupported, "This job type is not available.");
         if (!await access.IsMemberAsync(userId, request.WorkspaceId, cancellationToken))
             throw new GenerationJobForbiddenException();
+        if (GenerationStudioAvailability.ForJobType(request.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
         if (request.ProjectId.HasValue && !await db.Projects.AnyAsync(project => project.Id == request.ProjectId && project.WorkspaceId == request.WorkspaceId, cancellationToken))
             throw new GenerationJobValidationException("PROJECT_NOT_IN_WORKSPACE", "The selected project is not in this workspace.");
         var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
@@ -527,6 +533,8 @@ public sealed class GenerationJobService(
         }
         if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
             throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
+        if (GenerationStudioAvailability.ForJobType(source.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
         if (string.IsNullOrWhiteSpace(idempotencyKey))
             throw new GenerationJobValidationException("RETRY_IDEMPOTENCY_REQUIRED", "A retry idempotency key is required.");
         if (string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase) && !imageOptions.Value.Enabled)
@@ -1873,6 +1881,15 @@ public sealed class GenerationJobWorker(
                 await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(claimedJob.Id, stoppingToken), claimedJob.Id, stoppingToken);
                 return;
             }
+
+            var unavailable = GenerationStudioAvailability.ForJobType(
+                claimedJob.JobType,
+                scope.ServiceProvider.GetRequiredService<IOptions<ResearchGenerationOptions>>().Value,
+                scope.ServiceProvider.GetRequiredService<IOptions<SocialGenerationOptions>>().Value,
+                scope.ServiceProvider.GetRequiredService<IOptions<VoiceGenerationOptions>>().Value,
+                scope.ServiceProvider.GetRequiredService<IOptions<MusicGenerationOptions>>().Value);
+            if (unavailable is not null)
+                throw new GenerationStudioUnavailableException(unavailable.Code, unavailable.Message);
             var handlers = scope.ServiceProvider.GetServices<IGenerationJobHandler>();
             var handler = handlers.FirstOrDefault(item => item.CanHandle(claimedJob.JobType));
             if (handler is null)
@@ -2571,6 +2588,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
 
     private static string MapFailureCode(Exception exception, string jobType)
     {
+        if (exception is GenerationStudioUnavailableException studioUnavailable) return studioUnavailable.Code;
         if (exception is GenerationNoBillableAssetException) return GenerationJobErrorCodes.NoBillableAsset;
         if (exception is GenerationBudgetRejectedException budgetRejected) return budgetRejected.Code;
         var qualityFailure = exception as GenerationQualityControlException ?? exception.InnerException as GenerationQualityControlException;

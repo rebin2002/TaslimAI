@@ -43,6 +43,13 @@ public sealed class AcademicWorkflowSnapshot
 
     public AcademicResearchPlan? Plan { get; set; }
     public bool DiscoveryPartial { get; set; }
+    // A new source review can produce identical text but must execute and approve its own downstream checkpoints.
+    public long? SourceReviewRevision { get; set; }
+    // Source removal or copying the brief of a private project preserves creator-only access.
+    public bool RestrictToCreator { get; set; }
+    public Guid? CopiedFromProjectId { get; init; }
+    [JsonIgnore]
+    public bool HasPrivateSourceHistory => RestrictToCreator || Sources.Any(s => s.ReviewedPdf is not null);
     /// <summary>Set in the same transaction that saves the verified report and bibliography.</summary>
     public Guid? ReportJobId { get; set; }
     // Only the presentation of the report changes. Chapters remain the original verified artifact.
@@ -365,6 +372,8 @@ public static class AcademicWorkflowSerialization
     public static string ComputeStageInputFingerprint(AcademicWorkflowSnapshot snapshot, AcademicStage stage)
     {
         var included = snapshot.IncludedSourceIds;
+        // Leave the pre-deliverable fingerprint unchanged when all new inputs are absent.
+        AcademicDeliverable? deliverable = snapshot.Request.Deliverable == AcademicDeliverable.EvidenceReview ? null : snapshot.Request.Deliverable;
         object slice = stage switch
         {
             AcademicStage.Plan => new PlanFingerprintSlice(
@@ -387,7 +396,7 @@ public static class AcademicWorkflowSerialization
                 snapshot.Request.AllowedSourceTypes,
                 snapshot.Request.RequireFullText,
                 snapshot.Request.ProgrammeRequirements,
-                snapshot.Stage(stage).ApprovalFeedback),
+                snapshot.Stage(stage).ApprovalFeedback, deliverable, snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale),
             AcademicStage.Discover => new DiscoverFingerprintSlice(snapshot.Plan, snapshot.Stage(stage).ApprovalFeedback),
             AcademicStage.Screen => new ScreenFingerprintSlice(snapshot.Plan, snapshot.Sources, snapshot.Stage(stage).ApprovalFeedback),
             AcademicStage.Extract => new ExtractFingerprintSlice(
@@ -403,7 +412,7 @@ public static class AcademicWorkflowSerialization
                 snapshot.Themes,
                 snapshot.Evidence,
                 included.OrderBy(item => item, StringComparer.Ordinal).ToList(),
-                snapshot.Stage(stage).ApprovalFeedback),
+                snapshot.Stage(stage).ApprovalFeedback, deliverable, snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale),
             AcademicStage.Verify => new VerifyFingerprintSlice(
                 snapshot.Chapters,
                 snapshot.Sources,
@@ -414,6 +423,8 @@ public static class AcademicWorkflowSerialization
         };
 
         var json = JsonSerializer.Serialize(slice, slice.GetType(), Options);
+        if (stage >= AcademicStage.Screen && snapshot.SourceReviewRevision is long sourceReview)
+            json = $"{sourceReview.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{json}";
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(json));
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
@@ -455,7 +466,10 @@ public static class AcademicWorkflowSerialization
         IReadOnlyList<string> AllowedSourceTypes,
         bool RequireFullText,
         string? ProgrammeRequirements,
-        string? Feedback);
+        string? Feedback,
+        AcademicDeliverable? Deliverable,
+        string? PlannedMethods,
+        string? ResearchRationale);
 
     private sealed record DiscoverFingerprintSlice(AcademicResearchPlan? Plan, string? Feedback);
 
@@ -479,7 +493,10 @@ public static class AcademicWorkflowSerialization
         IReadOnlyList<AcademicTheme> Themes,
         IReadOnlyList<AcademicEvidenceItem> Evidence,
         IReadOnlyList<string> IncludedSourceIds,
-        string? Feedback);
+        string? Feedback,
+        AcademicDeliverable? Deliverable,
+        string? PlannedMethods,
+        string? ResearchRationale);
 
     private sealed record VerifyFingerprintSlice(
         IReadOnlyList<AcademicChapterDraft> Chapters,

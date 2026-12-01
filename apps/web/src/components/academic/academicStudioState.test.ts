@@ -66,6 +66,17 @@ describe("chapter plan", () => {
     expect(resized).toHaveLength(chapterTemplate("doctoral").length);
   });
 
+  it("retains named sections and allocations when moving between a proposal and a shorter review", () => {
+    const proposal = createChapterPlan("masters", "ResearchProposal");
+    const designed = updateChapter(proposal, "chapter-7", { title: "Practical recruitment limits", fromTemplate: false, targetWords: 400 });
+    const review = resizeChapterPlan(designed, "masters", "EvidenceReview");
+    expect(review.map(c => c.title)).toEqual(["Review question and scope", "Evidence from the literature",
+      "Interpretation and limits", "Practical recruitment limits"]);
+    const restored = resizeChapterPlan(review, "masters", "ResearchProposal");
+    expect(new Set(restored.map(c => c.id)).size).toBe(restored.length);
+    expect(restored.find(c => c.id === "chapter-7")).toMatchObject({ title: "Practical recruitment limits", targetWords: 400 });
+  });
+
   it("re-adopts the template title when the section is still untouched", () => {
     const resized = resizeChapterPlan(createChapterPlan("masters"), "doctoral");
     expect(resized[1].title).toBe(chapterTemplate("doctoral")[1]);
@@ -119,7 +130,7 @@ describe("draft persistence", () => {
     const restored = readWorkspaceDraft(fixturePrincipal, store);
     expect(restored?.brief.researchQuestion).toBe(state.brief.researchQuestion);
     expect(restored?.tab).toBe("sources");
-    expect(restored?.chapters).toHaveLength(chapterTemplate("doctoral").length);
+    expect(restored?.chapters).toHaveLength(chapterTemplate("doctoral", "EvidenceReview").length);
     expect(restored?.sources.map((source) => source.id)).toEqual(["src-fixture-1"]);
 
     expect(clearWorkspaceDraft(fixturePrincipal, store)).toBe(true);
