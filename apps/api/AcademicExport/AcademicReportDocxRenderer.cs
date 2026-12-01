@@ -65,8 +65,8 @@ public static class AcademicReportDocxRenderer
         if (!string.Equals(spec.CoverStyle, "none", StringComparison.Ordinal))
         {
             body.Append(Paragraph(report.Title, null, spec, centered: true, sizePt: spec.HeadingSizePt(1), bold: spec.HeadingsBold));
-            if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                body.Append(Paragraph(report.Subtitle!, null, spec, centered: true));
+            if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                body.Append(Paragraph(report.CoverSubtitle!, null, spec, centered: true));
             body.Append(Paragraph(report.SavedDate, null, spec, centered: true));
             body.Append(PageBreak());
         }
@@ -76,8 +76,8 @@ public static class AcademicReportDocxRenderer
             // title page of their own) still has to identify itself: without this the export is a
             // stack of unlabelled prose, and the integrity check could not even locate the title.
             body.Append(Paragraph(report.Title, null, spec, centered: true, sizePt: spec.HeadingSizePt(1), bold: spec.HeadingsBold));
-            if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                body.Append(Paragraph(report.Subtitle!, null, spec, centered: true));
+            if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                body.Append(Paragraph(report.CoverSubtitle!, null, spec, centered: true));
         }
 
         if (spec.IncludesApprovalPage)

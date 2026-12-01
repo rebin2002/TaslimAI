@@ -81,8 +81,8 @@ public sealed class AcademicPlanStageHandlerTests
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("exact edition", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("sibling edition", StringComparison.OrdinalIgnoreCase));
         var queries = plan.SearchStrategy.Select(spec => spec.Query).Distinct().ToArray();
-        Assert.Equal(new[] { "pharmaceutical market access Kurdistan Region of Iraq", "pharmaceutical market access",
-            "medicine regulation" }, queries);
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "medicine regulation Iraq",
+            "pharmaceutical market access" }, queries);
         Assert.All(queries, query => Assert.Equal(3, plan.SearchStrategy.Count(spec => spec.Query == query)));
         Assert.DoesNotContain(queries, query => query.Contains("patients") || query.Contains("2012"));
     }
@@ -157,10 +157,51 @@ public sealed class AcademicPlanStageHandlerTests
         var outcome = await new AcademicPlanStageHandler().ExecuteAsync(context, CancellationToken.None);
         var plan = Assert.IsType<AcademicResearchPlan>(outcome.Output!.Plan);
         var queries = plan.SearchStrategy.Select(search => search.Query).Distinct().ToArray();
-        Assert.Equal(new[] { "reimbursement Kurdistan Region of Iraq", "reimbursement", "market-access-keyword" }, queries);
+        Assert.Equal(new[] { "reimbursement Kurdistan", "market-access-keyword Iraq", "reimbursement" }, queries);
         Assert.Equal(longQuestion, plan.ResearchQuestion);
         Assert.Equal(request.PopulationOrContext, plan.PopulationOrContext);
         Assert.Equal(request.TimePeriod, plan.TimePeriod);
+    }
+
+    [Fact]
+    public void Regional_searches_use_the_field_and_process_repeated_in_the_students_distinct_keywords()
+    {
+        var brief = AcademicWorkflowFixtures.Request("regional-business-question") with
+        {
+            GeographicScope = "Kurdistan Region of Iraq",
+            Keywords = ["pharmaceutical market access", "regulatory affairs", "Kurdistan Region of Iraq",
+                "strategic decision-making", "pharmaceutical companies", "regulatory authorities",
+                "stakeholder engagement", "Kurdistan Medicines Control Authority"],
+            PopulationOrContext = "Purposive sampling and semi-structured interviews with company employees.",
+        };
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "pharmaceutical regulatory Iraq",
+            "pharmaceutical market access" }, AcademicPlanSearchQueries.Build(brief));
+    }
+
+    [Theory]
+    [InlineData("Coastal district of Sierra Leone", "teacher retention Coastal", "school funding Sierra Leone")]
+    [InlineData("Papua New Guinea", "teacher retention Papua New Guinea", "school funding Papua New Guinea")]
+    [InlineData("Türkiye and Greece", "teacher retention Türkiye and Greece", "school funding Türkiye and Greece")]
+    [InlineData("京都府", "teacher retention 京都府", "school funding 京都府")]
+    public void School_policy_queries_preserve_compound_places_and_only_split_explicitly_nested_scopes(
+        string scope, string local, string policy)
+    {
+        var brief = AcademicWorkflowFixtures.Request("education-question") with
+        {
+            Keywords = ["teacher retention", "school funding", scope], GeographicScope = scope,
+        };
+        Assert.Equal(new[] { local, policy, "teacher retention" }, AcademicPlanSearchQueries.Build(brief));
+    }
+
+    [Fact]
+    public void A_global_plan_retains_secondary_subjects_without_splitting_their_phrases()
+    {
+        var brief = AcademicWorkflowFixtures.Request("global-education-question") with
+        {
+            Keywords = ["teacher retention", "school funding", "early career teachers"], GeographicScope = null,
+        };
+        Assert.Equal(new[] { "teacher retention", "school funding early career teachers" },
+            AcademicPlanSearchQueries.Build(brief));
     }
 
     [Fact]

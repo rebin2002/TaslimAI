@@ -37,6 +37,7 @@ public static class AcademicSourceServiceCollectionExtensions
         RegisterProviderClient<GoogleBooksAdapter>(services);
 
         services.AddSingleton<IAcademicWorkSearchProvider>(sp => sp.GetRequiredService<OpenAlexWorksAdapter>());
+        services.AddSingleton<IAcademicWorkSearchProvider>(sp => sp.GetRequiredService<CrossrefDoiAdapter>());
         services.AddSingleton<IAcademicWorkSearchProvider>(sp => sp.GetRequiredService<GoogleBooksAdapter>());
         services.AddSingleton<IAcademicBookCatalogProvider>(sp => sp.GetRequiredService<OpenLibraryBooksAdapter>());
         services.AddSingleton<IAcademicBookCatalogProvider>(sp => sp.GetRequiredService<GoogleBooksAdapter>());

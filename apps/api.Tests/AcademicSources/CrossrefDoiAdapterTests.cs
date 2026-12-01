@@ -17,6 +17,77 @@ public sealed class CrossrefDoiAdapterTests
     }
 
     [Fact]
+    public async Task Bibliographic_search_encodes_terms_and_filters_and_only_returns_deposited_content()
+    {
+        var (adapter, handler) = Create((_, _) => AcademicFixture.Json("""
+            { "message": { "total-results": 4, "items": [
+                { "DOI":"10.5555/article", "type":"journal-article", "title":["Evidence and strategy"],
+                  "language":"en", "abstract":"<jats:p>Only the deposited abstract.</jats:p>",
+                  "published":{"date-parts":[[2023]]}, "link":[{"URL":"https://example.org/article.pdf"}] },
+                { "DOI":"10.5555/book", "type":"monograph", "title":["Market access"], "language":"en",
+                  "ISBN":["9780306406157"], "created":{"date-parts":[[2025]]} },
+                { "DOI":"invalid", "title":["Unverifiable record"] },
+                { "DOI":"10.5555/other", "title":["Other-language record"], "language":"de" }
+            ] } }
+            """));
+        var records = await adapter.SearchWorksAsync(new AcademicDiscoveryQuery
+        {
+            SearchTerm = "policy & regulation", YearFrom = 2010, YearTo = 2023, Language = "en", MaxResults = 5,
+        });
+        Assert.Equal(1, handler.RequestCount);
+        var uri = handler.LastRequest.RequestUri!;
+        Assert.Equal("/works", uri.AbsolutePath);
+        var args = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query);
+        Assert.Equal("policy & regulation", args["query.bibliographic"].ToString());
+        Assert.Equal("from-pub-date:2010-01-01,until-pub-date:2023-12-31", args["filter"].ToString());
+        Assert.Collection(records, article =>
+        {
+            Assert.Equal("10.5555/article", article.Doi);
+            Assert.Equal(AcademicAccessLevel.Abstract, article.AccessLevel);
+            Assert.Equal("Only the deposited abstract.", article.Abstract);
+            Assert.Null(article.FullTextUrl);
+            Assert.Equal(2023, article.PublicationYear);
+        }, book =>
+        {
+            Assert.Equal(AcademicSourceTypes.Book, book.SourceType);
+            Assert.Equal("9780306406157", book.Isbn13);
+            Assert.Null(book.PublicationYear);
+            Assert.Equal(AcademicAccessLevel.Metadata, book.AccessLevel);
+        });
+    }
+
+    [Fact]
+    public async Task Bibliographic_search_keeps_first_page_and_honors_shared_call_allowance()
+    {
+        var (adapter, handler) = Create((_, _) => AcademicFixture.Json("""
+            {"message":{"total-results":3,"items":[{"DOI":"10.5555/kept","title":["First result"]}]}}
+            """), options => { options.MaxPerPage = 1; options.MaxPages = 3; });
+        var query = new AcademicDiscoveryQuery { SearchTerm = "market access", MaxResults = 3, Allowance = new AcademicSearchAllowance(1) };
+        var partial = await Assert.ThrowsAsync<AcademicPartialSearchException>(() => adapter.SearchWorksAsync(query));
+        Assert.Equal("10.5555/kept", Assert.Single(partial.Records).Doi);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("en", 1)]
+    [InlineData("ar", 0)]
+    public async Task Bibliographic_discovery_reports_the_raw_page_cap_when_filtering_skips_some_or_all_rows(string language, int expectedCount)
+    {
+        var (adapter, handler) = Create((_, _) => AcademicFixture.Json("""
+            {"message":{"total-results":15,"items":[
+                {"DOI":"10.5555/en","title":["English result"],"language":"en"},
+                {"DOI":"invalid","title":["No usable identifier"]}]}}
+            """), options => { options.MaxPerPage = 2; options.MaxPages = 1; });
+        var options = AcademicFixture.Defaults(o => { o.MaxPerPage = 2; o.MaxPages = 1; });
+        var service = new AcademicSourceDiscoveryService([adapter], [], [], AcademicFixture.Wrapped(options), AcademicFixture.Logger<AcademicSourceDiscoveryService>());
+        var result = await service.DiscoverAsync(new AcademicDiscoveryQuery { SearchTerm = "policy", Language = language, MaxResults = 2 });
+        Assert.Equal(expectedCount, result.Sources.Count);
+        Assert.True(result.ResultCapped);
+        Assert.True(Assert.Single(result.ProviderOutcomes).Truncated);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
     public async Task Registered_doi_yields_verified_bibliographic_record_without_full_text_claim()
     {
         var (adapter, handler) = Create((_, _) => AcademicFixture.Json(CrossrefFixtures.RegisteredArticle));

@@ -72,6 +72,20 @@ public sealed class AcademicSavedReport
     public required Guid JobId { get; init; }
     public required string Title { get; init; }
     public string? Subtitle { get; init; }
+    // The saved assessment drives both export covers. Older reports without it retain their own subtitle.
+    internal string? CoverSubtitle
+    {
+        get
+        {
+            if (Assessment is not { Kind: "ResearchProposal", IsPreliminary: true }) return Subtitle;
+            var status = Language switch
+            {
+                "ar" => "الأدلة أولية.", "ku" or "ckb" => "بەڵگەکان سەرەتایین.",
+                "zh" => "现有证据仍属初步。", _ => "The evidence is preliminary.",
+            };
+            return string.IsNullOrWhiteSpace(Subtitle) ? status : $"{Subtitle} · {status}";
+        }
+    }
     public string? Deliverable { get; init; }
     public AcademicReportAssessmentDto? Assessment { get; init; }
     /// <summary>"en" | "ar" | "ku" after normalisation.</summary>

@@ -33,8 +33,8 @@ public sealed class AcademicDiscoveryWorkflowTests
             CheckpointRevision = 2, DecidedAtUtc = DateTime.UtcNow, DecidedByUserId = Guid.NewGuid(),
         });
         var outcome = await discover.ExecuteAsync(context, default);
-        Assert.Equal(2, catalog.Calls); // One book-specific query and one ordinary search; catalog specifications share a term.
-        Assert.Equal(2, outcome.Usage.ProviderCalls);
+        Assert.Equal(4, catalog.Calls); // OpenAlex works and books, Crossref works, and independent book catalogs.
+        Assert.Equal(catalog.Calls, outcome.Usage.ProviderCalls);
         Assert.True(outcome.Output!.DiscoveryPartial);
         snapshot.Sources = outcome.Output.Sources!.ToList();
         Assert.Equal(2, snapshot.Sources.Count);
@@ -104,11 +104,12 @@ public sealed class AcademicDiscoveryWorkflowTests
         var sources = result.Output!.Sources!;
         Assert.Contains(sources, source => source.SourceType == "journal_article" && source.AbstractText == "Study findings");
         Assert.DoesNotContain(sources, source => source.IdentifierValue == "10.5555/off-topic");
-        Assert.Equal("essential medicines Iraq", requests.First(item => item.filter is null).search);
+        Assert.Contains(requests, req => req.filter is null && req.search == "essential medicines Iraq");
+        Assert.Equal("essential medicines", requests.First(item => item.filter is null).search);
         if (includeBooks)
         {
-            Assert.Equal(("essential medicines", "type:book"), requests[0]);
-            Assert.Equal(("essential medicines", "type:book-chapter"), requests[1]);
+            Assert.Contains(("essential medicines", "type:book"), requests);
+            Assert.Contains(("essential medicines", "type:book-chapter"), requests);
             Assert.Contains(sources, source => source.SourceType == "book" && source.IdentifierValue == "10.5555/monograph" &&
                 source.AccessLevel == WorkflowAccess.MetadataOnly);
             Assert.Contains(sources, source => source.SourceType == "book_chapter");
@@ -123,18 +124,114 @@ public sealed class AcademicDiscoveryWorkflowTests
     }
 
     [Theory]
+    [InlineData(3)]
+    [InlineData(12)]
+    public async Task Broad_journals_regional_search_and_books_start_without_waiting_for_other_catalogs(int callLimit)
+    {
+        const string subject = "pharmaceutical market access";
+        const string regional = "pharmaceutical market access Kurdistan";
+        const string contextTerm = "pharmaceutical regulatory Iraq";
+        var request = AcademicWorkflowFixtures.Request("catalog-fairness") with
+        {
+            Keywords = [subject, "regulatory affairs"], GeographicScope = "Kurdistan Region of Iraq",
+            Budget = new AcademicBudgetPolicy { MaxStageProviderCalls = callLimit },
+        };
+        var snapshot = new AcademicWorkflowSnapshot
+        {
+            ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, Request = request,
+            RequestKey = request.RequestKey, CreatedAtUtc = DateTime.UtcNow,
+            Plan = AcademicWorkflowFixtures.Plan() with
+            {
+                Keywords = request.Keywords, GeographicScope = request.GeographicScope,
+                SearchStrategy = (from term in new[] { regional, contextTerm, subject }
+                    from approvedCatalog in new[] { AcademicCatalog.OpenAlex, AcademicCatalog.Crossref, AcademicCatalog.OpenLibrary }
+                    select new AcademicSearchSpecification { Catalog = approvedCatalog, Query = term }).ToArray(),
+            },
+        };
+        snapshot.Stage(AcademicStage.Plan).OutputCheckpointRevision = 1;
+        snapshot.Approvals.Add(new AcademicApprovalRecord { ApprovalKey = "plan", Kind = AcademicApprovalKind.Plan,
+            Decision = AcademicApprovalDecision.Approved, CheckpointRevision = 1, DecidedAtUtc = DateTime.UtcNow, DecidedByUserId = Guid.NewGuid() });
+        var catalog = new WaitingCatalog();
+        var options = AcademicFixture.Wrapped(AcademicFixture.Defaults());
+        var context = new AcademicStageContext { Snapshot = snapshot, Stage = AcademicStage.Discover, Attempt = 1, IdempotencyKey = "fair" };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var result = await new AcademicDiscoverStageHandler(catalog, options).ExecuteAsync(context, timeout.Token);
+        Assert.True(result.Succeeded);
+        Assert.Contains((subject, AcademicCatalogSearchScope.OpenAlexWorks), catalog.FirstWave);
+        Assert.Contains((regional, AcademicCatalogSearchScope.CrossrefWorks), catalog.FirstWave);
+        Assert.Contains((subject, AcademicCatalogSearchScope.OpenAlexBooks), catalog.FirstWave);
+        Assert.InRange(result.Usage.ProviderCalls, 3, callLimit);
+        Assert.All(catalog.Terms, term => Assert.Contains(term, new[] { subject, regional, contextTerm }));
+        if (callLimit == 3) Assert.True(result.Output!.DiscoveryPartial);
+        else Assert.Contains(contextTerm, catalog.Terms);
+        Assert.Contains(result.Output!.Sources!, source => source.Title == "Pharmaceutical market access in emerging markets");
+    }
+
+    // A regional query that takes all its time, or a slow book catalog, cannot prevent the
+    // other approved first-page queries from starting. No clocks or network are needed to release the gate.
+    private sealed class WaitingCatalog : IAcademicSourceDiscoveryService
+    {
+        private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<(string, AcademicCatalogSearchScope)> FirstWave { get; } = [];
+        public System.Collections.Concurrent.ConcurrentBag<string> Terms { get; } = [];
+        public async Task<AcademicDiscoveryBatch> DiscoverAsync(AcademicDiscoveryQuery query, CancellationToken cancellationToken = default)
+        {
+            query.Allowance!.Take();
+            Terms.Add(query.SearchTerm!);
+            lock (FirstWave)
+            {
+                if (FirstWave.Count < 3) FirstWave.Add((query.SearchTerm!, query.Scope));
+                if (FirstWave.Count == 3) gate.TrySetResult();
+            }
+            await gate.Task.WaitAsync(cancellationToken);
+            return new AcademicDiscoveryBatch
+            {
+                Sources = query.Scope != AcademicCatalogSearchScope.OpenAlexWorks ? [] : [new CatalogRecord
+                {
+                    ProviderKey = "openalex", ProviderWorkId = "W1", Doi = "10.3402/jmahp.v2.25302",
+                    Title = "Pharmaceutical market access in emerging markets", Abstract = "International market-access concepts.",
+                    SourceType = "journal_article", AccessLevel = CatalogAccess.Abstract,
+                }],
+                ProviderOutcomes = [new() { ProviderKey = "fixture", Status = AcademicProviderOutcomeStatus.Ok }],
+            };
+        }
+    }
+
+    [Theory]
     [InlineData("Medicinal plants used on Safeen Mountain in the Kurdistan Region of Iraq", "Different preparations are used by herbalists.", false)]
     [InlineData("Commercial tomato paste in Kurdistan Region of Iraq", "A study of market standards and the quality of local food products.", false)]
     [InlineData("The adoption of healthcare information systems in Kurdistan Region of Iraq", "Adoption of hospital software and information systems.", false)]
     [InlineData("Water quality in the Kurdistan Region of Iraq", "Screening rivers for pollution.", false)]
+    [InlineData("Commercial market in the Kurdistan Region of Iraq", null, false)]
+    [InlineData("Strategic decision-making in Kurdistan region", "A qualitative study of family farming.", false)]
+    [InlineData("Market access in the Kurdistan Region of Iraq", "Access to veterinary livestock markets for sheep pasture.", false)]
+    [InlineData("Pharmaceutical regulations in Iraq: from medicine approval to postmarketing", null, true)]
+    [InlineData("An assessment of the Iraqi pharmaceutical system", "The Iraqi pharmaceutical system faces gaps in regulatory processes and oversight of the private sector.", true)]
+    [InlineData("Challenges of Iraq Pharmaceutical Market Post-2003", null, true)]
+    [InlineData("Pharmaceutical market access in emerging markets: concepts, components, and future", "A policy analysis.", true)]
     [InlineData("Industry interactions and registration", "Regulatory affairs staff described market access decisions at multinational companies.", true)]
-    public void Regional_overlap_alone_cannot_qualify_a_catalog_abstract(string title, string summary, bool relevant)
+    public void Regional_overlap_alone_cannot_qualify_a_catalog_record(string title, string? summary, bool relevant)
     {
         var topics = new AcademicSearchTopics(["pharmaceutical market access", "regulatory affairs", "Kurdistan Region of Iraq",
             "strategic decision-making", "pharmaceutical companies", "regulatory authorities", "stakeholder engagement",
             "Kurdistan Medicines Control Authority"], "Kurdistan Region of Iraq");
         var record = new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W10", Title = title, SourceType = "journal_article", AccessLevel = CatalogAccess.Abstract, Abstract = summary };
         Assert.Equal(relevant, topics.Relevance(record) > 0);
+    }
+
+    [Theory]
+    [InlineData("Kurdistan", "How do pricing and access affect pharmaceutical markets in Kurdistan?", "Pricing and access for pharmaceutical markets", "Animal husbandry in Kurdistan")]
+    [InlineData("العراق", "كيف تؤثر قوانين الدواء على الأسعار في العراق؟", "قوانين الدواء والأسعار", "حمى الأغنام في العراق")]
+    [InlineData("伊拉克", "伊拉克的药品市场准入面临什么挑战", "当地药品市场准入政策", "伊拉克农业现状")]
+    public void A_geography_only_keyword_list_uses_the_approved_subject_or_question(string region, string question, string goodTitle, string badTitle)
+    {
+        foreach (var keywords in new[] { Array.Empty<string>(), new[] { region } })
+        {
+            var topics = new AcademicSearchTopics(keywords, region, region, question);
+            var record = new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W1", Title = goodTitle, SourceType = "book", AccessLevel = CatalogAccess.Metadata };
+            Assert.True(topics.Relevance(record) > 0);
+            Assert.Equal(0, topics.Relevance(record with { Title = badTitle }));
+        }
     }
 
     [Theory]
@@ -226,12 +323,12 @@ public sealed class AcademicDiscoveryWorkflowTests
             query.Allowance!.Take();
             var article = new CatalogRecord
             {
-                ProviderKey = "works", ProviderWorkId = "first", Doi = "10.5555/article", Title = "Published study",
+                ProviderKey = "works", ProviderWorkId = "first", Doi = "10.5555/article", Title = "Published study of pharmaceutical market access and pricing",
                 SourceType = "journal_article", Abstract = "An actual catalog abstract.", AccessLevel = CatalogAccess.FullTextIndicated,
             };
             var book = new CatalogRecord
             {
-                ProviderKey = "books", ProviderWorkId = "edition", Isbn13 = "9781234567897", Title = "A monograph",
+                ProviderKey = "books", ProviderWorkId = "edition", Isbn13 = "9781234567897", Title = "A monograph on pharmaceutical market access",
                 SourceType = "book", PublisherDescription = "Advertising copy", AccessLevel = CatalogAccess.FullTextIndicated,
             };
             return Task.FromResult(new AcademicDiscoveryBatch

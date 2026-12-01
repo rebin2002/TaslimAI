@@ -219,6 +219,45 @@ public sealed partial class AcademicExportIntegrationTests : IClassFixture<Tasli
         }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    public void Proposal_title_pages_reflect_only_the_saved_evidence_assessment(bool? preliminary, bool coverless)
+    {
+        const string subtitle = "Research proposal";
+        const string status = "The evidence is preliminary.";
+        var id = Guid.NewGuid();
+        var payload = new Dictionary<string, object>
+        {
+            ["title"] = "A local access study", ["language"] = "en", ["subtitle"] = subtitle,
+            ["deliverable"] = "ResearchProposal", ["sections"] = Array.Empty<object>(),
+        };
+        if (preliminary.HasValue)
+            payload["assessment"] = new { kind = "ResearchProposal", isPreliminary = preliminary.Value,
+                reviewedSourceCount = 1, reviewedPdfSourceCount = 0, hasCrossSourceComparison = false };
+        var job = new GenerationJob
+        {
+            Id = id, RequestId = $"academic-project:{id:N}", ResultJson = JsonSerializer.Serialize(payload), CreatedAt = DateTime.UtcNow,
+        };
+        var report = AcademicSavedReportReader.Read(job, []);
+        var spec = AcademicTemplateRegistry.Configurations.First(c => c.ConfigurationId == "classic-thesis.times.150.classic.center").Spec;
+        if (coverless) spec = spec with { CoverStyle = "none" };
+        using var package = WordprocessingDocument.Open(new MemoryStream(AcademicReportDocxRenderer.Render(spec, report, null)), false);
+        var titleParagraphs = package.MainDocumentPart!.Document!.Body!.Elements<Paragraph>().Take(2);
+        using var pdf = UglyToad.PdfPig.PdfDocument.Open(AcademicReportPdfRenderer.Render(spec, report, null));
+        var expected = preliminary == true ? subtitle + " · " + status : subtitle;
+        foreach (var titleArea in new[] { string.Concat(titleParagraphs.Select(p => p.InnerText)), pdf.GetPage(1).Text })
+        {
+            Assert.Contains(Collapse(expected), Collapse(titleArea));
+            Assert.Equal(preliminary == true, Collapse(titleArea).Contains(Collapse(status), StringComparison.Ordinal));
+        }
+        // Adding a note on re-export must never rewrite a student's saved report.
+        Assert.Equal(subtitle, report.Subtitle);
+        Assert.Equal(JsonSerializer.Serialize(payload), job.ResultJson);
+    }
+
     [Fact]
     public void Apa_collisions_are_distinguished_in_the_actual_documents_and_map_to_the_references()
     {
