@@ -269,6 +269,52 @@ public sealed class AutopilotWatchdogLeaseFenceTests : IDisposable
             item => item.TargetId == runId && item.Reason == "watchdog_reconciliation_exhausted"));
     }
 
+    [Fact]
+    public async Task Watchdog_does_not_reopen_a_run_completed_during_lease_acquisition()
+    {
+        using var host = new LeaseHost(maxReconciliations: 5);
+        var runId = host.SeedStalledRun("wave-completed-before-lease", LastEvidenceUtc);
+        using var db = host.CreateContext();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER complete_run_on_acquire AFTER INSERT ON AutopilotLocks
+            WHEN NEW.HeldBy = 'autopilot-watchdog'
+            BEGIN
+                UPDATE AutopilotRuns SET State = 'completed' WHERE WaveKey = 'wave-completed-before-lease';
+            END;
+            """);
+        host.Clock.AdvanceTo(FirstPassUtc);
+        await host.ReconcileAsync("hourly_watchdog");
+        var run = await db.AutopilotRuns.AsNoTracking().SingleAsync(item => item.Id == runId);
+        Assert.Equal(AutopilotRunStates.Completed, run.State);
+        Assert.Equal(0, run.ReconciliationCount);
+    }
+
+    [Fact]
+    public async Task Padded_pending_event_key_defers_recovery_of_the_run_it_belongs_to()
+    {
+        // The lease key is normalised, but the "is evidence still outstanding" test
+        // compared the run's trimmed key against the spelling intake persisted. A
+        // padded key therefore hid the outstanding event, and the watchdog re-drove a
+        // wave whose task was still in flight, spending recovery budget on it.
+        using var host = new LeaseHost(maxReconciliations: 5);
+        var runId = host.SeedStalledRun("wave-pad-pending", LastEvidenceUtc);
+        host.SeedCompletionEvent("  wave-pad-pending  ", "wave-pad-pending-task-1");
+
+        host.Clock.AdvanceTo(FirstPassUtc);
+        await host.ReconcileAsync("hourly_watchdog");
+
+        using var db = host.CreateContext();
+        var run = await db.AutopilotRuns.SingleAsync(item => item.Id == runId);
+        Assert.Equal(AutopilotRunStates.InProgress, run.State);
+        Assert.Equal(0, run.ReconciliationCount);
+        // The wave lease in this pass belongs to the event path, which legitimately
+        // applied the requeued signal; what recovery must not have done is any work on
+        // the run itself, so no watchdog audit may name this run as its target.
+        Assert.Empty(await db.AutopilotAuditEvents
+            .Where(item => item.TargetId == runId)
+            .ToListAsync());
+    }
+
     public void Dispose()
     {
         // Nothing unmanaged is held at class level; each case owns its host via using.
