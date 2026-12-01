@@ -39,19 +39,35 @@ public sealed class DocumentExportCancellationGate
     private readonly TaskCompletionSource providerRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource publisherStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource publisherRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource successfulAttemptFinalizationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource successfulAttemptReconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int successfulAttemptInterruptionClaimed;
+    private int successfulAttemptInterruptionInjected;
 
     public Task ProviderStarted => providerStarted.Task;
     public Task PublisherStarted => publisherStarted.Task;
+    public Task SuccessfulAttemptFinalizationStarted => successfulAttemptFinalizationStarted.Task;
+    public Task SuccessfulAttemptReconciled => successfulAttemptReconciled.Task;
 
     // Only the linked-token regression should abort the synthetic provider on cancellation.
     // Other tests intentionally model a provider returning after cancellation to exercise
     // the publication-fence finalizer rather than the existing exception handler.
     public bool HonorProviderCancellation { get; set; }
+    public bool InterruptNextSuccessfulAttemptFinalization { get; set; }
+    public bool CommitSuccessfulAttemptBeforeInterruption { get; set; }
 
     public void SignalProviderStarted() => providerStarted.TrySetResult();
     public void ReleaseProvider() => providerRelease.TrySetResult();
     public void SignalPublisherStarted() => publisherStarted.TrySetResult();
     public void ReleasePublisher() => publisherRelease.TrySetResult();
+    public bool TryClaimSuccessfulAttemptInterruption() =>
+        InterruptNextSuccessfulAttemptFinalization && Interlocked.CompareExchange(ref successfulAttemptInterruptionClaimed, 1, 0) == 0;
+    public void SignalSuccessfulAttemptFinalizationStarted() => successfulAttemptFinalizationStarted.TrySetResult();
+    public Task WaitForSuccessfulAttemptInterruptionAsync(CancellationToken cancellationToken) =>
+        Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+    public void MarkSuccessfulAttemptInterruptionInjected() => Interlocked.Exchange(ref successfulAttemptInterruptionInjected, 1);
+    public bool SuccessfulAttemptInterruptionWasInjected => Volatile.Read(ref successfulAttemptInterruptionInjected) == 1;
+    public void SignalSuccessfulAttemptReconciled() => successfulAttemptReconciled.TrySetResult();
 
     public async Task<bool> WaitForProviderReleaseAsync(CancellationToken cancellationToken)
     {
@@ -63,6 +79,71 @@ public sealed class DocumentExportCancellationGate
     {
         var completed = await Task.WhenAny(publisherRelease.Task, Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken));
         return completed == publisherRelease.Task;
+    }
+}
+
+/// <summary>
+/// Test-only one-shot interruption at the provider-attempt success CAS boundary. It
+/// can model either a command cancelled before commit or a committed CAS whose reply
+/// is lost before the worker updates its tracked copy.
+/// </summary>
+internal sealed class PublicationFenceInterruptionBudgetService(
+    IGenerationBudgetService inner,
+    DocumentExportCancellationGateHolder holder) : IGenerationBudgetService
+{
+    public Task<GenerationProviderAttempt> BeginAttemptAsync(
+        GenerationJob job,
+        string provider,
+        string? model,
+        GenerationCostEstimate estimate,
+        CancellationToken cancellationToken = default) =>
+        inner.BeginAttemptAsync(job, provider, model, estimate, cancellationToken);
+
+    public async Task CompleteAttemptAsync(
+        GenerationProviderAttempt attempt,
+        decimal? actualProviderCostUsd,
+        bool actualCostKnown,
+        GenerationProviderAttemptStatus status,
+        string? failureCode = null,
+        CancellationToken cancellationToken = default)
+    {
+        var gate = holder.Gate;
+        if (status == GenerationProviderAttemptStatus.Succeeded && gate.TryClaimSuccessfulAttemptInterruption())
+        {
+            gate.SignalSuccessfulAttemptFinalizationStarted();
+            try
+            {
+                await gate.WaitForSuccessfulAttemptInterruptionAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (gate.CommitSuccessfulAttemptBeforeInterruption)
+                {
+                    await inner.CompleteAttemptAsync(attempt, actualProviderCostUsd, actualCostKnown, status, failureCode, CancellationToken.None);
+                    ResetTrackedAttemptToStarted(attempt);
+                }
+
+                gate.MarkSuccessfulAttemptInterruptionInjected();
+                throw;
+            }
+        }
+
+        await inner.CompleteAttemptAsync(attempt, actualProviderCostUsd, actualCostKnown, status, failureCode, cancellationToken);
+        if (status == GenerationProviderAttemptStatus.Succeeded && gate.SuccessfulAttemptInterruptionWasInjected)
+            gate.SignalSuccessfulAttemptReconciled();
+    }
+
+    private static void ResetTrackedAttemptToStarted(GenerationProviderAttempt attempt)
+    {
+        attempt.Status = GenerationProviderAttemptStatus.Started;
+        attempt.ActualProviderCostUsd = null;
+        attempt.ActualProviderCostKnown = false;
+        attempt.FailureCode = null;
+        attempt.ResultClassification = null;
+        attempt.RateLimited = false;
+        attempt.TimedOut = false;
+        attempt.QualityControlRejected = false;
+        attempt.CompletedAt = null;
     }
 }
 
@@ -133,6 +214,16 @@ public class DocumentExportCancellationAttemptApiFactory : GenerationJobsApiFact
         return gate;
     }
 
+    public Task StopHostAsync() => Task.Run(Dispose);
+
+    public TaslimDbContext CreateVerificationContext()
+    {
+        var options = new DbContextOptionsBuilder<TaslimDbContext>()
+            .UseSqlite($"Data Source={databasePath};Cache=Shared;Default Timeout=30")
+            .Options;
+        return new TaslimDbContext(options);
+    }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
@@ -141,6 +232,10 @@ public class DocumentExportCancellationAttemptApiFactory : GenerationJobsApiFact
         builder.ConfigureServices(services =>
         {
             services.AddSingleton(holder);
+            services.RemoveAll<IGenerationBudgetService>();
+            services.AddScoped<GenerationBudgetService>();
+            services.AddScoped<IGenerationBudgetService>(provider =>
+                new PublicationFenceInterruptionBudgetService(provider.GetRequiredService<GenerationBudgetService>(), holder));
             services.RemoveAll<IDocumentGenerationProvider>();
             services.AddSingleton<IDocumentGenerationProvider, GatedDocumentProvider>();
             services.RemoveAll<IGeneratedAssetPublisher>();
@@ -315,6 +410,57 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var attempt = Assert.Single(attempts);
         Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
         Assert.NotNull(attempt.CompletedAt);
+    }
+
+    [Theory(Timeout = 90_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Shutdown_interruption_after_publication_commit_reconciles_success_and_preserves_the_receipt(bool successCasCommittedBeforeInterruption)
+    {
+        using var isolatedFactory = new DocumentExportCancellationAttemptApiFactory();
+        using (var setupScope = isolatedFactory.Services.CreateScope())
+            setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+        var gate = isolatedFactory.InstallGate();
+        gate.InterruptNextSuccessfulAttemptFinalization = true;
+        gate.CommitSuccessfulAttemptBeforeInterruption = successCasCommittedBeforeInterruption;
+        using var client = isolatedFactory.CreateClient();
+        var auth = await Register(client);
+        var created = await CreateDocumentJob(client, auth.PersonalWorkspace.Id);
+
+        await gate.ProviderStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        gate.ReleaseProvider();
+        await gate.PublisherStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        gate.ReleasePublisher();
+        await gate.SuccessfulAttemptFinalizationStarted.WaitAsync(TimeSpan.FromSeconds(20));
+
+        using (var scope = isolatedFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await AssertCommittedSuccessfulPublicationAsync(db, created.Job.Id);
+            var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+        }
+
+        // Disposing this isolated host cancels the worker's stopping token while the
+        // success-attempt CAS is held, after publication has durably committed.
+        var stopTask = isolatedFactory.StopHostAsync();
+        await gate.SuccessfulAttemptReconciled.WaitAsync(TimeSpan.FromSeconds(20));
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(20));
+
+        using (var db = isolatedFactory.CreateVerificationContext())
+        {
+            await AssertCommittedSuccessfulPublicationAsync(db, created.Job.Id);
+            var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+            Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
+            Assert.Equal("Succeeded", attempt.ResultClassification);
+            Assert.Null(attempt.FailureCode);
+            Assert.Equal(0.0012m, attempt.ActualProviderCostUsd);
+            Assert.True(attempt.ActualProviderCostKnown);
+            Assert.NotNull(attempt.CompletedAt);
+        }
     }
 
     [Fact(Timeout = 90_000)]
@@ -761,6 +907,20 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         });
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<CreateDocumentGenerationResponse>())!;
+    }
+
+    private static async Task AssertCommittedSuccessfulPublicationAsync(TaslimDbContext db, Guid jobId)
+    {
+        var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+        Assert.Equal(GenerationJobStatus.Succeeded, job.Status);
+        Assert.Contains("assetId", job.ResultJson ?? string.Empty);
+        Assert.True(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == jobId));
+        Assert.True(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == jobId));
+
+        var usage = Assert.Single(await db.UsageTransactions.AsNoTracking()
+            .Where(item => item.RequestId == $"generation:{jobId:N}").ToListAsync());
+        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+        Assert.Equal(0m, usage.ChargedAmount);
     }
 
     private static async Task WaitForCancellationVisible(HttpClient client, Guid jobId)
