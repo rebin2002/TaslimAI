@@ -152,10 +152,7 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
         Assert.Equal(GenerationJobStatus.Succeeded.ToString(), dialogueJob.Status);
         Assert.Single(dialogueJob.Outputs);
 
-        var dialogueClip = await MovieOperationalFixtures.GetAsync<MovieDialogueClipDto>(
-            client,
-            $"/api/movie-studio/clips/{firstVideo.ClipId}/dialogue");
-        var dialogueTake = dialogueClip.Lines.Single(item => item.Id == dialogueLine.Id).Takes.Single(item => item.Id == dialogueQueued.Take.Id);
+        var dialogueTake = await WaitForDialogueTakeAsync(client, firstVideo.ClipId, dialogueLine.Id, dialogueQueued.Take.Id);
         Assert.Equal(MovieDialogueTakeStatuses.Succeeded, dialogueTake.Status);
         Assert.Equal(dialogueJob.Id, dialogueTake.GenerationJobId);
         Assert.NotNull(dialogueTake.AssetId);
@@ -545,6 +542,23 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
             .Where(item => item.SourceGenerationJobId == jobId)
             .Select(item => item.Id)
             .SingleAsync();
+    }
+
+    // The worker records the terminal job before publishing its dialogue take.
+    private static async Task<MovieDialogueTakeDto> WaitForDialogueTakeAsync(HttpClient client, Guid clipId, Guid lineId, Guid takeId)
+    {
+        string? lastStatus = null;
+        for (var attempt = 0; attempt < 240; attempt++)
+        {
+            var clip = await MovieOperationalFixtures.GetAsync<MovieDialogueClipDto>(
+                client, $"/api/movie-studio/clips/{clipId}/dialogue");
+            var take = clip.Lines.Single(line => line.Id == lineId).Takes.Single(item => item.Id == takeId);
+            lastStatus = take.Status;
+            if (take.Status is not (MovieDialogueTakeStatuses.Planned or MovieDialogueTakeStatuses.Queued or MovieDialogueTakeStatuses.Running))
+                return take;
+            await Task.Delay(25);
+        }
+        throw new TimeoutException($"Dialogue take {takeId} did not finish publication. Last status: {lastStatus}.");
     }
 
     private async Task<MovieClipDto> WaitForClipAsync(HttpClient client, Guid projectId, Guid clipId)
