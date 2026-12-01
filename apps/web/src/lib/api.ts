@@ -779,6 +779,7 @@ export type AcademicSourceSearchParams = {
   isbns?: string[];
 };
 export type AcademicProjectSummary = {
+  canDelete?: boolean;
   projectId: string;
   workspaceId: string;
   requestKey: string;
@@ -1965,6 +1966,8 @@ export const api = {
     generationInit({ method: "POST", body: JSON.stringify(input) }, input.requestKey),
     true,
   ),
+  deleteAcademicProject: (projectId: string, expectedRevision: number) => request<void>(
+    `/api/academic-projects/${encodeURIComponent(projectId)}?expectedRevision=${expectedRevision}`, { method: "DELETE" }, true),
   getAcademicProject: (projectId: string) => request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(projectId)}`),
   startAcademicRevision: (id: string, expectedRevision: number, requestKey: string, settings?: AcademicDeliverableSettings) =>
     request<AcademicProjectDto>(`/api/academic-projects/${encodeURIComponent(id)}/revision`,

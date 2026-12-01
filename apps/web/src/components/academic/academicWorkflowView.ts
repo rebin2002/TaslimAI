@@ -18,6 +18,11 @@ export function currentResearchSection(project: AcademicProjectDto): AcademicWor
 }
 
 const en = {
+  unsavedWriting: "Unsaved writing", recoverDraft: "This plan is no longer available. Copy your unsaved text before leaving this page.", dismissDraft: "I’ve copied my text",
+  deletePlan: "Delete saved plan", deleteTitle: "Delete saved plan?", confirmDelete: "Delete plan", cancelDelete: "Cancel",
+  deleteScope: "This permanently removes the plan, its project evidence and its editable chapters. Separately saved reports and assets stay available.",
+  deleted: "Saved plan deleted.", unavailable: "This saved plan is no longer available.",
+  deleteConflict: "This plan has changed. Review the latest version before deleting it.", deleteBusy: "A research step is running. Try again when it finishes.",
   manuscriptSources: "Add evidence to your dissertation", manuscriptHint: "Save a passage from a catalog abstract or a PDF. You can then cite it while editing your chapters.",
   excerptHint: "Select or paste up to 25 words from this abstract.", savePassage: "Save reviewed passage", alreadySaved: "Available in the chapter editor",
   switchProject: "Switch project", newProject: "New project", plan: "Plan", sources: "Sources", evidence: "Evidence", chapters: "Chapters", export: "Export",
@@ -31,6 +36,11 @@ const en = {
   choose: "Go to", selected: "Selected",
 };
 const ar: typeof en = {
+  unsavedWriting: "كتابة غير محفوظة", recoverDraft: "لم تعد الخطة متاحة. انسخ نصك غير المحفوظ قبل مغادرة هذه الصفحة.", dismissDraft: "نسخت النص",
+  deletePlan: "حذف الخطة المحفوظة", deleteTitle: "هل تريد حذف الخطة المحفوظة؟", confirmDelete: "حذف الخطة", cancelDelete: "إلغاء",
+  deleteScope: "سيتم حذف الخطة وأدلة المشروع وفصوله القابلة للتحرير نهائيًا. ستبقى التقارير والأصول المحفوظة بشكل منفصل متاحة.",
+  deleted: "تم حذف الخطة المحفوظة.", unavailable: "لم تعد هذه الخطة المحفوظة متاحة.",
+  deleteConflict: "تغيّرت هذه الخطة. راجع أحدث نسخة قبل حذفها.", deleteBusy: "هناك خطوة بحث قيد التنفيذ. أعد المحاولة عند انتهائها.",
   manuscriptSources: "إضافة أدلة إلى رسالتك", manuscriptHint: "احفظ مقطعًا من ملخص أو ملف PDF للاستشهاد به عند تحرير فصولك.",
   excerptHint: "حدد أو الصق حتى 25 كلمة من هذا الملخص.", savePassage: "حفظ المقطع المراجع", alreadySaved: "متاح في محرر الفصول",
   switchProject: "تبديل المشروع", newProject: "مشروع جديد", plan: "الخطة", sources: "المصادر", evidence: "الأدلة", chapters: "الفصول", export: "التصدير",
@@ -44,6 +54,11 @@ const ar: typeof en = {
   choose: "انتقل إلى", selected: "المحددة",
 };
 const ku: typeof en = {
+  unsavedWriting: "نووسینی پاشەکەوتنەکراو", recoverDraft: "ئەم پلانە چیتر بەردەست نییە. پێش جێهێشتنی ئەم پەڕەیە دەقە پاشەکەوتنەکراوەکەت کۆپی بکە.", dismissDraft: "دەقەکەم کۆپی کرد",
+  deletePlan: "سڕینەوەی پلانی پاشەکەوتکراو", deleteTitle: "پلانی پاشەکەوتکراو بسڕیتەوە؟", confirmDelete: "سڕینەوەی پلان", cancelDelete: "پاشگەزبوونەوە",
+  deleteScope: "پلانەکە، بەڵگەکانی پڕۆژەکە و بەشە دەستکاریکراوەکانی بۆ هەمیشە دەسڕدرێنەوە. ئەو ڕاپۆرت و فایلانەی بە جیا پاشەکەوت کراون بەردەست دەمێننەوە.",
+  deleted: "پلانی پاشەکەوتکراو سڕایەوە.", unavailable: "ئەم پلانە پاشەکەوتکراوە چیتر بەردەست نییە.",
+  deleteConflict: "پلانەکە گۆڕاوە. پێش سڕینەوە، نوێترین وەشانەکە بپشکنە.", deleteBusy: "هەنگاوێکی توێژینەوە بەڕێوە دەچێت. دوای تەواوبوونی دووبارە هەوڵ بدەوە.",
   manuscriptSources: "زیادکردنی بەڵگە بۆ نامەکەت", manuscriptHint: "بڕگەیەک لە پوختە یان PDF پاشەکەوت بکە بۆ ئاماژەپێدان لە بەشەکانت.",
   excerptHint: "تا ٢٥ وشە لەم پوختەیە هەڵبژێرە یان بیلکێنە.", savePassage: "پاشەکەوتکردنی بڕگەکە", alreadySaved: "لە دەستکاریکەری بەشەکان بەردەستە",
   switchProject: "گۆڕینی پڕۆژە", newProject: "پڕۆژەی نوێ", plan: "پلان", sources: "سەرچاوەکان", evidence: "بەڵگەکان", chapters: "بەشەکان", export: "هەناردەکردن",
@@ -57,6 +72,11 @@ const ku: typeof en = {
   choose: "بڕۆ بۆ", selected: "هەڵبژێردراو",
 };
 const zh: typeof en = {
+  unsavedWriting: "未保存的内容", recoverDraft: "此计划已无法访问。请在离开此页前复制未保存的文字。", dismissDraft: "我已复制文字",
+  deletePlan: "删除已保存的计划", deleteTitle: "删除已保存的计划？", confirmDelete: "删除计划", cancelDelete: "取消",
+  deleteScope: "此操作将永久删除该计划、项目证据和可编辑章节。单独保存的报告和资料仍可使用。",
+  deleted: "已删除保存的计划。", unavailable: "此计划已无法访问。",
+  deleteConflict: "此计划已更改。请先查看最新版本，再确认删除。", deleteBusy: "研究步骤正在进行中。请在完成后重试。",
   manuscriptSources: "为学位论文添加证据", manuscriptHint: "保存目录摘要或 PDF 中的段落，即可在编辑论文章节时引用。",
   excerptHint: "从此摘要中选择或粘贴不超过 25 个词的原文。", savePassage: "保存已审核的段落", alreadySaved: "可在章节编辑器中引用",
   switchProject: "切换项目", newProject: "新建项目", plan: "计划", sources: "来源", evidence: "证据", chapters: "章节", export: "导出",

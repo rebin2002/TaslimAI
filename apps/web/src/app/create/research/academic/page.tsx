@@ -28,7 +28,7 @@ export const metadata: Metadata = {
 
 export default async function AcademicResearchStudioPage({ searchParams }: {
   searchParams?: Promise<{ project?: string | string[] }>;
-} = {}) {
+}) {
   const query = (await searchParams) ?? {};
   await requireAuthenticatedPage(internalReturnPath(academicRoute, query));
   if (!isAcademicResearchVisible()) notFound();

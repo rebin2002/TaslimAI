@@ -22,6 +22,20 @@
 }
 .toolbar label select, .toolbar button { font-size: var(--academic-control-size); }
 .toolbar button { flex: 0 0 auto; }
+.recovery, .recovery label { display: grid; gap: .5rem; }
+.recovery { padding: 1rem; border: 1px solid var(--academic-line); border-radius: .75rem; }
+.recovery p, .recovery h3 { margin: 0; }
+.recovery textarea { width: 100%; resize: vertical; }
+.project[hidden] { display: none; }
+.toolbar .deleteButton { color: #a02b36; }
+.deleteDialog { display: grid; gap: 1rem; max-height: calc(100dvh - 2.5rem); overflow-y: auto; }
+.deleteDialog h3, .deleteDialog p { margin: 0; }
+.deleteDialog h3 { font-size: var(--academic-project-size); font-weight: 650; }
+.deleteDialog p, .deleteContext { font-size: var(--academic-body-size); line-height: 1.5; }
+.deleteContext { padding-inline-start: .75rem; border-inline-start: 3px solid var(--academic-line); overflow-wrap: anywhere; }
+.deleteContext span { display: block; margin-top: .25rem; color: var(--academic-muted); font-size: var(--academic-meta-size); }
+.deleteDialog .confirmDelete { color: white; background: #a02b36; }
+.deleteDialog .confirmDelete:hover:not(:disabled) { background: #84202a; }
 
 .projectHeading, .sectionIntro { display: grid; gap: .25rem; }
 .projectHeading {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 import { BookOpen, Check, Download, FileText, List, Pencil, Quote, Save } from "lucide-react";
 import { ApiError } from "@/lib/api";
 import { AcademicExportApiError, downloadFile, type AcademicExportFormat } from "@/lib/academicExportApi";
@@ -11,7 +11,9 @@ import { manuscriptCopy } from "./academicManuscriptCopy";
 import { displayManuscriptText, manuscriptWords, storedManuscriptText } from "./academicManuscriptText";
 import styles from "./AcademicManuscriptEditor.module.css";
 
+export type ManuscriptDraftReader = () => { heading: string; text: string }[];
 type EditorProps = {
+  draftReader?: Ref<ManuscriptDraftReader>;
   projectId: string;
   language: string;
   view?: "chapters" | "export";
@@ -24,7 +26,7 @@ export function AcademicManuscriptEditor(props: EditorProps) {
   return <ManuscriptWorkspace key={props.projectId} {...props}/>;
 }
 
-function ManuscriptWorkspace({projectId, language, view = "chapters", onDirtyChange, onRevisionChange}: EditorProps) {
+function ManuscriptWorkspace({projectId, language, view = "chapters", onDirtyChange, onRevisionChange, draftReader}: EditorProps) {
   const c = manuscriptCopy(language);
   const fmt = useMemo(() => new Intl.NumberFormat(language), [language]);
   const [doc, setDoc] = useState<Manuscript>();
@@ -56,6 +58,13 @@ function ManuscriptWorkspace({projectId, language, view = "chapters", onDirtyCha
   const conflict = !!activeEdit && activeEdit.original !== active?.text;
   const targetDirty = targetInput !== null && targetInput !== String(doc?.targetWords);
   const dirty = !!Object.keys(edits).length || targetDirty;
+  useImperativeHandle(draftReader, () => () => {
+    const passages = (doc?.chapters ?? []).filter(ch => edits[ch.id])
+      .map(ch => ({heading: ch.heading, text: edits[ch.id].display}));
+    if (targetDirty && targetInput !== null) passages.push({heading: c.target, text: targetInput});
+    if (disclosure.trim()) passages.push({heading: c.disclosure, text: disclosure});
+    return passages;
+  }, [doc, edits, targetDirty, targetInput, disclosure, c.target, c.disclosure]);
   const busy = !!working || generating;
   const counts = useMemo(() => new Map(doc?.chapters.map(ch => {
     const local = edits[ch.id];

@@ -859,3 +859,101 @@ test("a signed-in researcher writes, reopens and exports the same 20,006-word di
     expect(output).not.toContain("⟦");
   }
 });
+
+test("delete only the selected saved plan when two plans have the same research question", async ({ page }) => {
+  test.setTimeout(150_000);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const picker = page.getByRole("combobox", { name: /^Saved plans/i });
+  const dialog = page.getByRole("dialog", { name: "Delete saved plan?", exact: true });
+  const question = `Which planning choices improve collaboration? (Disposable Academy QA ${randomUUID()})`;
+  const title = `Saved plan deletion test · ${randomUUID().slice(0, 8)}`;
+  const studio = "/create/research/academic";
+  const created: string[] = [];
+
+  async function createPlan() {
+    if (created.length === 0) await newBrief(page);
+    else await button("New project").click();
+    await page.getByLabel("Research deliverable", { exact: true }).selectOption("EvidenceReview");
+    await page.getByLabel("Working title", { exact: true }).fill(title);
+    await page.getByLabel(/research question/i).fill(question);
+    await page.getByRole("checkbox", { name: /^qualitative\b/i }).check();
+    const posted = page.waitForResponse(response => response.request().method() === "POST"
+      && /\/workspaces\/[^/]+\/academic-projects$/.test(new URL(response.url()).pathname));
+    await button("Save and prepare plan").click();
+    const saved = await posted;
+    expect(saved.ok()).toBe(true);
+    const { project } = await saved.json() as AcademicProjectDto;
+    expect(project.researchQuestion).toBe(question);
+    await expect(page.getByRole("heading", { name: "Research plan for review", exact: true })).toBeVisible();
+    created.push(project.projectId);
+    return project.projectId;
+  }
+
+  const option = (id: string) => picker.locator(`option[value="${id}"]`);
+  const getProject = (id: string) => page.request.get(`${E2E_API_URL}/api/academic-projects/${id}`);
+  async function confirmDeletion(id: string) {
+    // Even a shared acceptance account may have existing research. Only the two
+    // records created in this run may be selected for a destructive action.
+    expect(created).toContain(id);
+    await expect(picker).toHaveValue(id);
+    await expect(dialog).toContainText(question);
+    await expect(dialog).toContainText(`#${id.slice(0, 8)}`);
+    const response = page.waitForResponse(r => r.request().method() === "DELETE"
+      && new URL(r.url()).pathname === `/api/academic-projects/${id}`);
+    await dialog.getByRole("button", { name: "Delete plan", exact: true }).click();
+    expect((await response).status()).toBe(204);
+    await expect(dialog).toBeHidden();
+    await expect(option(id)).toHaveCount(0);
+  }
+
+  await page.goto(studio);
+  const first = await createPlan();
+  const second = await createPlan();
+  expect(first).not.toBe(second);
+  await page.goto(`${studio}?project=${first}&from=plan-test`);
+  await expect(picker).toHaveValue(first);
+  await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  const firstLabel = await option(first).textContent();
+  const secondLabel = await option(second).textContent();
+  expect(firstLabel).toContain(question);
+  expect(secondLabel).toContain(question);
+  expect(firstLabel).toContain(`#${first.slice(0, 8)}`);
+  expect(secondLabel).toContain(`#${second.slice(0, 8)}`);
+  expect(firstLabel).not.toBe(secondLabel);
+
+  // Choose the other project but do not load it, then cancel.
+  await picker.selectOption(second);
+  await button("Delete saved plan").click();
+  await expect(dialog).toContainText(question);
+  const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+  await expect(cancel).toBeFocused();
+  await cancel.click();
+  await expect(dialog).toBeHidden();
+  expect((await getProject(first)).status()).toBe(200);
+  expect((await getProject(second)).status()).toBe(200);
+
+  await button("Delete saved plan").click();
+  await confirmDeletion(second);
+  await expect(picker).toHaveValue(first);
+  await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  expect((await getProject(second)).status()).toBe(404);
+  await page.goto(`${studio}?project=${first}&from=plan-test`);
+  await expect(picker).toHaveValue(first);
+  await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  await expect(option(second)).toHaveCount(0);
+
+  await button("Delete saved plan").click();
+  await confirmDeletion(first);
+  await expect.poll(() => new URL(page.url()).searchParams.get("project")).toBeNull();
+  expect(new URL(page.url()).searchParams.get("from")).toBe("plan-test");
+  expect((await getProject(first)).status()).toBe(404);
+  const reloadedList = page.waitForResponse(r => r.request().method() === "GET"
+    && /\/workspaces\/[^/]+\/academic-projects$/.test(new URL(r.url()).pathname));
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const projects = await (await reloadedList).json() as { projectId: string }[];
+  const remaining = projects.map(project => project.projectId);
+  expect(remaining).not.toContain(first);
+  expect(remaining).not.toContain(second);
+  await expect(option(first)).toHaveCount(0);
+  await expect(option(second)).toHaveCount(0);
+});

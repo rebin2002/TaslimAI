@@ -1,13 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError, api, type AcademicDeliverableSettings, type AcademicProjectCreateInput, type AcademicProjectDto, type AcademicProjectSummary, type AcademicResearchPlan } from "@/lib/api";
+import { useDialogAccessibility } from "@/lib/useDialogAccessibility";
 import { AcademicRevisionForm, deliverableLabel } from "./AcademicDeliverableFields";
 import { AcademicProjectSourceIntake, type SourceChange } from "./AcademicProjectSourceIntake";
 import dynamic from "next/dynamic";
 import { currentResearchSection, workflowCopy, type AcademicWorkflowSection } from "./academicWorkflowView";
 export type { AcademicWorkflowSection } from "./academicWorkflowView";
 import view from "./AcademicWorkflowView.module.css";
+import type { ManuscriptDraftReader } from "./AcademicManuscriptEditor";
 import { AcademicManuscriptSources } from "./AcademicManuscriptSources";
 import { AcademicWritingReview } from "./AcademicWritingReview";
 import { AcademicWorkflowReview, AcademicWorkflowOutputs } from "./AcademicWorkflowReview";
@@ -176,11 +178,43 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
   }, []);
   const [projects, setProjects] = useState<AcademicProjectSummary[]>([]);
   const [selectedId, setSelectedId] = useState("");
+  // Browsing the picker can target another plan without unloading the open editor.
+  const [candidateId, setCandidateId] = useState<string | null>(null);
+  const pickerId = candidateId ?? selectedId;
+  const pickerRef = useRef(pickerId);
+  const knownProjects = useRef(projects);
+  const dirtyChangeRef = useRef(onManuscriptDirtyChange);
+  useLayoutEffect(() => {
+    pickerRef.current = pickerId;
+    knownProjects.current = projects;
+    dirtyChangeRef.current = onManuscriptDirtyChange;
+  }, [pickerId, projects, onManuscriptDirtyChange]);
+  const [deleteTarget, setDeleteTarget] = useState<AcademicProjectSummary | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<"deleted" | "unavailable" | null>(null);
+  const deleteLock = useRef(false);
+  const [deletePending, setDeletePending] = useState(false);
+  const draftReader = useRef<ManuscriptDraftReader>(null);
+  const [recoveredDrafts, setRecoveredDrafts] = useState<{ projectId: string; question: string; passages: ReturnType<ManuscriptDraftReader> }[]>([]);
+  useEffect(() => {
+    if (!recoveredDrafts.length) return;
+    const protect = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", protect);
+    return () => window.removeEventListener("beforeunload", protect);
+  }, [recoveredDrafts]);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const deleteDialogId = useId();
+  const deleteDialogRef = useDialogAccessibility<HTMLElement>(Boolean(deleteTarget), () => {
+    if (!deleteLock.current) setDeleteTarget(null);
+  });
+  const listGeneration = useRef(0);
+  const removedIds = useRef(new Set<string>());
+  const deletionChannel = useRef<BroadcastChannel | null>(null);
   const [project, setProject] = useState<AcademicProjectDto | null>(null);
   const [hasMoreProjects, setHasMoreProjects] = useState(false);
   const [nextProjectPage, setNextProjectPage] = useState(2);
   const [listing, setListing] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [workflowBusy, setBusy] = useState(false);
+  const busy = workflowBusy || deletePending;
   const [writingBusy, setWritingBusy] = useState(false);
   const [sourceNotice, setSourceNotice] = useState<{ projectId: string; revision: number } | null>(null);
   const [error, setError] = useState("");
@@ -206,6 +240,13 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
     if (workspaceChanged) {
       selectedIdRef.current = "";
       setSelectedId("");
+      setCandidateId(null);
+      setDeleteTarget(null);
+      setDeleteNotice(null);
+      removedIds.current.clear();
+      deleteLock.current = false;
+      setDeletePending(false);
+      setRecoveredDrafts([]);
       setProject(null);
       setProjects([]);
       setHasMoreProjects(false);
@@ -214,7 +255,11 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
       setBusy(false);
       setError("");
     }
-    return () => { intentGenerationRef.current += 1; };
+    return () => {
+      workspaceGenerationRef.current += 1;
+      intentGenerationRef.current += 1;
+      listGeneration.current += 1;
+    };
   }, [workspaceId]);
 
   const remember = useCallback((next: AcademicProjectDto, openCurrentStep = false) => {
@@ -226,10 +271,95 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
       .sort((left, right) => right.updatedAtUtc.localeCompare(left.updatedAtUtc)));
   }, [showSection]);
 
+  const forgetPlan = useCallback((id: string, notice: "deleted" | "unavailable") => {
+    removedIds.current.add(id);
+    setProjects(current => current.filter(item => item.projectId !== id));
+    setDeleteTarget(current => current?.projectId === id ? null : current);
+    setSourceNotice(current => current?.projectId === id ? null : current);
+    setCandidateId(current => current === id ? null : current);
+    if (selectedIdRef.current === id) {
+      if (notice === "unavailable") {
+        const passages = draftReader.current?.();
+        if (passages?.length) {
+          const question = knownProjects.current.find(row => row.projectId === id)?.researchQuestion ?? "";
+          setRecoveredDrafts(current => [...current.filter(draft => draft.projectId !== id), {projectId: id, question, passages}]);
+        }
+      }
+      intentGenerationRef.current += 1;
+      selectedIdRef.current = "";
+      setSelectedId("");
+      setProject(null);
+      setBusy(false);
+      setWritingBusy(false);
+      dirtyChangeRef.current?.(false);
+      showSection("plan");
+    }
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("project")?.toLowerCase() === id.toLowerCase()) {
+      url.searchParams.delete("project");
+      window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+    }
+    setError("");
+    setDeleteNotice(notice);
+  }, [showSection]);
+
+  const loadProjectPage = useCallback(async (page: number) => {
+    if (!workspaceId) return;
+    const generation = ++listGeneration.current;
+    setListing(true);
+    try {
+      const rows = await api.listAcademicProjects(workspaceId, page, ACADEMIC_PROJECT_PAGE_SIZE);
+      if (generation !== listGeneration.current) return;
+      setProjects(current => {
+        // Deletion shifts the next offset. Restart at page one while keeping
+        // the open editor and its picker selection if they came from a later page.
+        const retained = page === 1
+          ? current.filter(row => row.projectId === selectedIdRef.current || row.projectId === pickerRef.current)
+          : current;
+        const byId = new Map<string, AcademicProjectSummary>();
+        for (const row of [...retained, ...rows]) {
+          if (!removedIds.current.has(row.projectId)) byId.set(row.projectId, row);
+        }
+        return [...byId.values()].sort((left, right) => right.updatedAtUtc.localeCompare(left.updatedAtUtc));
+      });
+      setHasMoreProjects(rows.length === ACADEMIC_PROJECT_PAGE_SIZE);
+      setNextProjectPage(page + 1);
+    } catch {
+      if (generation === listGeneration.current) {
+        setHasMoreProjects(true);
+        setNextProjectPage(page);
+        setError(translateRef.current("workflow.loadFailure"));
+      }
+    } finally {
+      if (generation === listGeneration.current) setListing(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    if (!workspaceId || typeof window.BroadcastChannel !== "function") return;
+    const channel = new window.BroadcastChannel(`academic-plan-deletions:${workspaceId}`);
+    deletionChannel.current = channel;
+    let active = true;
+    channel.onmessage = async ({ data }) => {
+      if (typeof data !== "string" || removedIds.current.has(data)) return;
+      if (data !== selectedIdRef.current && !knownProjects.current.some(item => item.projectId === data)) return;
+      try {
+        await api.getAcademicProject(data);
+      } catch (cause) {
+        if (active && cause instanceof ApiError && cause.status === 404) {
+          forgetPlan(data, "unavailable");
+          void loadProjectPage(1);
+        }
+      }
+    };
+    return () => { active = false; deletionChannel.current = null; channel.close(); };
+  }, [workspaceId, forgetPlan, loadProjectPage]);
+
   useEffect(() => {
     let active = true;
     if (!workspaceId) return () => { active = false; };
     const initialSectionGeneration = sectionGenerationRef.current;
+    const initialListGeneration = listGeneration.current;
     const operationWorkspaceGeneration = workspaceGenerationRef.current;
     const operationIntentGeneration = intentGenerationRef.current;
     const isCurrentOperation = () => active && isCurrentAcademicProjectIntent(
@@ -239,12 +369,14 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
 
     void api.listAcademicProjects(workspaceId, 1, ACADEMIC_PROJECT_PAGE_SIZE).then(async (saved) => {
       if (!isCurrentOperation()) return;
-      setProjects(saved);
-      setHasMoreProjects(saved.length === ACADEMIC_PROJECT_PAGE_SIZE);
-      setNextProjectPage(2);
-      setListing(false);
+      if (initialListGeneration === listGeneration.current) {
+        setProjects(saved.filter(row => !removedIds.current.has(row.projectId)));
+        setHasMoreProjects(saved.length === ACADEMIC_PROJECT_PAGE_SIZE);
+        setNextProjectPage(2);
+        setListing(false);
+      }
       const target = initialProjectId ?? saved[0]?.projectId;
-      if (!target) return;
+      if (!target || removedIds.current.has(target)) return;
       selectedIdRef.current = target;
       setSelectedId(target);
       setProject(null);
@@ -254,40 +386,18 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
         // Resume the saved stage only when the researcher hasn't already chosen another.
         remember(loaded, sectionGenerationRef.current === initialSectionGeneration);
       } else setError(translateRef.current("workflow.accessChanged"));
-    }).catch(() => {
+    }).catch((cause: unknown) => {
       if (isCurrentOperation()) {
         setListing(false);
+        if (selectedIdRef.current && cause instanceof ApiError && cause.status === 404) {
+          forgetPlan(selectedIdRef.current, "unavailable");
+          return;
+        }
         setError(translateRef.current("workflow.loadFailure"));
       }
     });
     return () => { active = false; };
-  }, [workspaceId, initialProjectId, remember]);
-
-  async function loadMoreProjects() {
-    if (!workspaceId || !hasMoreProjects || listing || busy) return;
-    const operationGeneration = workspaceGenerationRef.current;
-    const operationPage = nextProjectPage;
-    const isCurrentOperation = () => isCurrentAcademicWorkspaceOperation(
-      workspaceId, operationGeneration, workspaceIdRef.current, workspaceGenerationRef.current,
-    );
-    setListing(true);
-    setError("");
-    try {
-      const saved = await api.listAcademicProjects(workspaceId, operationPage, ACADEMIC_PROJECT_PAGE_SIZE);
-      if (!isCurrentOperation()) return;
-      setProjects((current) => {
-        const byId = new Map(current.map((item) => [item.projectId, item]));
-        for (const item of saved) byId.set(item.projectId, item);
-        return [...byId.values()].sort((left, right) => right.updatedAtUtc.localeCompare(left.updatedAtUtc));
-      });
-      setHasMoreProjects(saved.length === ACADEMIC_PROJECT_PAGE_SIZE);
-      setNextProjectPage(operationPage + 1);
-    } catch {
-      if (isCurrentOperation()) setError(t("workflow.loadFailure"));
-    } finally {
-      if (isCurrentOperation()) setListing(false);
-    }
-  }
+  }, [workspaceId, initialProjectId, remember, forgetPlan]);
 
   async function createAndRun(original?: AcademicProjectDto, settings?: AcademicDeliverableSettings) {
     if (!workspaceId || busy || listing || writingBusy) return;
@@ -379,6 +489,11 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
       }
     } catch (cause) {
       if (!isCurrentOperation()) return;
+      if (cause instanceof ApiError && cause.status === 404) {
+        forgetPlan(targetProjectId, "unavailable");
+        void loadProjectPage(1);
+        return;
+      }
       if (writingRefresh) {
         setProject(null);
         setWritingBusy(false);
@@ -559,7 +674,10 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
   }, [manuscriptProjectId]);
 
   function selectProject(id: string) {
-    if (id === selectedIdRef.current || canLeaveProject?.() === false) return;
+    if (id === selectedIdRef.current && !candidateId) return;
+    if (canLeaveProject?.() === false) return;
+    setCandidateId(null);
+    setDeleteNotice(null);
     intentGenerationRef.current += 1;
     selectedIdRef.current = id;
     setSelectedId(id);
@@ -568,30 +686,124 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
     if (!id) showSection("plan");
   }
 
+  const pickedPlan = (displayedProject?.project.projectId === pickerId ? displayedProject.project : null)
+    ?? projects.find(item => item.projectId === pickerId);
+
+  function pickPlan(id: string) {
+    if (displayedProject && id) {
+      setCandidateId(id === selectedId ? null : id);
+      setError("");
+      setDeleteNotice(null);
+    } else selectProject(id);
+  }
+
+  function loadPickedPlan() {
+    if (!pickerId || canLeaveProject?.() === false) return;
+    if (selectedIdRef.current !== pickerId) {
+      selectedIdRef.current = pickerId;
+      setSelectedId(pickerId);
+      setCandidateId(null);
+      setProject(null);
+    }
+    setDeleteNotice(null);
+    void loadSelected();
+  }
+
+  const dateFormat = useMemo(() => new Intl.DateTimeFormat(language === "ku" ? "ckb" : language,
+    { year: "numeric", month: "short", day: "numeric" }), [language]);
+  const duplicatePrefixes = useMemo(() => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const item of projects) {
+      const prefix = item.projectId.slice(0, 8);
+      if (seen.has(prefix)) duplicates.add(prefix);
+      seen.add(prefix);
+    }
+    return duplicates;
+  }, [projects]);
+
+  function planReference(item: AcademicProjectSummary) {
+    const shortId = item.projectId.slice(0, 8);
+    const date = new Date(item.createdAtUtc);
+    const formattedDate = Number.isNaN(date.valueOf()) ? "" : dateFormat.format(date);
+    return [`#${duplicatePrefixes.has(shortId) ? item.projectId : shortId}`, formattedDate].filter(Boolean).join(" · ");
+  }
+
+  async function confirmDeletePlan() {
+    const target = deleteTarget;
+    if (!target?.canDelete || target.workspaceId !== workspaceId || target.projectId !== pickerId || deleteLock.current || busy) return;
+    const generation = workspaceGenerationRef.current;
+    const isCurrent = () => isCurrentAcademicWorkspaceOperation(workspaceId, generation, workspaceIdRef.current, workspaceGenerationRef.current);
+    deleteLock.current = true;
+    setDeletePending(true);
+    setError("");
+    setDeleteNotice(null);
+    try {
+      await api.deleteAcademicProject(target.projectId, target.revision);
+      if (!isCurrent()) return;
+      forgetPlan(target.projectId, "deleted");
+      void loadProjectPage(1);
+      try { deletionChannel.current?.postMessage(target.projectId); } catch { /* The server already confirmed deletion. */ }
+    } catch (cause) {
+      if (!isCurrent()) return;
+      if (cause instanceof ApiError && cause.status === 404) {
+        forgetPlan(target.projectId, "unavailable");
+        void loadProjectPage(1);
+      } else if (cause instanceof ApiError && cause.status === 409) {
+        setError(cause.code === "ACADEMIC_DELETE_BUSY" ? copy.deleteBusy : copy.deleteConflict);
+        try {
+          const latest = await api.getAcademicProject(target.projectId);
+          if (isCurrent() && latest.project.workspaceId === workspaceId && latest.project.projectId === target.projectId) {
+            setProjects(current => current.map(item => item.projectId === target.projectId ? latest.project : item));
+            setProject(current => current?.project.projectId === target.projectId ? latest : current);
+          }
+        } catch (refreshError) {
+          if (isCurrent() && refreshError instanceof ApiError && refreshError.status === 404) {
+            forgetPlan(target.projectId, "unavailable");
+            void loadProjectPage(1);
+          }
+        }
+      } else setError(safeAcademicError(cause, t));
+    } finally {
+      if (isCurrent()) {
+        deleteLock.current = false;
+        setDeleteTarget(current => current?.projectId === target.projectId ? null : current);
+        setDeletePending(false);
+      }
+    }
+  }
+
   function goToCurrentStep() {
     return <button type="button" className={styles.secondaryButton} onClick={() => showSection(currentStep)}>
       {copy.choose} {copy[currentStep]}
     </button>;
   }
 
+  useEffect(() => {
+    if (deleteNotice === "deleted" && document.activeElement === document.body) noticeRef.current?.focus();
+  }, [deleteNotice]);
+
+  const browsingOtherPlan = Boolean(candidateId && candidateId !== selectedId);
   const toolbar = (
     <div className={view.toolbar}>
       <label className={styles.workflowSelectLabel}>
         <span>{t("workflow.savedProjects")}</span>
-        <select value={selectedId} onChange={event => selectProject(event.currentTarget.value)}
+        <select value={pickerId} onChange={event => pickPlan(event.currentTarget.value)}
           disabled={listing || busy || writingBusy}>
           <option value="">{listing ? t("workflow.loadingProjects") : t("workflow.selectProject")}</option>
-          {projects.map(item => <option key={item.projectId} value={item.projectId}>{item.researchQuestion}</option>)}
+          {projects.map(item => <option key={item.projectId} value={item.projectId}>{planReference(item)} · {item.researchQuestion}</option>)}
         </select>
       </label>
       <button type="button" className={styles.secondaryButton}
-        onClick={() => { if (canLeaveProject?.() !== false) void loadSelected(); }} disabled={!selectedId || busy || listing || writingBusy}>
+        onClick={loadPickedPlan} disabled={!pickerId || busy || listing || writingBusy}>
         {busy ? t("workflow.working") : t("workflow.loadAction")}
       </button>
       <button type="button" className={styles.secondaryButton} onClick={() => selectProject("")}
         disabled={!selectedId || busy || listing || writingBusy}>{copy.newProject}</button>
+      {pickedPlan?.canDelete && <button type="button" className={`${styles.secondaryButton} ${view.deleteButton}`}
+        disabled={listing || busy || writingBusy} onClick={() => setDeleteTarget(pickedPlan)}>{copy.deletePlan}</button>}
       {hasMoreProjects ? <button type="button" className={styles.secondaryButton}
-        onClick={() => void loadMoreProjects()} disabled={listing || busy || writingBusy}>
+        onClick={() => { setError(""); void loadProjectPage(nextProjectPage); }} disabled={listing || busy || writingBusy}>
         {t("workflow.loadMoreProjects")}
       </button> : null}
     </div>
@@ -599,11 +811,38 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
 
   return (
     <section className={view.workspace} aria-label={t("workflow.title")}>
-      {workspaceId && (listing || projects.length > 0 || selectedId) ? (
+      {workspaceId && (listing || projects.length > 0 || selectedId || hasMoreProjects) ? (
         displayedProject && isManuscriptView ? <details className={view.switcher}>
           <summary>{copy.switchProject}</summary>{toolbar}
         </details> : toolbar
       ) : null}
+      {deleteTarget && <div className="modal-backdrop">
+        <section ref={deleteDialogRef} className={`modal-card ${view.deleteDialog}`} tabIndex={-1} role="dialog" aria-modal="true"
+          aria-labelledby={deleteDialogId} aria-describedby={`${deleteDialogId}-context ${deleteDialogId}-scope`}>
+          <h3 id={deleteDialogId}>{copy.deleteTitle}</h3>
+          <div className={view.deleteContext} id={`${deleteDialogId}-context`}>
+            <strong dir="auto">{deleteTarget.researchQuestion}</strong><span>{planReference(deleteTarget)}</span>
+          </div>
+          <p id={`${deleteDialogId}-scope`}>{copy.deleteScope}</p>
+          <div className="modal-actions">
+            <button type="button" data-dialog-autofocus className={styles.secondaryButton} disabled={busy}
+              onClick={() => { if (!deleteLock.current) setDeleteTarget(null); }}>{copy.cancelDelete}</button>
+            <button type="button" className={`${styles.primaryButton} ${view.confirmDelete}`} disabled={busy}
+              onClick={() => void confirmDeletePlan()}>{copy.confirmDelete}</button>
+          </div>
+        </section>
+      </div>}
+      {deleteNotice && <p ref={noticeRef} tabIndex={-1} className={view.hint} role="status">{copy[deleteNotice]}</p>}
+      {recoveredDrafts.map(draft => <section className={view.recovery} key={draft.projectId} aria-label={copy.unsavedWriting}>
+        <h3>{copy.unsavedWriting}</h3>
+        {draft.question && <strong dir="auto">{draft.question}</strong>}
+        <p>{copy.recoverDraft}</p>
+        {draft.passages.map((passage, index) => <label key={index}>{passage.heading}
+          <textarea readOnly rows={4} dir="auto" value={passage.text} />
+        </label>)}
+        <div><button type="button" className={styles.secondaryButton}
+          onClick={() => setRecoveredDrafts(current => current.filter(item => item.projectId !== draft.projectId))}>{copy.dismissDraft}</button></div>
+      </section>)}
       {error ? <p className={styles.workflowError} role="alert">{error}</p> : null}
       {workspaceId && listing && !displayedProject && !selectedId ? (
         <p className={view.hint} role="status">{t("workflow.loadingProjects")}</p>
@@ -616,9 +855,9 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
             disabled={!canStart || busy || listing || writingBusy}>{busy ? t("workflow.working") : t("workflow.createAction")}</button>
         </div>}
       </> : sectionFallback : null}
-      {!displayedProject && selectedId ? <p role="status" className={view.hint}>{copy.waiting}</p> : null}
+      {(browsingOtherPlan || (!displayedProject && selectedId)) ? <p role="status" className={view.hint}>{copy.waiting}</p> : null}
       {displayedProject ? (
-        <div className={view.project} key={displayedProject.project.projectId}>
+        <div className={view.project} hidden={browsingOtherPlan} key={displayedProject.project.projectId}>
           <header className={view.projectHeading}>
             <h3>{plan?.workingTitle || displayedProject.project.researchQuestion}</h3>
             <p>{labels.discipline(displayedProject.project.discipline)} · {t(displayedProject.project.level === "Doctoral" ? "level.doctoral" : "level.masters")}
@@ -676,7 +915,7 @@ export function AcademicWorkflowPanel({ workspaceId, initialProjectId, brief, ch
           ) : null}
           {isManuscriptView && (
             <AcademicManuscriptEditor key={section} projectId={displayedProject.project.projectId} language={language}
-              view={section} onDirtyChange={onManuscriptDirtyChange} onRevisionChange={syncManuscriptRevision} />
+              view={section} draftReader={draftReader} onDirtyChange={onManuscriptDirtyChange} onRevisionChange={syncManuscriptRevision} />
           )}
           {section === "export" && hasSavedReport ? (
             <details className={view.disclosure}>
