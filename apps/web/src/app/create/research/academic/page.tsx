@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { ProtectedPage } from "@/components/ProtectedPage";
 import { AcademicResearchStudio } from "@/components/academic/AcademicResearchStudio";
 import { academicRoute } from "@/components/academic/academicRoutes";
-import { requireAuthenticatedPage } from "@/lib/serverAuth";
+import { internalReturnPath, requireAuthenticatedPage } from "@/lib/serverAuth";
 import { isAcademicResearchVisible } from "@/lib/academicResearchVisibility";
 
 /**
@@ -26,12 +26,17 @@ export const metadata: Metadata = {
   },
 };
 
-export default async function AcademicResearchStudioPage() {
-  await requireAuthenticatedPage(academicRoute);
+export default async function AcademicResearchStudioPage({ searchParams }: {
+  searchParams?: Promise<{ project?: string | string[] }>;
+}) {
+  const query = (await searchParams) ?? {};
+  await requireAuthenticatedPage(internalReturnPath(academicRoute, query));
   if (!isAcademicResearchVisible()) notFound();
+  const project = query.project;
+  const initialProjectId = typeof project === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(project) ? project : undefined;
   return (
     <ProtectedPage>
-      <AcademicResearchStudio />
+      <AcademicResearchStudio initialProjectId={initialProjectId} />
     </ProtectedPage>
   );
 }
