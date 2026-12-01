@@ -21,20 +21,21 @@ public sealed class SocialGenerationRateLimitClassificationTests
     private static readonly ServiceProvider FormatterServices = CreateFormatterServices();
 
     [Fact]
-    public async Task Long_social_body_with_job_type_after_other_properties_uses_expensive_policy_and_replays_stream()
+    public async Task Large_social_body_uses_expensive_policy_without_a_pre_limit_read_and_replays_stream()
     {
         var bodyBytes = BuildBody(GenerationJobTypes.SocialGenerate, longInput: true, jobTypeFirst: false);
         var context = CreateContext(bodyBytes, authenticated: true, seekable: false);
+        var stream = (TrackingReadStream)context.Request.Body;
         string? selectedPolicy = null;
         CreateGenerationJobRequest? boundRequest = null;
 
         var middleware = CreateMiddleware(async requestContext =>
         {
             selectedPolicy = requestContext.GetEndpoint()!.Metadata.GetMetadata<EnableRateLimitingAttribute>()!.PolicyName;
-            var body = await JsonSerializer.DeserializeAsync<CreateGenerationJobRequest>(
+            Assert.Equal(0, stream.ReadCalls);
+            boundRequest = await JsonSerializer.DeserializeAsync<CreateGenerationJobRequest>(
                 requestContext.Request.Body,
                 new JsonSerializerOptions(JsonSerializerDefaults.Web));
-            boundRequest = body;
         });
 
         await middleware.InvokeAsync(context);
@@ -42,6 +43,29 @@ public sealed class SocialGenerationRateLimitClassificationTests
         Assert.Equal(Taslim.Api.Infrastructure.RateLimiting.ExpensiveAi, selectedPolicy);
         Assert.Equal(GenerationJobTypes.SocialGenerate, boundRequest!.JobType);
         Assert.True(boundRequest.InputJson.Length > 70_000);
+        Assert.Single(context.GetEndpoint()!.Metadata.GetOrderedMetadata<EnableRateLimitingAttribute>());
+    }
+
+    [Fact]
+    public async Task Small_social_body_with_job_type_after_other_properties_uses_expensive_policy_and_replays_stream()
+    {
+        var bodyBytes = BuildBody(GenerationJobTypes.SocialGenerate, longInput: false, jobTypeFirst: false);
+        var context = CreateContext(bodyBytes, authenticated: true, seekable: false);
+        string? selectedPolicy = null;
+        CreateGenerationJobRequest? boundRequest = null;
+
+        var middleware = CreateMiddleware(async requestContext =>
+        {
+            selectedPolicy = requestContext.GetEndpoint()!.Metadata.GetMetadata<EnableRateLimitingAttribute>()!.PolicyName;
+            boundRequest = await JsonSerializer.DeserializeAsync<CreateGenerationJobRequest>(
+                requestContext.Request.Body,
+                new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        });
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(Taslim.Api.Infrastructure.RateLimiting.ExpensiveAi, selectedPolicy);
+        Assert.Equal(GenerationJobTypes.SocialGenerate, boundRequest!.JobType);
         Assert.Single(context.GetEndpoint()!.Metadata.GetOrderedMetadata<EnableRateLimitingAttribute>());
     }
 
@@ -82,13 +106,35 @@ public sealed class SocialGenerationRateLimitClassificationTests
             await middleware.InvokeAsync(context);
 
             Assert.Equal(0, stream.ReadCalls);
-            Assert.Equal(Taslim.Api.Infrastructure.RateLimiting.Generation,
+            Assert.Equal(authenticated
+                    ? Taslim.Api.Infrastructure.RateLimiting.ExpensiveAi
+                    : Taslim.Api.Infrastructure.RateLimiting.Generation,
                 context.GetEndpoint()!.Metadata.GetMetadata<EnableRateLimitingAttribute>()!.PolicyName);
         }
     }
 
     [Fact]
-    public async Task Malformed_body_retains_generic_policy_and_is_replayed_to_model_binding()
+    public async Task Unknown_length_generic_body_uses_expensive_policy_without_reading_before_rate_limiting()
+    {
+        var bodyBytes = BuildBody(GenerationJobTypes.SocialGenerate, longInput: false, jobTypeFirst: true);
+        var context = CreateContext(bodyBytes, authenticated: true, seekable: false);
+        context.Request.ContentLength = null;
+        var stream = (TrackingReadStream)context.Request.Body;
+        var middleware = CreateMiddleware(requestContext =>
+        {
+            Assert.Equal(0, stream.ReadCalls);
+            Assert.Equal(Taslim.Api.Infrastructure.RateLimiting.ExpensiveAi,
+                requestContext.GetEndpoint()!.Metadata.GetMetadata<EnableRateLimitingAttribute>()!.PolicyName);
+            return Task.CompletedTask;
+        });
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(0, stream.ReadCalls);
+    }
+
+    [Fact]
+    public async Task Malformed_small_body_retains_generic_policy_and_is_replayed_to_model_binding()
     {
         var bodyBytes = "{\"jobType\":\"social.generate\", broken"u8.ToArray();
         var context = CreateContext(bodyBytes, authenticated: true, seekable: false);
@@ -172,7 +218,7 @@ public sealed class SocialGenerationRateLimitClassificationTests
         var encodedInput = JsonSerializer.Serialize(embedded);
         var workspace = JsonSerializer.Serialize(workspaceId);
         var jobTypeJson = JsonSerializer.Serialize(jobType);
-        var padding = longInput ? $",\"padding\":{JsonSerializer.Serialize(new string('p', 2_100_000))}" : string.Empty;
+        var padding = longInput ? $",\"padding\":{JsonSerializer.Serialize(new string('p', 90_000))}" : string.Empty;
         var fields = jobTypeFirst
             ? $"{{\"jobType\":{jobTypeJson},\"workspaceId\":{workspace},\"inputJson\":{encodedInput}{padding}}}"
             : $"{{\"workspaceId\":{workspace},\"inputJson\":{encodedInput}{padding},\"jobType\":{jobTypeJson}}}";

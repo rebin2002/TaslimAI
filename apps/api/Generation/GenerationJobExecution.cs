@@ -1958,6 +1958,15 @@ public sealed class GenerationJobWorker(
         };
     }
 
+    internal static decimal? ReportedAttemptUsd(AiUsageMetadata? usage)
+    {
+        if (usage?.ProviderReport is { } report)
+            return report.Amount >= 0m && string.Equals(report.Currency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)
+                ? report.Amount : null;
+        return usage?.ActualCost >= 0m && string.Equals(usage.Currency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(usage.CostBasis, UsageCostBasis.Actual, StringComparison.OrdinalIgnoreCase) ? usage.ActualCost : null;
+    }
+
     private static int? ReadDurationSeconds(string? metadataJson)
     {
         if (string.IsNullOrWhiteSpace(metadataJson)) return null;
@@ -1994,19 +2003,23 @@ public sealed class GenerationJobWorker(
         AiUsageMetadata? providerUsage = null;
         GenerationProviderAttempt? providerAttempt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
+        var recordsCancelledProviderSpend = string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(claimedJob.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
             if (providerAttempt is null) return;
 
-            var actualCostUsd = providerUsage?.ActualCost;
+            var actualCostUsd = recordsCancelledProviderSpend ? ReportedAttemptUsd(providerUsage) : providerUsage?.ActualCost;
             var actualCostKnown = actualCostUsd.HasValue;
             if (!actualCostKnown)
             {
                 var receipt = await db.GenerationProviderAttempts.AsNoTracking()
                     .Where(item => item.Id == providerAttempt.Id)
-                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown })
+                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown, item.Currency })
                     .SingleAsync(cancellationToken);
-                if (receipt.ActualProviderCostKnown && receipt.ActualProviderCostUsd.HasValue)
+                if (receipt.ActualProviderCostKnown && receipt.ActualProviderCostUsd.HasValue
+                    && (!recordsCancelledProviderSpend
+                        || (receipt.ActualProviderCostUsd >= 0m && receipt.Currency == UsageCurrencies.Usd)))
                 {
                     actualCostUsd = receipt.ActualProviderCostUsd;
                     actualCostKnown = true;
@@ -2089,6 +2102,9 @@ public sealed class GenerationJobWorker(
             var progress = new SerializedProgress(value => UpdateProgressSafelyAsync(claimedJob.Id, claimedJob.ConcurrencyToken, value, stoppingToken));
             var result = await handler.ExecuteAsync(claimedJob, progress, cancellation.Token);
             providerUsage = result.Usage;
+            if (recordsCancelledProviderSpend && providerAttempt is not null
+                && ReportedAttemptUsd(providerUsage) is { } reportedUsd)
+                await budget.RecordReportedCostAsync(claimedJob, providerAttempt, reportedUsd, CancellationToken.None);
             await progress.DrainAsync();
             if ((GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType) || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 && !result.Outputs.Any(output => output.Asset is not null
@@ -2745,7 +2761,10 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                 item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken, cancellationToken);
             var cancellationCostUsd = job.JobType == GenerationJobTypes.PresentationGenerate
                 ? PresentationCancellationException.ReportedUsd(providerUsage)
-                : providerUsage?.ActualCost;
+                : string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+                    ? ReportedAttemptUsd(providerUsage)
+                    : providerUsage?.ActualCost;
             if (cancellationRecorded && await CancelRunningAsync(db, usage, job, concurrencyToken, cancellationToken,
                     budget, providerAttempt, cancellationCostUsd))
                 return false;
