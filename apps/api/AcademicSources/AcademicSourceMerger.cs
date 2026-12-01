@@ -78,6 +78,15 @@ public static class AcademicSourceMerger
         var access = bucket.Max(record => record.AccessLevel);
         var fullTextUrl = bucket.FirstOrDefault(record => record.AccessLevel >= AcademicAccessLevel.FullTextIndicated)?.FullTextUrl ?? primary.FullTextUrl;
 
+        // Keep one ordered list from this exact work. Author arrays from different catalogs
+        // cannot be unioned or matched by position. A deposited byline is independent of
+        // which catalog supplied the best abstract, including after a second merge.
+        var byline = bucket.Where(record => record.AuthorByline is { Count: > 0 } &&
+                AcademicSourceIdentity.NormalizeDoi(record.Doi) is not null)
+            .OrderByDescending(record => record.ProviderKey == CrossrefDoiAdapter.Key)
+            .ThenByDescending(record => record.RetrievedAtUtc)
+            .FirstOrDefault();
+        var authorSource = byline ?? (primary.Authors.Count > 0 ? primary : bucket.FirstOrDefault(record => record.Authors.Count > 0));
         var best = primary with
         {
             Doi = doi,
@@ -102,16 +111,11 @@ public static class AcademicSourceMerger
             // A merged record may not claim a higher access level than the strongest provider
             // indication in the group; indicators still mean "advertised", never "read".
             AccessLevel = access,
-            Authors = MergeAuthors(primary, bucket),
+            Authors = authorSource?.Authors ?? [],
+            AuthorByline = byline?.AuthorByline,
             SafeMetadataJson = MergeSafeMetadata(primary, bucket),
         };
         return best;
-    }
-
-    private static IReadOnlyList<string> MergeAuthors(AcademicSourceRecord primary, List<AcademicSourceRecord> bucket)
-    {
-        var authors = primary.Authors.Count > 0 ? primary.Authors : bucket.SelectMany(record => record.Authors).Take(50).ToArray();
-        return authors;
     }
 
     private static string? MergeSafeMetadata(AcademicSourceRecord primary, List<AcademicSourceRecord> bucket)

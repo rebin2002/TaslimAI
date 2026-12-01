@@ -1,9 +1,13 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.AcademicExport;
+using Taslim.Api.AcademicIntegration;
+using Taslim.Api.AcademicIntegration.Persistence;
+using Taslim.Api.AcademicWorkflow;
 using Taslim.Api.AcademicTemplates;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -33,7 +37,7 @@ public sealed record AcademicExportSourceDto(
     /// that anybody read the work, and the surface must be able to say which of the two it means.</summary>
     string AccessTier,
     bool FullTextAccessed,
-    string AccessNote);
+    string AccessNote, string? InTextCitation = null, string? ReferenceText = null);
 
 public sealed record AcademicExportReportSummaryDto(
     Guid JobId,
@@ -51,7 +55,9 @@ public sealed record AcademicExportReportSummaryDto(
     int ExtractedTextSourceCount,
     int SearchResultOnlySourceCount,
     string SourceContentHash,
-    IReadOnlyList<AcademicExportSourceDto> Sources);
+    IReadOnlyList<AcademicExportSourceDto> Sources,
+    Guid? AcademicProjectId = null,
+    string? WritingMode = null, string? Deliverable = null, AcademicReportAssessmentDto? Assessment = null);
 
 /// <summary>
 /// Renders an existing saved report under a chosen template configuration. Nothing here creates a
@@ -63,7 +69,8 @@ public sealed record AcademicExportRequest(
     string Format,
     string? PreviousSnapshotJson,
     Dictionary<string, string>? StudentOverrides,
-    string? AiDisclosureText);
+    string? AiDisclosureText,
+    string? ExpectedSourceContentHash = null);
 
 /// <summary>
 /// The bridge between the merged academic template library (#1260/#1265) and completed research
@@ -108,8 +115,10 @@ public sealed class AcademicExportController(
         if (gate.Failure is not null) return gate.Failure;
         try
         {
-            var report = AcademicSavedReportReader.Read(gate.Job!, gate.Sources);
-            return Ok(ToSummary(report));
+            var (job, writingMode) = await ReadWritingVersionAsync(gate.Job!, cancellationToken);
+            var summary = ToSummary(AcademicSavedReportReader.Read(job, gate.Sources));
+            if (writingMode is not null) summary = summary with { AcademicProjectId = job.Id, WritingMode = writingMode };
+            return Ok(summary);
         }
         catch (AcademicSavedReportException exception)
         {
@@ -117,25 +126,42 @@ public sealed class AcademicExportController(
         }
     }
 
+    private async Task<(GenerationJob Job, string? Mode)> ReadWritingVersionAsync(GenerationJob job, CancellationToken cancellationToken)
+    {
+        if (job.RequestId != $"academic-project:{job.Id:N}" || job.CreatedByUserId != GetUserId()) return (job, null);
+        // The checkpoint and active report payload change in one transaction. Fetch them in one
+        // statement so a simultaneous edit cannot pair a new mode with an old export hash.
+        var current = await (from project in db.Set<AcademicWorkflowProjectEntity>().AsNoTracking()
+            join report in db.GenerationJobs.AsNoTracking() on project.ProjectId equals report.Id
+            where report.Id == job.Id && project.WorkspaceId == job.WorkspaceId
+                && report.WorkspaceId == job.WorkspaceId && report.CreatedByUserId == job.CreatedByUserId
+                && report.JobType == job.JobType && report.RequestId == job.RequestId
+                && report.Status == GenerationJobStatus.Succeeded
+            select new { project.SnapshotJson, Job = report }).SingleOrDefaultAsync(cancellationToken);
+        if (current is null) return (job, null);
+        try
+        {
+            var snapshot = JsonSerializer.Deserialize<AcademicWorkflowSnapshot>(current.SnapshotJson, AcademicWorkflowSerialization.Options);
+            if (snapshot is not null && snapshot.ProjectId == job.Id && snapshot.WorkspaceId == job.WorkspaceId
+                && AcademicWorkflowReport.HasVerifiedReport(snapshot)
+                && (snapshot.CreatedByUserId.HasValue || snapshot.Approvals?.All(approval => approval is not null) == true)
+                && AcademicWorkflowReport.OwnerUserId(snapshot) == job.CreatedByUserId)
+                return (current.Job, AcademicWritingStyle.Mode(snapshot));
+        }
+        catch (JsonException)
+        {
+            // An older checkpoint may be unreadable even though its materialized report remains exportable.
+        }
+        return (current.Job, null);
+    }
+
     [HttpPost("jobs/{jobId:guid}/export")]
     [ValidateAntiForgeryToken]
     [EnableRateLimiting(RateLimiting.ExpensiveAi)]
     public async Task<IActionResult> Export(Guid jobId, [FromBody] AcademicExportRequest request, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(request.ConfigurationId) || request.ConfigurationId.Length > 200)
-            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "A template configuration id is required.");
-        var format = (request.Format ?? string.Empty).Trim().ToLowerInvariant();
-        if (format is not ("docx" or "pdf"))
-            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "Choose either a DOCX or a PDF export.");
-        if (!string.IsNullOrWhiteSpace(request.AiDisclosureText) && request.AiDisclosureText.Length > MaxDisclosureCharacters)
-            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "The disclosure statement is too long.");
-        if (request.StudentOverrides is { Count: > MaxStudentOverrides })
-            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "Too many formatting adjustments were requested.");
-
-        var configuration = AcademicTemplateRegistry.GetConfiguration(request.ConfigurationId.Trim());
-        if (configuration is null)
-            return ApiResults.Error(this, StatusCodes.Status404NotFound, "ACADEMIC_TEMPLATE_NOT_FOUND", "Unknown template configuration.");
-
+        var invalid = ValidateRequest(this, request, out var configuration, out var format);
+        if (invalid is not null) return invalid;
         var gate = await LoadExportableJobAsync(jobId, cancellationToken);
         if (gate.Failure is not null) return gate.Failure;
 
@@ -149,13 +175,46 @@ public sealed class AcademicExportController(
             return ApiResults.Error(this, StatusCodes.Status409Conflict, exception.Code, exception.Message);
         }
 
+        return RenderSavedReport(this, request, configuration!, format, report);
+    }
+
+    internal static IActionResult? ValidateRequest(ControllerBase controller, AcademicExportRequest request,
+        out AcademicTemplateConfiguration? configuration, out string format)
+    {
+        configuration = null;
+        format = string.Empty;
+        if (string.IsNullOrWhiteSpace(request.ConfigurationId) || request.ConfigurationId.Length > 200)
+            return ApiResults.Error(controller, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "A template configuration id is required.");
+        format = (request.Format ?? string.Empty).Trim().ToLowerInvariant();
+        if (format is not ("docx" or "pdf"))
+            return ApiResults.Error(controller, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "Choose either a DOCX or a PDF export.");
+        if (!string.IsNullOrWhiteSpace(request.AiDisclosureText) && request.AiDisclosureText.Length > MaxDisclosureCharacters)
+            return ApiResults.Error(controller, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "The disclosure statement is too long.");
+        if (request.StudentOverrides is { Count: > MaxStudentOverrides })
+            return ApiResults.Error(controller, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_REQUEST_INVALID", "Too many formatting adjustments were requested.");
+
+        configuration = AcademicTemplateRegistry.GetConfiguration(request.ConfigurationId.Trim());
+        if (configuration is null)
+            return ApiResults.Error(controller, StatusCodes.Status404NotFound, "ACADEMIC_TEMPLATE_NOT_FOUND", "Unknown template configuration.");
+
+        return null;
+    }
+
+    internal static IActionResult RenderSavedReport(ControllerBase controller, AcademicExportRequest request,
+        AcademicTemplateConfiguration configuration, string format, AcademicSavedReport report)
+    {
+        if (request.ExpectedSourceContentHash is { } expectedHash &&
+            !string.Equals(expectedHash, report.SourceContentHash, StringComparison.Ordinal))
+            return ApiResults.Error(controller, StatusCodes.Status409Conflict, "ACADEMIC_EXPORT_CONTENT_CHANGED",
+                "The saved report has changed. Refresh the preview before exporting.");
+
         // Quality gates run before any rendering work:
         var direction = AcademicRtlPolicy.IsRtlLanguage(report.Language) ? AcademicTextDirection.Rtl : AcademicTextDirection.Ltr;
         if (!string.Equals(configuration.Spec.Direction, direction, StringComparison.Ordinal))
-            return ApiResults.Error(this, StatusCodes.Status409Conflict, "ACADEMIC_EXPORT_DIRECTION_MISMATCH",
+            return ApiResults.Error(controller, StatusCodes.Status409Conflict, "ACADEMIC_EXPORT_DIRECTION_MISMATCH",
                 "This template is laid out for the other writing direction than the saved report uses. Pick a matching template instead.");
 
-        var integrityFailure = ValidateBibliography(report);
+        var integrityFailure = ValidateBibliography(controller, report);
         if (integrityFailure is not null) return integrityFailure;
 
         AcademicDesignSpec spec;
@@ -167,20 +226,20 @@ public sealed class AcademicExportController(
         }
         catch (Exception exception) when (exception is KeyNotFoundException or FormatException or ArgumentException)
         {
-            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_OVERRIDE_REJECTED",
+            return ApiResults.Error(controller, StatusCodes.Status400BadRequest, "ACADEMIC_EXPORT_OVERRIDE_REJECTED",
                 "One of the formatting adjustments is not available for this template.");
         }
 
         // The no-charge policy: the server's own recomputed hash is the only hash that counts.
         var authorization = AcademicExportAuthorizer.Authorize(
             configuration with { Spec = spec },
-            jobId,
+            report.JobId,
             report.SourceContentHash,
             request.PreviousSnapshotJson,
             request.StudentOverrides,
             DateTimeOffset.UtcNow);
         if (!authorization.Allowed)
-            return ApiResults.Error(this, StatusCodes.Status409Conflict, authorization.RefusalCode ?? "ACADEMIC_EXPORT_REFUSED", authorization.RefusalMessage ?? "This export could not be authorised.");
+            return ApiResults.Error(controller, StatusCodes.Status409Conflict, authorization.RefusalCode ?? "ACADEMIC_EXPORT_REFUSED", authorization.RefusalMessage ?? "This export could not be authorised.");
 
         byte[] bytes;
         string contentType;
@@ -202,22 +261,22 @@ public sealed class AcademicExportController(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            return ApiResults.Error(this, StatusCodes.Status500InternalServerError, "ACADEMIC_EXPORT_RENDER_FAILED",
+            return ApiResults.Error(controller, StatusCodes.Status500InternalServerError, "ACADEMIC_EXPORT_RENDER_FAILED",
                 "The document could not be produced from the saved report. Nothing was charged and no new research was started.");
         }
 
         var validation = format == "docx"
             ? AcademicExportFileValidator.ValidateDocx(bytes, report, spec)
-            : AcademicExportFileValidator.ValidatePdf(bytes, report);
+            : AcademicExportFileValidator.ValidatePdf(bytes, report, controller.HttpContext.RequestAborted);
         if (!validation.Passed)
-            return ApiResults.Error(this, StatusCodes.Status500InternalServerError, "ACADEMIC_EXPORT_VALIDATION_FAILED",
+            return ApiResults.Error(controller, StatusCodes.Status500InternalServerError, "ACADEMIC_EXPORT_VALIDATION_FAILED",
                 $"The produced file failed integrity checks ({string.Join(", ", validation.Violations.Take(5))}). Nothing was charged and no new research was started.");
 
         var fileName = $"academic-report-{Sanitize(request.ConfigurationId.Trim())}.{extension}";
-        Response.Headers[ModeHeader] = authorization.Decision.Mode;
-        Response.Headers[ReasonHeader] = authorization.Decision.ReasonCode;
-        Response.Headers[SnapshotHeader] = Uri.EscapeDataString(authorization.Snapshot.ToJson());
-        return File(bytes, contentType, fileName);
+        controller.Response.Headers[ModeHeader] = authorization.Decision.Mode;
+        controller.Response.Headers[ReasonHeader] = authorization.Decision.ReasonCode;
+        controller.Response.Headers[SnapshotHeader] = Uri.EscapeDataString(authorization.Snapshot.ToJson());
+        return controller.File(bytes, contentType, fileName);
     }
 
     private async Task<(GenerationJob? Job, IReadOnlyList<ResearchSource> Sources, IActionResult? Failure)> LoadExportableJobAsync(Guid jobId, CancellationToken cancellationToken)
@@ -246,7 +305,7 @@ public sealed class AcademicExportController(
     /// stored file in the student's own workspace is the verifiable identifier, and the file's text was
     /// genuinely read, so they are checked for presence of a title instead.
     /// </summary>
-    private IActionResult? ValidateBibliography(AcademicSavedReport report)
+    private static IActionResult? ValidateBibliography(ControllerBase controller, AcademicSavedReport report)
     {
         var violations = new List<string>();
         var bibliographyIds = report.Sources.Select(source => source.CitationId).ToHashSet(StringComparer.Ordinal);
@@ -255,7 +314,8 @@ public sealed class AcademicExportController(
         var gateEntries = new List<AcademicBibliographyEntry>();
         foreach (var source in report.Sources)
         {
-            var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase);
+            var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase)
+                || source.FullTextAccessed && (source.ScholarlyCitation?.ReviewedPdfPage is > 0 || source.ScholarlyCitation?.ReviewedPdfPages is { Length: > 0 });
             if (uploaded)
             {
                 if (string.IsNullOrWhiteSpace(source.Title))
@@ -275,11 +335,14 @@ public sealed class AcademicExportController(
             if (!report1.Passed) violations.AddRange(report1.Violations);
         }
         if (violations.Count == 0) return null;
-        return ApiResults.Error(this, StatusCodes.Status409Conflict, "ACADEMIC_BIBLIOGRAPHY_INTEGRITY",
+        return ApiResults.Error(controller, StatusCodes.Status409Conflict, "ACADEMIC_BIBLIOGRAPHY_INTEGRITY",
             $"Some sources cannot be cited verifiably in a submitted document ({string.Join("; ", violations.Take(5))}). Review the sources and regenerate the report if the record itself must change.");
     }
 
-    private static AcademicExportReportSummaryDto ToSummary(AcademicSavedReport report) => new(
+    private static AcademicExportReportSummaryDto ToSummary(AcademicSavedReport report)
+    {
+        var layout = new AcademicReportCitations(report);
+        return new(
         report.JobId,
         report.Title,
         report.Subtitle,
@@ -295,7 +358,10 @@ public sealed class AcademicExportController(
         report.SourceContentHash,
         report.Sources.Select(source => new AcademicExportSourceDto(
             source.CitationId, source.Title, source.Url, source.PublishedYear, source.SourceType,
-            source.ContentAccessed, source.AccessTier, source.FullTextAccessed, source.AccessNote)).ToList());
+            source.ContentAccessed, source.AccessTier, source.FullTextAccessed, source.AccessNote,
+            layout.Markers([source.CitationId]), layout.BibliographyLine(source))).ToList(),
+            Deliverable: report.Deliverable, Assessment: report.Assessment);
+    }
 
     private static string Sanitize(string value)
     {

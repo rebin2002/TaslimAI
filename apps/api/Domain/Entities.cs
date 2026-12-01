@@ -191,6 +191,7 @@ public static class GenerationJobErrorCodes
     public const string PresentationStorageFailed = "PRESENTATION_STORAGE_FAILED";
     public const string PresentationCancelled = "PRESENTATION_CANCELLED";
     public const string ResearchRequestInvalid = "RESEARCH_REQUEST_INVALID";
+    public const string ResearchStudioUnavailable = "RESEARCH_STUDIO_UNAVAILABLE";
     public const string ResearchSourceUnavailable = "RESEARCH_SOURCE_UNAVAILABLE";
     public const string ResearchWebSourcesUnavailable = "RESEARCH_WEB_SOURCES_UNAVAILABLE";
     public const string ResearchUserSourcesUnavailable = "RESEARCH_USER_SOURCES_UNAVAILABLE";
@@ -207,6 +208,7 @@ public static class GenerationJobErrorCodes
     public const string ResearchStorageFailed = "RESEARCH_STORAGE_FAILED";
     public const string ResearchCancelled = "RESEARCH_CANCELLED";
     public const string SocialRequestInvalid = "SOCIAL_REQUEST_INVALID";
+    public const string SocialStudioUnavailable = "SOCIAL_STUDIO_UNAVAILABLE";
     public const string SocialContextUnavailable = "SOCIAL_CONTEXT_UNAVAILABLE";
     public const string SocialContextTooLarge = "SOCIAL_CONTEXT_TOO_LARGE";
     public const string SocialProviderUnavailable = "SOCIAL_PROVIDER_UNAVAILABLE";
@@ -234,7 +236,8 @@ public static class GenerationJobErrorCodes
     public const string MovieGenerationFailed = "MOVIE_GENERATION_FAILED";
     public const string MovieOutputInvalid = "MOVIE_OUTPUT_INVALID";
     public const string MovieOutputStorageFailed = "MOVIE_OUTPUT_STORAGE_FAILED";
-public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
+    public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
+    public const string MusicStudioUnavailable = "MUSIC_STUDIO_UNAVAILABLE";
     public const string MusicGenreUnsupported = "MUSIC_GENRE_UNSUPPORTED";
     public const string MusicMoodUnsupported = "MUSIC_MOOD_UNSUPPORTED";
     public const string MusicDurationUnsupported = "MUSIC_DURATION_UNSUPPORTED";
@@ -248,18 +251,7 @@ public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
     public const string MusicGenerationFailed = "MUSIC_GENERATION_FAILED";
     public const string MusicOutputInvalid = "MUSIC_OUTPUT_INVALID";
     public const string MusicOutputStorageFailed = "MUSIC_OUTPUT_STORAGE_FAILED";
-    public const string MusicOutputRetrievalFailed = "MUSIC_OUTPUT_RETRIEVAL_FAILED";
-    public const string MusicRetrievalRetryBlocked = "MUSIC_RETRIEVAL_RETRY_BLOCKED";
-    public const string MusicProviderSubmissionUnconfirmed = "MUSIC_PROVIDER_SUBMISSION_UNCONFIRMED";
-    public const string MusicSubmissionRetryBlocked = "MUSIC_SUBMISSION_RETRY_BLOCKED";
     public const string MusicCancelled = "MUSIC_CANCELLED";
-    // F-36: the member cancelled a music job whose paid submission the provider had ALREADY accepted,
-    // and no provider-side cancellation is established, so the accepted attempt may still finish and
-    // still bill. Distinct from MUSIC_CANCELLED above (nothing was submitted, a retry is safe), and
-    // both codes are refused by RetryAsync: the first blocks a second paid submission, the second
-    // records that a finished track exists but was never delivered.
-    public const string MusicCancelledUnconfirmedSubmission = "MUSIC_CANCELLED_UNCONFIRMED_SUBMISSION";
-    public const string MusicCancelledUndeliveredOutput = "MUSIC_CANCELLED_UNDELIVERED_OUTPUT";
     public const string MovieSoundRequestInvalid = "MOVIE_SOUND_REQUEST_INVALID";
     public const string MovieSoundCueInvalid = "MOVIE_SOUND_CUE_INVALID";
     public const string MovieSoundKindInvalid = "MOVIE_SOUND_KIND_INVALID";
@@ -271,13 +263,14 @@ public const string MusicRequestInvalid = "MUSIC_REQUEST_INVALID";
     public const string MovieSoundOutputStorageFailed = "MOVIE_SOUND_OUTPUT_STORAGE_FAILED";
     public const string MovieSoundGenerationFailed = "MOVIE_SOUND_GENERATION_FAILED";
     public const string MovieSoundCancelled = "MOVIE_SOUND_CANCELLED";
-	public const string VoiceRequestInvalid = "VOICE_REQUEST_INVALID";
-	    public const string VoiceProviderUnavailable = "VOICE_PROVIDER_UNAVAILABLE";
-	    public const string VoiceProviderAuthentication = "VOICE_PROVIDER_AUTHENTICATION_FAILED";
-	    public const string VoiceProviderRateLimited = "VOICE_PROVIDER_RATE_LIMITED";
-	    public const string VoiceProviderTimeout = "VOICE_PROVIDER_TIMEOUT";
-	    public const string VoiceProviderInvalidInput = "VOICE_PROVIDER_INVALID_INPUT";
-	    public const string VoiceProviderFailed = "VOICE_PROVIDER_FAILED";
+    public const string VoiceRequestInvalid = "VOICE_REQUEST_INVALID";
+    public const string VoiceStudioUnavailable = "VOICE_STUDIO_UNAVAILABLE";
+    public const string VoiceProviderUnavailable = "VOICE_PROVIDER_UNAVAILABLE";
+    public const string VoiceProviderAuthentication = "VOICE_PROVIDER_AUTHENTICATION_FAILED";
+    public const string VoiceProviderRateLimited = "VOICE_PROVIDER_RATE_LIMITED";
+    public const string VoiceProviderTimeout = "VOICE_PROVIDER_TIMEOUT";
+    public const string VoiceProviderInvalidInput = "VOICE_PROVIDER_INVALID_INPUT";
+    public const string VoiceProviderFailed = "VOICE_PROVIDER_FAILED";
     public const string VoiceProviderUnsupportedRequest = "VOICE_PROVIDER_UNSUPPORTED_REQUEST";
     public const string VoiceLanguageUnsupported = "VOICE_LANGUAGE_UNSUPPORTED";
     public const string VoiceOutputInvalid = "VOICE_OUTPUT_INVALID";
@@ -560,6 +553,7 @@ public sealed class ChatMessage
     public DateTime CreatedAt { get; set; }
     public long Sequence { get; set; }
     public string? RequestId { get; set; }
+    public Guid? RegenerationTargetMessageId { get; set; }
 
     // Reserved for future attachment manifests stored outside PostgreSQL.
     public string? AttachmentManifestJson { get; set; }

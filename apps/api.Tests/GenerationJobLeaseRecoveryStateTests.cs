@@ -265,9 +265,57 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         }
     }
 
-    private GenerationJobWorker CreateWorker(int maxAutomaticRetries)
+    [Theory]
+    [InlineData(GenerationProviderAttemptStatus.Rejected, false, true)]
+    [InlineData(GenerationProviderAttemptStatus.Cancelled, true, true)]
+    [InlineData(GenerationProviderAttemptStatus.Cancelled, false, false)]
+    public async Task Rejected_known_zero_or_previous_claim_evidence_does_not_block_ordinary_recovery(
+        GenerationProviderAttemptStatus status, bool knownZero, bool sameClaim)
+    {
+        using var isolatedFactory = new GenerationJobLeaseRecoveryStateFactory();
+        using var client = isolatedFactory.CreateClient();
+        var workspaceId = await RegisterAsync(client);
+        var blocker = await CreateJobAsync(client, workspaceId, "hold-ordinary-recovery-dispatch");
+        var job = await CreateJobAsync(client, workspaceId, "ordinary-research-recovery", GenerationJobTypes.ResearchGenerate);
+        using (var scope = isolatedFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var tracked = await db.GenerationJobs.SingleAsync(item => item.Id == job.Id);
+            var now = DateTime.UtcNow;
+            tracked.Status = GenerationJobStatus.Running;
+            tracked.StartedAt = now.AddMinutes(-5);
+            tracked.ClaimExpiresAt = now.AddMinutes(-1);
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = sameClaim ? tracked.ConcurrencyToken : Guid.NewGuid(),
+                IdempotencyKey = $"generation:{job.Id:N}:control", Capability = GenerationJobTypes.ResearchGenerate,
+                Provider = "synthetic-provider", AttemptNumber = 1, Status = status, ResultClassification = status.ToString(),
+                ActualProviderCostKnown = knownZero, ActualProviderCostUsd = knownZero ? 0m : null,
+                FinalizationKey = $"generation:{job.Id:N}:control", StartedAt = now.AddMinutes(-4), CompletedAt = now.AddMinutes(-3),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var stopping = new CancellationTokenSource();
+        var worker = CreateWorker(3, isolatedFactory);
+        await StartWorkerAsync(worker, stopping.Token);
+        try
+        {
+            var resumed = await WaitForStatusAsync(client, job.Id, "Queued");
+            Assert.Equal(1, resumed.RetryCount);
+            Assert.Null(resumed.ErrorCode);
+            Assert.Equal("Running", (await WaitForStatusAsync(client, blocker.Id, "Running")).Status);
+        }
+        finally
+        {
+            stopping.Cancel();
+            await StopWorkerAsync(worker);
+        }
+    }
+
+    private GenerationJobWorker CreateWorker(int maxAutomaticRetries, GenerationJobLeaseRecoveryStateFactory? testFactory = null)
         => new(
-            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            (testFactory ?? factory).Services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new GenerationJobOptions
             {
                 WorkerEnabled = true,

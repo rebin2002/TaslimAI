@@ -38,10 +38,23 @@ describe("Academic workflow panel request projection", () => {
     expect(input.citationStyle).toBe("Vancouver");
     expect(input.geographicScope).toBe("Kurdistan Region of Iraq");
     expect(input.allowedSourceTypes).toEqual(["journal_article", "book"]);
+    expect(input.universityWordLimit).toBe(40000);
     expect(input.minimumSources).toBe(60);
     expect(input.minimumPeerReviewed).toBe(40);
     expect(input.requireFullText).toBe(true);
     expect(input.language).toBe("ku");
+  });
+
+  it("passes the deliverable and student-supplied design into the saved brief", () => {
+    const brief: AcademicBrief = { ...createDefaultBrief(), deliverable: "ResearchProposal",
+      plannedMethods: "  Interview regulatory affairs specialists.  ", researchRationale: "  Examine a gap in decision-making.  " };
+    expect(toCreateInput(brief, [], "en", "proposal")).toMatchObject({
+      deliverable: "ResearchProposal", plannedMethods: "Interview regulatory affairs specialists.",
+      researchRationale: "Examine a gap in decision-making.", targetChapterHeadings: [],
+    });
+    expect(toCreateInput({ ...brief, deliverable: "EvidenceReview" }, [], "en", "review")).toMatchObject({
+      deliverable: "EvidenceReview", plannedMethods: null, researchRationale: null,
+    });
   });
 
   it("preserves all keywords in the create mapping instead of clipping the payload", () => {

@@ -5,6 +5,7 @@ using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 using Taslim.Api.Domain;
 
 namespace Taslim.Api.Files;
@@ -14,7 +15,10 @@ public sealed record FileExtractionResult(
     string? ExtractedText,
     int? ExtractedTextLength,
     string? MetadataJson,
-    string? FailureCode = null);
+    string? FailureCode = null)
+{
+    public bool TrustedPdfPageLabels { get; init; }
+}
 
 public interface IFileContentExtractor
 {
@@ -22,15 +26,38 @@ public interface IFileContentExtractor
     Task<FileExtractionResult> ExtractAsync(string extension, Stream content, CancellationToken cancellationToken = default);
 }
 
-public sealed class FileContentExtractor(IOptions<FileOptions> options) : IFileContentExtractor
+public sealed class FileContentExtractor : IFileContentExtractor
 {
-    private readonly int maxCharacters = Math.Clamp(options.Value.MaxExtractedTextCharacters, 1_000, 1_000_000);
-    private readonly long maxStagingBytes = Math.Min(options.Value.MaxFileSizeBytes, FileOptions.MaxUserUploadFileSizeBytes);
-    private readonly int maxArchiveEntries = Math.Clamp(options.Value.MaxArchiveEntries, 1, 10_000);
-    private readonly long maxArchiveUncompressedBytes = Math.Clamp(options.Value.MaxArchiveUncompressedBytes, 1_048_576, 1_073_741_824);
-    private readonly long maxArchiveEntryBytes = Math.Clamp(options.Value.MaxArchiveEntryBytes, 64 * 1024, Math.Clamp(options.Value.MaxArchiveUncompressedBytes, 1_048_576, 1_073_741_824));
-    private readonly double maxArchiveCompressionRatio = Math.Clamp(options.Value.MaxArchiveCompressionRatio, 1, 10_000);
-    private readonly long maxArchiveXmlCharacters = Math.Clamp(options.Value.MaxArchiveXmlCharacters, 1_024, 100_000_000);
+    private readonly int maxCharacters;
+    private readonly long maxStagingBytes;
+    private readonly int maxArchiveEntries;
+    private readonly long maxArchiveUncompressedBytes;
+    private readonly long maxArchiveEntryBytes;
+    private readonly double maxArchiveCompressionRatio;
+    private readonly long maxArchiveXmlCharacters;
+    private readonly bool usePdfExtractionWorker;
+    private readonly IPdfExtractionWorkerClient? pdfExtractionWorkerClient;
+
+    public FileContentExtractor(IOptions<FileOptions> options)
+        : this(options, Options.Create(new PdfExtractionWorkerOptions()), null)
+    {
+    }
+
+    public FileContentExtractor(
+        IOptions<FileOptions> options,
+        IOptions<PdfExtractionWorkerOptions> workerOptions,
+        IPdfExtractionWorkerClient? pdfExtractionWorkerClient)
+    {
+        maxCharacters = Math.Clamp(options.Value.MaxExtractedTextCharacters, 1_000, 1_000_000);
+        maxStagingBytes = Math.Min(options.Value.MaxFileSizeBytes, FileOptions.MaxUserUploadFileSizeBytes);
+        maxArchiveEntries = Math.Clamp(options.Value.MaxArchiveEntries, 1, 10_000);
+        maxArchiveUncompressedBytes = Math.Clamp(options.Value.MaxArchiveUncompressedBytes, 1_048_576, 1_073_741_824);
+        maxArchiveEntryBytes = Math.Clamp(options.Value.MaxArchiveEntryBytes, 64 * 1024, Math.Clamp(options.Value.MaxArchiveUncompressedBytes, 1_048_576, 1_073_741_824));
+        maxArchiveCompressionRatio = Math.Clamp(options.Value.MaxArchiveCompressionRatio, 1, 10_000);
+        maxArchiveXmlCharacters = Math.Clamp(options.Value.MaxArchiveXmlCharacters, 1_024, 100_000_000);
+        usePdfExtractionWorker = workerOptions.Value.Enabled;
+        this.pdfExtractionWorkerClient = pdfExtractionWorkerClient;
+    }
 
     public bool CanHandle(string extension) => FileContentTypes.IsTextExtractable(extension);
 
@@ -39,6 +66,26 @@ public sealed class FileContentExtractor(IOptions<FileOptions> options) : IFileC
         MemoryStream? staged = null;
         try
         {
+            var normalized = extension.ToLowerInvariant();
+            if (normalized == ".pdf" && usePdfExtractionWorker)
+            {
+                // Once explicitly activated, worker errors are terminal for this extraction. Never
+                // retry a failed or unavailable worker through in-process PdfPig.
+                var workerResult = pdfExtractionWorkerClient is null
+                    ? new FileExtractionResult(FileExtractionStatus.Failed, null, null, null, "EXTRACTION_FAILED")
+                    : await pdfExtractionWorkerClient.ExtractAsync(content, maxStagingBytes, cancellationToken);
+
+                if (workerResult.Status == FileExtractionStatus.Ready && workerResult.ExtractedText is not null)
+                    return Ready(workerResult.ExtractedText, "pdf", WorkerReportedBounded(workerResult.MetadataJson))
+                        with { TrustedPdfPageLabels = workerResult.TrustedPdfPageLabels };
+
+                if (workerResult.Status == FileExtractionStatus.Failed
+                    && workerResult.FailureCode is "EXTRACTION_FAILED" or "EXTRACTION_EMPTY")
+                    return workerResult;
+
+                return new FileExtractionResult(FileExtractionStatus.Failed, null, null, null, "EXTRACTION_FAILED");
+            }
+
             if (!content.CanSeek)
             {
                 staged = new MemoryStream();
@@ -56,13 +103,13 @@ public sealed class FileContentExtractor(IOptions<FileOptions> options) : IFileC
                 content = staged;
             }
 
-            var normalized = extension.ToLowerInvariant();
             if (normalized is ".txt" or ".md" or ".csv")
             {
                 var text = normalized == ".csv" ? await ExtractCsvAsync(content, cancellationToken) : await ReadTextAsync(content, cancellationToken);
                 return Ready(text, normalized == ".csv" ? "csv" : "text");
             }
-            if (normalized == ".pdf") return Ready(ExtractPdf(content), "pdf");
+            if (normalized == ".pdf")
+                return Ready(ExtractPdf(content), "pdf") with { TrustedPdfPageLabels = true };
             if (normalized == ".docx") return Ready(ExtractDocx(content), "docx");
             if (normalized == ".xlsx") return Ready(ExtractXlsx(content), "xlsx");
             return new FileExtractionResult(FileExtractionStatus.NotApplicable, null, null, null);
@@ -85,7 +132,7 @@ public sealed class FileContentExtractor(IOptions<FileOptions> options) : IFileC
         }
     }
 
-    private FileExtractionResult Ready(string text, string kind)
+    private FileExtractionResult Ready(string text, string kind, bool alreadyBounded = false)
     {
         var normalized = NormalizeAndBound(text);
         if (string.IsNullOrWhiteSpace(normalized))
@@ -95,7 +142,23 @@ public sealed class FileContentExtractor(IOptions<FileOptions> options) : IFileC
             FileExtractionStatus.Ready,
             normalized,
             normalized.Length,
-            $"{{\"kind\":\"{kind}\",\"bounded\":{(text.Length > normalized.Length ? "true" : "false")} }}");
+            $"{{\"kind\":\"{kind}\",\"bounded\":{(alreadyBounded || text.Length > normalized.Length ? "true" : "false")} }}");
+    }
+
+    private static bool WorkerReportedBounded(string? metadataJson)
+    {
+        if (metadataJson is null) return false;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(metadataJson);
+            return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && document.RootElement.TryGetProperty("bounded", out var bounded)
+                && bounded.ValueKind == System.Text.Json.JsonValueKind.True;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
     private string NormalizeAndBound(string text)
@@ -212,7 +275,16 @@ public sealed class FileContentExtractor(IOptions<FileOptions> options) : IFileC
         foreach (var page in document.GetPages())
         {
             builder.AppendLine($"[Page {page.Number}]");
-            builder.AppendLine(page.Text);
+            // Reserved labels only count as page boundaries when emitted here.
+            // The extra leading space preserves the words of marker-shaped document text.
+            // Word spaces can be expressed as glyph offsets, with no literal space in page.Text.
+            using var lines = new StringReader(ContentOrderTextExtractor.GetText(page));
+            while (lines.ReadLine() is { } line)
+            {
+                if (line.StartsWith("[Page ", StringComparison.Ordinal) || line.StartsWith("[Document content truncated", StringComparison.Ordinal))
+                    builder.Append(' ');
+                builder.AppendLine(line);
+            }
         }
         return builder.ToString();
     }

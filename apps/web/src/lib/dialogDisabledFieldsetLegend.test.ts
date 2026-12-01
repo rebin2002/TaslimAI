@@ -7,8 +7,8 @@ import { describe, expect, it } from "vitest";
 // fieldset's own legend - the first `legend` child of that fieldset. These
 // cases hold the boundary with two legends and with a nested fieldset, in the
 // same dependency-free style as the adopted #1226 contract suite, so the
-// exemption cannot silently widen again. The fixture below is a real DOM shape,
-// not a selector stub: parent, child and containment relationships follow the element tree.
+// exemption cannot silently widen again. The fixture models ancestor and child
+// relationships so the shared hook can evaluate each first-legend boundary.
 
 class FakeElement {
   tagName: string;
@@ -33,14 +33,14 @@ class FakeElement {
     this.children.push(child);
     return this;
   }
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
   hasAttribute(name: string): boolean {
     return this.attrs.has(name);
   }
   contains(element: FakeElement): boolean {
     return this === element || this.children.some((child) => child.contains(element));
-  }
-  getAttribute(name: string): string | null {
-    return this.attrs.get(name) ?? null;
   }
   matches(matcher: string): boolean {
     if (matcher === "[hidden]" && this.attrs.has("hidden")) return true;
