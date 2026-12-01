@@ -53,7 +53,8 @@ function formatFileSize(sizeBytes: number) {
 export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
   const { user, workspace } = useAuth();
   const userId = user?.id;
-  const workspaceId = workspace?.id;
+  // ChatView mounts before its nested ProtectedPage has finished bootstrapping.
+  const workspaceId = userId ? workspace?.id : undefined;
   const workspaceRole = workspace?.role;
   const { t } = useLocale();
   const router = useRouter();
@@ -142,7 +143,7 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
         const items = await loadConversations(controller.signal);
         if (!active) return;
         setConversations(items ?? []);
-        if (conversationId) {
+        if (conversationId && workspaceId) {
           const [conversation, history] = await Promise.all([api.getConversation(conversationId, controller.signal), api.getMessages(conversationId, controller.signal)]);
           if (!active) return;
           setSelected(conversation);
@@ -165,7 +166,7 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
       }
     });
     return () => { active = false; controller.abort(); };
-  }, [cancelActiveStream, conversationId, loadConversations, requestedProjectId, t, userId, workspaceRole]);
+  }, [cancelActiveStream, conversationId, loadConversations, requestedProjectId, t, userId, workspaceId, workspaceRole]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: generating ? "auto" : "smooth", block: "end" });
