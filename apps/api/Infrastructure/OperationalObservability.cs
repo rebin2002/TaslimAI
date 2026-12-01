@@ -73,13 +73,9 @@ public sealed class HealthOptions
 }
 
 /// <summary>
-/// Single-flight, short-lived memo for the advisory worker-liveness verdict,
-/// shared by every readiness probe on one replica. It exists to bound the
-/// database cost that <see cref="OperationalHealthService"/> adds to an
-/// unauthenticated route: the readiness endpoint carries no rate-limit policy
-/// (main's <c>RateLimiting.cs</c> has no health policy, and adding one is the
-/// separate scope of PR #249), so the concurrency of that read is otherwise
-/// whatever the caller can afford to send.
+/// Shares a short-lived advisory worker verdict across readiness probes on one replica.
+/// The readiness rate limiter controls request admission. This cache coalesces
+/// the heartbeat queries made by admitted requests.
 /// </summary>
 /// <remarks>
 /// Only verdicts that are actual evidence about the worker pool are cached.

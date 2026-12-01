@@ -77,6 +77,7 @@ public static class GenerationBudgetGuardrail
 public interface IGenerationBudgetService
 {
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
+    Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
 }
 
@@ -125,6 +126,37 @@ public sealed class GenerationBudgetService(
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync(cancellationToken);
         return attempt;
+    }
+
+    public async Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default)
+    {
+        if (reportedUsd < 0m) return;
+
+        // Receipt capture never creates a reservation or elects a terminal state. It can
+        // update only the original owner's still-Started attempt; CompleteAttemptAsync
+        // retains the existing #1077 compare-and-set and adopts any terminal winner.
+        var recorded = await db.GenerationProviderAttempts
+            .Where(item => item.Id == attempt.Id
+                && item.GenerationJobId == job.Id
+                && item.JobConcurrencyToken == job.ConcurrencyToken
+                && item.GenerationJob.WorkspaceId == job.WorkspaceId
+                && item.GenerationJob.CreatedByUserId == job.CreatedByUserId
+                && item.GenerationJob.ProjectId == job.ProjectId
+                && item.GenerationJob.JobType == job.JobType
+                && item.Status == GenerationProviderAttemptStatus.Started
+                && (!item.ActualProviderCostKnown || !item.ActualProviderCostUsd.HasValue
+                    || item.ActualProviderCostUsd < 0m || item.Currency != UsageCurrencies.Usd))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.ActualProviderCostUsd, (decimal?)reportedUsd)
+                .SetProperty(item => item.ActualProviderCostKnown, true)
+                .SetProperty(item => item.Currency, UsageCurrencies.Usd), cancellationToken);
+
+        if (recorded == 1)
+        {
+            attempt.ActualProviderCostUsd = reportedUsd;
+            attempt.ActualProviderCostKnown = true;
+            attempt.Currency = UsageCurrencies.Usd;
+        }
     }
 
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
@@ -257,12 +289,14 @@ public sealed class GenerationBudgetService(
     private async Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
     {
         var estimates = attempts.Where(attempt => attempt.EstimatedProviderCostKnown
-                && !(attempt.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                && !((attempt.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                        || attempt.GenerationJob.JobType == GenerationJobTypes.DocumentGenerate
+                        || attempt.GenerationJob.JobType == GenerationJobTypes.SocialGenerate)
                     && attempt.GenerationJob.Status == GenerationJobStatus.Cancelled
                     && attempt.Status == GenerationProviderAttemptStatus.Cancelled))
             .Select(attempt => attempt.EstimatedProviderCostUsd ?? 0m);
         // Replace the cancelled attempt's reservation estimate with its reported actual at most once.
-        var amounts = estimates.Concat(CancelledPresentationSpend.ReportedUsd(attempts));
+        var amounts = estimates.Concat(CancelledGenerationSpend.ReportedUsd(attempts));
         if (db.Database.IsNpgsql())
             return await amounts.SumAsync(cancellationToken);
 

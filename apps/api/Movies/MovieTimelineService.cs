@@ -108,6 +108,20 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
         if (requireCurrentRevision && request.BaseRevisionId != timeline.CurrentRevisionId)
             throw Stale();
 
+        if (request.Tracks is not null && baseRevision is not null)
+        {
+            if (request.ExpectedBaseRevisionUpdatedAt is DateTime expectedBaseRevisionUpdatedAt)
+            {
+                if (expectedBaseRevisionUpdatedAt != baseRevision.UpdatedAt) throw Stale();
+            }
+            else if (!ContainsCurrentDraftContent(baseRevision, request.Tracks))
+            {
+                // Older clients have no snapshot token. Permit their non-destructive snapshots,
+                // but never let one omit content already committed to this base revision.
+                throw Stale();
+            }
+        }
+
         var revision = new MovieTimelineRevision
         {
             Id = Guid.NewGuid(), MovieTimelineId = timeline.Id, RevisionNumber = timeline.CurrentRevisionNumber + 1,
@@ -202,12 +216,13 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
         timeline.CurrentRevisionId = revision.Id;
         timeline.UpdatedAt = revision.UpdatedAt;
         await db.SaveChangesAsync(cancellationToken);
+        await db.Entry(revision).ReloadAsync(cancellationToken);
         var result = ToDto(await QueryRevision().SingleAsync(item => item.Id == revision.Id, cancellationToken));
         return result;
     }
 
     private static MovieTimelineValidationException Stale() =>
-        new(MovieTimelineErrors.Stale, "The canonical timeline revision changed. Reload the timeline before editing.");
+        new(MovieTimelineErrors.Stale, "The canonical timeline or draft content changed. Reload the timeline before editing.");
 
     public async Task<MovieTimelineTrackDto?> AddTrackAsync(Guid userId, Guid revisionId, MovieTimelineTrackRequest request, CancellationToken cancellationToken)
     {
@@ -345,6 +360,46 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
             }
             ValidateNoOverlaps(track.Items);
         }
+    }
+
+    private static bool ContainsCurrentDraftContent(MovieTimelineRevision revision, IReadOnlyList<MovieTimelineTrackRequest> requests)
+    {
+        var requestedByNumber = new Dictionary<int, MovieTimelineTrackRequest>();
+        var usedNumbers = new HashSet<int>();
+        foreach (var request in requests)
+        {
+            var trackNumber = request.TrackNumber ?? (usedNumbers.Count == 0 ? 1 : usedNumbers.Max() + 1);
+            if (!usedNumbers.Add(trackNumber)) return false;
+            requestedByNumber.Add(trackNumber, request);
+        }
+
+        foreach (var currentTrack in revision.Tracks)
+        {
+            if (!requestedByNumber.TryGetValue(currentTrack.TrackNumber, out var requestedTrack)
+                || !string.Equals(currentTrack.Kind, requestedTrack.Kind, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(currentTrack.Name, Clean(requestedTrack.Name), StringComparison.Ordinal)
+                || currentTrack.IsMuted != requestedTrack.IsMuted)
+                return false;
+
+            var unmatchedItems = requestedTrack.Items.ToList();
+            foreach (var currentItem in currentTrack.Items)
+            {
+                var matchingIndex = unmatchedItems.FindIndex(request =>
+                    string.Equals(currentItem.Kind, request.Kind, StringComparison.OrdinalIgnoreCase)
+                    && currentItem.SourceTakeId == request.SourceTakeId
+                    && currentItem.SourceSelectId == request.SourceSelectId
+                    && currentItem.SourceAssetId == request.SourceAssetId
+                    && currentItem.TimelineInMilliseconds == request.TimelineInMilliseconds
+                    && request.TimelineOutMilliseconds == currentItem.TimelineOutMilliseconds
+                    && currentItem.SourceInMilliseconds == request.SourceInMilliseconds
+                    && currentItem.SourceOutMilliseconds == request.SourceOutMilliseconds
+                    && string.Equals(currentItem.Label, Clean(request.Label), StringComparison.Ordinal)
+                    && string.Equals(currentItem.MetadataJson, request.MetadataJson?.Trim(), StringComparison.Ordinal));
+                if (matchingIndex < 0) return false;
+                unmatchedItems.RemoveAt(matchingIndex);
+            }
+        }
+        return true;
     }
 
     private async Task<MovieTimelineItem> MaterializeItemAsync(
@@ -571,8 +626,20 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
     private static void Touch(MovieTimelineRevision revision, DateTime now)
     {
         revision.DurationMilliseconds = CalculateDuration(revision);
-        revision.UpdatedAt = now;
-        revision.Timeline.UpdatedAt = now;
+        var contentUpdatedAt = NextContentUpdatedAt(revision.UpdatedAt, now);
+        revision.UpdatedAt = contentUpdatedAt;
+        revision.Timeline.UpdatedAt = contentUpdatedAt;
+    }
+
+    private static DateTime NextContentUpdatedAt(DateTime previous, DateTime now)
+    {
+        // PostgreSQL timestamps have microsecond precision; make the snapshot token advance
+        // even when two in-place edits occur within the same stored timestamp quantum.
+        var previousTicks = previous.ToUniversalTime().Ticks;
+        var storedPrecisionPrevious = new DateTime(previousTicks - previousTicks % 10, DateTimeKind.Utc);
+        var utcTicks = now.ToUniversalTime().Ticks;
+        var storedPrecisionNow = new DateTime(utcTicks - utcTicks % 10, DateTimeKind.Utc);
+        return storedPrecisionNow > storedPrecisionPrevious ? storedPrecisionNow : storedPrecisionPrevious.AddTicks(10);
     }
 
     private static void EnsureDraft(MovieTimelineRevision revision)

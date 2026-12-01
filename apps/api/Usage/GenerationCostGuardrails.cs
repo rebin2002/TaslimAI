@@ -67,16 +67,16 @@ public sealed class GenerationCostGuardrailService(
         var workspaceExposure = await ExposureForAsync(
             settings.WorkspaceInternalSafetyCeilingUsd,
             row => row.WorkspaceId == workspaceId,
-            includeCancelledPresentationSpend: true, cancellationToken);
+            includeCancelledGenerationSpend: true, cancellationToken);
         var userExposure = await ExposureForAsync(
             userLimit,
             row => row.UserId == userId,
-            includeCancelledPresentationSpend: true, cancellationToken);
+            includeCancelledGenerationSpend: true, cancellationToken);
         var projectExposure = projectId.HasValue
             ? await ExposureForAsync(
                 settings.ProjectEstimatedCostCeilingUsd,
                 row => row.WorkspaceId == workspaceId && row.ProjectId == projectId,
-                includeCancelledPresentationSpend: false, cancellationToken)
+                includeCancelledGenerationSpend: false, cancellationToken)
             : Exposure.Empty;
 
         var workspaceCap = CreateCap("workspace", settings.WorkspaceInternalSafetyCeilingUsd, workspaceExposure, normalizedEstimate);
@@ -178,7 +178,7 @@ public sealed class GenerationCostGuardrailService(
     private async Task<Exposure> ExposureForAsync(
         decimal? limit,
         System.Linq.Expressions.Expression<Func<UsageTransaction, bool>> predicate,
-        bool includeCancelledPresentationSpend,
+        bool includeCancelledGenerationSpend,
         CancellationToken cancellationToken)
     {
         if (!limit.HasValue) return Exposure.Empty;
@@ -195,8 +195,8 @@ public sealed class GenerationCostGuardrailService(
                 : (row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Refunded) && !row.ProviderCostKnown,
         });
 
-        if (includeCancelledPresentationSpend)
-            amounts = amounts.Concat(CancelledPresentationSpend.ForCancelledReservations(db, reservations)
+        if (includeCancelledGenerationSpend)
+            amounts = amounts.Concat(CancelledGenerationSpend.ForCancelledReservations(db, reservations)
                 .Select(cost => new { Cost = cost, Unknown = false }));
 
         if (db.Database.IsNpgsql())

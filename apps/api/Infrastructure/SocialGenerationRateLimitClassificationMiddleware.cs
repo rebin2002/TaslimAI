@@ -20,18 +20,19 @@ namespace Taslim.Api.Infrastructure;
 /// and retry work must use the same expensive-AI policy as the dedicated Social endpoint.
 /// Matching authorized retry replays remain on the ordinary request policy and do not
 /// consume new-work quota. Routing and authentication have completed by this point.
-/// Request inspection is bounded and uses MVC's JSON formatter so classification agrees
-/// with later model binding, including supported charsets.
+/// Small known-length request inspection uses MVC's JSON formatter so classification agrees
+/// with later model binding, including supported charsets. Large or unknown-length generic
+/// creates fail closed to the shared expensive-AI policy without reading their bodies.
 /// </summary>
 public sealed class SocialGenerationRateLimitClassificationMiddleware(
     RequestDelegate next,
     IOptions<MvcOptions> mvcOptions,
     IModelMetadataProvider metadataProvider)
 {
-    // ASP.NET Core's default Kestrel MaxRequestBodySize is 30,000,000 bytes. Keep the
-    // inspection limit explicit and finite so this middleware cannot perform an
-    // unbounded read; valid typed requests under that server limit are classified in full.
-    private const long MaximumInspectionBytes = 30_000_000;
+    // The generic endpoint can accept bodies up to Kestrel's 30,000,000-byte limit. Do not
+    // parse or buffer those bodies before rate limiting; conservatively classify anything
+    // outside this small, explicit inspection window as expensive AI work.
+    private const long MaximumInspectionBytes = 64 * 1024;
     private const int BufferMemoryThresholdBytes = 32 * 1024;
 
     private readonly SystemTextJsonInputFormatter? jsonInputFormatter = mvcOptions.Value.InputFormatters
@@ -82,7 +83,8 @@ public sealed class SocialGenerationRateLimitClassificationMiddleware(
 
     private async Task<bool> IsSocialRequestAsync(HttpRequest request, CancellationToken cancellationToken)
     {
-        if (!request.Body.CanRead || request.ContentLength > MaximumInspectionBytes) return false;
+        if (request.ContentLength is null || request.ContentLength > MaximumInspectionBytes) return true;
+        if (!request.Body.CanRead) return false;
         var formatter = jsonInputFormatter;
         if (formatter is null) return false;
 
