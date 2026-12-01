@@ -16,8 +16,8 @@
  * Scope discipline (deliberate, and asserted by the tests):
  * - Network calls are explicit: the Sources tab's read-only scholarly search and the Plan
  *   tab's authenticated workspace-scoped create/load/run/approval actions. The Plan action
- *   runs only the deterministic saved Plan stage; downstream discovery, evidence extraction
- *   and document export remain visibly unconnected.
+ *   prepares the Plan. Approving connected checkpoints runs discovery and prepares the reviewed
+ *   report. Exports reopen the completed report through its stable report identifier.
  * - No provider, model or cost information anywhere in customer-facing copy.
  * - Drafts persist through the privacy-scoped session draft store, keyed by user
  *   and workspace, and are never read across identities.
@@ -72,6 +72,7 @@ import styles from "./AcademicResearchStudio.module.css";
 export type AcademicResearchStudioProps = {
   /** Optional host override for tests and embedding. */
   initialState?: AcademicWorkspaceState;
+  initialProjectId?: string;
 };
 
 /** The authenticated scope a draft belongs to: user identity plus workspace. */
@@ -89,7 +90,7 @@ function academicOwnerKey(principal: AcademicDraftPrincipal): string {
   return `${principal.userId ?? "anon"}::${principal.workspaceId ?? "none"}`;
 }
 
-export function AcademicResearchStudio({ initialState }: AcademicResearchStudioProps = {}) {
+export function AcademicResearchStudio({ initialState, initialProjectId }: AcademicResearchStudioProps = {}) {
   const { user, workspace, refresh } = useAuth();
 
   const principal = useMemo(
@@ -122,15 +123,16 @@ export function AcademicResearchStudio({ initialState }: AcademicResearchStudioP
   // Identity-keyed subtree: the workspace state is not merely cleared, it is
   // unmounted, so no child component keeps an input buffer of the previous
   // student's private brief.
-  return <AcademicWorkspace key={academicOwnerKey(principal)} principal={principal} initialState={initialState} />;
+  return <AcademicWorkspace key={JSON.stringify([academicOwnerKey(principal), initialProjectId])} principal={principal} initialState={initialState} initialProjectId={initialProjectId} />;
 }
 
 type AcademicWorkspaceProps = {
   principal: AcademicDraftPrincipal;
   initialState?: AcademicWorkspaceState;
+  initialProjectId?: string;
 };
 
-export function AcademicWorkspace({ principal, initialState }: AcademicWorkspaceProps) {
+export function AcademicWorkspace({ principal, initialState, initialProjectId }: AcademicWorkspaceProps) {
   const { locale } = useLocale();
   const ta = useMemo(() => createAcademicTranslator(locale), [locale]);
   const labels = useMemo(() => createAcademicLabels(ta), [ta]);
@@ -202,12 +204,12 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
     queueMicrotask(() => {
       if (cancelled || scheduledFor !== liveOwnerRef.current) return;
       const restored = readWorkspaceDraft(principal);
-      if (restored && liveOwnerRef.current === scheduledFor) setState(restored);
+      if (restored && liveOwnerRef.current === scheduledFor) setState(initialProjectId ? { ...restored, tab: "plan" } : restored);
     });
     return () => {
       cancelled = true;
     };
-  }, [initialState, seedConsumed, ownerKey, principal]);
+  }, [initialState, initialProjectId, seedConsumed, ownerKey, principal]);
 
   const brief = state.brief;
   const issues = useMemo(() => validateAcademicBrief(brief), [brief]);
@@ -232,7 +234,8 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
   const updateBrief = useCallback((patch: Partial<AcademicBrief>) => {
     mutate((current) => {
       const nextBrief = { ...current.brief, ...patch };
-      const chapters = patch.level && patch.level !== current.brief.level ? resizeChapterPlan(current.chapters, patch.level) : current.chapters;
+      const chapters = nextBrief.level !== current.brief.level || nextBrief.deliverable !== current.brief.deliverable
+        ? resizeChapterPlan(current.chapters, nextBrief.level, nextBrief.deliverable) : current.chapters;
       return { ...current, brief: nextBrief, chapters };
     });
   }, [mutate]);
@@ -330,6 +333,7 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
         <AcademicChaptersPanel
           chapters={state.chapters}
           level={brief.level}
+          deliverable={brief.deliverable}
           wordCountLimit={brief.requirements.wordCount}
           onChange={(chapters) => mutate((current) => ({ ...current, chapters }))}
           t={ta}
@@ -338,6 +342,7 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
     }
     return (
       <AcademicPlanPanel
+        initialProjectId={initialProjectId}
         brief={brief}
         issues={issues}
         sourceCount={sources.length}
@@ -347,7 +352,7 @@ export function AcademicWorkspace({ principal, initialState }: AcademicWorkspace
         labels={labels}
         onJumpToField={jumpToField}
         workspaceId={principal.workspaceId}
-        chapterHeadings={state.chapters.map((chapter) => chapter.title)}
+        chapterHeadings={state.chapters.some(chapter => !chapter.fromTemplate) ? state.chapters.map(chapter => chapter.title) : []}
         language={locale}
       />
     );

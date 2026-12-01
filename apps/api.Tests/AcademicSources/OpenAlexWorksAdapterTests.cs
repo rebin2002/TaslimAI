@@ -18,6 +18,33 @@ public sealed class OpenAlexWorksAdapterTests
     }
 
     [Fact]
+    public async Task Identical_first_and_last_page_on_an_electronic_article_are_a_single_locator()
+    {
+        const string page = """
+            {"results":[{"id":"https://openalex.org/W1","doi":"https://doi.org/10.3390/jmahp13040054",
+              "title":"Regional case study","type":"article","biblio":{"first_page":"54","last_page":"54"}}]}
+            """;
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(page));
+        Assert.Equal("54", Assert.Single(await adapter.SearchWorksAsync(new AcademicDiscoveryQuery { SearchTerm = "Regional case study" })).PageRange);
+    }
+
+    [Fact]
+    public async Task Work_specific_raw_names_take_precedence_over_catalog_profiles_in_the_printed_order()
+    {
+        const string records = """
+            {"results":[{"id":"https://openalex.org/W1","title":"Regulatory affairs","type":"article","authorships":[
+              {"raw_author_name":"Luis Vázquez-Suárez","author":{"display_name":"Luis Vázquez"}},
+              {"raw_author_name":"<unusable>","author":{"display_name":"H. de Munnik"}},
+              {"raw_author_name":"Regional Working Group"}
+            ]}]}
+            """;
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(records));
+        var source = Assert.Single(await adapter.SearchWorksAsync(new AcademicDiscoveryQuery { SearchTerm = "Regulatory affairs" }));
+        Assert.Equal(["Luis Vázquez-Suárez", "H. de Munnik", "Regional Working Group"], source.Authors);
+        Assert.Null(source.AuthorByline);
+    }
+
+    [Fact]
     public async Task Normalizes_open_access_work_with_reconstructed_abstract_and_full_text_indication()
     {
         var (adapter, handler) = Create((_, _) => AcademicFixture.Json(OpenAlexFixtures.SearchPage));
@@ -68,6 +95,8 @@ public sealed class OpenAlexWorksAdapterTests
         Assert.Equal("test", query["search"]);
         Assert.Equal("discovery@taslim.test", query["mailto"]);
         Assert.Contains("abstract_inverted_index", query["select"]);
+        Assert.Contains("referenced_works_count", query["select"]);
+        Assert.DoesNotContain("referenced_by_count", query["select"]);
         Assert.Equal("5", query["per-page"]);
         Assert.Equal("1", query["page"]);
         Assert.Equal("https", handler.LastRequest.RequestUri!.Scheme);

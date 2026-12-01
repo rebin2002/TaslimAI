@@ -14,10 +14,12 @@
  * reads, requests or displays provider, model, routing or billing data.
  */
 import { API_URL } from "./apiBase";
-import type { GenerationJob, GenerationJobList } from "./api";
+import type { AcademicDeliverable, AcademicReportAssessment, AcademicWritingMode, GenerationJob, GenerationJobList } from "./api";
 
 /** One source row of the saved report, exactly as the summary endpoint returns it. */
 export type AcademicExportSource = {
+  inTextCitation?: string | null;
+  referenceText?: string | null;
   citationId: string;
   title: string;
   url: string | null;
@@ -35,7 +37,21 @@ export type AcademicExportSource = {
 };
 
 /** Honest, content-free summary of what an export would contain. */
+export const academicExportMemoryKey = (jobId: string) => `taslim.academic-export.memory.${jobId}`;
+
+export function clearAcademicExportMemory(jobId: string) {
+  try {
+    window.localStorage.removeItem(academicExportMemoryKey(jobId));
+  } catch {
+    // A blocked store has no usable previous export snapshot.
+  }
+}
+
 export type AcademicReportSummary = {
+  deliverable?: AcademicDeliverable | null;
+  assessment?: AcademicReportAssessment | null;
+  academicProjectId?: string | null;
+  writingMode?: AcademicWritingMode | null;
   jobId: string;
   title: string;
   subtitle: string | null;
@@ -58,6 +74,7 @@ export type AcademicExportRequestPayload = {
   configurationId: string;
   format: AcademicExportFormat;
   previousSnapshotJson?: string | null;
+  expectedSourceContentHash?: string;
   studentOverrides?: Record<string, string> | null;
   aiDisclosureText?: string | null;
 };
@@ -108,6 +125,7 @@ async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     method: "GET",
     credentials: "include",
+    cache: "no-store",
     headers: { accept: "application/json" },
   });
   if (!response.ok) await parseError(response);
@@ -136,13 +154,21 @@ export async function listSavedResearchReports(
     status: "Succeeded",
   });
   const list = await getJson<GenerationJobList>(`/api/generation/jobs?${params.toString()}`);
-  return list.items
-    .filter((job: GenerationJob) => job.jobType === "research.generate" && job.status === "Succeeded" && job.resultJson)
-    .map((job) => ({
-      jobId: job.id,
-      title: job.title?.trim() || "Untitled research report",
-      savedAt: job.completedAt,
-    }));
+  return list.items.flatMap(job => {
+    const report = savedReportOption(job, workspaceId);
+    return report ? [report] : [];
+  });
+}
+
+function savedReportOption(job: GenerationJob, workspaceId: string): SavedReportOption | null {
+  if (job.workspaceId !== workspaceId || job.jobType !== "research.generate" || job.status !== "Succeeded" || !job.resultJson) return null;
+  return { jobId: job.id, title: job.title?.trim() || "Untitled research report", savedAt: job.completedAt };
+}
+
+/** Resolve a bookmarked report even after newer reports have pushed it off the first page. */
+export async function getSavedResearchReport(workspaceId: string, jobId: string): Promise<SavedReportOption | null> {
+  const job = await getJson<GenerationJob>(`/api/generation/jobs/${encodeURIComponent(jobId)}`);
+  return job.id === jobId ? savedReportOption(job, workspaceId) : null;
 }
 
 /** What an export of this saved report would contain, with honest access labels. */

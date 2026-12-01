@@ -41,6 +41,17 @@ public enum AcademicAccessLevel
     FullTextContent = 3,
 }
 
+/// <summary>The work's spelling of a contributor's name. Structured parts are recorded only when explicitly supplied.</summary>
+public sealed record AcademicByline(string Display, string? Family = null, string? Given = null)
+{
+    public static AcademicByline FromEnteredName(string name)
+    {
+        var parts = name.Split(',', StringSplitOptions.TrimEntries);
+        return parts is [ { Length: > 0 } family, { Length: > 0 } given ]
+            ? new(given + " " + family, family, given) : new(name.Trim());
+    }
+}
+
 /// <summary>
 /// A normalized scholarly source produced by exactly one provider. Identifiers (DOI, ISBN) carry
 /// only values the provider returned; titles, abstracts, pages and publication data are never
@@ -67,6 +78,7 @@ public sealed record AcademicSourceRecord
     public required string Title { get; init; }
 
     public IReadOnlyList<string> Authors { get; init; } = [];
+    public IReadOnlyList<AcademicByline>? AuthorByline { get; init; }
 
     public string? Publisher { get; init; }
 
@@ -115,6 +127,10 @@ public sealed record AcademicSourceRecord
     public DateTime RetrievedAtUtc { get; init; } = DateTime.UtcNow;
 
     /// <summary>Search relevance in provider units when the provider ranked the result.</summary>
+    public string? CatalogLicenseNote { get; init; }
+
+    public bool FlaggedRetracted { get; init; }
+
     public double? RelevanceScore { get; init; }
 
     /// <summary>Sanitized, bounded JSON of provider-reported extras (open-access status, identifiers,
@@ -125,9 +141,16 @@ public sealed record AcademicSourceRecord
     public string DedupKey => AcademicSourceIdentity.BuildDedupKey(this);
 }
 
+internal enum AcademicCatalogSearchScope { All, NonBookCatalogs, OpenAlexBooks, OpenAlexBookChapters, ExactDoi }
+
 /// <summary>A discovery request against scholarly catalogs.</summary>
 public sealed record AcademicDiscoveryQuery
 {
+    // A workflow may reserve an early, focused catalog page for a source type in the approved plan.
+    internal AcademicCatalogSearchScope Scope { get; init; }
+    internal TimeSpan? TimeBudget { get; init; }
+    internal AcademicSearchAllowance? Allowance { get; init; }
+
     /// <summary>Free-text scholarly search term. Required when searching; may be null for identifier-only lookups.</summary>
     public string? SearchTerm { get; init; }
 

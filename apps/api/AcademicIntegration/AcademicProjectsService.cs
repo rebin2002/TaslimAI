@@ -49,6 +49,9 @@ public sealed record AcademicProjectCreateInput
     public int MaxDiscoverySources { get; init; } = 120;
     public int MaxEvidencePerSource { get; init; } = 6;
     public IReadOnlyList<string> TargetChapterHeadings { get; init; } = [];
+    public AcademicDeliverable Deliverable { get; init; }
+    public string? PlannedMethods { get; init; }
+    public string? ResearchRationale { get; init; }
     public string? WorkingTitle { get; init; }
     public string? GeographicScope { get; init; }
     public string? PopulationOrContext { get; init; }
@@ -92,14 +95,15 @@ public sealed record AcademicBudgetRaiseInput
 /// evidence projection watermark that keeps the Phase B tables consistent with the
 /// last committed snapshot.
 /// </summary>
-public sealed class AcademicProjectsService(
+public sealed partial class AcademicProjectsService(
     EfAcademicWorkflowStateStore store,
     AcademicWorkflowOrchestrator engine,
     AcademicEvidenceProjector projector,
     TimeProvider clock,
     IEnumerable<IAcademicStageHandler> stageHandlers,
     AcademicProjectionGate projectionGate,
-    ILogger<AcademicProjectsService> logger)
+    ILogger<AcademicProjectsService> logger,
+    IHostApplicationLifetime lifetime)
 {
     /// <summary>Intake ceilings enforced before validation, so a bad value aborts rather than shrinks.</summary>
     public const int AbsoluteMaxDiscoverySources = 400;
@@ -118,7 +122,8 @@ public sealed class AcademicProjectsService(
     public async Task<AcademicProjectServiceResult> CreateAsync(
         Guid workspaceId,
         AcademicProjectCreateInput input,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? createdByUserId = null)
     {
         var request = new AcademicWorkflowRequest
         {
@@ -134,6 +139,9 @@ public sealed class AcademicProjectsService(
             MaxDiscoverySources = input.MaxDiscoverySources,
             MaxEvidencePerSource = input.MaxEvidencePerSource,
             TargetChapterHeadings = input.TargetChapterHeadings,
+            Deliverable = input.Deliverable,
+            PlannedMethods = NormalizeOptionalText(input.PlannedMethods),
+            ResearchRationale = NormalizeOptionalText(input.ResearchRationale),
             WorkingTitle = input.WorkingTitle,
             GeographicScope = input.GeographicScope,
             PopulationOrContext = input.PopulationOrContext,
@@ -150,6 +158,36 @@ public sealed class AcademicProjectsService(
             MaxStageAttempts = input.MaxStageAttempts,
         };
 
+        return await CreateFromRequestAsync(request, createdByUserId, null, cancellationToken);
+    }
+
+    private static string? NormalizeOptionalText(string? text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+
+    internal Task<AcademicProjectServiceResult> StartRevisionAsync(AcademicWorkflowSnapshot original, Guid requestKey,
+        Guid userId, CancellationToken cancellationToken, AcademicDeliverable? deliverable = null,
+        string? plannedMethods = null, string? researchRationale = null)
+    {
+        if (!AcademicWorkflowReport.HasVerifiedReport(original) || !connectedStages.Contains(AcademicStage.Plan) ||
+            (original.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(original) != userId))
+            return Task.FromResult(Conflict("ACADEMIC_REVISION_UNAVAILABLE", "A saved, verified report is required to start a revision."));
+        var opaqueKey = AcademicWorkflowOrchestrator.DeriveProjectId(original.ProjectId, $"{userId:N}|{requestKey:N}");
+        var key = $"revision-{opaqueKey:N}";
+        var brief = original.Request;
+        var request = brief with
+        {
+            RequestKey = key,
+            Deliverable = deliverable ?? brief.Deliverable,
+            PlannedMethods = plannedMethods is null ? brief.PlannedMethods : NormalizeOptionalText(plannedMethods),
+            ResearchRationale = researchRationale is null ? brief.ResearchRationale : NormalizeOptionalText(researchRationale),
+            TargetChapterHeadings = deliverable is not null && deliverable != brief.Deliverable ? [] : brief.TargetChapterHeadings,
+        };
+        return CreateFromRequestAsync(request, userId, original, cancellationToken);
+    }
+
+    private async Task<AcademicProjectServiceResult> CreateFromRequestAsync(AcademicWorkflowRequest request,
+        Guid? createdByUserId, AcademicWorkflowSnapshot? original, CancellationToken cancellationToken)
+    {
+        var workspaceId = request.WorkspaceId;
         try
         {
             request.Validate();
@@ -167,6 +205,9 @@ public sealed class AcademicProjectsService(
         var snapshot = new AcademicWorkflowSnapshot
         {
             ProjectId = AcademicWorkflowOrchestrator.DeriveProjectId(workspaceId, request.RequestKey),
+            CreatedByUserId = createdByUserId,
+            CopiedFromProjectId = original?.ProjectId,
+            RestrictToCreator = original?.HasPrivateSourceHistory == true,
             WorkspaceId = workspaceId,
             RequestKey = request.RequestKey,
             Request = request,
@@ -176,7 +217,9 @@ public sealed class AcademicProjectsService(
             UpdatedAtUtc = now,
         };
 
-        if (!await store.TryCreateAsync(snapshot, cancellationToken))
+        var created = original is null ? await store.TryCreateAsync(snapshot, cancellationToken) :
+            await store.TryCreateRevisionAsync(snapshot, original.ProjectId, original.Revision, cancellationToken);
+        if (!created)
         {
             var existing = await store.FindByRequestKeyAsync(workspaceId, request.RequestKey, cancellationToken);
             if (existing is null)
@@ -186,6 +229,14 @@ public sealed class AcademicProjectsService(
                     Code = "STATE_STORE_CONFLICT",
                     Detail = "Intake collided with an existing request key but the project could not be loaded.",
                 };
+            if (original is not null && (existing.CopiedFromProjectId != original.ProjectId || existing.CreatedByUserId != createdByUserId))
+                return Conflict("ACADEMIC_REVISION_CONFLICT", "The revision request key is already in use.");
+            if (existing.HasPrivateSourceHistory &&
+                (createdByUserId is null || AcademicWorkflowReport.OwnerUserId(existing) != createdByUserId))
+                return AcademicProjectServiceResult.NotFound();
+            if (existing.Request.Deliverable != request.Deliverable || existing.Request.PlannedMethods != request.PlannedMethods
+                || existing.Request.ResearchRationale != request.ResearchRationale)
+                return Conflict("ACADEMIC_BRIEF_CONFLICT", "This request key was already used for a different research brief.");
             return new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,
@@ -248,6 +299,12 @@ public sealed class AcademicProjectsService(
         if (snapshot is null) return AcademicProjectServiceResult.NotFound();
 
         var nextStage = FirstActionableStage(snapshot);
+        // The final approval and the completion transaction may arrive in different builds.
+        // Keep the verified project resumable if its report writer was disabled between them.
+        if (nextStage is null && snapshot.State == AcademicProjectState.Running && snapshot.ReportJobId is null
+            && snapshot.Approvals.Any(approval => approval.IncludedSourceIds is not null)
+            && !ConnectedStages.Contains(AcademicStage.Verify))
+            nextStage = AcademicStage.Verify;
         var hasRunningAttempt = snapshot.ActiveAttempt is not null
             || snapshot.Stages.Any(record => record.State == AcademicStageState.Running);
         if (snapshot.State == AcademicProjectState.Running
@@ -265,7 +322,13 @@ public sealed class AcademicProjectsService(
             };
         }
 
-        var run = await engine.ResumeAsync(projectId, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        // Once a bounded run is accepted, the server owns its reserved attempt. A tab can
+        // close while catalogs respond; finish the checkpoint so reopening is sufficient.
+        var runToken = ConnectedStages.Contains(AcademicStage.Discover)
+            && stageHandlers.Any(handler => handler is IAcademicSourceReviewHandler)
+            ? lifetime.ApplicationStopping : cancellationToken;
+        var run = await engine.ResumeAsync(projectId, runToken);
         if (run.Snapshot is null)
         {
             return new AcademicProjectServiceResult
@@ -296,7 +359,7 @@ public sealed class AcademicProjectsService(
         // durable store already rejected, so the conflict path never projects; the
         // winner's response projected the committed revision.
         var projected = run.Status != AcademicWorkflowRunStatus.RevisionConflict
-            && await ProjectEvidenceAsync(run.Snapshot, cancellationToken);
+            && await ProjectEvidenceAsync(run.Snapshot, runToken);
         return new AcademicProjectServiceResult
         {
             Status = AcademicProjectServiceStatus.Ok,
@@ -358,17 +421,19 @@ public sealed class AcademicProjectsService(
         AcademicApprovalDecision decision,
         string? notes,
         Guid userId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? includedSourceIds = null)
     {
         var snapshot = await LoadFencedAsync(workspaceId, projectId, cancellationToken);
         if (snapshot is null) return AcademicProjectServiceResult.NotFound();
 
         var submission = await engine.SubmitApprovalDecisionAsync(
-            projectId, kind, approvalKey, checkpointRevision, decision, notes, userId, cancellationToken);
+            projectId, kind, approvalKey, checkpointRevision, decision, notes, userId, cancellationToken, includedSourceIds);
         var resulting = submission.Snapshot ?? snapshot;
 
         return submission.Status switch
         {
+            AcademicApprovalSubmissionStatus.InvalidSelection => AcademicProjectServiceResult.Invalid(submission.Detail!),
             AcademicApprovalSubmissionStatus.NotFound => AcademicProjectServiceResult.NotFound(),
             AcademicApprovalSubmissionStatus.RevisionConflict => new AcademicProjectServiceResult
             {

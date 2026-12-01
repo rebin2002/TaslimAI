@@ -36,7 +36,7 @@ public sealed class AcademicEvidenceProjector(ILiteratureAppraiser appraiser, IA
 
     /// <summary>True when there is anything worth projecting yet.</summary>
     public static bool HasProjectableArtifacts(AcademicWorkflowSnapshot snapshot) =>
-        snapshot.Plan is not null && snapshot.Sources.Count > 0;
+        snapshot.Plan is not null && (snapshot.Sources.Count > 0 || snapshot.SourceReviewRevision is not null);
 
     /// <summary>
     /// Project the committed snapshot. Returns the number of sources whose appraisal
@@ -55,6 +55,8 @@ public sealed class AcademicEvidenceProjector(ILiteratureAppraiser appraiser, IA
 
         foreach (var source in snapshot.Sources.OrderBy(s => s.SourceId, StringComparer.Ordinal))
         {
+            // The matrix is workspace-wide. Keep private file metadata and excerpts in the creator's report.
+            if (source.ReviewedPdf is not null) continue;
             cancellationToken.ThrowIfCancellationRequested();
             var sourceGuid = DeriveSourceId(snapshot.ProjectId, source.SourceId);
             labels[sourceGuid] = source.Title;
@@ -160,6 +162,7 @@ public sealed class AcademicEvidenceProjector(ILiteratureAppraiser appraiser, IA
 
     private static IReadOnlyList<RetractionNotice>? RetractionNoticesFor(AcademicSourceRecord source, DateTimeOffset atUtc)
     {
+        if (source.RegistryNotices.Count > 0) return source.RegistryNotices;
         if (!source.IsRetracted) return null;
         return
         [

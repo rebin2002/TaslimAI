@@ -13,7 +13,7 @@ namespace Taslim.Api.AcademicSources;
 public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<AcademicSourceDiscoveryOptions> optionsAccessor, ILogger<OpenAlexWorksAdapter> logger) : IAcademicWorkSearchProvider
 {
     public const string Key = "openalex";
-    private const string SelectFields = "id,doi,title,display_name,authorships,publication_year,language,type,biblio,primary_location,best_oa_location,open_access,cited_by_count,referenced_by_count,abstract_inverted_index,relevance_score";
+    private const string SelectFields = "id,doi,title,display_name,authorships,publication_year,language,type,biblio,primary_location,best_oa_location,open_access,cited_by_count,referenced_works_count,abstract_inverted_index,relevance_score,is_retracted";
 
     private readonly AcademicSourceDiscoveryOptions options = optionsAccessor.Value.Normalize();
     private readonly AcademicHttpGateway gateway = new(httpClient, optionsAccessor.Value.Normalize());
@@ -34,20 +34,27 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
 
         for (var page = 1; page <= pages && results.Count < target; page++)
         {
-            var endpoint = AcademicEndpoint.Create(options.OpenAlexBaseUrl, "works", BuildQuery(query, page, perPage, target - results.Count));
-            var response = await gateway.GetJsonAsync(endpoint, cancellationToken);
-            if (!response.Root.TryGetProperty("results", out var items) || items.ValueKind != JsonValueKind.Array)
+            try
             {
-                logger.LogWarning("Academic catalog search returned an unusable page. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
-                throw new AcademicSourceMalformedException(new AcademicProviderErrorDetails(response.StatusCode, AcademicSourceFailureCategories.Malformed));
+                var endpoint = AcademicEndpoint.Create(options.OpenAlexBaseUrl, "works", BuildQuery(query, page, perPage, target - results.Count));
+                var response = await gateway.GetJsonAsync(endpoint, cancellationToken, allowance: query.Allowance);
+                if (!response.Root.TryGetProperty("results", out var items) || items.ValueKind != JsonValueKind.Array)
+                {
+                    logger.LogWarning("Academic catalog search returned an unusable page. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
+                    throw new AcademicSourceMalformedException(new AcademicProviderErrorDetails(response.StatusCode, AcademicSourceFailureCategories.Malformed));
+                }
+                foreach (var item in items.EnumerateArray())
+                {
+                    var record = MapWork(item);
+                    if (record is not null) results.Add(record);
+                    if (results.Count >= target) break;
+                }
+                if (items.GetArrayLength() < perPage) break;
             }
-            foreach (var item in items.EnumerateArray())
+            catch (Exception ex) when (results.Count > 0 && ex is AcademicSourceException or OperationCanceledException)
             {
-                var record = MapWork(item);
-                if (record is not null) results.Add(record);
-                if (results.Count >= target) break;
+                throw new AcademicPartialSearchException(results, ex);
             }
-            if (items.GetArrayLength() < perPage) break;
         }
         return results;
     }
@@ -56,13 +63,20 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
     {
         var pairs = new List<KeyValuePair<string, string?>>
         {
-            new("search", query.SearchTerm),
             new("per-page", Math.Min(perPage, remaining).ToString()),
             new("page", page.ToString()),
             new("select", SelectFields),
-            new("sort", "relevance_score:desc"),
         };
         var filters = new List<string>();
+        if (query.Scope == AcademicCatalogSearchScope.ExactDoi)
+            filters.Add("doi:https://doi.org/" + query.SearchTerm);
+        else
+        {
+            pairs.Add(new("search", query.SearchTerm));
+            pairs.Add(new("sort", "relevance_score:desc"));
+        }
+        if (query.Scope == AcademicCatalogSearchScope.OpenAlexBooks) filters.Add("type:book");
+        if (query.Scope == AcademicCatalogSearchScope.OpenAlexBookChapters) filters.Add("type:book-chapter");
         if (query.YearFrom is { } from) filters.Add($"from_publication_date:{from}-01-01");
         if (query.YearTo is { } to) filters.Add($"to_publication_date:{to}-12-31");
         if (!string.IsNullOrWhiteSpace(query.Language)) filters.Add($"language:{query.Language}");
@@ -71,6 +85,10 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         if (IsContactAddress(options.ContactMailto)) pairs.Add(new("mailto", options.ContactMailto!.Trim()));
         return pairs;
     }
+
+    private static bool IsReadableName(string? value) =>
+        value is { Length: > 0 and <= 600 } && value.Any(char.IsLetter) && !value.Any(char.IsControl) &&
+        !value.Contains("://", StringComparison.Ordinal) && !value.Contains('<') && !value.Contains('>');
 
     internal AcademicSourceRecord? MapWork(JsonElement work)
     {
@@ -85,9 +103,11 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         {
             foreach (var authorship in authorships.EnumerateArray())
             {
-                if (authors.Count >= 50) break;
-                if (authorship.TryGetProperty("author", out var author) && ReadString(author, "display_name") is { } name && !string.IsNullOrWhiteSpace(name))
-                    authors.Add(name.Trim());
+                if (authorship.ValueKind != JsonValueKind.Object) continue;
+                // A profile name may differ from the byline printed on this particular work.
+                var raw = ReadString(authorship, "raw_author_name");
+                var name = IsReadableName(raw) ? raw : ReadNested(authorship, ["author", "display_name"]);
+                if (IsReadableName(name)) authors.Add(name!);
             }
         }
 
@@ -105,8 +125,8 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
             issue = ReadNumberish(biblio, "issue");
             var first = ReadNumberish(biblio, "first_page");
             var last = ReadNumberish(biblio, "last_page");
-            if (first is not null && last is not null) pageRange = $"{first}-{last}";
-            else if (first is not null) pageRange = first;
+            if (first is not null)
+                pageRange = first == last || last is null ? first : $"{first}-{last}";
         }
 
         var access = pdfUrl is not null && AcademicSourceUrlGuard.IsProviderIssuedUrlSafe(pdfUrl)
@@ -120,12 +140,14 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
             ["openAccess"] = isOa,
             ["fullTextAdvertised"] = access >= AcademicAccessLevel.FullTextIndicated,
         };
-        if (work.TryGetProperty("referenced_by_count", out var referenced) && referenced.TryGetInt32(out var referencedCount)) safeMetadata["referencedByCount"] = referencedCount;
+        if (work.TryGetProperty("referenced_works_count", out var referenced) && referenced.TryGetInt32(out var referencedCount)) safeMetadata["referencedWorksCount"] = referencedCount;
 
         return new AcademicSourceRecord
         {
             ProviderKey = Key,
             ProviderWorkId = workId,
+            CatalogLicenseNote = AcademicCatalogLicense.Describe(ReadNested(work, ["primary_location", "license"])),
+            FlaggedRetracted = work.TryGetProperty("is_retracted", out var retracted) && retracted.ValueKind == JsonValueKind.True,
             Doi = AcademicSourceIdentity.NormalizeDoi(ReadString(work, "doi")),
             Title = AcademicText.Trim(title, options.MaxTitleCharacters),
             Authors = authors,

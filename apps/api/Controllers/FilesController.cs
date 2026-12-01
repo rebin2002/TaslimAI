@@ -36,6 +36,12 @@ public sealed class FilesController(
             var stored = await processing.UploadAsync(workspaceId, userId, projectId, conversationId, file, cancellationToken);
             return CreatedAtAction(nameof(Get), new { fileId = stored.Id }, FileDtoMapper.ToStoredFileDto(stored));
         }
+        catch (PdfExtractionBusyException)
+        {
+            Response.Headers.RetryAfter = "1";
+            return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "PDF_EXTRACTION_BUSY",
+                "PDF processing is busy. Please try uploading this file again shortly.");
+        }
         catch (FileUploadValidationException exception)
         {
             return ApiResults.Validation(this, exception.Message);

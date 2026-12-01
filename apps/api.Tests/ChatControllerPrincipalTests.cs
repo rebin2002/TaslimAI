@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
@@ -133,6 +135,7 @@ public sealed class ChatControllerPrincipalTests
     private sealed class Harness : IDisposable
     {
         private readonly SqliteConnection connection = new("DataSource=:memory:");
+        private readonly ServiceProvider services = new ServiceCollection().BuildServiceProvider();
 
         public Harness()
         {
@@ -164,6 +167,8 @@ public sealed class ChatControllerPrincipalTests
             Options.Create(new JsonOptions()),
             Storage,
             Options.Create(new Taslim.Api.Files.FileOptions()),
+            Options.Create(new IdentityOptions()),
+            services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<ChatController>.Instance)
         {
             ControllerContext = new ControllerContext
@@ -182,6 +187,7 @@ public sealed class ChatControllerPrincipalTests
         public void Dispose()
         {
             Db.Dispose();
+            services.Dispose();
             connection.Dispose();
         }
     }

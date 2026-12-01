@@ -23,7 +23,7 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
 
     public bool IsConfigured => options.Enabled && options.CrossrefEnabled;
 
-    public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default)
+    public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
     {
         if (!IsConfigured)
             return new AcademicDoiValidationResult { IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.Configuration };
@@ -36,10 +36,11 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
         try
         {
             var endpoint = AcademicEndpoint.Create(options.CrossrefBaseUrl, $"works/{pathSafe}");
-            var response = await gateway.GetJsonAsync(endpoint, cancellationToken, NotFound);
+            var response = await gateway.GetJsonAsync(endpoint, cancellationToken, NotFound, allowance);
             if (response.StatusCode == 404 || !response.IsSuccess)
                 return new AcademicDoiValidationResult { ResolvedDoi = normalized, IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.NotFound };
-            if (!response.Root.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+            if (!response.Root.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object ||
+                AcademicSourceIdentity.NormalizeDoi(ReadString(message, "DOI")) != normalized)
             {
                 logger.LogWarning("DOI metadata response carried no registration record. HttpStatus={HttpStatus}; FailureCategory=malformed", response.StatusCode);
                 return new AcademicDoiValidationResult { ResolvedDoi = normalized, IsRegistered = false, FailureCategory = AcademicSourceFailureCategories.Malformed };
@@ -83,6 +84,16 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
 
         var resourceLinks = message.TryGetProperty("link", out var links) && links.ValueKind == JsonValueKind.Array ? links.GetArrayLength() : 0;
         var licenseCount = message.TryGetProperty("license", out var licenses) && licenses.ValueKind == JsonValueKind.Array ? licenses.GetArrayLength() : 0;
+        var versionTerms = licenseCount == 0 ? [] : licenses.EnumerateArray()
+            .Where(license => ReadString(license, "content-version") == "vor").ToArray();
+        string? publicationLicense = null;
+        if (versionTerms.Length == 1)
+        {
+            var term = versionTerms[0];
+            var effective = term.TryGetProperty("start", out var start) ? ReadString(start, "date-time") : null;
+            if (effective is null || DateTimeOffset.TryParse(effective, out var date) && date <= DateTimeOffset.UtcNow)
+                publicationLicense = AcademicCatalogLicense.Describe(ReadString(term, "URL"));
+        }
         var safeMetadata = new Dictionary<string, object?>
         {
             ["registeredDoi"] = registeredDoi,
@@ -97,19 +108,19 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
             ProviderKey = Key,
             ProviderWorkId = registeredDoi,
             Doi = AcademicSourceIdentity.NormalizeDoi(registeredDoi),
+            CatalogLicenseNote = publicationLicense,
             Isbn13 = isbn13,
             Isbn10 = isbn10,
             Title = AcademicText.Trim(string.IsNullOrWhiteSpace(title) ? registeredDoi : title!, options.MaxTitleCharacters),
-            Authors = authors,
+            Authors = authors.Select(author => author.Display).ToArray(),
+            AuthorByline = authors.Count > 0 ? authors : null,
             Publisher = ReadString(message, "publisher") is { } publisher ? AcademicText.Trim(publisher, 300) : null,
             PublicationYear = ReadYear(message),
             SourceType = MapType(type),
             ContainerTitle = ReadFirstString(message, "container-title") is { } container ? AcademicText.Trim(container, options.MaxTitleCharacters) : null,
             Volume = ReadString(message, "volume"),
             Issue = ReadString(message, "issue"),
-            // "page" is the verbatim printed range; many electronic-only articles carry an article
-            // number instead and are reported without a page range rather than a fake one.
-            PageRange = NormalizePageRange(ReadString(message, "page")),
+            PageRange = AcademicSourceIdentity.NormalizePageRange(ReadString(message, "page"), ReadArticleNumber(message)),
             CitationCount = TryInt(message, "is-referenced-by-count"),
             Abstract = string.IsNullOrWhiteSpace(abstractText) ? null : abstractText,
             LandingUrl = $"https://doi.org/{pathSafeDoi}",
@@ -119,27 +130,33 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
         };
     }
 
-    internal static string? NormalizePageRange(string? value)
+    private static string? ReadArticleNumber(JsonElement message)
     {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        var trimmed = value.Trim();
-        // Crossref prints ranges as "123-145" (sometimes en dashes); anything else is an
-        // article-number-style value and is kept verbatim without being called a page range.
-        return trimmed.Length <= 64 ? trimmed : null;
+        if (!message.TryGetProperty("article-number", out var number)) return null;
+        return number.ValueKind switch
+        {
+            JsonValueKind.String => number.GetString(),
+            JsonValueKind.Number when number.TryGetInt64(out var value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => null,
+        };
     }
 
-    private static IReadOnlyList<string> ReadAuthors(JsonElement message)
+    private static IReadOnlyList<AcademicByline> ReadAuthors(JsonElement message)
     {
-        var authors = new List<string>();
+        var authors = new List<AcademicByline>();
         if (!message.TryGetProperty("author", out var list) || list.ValueKind != JsonValueKind.Array) return authors;
         foreach (var author in list.EnumerateArray())
         {
-            if (authors.Count >= 50) break;
-            var family = ReadString(author, "family");
-            var given = ReadString(author, "given");
-            var literal = ReadString(author, "name");
-            var name = family is not null ? (given is not null ? $"{given} {family}" : family) : literal;
-            if (!string.IsNullOrWhiteSpace(name)) authors.Add(name.Trim());
+            var family = ReadString(author, "family")?.Trim();
+            var given = ReadString(author, "given")?.Trim();
+            var literal = ReadString(author, "name")?.Trim();
+            if (!string.IsNullOrWhiteSpace(family))
+                authors.Add(new(string.IsNullOrWhiteSpace(given) ? family : $"{given} {family}", family,
+                    string.IsNullOrWhiteSpace(given) ? null : given));
+            else if (!string.IsNullOrWhiteSpace(literal))
+                authors.Add(new(literal));
+            else if (!string.IsNullOrWhiteSpace(given))
+                authors.Add(new(given));
         }
         return authors;
     }

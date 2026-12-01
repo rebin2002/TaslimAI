@@ -1,9 +1,13 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.AcademicExport;
+using Taslim.Api.AcademicIntegration;
+using Taslim.Api.AcademicIntegration.Persistence;
+using Taslim.Api.AcademicWorkflow;
 using Taslim.Api.AcademicTemplates;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -33,7 +37,7 @@ public sealed record AcademicExportSourceDto(
     /// that anybody read the work, and the surface must be able to say which of the two it means.</summary>
     string AccessTier,
     bool FullTextAccessed,
-    string AccessNote);
+    string AccessNote, string? InTextCitation = null, string? ReferenceText = null);
 
 public sealed record AcademicExportReportSummaryDto(
     Guid JobId,
@@ -51,7 +55,9 @@ public sealed record AcademicExportReportSummaryDto(
     int ExtractedTextSourceCount,
     int SearchResultOnlySourceCount,
     string SourceContentHash,
-    IReadOnlyList<AcademicExportSourceDto> Sources);
+    IReadOnlyList<AcademicExportSourceDto> Sources,
+    Guid? AcademicProjectId = null,
+    string? WritingMode = null, string? Deliverable = null, AcademicReportAssessmentDto? Assessment = null);
 
 /// <summary>
 /// Renders an existing saved report under a chosen template configuration. Nothing here creates a
@@ -63,7 +69,8 @@ public sealed record AcademicExportRequest(
     string Format,
     string? PreviousSnapshotJson,
     Dictionary<string, string>? StudentOverrides,
-    string? AiDisclosureText);
+    string? AiDisclosureText,
+    string? ExpectedSourceContentHash = null);
 
 /// <summary>
 /// The bridge between the merged academic template library (#1260/#1265) and completed research
@@ -108,13 +115,44 @@ public sealed class AcademicExportController(
         if (gate.Failure is not null) return gate.Failure;
         try
         {
-            var report = AcademicSavedReportReader.Read(gate.Job!, gate.Sources);
-            return Ok(ToSummary(report));
+            var (job, writingMode) = await ReadWritingVersionAsync(gate.Job!, cancellationToken);
+            var summary = ToSummary(AcademicSavedReportReader.Read(job, gate.Sources));
+            if (writingMode is not null) summary = summary with { AcademicProjectId = job.Id, WritingMode = writingMode };
+            return Ok(summary);
         }
         catch (AcademicSavedReportException exception)
         {
             return ApiResults.Error(this, StatusCodes.Status409Conflict, exception.Code, exception.Message);
         }
+    }
+
+    private async Task<(GenerationJob Job, string? Mode)> ReadWritingVersionAsync(GenerationJob job, CancellationToken cancellationToken)
+    {
+        if (job.RequestId != $"academic-project:{job.Id:N}" || job.CreatedByUserId != GetUserId()) return (job, null);
+        // The checkpoint and active report payload change in one transaction. Fetch them in one
+        // statement so a simultaneous edit cannot pair a new mode with an old export hash.
+        var current = await (from project in db.Set<AcademicWorkflowProjectEntity>().AsNoTracking()
+            join report in db.GenerationJobs.AsNoTracking() on project.ProjectId equals report.Id
+            where report.Id == job.Id && project.WorkspaceId == job.WorkspaceId
+                && report.WorkspaceId == job.WorkspaceId && report.CreatedByUserId == job.CreatedByUserId
+                && report.JobType == job.JobType && report.RequestId == job.RequestId
+                && report.Status == GenerationJobStatus.Succeeded
+            select new { project.SnapshotJson, Job = report }).SingleOrDefaultAsync(cancellationToken);
+        if (current is null) return (job, null);
+        try
+        {
+            var snapshot = JsonSerializer.Deserialize<AcademicWorkflowSnapshot>(current.SnapshotJson, AcademicWorkflowSerialization.Options);
+            if (snapshot is not null && snapshot.ProjectId == job.Id && snapshot.WorkspaceId == job.WorkspaceId
+                && AcademicWorkflowReport.HasVerifiedReport(snapshot)
+                && (snapshot.CreatedByUserId.HasValue || snapshot.Approvals?.All(approval => approval is not null) == true)
+                && AcademicWorkflowReport.OwnerUserId(snapshot) == job.CreatedByUserId)
+                return (current.Job, AcademicWritingStyle.Mode(snapshot));
+        }
+        catch (JsonException)
+        {
+            // An older checkpoint may be unreadable even though its materialized report remains exportable.
+        }
+        return (current.Job, null);
     }
 
     [HttpPost("jobs/{jobId:guid}/export")]
@@ -148,6 +186,11 @@ public sealed class AcademicExportController(
         {
             return ApiResults.Error(this, StatusCodes.Status409Conflict, exception.Code, exception.Message);
         }
+
+        if (request.ExpectedSourceContentHash is { } expectedHash &&
+            !string.Equals(expectedHash, report.SourceContentHash, StringComparison.Ordinal))
+            return ApiResults.Error(this, StatusCodes.Status409Conflict, "ACADEMIC_EXPORT_CONTENT_CHANGED",
+                "The saved report has changed. Refresh the preview before exporting.");
 
         // Quality gates run before any rendering work:
         var direction = AcademicRtlPolicy.IsRtlLanguage(report.Language) ? AcademicTextDirection.Rtl : AcademicTextDirection.Ltr;
@@ -249,10 +292,14 @@ public sealed class AcademicExportController(
     private IActionResult? ValidateBibliography(AcademicSavedReport report)
     {
         var violations = new List<string>();
+        var bibliographyIds = report.Sources.Select(source => source.CitationId).ToHashSet(StringComparer.Ordinal);
+        if (report.CitedCitationIds.Any(id => !bibliographyIds.Contains(id)))
+            violations.Add("a citation has no matching saved source");
         var gateEntries = new List<AcademicBibliographyEntry>();
         foreach (var source in report.Sources)
         {
-            var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase);
+            var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase)
+                || source.FullTextAccessed && source.ScholarlyCitation?.ReviewedPdfPage is > 0;
             if (uploaded)
             {
                 if (string.IsNullOrWhiteSpace(source.Title))
@@ -261,8 +308,8 @@ public sealed class AcademicExportController(
             }
             gateEntries.Add(new AcademicBibliographyEntry(
                 AcademicReportDocxRenderer.BibliographyLine(source),
-                Doi: null,
-                Isbn: null,
+                Doi: source.ScholarlyCitation?.Doi,
+                Isbn: source.ScholarlyCitation?.Isbn,
                 Url: source.Url,
                 MarkedSyntheticPlaceholder: AcademicReportDocxRenderer.BibliographyLine(source).Contains("format sample", StringComparison.OrdinalIgnoreCase)));
         }
@@ -276,7 +323,10 @@ public sealed class AcademicExportController(
             $"Some sources cannot be cited verifiably in a submitted document ({string.Join("; ", violations.Take(5))}). Review the sources and regenerate the report if the record itself must change.");
     }
 
-    private static AcademicExportReportSummaryDto ToSummary(AcademicSavedReport report) => new(
+    private static AcademicExportReportSummaryDto ToSummary(AcademicSavedReport report)
+    {
+        var layout = new AcademicReportCitations(report);
+        return new(
         report.JobId,
         report.Title,
         report.Subtitle,
@@ -292,7 +342,10 @@ public sealed class AcademicExportController(
         report.SourceContentHash,
         report.Sources.Select(source => new AcademicExportSourceDto(
             source.CitationId, source.Title, source.Url, source.PublishedYear, source.SourceType,
-            source.ContentAccessed, source.AccessTier, source.FullTextAccessed, source.AccessNote)).ToList());
+            source.ContentAccessed, source.AccessTier, source.FullTextAccessed, source.AccessNote,
+            layout.Markers([source.CitationId]), layout.BibliographyLine(source))).ToList(),
+            Deliverable: report.Deliverable, Assessment: report.Assessment);
+    }
 
     private static string Sanitize(string value)
     {

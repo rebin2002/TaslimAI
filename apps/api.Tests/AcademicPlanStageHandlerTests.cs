@@ -80,14 +80,11 @@ public sealed class AcademicPlanStageHandlerTests
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("instructions embedded", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("exact edition", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("sibling edition", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(3, plan.SearchStrategy.Count);
-        Assert.All(plan.SearchStrategy, search =>
-        {
-            Assert.True(search.Query.Length <= 500);
-            Assert.Contains("Kurdistan", search.Query, StringComparison.OrdinalIgnoreCase);
-        });
-        Assert.Contains("Kurdistan Region of Iraq", plan.SearchStrategy[0].Query, StringComparison.Ordinal);
-        Assert.Contains("Regulated medicines and patients", plan.SearchStrategy[0].Query, StringComparison.Ordinal);
+        var queries = plan.SearchStrategy.Select(spec => spec.Query).Distinct().ToArray();
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan Region of Iraq", "pharmaceutical market access",
+            "medicine regulation" }, queries);
+        Assert.All(queries, query => Assert.Equal(3, plan.SearchStrategy.Count(spec => spec.Query == query)));
+        Assert.DoesNotContain(queries, query => query.Contains("patients") || query.Contains("2012"));
     }
 
     [Fact]
@@ -129,7 +126,7 @@ public sealed class AcademicPlanStageHandlerTests
     }
 
     [Fact]
-    public async Task Long_questions_are_split_without_losing_late_keywords_or_scope_terms()
+    public async Task Long_briefs_use_targeted_terms_and_keep_scope_and_methodology_in_the_plan()
     {
         var longQuestion = string.Join(" ", Enumerable.Range(0, 90).Select(index => $"research-term-{index}")) + " question-tail-marker";
         var request = AcademicWorkflowFixtures.Request("long-query-plan") with
@@ -159,17 +156,11 @@ public sealed class AcademicPlanStageHandlerTests
 
         var outcome = await new AcademicPlanStageHandler().ExecuteAsync(context, CancellationToken.None);
         var plan = Assert.IsType<AcademicResearchPlan>(outcome.Output!.Plan);
-        var queries = plan.SearchStrategy.Select(search => search.Query).ToArray();
-
-        Assert.True(queries.Length > 3);
-        Assert.All(queries, query => Assert.InRange(query.Length, 1, 500));
-        var allQueries = string.Join(" ", queries);
-        Assert.Contains("research-term-0", allQueries, StringComparison.Ordinal);
-        Assert.Contains("question-tail-marker", allQueries, StringComparison.Ordinal);
-        Assert.Contains("market-access-keyword", allQueries, StringComparison.Ordinal);
-        Assert.Contains("Kurdistan Region of Iraq", allQueries, StringComparison.Ordinal);
-        Assert.Contains("Regulated medicines and patients across the Kurdistan Region", allQueries, StringComparison.Ordinal);
-        Assert.Contains("2012-2025", allQueries, StringComparison.Ordinal);
+        var queries = plan.SearchStrategy.Select(search => search.Query).Distinct().ToArray();
+        Assert.Equal(new[] { "reimbursement Kurdistan Region of Iraq", "reimbursement", "market-access-keyword" }, queries);
+        Assert.Equal(longQuestion, plan.ResearchQuestion);
+        Assert.Equal(request.PopulationOrContext, plan.PopulationOrContext);
+        Assert.Equal(request.TimePeriod, plan.TimePeriod);
     }
 
     [Fact]

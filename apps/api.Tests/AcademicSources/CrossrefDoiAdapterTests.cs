@@ -29,6 +29,8 @@ public sealed class CrossrefDoiAdapterTests
         Assert.Equal("10.1016/j.knr.2021.02.003", source.Doi);
         Assert.Equal("Pharmaceutical market access in the Kurdistan Region of Iraq", source.Title);
         Assert.Equal(["Dara Rahman", "Shilan Karim"], source.Authors);
+        Assert.Equal([new AcademicByline("Dara Rahman", "Rahman", "Dara"),
+            new AcademicByline("Shilan Karim", "Karim", "Shilan")], source.AuthorByline!.ToArray());
         Assert.Equal("Kurdish Health Policy Review", source.ContainerTitle);
         Assert.Equal("Example Academic Press", source.Publisher);
         Assert.Equal(2021, source.PublicationYear);
@@ -49,6 +51,23 @@ public sealed class CrossrefDoiAdapterTests
         var url = handler.LastRequest.RequestUri!;
         Assert.Equal("api.crossref.org", url.Host);
         Assert.Equal("/works/10.1016/j.knr.2021.02.003", url.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task A_different_registration_cannot_replace_publication_metadata_and_an_entire_ordered_publisher_byline_is_retained()
+    {
+        var (different, _) = Create((_, _) => AcademicFixture.Json(CrossrefFixtures.RegisteredArticle));
+        var mismatch = await different.ValidateAsync("10.5555/different-work");
+        Assert.False(mismatch.IsRegistered);
+        Assert.Null(mismatch.Source);
+
+        var authors = Enumerable.Range(1, 58).Select(i => new { given = $"Given{i}", family = $"de Family{i}" });
+        var payload = System.Text.Json.JsonSerializer.Serialize(new { message = new { DOI = "10.5555/ordered", author = authors } });
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(payload));
+        var source = (await adapter.ValidateAsync("10.5555/ordered")).Source!;
+        Assert.Equal(58, source.Authors.Count);
+        Assert.Equal(new AcademicByline("Given58 de Family58", "de Family58", "Given58"), source.AuthorByline![57]);
+        Assert.Equal(source.AuthorByline.Select(author => author.Display), source.Authors);
     }
 
     [Fact]
@@ -104,7 +123,23 @@ public sealed class CrossrefDoiAdapterTests
         Assert.Equal("9783030500009", source.Isbn13);
         Assert.Equal(AcademicSourceTypes.Book, source.SourceType);
         Assert.Equal("Institute of Health Economics", Assert.Single(source.Authors));
+        Assert.Equal(new AcademicByline("Institute of Health Economics"), Assert.Single(source.AuthorByline!));
         Assert.Equal(AcademicAccessLevel.Metadata, source.AccessLevel);
+    }
+
+    [Theory]
+    [InlineData(null, "54", "54")]
+    [InlineData("54-54", null, "54")]
+    [InlineData("e54 – e54", null, "e54")]
+    [InlineData("vp", "e125", "e125")]
+    [InlineData("37–50", "e125", "37–50")]
+    public async Task Records_use_a_single_article_locator_or_the_actual_page_span(string? page, string? article, string expected)
+    {
+        const string doi = "10.3390/jmahp13040054";
+        var fields = new Dictionary<string, object?> { ["DOI"] = doi, ["page"] = page, ["article-number"] = article };
+        var payload = System.Text.Json.JsonSerializer.Serialize(new { message = fields });
+        var (adapter, _) = Create((_, _) => AcademicFixture.Json(payload));
+        Assert.Equal(expected, (await adapter.ValidateAsync(doi)).Source!.PageRange);
     }
 
     [Fact]

@@ -44,6 +44,18 @@ describe("Academic workflow panel request projection", () => {
     expect(input.language).toBe("ku");
   });
 
+  it("passes the deliverable and student-supplied design into the saved brief", () => {
+    const brief: AcademicBrief = { ...createDefaultBrief(), deliverable: "ResearchProposal",
+      plannedMethods: "  Interview regulatory affairs specialists.  ", researchRationale: "  Examine a gap in decision-making.  " };
+    expect(toCreateInput(brief, [], "en", "proposal")).toMatchObject({
+      deliverable: "ResearchProposal", plannedMethods: "Interview regulatory affairs specialists.",
+      researchRationale: "Examine a gap in decision-making.", targetChapterHeadings: [],
+    });
+    expect(toCreateInput({ ...brief, deliverable: "EvidenceReview" }, [], "en", "review")).toMatchObject({
+      deliverable: "EvidenceReview", plannedMethods: null, researchRationale: null,
+    });
+  });
+
   it("preserves all keywords in the create mapping instead of clipping the payload", () => {
     const keywords = Array.from({ length: 13 }, (_, index) => `keyword-${index + 1}`);
     const brief: AcademicBrief = {

@@ -429,6 +429,46 @@ public sealed class ChatTests : IClassFixture<TaslimApiFactory>, IClassFixture<C
         Assert.All(messages.Where(message => message.Role == "Assistant"), message => Assert.Equal("Completed", message.Status));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Regeneration_replay_preserves_its_target_and_historic_turn_compatibility(bool legacy)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Regeneration target owner");
+        var conversation = await CreateConversation(client, auth.PersonalWorkspace.Id);
+        using var first = await SendMessage(client, conversation.Id, "Compare these options.");
+        var original = (await first.Content.ReadFromJsonAsync<SendMessageResponse>())!.AssistantMessage.Id;
+        var path = $"/api/conversations/{conversation.Id}/messages";
+        async Task<string> RegenerateAsync(Guid target, string requestId)
+        {
+            using var response = await SendWithCsrf(client, HttpMethod.Post, $"{path}/{target}/regenerate", new { requestId });
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStringAsync();
+        }
+
+        Assert.Contains("event: message.completed", await RegenerateAsync(original, Guid.NewGuid().ToString("N")));
+        var secondRequestId = Guid.NewGuid().ToString("N");
+        Assert.Contains("event: message.completed", await RegenerateAsync(original, secondRequestId));
+        var messages = (await client.GetFromJsonAsync<List<ChatMessageDto>>(path))!;
+        var previous = messages.Single(message => message.Sequence == 3).Id;
+        var winner = messages.Single(message => message.Sequence == 4).Id;
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var stored = db.ChatMessages.Where(message => message.Id == winner);
+        Assert.Equal(original, await stored.Select(message => message.RegenerationTargetMessageId).SingleAsync());
+        if (legacy)
+            await stored.ExecuteUpdateAsync(set => set.SetProperty(message => message.RegenerationTargetMessageId, (Guid?)null));
+
+        using var later = await SendMessage(client, conversation.Id, "Next question.");
+        var laterTarget = (await later.Content.ReadFromJsonAsync<SendMessageResponse>())!.AssistantMessage.Id;
+        Assert.Contains("event: message.completed", await RegenerateAsync(original, secondRequestId));
+        Assert.Contains("event: message.completed", await RegenerateAsync(winner, secondRequestId));
+        Assert.Contains(legacy ? "event: message.completed" : "REQUEST_ID_REUSED", await RegenerateAsync(previous, secondRequestId));
+        Assert.Contains("REQUEST_ID_REUSED", await RegenerateAsync(laterTarget, secondRequestId));
+        Assert.Equal(6, await db.ChatMessages.CountAsync(message => message.ConversationId == conversation.Id));
+    }
+
     [Fact]
     public async Task Multiple_turns_keep_user_then_assistant_order_after_database_reload()
     {
