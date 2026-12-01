@@ -169,10 +169,16 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
 public interface IGenerationJobService
 {
     Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null);
+    Task<GenerationJob?> FindExistingSocialReplayAsync(Guid userId, CreateGenerationJobRequest request, string? idempotencyKey, CancellationToken cancellationToken = default) =>
+        Task.FromResult<GenerationJob?>(null);
+    Task<GenerationJob?> FindExistingSocialRetryReplayAsync(Guid userId, Guid jobId, string? idempotencyKey, CancellationToken cancellationToken = default) =>
+        Task.FromResult<GenerationJob?>(null);
     Task<GenerationJob> CreatePendingMovieProductionAsync(Guid userId, CreateGenerationJobRequest request, string idempotencyKey, CancellationToken cancellationToken = default, string? requestId = null);
     Task<GenerationJob?> PublishPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<bool> AbortPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null);
+    Task<GenerationJob?> RetrySocialAsync(Guid userId, Guid jobId, decimal? estimatedProviderCostUsd, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) =>
+        throw new NotSupportedException("Social retry admission requires a current cost preflight.");
     Task<GenerationJob?> GetAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     /// <summary>
     /// <see cref="GetAsync"/> plus the live downloadability of exactly the renditions this job's
@@ -367,6 +373,83 @@ public sealed class GenerationJobService(
     IOptions<MusicGenerationOptions> musicOptions,
     MovieCollaborationAccess? movieCollaboration = null) : IGenerationJobService
 {
+    public async Task<GenerationJob?> FindExistingSocialReplayAsync(
+        Guid userId,
+        CreateGenerationJobRequest request,
+        string? idempotencyKey,
+        CancellationToken cancellationToken = default)
+    {
+        if (!string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+            return null;
+        if (!await access.IsMemberAsync(userId, request.WorkspaceId, cancellationToken))
+            throw new GenerationJobForbiddenException();
+        if (GenerationStudioAvailability.ForJobType(request.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
+        if (request.ProjectId.HasValue && !await db.Projects.AnyAsync(project => project.Id == request.ProjectId && project.WorkspaceId == request.WorkspaceId, cancellationToken))
+            throw new GenerationJobValidationException("PROJECT_NOT_IN_WORKSPACE", "The selected project is not in this workspace.");
+
+        var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
+        if (normalizedKey is null) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(request.InputJson);
+        }
+        catch (JsonException)
+        {
+            throw new GenerationJobValidationException("INVALID_INPUT_JSON", "The job input is not valid JSON.");
+        }
+
+        var existingJob = await db.GenerationJobs.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
+        if (existingJob is null) return null;
+
+        var normalizedTitle = string.IsNullOrWhiteSpace(request.Title) ? null : request.Title.Trim();
+        var requestFingerprint = ComputeRequestFingerprint(
+            request.WorkspaceId,
+            request.ProjectId,
+            GenerationJobTypes.SocialGenerate,
+            normalizedTitle,
+            request.InputJson,
+            request.EstimatedProviderCostUsd,
+            retryOfJobId: null);
+        return IsRequestReplay(
+            existingJob,
+            requestFingerprint,
+            request,
+            GenerationJobTypes.SocialGenerate,
+            normalizedTitle,
+            retryOfJobId: null)
+            ? existingJob
+            : null;
+    }
+
+    public async Task<GenerationJob?> FindExistingSocialRetryReplayAsync(
+        Guid userId,
+        Guid jobId,
+        string? idempotencyKey,
+        CancellationToken cancellationToken = default)
+    {
+        var source = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
+        if (source is null
+            || !await access.IsMemberAsync(userId, source.WorkspaceId, cancellationToken)
+            || IsPrivateExecutionRecord(source, userId)) return null;
+        if (!string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)) return null;
+        if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
+            throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
+        if (GenerationStudioAvailability.ForJobType(source.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
+        var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
+        if (normalizedKey is null)
+            throw new GenerationJobValidationException("RETRY_IDEMPOTENCY_REQUIRED", "A retry idempotency key is required.");
+
+        var existingJob = await db.GenerationJobs.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
+        if (existingJob is null) return null;
+        if (!IsSocialRetryReplay(existingJob, source))
+            throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
+        return existingJob;
+    }
+
     public async Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null)
     {
         if (!GenerationJobTypes.Supported.Contains(request.JobType.Trim()))
@@ -422,7 +505,7 @@ public sealed class GenerationJobService(
         var requestFingerprint = ComputeRequestFingerprint(request.WorkspaceId, request.ProjectId, normalizedJobType, normalizedTitle, request.InputJson, request.EstimatedProviderCostUsd, retryOfJobId);
         if (existingJob is not null)
         {
-            if (!string.Equals(existingJob.RequestFingerprint, requestFingerprint, StringComparison.Ordinal))
+            if (!IsRequestReplay(existingJob, requestFingerprint, request, normalizedJobType, normalizedTitle, retryOfJobId))
                 throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
             return existingJob;
         }
@@ -503,16 +586,30 @@ public sealed class GenerationJobService(
                 db.Entry(candidateTake).State = EntityState.Detached;
             var existing = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
             if (existing is null) throw;
-            if (!string.Equals(existing.RequestFingerprint, requestFingerprint, StringComparison.Ordinal))
+            if (!IsRequestReplay(existing, requestFingerprint, request, normalizedJobType, normalizedTitle, retryOfJobId))
                 throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
             return existing;
         }
     }
 
-    public async Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null)
+    public Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) =>
+        RetryCoreAsync(userId, jobId, cancellationToken, idempotencyKey, requestId, currentSocialEstimateUsd: null, socialPreflightCompleted: false);
+
+    public Task<GenerationJob?> RetrySocialAsync(Guid userId, Guid jobId, decimal? estimatedProviderCostUsd, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) =>
+        RetryCoreAsync(userId, jobId, cancellationToken, idempotencyKey, requestId, estimatedProviderCostUsd, socialPreflightCompleted: true);
+
+    private async Task<GenerationJob?> RetryCoreAsync(
+        Guid userId,
+        Guid jobId,
+        CancellationToken cancellationToken,
+        string? idempotencyKey,
+        string? requestId,
+        decimal? currentSocialEstimateUsd,
+        bool socialPreflightCompleted)
     {
         var source = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == jobId, cancellationToken);
         if (source is null || !await access.IsMemberAsync(userId, source.WorkspaceId, cancellationToken) || IsPrivateExecutionRecord(source, userId)) return null;
+        var isSocialRetry = string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         var retryProjectId = source.ProjectId;
         if (MovieJobAccess.IsMovie(source.JobType))
         {
@@ -544,6 +641,13 @@ public sealed class GenerationJobService(
         // still cannot resume provider spend while the studio is disabled.
         if (string.Equals(source.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase) && !documentOptions.Value.Enabled)
             throw new GenerationJobValidationException(DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
+        if (isSocialRetry && !socialPreflightCompleted)
+            throw new GenerationJobValidationException("SOCIAL_RETRY_PREFLIGHT_REQUIRED", "Social retry work requires current cost preflight.");
+        if (!isSocialRetry && socialPreflightCompleted)
+            throw new GenerationJobValidationException("RETRY_SOURCE_TYPE_MISMATCH", "This retry is not a Social generation job.");
+        if (isSocialRetry && socialPreflightCompleted
+            && await FindExistingSocialRetryReplayAsync(userId, jobId, idempotencyKey, cancellationToken) is { } socialReplay)
+            return socialReplay;
 
         var retryInputJson = source.InputJson;
         MovieDialogueTake? pendingDialogueTake = null;
@@ -621,8 +725,8 @@ public sealed class GenerationJobService(
                 JobType = source.JobType,
                 Title = source.Title,
                 InputJson = retryInputJson,
-                EstimatedProviderCostUsd = source.EstimatedProviderCostUsd,
-                InternalCostEstimate = ParseCostEstimate(source.CostEstimateJson),
+                EstimatedProviderCostUsd = isSocialRetry ? currentSocialEstimateUsd : source.EstimatedProviderCostUsd,
+                InternalCostEstimate = isSocialRetry ? null : ParseCostEstimate(source.CostEstimateJson),
                 InternalMovieClipPublicationTarget = pendingClipPublication,
             }, cancellationToken, idempotencyKey, requestId, jobId);
         }
@@ -717,6 +821,53 @@ public sealed class GenerationJobService(
             estimatedProviderCostUsd,
             retryOfJobId,
         }))));
+
+    private static bool IsRequestReplay(
+        GenerationJob existingJob,
+        string requestedFingerprint,
+        CreateGenerationJobRequest request,
+        string normalizedJobType,
+        string? normalizedTitle,
+        Guid? retryOfJobId)
+    {
+        if (string.Equals(existingJob.RequestFingerprint, requestedFingerprint, StringComparison.Ordinal)) return true;
+        if (!string.Equals(normalizedJobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+            || retryOfJobId.HasValue
+            || existingJob.RetryOfJobId.HasValue
+            || existingJob.WorkspaceId != request.WorkspaceId
+            || existingJob.ProjectId != request.ProjectId
+            || !string.Equals(existingJob.JobType, normalizedJobType, StringComparison.OrdinalIgnoreCase)
+            || !SocialGenerationContractMapper.TryDeserializeRequestInput(existingJob.InputJson, out var storedInput)
+            || storedInput is null
+            || !SocialGenerationContractMapper.TryDeserializeRequestInput(request.InputJson, out var requestedInput)
+            || requestedInput is null)
+        {
+            return false;
+        }
+
+        // Historical generic Social rows may have stored request-shaped JSON, may
+        // have no request fingerprint, or may have fingerprinted a different server
+        // estimate. Compare normalized provider intent rather than letting that
+        // metadata force a second reservation; malformed or changed input still fails closed.
+        var sameInput = string.Equals(
+            SocialGenerationContractMapper.SerializeInput(storedInput),
+            SocialGenerationContractMapper.SerializeInput(requestedInput),
+            StringComparison.Ordinal);
+        if (!sameInput) return false;
+
+        var derivedTitle = SocialGenerationContractMapper.BuildJobTitle(requestedInput.Prompt);
+        return string.Equals(existingJob.Title, normalizedTitle, StringComparison.Ordinal)
+            || (existingJob.Title is null && string.Equals(normalizedTitle, derivedTitle, StringComparison.Ordinal))
+            || (normalizedTitle is null && string.Equals(existingJob.Title, derivedTitle, StringComparison.Ordinal));
+    }
+
+    private static bool IsSocialRetryReplay(GenerationJob existingJob, GenerationJob sourceJob) =>
+        existingJob.RetryOfJobId == sourceJob.Id
+        && existingJob.WorkspaceId == sourceJob.WorkspaceId
+        && existingJob.ProjectId == sourceJob.ProjectId
+        && string.Equals(existingJob.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(existingJob.Title, string.IsNullOrWhiteSpace(sourceJob.Title) ? null : sourceJob.Title.Trim(), StringComparison.Ordinal)
+        && string.Equals(existingJob.InputJson, sourceJob.InputJson, StringComparison.Ordinal);
 
     private static GenerationCostEstimate? ParseCostEstimate(string? json)
     {
@@ -1843,13 +1994,43 @@ public sealed class GenerationJobWorker(
         AiUsageMetadata? providerUsage = null;
         GenerationProviderAttempt? providerAttempt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
-        Task CancelExecutionAsync(CancellationToken token, OperationCanceledException? error = null)
+        async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
+            if (providerAttempt is null) return;
+
+            var actualCostUsd = providerUsage?.ActualCost;
+            var actualCostKnown = actualCostUsd.HasValue;
+            if (!actualCostKnown)
+            {
+                var receipt = await db.GenerationProviderAttempts.AsNoTracking()
+                    .Where(item => item.Id == providerAttempt.Id)
+                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown })
+                    .SingleAsync(cancellationToken);
+                if (receipt.ActualProviderCostKnown && receipt.ActualProviderCostUsd.HasValue)
+                {
+                    actualCostUsd = receipt.ActualProviderCostUsd;
+                    actualCostKnown = true;
+                }
+            }
+
+            await budget.CompleteAttemptAsync(providerAttempt, actualCostUsd, actualCostKnown,
+                GenerationProviderAttemptStatus.Succeeded, cancellationToken: cancellationToken);
+        }
+        async Task CancelExecutionAsync(CancellationToken token, OperationCanceledException? error = null)
+        {
+            if (!presentation && providerAttempt is not null)
+            {
+                if (publicationCommitted)
+                    await CompletePublishedAttemptAsync(CancellationToken.None);
+                else
+                    await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
+                        GenerationJobErrorCodes.Cancelled, CancellationToken.None);
+            }
             var attempt = presentation ? providerAttempt : null;
             var reportedUsd = presentation
                 ? (error as PresentationCancellationException)?.ReportedCostUsd ?? PresentationCancellationException.ReportedUsd(providerUsage)
                 : null;
-            return CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken, presentation ? CancellationToken.None : token, budget, attempt, reportedUsd);
+            await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken, presentation ? CancellationToken.None : token, budget, attempt, reportedUsd);
         }
 
         var executionStarted = Stopwatch.GetTimestamp();
@@ -1866,7 +2047,7 @@ public sealed class GenerationJobWorker(
                     || !string.Equals(claimedJob.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase)
                     || !await GenerationJobPublicationContract.HasDurableApprovedMovieLinksAsync(db, claimedJob, stoppingToken)))
             {
-                await FailAsync(
+                if (await FailAsync(
                     db,
                     usage,
                     claimedJob,
@@ -1874,8 +2055,8 @@ public sealed class GenerationJobWorker(
                     "The approved movie production links are not durably complete.",
                     null,
                     claimedJob.ConcurrencyToken,
-                    stoppingToken);
-                await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(claimedJob.Id, stoppingToken), claimedJob.Id, stoppingToken);
+                    stoppingToken, budget))
+                    await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(claimedJob.Id, stoppingToken), claimedJob.Id, stoppingToken);
                 return;
             }
 
@@ -1891,8 +2072,8 @@ public sealed class GenerationJobWorker(
             var handler = handlers.FirstOrDefault(item => item.CanHandle(claimedJob.JobType));
             if (handler is null)
             {
-                await FailAsync(db, usage, claimedJob, GenerationJobErrorCodes.TypeNotSupported, "This job type is not available.", null, claimedJob.ConcurrencyToken, stoppingToken);
-                await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(claimedJob.Id, stoppingToken), claimedJob.Id, stoppingToken);
+                if (await FailAsync(db, usage, claimedJob, GenerationJobErrorCodes.TypeNotSupported, "This job type is not available.", null, claimedJob.ConcurrencyToken, stoppingToken, budget))
+                    await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(claimedJob.Id, stoppingToken), claimedJob.Id, stoppingToken);
                 return;
             }
             if (string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase))
@@ -2061,7 +2242,13 @@ public sealed class GenerationJobWorker(
                 }
             }
             if (providerAttempt is not null)
-                await budget.CompleteAttemptAsync(providerAttempt, result.Usage?.ActualCost, result.Usage?.ActualCost.HasValue == true, GenerationProviderAttemptStatus.Succeeded, cancellationToken: stoppingToken);
+            {
+                if (presentation)
+                    await budget.CompleteAttemptAsync(providerAttempt, result.Usage?.ActualCost, result.Usage?.ActualCost.HasValue == true,
+                        GenerationProviderAttemptStatus.Succeeded, cancellationToken: stoppingToken);
+                else
+                    await CompletePublishedAttemptAsync(stoppingToken);
+            }
             logger.LogInformation(
                 "Generation job execution completed. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; ProviderKey={ProviderKey}; ProviderModel={ProviderModel}; ElapsedMs={ElapsedMs}; UsageFinalized={UsageFinalized}",
                 claimedJob.Id, claimedJob.JobType, claimedJob.RequestId, result.Usage?.ProviderKey, result.Usage?.ModelKey,
@@ -2116,9 +2303,6 @@ public sealed class GenerationJobWorker(
             }
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkCancelledAsync(claimedJob.Id, CancellationToken.None);
-            if (!presentation && providerAttempt is not null)
-                await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
-                    GenerationJobErrorCodes.Cancelled, CancellationToken.None);
 
             // The monitor also cancels a worker that lost its claim. Presentation spend,
             // the job update and the zero-charge ledger settle only for the winning owner.
@@ -2168,8 +2352,6 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                     SafeMetadataJson = qualityMetadata,
                 };
             }
-            if (providerAttempt is not null)
-                await budget.CompleteAttemptAsync(providerAttempt, failureUsage?.ActualCost, failureUsage?.ActualCost.HasValue == true, GenerationProviderAttemptStatus.Failed, failureCode, CancellationToken.None);
             if (string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase))
             {
                 var stage = (exception as DocumentGenerationStageException)?.Stage ?? DocumentGenerationStages.Execution;
@@ -2263,7 +2445,8 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                     claimedJob.Id, claimedJob.WorkspaceId, claimedJob.JobType, claimedJob.RequestId, failureCode, failureClassification.Category, failureClassification.Retryable, exception.GetType().Name,
                     (long)Stopwatch.GetElapsedTime(executionStarted).TotalMilliseconds, true);
             }
-            await FailAsync(db, usage, claimedJob, failureCode, FailureMessage(failureCode), failureUsage, claimedJob.ConcurrencyToken, stoppingToken);
+            if (!await FailAsync(db, usage, claimedJob, failureCode, FailureMessage(failureCode), failureUsage, claimedJob.ConcurrencyToken, stoppingToken, budget, providerAttempt))
+                return;
             logger.LogInformation(
                 "Generation job failure finalized. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; FailureCode={FailureCode}; UsageFinalized={UsageFinalized}",
                 claimedJob.Id, claimedJob.JobType, claimedJob.RequestId, failureCode, true);
@@ -2497,7 +2680,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         }
     }
 
-    private static async Task CancelRunningAsync(TaslimDbContext db, IGenerationJobUsageService usage,
+    private static async Task<bool> CancelRunningAsync(TaslimDbContext db, IGenerationJobUsageService usage,
         GenerationJob job, Guid concurrencyToken, CancellationToken cancellationToken, IGenerationBudgetService budget,
         GenerationProviderAttempt? attempt, decimal? reportedCostUsd)
     {
@@ -2516,7 +2699,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         if (cancelled == 0)
         {
             await finalization.RollbackAsync(cancellationToken);
-            return;
+            return false;
         }
         if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(job.JobType))
         {
@@ -2534,13 +2717,18 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             await budget.CompleteAttemptAsync(attempt, reportedCostUsd, reportedCostUsd.HasValue,
                 GenerationProviderAttemptStatus.Cancelled, GenerationJobErrorCodes.Cancelled, cancellationToken);
         await finalization.CommitAsync(cancellationToken);
+        return true;
     }
 
-    private static async Task FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job, string code, string message, AiUsageMetadata? providerUsage, Guid concurrencyToken, CancellationToken cancellationToken)
+    internal static async Task<bool> FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job,
+        string code, string message, AiUsageMetadata? providerUsage, Guid concurrencyToken, CancellationToken cancellationToken,
+        IGenerationBudgetService budget, GenerationProviderAttempt? providerAttempt = null)
     {
         var now = DateTime.UtcNow;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
-        var failed = await db.GenerationJobs.Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)
+        // A durable cancellation outranks a later provider failure. Let the database elect the
+        // outcome before classifying the attempt or settling its ledger entry.
+        var failed = await db.GenerationJobs.Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, GenerationJobStatus.Failed)
                 .SetProperty(item => item.ErrorCode, code)
@@ -2550,14 +2738,37 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         if (failed == 0)
         {
             await finalization.RollbackAsync(cancellationToken);
-            return;
+            // Cancellation may have won immediately before the failure write. The existing
+            // finalizer checks the claim token and (for Presentation) the live lease again.
+            var cancellationRecorded = await db.GenerationJobs.AsNoTracking().AnyAsync(item =>
+                item.Id == job.Id && item.CancellationRequested &&
+                item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken, cancellationToken);
+            var cancellationCostUsd = job.JobType == GenerationJobTypes.PresentationGenerate
+                ? PresentationCancellationException.ReportedUsd(providerUsage)
+                : providerUsage?.ActualCost;
+            if (cancellationRecorded && await CancelRunningAsync(db, usage, job, concurrencyToken, cancellationToken,
+                    budget, providerAttempt, cancellationCostUsd))
+                return false;
+            if (providerAttempt is not null)
+            {
+                // Keep the existing failure receipt if a different terminal write or an expired
+                // lease prevented this attempt from settling. Never replace a settled attempt.
+                await db.Entry(providerAttempt).ReloadAsync(cancellationToken);
+                await budget.CompleteAttemptAsync(providerAttempt, providerUsage?.ActualCost, providerUsage?.ActualCost.HasValue == true,
+                    GenerationProviderAttemptStatus.Failed, code, cancellationToken);
+            }
+            return false;
         }
+        if (providerAttempt is not null)
+            await budget.CompleteAttemptAsync(providerAttempt, providerUsage?.ActualCost, providerUsage?.ActualCost.HasValue == true,
+                GenerationProviderAttemptStatus.Failed, code, cancellationToken);
         if (GenerationJobTypes.MovieSoundTypes.Contains(job.JobType))
             await db.MovieSoundTracks.Where(track => track.GenerationJobId == job.Id)
                 .ExecuteUpdateAsync(setters => setters.SetProperty(track => track.Status, MovieSoundStatuses.Failed).SetProperty(track => track.UpdatedAt, now), cancellationToken);
         var transaction = await usage.BeginAsync(job, cancellationToken: cancellationToken);
         await usage.FailAsync(transaction, code, providerUsage, cancellationToken);
         await finalization.CommitAsync(cancellationToken);
+        return true;
     }
 
     private static string CancellationCode(GenerationJob job) =>

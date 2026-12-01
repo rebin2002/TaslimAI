@@ -1,0 +1,357 @@
+// @vitest-environment jsdom
+/**
+ * Synthetic auth lifecycle regression coverage. The two React roots represent
+ * two tabs sharing a mocked server cookie/session. No network or provider call
+ * is made; the private marker and read controllers exist only in this fixture.
+ */
+import { act, useEffect, useState } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthResponse, LoginInput } from "@/lib/api";
+
+const harness = vi.hoisted(() => {
+  class TestApiError extends Error {
+    constructor(public status: number, public code?: string) { super("synthetic auth failure"); }
+  }
+  return {
+    TestApiError,
+    serverUserId: "account-a" as string | null,
+    me: vi.fn(),
+    login: vi.fn(),
+    logout: vi.fn(),
+    register: vi.fn(),
+    updateProfile: vi.fn(),
+    completeOnboarding: vi.fn(),
+  };
+});
+const localeHarness = vi.hoisted(() => ({
+  getLocaleSource: () => "default" as const,
+  languagePackId: "en",
+  setLanguagePack: vi.fn(),
+}));
+const routerHarness = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), pathname: "/projects" }));
+
+vi.mock("@/lib/api", () => ({
+  ApiError: harness.TestApiError,
+  api: {
+    me: () => harness.me(),
+    login: (input: unknown) => harness.login(input),
+    register: (input: unknown) => harness.register(input),
+    logout: () => harness.logout(),
+    updateProfile: (input: unknown) => harness.updateProfile(input),
+    completeOnboarding: (input: unknown) => harness.completeOnboarding(input),
+  },
+}));
+vi.mock("@/components/LocaleProvider", () => ({ useLocale: () => localeHarness }));
+vi.mock("next/navigation", () => ({ useRouter: () => routerHarness, usePathname: () => routerHarness.pathname }));
+
+import { AuthProvider, useAuth } from "./AuthProvider";
+
+type SessionListener = (event: MessageEvent) => void;
+const channelPeers = new Map<string, Set<SyntheticBroadcastChannel>>();
+class SyntheticBroadcastChannel {
+  private listeners = new Set<SessionListener>();
+  constructor(private readonly name: string) {
+    const peers = channelPeers.get(name) ?? new Set<SyntheticBroadcastChannel>();
+    peers.add(this);
+    channelPeers.set(name, peers);
+  }
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+    if (type === "message" && typeof listener === "function") this.listeners.add(listener as SessionListener);
+  }
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+    if (type === "message" && typeof listener === "function") this.listeners.delete(listener as SessionListener);
+  }
+  postMessage(data: unknown) {
+    for (const peer of channelPeers.get(this.name) ?? []) {
+      if (peer !== this) queueMicrotask(() => peer.dispatch(data));
+    }
+  }
+  close() {
+    channelPeers.get(this.name)?.delete(this);
+  }
+  private dispatch(data: unknown) {
+    const event = new MessageEvent("message", { data });
+    for (const listener of this.listeners) listener(event);
+  }
+}
+
+function authResponse(userId: string): AuthResponse {
+  return {
+    user: {
+      id: userId,
+      email: `${userId}@example.test`,
+      displayName: "Synthetic Account",
+      preferredLanguage: "en",
+      personalWorkspaceId: `workspace-${userId}`,
+      createdAt: "2026-11-01T00:00:00Z",
+      defaultGenerationLanguage: "en",
+      timeZone: "UTC",
+      outputPreference: "balanced",
+      includeSourceLinks: true,
+      onboardingCompletedAt: "2026-11-01T00:00:00Z",
+      onboardingIntent: "chat",
+      isAdmin: false,
+    },
+    personalWorkspace: { id: `workspace-${userId}`, name: "Personal", slug: "personal", type: "Personal", role: "Owner" },
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+const probes = new Map<string, { signIn: (input: LoginInput) => Promise<void>; signOut: () => Promise<void>; refresh: () => Promise<void> }>();
+const readControllers: Array<{ userId: string | null; controller: AbortController }> = [];
+function PrivateProbe({ tab }: Readonly<{ tab: string }>) {
+  const { user, signIn, signOut, refresh } = useAuth();
+  const [privateMarker] = useState(() => user ? `PRIVATE_${user.id}` : "SIGNED_OUT");
+  useEffect(() => {
+    const controller = new AbortController();
+    readControllers.push({ userId: user?.id ?? null, controller });
+    return () => controller.abort();
+  }, [user?.id]);
+  probes.set(tab, { signIn, signOut, refresh });
+  return <div data-testid={tab}>{user ? privateMarker : "SIGNED_OUT"}</div>;
+}
+
+const roots: Root[] = [];
+const containers = new Map<string, HTMLDivElement>();
+async function flushMicrotasks() {
+  for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
+}
+async function mountTab(tab: string) {
+  const container = document.createElement("div");
+  document.body.append(container);
+  containers.set(tab, container);
+  const root = createRoot(container);
+  roots.push(root);
+  await act(async () => {
+    root.render(<AuthProvider><PrivateProbe tab={tab} /></AuthProvider>);
+    await flushMicrotasks();
+  });
+  return root;
+}
+function tabText(tab: string) {
+  return containers.get(tab)?.textContent ?? "";
+}
+
+function privateContentBoundary(tab: string) {
+  return containers.get(tab)?.querySelector<HTMLElement>("[data-auth-private-content]") ?? null;
+}
+
+beforeEach(() => {
+  harness.serverUserId = "account-a";
+  harness.me.mockReset().mockImplementation(async () => {
+    if (!harness.serverUserId) throw new harness.TestApiError(401, "UNAUTHORIZED");
+    return authResponse(harness.serverUserId);
+  });
+  harness.login.mockReset().mockImplementation(async () => {
+    harness.serverUserId = "account-b";
+    return authResponse("account-b");
+  });
+  harness.logout.mockReset().mockImplementation(async () => {
+    harness.serverUserId = null;
+    return { success: true };
+  });
+  harness.register.mockReset();
+  harness.updateProfile.mockReset();
+  harness.completeOnboarding.mockReset();
+  localeHarness.setLanguagePack.mockReset();
+  routerHarness.push.mockReset();
+  routerHarness.replace.mockReset();
+  routerHarness.pathname = "/projects";
+  roots.length = 0;
+  containers.clear();
+  probes.clear();
+  readControllers.length = 0;
+  channelPeers.clear();
+  vi.stubGlobal("BroadcastChannel", SyntheticBroadcastChannel);
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+});
+
+afterEach(() => {
+  act(() => roots.forEach((root) => root.unmount()));
+  for (const container of containers.values()) container.remove();
+  channelPeers.clear();
+  vi.unstubAllGlobals();
+});
+
+describe("AuthProvider session propagation", () => {
+  it("keeps private children neutral across client navigation until the session is revalidated", async () => {
+    const validSessionProbe = deferred<AuthResponse>();
+    const root = await mountTab("tab-a");
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    harness.me.mockReset().mockReturnValue(validSessionProbe.promise);
+    routerHarness.pathname = "/chat/previous-conversation";
+
+    await act(async () => {
+      root.render(<AuthProvider><PrivateProbe tab="tab-a" /></AuthProvider>);
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
+    expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      validSessionProbe.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+  });
+
+  it("keeps the initial private tree hidden until its first session probe resolves", async () => {
+    const initialSession = deferred<AuthResponse>();
+    harness.me.mockReset().mockReturnValue(initialSession.promise);
+    await mountTab("tab-initial");
+
+    expect(privateContentBoundary("tab-initial")?.hidden).toBe(true);
+    expect(tabText("tab-initial")).toBe("SIGNED_OUT");
+
+    await act(async () => {
+      initialSession.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+
+    expect(privateContentBoundary("tab-initial")?.hidden).toBe(false);
+    expect(tabText("tab-initial")).toBe("PRIVATE_account-a");
+  });
+
+  it("hides private component state while focus revalidation is pending, then restores a still-valid session", async () => {
+    const validSessionProbe = deferred<AuthResponse>();
+    await mountTab("tab-a");
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    harness.me.mockReset().mockReturnValue(validSessionProbe.promise);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      validSessionProbe.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+  });
+
+  it("clears both open private views when one tab observes a revoked server session", async () => {
+    await mountTab("tab-a");
+    await mountTab("tab-b");
+    harness.serverUserId = null;
+    harness.me.mockReset().mockImplementation(async () => { throw new harness.TestApiError(401, "UNAUTHORIZED"); });
+
+    await act(async () => {
+      await probes.get("tab-a")!.refresh();
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(tabText("tab-b")).toBe("SIGNED_OUT");
+    expect(readControllers.filter((read) => read.userId === "account-a").every((read) => read.controller.signal.aborted)).toBe(true);
+  });
+
+  it("removes Account A's retained component state in both tabs on logout, then mounts only Account B state", async () => {
+    await mountTab("tab-a");
+    await mountTab("tab-b");
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    expect(tabText("tab-b")).toBe("PRIVATE_account-a");
+
+    await act(async () => {
+      await probes.get("tab-a")!.signOut();
+      await flushMicrotasks();
+    });
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(tabText("tab-b")).toBe("SIGNED_OUT");
+    expect(readControllers.filter((read) => read.userId === "account-a").every((read) => read.controller.signal.aborted)).toBe(true);
+
+    await act(async () => {
+      await probes.get("tab-a")!.signIn({ email: "account-b@example.test", password: "synthetic-only" });
+      await flushMicrotasks();
+    });
+    expect(tabText("tab-a")).toBe("PRIVATE_account-b");
+    expect(tabText("tab-b")).toBe("PRIVATE_account-b");
+    expect(tabText("tab-b")).not.toContain("account-a");
+  });
+
+  it("fences an older session response that settles after a cross-tab identity signal", async () => {
+    const staleAccountARead = deferred<AuthResponse>();
+    harness.me.mockReset()
+      .mockReturnValueOnce(staleAccountARead.promise)
+      .mockResolvedValueOnce(authResponse("account-b"));
+    await mountTab("tab-a");
+    expect(harness.me).toHaveBeenCalledTimes(1);
+
+    const publisher = new SyntheticBroadcastChannel("taslim-auth-session");
+    await act(async () => {
+      publisher.postMessage({ type: "session-changed" });
+      await flushMicrotasks();
+    });
+    expect(harness.me).toHaveBeenCalledTimes(2);
+    expect(tabText("tab-a")).toBe("PRIVATE_account-b");
+
+    await act(async () => {
+      staleAccountARead.resolve(authResponse("account-a"));
+      await flushMicrotasks();
+    });
+    expect(tabText("tab-a")).toBe("PRIVATE_account-b");
+    publisher.close();
+  });
+
+  it("checks peer tabs when a successful server-side session rotation preserves the initiating user", async () => {
+    await mountTab("tab-a");
+    await mountTab("tab-b");
+    harness.me.mockClear();
+    await act(async () => {
+      window.dispatchEvent(new Event("taslim:auth-session-rotated"));
+      await flushMicrotasks();
+    });
+    expect(harness.me.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    expect(tabText("tab-b")).toBe("PRIVATE_account-a");
+  });
+
+  it("keeps private state neutral after a network failure until a successful session retry", async () => {
+    await mountTab("tab-a");
+    harness.me.mockRejectedValueOnce(new harness.TestApiError(503, "NETWORK_ERROR"));
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
+    expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      await probes.get("tab-a")!.refresh();
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+  });
+
+  it("clears the private view when a successful session response is unreadable", async () => {
+    await mountTab("tab-a");
+    harness.me.mockRejectedValueOnce(new harness.TestApiError(502, "INVALID_RESPONSE"));
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+  });
+});
