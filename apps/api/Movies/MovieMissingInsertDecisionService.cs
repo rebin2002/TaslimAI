@@ -190,6 +190,13 @@ public sealed class MovieMissingInsertDecisionService(
         if (decision.ContractVersion != MovieMissingInsertPlanner.ContractVersion)
             throw Conflict("MOVIE_INSERT_CONTRACT_STALE", "The decision was created under an unsupported planner contract.");
 
+        var currentApprovedStoryRevisionId = await db.MovieStories.AsNoTracking()
+            .Where(item => item.MovieProjectId == decision.MovieProjectId)
+            .Select(item => item.ApprovedRevisionId)
+            .SingleOrDefaultAsync(cancellationToken);
+        if (currentApprovedStoryRevisionId != decision.ApprovedStoryRevisionId)
+            throw Conflict("MOVIE_INSERT_STORY_STALE", "The approved Story revision changed after this decision was reviewed.");
+
         var timelineSnapshot = await MovieTimelineWriteCoordination.ReadAsync(db, decision.MovieProjectId, cancellationToken);
         if (timelineSnapshot is null)
             throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was reviewed.");
@@ -287,6 +294,7 @@ public sealed class MovieMissingInsertDecisionService(
         var appliedRevision = await timeline.CreateRevisionAsync(userId, decision.MovieProjectId, new MovieTimelineRevisionRequest
         {
             BaseRevisionId = current.Id,
+            ExpectedBaseRevisionUpdatedAt = current.UpdatedAt,
             Label = "Missing insert apply",
             ChangeSummary = "Applied an approved provider-neutral missing-insert decision.",
             CanonicalTimelineJson = current.CanonicalTimelineJson,

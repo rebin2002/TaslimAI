@@ -5,6 +5,7 @@ namespace Taslim.Api.Contracts;
 public sealed class MovieTimelineRevisionRequest
 {
     public Guid? BaseRevisionId { get; set; }
+    public DateTime? ExpectedBaseRevisionUpdatedAt { get; set; }
     public string? Label { get; set; }
     public string? ChangeSummary { get; set; }
     public IReadOnlyList<MovieTimelineTrackRequest>? Tracks { get; set; }

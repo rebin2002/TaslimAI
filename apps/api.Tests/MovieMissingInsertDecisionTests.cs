@@ -332,6 +332,77 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     }
 
     [DisposablePostgresFact]
+    public async Task Apply_rejects_a_changed_approved_story_revision_without_publishing()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        StoryFixture story;
+        await using (var seedDb = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(seedDb);
+            story = await SeedApprovedStoryAsync(seedDb, fixture);
+        }
+
+        Guid newerApprovedRevisionId;
+        await using (var approvalDb = CreateApplyDb(connection))
+            newerApprovedRevisionId = await AdvanceApprovedStoryAsync(approvalDb, story, fixture.UserId);
+
+        await using (var applyDb = CreateApplyDb(connection))
+        {
+            var access = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+            var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+            var service = new MovieMissingInsertDecisionService(applyDb, access, null!, references, new MovieTimelineService(applyDb, access));
+            var stale = await Assert.ThrowsAsync<MovieMissingInsertDecisionException>(() =>
+                service.ApplyAsync(fixture.UserId, fixture.DecisionId, CancellationToken.None));
+            Assert.Equal("MOVIE_INSERT_STORY_STALE", stale.Code);
+            Assert.True(stale.IsConflict);
+        }
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var unchangedTimeline = await verifyDb.MovieTimelines.AsNoTracking().SingleAsync(item => item.MovieProjectId == fixture.MovieId);
+        var persistedDecision = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId);
+        Assert.Equal(fixture.RevisionId, unchangedTimeline.CurrentRevisionId);
+        Assert.Equal(1, unchangedTimeline.CurrentRevisionNumber);
+        Assert.Equal(1, await verifyDb.MovieTimelineRevisions.CountAsync(item => item.MovieTimelineId == unchangedTimeline.Id));
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, persistedDecision.Status);
+        Assert.Equal(story.ApprovedRevisionId, persistedDecision.ApprovedStoryRevisionId);
+        Assert.Equal(newerApprovedRevisionId, await verifyDb.MovieStories.AsNoTracking()
+            .Where(item => item.Id == story.StoryId).Select(item => item.ApprovedRevisionId).SingleAsync());
+        Assert.Null(persistedDecision.AppliedAt);
+        Assert.Null(persistedDecision.AppliedTimelineRevisionId);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Apply_accepts_the_recorded_approved_story_revision_while_it_remains_current()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        StoryFixture story;
+        await using (var seedDb = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(seedDb);
+            story = await SeedApprovedStoryAsync(seedDb, fixture);
+        }
+
+        await using (var applyDb = CreateApplyDb(connection))
+        {
+            var access = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+            var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+            var service = new MovieMissingInsertDecisionService(applyDb, access, null!, references, new MovieTimelineService(applyDb, access));
+            var result = await service.ApplyAsync(fixture.UserId, fixture.DecisionId, CancellationToken.None);
+            Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, result!.Status);
+        }
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var decision = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId);
+        Assert.Equal(story.ApprovedRevisionId, decision.ApprovedStoryRevisionId);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, decision.Status);
+        Assert.NotNull(decision.AppliedTimelineRevisionId);
+        var timelineId = await verifyDb.MovieTimelines.Where(item => item.MovieProjectId == fixture.MovieId).Select(item => item.Id).SingleAsync();
+        Assert.Equal(2, await verifyDb.MovieTimelineRevisions.CountAsync(item => item.MovieTimelineId == timelineId));
+    }
+
+    [DisposablePostgresFact]
     public async Task Apply_rejects_an_in_place_draft_edit_that_replaces_a_saved_neighbor_without_changing_revision_identity()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
@@ -756,7 +827,57 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         return new ApplyFixture(userId, movieId, sceneId, shotId, decisionId, revisionId, trackId, takeId, beforeNeighborItemId, afterNeighborItemId);
     }
 
+    private static async Task<StoryFixture> SeedApprovedStoryAsync(TaslimDbContext db, ApplyFixture fixture)
+    {
+        var storyId = Guid.NewGuid();
+        var revisionId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        db.MovieStories.Add(new MovieStory
+        {
+            Id = storyId, MovieProjectId = fixture.MovieId, WorkspaceId = await db.MovieProjects.Where(item => item.Id == fixture.MovieId)
+                .Select(item => item.WorkspaceId).SingleAsync(), CreatedByUserId = fixture.UserId,
+            ApprovalState = MovieStoryApprovalStates.Approved, CurrentRevisionId = revisionId, ApprovedRevisionId = revisionId,
+            CreatedAt = now, UpdatedAt = now,
+            Revisions =
+            [
+                new MovieStoryRevision
+                {
+                    Id = revisionId, CreatedByUserId = fixture.UserId, RevisionNumber = 1,
+                    Premise = "A bounded premise.", Logline = "A bounded logline.", Synopsis = "A bounded synopsis.", Treatment = "A bounded treatment.",
+                    Status = MovieStoryRevisionStatuses.Approved, Authorship = MovieStoryAuthorship.Human,
+                    CreatedAt = now, UpdatedAt = now, SubmittedAt = now, ApprovedAt = now, ApprovedByUserId = fixture.UserId,
+                },
+            ],
+        });
+        var decision = await db.MovieMissingInsertDecisions.SingleAsync(item => item.Id == fixture.DecisionId);
+        decision.ApprovedStoryRevisionId = revisionId;
+        await db.SaveChangesAsync();
+        return new StoryFixture(storyId, revisionId);
+    }
+
+    private static async Task<Guid> AdvanceApprovedStoryAsync(TaslimDbContext db, StoryFixture fixture, Guid userId)
+    {
+        var story = await db.MovieStories.SingleAsync(item => item.Id == fixture.StoryId);
+        var previous = await db.MovieStoryRevisions.SingleAsync(item => item.Id == fixture.ApprovedRevisionId);
+        var revisionId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        previous.Status = MovieStoryRevisionStatuses.Superseded;
+        story.CurrentRevisionId = revisionId;
+        story.ApprovedRevisionId = revisionId;
+        story.UpdatedAt = now;
+        db.MovieStoryRevisions.Add(new MovieStoryRevision
+        {
+            Id = revisionId, MovieStoryId = story.Id, ParentRevisionId = previous.Id, CreatedByUserId = userId, RevisionNumber = 2,
+            Premise = "An advanced premise.", Logline = "An advanced logline.", Synopsis = "An advanced synopsis.", Treatment = "An advanced treatment.",
+            Status = MovieStoryRevisionStatuses.Approved, Authorship = MovieStoryAuthorship.Human,
+            CreatedAt = now, UpdatedAt = now, SubmittedAt = now, ApprovedAt = now, ApprovedByUserId = userId,
+        });
+        await db.SaveChangesAsync();
+        return revisionId;
+    }
+
     private sealed record ApplyFixture(Guid UserId, Guid MovieId, Guid SceneId, Guid ShotId, Guid DecisionId, Guid RevisionId, Guid TrackId, Guid TakeId, Guid BeforeNeighborItemId, Guid AfterNeighborItemId);
+    private sealed record StoryFixture(Guid StoryId, Guid ApprovedRevisionId);
 
     private sealed class StaticReferencePackageService(Guid movieProjectId, Guid sceneId, Guid shotId, string packageHash) : IMovieProductionReferencePackageService
     {

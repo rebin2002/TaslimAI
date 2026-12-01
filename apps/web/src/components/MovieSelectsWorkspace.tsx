@@ -10,7 +10,7 @@ import { buildMovieSubclips, buildSalvageRecommendations, formatSalvageTime, typ
 
 type SelectsFilter = "all" | "needs-review" | "accepted" | "timeline-ready";
 type RangeOverride = MovieSourceRange;
-const staleProposalMessage = "The canonical timeline changed. Review the current revision and prepare the insert proposal again.";
+const staleProposalMessage = "The canonical timeline or approved Story revision changed. Review the current revision and prepare the insert proposal again.";
 const filters: Array<{ id: SelectsFilter; label: string }> = [
   { id: "all", label: "All usable takes" },
   { id: "needs-review", label: "Needs review" },
@@ -164,7 +164,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
 
   async function handleProposalError(cause: unknown, fallback: string) {
     if (cause instanceof ApiError && cause.status === 409 &&
-      (cause.code === "MOVIE_TIMELINE_STALE" || cause.code === "MOVIE_INSERT_TIMELINE_STALE")) {
+      (cause.code === "MOVIE_TIMELINE_STALE" || cause.code === "MOVIE_INSERT_TIMELINE_STALE" || cause.code === "MOVIE_INSERT_STORY_STALE")) {
       await refreshStaleProposal();
     } else {
       setError(cause instanceof Error ? cause.message : fallback);
