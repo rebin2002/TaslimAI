@@ -21,9 +21,11 @@ public sealed class PaymentFoundationTests
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         await using var db = CreateDb(connection);
-        var service = new CheckoutSessionService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = false, Provider = "unconfigured" }), [], NullLogger<CheckoutSessionService>.Instance);
+        var workspace = NewWorkspace();
+        var owner = await AddWorkspaceOwnerAsync(db, workspace);
+        var service = new CheckoutSessionService(db, new WorkspaceAccessService(db), Options.Create(new BillingOptions { CustomerChargingEnabled = false, Provider = "unconfigured" }), [], NullLogger<CheckoutSessionService>.Instance);
 
-        var result = await service.CreateAsync(Guid.NewGuid(), "pro", "checkout:disabled", "https://example.test/success", "https://example.test/cancel");
+        var result = await service.CreateAsync(owner.Id, workspace.Id, "pro", "checkout:disabled", "https://example.test/success", "https://example.test/cancel");
 
         Assert.False(result.Available);
         Assert.Equal("CHECKOUT_DISABLED", result.Code);
@@ -1752,6 +1754,25 @@ public sealed class PaymentFoundationTests
         var db = new TaslimDbContext(options);
         db.Database.EnsureCreated();
         return db;
+    }
+
+    private static async Task<ApplicationUser> AddWorkspaceOwnerAsync(TaslimDbContext db, Workspace workspace)
+    {
+        var now = DateTime.UtcNow;
+        var owner = new ApplicationUser
+        {
+            Id = Guid.NewGuid(), UserName = $"checkout-owner-{Guid.NewGuid():N}", DisplayName = "Synthetic checkout owner",
+            CreatedAt = now, UpdatedAt = now,
+        };
+        db.Workspaces.Add(workspace);
+        db.Users.Add(owner);
+        db.WorkspaceMembers.Add(new WorkspaceMember
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspace.Id, UserId = owner.Id,
+            Role = WorkspaceRole.Owner, JoinedAt = now,
+        });
+        await db.SaveChangesAsync();
+        return owner;
     }
 
     private static PaymentLifecycleService NewLifecycle(TaslimDbContext db) => new(db, new CreditLedgerService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = true })), new NullNotificationEventWriter(), NullLogger<PaymentLifecycleService>.Instance);
