@@ -36,17 +36,22 @@ public sealed class SocialGenerationController(
             var input = SocialGenerationContractMapper.ToInput(request);
             SocialGenerationRequestValidator.Validate(input, options.Value);
             if (!await access.IsMemberAsync(GetUserId(), input.WorkspaceId, cancellationToken)) return Forbid();
-            var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Social, SocialGenerationCostEstimator.Estimate(options.Value), cancellationToken);
-            if (!preflight.Allowed) return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
-            var job = await jobs.CreateAsync(GetUserId(), new CreateGenerationJobRequest
+            var createRequest = new CreateGenerationJobRequest
             {
                 WorkspaceId = input.WorkspaceId,
                 ProjectId = input.ProjectId,
                 JobType = GenerationJobTypes.SocialGenerate,
                 Title = SocialGenerationContractMapper.BuildJobTitle(input.Prompt),
                 InputJson = SocialGenerationContractMapper.SerializeInput(input),
-                EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
-            }, cancellationToken, idempotencyKey);
+            };
+            var replay = await jobs.FindExistingSocialReplayAsync(GetUserId(), createRequest, idempotencyKey, cancellationToken);
+            if (replay is not null)
+                return Accepted(new CreateSocialGenerationResponse(GenerationJobContractMapper.ToDto(replay)));
+
+            var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Social, SocialGenerationCostEstimator.Estimate(options.Value), cancellationToken);
+            if (!preflight.Allowed) return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+            createRequest.EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd;
+            var job = await jobs.CreateAsync(GetUserId(), createRequest, cancellationToken, idempotencyKey);
             return Accepted(new CreateSocialGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }
         catch (SocialRequestValidationException exception) { return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message); }

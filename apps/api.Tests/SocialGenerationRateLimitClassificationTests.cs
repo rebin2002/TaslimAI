@@ -3,9 +3,11 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -16,6 +18,8 @@ namespace Taslim.Api.Tests;
 
 public sealed class SocialGenerationRateLimitClassificationTests
 {
+    private static readonly ServiceProvider FormatterServices = CreateFormatterServices();
+
     [Fact]
     public async Task Long_social_body_with_job_type_after_other_properties_uses_expensive_policy_and_replays_stream()
     {
@@ -106,13 +110,24 @@ public sealed class SocialGenerationRateLimitClassificationTests
 
     private static SocialGenerationRateLimitClassificationMiddleware CreateMiddleware(RequestDelegate next)
     {
-        var options = new JsonOptions();
-        return new SocialGenerationRateLimitClassificationMiddleware(next, Options.Create(options));
+        return new SocialGenerationRateLimitClassificationMiddleware(
+            next,
+            FormatterServices.GetRequiredService<IOptions<MvcOptions>>(),
+            FormatterServices.GetRequiredService<IModelMetadataProvider>());
+    }
+
+    private static ServiceProvider CreateFormatterServices()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddControllers();
+        return services.BuildServiceProvider();
     }
 
     private static DefaultHttpContext CreateContext(byte[] body, bool authenticated, bool seekable)
     {
         var context = new DefaultHttpContext();
+        context.RequestServices = FormatterServices;
         context.Request.Method = HttpMethods.Post;
         context.Request.ContentType = "application/json";
         context.Request.ContentLength = body.Length;

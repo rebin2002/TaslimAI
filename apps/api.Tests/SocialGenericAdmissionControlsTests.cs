@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
@@ -239,19 +240,36 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
             await db.SaveChangesAsync();
         }
 
-        using var genericReplayResponse = await SendGeneric(client, input, key);
-        Assert.Equal(HttpStatusCode.Created, genericReplayResponse.StatusCode);
-        var genericReplay = await genericReplayResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
-        Assert.Equal(created!.Id, genericReplay!.Id);
-        Assert.Equal("Succeeded", genericReplay.Status);
-        Assert.Equal(originalReceipt, genericReplay.ResultJson);
+        var fake = CostControl;
+        var preflightCallsBeforeReplay = fake.Calls.Count;
+        fake.RejectPreflight = true;
+        try
+        {
+            using var genericReplayResponse = await SendGeneric(client, input, key);
+            Assert.Equal(HttpStatusCode.Created, genericReplayResponse.StatusCode);
+            var genericReplay = await genericReplayResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+            Assert.Equal(created!.Id, genericReplay!.Id);
+            Assert.Equal("Succeeded", genericReplay.Status);
+            Assert.Equal(originalReceipt, genericReplay.ResultJson);
 
-        using var dedicatedReplayResponse = await SendDedicated(client, ToRequest(input), key);
-        Assert.Equal(HttpStatusCode.Accepted, dedicatedReplayResponse.StatusCode);
-        var dedicatedReplay = await dedicatedReplayResponse.Content.ReadFromJsonAsync<CreateSocialGenerationResponse>();
-        Assert.Equal(created.Id, dedicatedReplay!.Job.Id);
-        Assert.Equal("Succeeded", dedicatedReplay.Job.Status);
-        Assert.Equal(originalReceipt, dedicatedReplay.Job.ResultJson);
+            using var dedicatedReplayResponse = await SendDedicated(client, ToRequest(input), key);
+            Assert.Equal(HttpStatusCode.Accepted, dedicatedReplayResponse.StatusCode);
+            var dedicatedReplay = await dedicatedReplayResponse.Content.ReadFromJsonAsync<CreateSocialGenerationResponse>();
+            Assert.Equal(created.Id, dedicatedReplay!.Job.Id);
+            Assert.Equal("Succeeded", dedicatedReplay.Job.Status);
+            Assert.Equal(originalReceipt, dedicatedReplay.Job.ResultJson);
+
+            var changed = input with { Prompt = input.Prompt + " New paid work." };
+            using var changedResponse = await SendGeneric(client, changed, key);
+            Assert.Equal(HttpStatusCode.TooManyRequests, changedResponse.StatusCode);
+            var changedError = await changedResponse.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("SYNTHETIC_SOCIAL_COST_REJECTED", changedError.GetProperty("error").GetProperty("code").GetString());
+        }
+        finally
+        {
+            fake.RejectPreflight = false;
+        }
+        Assert.Equal(preflightCallsBeforeReplay + 1, fake.Calls.Count);
 
         using var scopeAfterReplay = factory.Services.CreateScope();
         var persisted = scopeAfterReplay.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -270,9 +288,10 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
         for (var index = 0; index < 10; index++)
         {
             var input = Input(auth.PersonalWorkspace.Id, prompt: $"Quota fixture request {index:D2} for normal Social submission.");
+            var useUtf16 = index < 2;
             using var response = index % 2 == 0
-                ? await SendGeneric(client, input, $"social-quota-{index:D2}")
-                : await SendDedicated(client, ToRequest(input), $"social-quota-{index:D2}");
+                ? await SendGeneric(client, input, $"social-quota-{index:D2}", utf16: useUtf16)
+                : await SendDedicated(client, ToRequest(input), $"social-quota-{index:D2}", utf16: useUtf16);
             Assert.Equal(index % 2 == 0 ? HttpStatusCode.Created : HttpStatusCode.Accepted, response.StatusCode);
         }
 
@@ -356,29 +375,30 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
         AttachmentIds = input.AttachmentIds,
     });
 
-    private static async Task<HttpResponseMessage> SendGeneric(HttpClient client, SocialGenerationInput input, string? key)
+    private static async Task<HttpResponseMessage> SendGeneric(HttpClient client, SocialGenerationInput input, string? key, bool utf16 = false)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/generation/jobs");
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
         if (key is not null) request.Headers.Add("Idempotency-Key", key);
-        request.Content = JsonContent.Create(new
+        var payload = new
         {
             workspaceId = input.WorkspaceId,
             projectId = input.ProjectId,
             jobType = GenerationJobTypes.SocialGenerate,
             inputJson = SocialGenerationContractMapper.SerializeInput(input),
-        });
+        };
+        request.Content = CreateJsonContent(payload, utf16);
         return await client.SendAsync(request);
     }
 
-    private static async Task<HttpResponseMessage> SendDedicated(HttpClient client, SocialGenerationRequest input, string key)
+    private static async Task<HttpResponseMessage> SendDedicated(HttpClient client, SocialGenerationRequest input, string key, bool utf16 = false)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/social-generation/jobs");
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
         request.Headers.Add("Idempotency-Key", key);
-        request.Content = JsonContent.Create(input);
+        request.Content = CreateJsonContent(input, utf16);
         return await client.SendAsync(request);
     }
 
@@ -390,6 +410,10 @@ public sealed class SocialGenericAdmissionControlsTests : IClassFixture<SocialGe
         request.Content = JsonContent.Create(new { workspaceId, jobType = GenerationJobTypes.SystemTest, inputJson = "{}" });
         return await client.SendAsync(request);
     }
+
+    private static HttpContent CreateJsonContent<T>(T value, bool utf16) => utf16
+        ? new StringContent(JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web)), Encoding.Unicode, "application/json")
+        : JsonContent.Create(value);
 
     private static async Task<AuthResponse> Register(HttpClient client, string prefix)
     {

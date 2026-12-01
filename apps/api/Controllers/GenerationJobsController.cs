@@ -56,35 +56,44 @@ public sealed class GenerationJobsController(
         // the same mapper and validator as Social Studio before CreateAsync can reserve
         // usage or put work on the queue. Bind the embedded scope to the outer job too;
         // the studio route naturally keeps these values identical.
+        SocialGenerationInput? socialInput = null;
         if (string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
         {
-            if (!SocialGenerationContractMapper.TryDeserializeRequestInput(request.InputJson, out var socialInput) || socialInput is null)
+            if (!SocialGenerationContractMapper.TryDeserializeRequestInput(request.InputJson, out var parsedSocialInput) || parsedSocialInput is null)
                 return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.SocialRequestInvalid, "The social request is invalid.");
             try
             {
-                SocialGenerationRequestValidator.Validate(socialInput, socialOptions.Value);
-                if (socialInput.WorkspaceId != request.WorkspaceId)
+                SocialGenerationRequestValidator.Validate(parsedSocialInput, socialOptions.Value);
+                if (parsedSocialInput.WorkspaceId != request.WorkspaceId)
                     throw new SocialRequestValidationException("WORKSPACE_MISMATCH", "The selected workspace is not available.");
-                if (socialInput.ProjectId != request.ProjectId)
+                if (parsedSocialInput.ProjectId != request.ProjectId)
                     throw new SocialRequestValidationException(GenerationJobErrorCodes.SocialRequestInvalid, "The selected project does not match the Social job scope.");
-                request.InputJson = SocialGenerationContractMapper.SerializeInput(socialInput);
+                request.InputJson = SocialGenerationContractMapper.SerializeInput(parsedSocialInput);
+                socialInput = parsedSocialInput;
             }
             catch (SocialRequestValidationException exception)
             {
                 return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
             }
-
-            var preflight = await costControl.CheckPreflightAsync(
-                socialInput.WorkspaceId,
-                UsageFeature.Social,
-                SocialGenerationCostEstimator.Estimate(socialOptions.Value),
-                cancellationToken);
-            if (!preflight.Allowed)
-                return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
-            request.EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd;
         }
         try
         {
+            if (socialInput is not null)
+            {
+                var replay = await jobs.FindExistingSocialReplayAsync(GetUserId(), request, idempotencyKey, cancellationToken);
+                if (replay is not null)
+                    return CreatedAtAction(nameof(Get), new { id = replay.Id }, GenerationJobContractMapper.ToDto(replay));
+
+                var preflight = await costControl.CheckPreflightAsync(
+                    socialInput.WorkspaceId,
+                    UsageFeature.Social,
+                    SocialGenerationCostEstimator.Estimate(socialOptions.Value),
+                    cancellationToken);
+                if (!preflight.Allowed)
+                    return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+                request.EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd;
+            }
+
             var job = await jobs.CreateAsync(GetUserId(), request, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return CreatedAtAction(nameof(Get), new { id = job.Id }, GenerationJobContractMapper.ToDto(job));
         }

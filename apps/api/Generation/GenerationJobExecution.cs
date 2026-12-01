@@ -169,6 +169,8 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
 public interface IGenerationJobService
 {
     Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null);
+    Task<GenerationJob?> FindExistingSocialReplayAsync(Guid userId, CreateGenerationJobRequest request, string? idempotencyKey, CancellationToken cancellationToken = default) =>
+        Task.FromResult<GenerationJob?>(null);
     Task<GenerationJob> CreatePendingMovieProductionAsync(Guid userId, CreateGenerationJobRequest request, string idempotencyKey, CancellationToken cancellationToken = default, string? requestId = null);
     Task<GenerationJob?> PublishPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
     Task<bool> AbortPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default);
@@ -367,6 +369,56 @@ public sealed class GenerationJobService(
     IOptions<MusicGenerationOptions> musicOptions,
     MovieCollaborationAccess? movieCollaboration = null) : IGenerationJobService
 {
+    public async Task<GenerationJob?> FindExistingSocialReplayAsync(
+        Guid userId,
+        CreateGenerationJobRequest request,
+        string? idempotencyKey,
+        CancellationToken cancellationToken = default)
+    {
+        if (!string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+            return null;
+        if (!await access.IsMemberAsync(userId, request.WorkspaceId, cancellationToken))
+            throw new GenerationJobForbiddenException();
+        if (GenerationStudioAvailability.ForJobType(request.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
+        if (request.ProjectId.HasValue && !await db.Projects.AnyAsync(project => project.Id == request.ProjectId && project.WorkspaceId == request.WorkspaceId, cancellationToken))
+            throw new GenerationJobValidationException("PROJECT_NOT_IN_WORKSPACE", "The selected project is not in this workspace.");
+
+        var normalizedKey = NormalizeIdempotencyKey(idempotencyKey);
+        if (normalizedKey is null) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(request.InputJson);
+        }
+        catch (JsonException)
+        {
+            throw new GenerationJobValidationException("INVALID_INPUT_JSON", "The job input is not valid JSON.");
+        }
+
+        var existingJob = await db.GenerationJobs.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
+        if (existingJob is null) return null;
+
+        var normalizedTitle = string.IsNullOrWhiteSpace(request.Title) ? null : request.Title.Trim();
+        var requestFingerprint = ComputeRequestFingerprint(
+            request.WorkspaceId,
+            request.ProjectId,
+            GenerationJobTypes.SocialGenerate,
+            normalizedTitle,
+            request.InputJson,
+            request.EstimatedProviderCostUsd,
+            retryOfJobId: null);
+        return IsRequestReplay(
+            existingJob,
+            requestFingerprint,
+            request,
+            GenerationJobTypes.SocialGenerate,
+            normalizedTitle,
+            retryOfJobId: null)
+            ? existingJob
+            : null;
+    }
+
     public async Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null)
     {
         if (!GenerationJobTypes.Supported.Contains(request.JobType.Trim()))
