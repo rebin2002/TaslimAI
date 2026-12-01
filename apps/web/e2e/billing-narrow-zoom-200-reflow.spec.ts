@@ -88,9 +88,9 @@ const billingFixture = {
  * inside the page (browser ICU) because ckb digit shapes differ between Node's and Chromium's ICU.
  */
 const localized = {
-  en: { dir: "ltr", tag: "en", noCharge: "No charge", currentBadge: "Current", currentPlan: "Current plan", upgrade: "Upgrade unavailable", includedCredits: "{count} included credits", includedRemaining: "{count} included credits remaining" },
-  ar: { dir: "rtl", tag: "ar", noCharge: "بلا رسوم", currentBadge: "الحالية", currentPlan: "الخطة الحالية", upgrade: "الترقية غير متاحة", includedCredits: "{count} من الأرصدة المشمولة", includedRemaining: "{count} من الأرصدة المشمولة متبقية" },
-  ku: { dir: "rtl", tag: "ckb", noCharge: "بێ تێچوو", currentBadge: "ئێستا", currentPlan: "پلانی ئێستا", upgrade: "بەرزکردنەوە بەردەست نییە", includedCredits: "{count} خاڵی ناوخۆیی", includedRemaining: "{count} خاڵی ناوخۆیی ماوە" },
+  en: { dir: "ltr", tag: "en", noCharge: "No charge", currentBadge: "Current", currentPlan: "Current plan", upgrade: "Upgrade unavailable", refresh: "Refresh balance", includedCredits: "{count} included credits", includedRemaining: "{count} included credits remaining" },
+  ar: { dir: "rtl", tag: "ar", noCharge: "بلا رسوم", currentBadge: "الحالية", currentPlan: "الخطة الحالية", upgrade: "الترقية غير متاحة", refresh: "تحديث الرصيد", includedCredits: "{count} من الأرصدة المشمولة", includedRemaining: "{count} من الأرصدة المشمولة متبقية" },
+  ku: { dir: "rtl", tag: "ckb", noCharge: "بێ تێچوو", currentBadge: "ئێستا", currentPlan: "پلانی ئێستا", upgrade: "بەرزکردنەوە بەردەست نییە", refresh: "باڵانس نوێ بکەرەوە", includedCredits: "{count} خاڵی ناوخۆیی", includedRemaining: "{count} خاڵی ناوخۆیی ماوە" },
 } as const;
 
 type CaseLocale = keyof typeof localized;
@@ -271,11 +271,11 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       const tabbable = m.tabStops.filter((stop) => stop.tabbable);
       record({ case: "keyboard", locale, tabStops: m.tabStops });
-      // While every plan action is disabled, the only *declared* billing tab stop is the account
-      // back-link; the ledger scroll region is reachable too (Chromium gives focusable scroll
-      // containers sequential-focus navigation with a reported tabIndex of -1), which is asserted
-      // from the real Tab walk below. Enablement semantics belong to #782.
-      expect.soft(tabbable.map((stop) => `${stop.tag}.${stop.cls}`), "the account back-link is the only declared billing tab stop while every plan action is disabled").toEqual(["a.back-link"]);
+      const refresh = page.getByRole("button", { name: strings.refresh, exact: true });
+      await expect(refresh).toBeEnabled();
+      // Mutation actions stay disabled. The account back-link is followed by the one enabled,
+      // read-only Refresh action; Chromium also tabs to the ledger scroll region below.
+      expect.soft(tabbable.map((stop) => `${stop.tag}.${stop.cls}`), "the account link and read-only Refresh are the only declared billing tab stops").toEqual(["a.back-link", "button.secondary-button"]);
       const visited: { seq: string; insideBilling: boolean; left: number; right: number; disabled: boolean }[] = [];
       for (let i = 0; i < 12; i += 1) {
         await page.keyboard.press("Tab");
@@ -299,7 +299,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       const billingStops = visited.filter((step) => step.insideBilling);
       expect.soft(billingStops.length, `Tab reached the billing content: walk=${JSON.stringify(visited.map((s) => s.seq))}`).toBeGreaterThan(0);
       expect.soft(billingStops[0]?.seq, "the account back-link is the first billing tab stop, ahead of any plan action").toContain("back-link");
-      expect.soft(billingStops.map((step) => step.seq.split(":")[0]), "in Tab order the billing walk is the back-link then the ledger scroll region, with no plan action between them").toEqual(["a.back-link", "div.usage-table-wrap"]);
+      expect.soft(billingStops.map((step) => step.seq.split(":")[0]), "in Tab order the billing walk is the back-link, read-only Refresh, then ledger scroll region with no mutation action between them").toEqual(["a.back-link", "button.secondary-button", "div.usage-table-wrap"]);
       expect.soft(visited.some((step) => step.disabled), "focus never lands on a disabled plan action").toBe(false);
       const invisible = billingStops.filter((step) => step.right <= 0 || step.left >= m.viewport);
       expect(invisible, `every focused billing element is at least partly on screen so Tab cannot strand the user (2.4.3 / 2.4.7): ${JSON.stringify(invisible)}`).toHaveLength(0);

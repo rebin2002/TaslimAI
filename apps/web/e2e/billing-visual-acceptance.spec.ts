@@ -12,7 +12,7 @@ import { appendFileSync, copyFileSync, mkdirSync } from "node:fs";
  *
  * Head mode (default) asserts the fixed layout: zero text-box collisions,
  * zero page-level horizontal overflow, viewport containment, disabled plan
- * change/checkout controls, and localized plan/price/credit/status labels at
+ * change/checkout controls alongside one read-only refresh action, and localized plan/price/credit/status labels at
  * narrow (320/375), tablet (768) and desktop (1440) widths in English (LTR)
  * plus Arabic and Sorani Kurdish (RTL, ckb).
  *
@@ -98,12 +98,43 @@ const billingFixture = {
 
 /** Exact values from src/lib/i18n.ts; update together with any translation change. */
 const localized = {
-  en: { dir: "ltr", tag: "en", title: "Plan & credits", status: "Charging disabled", month: "month", noCharge: "No charge", currentBadge: "Current", currentPlan: "Current plan", upgrade: "Upgrade unavailable", includedCredits: "{count} included credits", includedRemaining: "{count} included credits remaining" },
-  ar: { dir: "rtl", tag: "ar", title: "الخطة والأرصدة", status: "التحصيل معطل", month: "شهر", noCharge: "بلا رسوم", currentBadge: "الحالية", currentPlan: "الخطة الحالية", upgrade: "الترقية غير متاحة", includedCredits: "{count} من الأرصدة المشمولة", includedRemaining: "{count} من الأرصدة المشمولة متبقية" },
-  ku: { dir: "rtl", tag: "ckb", title: "پلانی بەکارهێنان و خاڵەکان", status: "پارەدان ناچالاکە", month: "مانگ", noCharge: "بێ تێچوو", currentBadge: "ئێستا", currentPlan: "پلانی ئێستا", upgrade: "بەرزکردنەوە بەردەست نییە", includedCredits: "{count} خاڵی ناوخۆیی", includedRemaining: "{count} خاڵی ناوخۆیی ماوە" },
+  en: { dir: "ltr", tag: "en", title: "Plan & credits", plansTitle: "Available plans", changeTitle: "Change plan", cancelTitle: "Cancel subscription", status: "Charging disabled", month: "month", noCharge: "No charge", currentBadge: "Current", currentPlan: "Current plan", upgrade: "Upgrade unavailable", downgrade: "Downgrade unavailable", cancel: "Cancel unavailable", refresh: "Refresh balance", includedCredits: "{count} included credits", includedRemaining: "{count} included credits remaining" },
+  ar: { dir: "rtl", tag: "ar", title: "الخطة والأرصدة", plansTitle: "الخطط المتاحة", changeTitle: "تغيير الخطة", cancelTitle: "إلغاء الاشتراك", status: "التحصيل معطل", month: "شهر", noCharge: "بلا رسوم", currentBadge: "الحالية", currentPlan: "الخطة الحالية", upgrade: "الترقية غير متاحة", downgrade: "الخفض غير متاح", cancel: "الإلغاء غير متاح", refresh: "تحديث الرصيد", includedCredits: "{count} من الأرصدة المشمولة", includedRemaining: "{count} من الأرصدة المشمولة متبقية" },
+  ku: { dir: "rtl", tag: "ckb", title: "پلانی بەکارهێنان و خاڵەکان", plansTitle: "پلانە بەردەستەکان", changeTitle: "گۆڕینی پلان", cancelTitle: "هەڵوەشاندنەوەی بەشداریکردن", status: "پارەدان ناچالاکە", month: "مانگ", noCharge: "بێ تێچوو", currentBadge: "ئێستا", currentPlan: "پلانی ئێستا", upgrade: "بەرزکردنەوە بەردەست نییە", downgrade: "دابەزاندن بەردەست نییە", cancel: "هەڵوەشاندنەوە بەردەست نییە", refresh: "باڵانس نوێ بکەرەوە", includedCredits: "{count} خاڵی ناوخۆیی", includedRemaining: "{count} خاڵی ناوخۆیی ماوە" },
 } as const;
 
 type CaseLocale = keyof typeof localized;
+type BillingLocalizedStrings = (typeof localized)[CaseLocale];
+
+async function expectDisabledBillingMutations(page: Page, strings: BillingLocalizedStrings) {
+  const planRegion = page.getByRole("region", { name: strings.plansTitle, exact: true });
+  const changeRegion = page.getByRole("region", { name: strings.changeTitle, exact: true });
+  const cancelRegion = page.getByRole("region", { name: strings.cancelTitle, exact: true });
+  await expect(planRegion).toBeVisible();
+  await expect(changeRegion).toBeVisible();
+  await expect(cancelRegion).toBeVisible();
+
+  const planButtons = planRegion.getByRole("button");
+  await expect(planButtons).toHaveCount(plans.length);
+  for (let index = 0; index < plans.length; index += 1) {
+    const expectedName = plans[index]?.isCurrent ? strings.currentPlan : strings.upgrade;
+    const button = planButtons.nth(index);
+    await expect(button).toHaveAccessibleName(expectedName);
+    await expect(button).toBeDisabled();
+  }
+
+  const disabledActions = [
+    [changeRegion, strings.upgrade],
+    [changeRegion, strings.downgrade],
+    [cancelRegion, strings.cancel],
+  ] as const;
+  for (const [region, name] of disabledActions) {
+    const button = region.getByRole("button", { name, exact: true });
+    await expect(button).toHaveCount(1);
+    await expect(button).toBeDisabled();
+  }
+}
+
 const cases: { locale: CaseLocale; width: number; height: number }[] = [];
 for (const locale of ["en", "ar", "ku"] as const) {
   for (const [width, height] of [[320, 640], [375, 667], [768, 1024], [1440, 900]] as const) {
@@ -153,6 +184,10 @@ interface PageMetrics {
   cardsOutsideViewport: number;
   enabledButtons: number;
   totalButtons: number;
+  enabledMutatingButtons: number;
+  totalMutatingButtons: number;
+  refreshButtonCount: number;
+  refreshEnabled: boolean;
   planOptionCount: number;
   planCards: { x: number; y: number; w: number; h: number }[];
   ledgerWrapClientWidth: number;
@@ -200,6 +235,10 @@ async function measureBillingPage(page: Page): Promise<PageMetrics> {
       return r.left < -1 || r.right > viewportWidth + 1;
     }).length;
     const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>("button"));
+    const mutatingButtons = Array.from(root.querySelectorAll<HTMLButtonElement>(
+      '[role="region"][aria-labelledby="billing-plans-heading"] button, [role="region"][aria-labelledby="billing-change-heading"] button, [role="region"][aria-labelledby="billing-cancel-heading"] button',
+    ));
+    const refreshButtons = Array.from(root.querySelectorAll<HTMLButtonElement>(".billing-refresh-controls button"));
     const options = Array.from(root.querySelectorAll<HTMLElement>(".billing-plan-option"));
     const wrap = root.querySelector<HTMLElement>(".usage-table-wrap");
     const creditCard = root.querySelector<HTMLElement>(".billing-credit-card");
@@ -212,6 +251,10 @@ async function measureBillingPage(page: Page): Promise<PageMetrics> {
       cardsOutsideViewport,
       enabledButtons: buttons.filter((button) => !button.disabled).length,
       totalButtons: buttons.length,
+      enabledMutatingButtons: mutatingButtons.filter((button) => !button.disabled).length,
+      totalMutatingButtons: mutatingButtons.length,
+      refreshButtonCount: refreshButtons.length,
+      refreshEnabled: refreshButtons.length === 1 && !refreshButtons[0]!.disabled,
       planOptionCount: options.length,
       planCards: options.map((option) => {
         const r = option.getBoundingClientRect();
@@ -262,6 +305,8 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
         strings.includedCredits.replace("{count}", await formatInPage(billingFixture.credits.includedRemaining)),
       );
       await expect(page.getByText(billingFixture.actions.disabledReason, { exact: true })).toBeVisible();
+      await expectDisabledBillingMutations(page, strings);
+      await expect(page.getByRole("button", { name: strings.refresh, exact: true })).toBeEnabled();
 
       const metrics = await measureBillingPage(page);
       const bodyScrollWidth = await page.evaluate(() => document.body.scrollWidth);
@@ -278,8 +323,12 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
         expect(metrics.pageOverflow, "page-level horizontal overflow").toBe(false);
         expect(bodyScrollWidth, "body scrollWidth must fit viewport").toBeLessThanOrEqual(width + 1);
         expect(metrics.cardsOutsideViewport, "plan/summary cards inside viewport").toBe(0);
-        expect(metrics.enabledButtons, "all plan change / checkout controls stay disabled").toBe(0);
-        expect(metrics.totalButtons).toBe(plans.length + 3);
+        expect(metrics.enabledButtons, "Refresh is the only enabled billing action").toBe(1);
+        expect(metrics.totalButtons, "all plan mutations plus Refresh are present").toBe(plans.length + 4);
+        expect(metrics.enabledMutatingButtons, "all named plan-change / cancellation controls stay disabled").toBe(0);
+        expect(metrics.totalMutatingButtons, "every mutating control is included in a named billing region").toBe(plans.length + 3);
+        expect(metrics.refreshButtonCount, "the read-only Refresh action is present once").toBe(1);
+        expect(metrics.refreshEnabled, "the read-only Refresh action is enabled").toBe(true);
 
         // Column structure by breakpoint band.
         const rows = [...new Set(metrics.planCards.map((card) => card.y))].sort((a, b) => a - b);
@@ -319,6 +368,10 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
           cardsOutsideViewport: metrics.cardsOutsideViewport,
           enabledButtons: metrics.enabledButtons,
           totalButtons: metrics.totalButtons,
+          enabledMutatingButtons: metrics.enabledMutatingButtons,
+          totalMutatingButtons: metrics.totalMutatingButtons,
+          refreshButtonCount: metrics.refreshButtonCount,
+          refreshEnabled: metrics.refreshEnabled,
           dir: metrics.dir,
           lang: metrics.lang,
           planCards: metrics.planCards,
@@ -330,6 +383,31 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
       }
     });
   }
+
+  test("Refresh is the only enabled billing action and performs only a read-only API request", async ({ authenticatedPage: page }) => {
+    await page.addInitScript((value) => window.localStorage.setItem("taslim-locale", value), "en");
+    await mockBillingSurface(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const billingMethods: string[] = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === `/api/workspaces/${WORKSPACE_ID}/billing`) billingMethods.push(request.method());
+    });
+
+    await page.goto("/account/billing");
+    await expect(page.locator(".billing-page")).toBeVisible();
+    const refresh = page.getByRole("button", { name: localized.en.refresh, exact: true });
+    await expect(refresh).toBeEnabled();
+    await expectDisabledBillingMutations(page, localized.en);
+
+    await page.waitForLoadState("networkidle");
+    const requestsBeforeRefresh = billingMethods.length;
+    expect(requestsBeforeRefresh, "the page has completed its initial billing read(s)").toBeGreaterThan(0);
+    await refresh.click();
+    await expect.poll(() => billingMethods.length).toBe(requestsBeforeRefresh + 1);
+    await expect(refresh).toBeEnabled();
+    expect(billingMethods.slice(requestsBeforeRefresh), "Refresh issues exactly one additional billing read").toEqual(["GET"]);
+    expect(billingMethods.every((method) => method === "GET"), "billing page actions never issue a mutating request").toBe(true);
+  });
 
   test("negative control aggregate: baseline run must detect the pre-PR collisions", async () => {
     test.skip(!BASELINE, "aggregate control only applies to the baseline (route CSS stripped) run");
