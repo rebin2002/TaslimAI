@@ -522,6 +522,47 @@ public sealed class GenerationStudioDisabledWorkerTests : IClassFixture<Disabled
         }
     }
 
+    [Theory]
+    [InlineData("taslim:dispatch-pending")]
+    [InlineData(null)]
+    public async Task Disabled_music_recovery_preserves_uncertain_provider_submission(string? providerExecutionId)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"music-disabled-recovery-{Guid.NewGuid():N}@example.com");
+        var job = NewExpiredRunningJob(Guid.NewGuid(), auth, GenerationJobTypes.MusicGenerate, DateTime.UtcNow);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.GenerationJobs.Add(job);
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = job.Id,
+                JobConcurrencyToken = job.ConcurrencyToken,
+                AttemptNumber = 1,
+                Capability = GenerationJobTypes.MusicGenerate,
+                Provider = "synthetic",
+                ProviderExecutionId = providerExecutionId,
+                IdempotencyKey = $"music:{job.Id:N}",
+                FinalizationKey = $"music-final:{job.Id:N}",
+                Status = GenerationProviderAttemptStatus.Started,
+                StartedAt = DateTime.UtcNow.AddMinutes(-1),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var terminal = await WaitForTerminal(client, job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed, terminal.ErrorCode);
+        Assert.Equal(new StudioDispatchCounts(0, 0, 0), factory.Services.GetRequiredService<GenerationStudioDispatchProbe>().Snapshot(job.Id));
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ChargedAmount);
+    }
+
     private static IEnumerable<string> ModuleTypes() =>
     [
         GenerationJobTypes.ResearchGenerate,

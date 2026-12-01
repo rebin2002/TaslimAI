@@ -1851,6 +1851,7 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
             var maxAutomaticRetries = Math.Max(0, settings.MaxAutomaticRetries);
             decimal? musicRecoveryCostUsd = null;
             var musicRecoveryProviderDeclaredNoCharge = false;
+            GenerationStudioUnavailable? musicUnavailableBeforeDispatch = null;
             GenerationProviderAttempt? expiredMusicAttempt = null;
             if (!automaticRedispatchAllowed)
             {
@@ -1869,7 +1870,11 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
                 }
                 else if (!evidence.DispatchMarkerOnly && !evidence.AmbiguousAttempt)
                 {
+                    // Only a proven pre-dispatch claim may use the current studio availability.
+                    // A disabled studio can still have a previous paid submission in flight.
                     musicRecoveryCostUsd = 0m;
+                    musicUnavailableBeforeDispatch = GenerationStudioAvailability.ForMusic(
+                        services.GetRequiredService<IOptions<MusicGenerationOptions>>().Value);
                 }
                 expiredMusicAttempt = await db.GenerationProviderAttempts
                     .Where(item => item.GenerationJobId == job.Id
@@ -1909,7 +1914,7 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
                 continue;
             }
 
-            if (!automaticRedispatchAllowed)
+            if (!automaticRedispatchAllowed && musicUnavailableBeforeDispatch is null)
                 logger.LogWarning("Music generation lease expired with the provider submission outcome unknown; automatic re-dispatch suppressed so no duplicate paid generation was created. JobId={JobId}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
                     job.Id, job.RetryCount, maxAutomaticRetries);
 
@@ -1917,10 +1922,10 @@ await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope
             // hazard; every other lane arrives only after exhausting its bounded retries.
             var terminalCode = automaticRedispatchAllowed
                 ? GenerationJobErrorCodes.Poisoned
-                : GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed;
+                : musicUnavailableBeforeDispatch?.Code ?? GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed;
             var terminalMessage = terminalCode == GenerationJobErrorCodes.Poisoned
                 ? PoisonJobMessage
-                : GenerationJobErrorMessages.For(terminalCode) ?? PoisonJobMessage;
+                : musicUnavailableBeforeDispatch?.Message ?? GenerationJobErrorMessages.For(terminalCode) ?? PoisonJobMessage;
             var poisonTerminalToken = Guid.NewGuid();
             await using var poisonFinalization = await db.Database.BeginTransactionAsync(cancellationToken);
             await movieExecutions.MarkFailedAsync(job.Id, expired.ConcurrencyToken, terminalCode, cancellationToken);
