@@ -213,12 +213,12 @@ public sealed class ChatController(
             return;
         }
 
-        var laterUserMessageExists = !existingRequestBelongsToTurn && await db.ChatMessages.AnyAsync(message =>
+        var targetWasSuperseded = !existingRequestBelongsToTurn && await db.ChatMessages.AnyAsync(message =>
             message.ConversationId == conversationId &&
-            message.Role == ChatMessageRole.User &&
+            (message.Role == ChatMessageRole.User || (message.Role == ChatMessageRole.Assistant && message.Status == ChatMessageStatus.Completed)) &&
             message.Sequence > assistant.Sequence,
             cancellationToken);
-        if (laterUserMessageExists)
+        if (targetWasSuperseded)
         {
             await WriteEventAsync("message.failed", new { code = "MESSAGE_NOT_REGENERABLE", message = "Regenerate the latest response before continuing the conversation." }, cancellationToken);
             return;
@@ -298,12 +298,12 @@ public sealed class ChatController(
                     return;
                 }
                 var assistantSequence = await ReserveNextMessageSequenceAsync(conversation.Id, cancellationToken);
-                var laterUserMessageExists = await db.ChatMessages.AnyAsync(message =>
+                var targetWasSuperseded = await db.ChatMessages.AnyAsync(message =>
                     message.ConversationId == conversation.Id &&
-                    message.Role == ChatMessageRole.User &&
+                    (message.Role == ChatMessageRole.User || (message.Role == ChatMessageRole.Assistant && message.Status == ChatMessageStatus.Completed)) &&
                     message.Sequence > replacedAssistantSequence,
                     cancellationToken);
-                if (laterUserMessageExists)
+                if (targetWasSuperseded)
                 {
                     await WriteEventAsync("message.failed", new { code = "MESSAGE_NOT_REGENERABLE", message = "Regenerate the latest response before continuing the conversation." }, cancellationToken);
                     return;
