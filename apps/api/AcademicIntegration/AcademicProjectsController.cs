@@ -42,7 +42,11 @@ public sealed record AcademicProjectCreateRequest(
     int? MinimumPeerReviewed,
     IReadOnlyList<string>? AllowedSourceTypes,
     bool? RequireFullText,
-    string? ProgrammeRequirements);
+    string? ProgrammeRequirements,
+    string? Deliverable = null,
+    string? PlannedMethods = null,
+    string? ResearchRationale = null,
+    int? UniversityWordLimit = null);
 
 public sealed record AcademicBudgetRequestDto(
     decimal? MaxTotalUsd,
@@ -106,7 +110,8 @@ public sealed record AcademicProjectSummaryDto(
     string? StateCode,
     long Revision,
     DateTime CreatedAtUtc,
-    DateTime UpdatedAtUtc);
+    DateTime UpdatedAtUtc,
+    bool CanDelete = false);
 
 public sealed record AcademicProjectDto(
     AcademicProjectSummaryDto Project,
@@ -137,12 +142,26 @@ public sealed record AcademicProjectDto(
     IReadOnlyList<AcademicTheme> Themes,
     IReadOnlyList<AcademicChapterDraft> Chapters,
     Guid? ReportJobId,
-    string WritingMode = "original");
+    string WritingMode = "original",
+    bool CanEditSources = false,
+    int MaxDiscoverySources = 120,
+    bool CanStartRevision = false,
+    string Deliverable = nameof(AcademicDeliverable.EvidenceReview),
+    string? PlannedMethods = null,
+    string? ResearchRationale = null,
+    AcademicReportAssessmentDto? Assessment = null,
+    IReadOnlyList<AcademicManuscriptSourceSummary>? ManuscriptSources = null);
+
+public sealed record AcademicReportAssessmentDto(string Kind, bool IsPreliminary, int ReviewedSourceCount,
+    int ReviewedPdfSourceCount, bool HasCrossSourceComparison);
 
 public sealed record AcademicWorkflowSourceDto(
     string SourceId, string Title, IReadOnlyList<string> Authors, int? Year,
     string SourceType, string AccessLevel, string? Abstract, string? Doi, string? Isbn,
-    string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote);
+    string? Url, string Screening, string? ScreeningReason, bool IsRetracted, string? AccessNote,
+    bool UserProvided = false, AcademicReviewedPdfDto? ReviewedPdf = null, bool NeedsEditorialReview = false, bool HasAuthorByline = false);
+
+public sealed record AcademicReviewedPdfDto(string FileName, int PageNumber, string Passage);
 
 public sealed record AcademicResearchPlanDto(
     int PlanVersion,
@@ -166,7 +185,11 @@ public sealed record AcademicResearchPlanDto(
     int? MinimumPeerReviewed,
     IReadOnlyList<string> AllowedSourceTypes,
     bool RequireFullText,
-    string? ProgrammeRequirements);
+    string? ProgrammeRequirements,
+    string Deliverable = nameof(AcademicDeliverable.EvidenceReview),
+    string? PlannedMethods = null,
+    string? ResearchRationale = null,
+    int? UniversityWordLimit = null);
 
 public sealed record AcademicSearchSpecificationDto(
     string Collection,
@@ -249,13 +272,15 @@ public sealed partial class AcademicProjectsController(
         [FromQuery] int pageSize = 20,
         CancellationToken cancellationToken = default)
     {
-        if (!await access.IsMemberAsync(GetUserId(), workspaceId, cancellationToken)) return Forbid();
+        var userId = GetUserId();
+        var personalOwner = await PersonalOwnerMembershipAsync(workspaceId, userId, cancellationToken);
+        if (personalOwner is null) return Forbid();
         var rows = await service.ListAsync(workspaceId, page, pageSize, cancellationToken);
         var total = await service.CountAsync(workspaceId, cancellationToken);
         Response.Headers["X-Page"] = Math.Clamp(page, 1, 10_000).ToString();
         Response.Headers["X-Page-Size"] = Math.Clamp(pageSize, 1, 100).ToString();
         Response.Headers["X-Total-Count"] = total.ToString();
-        return Ok(rows.Select(Summary).ToArray());
+        return Ok(rows.Select(row => Summary(row, userId, personalOwner.Value)).ToArray());
     }
 
     [HttpPost("api/workspaces/{workspaceId:guid}/academic-projects")]
@@ -275,10 +300,10 @@ public sealed partial class AcademicProjectsController(
         var outcome = await service.CreateAsync(workspaceId, input, cancellationToken, GetUserId());
         return outcome.Status switch
         {
+            AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, outcome.Code, "Project not found."),
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ when outcome.Created => Created($"/api/academic-projects/{outcome.Snapshot!.ProjectId}", await BuildDtoAsync(outcome, cancellationToken)),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -287,13 +312,13 @@ public sealed partial class AcademicProjectsController(
     {
         var (snapshot, failure) = await FencedLoadAsync(projectId, cancellationToken);
         if (failure is not null) return failure;
-        return Ok(await BuildDtoAsync(
+        return await ProjectResultAsync(
             new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,
                 Snapshot = snapshot,
             },
-            cancellationToken));
+            cancellationToken);
     }
 
     [HttpPost("api/academic-projects/{projectId:guid}/run")]
@@ -325,7 +350,7 @@ public sealed partial class AcademicProjectsController(
                     },
                 }),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -360,7 +385,7 @@ public sealed partial class AcademicProjectsController(
         {
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -397,7 +422,7 @@ public sealed partial class AcademicProjectsController(
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -429,7 +454,7 @@ public sealed partial class AcademicProjectsController(
             AcademicProjectServiceStatus.NotFound => ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."),
             AcademicProjectServiceStatus.Validation => ApiResults.Error(this, 400, outcome.Code, outcome.Detail),
             AcademicProjectServiceStatus.Conflict => ApiResults.Error(this, 409, outcome.Code, outcome.Detail),
-            _ => Ok(await BuildDtoAsync(outcome, cancellationToken)),
+            _ => await ProjectResultAsync(outcome, cancellationToken),
         };
     }
 
@@ -533,9 +558,22 @@ public sealed partial class AcademicProjectsController(
             return (null, ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."));
 
         var snapshot = await service.LoadFencedAsync(ownerWorkspace.Value, projectId, cancellationToken);
-        if (snapshot is null)
+        if (snapshot is null || !HasReadablePlanOwnership(snapshot) || (snapshot.HasPrivateSourceHistory
+            && AcademicWorkflowReport.OwnerUserId(snapshot) != GetUserId()))
             return (null, ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."));
         return (snapshot, null);
+    }
+
+    private async Task<IActionResult> ProjectResultAsync(AcademicProjectServiceResult outcome, CancellationToken cancellationToken)
+    {
+        var snapshot = outcome.Snapshot!;
+        // A peer can enter a route before a concurrent PDF attach and receive a newer snapshot
+        // from an idempotency replay. Check the actual response as well as the initial read.
+        if (!HasReadablePlanOwnership(snapshot) || (snapshot.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(snapshot) != GetUserId()) ||
+            !await access.IsMemberAsync(GetUserId(), snapshot.WorkspaceId, cancellationToken))
+            return ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found.");
+        var dto = await BuildDtoAsync(outcome, cancellationToken);
+        return outcome.Created ? Created($"/api/academic-projects/{snapshot.ProjectId}", dto) : Ok(dto);
     }
 
     private async Task<AcademicProjectDto> BuildDtoAsync(AcademicProjectServiceResult outcome, CancellationToken cancellationToken)
@@ -549,7 +587,7 @@ public sealed partial class AcademicProjectsController(
         var screening = snapshot.Screening.ToLookup(item => item.SourceId, StringComparer.Ordinal);
         var ownsReport = snapshot.ReportJobId.HasValue && AcademicWorkflowReport.OwnerUserId(snapshot) == GetUserId();
         return new AcademicProjectDto(
-            Summary(snapshot),
+            Summary(snapshot, await CanDeletePlanAsync(snapshot, GetUserId(), cancellationToken)),
             [.. snapshot.Stages.Select(stage => new AcademicStageDto(
                 stage.Stage.ToString(),
                 stage.State.ToString(),
@@ -603,10 +641,25 @@ public sealed partial class AcademicProjectsController(
                     source.IdentifierKind == AcademicIdentifierKind.Doi ? source.IdentifierValue : null,
                     source.IdentifierKind == AcademicIdentifierKind.Isbn ? source.IdentifierValue : null,
                     AcademicSources.AcademicProviderLinkPolicy.Project(source.Url),
-                    review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote);
+                    review?.Decision.ToString() ?? "Pending", review?.Reason, source.IsRetracted, source.AccessNote,
+                    source.UserProvided, source.ReviewedPdf is { } pdf
+                        ? new AcademicReviewedPdfDto(pdf.FileName, pdf.PageNumber, pdf.Passage) : null, source.NeedsEditorialReview, source.AuthorByline is { Count: > 0 });
             })],
             snapshot.Evidence, snapshot.Themes, ownsReport ? AcademicWritingStyle.ActiveChapters(snapshot) : snapshot.Chapters,
-            ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original");
+            ownsReport ? snapshot.ReportJobId : null, ownsReport ? AcademicWritingStyle.Mode(snapshot) : "original",
+            service.CanEditSources(snapshot, GetUserId()), snapshot.Request.MaxDiscoverySources,
+            AcademicWorkflowReport.HasVerifiedReport(snapshot) && service.ConnectedStages.Contains(AcademicStage.Plan),
+            snapshot.Request.Deliverable.ToString(), snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale,
+            Assessment(snapshot), ownsReport ? [.. snapshot.ManuscriptSources.Select(item => new AcademicManuscriptSourceSummary(
+                item.Evidence.EvidenceId, item.Source.SourceId, item.Source.Title, item.Evidence.Content, item.Evidence.Locator))] : null);
+    }
+
+    private static AcademicReportAssessmentDto? Assessment(AcademicWorkflowSnapshot snapshot)
+    {
+        if (snapshot.Evidence.Count == 0) return null;
+        var quality = AcademicReportQuality.Assess(snapshot);
+        return new(quality.Kind.ToString(), quality.IsPreliminary, quality.ReviewedSourceCount, quality.ReviewedPdfSourceCount,
+            quality.HasCrossSourceComparison);
     }
 
     private static AcademicResearchPlanDto ToPlan(AcademicResearchPlan plan) => new(
@@ -642,7 +695,7 @@ public sealed partial class AcademicProjectsController(
         plan.MinimumPeerReviewed,
         plan.AllowedSourceTypes,
         plan.RequireFullText,
-        plan.ProgrammeRequirements);
+        plan.ProgrammeRequirements, plan.Deliverable.ToString(), plan.PlannedMethods, plan.ResearchRationale, plan.UniversityWordLimit);
 
     private static AcademicVerificationDto ToVerification(AcademicWorkflowSnapshot snapshot) => new(
         snapshot.Verification!.Passed,
@@ -657,24 +710,25 @@ public sealed partial class AcademicProjectsController(
         issue.Severity.ToString(),
         issue.Stage.ToString());
 
-    private static AcademicProjectSummaryDto Summary(AcademicWorkflowProjectEntity row)
+    private static AcademicProjectSummaryDto Summary(AcademicWorkflowProjectEntity row, Guid userId, bool personalOwner)
     {
         var snapshot = SafeDeserialize(row.SnapshotJson);
         return new AcademicProjectSummaryDto(
             row.ProjectId,
             row.WorkspaceId,
             row.RequestKey,
-            snapshot?.Request.ResearchQuestion ?? string.Empty,
-            snapshot?.Request.Discipline ?? string.Empty,
-            snapshot?.Request.Level.ToString() ?? "Masters",
+            snapshot?.Request?.ResearchQuestion ?? string.Empty,
+            snapshot?.Request?.Discipline ?? string.Empty,
+            snapshot?.Request?.Level.ToString() ?? "Masters",
             row.State,
             row.StateCode,
             row.Revision,
             row.CreatedAtUtc,
-            row.UpdatedAtUtc);
+            row.UpdatedAtUtc,
+            snapshot is not null && (RecordedPlanDeletePermission(snapshot, userId) ?? personalOwner));
     }
 
-    private static AcademicProjectSummaryDto Summary(AcademicWorkflowSnapshot snapshot) => new(
+    private static AcademicProjectSummaryDto Summary(AcademicWorkflowSnapshot snapshot, bool canDelete) => new(
         snapshot.ProjectId,
         snapshot.WorkspaceId,
         snapshot.RequestKey,
@@ -685,13 +739,14 @@ public sealed partial class AcademicProjectsController(
         snapshot.StateCode,
         snapshot.Revision,
         snapshot.CreatedAtUtc,
-        snapshot.UpdatedAtUtc);
+        snapshot.UpdatedAtUtc,
+        canDelete);
 
     private static AcademicWorkflowSnapshot? SafeDeserialize(string json)
     {
         try
         {
-            return AcademicWorkflowSerialization.Deserialize(json);
+            return JsonSerializer.Deserialize<AcademicWorkflowSnapshot>(json, AcademicWorkflowSerialization.Options);
         }
         catch (JsonException)
         {
@@ -724,6 +779,16 @@ public sealed partial class AcademicProjectsController(
     private Guid GetUserId() => Guid.Parse(
         User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? throw new InvalidOperationException("Authenticated user identifier is missing."));
 
+    private static bool TryReadDeliverable(string? value, out AcademicDeliverable? deliverable)
+    {
+        deliverable = null;
+        if (value is null) return true;
+        if (!Enum.TryParse<AcademicDeliverable>(value, true, out var parsed)
+            || !string.Equals(value.Trim(), Enum.GetName(parsed), StringComparison.OrdinalIgnoreCase)) return false;
+        deliverable = parsed;
+        return true;
+    }
+
     private static (AcademicProjectCreateInput? Input, string? Error) ParseCreateInput(
         AcademicProjectCreateRequest request,
         string? idempotencyKey)
@@ -738,6 +803,8 @@ public sealed partial class AcademicProjectsController(
         if (string.IsNullOrWhiteSpace(request.Discipline))
             return (null, "The discipline is required.");
 
+        if (!TryReadDeliverable(request.Deliverable, out var deliverable))
+            return (null, "Choose a dissertation, research proposal, or evidence review.");
         var level = ParseEnum<AcademicResearchLevel>(request.Level, AcademicResearchLevel.Masters);
         var method = ParseEnum<AcademicMethod>(request.Method, AcademicMethod.SystematicReview);
         var methods = new List<AcademicMethod>();
@@ -797,12 +864,16 @@ public sealed partial class AcademicProjectsController(
                 .Where(h => !string.IsNullOrWhiteSpace(h))
                 .Select(h => h.Trim())
                 .ToArray(),
+            Deliverable = deliverable ?? AcademicDeliverable.EvidenceReview,
+            PlannedMethods = request.PlannedMethods,
+            ResearchRationale = request.ResearchRationale,
             WorkingTitle = request.WorkingTitle?.Trim(),
             GeographicScope = request.GeographicScope?.Trim(),
             PopulationOrContext = request.PopulationOrContext?.Trim(),
             TimePeriod = request.TimePeriod?.Trim(),
             SubQuestions = (request.SubQuestions ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()).ToArray(),
             Keywords = (request.Keywords ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()).ToArray(),
+            UniversityWordLimit = request.UniversityWordLimit,
             MinimumSources = request.MinimumSources,
             MinimumPeerReviewed = request.MinimumPeerReviewed,
             AllowedSourceTypes = (request.AllowedSourceTypes ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()).ToArray(),
