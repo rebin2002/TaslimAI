@@ -234,6 +234,63 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     }
 
     [Fact(Timeout = 90_000)]
+    public async Task Cancellation_at_publication_fence_preserves_a_known_receipt_without_publishing_or_charging()
+    {
+        var gate = factory.InstallGate();
+        using var client = factory.CreateClient();
+        var auth = await Register(client);
+        var created = await CreateDocumentJob(client, auth.PersonalWorkspace.Id);
+
+        await gate.ProviderStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        gate.ReleaseProvider();
+        await gate.PublisherStarted.WaitAsync(TimeSpan.FromSeconds(20));
+
+        const decimal reportedCostUsd = 0.0012m;
+        // Model #519's provider-free durable receipt write after handler return but
+        // before publication. The worker still holds a stale Started attempt copy.
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var attempt = await db.GenerationProviderAttempts.SingleAsync(item => item.GenerationJobId == created.Job.Id);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            attempt.ActualProviderCostUsd = reportedCostUsd;
+            attempt.ActualProviderCostKnown = true;
+            attempt.Currency = UsageCurrencies.Usd;
+            await db.SaveChangesAsync();
+        }
+
+        var cancel = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{created.Job.Id}/cancel", null);
+        Assert.Equal(HttpStatusCode.Accepted, cancel.StatusCode);
+        await WaitForCancellationVisible(client, created.Job.Id);
+        gate.ReleasePublisher();
+
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal(GenerationJobStatus.Cancelled.ToString(), terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.DocumentCancelled, terminal.ErrorCode);
+        Assert.DoesNotContain("assetId", terminal.ResultJson ?? string.Empty);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await verifyDb.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+        Assert.False(await verifyDb.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
+
+        var finalizedAttempt = Assert.Single(await verifyDb.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, finalizedAttempt.Status);
+        Assert.Equal("Cancelled", finalizedAttempt.ResultClassification);
+        Assert.Equal(GenerationJobErrorCodes.Cancelled, finalizedAttempt.FailureCode);
+        Assert.Equal(reportedCostUsd, finalizedAttempt.ActualProviderCostUsd);
+        Assert.True(finalizedAttempt.ActualProviderCostKnown);
+        Assert.Equal(UsageCurrencies.Usd, finalizedAttempt.Currency);
+        Assert.NotNull(finalizedAttempt.CompletedAt);
+
+        var usage = await verifyDb.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
+        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(0m, usage.ChargedAmount);
+    }
+
+    [Fact(Timeout = 90_000)]
     public async Task Cancellation_observed_by_the_linked_worker_token_still_finalizes_the_attempt_and_keeps_the_export_unpublished()
     {
         var gate = factory.InstallGate();

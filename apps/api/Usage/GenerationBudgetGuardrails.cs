@@ -134,6 +134,7 @@ public sealed class GenerationBudgetService(
         var finalStatus = status;
         var finalActualCost = actualCostKnown ? actualProviderCostUsd : null;
         var finalActualCostKnown = actualCostKnown && actualProviderCostUsd.HasValue;
+        var preserveExistingReceiptOnUnknownCancellation = status == GenerationProviderAttemptStatus.Cancelled && !actualCostKnown;
         var finalFailureCode = failureCode;
         var finalClassification = status.ToString();
         var finalRateLimited = HasFailureToken(failureCode, "RATE_LIMIT");
@@ -156,8 +157,8 @@ public sealed class GenerationBudgetService(
             .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, finalStatus)
-                .SetProperty(item => item.ActualProviderCostUsd, finalActualCost)
-                .SetProperty(item => item.ActualProviderCostKnown, finalActualCostKnown)
+                .SetProperty(item => item.ActualProviderCostUsd, item => preserveExistingReceiptOnUnknownCancellation ? item.ActualProviderCostUsd : finalActualCost)
+                .SetProperty(item => item.ActualProviderCostKnown, item => preserveExistingReceiptOnUnknownCancellation ? item.ActualProviderCostKnown : finalActualCostKnown)
                 .SetProperty(item => item.FailureCode, finalFailureCode)
                 .SetProperty(item => item.ResultClassification, finalClassification)
                 .SetProperty(item => item.RateLimited, finalRateLimited)
@@ -168,6 +169,20 @@ public sealed class GenerationBudgetService(
 
         if (affectedRows == 1)
         {
+            if (preserveExistingReceiptOnUnknownCancellation)
+            {
+                // The receipt may have been recorded after this scope loaded the attempt.
+                // Adopt the durable values before SaveChanges so the stale tracked copy
+                // cannot erase spend evidence used by shared-budget admission.
+                var committedReceipt = await db.GenerationProviderAttempts
+                    .AsNoTracking()
+                    .Where(item => item.Id == attempt.Id)
+                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown })
+                    .SingleAsync(cancellationToken);
+                finalActualCost = committedReceipt.ActualProviderCostUsd;
+                finalActualCostKnown = committedReceipt.ActualProviderCostKnown;
+            }
+
             // This finalization is the committed winner; mirror it onto the local copy
             // so the caller and any later flush of this context agree with the database.
             ApplyFinalization(attempt, finalStatus, finalActualCost, finalActualCostKnown, finalFailureCode, finalClassification, finalRateLimited, finalTimedOut, finalQualityRejected, finalCompletedAt);
