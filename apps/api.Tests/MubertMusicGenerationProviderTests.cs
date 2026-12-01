@@ -297,6 +297,21 @@ public sealed class MubertMusicGenerationProviderTests
         Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
+    [Theory]
+    [InlineData("not-json")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{}}")]
+    public async Task Successful_create_response_without_a_usable_track_id_is_unconfirmed(string body)
+    {
+        var handler = new MubertHandler((_, _) => Json(HttpStatusCode.OK, body));
+        var provider = CreateProvider(handler);
+
+        await Assert.ThrowsAsync<MusicProviderSubmissionUnconfirmedException>(() => provider.GenerateAsync(Input()));
+
+        Assert.Single(handler.Requests);
+        Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
     [Fact]
     public async Task Cancellation_before_dispatch_is_ordinary_and_sends_no_create()
     {

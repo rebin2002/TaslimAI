@@ -475,6 +475,20 @@ public sealed class StableAudioMusicGenerationProviderTests
         Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
+    [Theory]
+    [InlineData("{\"errors\":[\"prompt rejected by moderation\"],\"moderation\":\"blocked\"}")]
+    [InlineData("{\"errors\":[\"invalid prompt parameters\"]}")]
+    public async Task Result_lookup_error_text_does_not_prove_terminal_failure_or_no_charge(string body)
+    {
+        // A failed lookup response is not the generation's own terminal result. Its status or message may
+        // describe the request rather than the accepted generation, so retry release cannot infer no charge.
+        var handler = new StableAudioHandler((_, _) => Json(HttpStatusCode.BadRequest, body));
+        var provider = CreateProvider(handler);
+        var result = await provider.ReconcileAcceptedSubmissionAsync("result-declined");
+        Assert.Equal(MusicSubmissionOutcome.Unknown, result.Outcome);
+        Assert.False(result.ProviderDeclaresNoCharge);
+    }
+
     [Fact]
     public async Task Cancellation_before_dispatch_is_ordinary_and_sends_no_create()
     {
