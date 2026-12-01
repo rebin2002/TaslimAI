@@ -44,7 +44,7 @@ public sealed class AcademicSourceDiscoveryServiceTests
         public string ProviderKey => "crossref";
         public bool IsConfigured { get; } = true;
         public int CallCount { get; private set; }
-        public Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default)
+        public Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
         {
             CallCount++;
             return behavior(doi);
@@ -73,7 +73,7 @@ public sealed class AcademicSourceDiscoveryServiceTests
         public bool IsConfigured { get; } = true;
         public int CallCount { get; private set; }
 
-        public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default)
+        public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
         {
             CallCount++;
             await Task.Delay(delay, cancellationToken);
@@ -114,6 +114,38 @@ public sealed class AcademicSourceDiscoveryServiceTests
     {
         var options = AcademicFixture.Defaults(configure);
         return new AcademicSourceDiscoveryService(works, books, validators, AcademicFixture.Wrapped(options), NullLogger<AcademicSourceDiscoveryService>.Instance);
+    }
+
+    [Theory]
+    [InlineData("OpenAlexWorks", 1, 0, 0, 0)]
+    [InlineData("CrossrefWorks", 0, 1, 0, 0)]
+    [InlineData("BookCatalogs", 0, 0, 1, 1)]
+    public async Task Dedicated_text_search_visits_only_the_requested_catalogs(string scope,
+        int openAlexCalls, int crossrefCalls, int openLibraryCalls, int googleBookCalls)
+    {
+        var openAlex = new FakeWorkProvider("openalex", true);
+        var crossref = new FakeWorkProvider("crossref", true);
+        var googleWorks = new FakeWorkProvider("googlebooks", true);
+        var googleBooks = new FakeBookProvider("googlebooks", true);
+        var openLibrary = new FakeBookProvider("openlibrary", true);
+        var service = Create([openAlex, crossref, googleWorks], [openLibrary, googleBooks], []);
+        await service.DiscoverAsync(new AcademicDiscoveryQuery { Scope = Enum.Parse<AcademicCatalogSearchScope>(scope), SearchTerm = "market access" });
+        Assert.Equal(openAlexCalls, openAlex.CallCount);
+        Assert.Equal(crossrefCalls, crossref.CallCount);
+        Assert.Equal(openLibraryCalls, openLibrary.SearchCallCount);
+        Assert.Equal(googleBookCalls, googleBooks.SearchCallCount);
+        Assert.Equal(0, googleWorks.CallCount);
+    }
+
+    [Fact]
+    public async Task Open_access_search_with_only_a_registration_catalog_is_unavailable_without_sending()
+    {
+        var crossref = new FakeWorkProvider("crossref", true);
+        var service = Create([crossref], [], []);
+        var result = await service.DiscoverAsync(new AcademicDiscoveryQuery { SearchTerm = "market access", OpenAccessOnly = true });
+        Assert.True(result.NoProvidersConfigured);
+        Assert.Equal(0, crossref.CallCount);
+        Assert.Empty(result.Sources);
     }
 
     [Fact]

@@ -29,7 +29,8 @@
  * `AcademicScholarlySearchResults.test.tsx`, `api.academicSources.test.ts` and the
  * API integration tests under `apps/api.Tests/AcademicSources`.
  */
-import { execSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
@@ -38,7 +39,7 @@ const webRoot = process.cwd();
 const harnessCache = path.resolve(webRoot, "../../node_modules/.cache/taslim-academic-harness");
 // Playwright runs specs in parallel workers, so each worker builds into its own
 // directory: two concurrent `vite build` calls must not write one output tree.
-const harnessOut = path.join(harnessCache, `worker-${process.pid}`);
+const harnessOut = path.join(harnessCache, `worker-${randomUUID()}`);
 const harnessOrigin = "https://academic-harness.test";
 
 /** Synthetic identities. Both are fictitious; neither names a real account. */
@@ -63,7 +64,7 @@ const questionField = (page: Page): Locator => page.getByLabel("Research questio
 const sourceTitleField = (page: Page): Locator => page.locator('[id$="-source-title"]');
 const sourceAuthorsField = (page: Page): Locator => page.locator('[id$="-source-authors"]');
 const chapterNoteField = (page: Page): Locator => page.getByLabel("Notes for section 1", { exact: false });
-const saveDraftButton = (page: Page): Locator => page.getByRole("button", { name: "Save draft", exact: true });
+const saveDraftButton = (page: Page): Locator => page.getByRole("button", { name: "Save local draft", exact: true });
 const searchField = (page: Page): Locator => page.getByLabel("Search scholarly records", { exact: false });
 const searchSubmit = (page: Page): Locator => page.getByRole("button", { name: "Search", exact: true });
 
@@ -177,20 +178,38 @@ async function addSource(page: Page, title: string, authors: string): Promise<vo
   await expect(page.getByText(title).first()).toBeVisible();
 }
 
-function openTab(page: Page, name: RegExp): Promise<void> {
-  return page.getByRole("tab", { name }).click();
+async function openTab(page: Page, name: "Plan" | "Sources" | "Chapters") {
+  const tab = page.getByRole("tab", { name, exact: true });
+  await tab.click();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+
+  if (name === "Plan") {
+    await expect(questionField(page)).toBeVisible();
+    return;
+  }
+
+  // The new workspace loads its saved-project list before showing the local notebook.
+  const notebook = page.getByRole("tabpanel").locator("details").filter({
+    has: page.locator("summary").filter({ hasText: /^Notebook on this device$/ }),
+  });
+  const summary = notebook.locator(":scope > summary");
+  await expect(summary).toBeVisible();
+  if (!(await notebook.evaluate(details => details.hasAttribute("open")))) await summary.click();
+  await expect(name === "Sources" ? sourceTitleField(page) : chapterNoteField(page)).toBeVisible();
 }
 
-/** The search surface sits behind a tab in the mounted-container modes and is the whole page in `panel`. */
+/** The mounted studio keeps the local scholarly search inside its Sources notebook. */
 async function showSources(page: Page, mode: HarnessMode): Promise<void> {
-  if (mode !== "panel") await openTab(page, /^Sources/);
+  if (mode !== "panel") await openTab(page, "Sources");
+  await expect(searchField(page)).toBeVisible();
 }
 
 function buildHarness(): void {
-  execSync(
-    `npx vite build --config e2e/academic-identity-mount/vite.harness.config.ts --outDir ${harnessOut} --emptyOutDir`,
-    { cwd: webRoot, stdio: "pipe" },
-  );
+  execFileSync("npx", ["vite", "build", "--config", "e2e/academic-identity-mount/vite.harness.config.ts"], {
+    cwd: webRoot,
+    env: { ...process.env, TASLIM_ACADEMIC_HARNESS_OUT: harnessOut },
+    stdio: "pipe",
+  });
 }
 
 async function serveHarness(page: Page): Promise<void> {
@@ -277,9 +296,9 @@ async function saveDraft(page: Page): Promise<void> {
 /** Student A's work, spanning three sub-components plus one unsubmitted form. */
 async function fillStudentAWork(page: Page): Promise<void> {
   await questionField(page).fill(MARK_A_QUESTION);
-  await openTab(page, /^Sources/);
+  await openTab(page, "Sources");
   await addSource(page, MARK_A_SOURCE, "Alpha, A.");
-  await openTab(page, /^Chapters/);
+  await openTab(page, "Chapters");
   await chapterNoteField(page).fill(MARK_A_NOTE);
 }
 
@@ -310,7 +329,7 @@ for (const mode of ["studio", "workspace"] as const) {
       await expectNoAlphaData(page);
 
       // Committed records from the last session must be gone, not merely hidden.
-      await openTab(page, /^Sources/);
+      await openTab(page, "Sources");
       await expect(page.getByText("No sources yet", { exact: false })).toBeVisible();
       // The nested source form's unsubmitted buffers belonged to the last student too.
       await expect(sourceTitleField(page)).toHaveValue("");
@@ -337,7 +356,7 @@ for (const mode of ["studio", "workspace"] as const) {
       await setIdentity(page, studentB);
       await expect(questionField(page)).toHaveValue("");
       await questionField(page).fill(MARK_B_QUESTION);
-      await openTab(page, /^Sources/);
+      await openTab(page, "Sources");
       await addSource(page, MARK_B_SOURCE, "Beta, B.");
       await saveDraft(page);
 
@@ -347,7 +366,7 @@ for (const mode of ["studio", "workspace"] as const) {
 
       await setIdentity(page, studentB);
       await expect(questionField(page)).toHaveValue(MARK_B_QUESTION);
-      await openTab(page, /^Sources/);
+      await openTab(page, "Sources");
       await expect(page.getByText(MARK_B_SOURCE).first()).toBeVisible();
       await expect(page.getByText(MARK_A_SOURCE)).toHaveCount(0);
     });
@@ -364,7 +383,7 @@ for (const mode of ["studio", "workspace"] as const) {
 
       await setIdentity(page, studentA);
       await expect(questionField(page)).toHaveValue(MARK_A_QUESTION);
-      await openTab(page, /^Chapters/);
+      await openTab(page, "Chapters");
       await expect(chapterNoteField(page)).toHaveValue(MARK_A_NOTE);
     });
 
@@ -387,7 +406,7 @@ for (const mode of ["studio", "workspace"] as const) {
 
       await expect(questionField(page)).toHaveValue(MARK_A_QUESTION);
       await expect(page.getByText(MARK_B_QUESTION)).toHaveCount(0);
-      await openTab(page, /^Sources/);
+      await openTab(page, "Sources");
       await expect(page.getByText(MARK_A_SOURCE).first()).toBeVisible();
       await expect(page.getByText(MARK_B_SOURCE)).toHaveCount(0);
 
@@ -416,18 +435,19 @@ for (const mode of ["studio", "workspace"] as const) {
     test("keeps the current student's work when the host re-renders with an equal scope", async ({ page }) => {
       await openHarness(page, studentA, mode);
       await questionField(page).fill(MARK_A_QUESTION);
-      await openTab(page, /^Sources/);
+      await openTab(page, "Sources");
       await addSource(page, MARK_A_SOURCE, "Alpha, A.");
-      await openTab(page, /^Chapters/);
+      await openTab(page, "Chapters");
       await chapterNoteField(page).fill(MARK_A_NOTE);
 
       // Same user, same workspace, a brand-new object - e.g. a session refresh.
       await setIdentity(page, { ...studentA });
+      await openTab(page, "Plan");
 
       await expect(questionField(page)).toHaveValue(MARK_A_QUESTION);
-      await openTab(page, /^Sources/);
+      await openTab(page, "Sources");
       await expect(page.getByText(MARK_A_SOURCE).first()).toBeVisible();
-      await openTab(page, /^Chapters/);
+      await openTab(page, "Chapters");
       await expect(chapterNoteField(page)).toHaveValue(MARK_A_NOTE);
     });
 
@@ -458,6 +478,16 @@ for (const mode of ["studio", "workspace"] as const) {
 async function lateSearchAnswerStaysWithItsStudent(page: Page, mode: HarnessMode): Promise<void> {
   const mock = createSearchMock([studentA.workspaceId, studentB.workspaceId]);
   await openHarness(page, studentA, mode, mock);
+  let projectListHeldUntilSources = false;
+  if (mode !== "panel") {
+    // Reproduce switching to Sources while B's project list is still in flight.
+    // A completed tab click does not yet mean the notebook can be opened.
+    await page.route(`**/api/workspaces/${studentB.workspaceId}/academic-projects?*`, async route => {
+      await expect(page.getByRole("tab", { name: "Sources", exact: true })).toHaveAttribute("aria-selected", "true");
+      projectListHeldUntilSources = true;
+      await route.fulfill({ json: [] });
+    });
+  }
   await showSources(page, mode);
 
   // Student A starts a search and leaves before the catalogs answer.
@@ -471,6 +501,7 @@ async function lateSearchAnswerStaysWithItsStudent(page: Page, mode: HarnessMode
   // A's answer is released only now, into a page that belongs to somebody else.
   mock.gates[studentA.workspaceId].release();
   await showSources(page, mode);
+  if (mode !== "panel") expect(projectListHeldUntilSources).toBe(true);
   await expect(page.getByText(MARK_A_RECORD)).toHaveCount(0);
   // The query A typed was A's too: the box is empty rather than pre-filled with their topic.
   await expect(searchField(page)).toHaveValue("");

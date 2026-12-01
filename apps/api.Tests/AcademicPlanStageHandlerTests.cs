@@ -80,15 +80,11 @@ public sealed class AcademicPlanStageHandlerTests
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("instructions embedded", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("exact edition", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(plan.InclusionCriteria, criterion => criterion.Contains("sibling edition", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(6, plan.SearchStrategy.Count);
-        Assert.Contains(plan.SearchStrategy, search => search.Query == "pharmaceutical market access Kurdistan Region of Iraq");
-        Assert.All(plan.SearchStrategy, search =>
-        {
-            Assert.True(search.Query.Length <= 500);
-            Assert.Contains("Kurdistan", search.Query, StringComparison.OrdinalIgnoreCase);
-        });
-        Assert.Contains("Kurdistan Region of Iraq", plan.SearchStrategy[0].Query, StringComparison.Ordinal);
-        Assert.Contains("Regulated medicines and patients", plan.SearchStrategy[0].Query, StringComparison.Ordinal);
+        var queries = plan.SearchStrategy.Select(spec => spec.Query).Distinct().ToArray();
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "medicine regulation Iraq",
+            "pharmaceutical market access" }, queries);
+        Assert.All(queries, query => Assert.Equal(3, plan.SearchStrategy.Count(spec => spec.Query == query)));
+        Assert.DoesNotContain(queries, query => query.Contains("patients") || query.Contains("2012"));
     }
 
     [Fact]
@@ -130,7 +126,7 @@ public sealed class AcademicPlanStageHandlerTests
     }
 
     [Fact]
-    public async Task Long_questions_are_split_without_losing_late_keywords_or_scope_terms()
+    public async Task Long_briefs_use_targeted_terms_and_keep_scope_and_methodology_in_the_plan()
     {
         var longQuestion = string.Join(" ", Enumerable.Range(0, 90).Select(index => $"research-term-{index}")) + " question-tail-marker";
         var request = AcademicWorkflowFixtures.Request("long-query-plan") with
@@ -160,17 +156,66 @@ public sealed class AcademicPlanStageHandlerTests
 
         var outcome = await new AcademicPlanStageHandler().ExecuteAsync(context, CancellationToken.None);
         var plan = Assert.IsType<AcademicResearchPlan>(outcome.Output!.Plan);
-        var queries = plan.SearchStrategy.Select(search => search.Query).ToArray();
+        var queries = plan.SearchStrategy.Select(search => search.Query).Distinct().ToArray();
+        Assert.Equal(new[] { "reimbursement Kurdistan", "market-access-keyword Iraq", "reimbursement" }, queries);
+        Assert.Equal(longQuestion, plan.ResearchQuestion);
+        Assert.Equal(request.PopulationOrContext, plan.PopulationOrContext);
+        Assert.Equal(request.TimePeriod, plan.TimePeriod);
+    }
 
-        Assert.True(queries.Length > 3);
-        Assert.All(queries, query => Assert.InRange(query.Length, 1, 500));
-        var allQueries = string.Join(" ", queries);
-        Assert.Contains("research-term-0", allQueries, StringComparison.Ordinal);
-        Assert.Contains("question-tail-marker", allQueries, StringComparison.Ordinal);
-        Assert.Contains("market-access-keyword", allQueries, StringComparison.Ordinal);
-        Assert.Contains("Kurdistan Region of Iraq", allQueries, StringComparison.Ordinal);
-        Assert.Contains("Regulated medicines and patients across the Kurdistan Region", allQueries, StringComparison.Ordinal);
-        Assert.Contains("2012-2025", allQueries, StringComparison.Ordinal);
+    [Fact]
+    public void Regional_searches_use_the_field_and_process_repeated_in_the_students_distinct_keywords()
+    {
+        var brief = AcademicWorkflowFixtures.Request("regional-business-question") with
+        {
+            GeographicScope = "Kurdistan Region of Iraq",
+            Keywords = ["pharmaceutical market access", "regulatory affairs", "Kurdistan Region of Iraq",
+                "strategic decision-making", "pharmaceutical companies", "regulatory authorities",
+                "stakeholder engagement", "Kurdistan Medicines Control Authority"],
+            PopulationOrContext = "Purposive sampling and semi-structured interviews with company employees.",
+        };
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "pharmaceutical regulation Iraq",
+            "pharmaceutical market access" }, AcademicPlanSearchQueries.Build(brief));
+        Assert.Contains("regulatory affairs", brief.Keywords);
+    }
+
+    [Fact]
+    public void A_literal_regulatory_phrase_stays_intact_in_scoped_and_global_queries()
+    {
+        var brief = AcademicWorkflowFixtures.Request("energy-question") with
+        {
+            Keywords = ["renewable energy", "regulatory affairs"], GeographicScope = "Kenya",
+        };
+        Assert.Equal(new[] { "renewable energy Kenya", "regulatory affairs Kenya", "renewable energy" },
+            AcademicPlanSearchQueries.Build(brief));
+        Assert.Equal(new[] { "regulatory affairs Kenya", "regulatory affairs" },
+            AcademicPlanSearchQueries.Build(brief with { Keywords = ["regulatory affairs"] }));
+    }
+
+    [Theory]
+    [InlineData("Coastal district of Sierra Leone", "teacher retention Coastal", "school funding Sierra Leone")]
+    [InlineData("Papua New Guinea", "teacher retention Papua New Guinea", "school funding Papua New Guinea")]
+    [InlineData("Türkiye and Greece", "teacher retention Türkiye and Greece", "school funding Türkiye and Greece")]
+    [InlineData("京都府", "teacher retention 京都府", "school funding 京都府")]
+    public void School_policy_queries_preserve_compound_places_and_only_split_explicitly_nested_scopes(
+        string scope, string local, string policy)
+    {
+        var brief = AcademicWorkflowFixtures.Request("education-question") with
+        {
+            Keywords = ["teacher retention", "school funding", scope], GeographicScope = scope,
+        };
+        Assert.Equal(new[] { local, policy, "teacher retention" }, AcademicPlanSearchQueries.Build(brief));
+    }
+
+    [Fact]
+    public void A_global_plan_retains_secondary_subjects_without_splitting_their_phrases()
+    {
+        var brief = AcademicWorkflowFixtures.Request("global-education-question") with
+        {
+            Keywords = ["teacher retention", "school funding", "early career teachers"], GeographicScope = null,
+        };
+        Assert.Equal(new[] { "teacher retention", "school funding early career teachers" },
+            AcademicPlanSearchQueries.Build(brief));
     }
 
     [Fact]
