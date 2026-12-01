@@ -47,9 +47,7 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
     {
         await using var smtp = new LoopbackSmtpCaptureServer(SyntheticSmtpUsername, SyntheticSmtpPassword);
         var previousValidationCallback = ServicePointManager.ServerCertificateValidationCallback;
-        ServicePointManager.ServerCertificateValidationCallback = (_, certificate, _, _) =>
-            certificate is not null
-            && string.Equals(certificate.GetCertHashString(), smtp.CertificateThumbprint, StringComparison.OrdinalIgnoreCase);
+        ServicePointManager.ServerCertificateValidationCallback = null;
 
         try
         {
@@ -379,6 +377,7 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
         private readonly string password;
         private readonly TcpListener listener;
         private readonly CancellationTokenSource stop = new();
+        private readonly X509Certificate2 rootCertificate;
         private readonly X509Certificate2 certificate;
         private readonly ConcurrentQueue<CapturedSmtpMessage> messages = new();
         private readonly SemaphoreSlim messageAvailable = new(0);
@@ -386,7 +385,6 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
         private readonly Task acceptLoop;
 
         public int Port { get; }
-        public string CertificateThumbprint => certificate.Thumbprint;
         public int CapturedCount => messages.Count;
         public IReadOnlyList<CapturedSmtpMessage> Messages => messages.ToArray();
 
@@ -394,7 +392,9 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
         {
             this.username = username;
             this.password = password;
-            certificate = CreateServerCertificate();
+            var certificates = CreateServerCertificates();
+            rootCertificate = certificates.Root;
+            certificate = certificates.Server;
 
             TcpListener? started = null;
             var port = 0;
@@ -414,6 +414,7 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
             }
             listener = started ?? throw new InvalidOperationException("Could not allocate a non-465 loopback SMTP test port.");
             Port = port;
+            InstallTrustedRoot(rootCertificate);
             acceptLoop = AcceptLoopAsync();
         }
 
@@ -617,8 +618,15 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
             return start >= 0 && end > start ? command[(start + 1)..end] : string.Empty;
         }
 
-        private static X509Certificate2 CreateServerCertificate()
+        private static (X509Certificate2 Root, X509Certificate2 Server) CreateServerCertificates()
         {
+            using var caKey = RSA.Create(2048);
+            var caRequest = new CertificateRequest("CN=Taslim E2E disposable root", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            caRequest.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(caRequest.PublicKey, false));
+            var root = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
             using var rsa = RSA.Create(2048);
             var request = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
@@ -628,7 +636,26 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
             var names = new SubjectAlternativeNameBuilder();
             names.AddIpAddress(IPAddress.Loopback);
             request.CertificateExtensions.Add(names.Build());
-            return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+            var serial = RandomNumberGenerator.GetBytes(16);
+            serial[0] &= 0x7f;
+            using var signedPublic = request.Create(root, DateTimeOffset.UtcNow.AddMinutes(-1), root.NotAfter.AddMinutes(-1), serial);
+            return (root, signedPublic.CopyWithPrivateKey(rsa));
+        }
+
+        private static void InstallTrustedRoot(X509Certificate2 root)
+        {
+            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+            store.Add(root);
+        }
+
+        private void RemoveTrustedRoot()
+        {
+            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+            foreach (var certificate in store.Certificates.Cast<X509Certificate2>()
+                         .Where(item => string.Equals(item.Thumbprint, rootCertificate.Thumbprint, StringComparison.OrdinalIgnoreCase)))
+                store.Remove(certificate);
         }
 
         public async ValueTask DisposeAsync()
@@ -637,7 +664,9 @@ public sealed class PasswordRecoveryEmailDeliveryEndToEndTests
             listener.Stop();
             try { await acceptLoop; }
             catch (OperationCanceledException) { }
+            RemoveTrustedRoot();
             certificate.Dispose();
+            rootCertificate.Dispose();
             stop.Dispose();
             messageAvailable.Dispose();
         }
