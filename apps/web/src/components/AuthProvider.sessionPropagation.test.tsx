@@ -285,6 +285,87 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-b")).not.toContain("account-a");
   });
 
+  it("accepts the legacy storage fallback from an older tab without BroadcastChannel", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined);
+    await mountTab("new-tab");
+    expect(tabText("new-tab")).toBe("PRIVATE_account-a");
+
+    const accountBSession = deferred<AuthResponse>();
+    harness.serverUserId = "account-b";
+    harness.me.mockClear().mockReturnValueOnce(accountBSession.promise);
+    const legacySignal = "1700000000000:0.125";
+
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", {
+        key: "taslim.auth.session-change",
+        oldValue: null,
+        newValue: legacySignal,
+      }));
+      await flushMicrotasks();
+    });
+
+    expect(harness.me).toHaveBeenCalledTimes(1);
+    expect(tabText("new-tab")).toBe("SIGNED_OUT");
+    expect(privateContentBoundary("new-tab")?.hidden).toBe(true);
+    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+
+    await act(async () => {
+      accountBSession.resolve(authResponse("account-b"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("new-tab")).toBe("PRIVATE_account-b");
+    expect(tabText("new-tab")).not.toContain("account-a");
+  });
+
+  it("publishes the legacy opaque storage payload so an older tab observes logout without BroadcastChannel", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const oldTabSignals: string[] = [];
+    let oldTabSession: string | null = "account-a";
+    const oldTabStorageListener = (event: StorageEvent) => {
+      // This is the #717 reader contract: the legacy key is the signal; its value is opaque.
+      if (event.key !== "taslim.auth.session-change") return;
+      oldTabSignals.push(event.newValue ?? "");
+      oldTabSession = harness.serverUserId;
+    };
+    const localStorageDescriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+    const writes: Array<{ key: string; value: string }> = [];
+    const storedValues = new Map<string, string>();
+    const syntheticStorage = {
+      getItem: (key: string) => storedValues.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        const serialized = String(value);
+        storedValues.set(key, serialized);
+        writes.push({ key, value: serialized });
+        oldTabStorageListener({ key, newValue: serialized } as StorageEvent);
+      },
+      removeItem: (key: string) => { storedValues.delete(key); },
+      clear: () => storedValues.clear(),
+      key: (index: number) => [...storedValues.keys()][index] ?? null,
+      get length() { return storedValues.size; },
+    } as unknown as Storage;
+    Object.defineProperty(window, "localStorage", { configurable: true, value: syntheticStorage });
+
+    try {
+      await mountTab("new-tab");
+      await act(async () => {
+        await probes.get("new-tab")!.signOut();
+        await flushMicrotasks();
+      });
+
+      const wireWrites = writes.filter(({ key }) => key === "taslim:auth-session-change" || key === "taslim.auth.session-change");
+      expect(wireWrites.map(({ key }) => key)).toEqual(["taslim:auth-session-change", "taslim.auth.session-change"]);
+      expect(wireWrites[0]?.value).toMatch(/^[0-9]+:[0-9.]+$/);
+      expect(wireWrites[1]?.value).toBe(wireWrites[0]?.value);
+      expect(oldTabSignals).toEqual([wireWrites[0]?.value]);
+      expect(oldTabSession).toBeNull();
+      expect(tabText("new-tab")).toBe("SIGNED_OUT");
+    } finally {
+      if (localStorageDescriptor) Object.defineProperty(window, "localStorage", localStorageDescriptor);
+      else Reflect.deleteProperty(window, "localStorage");
+    }
+  });
+
   it("fences an older session response that settles after a cross-tab identity signal", async () => {
     const staleAccountARead = deferred<AuthResponse>();
     harness.me.mockReset()

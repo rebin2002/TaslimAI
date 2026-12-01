@@ -27,6 +27,7 @@ type AuthContextValue = {
 const AuthContext = createContext<AuthContextValue | null>(null);
 const AUTH_SESSION_CHANNEL_NAME = "taslim-auth-session";
 const AUTH_SESSION_STORAGE_KEY = "taslim:auth-session-change";
+const LEGACY_AUTH_SESSION_STORAGE_KEY = "taslim.auth.session-change";
 export const AUTH_SESSION_REVALIDATION_INTERVAL_MS = 15_000;
 
 function isTemporarySessionFailure(error: unknown): boolean {
@@ -105,7 +106,9 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const announceSessionChange = useCallback(() => {
     const id = `${Date.now()}:${Math.random()}`;
     try { authSessionChannel.current?.postMessage({ type: "session-changed", id }); } catch { /* Storage can still notify peers. */ }
-    try { window.localStorage.setItem(AUTH_SESSION_STORAGE_KEY, id); } catch { /* Focus and visibility probes remain available. */ }
+    for (const key of [AUTH_SESSION_STORAGE_KEY, LEGACY_AUTH_SESSION_STORAGE_KEY]) {
+      try { window.localStorage.setItem(key, id); } catch { /* Focus and visibility probes remain available. */ }
+    }
   }, []);
 
   const refresh = useCallback(async (hidePrivateView = false) => {
@@ -189,7 +192,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       }
     };
     const onStorageChange = (event: StorageEvent) => {
-      if (event.key === AUTH_SESSION_STORAGE_KEY || event.key === "taslim.auth.session-change") onPeerSignal(event.newValue ?? undefined);
+      if (event.key === AUTH_SESSION_STORAGE_KEY || event.key === LEGACY_AUTH_SESSION_STORAGE_KEY) onPeerSignal(event.newValue ?? undefined);
     };
     const onSessionInvalidated = () => {
       authRequestGeneration.current += 1;
