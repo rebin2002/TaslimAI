@@ -947,8 +947,13 @@ test("delete only the selected saved plan when two plans have the same research 
   await expect.poll(() => new URL(page.url()).searchParams.get("project")).toBeNull();
   expect(new URL(page.url()).searchParams.get("from")).toBe("plan-test");
   expect((await getProject(first)).status()).toBe(404);
-  await page.reload();
-  await expect(page.getByRole("heading", { name: "Academic Research Studio", exact: true })).toBeVisible();
+  const reloadedList = page.waitForResponse(r => r.request().method() === "GET"
+    && /\/workspaces\/[^/]+\/academic-projects$/.test(new URL(r.url()).pathname));
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const projects = await (await reloadedList).json() as { projectId: string }[];
+  const remaining = projects.map(project => project.projectId);
+  expect(remaining).not.toContain(first);
+  expect(remaining).not.toContain(second);
   await expect(option(first)).toHaveCount(0);
   await expect(option(second)).toHaveCount(0);
 });

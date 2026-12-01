@@ -132,7 +132,8 @@ public partial class AcademicProjectsApiTests
         await db.SaveChangesAsync();
 
         var list = await owner.GetFromJsonAsync<JsonElement[]>($"/api/workspaces/{workspaceId}/academic-projects");
-        Assert.True(list!.Single(entry => entry.GetProperty("projectId").GetGuid() == healthy).GetProperty("canDelete").GetBoolean());
+        Assert.NotNull(list);
+        Assert.True(list.Single(entry => entry.GetProperty("projectId").GetGuid() == healthy).GetProperty("canDelete").GetBoolean());
         Assert.False(list.Single(entry => entry.GetProperty("projectId").GetGuid() == malformed).GetProperty("canDelete").GetBoolean());
         using var refused = await DeletePlan(owner, malformed, 0);
         Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);
