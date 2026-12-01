@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Authorization;
 using Taslim.Api.Billing;
@@ -134,6 +135,7 @@ public sealed class AuthController(
     {
         SetNoStoreHeaders();
         cancellationToken.ThrowIfCancellationRequested();
+        var requestTimer = Stopwatch.StartNew();
         if (!passwordRecoveryOptions.CurrentValue.IsReady(environment.IsProduction(), emailSender))
         {
             logger.LogWarning("Password recovery reset unavailable. TraceId={TraceId}; Reason=DeliveryNotConfigured", HttpContext.TraceIdentifier);
@@ -147,31 +149,29 @@ public sealed class AuthController(
             LogPasswordRecoveryRequestFailure(lookupFault);
 
         if (PasswordRecoveryAdmissionFilter.IsRateLimited(HttpContext))
-            return InvalidPasswordReset();
+            return await InvalidPasswordResetAsync(requestTimer, cancellationToken);
 
         var user = PasswordRecoveryAdmissionFilter.GetResolvedUser(HttpContext);
         if (user is null || !user.IsActive)
-            return InvalidPasswordReset();
+            return await InvalidPasswordResetAsync(requestTimer, cancellationToken);
 
-        // Keep the credential change and outbox retirement in one database commit.
-        // A worker may have passed its first claim check already, but it must never
-        // observe the new security stamp while the corresponding claim still appears live.
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var result = await userManager.ResetPasswordAsync(user, request.Token, request.NewPassword);
-        if (!result.Succeeded)
-        {
-            var passwordErrors = ToPasswordFieldErrors(result.Errors);
-            if (passwordErrors.Length > 0)
-                return ApiResults.Validation(this, "Please choose a password that meets the requirements.",
-                    new Dictionary<string, string[]> { ["newPassword"] = passwordErrors });
-            return InvalidPasswordReset();
-        }
-
-        // ResetPasswordAsync rotates the Identity security stamp. Retire any live
-        // outbox claim before committing that stamp change; a storage failure rolls
-        // back the reset so the account and delivery fence cannot diverge.
+        IDbContextTransaction? transaction = null;
         try
         {
+            transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            var result = await userManager.ResetPasswordAsync(user, request.Token, request.NewPassword);
+            if (!result.Succeeded)
+            {
+                var passwordErrors = ToPasswordFieldErrors(result.Errors);
+                if (passwordErrors.Length > 0)
+                    return ApiResults.Validation(this, "Please choose a password that meets the requirements.",
+                        new Dictionary<string, string[]> { ["newPassword"] = passwordErrors });
+                return await InvalidPasswordResetAsync(requestTimer, cancellationToken);
+            }
+
+            // Keep the credential change and outbox retirement in one database commit.
+            // A worker may have passed its first claim check already, but it must never
+            // observe the new security stamp while the corresponding claim still appears live.
             await passwordResetOutbox.CancelForUserAsync(user.Id, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
@@ -182,21 +182,43 @@ public sealed class AuthController(
         catch (Exception exception)
         {
             logger.LogError(
-                "Password reset transaction failed while fencing the recovery outbox. TraceId={TraceId}; ErrorType={ErrorType}",
+                "Password reset processing failed. TraceId={TraceId}; ErrorType={ErrorType}",
                 HttpContext.TraceIdentifier,
                 exception.GetType().Name);
-            try
+
+            if (transaction is not null)
             {
-                await transaction.RollbackAsync(CancellationToken.None);
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (Exception rollbackException)
+                {
+                    logger.LogError(
+                        "Password reset transaction rollback failed. TraceId={TraceId}; ErrorType={ErrorType}",
+                        HttpContext.TraceIdentifier,
+                        rollbackException.GetType().Name);
+                }
             }
-            catch (Exception rollbackException)
+
+            return await InvalidPasswordResetAsync(requestTimer, cancellationToken);
+        }
+        finally
+        {
+            if (transaction is not null)
             {
-                logger.LogError(
-                    "Password reset transaction rollback failed. TraceId={TraceId}; ErrorType={ErrorType}",
-                    HttpContext.TraceIdentifier,
-                    rollbackException.GetType().Name);
+                try
+                {
+                    await transaction.DisposeAsync();
+                }
+                catch (Exception disposeException)
+                {
+                    logger.LogError(
+                        "Password reset transaction disposal failed. TraceId={TraceId}; ErrorType={ErrorType}",
+                        HttpContext.TraceIdentifier,
+                        disposeException.GetType().Name);
+                }
             }
-            return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "PASSWORD_RECOVERY_UNAVAILABLE", "Password recovery is temporarily unavailable. Please request a new reset link later.");
         }
 
         // Expiring the CSRF cookie ensures this response never leaves a request token
@@ -222,6 +244,17 @@ public sealed class AuthController(
 
     private IActionResult InvalidPasswordReset() =>
         ApiResults.Error(this, StatusCodes.Status400BadRequest, "PASSWORD_RESET_INVALID", "This reset link is invalid or expired. Request a new one.");
+
+    private async Task<IActionResult> InvalidPasswordResetAsync(Stopwatch requestTimer, CancellationToken cancellationToken)
+    {
+        var privacyFloor = TimeSpan.FromMilliseconds(200);
+        while (requestTimer.Elapsed < privacyFloor)
+        {
+            var remaining = privacyFloor - requestTimer.Elapsed;
+            await Task.Delay(remaining, cancellationToken);
+        }
+        return InvalidPasswordReset();
+    }
 
     private void SetNoStoreHeaders()
     {

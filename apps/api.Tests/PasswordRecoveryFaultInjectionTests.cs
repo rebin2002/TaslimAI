@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -93,6 +94,95 @@ public sealed class PasswordRecoveryFaultInjectionTests
         Assert.Contains(errors, message => message.Contains("ErrorType=InvalidOperationException", StringComparison.Ordinal));
         Assert.DoesNotContain(errors, message => message.Contains(email, StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(errors, message => message.Contains("Synthetic user lookup failure", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Reset_masks_a_storage_fault_with_the_generic_invalid_response_and_rolls_back_atomically()
+    {
+        using var factory = new FaultInjectionApiFactory();
+        var email = await CreateActiveUserAsync(factory);
+        var unknownEmail = $"missing-{Guid.NewGuid():N}@example.test";
+        const string originalPassword = "StrongPassword!123";
+        const string replacementPassword = "RecoveredPassword!42";
+        string token;
+        string originalSecurityStamp;
+        Guid userId;
+        using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await userManager.FindByEmailAsync(email);
+            Assert.NotNull(user);
+            userId = user!.Id;
+            originalSecurityStamp = user.SecurityStamp!;
+            token = await userManager.GeneratePasswordResetTokenAsync(user);
+        }
+
+        using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var requestedAt = DateTime.UtcNow;
+            db.PasswordResetEmailOutbox.Add(new PasswordResetEmailOutboxEntry
+            {
+                UserId = userId,
+                LastRequestedAt = requestedAt,
+                NextAttemptAt = requestedAt.AddHours(6),
+                Status = PasswordResetDeliveryStates.Pending,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        factory.ArmOutboxWriteFault();
+        using var knownClient = factory.CreateClient();
+        using var unknownClient = factory.CreateClient();
+        var knownCsrf = await GetCsrfAsync(knownClient);
+        var unknownCsrf = await GetCsrfAsync(unknownClient);
+
+        var knownTimer = Stopwatch.StartNew();
+        using var known = await SendResetAsync(knownClient, knownCsrf, email, token, replacementPassword);
+        knownTimer.Stop();
+        var unknownTimer = Stopwatch.StartNew();
+        using var unknown = await SendResetAsync(unknownClient, unknownCsrf, unknownEmail, token, replacementPassword);
+        unknownTimer.Stop();
+
+        Assert.Equal(HttpStatusCode.BadRequest, known.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
+        Assert.Equal(await unknown.Content.ReadAsStringAsync(), await known.Content.ReadAsStringAsync());
+        Assert.True(knownTimer.Elapsed >= TimeSpan.FromMilliseconds(200), $"Faulted reset returned before the 200 ms floor: {knownTimer.Elapsed}.");
+        Assert.True(unknownTimer.Elapsed >= TimeSpan.FromMilliseconds(200), $"Unknown-account reset returned before the 200 ms floor: {unknownTimer.Elapsed}.");
+        Assert.Equal(0, factory.Sender.SendCount);
+
+        using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await userManager.FindByEmailAsync(email);
+            Assert.NotNull(user);
+            Assert.True(await userManager.CheckPasswordAsync(user!, originalPassword));
+            Assert.False(await userManager.CheckPasswordAsync(user!, replacementPassword));
+            Assert.Equal(originalSecurityStamp, user!.SecurityStamp);
+            Assert.True(await userManager.VerifyUserTokenAsync(
+                user,
+                userManager.Options.Tokens.PasswordResetTokenProvider,
+                UserManager<ApplicationUser>.ResetPasswordTokenPurpose,
+                token));
+
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var entry = await db.PasswordResetEmailOutbox.SingleAsync(item => item.UserId == userId);
+            Assert.Equal(PasswordResetDeliveryStates.Pending, entry.Status);
+            Assert.Null(entry.LeaseExpiresAt);
+        }
+
+        var errors = factory.Logs.Entries
+            .Where(entry => entry.Category.StartsWith("Taslim.Api.Controllers.AuthController", StringComparison.Ordinal))
+            .Where(entry => entry.Level >= LogLevel.Error)
+            .Select(entry => entry.Message)
+            .ToList();
+        Assert.Contains(errors, message =>
+            message.Contains("Password reset processing failed", StringComparison.Ordinal)
+            && message.Contains("ErrorType=", StringComparison.Ordinal));
+        Assert.DoesNotContain(factory.Logs.Entries, entry =>
+            entry.Message.Contains(email, StringComparison.OrdinalIgnoreCase)
+            || entry.Message.Contains(token, StringComparison.Ordinal)
+            || entry.Message.Contains(replacementPassword, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -450,11 +540,13 @@ public sealed class PasswordRecoveryFaultInjectionTests
         private readonly string databasePath = Path.Combine(Path.GetTempPath(), $"taslim-recovery-fault-{Guid.NewGuid():N}.db");
         private readonly bool outboxStorageUnavailable;
         private readonly FaultingUserLookupInterceptor userLookupInterceptor;
+        private readonly FaultingOutboxWriteInterceptor outboxWriteInterceptor = new();
         public string ConnectionString { get; }
         public FaultRecordingEmailSender Sender { get; } = new();
         public CapturingLoggerProvider Logs { get; } = new();
 
         public void ArmLookupFault() => userLookupInterceptor.Arm();
+        public void ArmOutboxWriteFault() => outboxWriteInterceptor.Arm();
 
         public FaultInjectionApiFactory(bool outboxStorageUnavailable = false, string? failLookupForEmail = null)
         {
@@ -495,7 +587,7 @@ public sealed class PasswordRecoveryFaultInjectionTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<DbContextOptions<TaslimDbContext>>();
-                services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(ConnectionString).AddInterceptors(userLookupInterceptor));
+                services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(ConnectionString).AddInterceptors(userLookupInterceptor, outboxWriteInterceptor));
                 services.RemoveAll<IEmailSender>();
                 services.AddSingleton<IEmailSender>(Sender);
                 services.AddSingleton<ILoggerProvider>(Logs);
@@ -518,6 +610,41 @@ public sealed class PasswordRecoveryFaultInjectionTests
                 try { File.Delete(databasePath + suffix); }
                 catch (IOException) { }
             }
+        }
+    }
+
+    private sealed class FaultingOutboxWriteInterceptor : DbCommandInterceptor
+    {
+        private int armed;
+
+        public void Arm() => Interlocked.Exchange(ref armed, 1);
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfArmed(command);
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfArmed(command);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        private void ThrowIfArmed(DbCommand command)
+        {
+            var isOutboxUpdate = command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("PasswordResetEmailOutbox", StringComparison.OrdinalIgnoreCase);
+            if (isOutboxUpdate && Interlocked.CompareExchange(ref armed, 0, 1) == 1)
+                throw new InvalidOperationException("Synthetic outbox write failure.");
         }
     }
 
