@@ -117,7 +117,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
             var result = await insertPlanner.GetAsync(GetUserId(), id, revisionId, cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
         }
-        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
+        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
     }
 
     [HttpGet("projects/{id:guid}/insert-planner/decisions")]
@@ -136,7 +136,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
             var result = await insertDecisions.MaterializeAsync(GetUserId(), id, request, cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
         }
-        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
+        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
         catch (MovieMissingInsertDecisionException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
     }
 

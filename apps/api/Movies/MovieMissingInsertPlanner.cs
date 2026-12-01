@@ -278,6 +278,28 @@ public static class MovieMissingInsertPlanner
         return MergeGaps(result);
     }
 
+    public static bool HasExactGapAnchors(
+        MovieMissingInsertTimelineTrackSnapshot track,
+        int durationMilliseconds,
+        int timelineInMilliseconds,
+        int timelineOutMilliseconds,
+        Guid? beforeTimelineItemId,
+        Guid? afterTimelineItemId,
+        Guid? beforeShotId,
+        Guid? afterShotId)
+    {
+        if (!track.Kind.Equals(MovieTimelineTrackKinds.Video, StringComparison.OrdinalIgnoreCase) || track.IsMuted)
+            return false;
+
+        return FindTimelineGaps(track, durationMilliseconds).Any(gap =>
+            gap.TimelineInMilliseconds == timelineInMilliseconds
+            && gap.TimelineOutMilliseconds == timelineOutMilliseconds
+            && gap.BeforeTimelineItemId == beforeTimelineItemId
+            && gap.AfterTimelineItemId == afterTimelineItemId
+            && gap.BeforeShotId == beforeShotId
+            && gap.AfterShotId == afterShotId);
+    }
+
     private static IReadOnlyList<GapCandidate> MergeGaps(IReadOnlyList<GapCandidate> candidates)
     {
         var merged = new List<GapCandidate>();
@@ -459,10 +481,14 @@ public sealed class MovieMissingInsertPlannerService(
             ? null
             : timelineRevisionId.HasValue
                 ? timelineEntity.Revisions.FirstOrDefault(item => item.Id == timelineRevisionId.Value)
-                : timelineEntity.Revisions.FirstOrDefault(item => item.Id == timelineEntity.CurrentRevisionId)
-                    ?? timelineEntity.Revisions.OrderByDescending(item => item.RevisionNumber).FirstOrDefault();
+                : timelineEntity.Revisions.FirstOrDefault(item => item.Id == timelineEntity.CurrentRevisionId);
         if (timelineRevisionId.HasValue && revision is null)
             throw new MovieMissingInsertPlannerException("MOVIE_INSERT_PLANNER_REVISION_NOT_FOUND", "The selected timeline revision does not belong to this movie project.");
+        if (timelineEntity is not null && timelineRevisionId.HasValue && timelineEntity.CurrentRevisionId != timelineRevisionId.Value)
+            throw new MovieMissingInsertPlannerException("MOVIE_INSERT_TIMELINE_STALE", "The requested timeline revision is no longer the canonical revision.", isConflict: true);
+        if (timelineEntity?.CurrentRevisionId is Guid currentRevisionId
+            && (revision is null || revision.Id != currentRevisionId || revision.RevisionNumber != timelineEntity.CurrentRevisionNumber))
+            throw new MovieMissingInsertPlannerException("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision pointer is inconsistent; refresh the current revision before planning.", isConflict: true);
 
         var shotEntities = await db.MovieShots.AsNoTracking()
             .Include(item => item.Scene)
@@ -551,7 +577,8 @@ public sealed class MovieMissingInsertPlannerService(
     }
 }
 
-public sealed class MovieMissingInsertPlannerException(string code, string message) : Exception(message)
+public sealed class MovieMissingInsertPlannerException(string code, string message, bool isConflict = false) : Exception(message)
 {
     public string Code { get; } = code;
+    public bool IsConflict { get; } = isConflict;
 }

@@ -51,6 +51,13 @@ describe("Movie Selects source range", () => {
     expect(resolveInsertSelection([first, shown], "take", range, [reviewed], revision).decision).toBe(reviewed);
   });
 
+  it("does not surface an approved historical decision for the current revision", () => {
+    const historical = decision({ status: "Approved", selectedTakeId: "take", selectedSelectId: shown.id, timelineRevisionId: "revision-0", timelineRevisionNumber: 0 });
+    const selected = resolveInsertSelection([shown], "take", range, [historical], revision);
+    expect(selected.approved).toBe(shown);
+    expect(selected.decision).toBeNull();
+  });
+
   it("only offers a draft from the displayed interval for approval", () => {
     const other = select("other-draft", 0, "Draft");
     const draft = select("shown-draft", 4000, "Draft");

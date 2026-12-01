@@ -209,7 +209,41 @@ public sealed class MovieMissingInsertDecisionService(
             throw Conflict("MOVIE_INSERT_SOURCE_RANGE_STALE", "The approved source range no longer matches the bounded proposal range.");
 
         var targetTrack = current.Tracks.SingleOrDefault(item => item.Id == decision.TrackId && item.Kind == MovieTimelineTrackKinds.Video);
-        if (targetTrack is null || targetTrack.Items.Any(item => item.Kind != MovieTimelineItemKinds.Gap && Overlaps(item.TimelineInMilliseconds, item.TimelineOutMilliseconds, decision.TimelineInMilliseconds, decision.TimelineInMilliseconds + duration)))
+        if (targetTrack is null || targetTrack.IsMuted)
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The planned video track is no longer active on the canonical revision.");
+
+        var sourceTakeIds = current.Tracks.SelectMany(item => item.Items).Where(item => item.SourceTakeId.HasValue)
+            .Select(item => item.SourceTakeId!.Value).Distinct().ToArray();
+        var shotIdsByTake = await db.MovieTakes.AsNoTracking()
+            .Where(item => sourceTakeIds.Contains(item.Id))
+            .ToDictionaryAsync(item => item.Id, item => item.MovieShotId, cancellationToken);
+        var targetTrackSnapshot = new MovieMissingInsertTimelineTrackSnapshot(
+            targetTrack.Id,
+            targetTrack.TrackNumber,
+            targetTrack.Kind,
+            targetTrack.IsMuted,
+            targetTrack.Items.Select(item => new MovieMissingInsertTimelineItemSnapshot(
+                item.Id,
+                item.Kind,
+                item.SourceTakeId is Guid takeId && shotIdsByTake.TryGetValue(takeId, out var shotId) ? shotId : null,
+                item.SourceTakeId,
+                item.TimelineInMilliseconds,
+                item.TimelineOutMilliseconds,
+                item.SourceSelectId)).ToArray());
+        var currentDuration = Math.Max(current.DurationMilliseconds,
+            current.Tracks.SelectMany(item => item.Items).Select(item => item.TimelineOutMilliseconds).DefaultIfEmpty(0).Max());
+        if (!MovieMissingInsertPlanner.HasExactGapAnchors(
+                targetTrackSnapshot,
+                currentDuration,
+                decision.TimelineInMilliseconds,
+                decision.TimelineOutMilliseconds,
+                decision.BeforeTimelineItemId,
+                decision.AfterTimelineItemId,
+                decision.BeforeShotId,
+                decision.AfterShotId))
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The saved insert-neighbor anchors no longer match the current draft timeline.");
+
+        if (targetTrack.Items.Any(item => item.Kind != MovieTimelineItemKinds.Gap && Overlaps(item.TimelineInMilliseconds, item.TimelineOutMilliseconds, decision.TimelineInMilliseconds, decision.TimelineInMilliseconds + duration)))
             throw Conflict("MOVIE_INSERT_TIMELINE_RANGE_STALE", "The proposed bounded range is no longer available on the canonical video track.");
 
         var requests = current.Tracks.OrderBy(item => item.TrackNumber).Select(track =>
