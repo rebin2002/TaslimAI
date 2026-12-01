@@ -219,6 +219,23 @@ public sealed class AcademicDiscoveryWorkflowTests
         Assert.Equal(relevant, topics.Relevance(record) > 0);
     }
 
+    [Fact]
+    public void A_capped_mixed_library_retains_a_topical_local_article_and_book()
+    {
+        var topics = new AcademicSearchTopics(["pharmaceutical market access"], "Kurdistan Region of Iraq");
+        var global = new CatalogRecord { ProviderKey = "works", ProviderWorkId = "W1", Title = "Pharmaceutical market access in an emerging region",
+            Abstract = "The comparator countries include Iraq.", SourceType = "journal_article", AccessLevel = CatalogAccess.Abstract };
+        var book = global with { ProviderWorkId = "W2", SourceType = "book", Title = "Pharmaceutical market access in Latin America", Abstract = null };
+        var local = global with { ProviderWorkId = "W3", Title = "Iraqi pharmaceutical market access", Abstract = null };
+        var regionalWordOnly = book with { Title = "Pharmaceutical market access in the Andean region" };
+        Assert.Equal(0, topics.GeographicFocus(regionalWordOnly));
+        var selected = AcademicDiscoverStageHandler.SelectWithinLimit([global, book, local], topics, 2);
+        Assert.Equal(new[] { local, book }, selected);
+        var york = new AcademicSearchTopics(["access"], "New York");
+        Assert.Equal(0, york.GeographicFocus(book with { Title = "A new approach to pharmacy" }));
+        Assert.Equal(2, york.GeographicFocus(book with { Title = "A New York pharmacy" }));
+    }
+
     [Theory]
     [InlineData("Kurdistan", "How do pricing and access affect pharmaceutical markets in Kurdistan?", "Pricing and access for pharmaceutical markets", "Animal husbandry in Kurdistan")]
     [InlineData("العراق", "كيف تؤثر قوانين الدواء على الأسعار في العراق؟", "قوانين الدواء والأسعار", "حمى الأغنام في العراق")]

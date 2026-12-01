@@ -172,24 +172,24 @@ public sealed class AcademicDiscoverStageHandler(
         var checkedAt = DateTimeOffset.UtcNow;
         return AcademicStageOutcome.Completed(new AcademicStageOutput
         {
-            Sources = SelectWithinLimit(matches, relevant, topics, limit)
+            Sources = SelectWithinLimit(matches, topics, limit)
                 .Select(record => ToWorkflowSource(record, index, checkedAt)).ToArray(),
             DiscoveryPartial = partial || matches.Length > limit,
         }, usage);
     }
 
-    internal static IReadOnlyList<CatalogRecord> SelectWithinLimit(CatalogRecord[] eligible, CatalogRecord[] ranked,
-        AcademicSearchTopics topics, int limit)
+    internal static IReadOnlyList<CatalogRecord> SelectWithinLimit(CatalogRecord[] eligible, AcademicSearchTopics topics, int limit)
     {
         var selected = eligible.Take(limit).ToList();
-        if (selected.Count < 2 || eligible.Length <= limit || selected.Any(source => topics.GeographicFocus(source) > 0))
-            return selected;
+        if (selected.Count < 2 || eligible.Length <= limit) return selected;
+        var bestSelectedFocus = selected.Max(topics.GeographicFocus);
+        if (bestSelectedFocus == 2) return selected;
 
         // Prefer an explicitly local title over a passing mention in an abstract. Choose
         // within the already eligible candidates; location alone never admits a work.
-        var allowed = eligible.ToHashSet();
-        var local = ranked.Where(allowed.Contains).Select(source => (source, focus: topics.GeographicFocus(source)))
-            .Where(candidate => candidate.focus > 0).OrderByDescending(candidate => candidate.focus).FirstOrDefault();
+        var local = eligible.Skip(limit).Select(source => (source, focus: topics.GeographicFocus(source)))
+            .Where(candidate => candidate.focus > bestSelectedFocus).OrderByDescending(candidate => candidate.focus)
+            .ThenByDescending(candidate => topics.Relevance(candidate.source)).FirstOrDefault();
         if (local.source is not null)
         {
             var sameType = selected.FindLastIndex(source => IsBook(source) == IsBook(local.source));
