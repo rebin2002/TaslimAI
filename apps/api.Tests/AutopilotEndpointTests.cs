@@ -47,6 +47,50 @@ public sealed class AutopilotEndpointTests : IClassFixture<TaslimApiFactory>
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData("9223372036854775807")]
+    [InlineData("-9223372036854775808")]
+    public async Task Intake_rejects_out_of_range_signed_timestamps_without_leaking_or_queueing(string timestamp)
+    {
+        const string secret = "integration-test-signing-secret";
+        var previousSecret = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", secret);
+        try
+        {
+            using var client = factory.CreateClient();
+            const string source = "completion-bridge";
+            var eventId = $"evt-invalid-time-{Guid.NewGuid():N}";
+            var eventType = AutopilotEventTypes.WaveTaskCompleted;
+            var payload = Payload("wave-invalid-time", "task-1");
+            var signature = Convert.ToHexString(
+                new HMACSHA256(Encoding.UTF8.GetBytes(secret))
+                    .ComputeHash(Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            content.Headers.Add("X-Autopilot-Source", source);
+            content.Headers.Add("X-Autopilot-Event-Id", eventId);
+            content.Headers.Add("X-Autopilot-Event-Type", eventType);
+            content.Headers.Add("X-Autopilot-Timestamp", timestamp);
+            content.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
+
+            using var response = await client.PostAsync("/api/autopilot/events", content);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.DoesNotContain(timestamp, body);
+            Assert.DoesNotContain(signature, body);
+            var json = JsonSerializer.Deserialize<JsonElement>(body);
+            Assert.Equal("AUTOPILOT_EVENT_UNAUTHENTICATED", json.GetProperty("error").GetProperty("code").GetString());
+            Assert.Equal("The event could not be authenticated.", json.GetProperty("error").GetProperty("message").GetString());
+
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.False(await db.AutopilotEvents.AnyAsync(item => item.ExternalEventId == eventId));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previousSecret);
+        }
+    }
+
     [Fact]
     public async Task Intake_endpoint_accepts_a_correctly_signed_event()
     {
