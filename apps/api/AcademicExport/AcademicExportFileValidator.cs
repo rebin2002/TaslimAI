@@ -118,11 +118,12 @@ public static class AcademicExportFileValidator
             var readings = Readings(pages, report.Title);
 
             var manuscriptBlocks = report.Sections.SelectMany(section => section.Blocks).Where(b => b.InlineCitations).ToArray();
-            var alternate = new Lazy<string>(() => manuscriptBlocks.Length > 0 && (AcademicRtlPolicy.IsRtlLanguage(report.Language) || report.Language == "zh")
-                ? AcademicManuscriptPdfText.Normalize(AcademicManuscriptPdfText.ReadAsync(bytes, cancellationToken).GetAwaiter().GetResult())
-                : "");
+            var alternate = new Lazy<IReadOnlyList<string>>(() => manuscriptBlocks.Length > 0 &&
+                (AcademicRtlPolicy.IsRtlLanguage(report.Language) || report.Language == "zh")
+                ? AcademicManuscriptPdfText.Readings(AcademicManuscriptPdfText.ReadAsync(bytes, cancellationToken)
+                    .GetAwaiter().GetResult(), report.Title) : []);
             bool Holds(string raw, StringComparison comparison = StringComparison.Ordinal) => HoldsInText(raw, readings, comparison) ||
-                alternate.Value.Contains(AcademicManuscriptPdfText.Normalize(raw), comparison);
+                alternate.Value.Any(text => text.Contains(AcademicManuscriptPdfText.Normalize(raw), comparison));
 
             // Case-insensitive, because the PDF draws the transform rather than storing it. A
             // design with H1Uppercase (the chicago-humanities-monograph registry rows, including
@@ -149,7 +150,7 @@ public static class AcademicExportFileValidator
                 var passages = manuscriptBlocks.Select(b => layout.ParagraphText(b)).ToArray();
                 var compact = passages.Select(Collapse).ToArray();
                 if (!readings.Any(reading => ContainsInOrder(reading, compact)) &&
-                    !ContainsInOrder(alternate.Value, passages.Select(AcademicManuscriptPdfText.Normalize)))
+                    !alternate.Value.Any(text => ContainsInOrder(text, passages.Select(AcademicManuscriptPdfText.Normalize))))
                     violations.Add("pdf-manuscript-passage-missing");
             }
             if (layout.Scholarly)

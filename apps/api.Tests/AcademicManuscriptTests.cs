@@ -118,10 +118,11 @@ public partial class AcademicProjectsApiTests
         var state = new AcademicWorkflowSnapshot
         {
             ProjectId = Guid.NewGuid(), WorkspaceId = request.WorkspaceId, CreatedAtUtc = DateTime.UtcNow, UpdatedAtUtc = DateTime.UtcNow,
-            RequestKey = request.RequestKey, Request = request, Manuscript = new(20_000, [new("chapter-1", heading, passage)]),
+            RequestKey = request.RequestKey, Request = request,
+            Manuscript = new(20_000, [new("chapter-1", heading, string.Join(' ', Enumerable.Repeat(passage, 480)))]),
         };
         var manuscript = AcademicManuscripts.Read(state.Clone());
-        Assert.Equal(language == "zh" ? 4 : 2, manuscript.WordCount);
+        Assert.Equal(480 * (language == "zh" ? 4 : 2), manuscript.WordCount);
         var model = AcademicManuscripts.Export(state, manuscript);
         var spec = AcademicTemplateRegistry.GetConfiguration(template)!.Spec;
         var word = AcademicReportDocxRenderer.Render(spec, model, null);

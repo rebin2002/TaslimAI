@@ -23,11 +23,7 @@ internal static class AcademicManuscriptPdfText
         catch (Win32Exception) { return ""; }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        using var kill = timeout.Token.Register(() =>
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-        });
+        using var kill = timeout.Token.Register(Terminate);
         try
         {
             var input = WriteAsync();
@@ -40,7 +36,13 @@ internal static class AcademicManuscriptPdfText
         catch (IOException) { return ""; }
         finally
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            Terminate();
+        }
+
+        void Terminate()
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { } // Already exited.
         }
 
         async Task WriteAsync()
@@ -62,6 +64,22 @@ internal static class AcademicManuscriptPdfText
             text.Append(buffer, 0, count);
         }
         return text.ToString();
+    }
+
+    internal static IReadOnlyList<string> Readings(string text, string title)
+    {
+        if (text.Length == 0) return [];
+        var expectedHeader = Normalize(title);
+        var body = new StringBuilder();
+        foreach (var page in text.Split('\f'))
+        {
+            var lines = page.Split('\n').Select(Normalize).Where(line => line.Length > 0).ToArray();
+            if (lines.Length == 0) continue;
+            var start = lines[0].Equals(expectedHeader, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            var end = lines[^1].All(char.IsDigit) ? lines.Length - 1 : lines.Length;
+            for (var i = start; i < end; i++) body.Append(lines[i]);
+        }
+        return [Normalize(text), body.ToString()];
     }
 
     // Poppler emits visual spaces between shaped glyphs and bidi controls around runs.

@@ -109,6 +109,10 @@ public partial class AcademicProjectsApiTests
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var owner = await db.WorkspaceMembers.Where(m => m.WorkspaceId == workspaceId).Select(m => m.UserId).SingleAsync();
         var state = SourceReviewFixture(workspaceId, owner);
+        var originalId = "S000000000001";
+        state.Sources = [state.Sources[0] with { SourceId = originalId, AccessLevel = WorkflowAccessLevel.Abstract }];
+        state.Screening = [state.Screening[0] with { SourceId = originalId }];
+        state.Evidence = [state.Evidence[0] with { SourceId = originalId, Locator = null }];
         state.State = AcademicProjectState.Completed;
         state.PendingApproval = null;
         state.Verification = new() { Passed = true, ChecksRun = AcademicIntegrityGuard.RequiredVerificationChecks };
