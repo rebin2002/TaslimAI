@@ -110,6 +110,46 @@ public sealed class BillingPeriodRolloverTests
         Assert.Equal(2, await db.CreditLedgerEntries.CountAsync(item => item.WorkspaceId == workspace.Id));
     }
 
+    [Theory]
+    [InlineData(0, false, true)]
+    [InlineData(4, false, true)]
+    [InlineData(-1, false, false)]
+    [InlineData(0, true, false)]
+    public async Task First_delivery_of_a_missing_period_checks_its_own_subscriptions_provisioned_boundaries(
+        int daysAfterPeriodEnd, bool differentSubscription, bool shouldExpire)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = await CreateDbAsync(connection);
+        var owner = await SeedSubscriptionAsync(db);
+        var successorOwner = differentSubscription ? await SeedSubscriptionAsync(db) : owner;
+        var lifecycle = NewLifecycle(db);
+        var successorStart = PeriodTwoEnd.AddDays(daysAfterPeriodEnd);
+        await lifecycle.ActivateSubscriptionAsync(owner.Workspace.Id, owner.Subscription.Id, owner.Plan.Id,
+            "test", "late-period", PeriodOneStart, PeriodOneEnd, "January activation.");
+        await lifecycle.RenewSubscriptionAsync(successorOwner.Workspace.Id, successorOwner.Subscription.Id,
+            successorStart, successorStart.AddMonths(1), "later-renewal", "Later period arrives first.");
+
+        await lifecycle.RenewSubscriptionAsync(owner.Workspace.Id, owner.Subscription.Id, PeriodTwoStart,
+            PeriodTwoEnd, "first-february", "February renewal.");
+        await lifecycle.RenewSubscriptionAsync(owner.Workspace.Id, owner.Subscription.Id, PeriodTwoStart,
+            PeriodTwoEnd, "replayed-february", "February renewal.");
+
+        var february = await db.BillingPeriods.AsNoTracking().SingleAsync(row =>
+            row.SubscriptionId == owner.Subscription.Id && row.StartsAt == PeriodTwoStart);
+        Assert.Equal(shouldExpire ? BillingPeriodStatus.Expired : BillingPeriodStatus.Open, february.Status);
+        Assert.Equal(shouldExpire ? PeriodTwoEnd : (DateTime?)null, february.ClosedAt);
+        var later = await db.BillingPeriods.AsNoTracking().SingleAsync(row =>
+            row.SubscriptionId == successorOwner.Subscription.Id && row.StartsAt == successorStart);
+        Assert.Equal(BillingPeriodStatus.Open, later.Status);
+        Assert.Null(later.ClosedAt);
+        var entitlement = await db.CreditEntitlements.AsNoTracking().SingleAsync(row => row.BillingPeriodId == february.Id);
+        Assert.Equal(PeriodTwoEnd, entitlement.ExpiresAt);
+        Assert.Equal(Allowance, entitlement.GrantedCredits);
+        Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(row =>
+            row.WorkspaceId == owner.Workspace.Id && row.IdempotencyKey == $"included:{owner.Subscription.Id}:{february.Id}"));
+    }
+
     [Fact]
     public async Task Each_period_allowance_expires_on_its_own_period_boundary()
     {

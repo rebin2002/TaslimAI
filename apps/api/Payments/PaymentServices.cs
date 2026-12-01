@@ -379,12 +379,18 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
         var period = await db.BillingPeriods.SingleOrDefaultAsync(item => item.SubscriptionId == subscription.Id && item.StartsAt == periodStart, cancellationToken);
         if (period is null)
         {
+            // Provider events can arrive out of order. An older period first seen after
+            // its successor already exists has passed its closure boundary.
+            var successorExists = await db.BillingPeriods.AnyAsync(item =>
+                item.SubscriptionId == subscription.Id && item.StartsAt >= periodEnd, cancellationToken);
             period = new BillingPeriod
             {
                 // Identity, not entropy: the primary key is a function of the same natural key that
                 // the durable unique index on BillingPeriod (SubscriptionId, StartsAt) already treats
                 // as one period. See RenewalPeriodIdentity for why that is the concurrency guard.
-                Id = RenewalPeriodIdentity(subscription.Id, periodStart), SubscriptionId = subscription.Id, Status = BillingPeriodStatus.Open,
+                Id = RenewalPeriodIdentity(subscription.Id, periodStart), SubscriptionId = subscription.Id,
+                Status = successorExists ? BillingPeriodStatus.Expired : BillingPeriodStatus.Open,
+                ClosedAt = successorExists ? periodEnd : null,
                 StartsAt = periodStart, EndsAt = periodEnd, IncludedCredits = plan.MonthlyCreditAllowance, CreatedAt = DateTime.UtcNow,
             };
             db.BillingPeriods.Add(period);
