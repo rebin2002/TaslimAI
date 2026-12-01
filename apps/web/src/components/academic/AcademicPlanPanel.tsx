@@ -8,6 +8,7 @@
  *
  */
 import { summarizeBrief, type AcademicBrief, type BriefIssue } from "./academicBrief";
+import { deliverableLabel } from "./AcademicDeliverableFields";
 import { AcademicWorkflowPanel } from "./AcademicWorkflowPanel";
 import { asKey, type AcademicLabelers, type AcademicTranslate } from "./academicStrings";
 import styles from "./AcademicResearchStudio.module.css";
@@ -22,11 +23,12 @@ export type AcademicPlanPanelProps = {
   labels: AcademicLabelers;
   onJumpToField: (field: string) => void;
   workspaceId?: string | null;
+  initialProjectId?: string;
   chapterHeadings?: readonly string[];
   language?: string;
 };
 
-export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, peerReviewedCount, t, labels, onJumpToField, workspaceId = null, chapterHeadings = [], language = "en" }: AcademicPlanPanelProps) {
+export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, peerReviewedCount, t, labels, onJumpToField, workspaceId = null, initialProjectId, chapterHeadings = [], language = "en" }: AcademicPlanPanelProps) {
   const blocking = issues.filter((issue) => issue.severity === "error");
   const advisories = issues.filter((issue) => issue.severity === "warning");
   const rows = summarizeBrief(brief, labels);
@@ -98,6 +100,7 @@ export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, p
           {t("plan.summary")}
         </h3>
         <dl className={styles.summaryList}>
+          <div className={styles.summaryRow}><dt>{t("report.deliverable")}</dt><dd>{deliverableLabel(brief.deliverable, t)}</dd></div>
           {rows.map((row, index) => (
             <div key={`${row.labelKey}-${index}`} className={styles.summaryRow}>
               <dt>{t(asKey(row.labelKey))}</dt>
@@ -110,6 +113,7 @@ export function AcademicPlanPanel({ brief, issues, sourceCount, fullTextCount, p
       <AcademicWorkflowPanel
         key={workspaceId ?? "no-workspace"}
         workspaceId={workspaceId}
+        initialProjectId={initialProjectId}
         brief={brief}
         chapterHeadings={chapterHeadings}
         language={language}

@@ -8,8 +8,6 @@ namespace Taslim.Api.AcademicWorkflow;
 /// </summary>
 public sealed class AcademicPlanStageHandler : IAcademicStageHandler
 {
-    private const int MaxQueryLength = 500;
-
     public AcademicStage Stage => AcademicStage.Plan;
 
     public AcademicStageEstimate Estimate(AcademicStageContext context) => AcademicStageEstimate.None;
@@ -28,7 +26,9 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             : "Identify and compare relevant scholarly books and journal articles, then verify each source before it is used as evidence.";
         var objectives = new List<string>
         {
-            $"Answer the research question within the stated discipline ({request.Discipline}).",
+            request.Deliverable == AcademicDeliverable.ResearchProposal
+                ? "Explain how the proposed study will investigate the research question."
+                : $"Answer the research question within the stated discipline ({request.Discipline}).",
             sourceObjective,
         };
         objectives.AddRange(request.SubQuestions.Select(questionText => $"Address the sub-question: {questionText.Trim()}"));
@@ -59,23 +59,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
         if (!string.IsNullOrWhiteSpace(request.ProgrammeRequirements))
             inclusion.Add("Check the student's programme notes before finalizing scope: " + request.ProgrammeRequirements.Trim());
 
-        var scopeContextAndTime = new[] { request.GeographicScope, request.PopulationOrContext, request.TimePeriod }
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => value!.Trim());
-        var queryParts = new[] { question }
-            .Concat(request.Keywords.Select(keyword => keyword.Trim()))
-            .Concat(scopeContextAndTime);
-        var completeQueries = BoundedQueries(string.Join(" ", queryParts));
-        var queries = completeQueries.ToList();
-        if (request.Keywords.FirstOrDefault() is { } leadTerm)
-        {
-            // A conversational question can be too specific for a book catalog.
-            // Show the shorter subject query in the Plan before it can run.
-            var subjectQuery = string.Join(" ", new[] { leadTerm.Trim(), request.GeographicScope?.Trim() }
-                .Where(value => !string.IsNullOrWhiteSpace(value)));
-            if (!queries.Contains(subjectQuery, StringComparer.OrdinalIgnoreCase))
-                queries.Insert(1, subjectQuery);
-        }
+        var queries = AcademicPlanSearchQueries.Build(request);
         var filters = new List<string>
         {
             "Verify source type, publication details, and access level before citing.",
@@ -87,11 +71,9 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
 
         var searchStrategy = new List<AcademicSearchSpecification>();
         var catalogs = new[] { AcademicCatalog.OpenAlex, AcademicCatalog.Crossref, AcademicCatalog.OpenLibrary };
-        foreach (var (query, index) in queries.Select((text, index) => (text, index)))
+        foreach (var query in queries)
         {
-            // Cover every approved term even for long briefs, inside the 40-specification contract.
-            var catalogCount = Math.Clamp(40 - searchStrategy.Count - (queries.Count - index - 1), 1, catalogs.Length);
-            foreach (var catalog in catalogs.Take(catalogCount))
+            foreach (var catalog in catalogs)
             {
                 searchStrategy.Add(new AcademicSearchSpecification
                 {
@@ -107,14 +89,20 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             .ToArray();
         if (outline.Length == 0)
         {
-            outline = request.Level == AcademicResearchLevel.Doctoral
-                ? ["Introduction and Research Problem", "Literature Review", "Methodology", "Findings", "Discussion and Contribution", "Conclusion"]
-                : ["Introduction", "Literature Review", "Methodology", "Findings and Discussion", "Conclusion"];
+            outline = request.Deliverable switch
+            {
+                AcademicDeliverable.Dissertation => [.. AcademicDissertationOutline.Headings(request.Level, request.Language)],
+                AcademicDeliverable.ResearchProposal => [.. AcademicReportQuality.ProposalOutline(request.Language)],
+                _ => [.. AcademicReportQuality.ReviewOutline(request.Language)],
+            };
         }
 
         var plan = new AcademicResearchPlan
         {
             PlanVersion = 1,
+            Deliverable = request.Deliverable,
+            PlannedMethods = NullIfBlank(request.PlannedMethods),
+            ResearchRationale = NullIfBlank(request.ResearchRationale),
             ResearchQuestion = question,
             Level = request.Level,
             Method = request.Method,
@@ -136,6 +124,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             TimePeriod = NullIfBlank(request.TimePeriod),
             SubQuestions = request.SubQuestions,
             Keywords = request.Keywords,
+            UniversityWordLimit = request.UniversityWordLimit,
             MinimumSources = request.MinimumSources,
             MinimumPeerReviewed = request.MinimumPeerReviewed,
             AllowedSourceTypes = request.AllowedSourceTypes,
@@ -144,35 +133,6 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
         };
 
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput { Plan = plan }));
-    }
-
-    private static IReadOnlyList<string> BoundedQueries(string value)
-    {
-        var normalized = string.Join(" ", value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-        if (normalized.Length <= MaxQueryLength) return [normalized];
-
-        var queries = new List<string>();
-        var start = 0;
-        while (start < normalized.Length)
-        {
-            var end = Math.Min(start + MaxQueryLength, normalized.Length);
-            if (end < normalized.Length && char.IsHighSurrogate(normalized[end - 1])) end--;
-            var split = end < normalized.Length
-                ? normalized.LastIndexOf(' ', end - 1, end - start)
-                : -1;
-            if (split > start)
-            {
-                queries.Add(normalized[start..split]);
-                start = split + 1;
-            }
-            else
-            {
-                queries.Add(normalized[start..end]);
-                start = end;
-            }
-        }
-
-        return queries;
     }
 
     private static string DescribeSourceTypes(IReadOnlyList<string> sourceTypes) => string.Join(", ", sourceTypes.Select(sourceType => sourceType switch
