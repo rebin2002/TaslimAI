@@ -532,7 +532,8 @@ public sealed class MovieVideoGenerationJobHandler(
     IMovieVideoProvider provider,
     MovieVideoExecutionStore executions,
     IOptions<MovieVideoOptions> options,
-    ILogger<MovieVideoGenerationJobHandler> logger) : IGenerationJobHandler
+    ILogger<MovieVideoGenerationJobHandler> logger,
+    IMovieVideoProviderRegistry? providerRegistry = null) : IGenerationJobHandler
 {
     private readonly MovieVideoOptions settings = options.Value;
 
@@ -554,65 +555,103 @@ public sealed class MovieVideoGenerationJobHandler(
             throw new MovieVideoProviderException(
                 GenerationJobErrorCodes.MovieGenerationFailed, false,
                 "The video job no longer owns its clip and workspace. Reconcile the job before retrying.");
+        // Resolve prior work before applying fresh-submission admission rules.
+        // A recovered paid task remains bound to its original clip/provider and
+        // must be polled rather than rejected by newer quote metadata.
+        var priorExecution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .FirstOrDefaultAsync(item => item.GenerationJobId == job.Id, cancellationToken);
+        if (priorExecution is not null && priorExecution.MovieClipId != clip.Id)
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieGenerationFailed, false,
+                "The video execution no longer matches its original clip. Reconcile the job before retrying.");
+        var hasSubmittedProviderJob = !string.IsNullOrWhiteSpace(priorExecution?.ProviderJobId);
+        var executionProvider = provider;
+        if (priorExecution is not null
+            && !string.Equals(priorExecution.ProviderKey, executionProvider.Key, StringComparison.OrdinalIgnoreCase))
+        {
+            // Only a durable provider job id authorizes adapter recovery. Route
+            // that read-only poll/retrieve to the recorded adapter; an unsubmitted
+            // attempt never changes providers or becomes a fresh submission.
+            if (!hasSubmittedProviderJob || providerRegistry is null)
+                throw new MovieVideoProviderException(
+                    GenerationJobErrorCodes.MovieProviderUnavailable, false,
+                    "This video job belongs to another provider. Restore the original provider or reconcile its execution.");
+            var originalProvider = providerRegistry.Resolve(priorExecution.ProviderKey);
+            if (!originalProvider.IsAvailable
+                || !string.Equals(originalProvider.Key, priorExecution.ProviderKey, StringComparison.OrdinalIgnoreCase))
+                throw new MovieVideoProviderException(
+                    GenerationJobErrorCodes.MovieProviderUnavailable, false,
+                    "The original video provider is unavailable for read-only recovery.");
+            executionProvider = originalProvider;
+        }
         // Shot-execution persists the canonical take before queueing the job.
         // Recover the narrow job-commit/link-save crash window only when that
         // take proves it was created for this exact queued input. Never submit
         // a paid provider request for an unlinked or mismatched shot candidate.
         await EnsureShotExecutionTakeLinkedAsync(job, input, clip, cancellationToken);
-        if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
-            && MovieClipPricedIntent.IsNonDefaultPricedIntent(input)
-            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
-            throw new MovieVideoProviderException(
-                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
-                false,
-                "A non-default priced scene-clip profile must be bound to its selected provider and model.");
-        if (MovieClipPricedIntent.HasSelectedPricingProvider(input)
-            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
-            throw new MovieVideoProviderException(
-                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
-                false,
-                "The selected video provider and model must be bound together.");
-        // A priced job must not silently move to a different provider if the
-        // deployment's routing changes between admission and first submission.
-        // This check also covers jobs with no provider-execution record yet.
-        // Older persisted inputs without provider identity are left unchanged.
-        if (!string.IsNullOrWhiteSpace(input.SelectedProviderKey)
-            && !string.Equals(input.SelectedProviderKey, provider.Key, StringComparison.OrdinalIgnoreCase))
-            throw new MovieVideoProviderException(
-                GenerationJobErrorCodes.MovieProviderUnavailable, false,
-                "The selected video provider changed since this job was queued. Restore the original provider or reconcile the job.");
-        if (!string.IsNullOrWhiteSpace(input.SelectedProviderModelKey)
-            && !string.Equals(
-                MovieStudioHelpers.Clean(input.SelectedProviderModelKey),
-                MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey),
-                StringComparison.OrdinalIgnoreCase))
+        if (!hasSubmittedProviderJob)
         {
-            await executions.MarkFailedAsync(job.Id, job.ConcurrencyToken,
-                GenerationJobErrorCodes.MovieProviderUnsupportedRequest, CancellationToken.None);
-            throw new MovieVideoProviderException(
-                GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false,
-                "The selected video model changed since this job was queued. Restore the quoted model or reconcile the job.");
-        }
-        if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
-            && MovieClipPricedIntent.HasSelectedPricingProvider(input))
-        {
-            var intent = MovieClipPricedIntent.FromInput(input, clip.MovieProject.QualityLevel);
-            if (!MovieClipPricedIntent.HasCompletePricedProfile(input)
-                || !string.IsNullOrWhiteSpace(input.MasterResolution)
-                || intent.UpscalingRequested
-                || !provider.SupportsSceneClipCostIntent(
-                    intent.SourceResolution,
-                    intent.TargetResolution,
-                    intent.QualityTier,
-                    intent.ProcessingPath,
-                    input.DurationSeconds,
-                    input.AspectRatio))
+            // Public generic-job JSON cannot bind a trusted cost estimate. Every
+            // fresh paid submission therefore needs a server-persisted USD amount
+            // and the provider/model selected by the internal Movie admission path.
+            // Missing quote fields do not prove a row is historical; only a durable
+            // provider job id qualifies for read-only recovery above.
+            if (job.EstimatedProviderCostKnown != true
+                || job.EstimatedProviderCostUsd is not { } estimatedProviderCostUsd
+                || estimatedProviderCostUsd < 0m
+                || !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
+            {
+                await executions.MarkFailedAsync(job.Id, job.ConcurrencyToken,
+                    GenerationJobErrorCodes.MovieProviderUnsupportedRequest, CancellationToken.None);
                 throw new MovieVideoProviderException(
                     GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
                     false,
-                    "The selected video provider cannot honor the priced scene-clip profile.");
+                    "A fresh Movie video submission requires a trusted USD estimate and selected provider/model.");
+            }
+            // A new priced job must not silently move to another provider or
+            // model after admission. Existing provider tasks remain bound to
+            // their recorded adapter and are read-only polled.
+            if (!string.IsNullOrWhiteSpace(input.SelectedProviderKey)
+                && !string.Equals(input.SelectedProviderKey, executionProvider.Key, StringComparison.OrdinalIgnoreCase))
+                throw new MovieVideoProviderException(
+                    GenerationJobErrorCodes.MovieProviderUnavailable, false,
+                    "The selected video provider changed since this job was queued. Restore the original provider or reconcile the job.");
+            if (!string.IsNullOrWhiteSpace(input.SelectedProviderModelKey)
+                && !string.Equals(
+                    MovieStudioHelpers.Clean(input.SelectedProviderModelKey),
+                    MovieStudioHelpers.Clean(executionProvider.SceneClipPricingModelKey),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                await executions.MarkFailedAsync(job.Id, job.ConcurrencyToken,
+                    GenerationJobErrorCodes.MovieProviderUnsupportedRequest, CancellationToken.None);
+                throw new MovieVideoProviderException(
+                    GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false,
+                    "The selected video model changed since this job was queued. Restore the quoted model or reconcile the job.");
+            }
+            if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase))
+            {
+                var intent = MovieClipPricedIntent.FromInput(input, clip.MovieProject.QualityLevel);
+                if (!MovieClipPricedIntent.HasCompletePricedProfile(input)
+                    || !string.IsNullOrWhiteSpace(input.MasterResolution)
+                    || intent.UpscalingRequested
+                    || !executionProvider.SupportsSceneClipCostIntent(
+                        intent.SourceResolution,
+                        intent.TargetResolution,
+                        intent.QualityTier,
+                        intent.ProcessingPath,
+                        input.DurationSeconds,
+                        input.AspectRatio))
+                {
+                    await executions.MarkFailedAsync(job.Id, job.ConcurrencyToken,
+                        GenerationJobErrorCodes.MovieProviderUnsupportedRequest, CancellationToken.None);
+                    throw new MovieVideoProviderException(
+                        GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                        false,
+                        "The selected video provider cannot honor the priced scene-clip profile.");
+                }
+            }
         }
-        if (!provider.IsAvailable || !provider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
+        if (!executionProvider.IsAvailable || !executionProvider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
             throw new MovieProviderUnavailableException();
 
         // Enforce the same fail-closed scene/shot capabilities at execution time.
@@ -620,7 +659,7 @@ public sealed class MovieVideoGenerationJobHandler(
         // provider's priced-output contract or submit unsupported paid work.
         // This check intentionally precedes execution-record creation.
         if ((string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
-            && (provider.SceneClipDurationRange is not { } range
+            && (executionProvider.SceneClipDurationRange is not { } range
                 || !range.Supports(input.DurationSeconds)
                 || input.UpscalingRequested
                 // Distinct frame and multi-reference input requires explicit
@@ -628,8 +667,8 @@ public sealed class MovieVideoGenerationJobHandler(
                 // SourceImageUri selects an image-to-video mode and is not
                 // covered by the base scene-clip cost intent.
                 || (!string.IsNullOrWhiteSpace(input.SourceImageUri)
-                    && !provider.SupportsSceneClipSourceImageCostIntent)
-                || (!provider.SupportsSceneClipFrameReferences
+                    && !executionProvider.SupportsSceneClipSourceImageCostIntent)
+                || (!executionProvider.SupportsSceneClipFrameReferences
                     && (!string.IsNullOrWhiteSpace(input.FirstFrameImageUri)
                         || !string.IsNullOrWhiteSpace(input.LastFrameImageUri)
                         || input.ReferenceImages is { Count: > 0 }))
@@ -638,7 +677,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 // an apparently short description may still carry structured
                 // direction too large to send. Reject before recording or
                 // attempting an irreversible potentially billable submission.
-                || (provider.SceneClipPromptMaxCharacters is { } promptCapacity
+                || (executionProvider.SceneClipPromptMaxCharacters is { } promptCapacity
                     && (long)(input.Description?.Trim().Length ?? 0)
                         + (input.Style?.Trim().Length ?? 0)
                         + (input.AdditionalInstructions?.Trim().Length ?? 0)
@@ -646,22 +685,22 @@ public sealed class MovieVideoGenerationJobHandler(
                         + (input.CharacterContinuityJson?.Trim().Length ?? 0)
                         + (input.SceneJson?.Trim().Length ?? 0)
                         + (input.ShotJson?.Trim().Length ?? 0)
-                        + (provider.SceneClipWorldContextInPrompt
+                        + (executionProvider.SceneClipWorldContextInPrompt
                             ? (input.WorldContextJson?.Trim().Length ?? 0) : 0)
-                        + Math.Max(0, provider.SceneClipPromptFormattingOverheadCharacters)
+                        + Math.Max(0, executionProvider.SceneClipPromptFormattingOverheadCharacters)
                         > promptCapacity)
                 // The neutral request carries a separate master output tier, but
                 // no scene-clip adapter declares a verified mastering step.
                 // Never silently drop an older queued job's mastering intent.
                 || !string.IsNullOrWhiteSpace(input.MasterResolution)
-                || !provider.SupportsSceneClipCostIntent(
+                || !executionProvider.SupportsSceneClipCostIntent(
                     input.SourceResolution ?? string.Empty,
                     input.TargetResolution ?? string.Empty,
                     input.QualityTier ?? string.Empty,
                     input.ProcessingPath ?? string.Empty,
                     input.AspectRatio)))
             || (!string.IsNullOrWhiteSpace(input.ReferencePackageJson)
-                && !provider.SupportsReferencePackageCostIntent))
+                && !executionProvider.SupportsReferencePackageCostIntent))
         {
             // A prior worker may already have submitted a provider operation.
             // Continue polling that *existing* job instead of abandoning paid
@@ -715,7 +754,7 @@ public sealed class MovieVideoGenerationJobHandler(
             SelectedProviderModelKey: input.SelectedProviderModelKey,
             ExpectedPriceIntent: input.ExpectedPriceIntent,
             QuoteFingerprint: input.QuoteFingerprint);
-        var execution = await executions.GetOrCreateAsync(job, clip.Id, provider.Key, cancellationToken);
+        var execution = await executions.GetOrCreateAsync(job, clip.Id, executionProvider.Key, cancellationToken);
         // A persisted provider id belongs to the original adapter. After a
         // configuration change, polling or cancelling it through another adapter
         // can misroute a paid operation; even an unsubmitted execution must not
@@ -728,7 +767,7 @@ public sealed class MovieVideoGenerationJobHandler(
             throw new MovieVideoProviderException(
                 GenerationJobErrorCodes.MovieGenerationFailed, false,
                 "The video execution no longer matches its original clip. Reconcile the job before retrying.");
-        if (!string.Equals(execution.ProviderKey, provider.Key, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(execution.ProviderKey, executionProvider.Key, StringComparison.OrdinalIgnoreCase))
             throw new MovieVideoProviderException(
                 GenerationJobErrorCodes.MovieProviderUnavailable, false,
                 "This video job belongs to another provider. Restore the original provider or reconcile its execution.");
@@ -752,7 +791,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 MovieVideoSubmission submission;
                 try
                 {
-                    submission = await provider.SubmitAsync(request, cancellationToken);
+                    submission = await executionProvider.SubmitAsync(request, cancellationToken);
                 }
                 catch (MovieVideoProviderException exception) when (exception.IsTransient)
                 {
@@ -771,7 +810,7 @@ public sealed class MovieVideoGenerationJobHandler(
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await executions.TouchAsync(job.Id, job.ConcurrencyToken, cancellationToken);
-                var status = await WithTransientRetriesAsync(token => provider.GetStatusAsync(execution.ProviderJobId!, token), cancellationToken);
+                var status = await WithTransientRetriesAsync(token => executionProvider.GetStatusAsync(execution.ProviderJobId!, token), cancellationToken);
                 await executions.PersistStatusAsync(execution, job.ConcurrencyToken, status, cancellationToken);
                 progress.Report(Math.Clamp(10 + (int)Math.Round(status.ProgressPercent * 0.8), 10, 90));
                 if (status.Status is MovieVideoProviderJobStatus.Succeeded or MovieVideoProviderJobStatus.Failed or MovieVideoProviderJobStatus.Cancelled)
@@ -790,9 +829,9 @@ public sealed class MovieVideoGenerationJobHandler(
             if (terminal.Status == MovieVideoProviderJobStatus.Failed)
                 throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
 
-            var output = await WithTransientRetriesAsync(token => provider.RetrieveAsync(execution.ProviderJobId!, terminal, token), cancellationToken);
+            var output = await WithTransientRetriesAsync(token => executionProvider.RetrieveAsync(execution.ProviderJobId!, terminal, token), cancellationToken);
             var usage = new AiUsageMetadata(
-                provider.Key,
+                executionProvider.Key,
                 output.ProviderModelKey ?? "video",
                 null,
                 null,
@@ -855,7 +894,7 @@ public sealed class MovieVideoGenerationJobHandler(
             // Ownership can be lost after provider submission but before the
             // provider job ID is durably persisted; cancel before rethrowing.
             if (providerOperationMayBeActive)
-                await MovieVideoProviderCleanup.TryCancelAsync(provider, execution.ProviderJobId, job.Id, logger);
+                await MovieVideoProviderCleanup.TryCancelAsync(executionProvider, execution.ProviderJobId, job.Id, logger);
             if (exception is MovieVideoStaleWorkerException) throw;
             await executions.MarkCancelledAsync(job.Id, job.ConcurrencyToken, CancellationToken.None);
             throw;
@@ -866,7 +905,7 @@ public sealed class MovieVideoGenerationJobHandler(
             // remote operation stopped. Best-effort cancellation prevents a
             // locally failed job from leaving billable remote work running.
             if (providerOperationMayBeActive)
-                await MovieVideoProviderCleanup.TryCancelAsync(provider, execution.ProviderJobId, job.Id, logger);
+                await MovieVideoProviderCleanup.TryCancelAsync(executionProvider, execution.ProviderJobId, job.Id, logger);
             var code = exception switch
             {
                 MovieVideoProviderException providerException => providerException.Code,

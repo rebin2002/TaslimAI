@@ -127,6 +127,8 @@ public sealed class MovieVideoExecutionTests
         await db.SaveChangesAsync();
 
         var provider = new TimeoutMovieVideoProvider();
+        BindTestJobToProvider(job, provider);
+        await db.SaveChangesAsync();
         var options = new MovieVideoOptions
         {
             Enabled = true,
@@ -253,6 +255,8 @@ public sealed class MovieVideoExecutionTests
         await db.SaveChangesAsync();
 
         var provider = new StaleSubmissionMovieVideoProvider(db, job.Id);
+        BindTestJobToProvider(job, provider);
+        await db.SaveChangesAsync();
         var options = new MovieVideoOptions
         {
             Enabled = true,
@@ -286,6 +290,8 @@ public sealed class MovieVideoExecutionTests
         await using var connection = fixture.Connection;
         await using var db = fixture.Db;
         var provider = new ProviderFailureMovieVideoProvider();
+        BindTestJobToProvider(fixture.Job, provider);
+        await db.SaveChangesAsync();
         var options = new MovieVideoOptions
         {
             Enabled = true,
@@ -1053,6 +1059,8 @@ public sealed class MovieVideoExecutionTests
         await using var connection = fixture.Connection;
         await using var db = fixture.Db;
         var provider = new TransientSubmissionMovieVideoProvider();
+        BindTestJobToProvider(fixture.Job, provider);
+        await db.SaveChangesAsync();
         var options = new MovieVideoOptions
         {
             Enabled = true,
@@ -1102,7 +1110,9 @@ public sealed class MovieVideoExecutionTests
         var fixture = await CreateRunningMovieJobAsync("Movie missing duration test", "A deterministic missing-duration fixture.");
         await using var connection = fixture.Connection;
         await using var db = fixture.Db;
-        var provider = new MissingDurationMovieVideoProvider();
+        var provider = new MissingDurationOutputMovieVideoProvider();
+        BindTestJobToProvider(fixture.Job, provider);
+        await db.SaveChangesAsync();
         var options = new MovieVideoOptions
         {
             Enabled = true,
@@ -1121,6 +1131,88 @@ public sealed class MovieVideoExecutionTests
         var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
         Assert.Equal(MovieVideoExecutionStatuses.Failed, execution.Status);
         Assert.Equal(MovieClipStatuses.Failed, (await db.MovieClips.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Worker_rejects_fresh_movie_job_without_trusted_usd_estimate()
+    {
+        var fixture = await CreateRunningMovieJobAsync(
+            "Movie missing trusted estimate", "Provider/model alone cannot authorize paid work.");
+        await using var connection = fixture.Connection;
+        await using var db = fixture.Db;
+        fixture.Job.EstimatedProviderCostUsd = null;
+        fixture.Job.EstimatedProviderCostKnown = false;
+        await db.SaveChangesAsync();
+
+        var provider = new GuardedSceneMovieVideoProvider();
+        var options = new MovieVideoOptions { Enabled = true, ProviderKey = provider.Key };
+        var handler = new MovieVideoGenerationJobHandler(
+            db, provider, new MovieVideoExecutionStore(db, Options.Create(options)),
+            Options.Create(options), NullLogger<MovieVideoGenerationJobHandler>.Instance);
+
+        var failure = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => handler.ExecuteAsync(fixture.Job, new Progress<int>(), CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, failure.Code);
+        Assert.Equal(0, provider.SubmitCalls);
+        Assert.Empty(await db.MovieVideoProviderExecutions.AsNoTracking().ToListAsync());
+        Assert.Equal(MovieClipStatuses.Failed,
+            (await db.MovieClips.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Submitted_prequote_job_polls_only_through_its_recorded_provider()
+    {
+        var fixture = await CreateRunningMovieJobAsync(
+            "Movie prequote recovery", "A persisted provider task is recovered read-only.");
+        await using var connection = fixture.Connection;
+        await using var db = fixture.Db;
+        var input = System.Text.Json.JsonSerializer.Deserialize<MovieGenerationInput>(fixture.Job.InputJson)!;
+        fixture.Job.InputJson = System.Text.Json.JsonSerializer.Serialize(input with
+        {
+            SelectedProviderKey = null,
+            SelectedProviderModelKey = null,
+            ExpectedPriceIntent = null,
+            QuoteFingerprint = null,
+        });
+        fixture.Job.EstimatedProviderCostUsd = null;
+        fixture.Job.EstimatedProviderCostKnown = false;
+
+        var now = DateTime.UtcNow;
+        var originalProvider = new ReadOnlyRecoveryMovieVideoProvider("original-video-provider");
+        var replacementProvider = new ReadOnlyRecoveryMovieVideoProvider("replacement-video-provider");
+        db.MovieVideoProviderExecutions.Add(new MovieVideoProviderExecution
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = fixture.Job.Id,
+            MovieClipId = input.MovieClipId,
+            ProviderKey = originalProvider.Key,
+            ProviderJobId = "persisted-provider-job",
+            AttemptCount = 1,
+            Status = MovieVideoExecutionStatuses.Queued,
+            CreatedAt = now,
+            UpdatedAt = now,
+        });
+        await db.SaveChangesAsync();
+
+        var options = new MovieVideoOptions { Enabled = true, ProviderKey = replacementProvider.Key };
+        var handler = new MovieVideoGenerationJobHandler(
+            db, replacementProvider, new MovieVideoExecutionStore(db, Options.Create(options)),
+            Options.Create(options), NullLogger<MovieVideoGenerationJobHandler>.Instance,
+            new MovieVideoProviderRegistry([originalProvider, replacementProvider]));
+
+        var failure = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => handler.ExecuteAsync(fixture.Job, new Progress<int>(), CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieGenerationFailed, failure.Code);
+        Assert.Equal(1, originalProvider.StatusCalls);
+        Assert.Equal(0, originalProvider.SubmitCalls);
+        Assert.Equal(0, replacementProvider.StatusCalls);
+        Assert.Equal(0, replacementProvider.SubmitCalls);
+        var persisted = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
+        Assert.Equal(originalProvider.Key, persisted.ProviderKey);
+        Assert.Equal("persisted-provider-job", persisted.ProviderJobId);
+        Assert.Equal(1, persisted.AttemptCount);
     }
 
     [Fact]
@@ -1370,6 +1462,8 @@ public sealed class MovieVideoExecutionTests
         await using var connection = fixture.Connection;
         await using var db = fixture.Db;
         var provider = new TransientSubmissionMovieVideoProvider();
+        BindTestJobToProvider(fixture.Job, provider);
+        await db.SaveChangesAsync();
         var options = new MovieVideoOptions { Enabled = true, ProviderKey = provider.Key };
         var store = new MovieVideoExecutionStore(db, Options.Create(options));
 
@@ -1399,6 +1493,22 @@ public sealed class MovieVideoExecutionTests
         var persisted = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
         Assert.Equal(1, persisted.AttemptCount);
         Assert.Null(persisted.ProviderJobId);
+    }
+
+    private static void BindTestJobToProvider(GenerationJob job, IMovieVideoProvider provider)
+    {
+        job.EstimatedProviderCostUsd = 0.05m;
+        job.EstimatedProviderCostKnown = true;
+        var input = System.Text.Json.JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson)!;
+        job.InputJson = System.Text.Json.JsonSerializer.Serialize(input with
+        {
+            SourceResolution = input.SourceResolution ?? "720p",
+            TargetResolution = input.TargetResolution ?? "720p",
+            QualityTier = input.QualityTier ?? DirectorQualityLevels.Standard,
+            ProcessingPath = input.ProcessingPath ?? "native",
+            SelectedProviderKey = provider.Key,
+            SelectedProviderModelKey = provider.SceneClipPricingModelKey,
+        });
     }
 
     private static async Task<(SqliteConnection Connection, TaslimDbContext Db, GenerationJob Job)> CreateRunningMovieJobAsync(string title, string description)
@@ -1451,6 +1561,8 @@ public sealed class MovieVideoExecutionTests
             CreatedByUserId = user.Id,
             JobType = GenerationJobTypes.MovieClipGenerate,
             Status = GenerationJobStatus.Running,
+            EstimatedProviderCostUsd = 0.05m,
+            EstimatedProviderCostKnown = true,
             InputJson = "{}",
             ConcurrencyToken = Guid.NewGuid(),
             CreatedAt = now,
@@ -1478,7 +1590,15 @@ public sealed class MovieVideoExecutionTests
             null,
             null,
             null,
-            null));
+            null) with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = DirectorQualityLevels.Standard,
+            ProcessingPath = "native",
+            SelectedProviderKey = "guarded-scene-test",
+            SelectedProviderModelKey = "guarded-model-test",
+        });
         db.AddRange(
             workspace,
             user,
@@ -1497,9 +1617,43 @@ public sealed class MovieVideoExecutionTests
         return (connection, db, job);
     }
 
+    private sealed class ReadOnlyRecoveryMovieVideoProvider(string key) : IMovieVideoProvider
+    {
+        public string Key => key;
+        public string? SceneClipPricingModelKey => "recovery-model-test";
+        public bool IsAvailable => true;
+        public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+        public MovieClipDurationRange? SceneClipDurationRange => new(1, 30);
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, string aspectRatio) => true;
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 1 and <= 30;
+        public int SubmitCalls { get; private set; }
+        public int StatusCalls { get; private set; }
+
+        public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
+        {
+            SubmitCalls++;
+            return Task.FromException<MovieVideoSubmission>(new InvalidOperationException("read-only recovery must not submit"));
+        }
+
+        public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken)
+        {
+            StatusCalls++;
+            return Task.FromResult(new MovieVideoProviderStatus(MovieVideoProviderJobStatus.Failed, 100));
+        }
+
+        public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoProviderOutput>(new InvalidOperationException("failed tasks are not retrieved"));
+
+        public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
     private sealed class TimeoutMovieVideoProvider : IMovieVideoProvider
     {
         public string Key => "timeout-test";
+        public string? SceneClipPricingModelKey => "timeout-model-test";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
         // Test double intentionally supports the fixture's arbitrary intent;
@@ -1507,6 +1661,10 @@ public sealed class MovieVideoExecutionTests
         public MovieClipDurationRange? SceneClipDurationRange => new(1, 3600);
         public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
             string qualityTier, string processingPath, string aspectRatio) => true;
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 1 and <= 3600
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
         public int CancelCalls { get; private set; }
         public MovieVideoGenerationRequest? SubmittedRequest { get; private set; }
 
@@ -1533,6 +1691,7 @@ public sealed class MovieVideoExecutionTests
     private sealed class StaleSubmissionMovieVideoProvider(TaslimDbContext db, Guid jobId) : IMovieVideoProvider
     {
         public string Key => "stale-submission-test";
+        public string? SceneClipPricingModelKey => "stale-submission-model-test";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
         // Test double intentionally supports the fixture's arbitrary intent;
@@ -1540,6 +1699,10 @@ public sealed class MovieVideoExecutionTests
         public MovieClipDurationRange? SceneClipDurationRange => new(1, 3600);
         public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
             string qualityTier, string processingPath, string aspectRatio) => true;
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 1 and <= 3600
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
         public int CancelCalls { get; private set; }
         public string? CancelledProviderJobId { get; private set; }
         public bool CancelCancellationWasRequested { get; private set; }
@@ -1599,6 +1762,11 @@ public sealed class MovieVideoExecutionTests
             && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase)
             && aspectRatio == "16:9";
 
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 2 and <= 10
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
+
         public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
         {
             SubmitCalls++;
@@ -1616,11 +1784,16 @@ public sealed class MovieVideoExecutionTests
     private sealed class TransientSubmissionMovieVideoProvider : IMovieVideoProvider
     {
         public string Key => "ambiguous-submit-test";
+        public string? SceneClipPricingModelKey => "ambiguous-submit-model-test";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
         public MovieClipDurationRange? SceneClipDurationRange => new(1, 3600);
         public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
             string qualityTier, string processingPath, string aspectRatio) => true;
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 1 and <= 3600
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
         public int SubmitCalls { get; private set; }
         public int CancelCalls { get; private set; }
 
@@ -1645,6 +1818,7 @@ public sealed class MovieVideoExecutionTests
     private sealed class ProviderFailureMovieVideoProvider : IMovieVideoProvider
     {
         public string Key => "provider-failure-test";
+        public string? SceneClipPricingModelKey => "provider-failure-model-test";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
         // Test double intentionally supports the fixture's arbitrary intent;
@@ -1652,6 +1826,10 @@ public sealed class MovieVideoExecutionTests
         public MovieClipDurationRange? SceneClipDurationRange => new(1, 3600);
         public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
             string qualityTier, string processingPath, string aspectRatio) => true;
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 1 and <= 3600
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
         public int CancelCalls { get; private set; }
 
         public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
@@ -1674,8 +1852,46 @@ public sealed class MovieVideoExecutionTests
     private sealed class MissingDurationMovieVideoProvider : IMovieVideoProvider
     {
         public string Key => "missing-duration-test";
+        public string? SceneClipPricingModelKey => "missing-duration-model-test";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+
+        public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new MovieVideoSubmission("provider-job"));
+
+        public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) =>
+            Task.FromResult(new MovieVideoProviderStatus(MovieVideoProviderJobStatus.Succeeded, 100));
+
+        public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+            Task.FromResult(new MovieVideoProviderOutput(
+                "video/mp4",
+                "movie.mp4",
+                4,
+                _ => Task.FromResult<Stream>(new MemoryStream([0, 1, 2, 3])),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null));
+
+        public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class MissingDurationOutputMovieVideoProvider : IMovieVideoProvider
+    {
+        public string Key => "missing-duration-output-test";
+        public string? SceneClipPricingModelKey => "missing-duration-output-model-test";
+        public bool IsAvailable => true;
+        public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+        public MovieClipDurationRange? SceneClipDurationRange => new(1, 3600);
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, string aspectRatio) => true;
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds is >= 1 and <= 3600
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
         public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
             Task.FromResult(new MovieVideoSubmission("provider-job"));
