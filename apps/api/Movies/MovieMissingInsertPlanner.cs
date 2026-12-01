@@ -477,6 +477,8 @@ public sealed class MovieMissingInsertPlannerService(
         var timelineEntity = await db.MovieTimelines.AsNoTracking()
             .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
             .SingleOrDefaultAsync(item => item.MovieProjectId == movieProjectId, cancellationToken);
+        if (timelineEntity is not null && timelineEntity.CurrentRevisionId is null && timelineEntity.Revisions.Count > 0)
+            throw new MovieMissingInsertPlannerException("MOVIE_INSERT_TIMELINE_STALE", "Timeline history exists but the canonical revision pointer is missing; refresh the current revision before planning.", isConflict: true);
         var revision = timelineEntity is null
             ? null
             : timelineRevisionId.HasValue

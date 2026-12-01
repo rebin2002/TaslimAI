@@ -271,6 +271,43 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     }
 
     [DisposablePostgresFact]
+    public async Task Selects_planning_rejects_history_without_a_canonical_pointer_and_keeps_history_readable()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        await using (var seedDb = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(seedDb);
+            await seedDb.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "MovieTimelines" SET "CurrentRevisionId" = NULL WHERE "MovieProjectId" = {fixture.MovieId}
+                """);
+        }
+
+        await using var db = CreateApplyDb(connection);
+        var access = new MovieCollaborationAccess(db, new WorkspaceAccessService(db));
+        var planner = new MovieMissingInsertPlannerService(db, access,
+            new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash"));
+        var stalePlan = await Assert.ThrowsAsync<MovieMissingInsertPlannerException>(() =>
+            planner.GetAsync(fixture.UserId, fixture.MovieId, null, CancellationToken.None));
+        Assert.Equal("MOVIE_INSERT_TIMELINE_STALE", stalePlan.Code);
+        Assert.True(stalePlan.IsConflict);
+
+        var decisions = new MovieMissingInsertDecisionService(db, access, planner,
+            new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash"),
+            new MovieTimelineService(db, access));
+        var staleMaterialize = await Assert.ThrowsAsync<MovieMissingInsertPlannerException>(() =>
+            decisions.MaterializeAsync(fixture.UserId, fixture.MovieId, new MovieMissingInsertMaterializeRequest(), CancellationToken.None));
+        Assert.Equal("MOVIE_INSERT_TIMELINE_STALE", staleMaterialize.Code);
+        var persistedDecisions = await db.MovieMissingInsertDecisions.AsNoTracking().ToListAsync();
+        Assert.Equal(fixture.DecisionId, Assert.Single(persistedDecisions).Id);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, persistedDecisions[0].Status);
+
+        var historical = await new MovieTimelineService(db, access).GetAsync(fixture.UserId, fixture.MovieId, CancellationToken.None);
+        Assert.Null(historical!.CurrentRevisionId);
+        Assert.Single(historical.Revisions);
+    }
+
+    [DisposablePostgresFact]
     public async Task Apply_accepts_a_synthetic_gap_when_its_saved_neighbor_anchors_are_unchanged()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
@@ -405,6 +442,116 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     [DisposablePostgresFact]
     public Task Approved_insert_advances_while_editor_is_saving() => CompeteForCurrentRevisionAsync(editorWins: false);
 
+    [DisposablePostgresFact]
+    public Task AddTrack_and_AddItem_committed_before_apply_are_carried_forward() => EditBeforeApplyIsPreservedAsync();
+
+    [DisposablePostgresFact]
+    public Task AddTrack_waiting_behind_apply_is_rejected_as_stale() => EditWaitingBehindApplyIsRejectedAsync(addItem: false);
+
+    [DisposablePostgresFact]
+    public Task AddItem_waiting_behind_apply_is_rejected_as_stale() => EditWaitingBehindApplyIsRejectedAsync(addItem: true);
+
+    private async Task EditBeforeApplyIsPreservedAsync()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = timeout.Token;
+        ApplyFixture fixture;
+        await using (var seedDb = CreateApplyDb(connection))
+            fixture = await SeedApplyFixtureAsync(seedDb);
+
+        var paused = new PauseBeforeTimelineLock();
+        await using var editorDb = CreateApplyDb(connection);
+        await using var applyDb = CreateApplyDb(connection, paused);
+        var access = new MovieCollaborationAccess(editorDb, new WorkspaceAccessService(editorDb));
+        var editor = new MovieTimelineService(editorDb, access);
+        var applyAccess = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+        var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+        var apply = new MovieMissingInsertDecisionService(applyDb, applyAccess, null!, references, new MovieTimelineService(applyDb, applyAccess));
+        var applyTask = apply.ApplyAsync(fixture.UserId, fixture.DecisionId, ct);
+        try
+        {
+            await Task.WhenAny(paused.Arrived.Task, applyTask).WaitAsync(ct);
+            Assert.True(paused.Arrived.Task.IsCompletedSuccessfully, applyTask.Exception?.ToString() ?? "Apply did not reach the pre-lock coordination gate.");
+            Assert.False(applyTask.IsCompleted);
+
+            var addedTrack = await editor.AddTrackAsync(fixture.UserId, fixture.RevisionId,
+                new MovieTimelineTrackRequest { Kind = MovieTimelineTrackKinds.Video, Name = "Secondary picture" }, ct);
+            Assert.NotNull(addedTrack);
+            var addedItem = await editor.AddItemAsync(fixture.UserId, addedTrack!.Id,
+                new MovieTimelineItemRequest { Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000 }, ct);
+            Assert.NotNull(addedItem);
+            paused.Release.TrySetResult();
+
+            var applied = await applyTask;
+            Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, applied!.Status);
+            Assert.NotNull(applied.AppliedTimelineRevisionId);
+            await using var verify = CreateApplyDb(connection);
+            var secondary = await verify.MovieTimelineTracks.AsNoTracking()
+                .Include(item => item.Items)
+                .SingleAsync(item => item.MovieTimelineRevisionId == applied.AppliedTimelineRevisionId && item.Name == "Secondary picture", ct);
+            Assert.Equal(MovieTimelineItemKinds.Gap, Assert.Single(secondary.Items).Kind);
+            Assert.Equal(2, await verify.MovieTimelineTracks.CountAsync(item => item.MovieTimelineRevisionId == applied.AppliedTimelineRevisionId, ct));
+            var timelineId = await verify.MovieTimelines.Select(item => item.Id).SingleAsync(ct);
+            Assert.Equal(2, await verify.MovieTimelineRevisions.CountAsync(item => item.MovieTimelineId == timelineId, ct));
+        }
+        finally
+        {
+            paused.Release.TrySetResult();
+        }
+    }
+
+    private async Task EditWaitingBehindApplyIsRejectedAsync(bool addItem)
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = timeout.Token;
+        ApplyFixture fixture;
+        await using (var seedDb = CreateApplyDb(connection))
+            fixture = await SeedApplyFixtureAsync(seedDb);
+
+        var paused = new PauseBeforeTimelineLock();
+        await using var editorDb = CreateApplyDb(connection, paused);
+        await using var applyDb = CreateApplyDb(connection);
+        var editorAccess = new MovieCollaborationAccess(editorDb, new WorkspaceAccessService(editorDb));
+        var editor = new MovieTimelineService(editorDb, editorAccess);
+        async Task LateAddTrack()
+        {
+            var result = await editor.AddTrackAsync(fixture.UserId, fixture.RevisionId,
+                new MovieTimelineTrackRequest { Kind = MovieTimelineTrackKinds.Video, Name = "Too late" }, ct);
+            Assert.NotNull(result);
+        }
+        async Task LateAddItem()
+        {
+            var result = await editor.AddItemAsync(fixture.UserId, fixture.TrackId,
+                new MovieTimelineItemRequest { Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 1_000, TimelineOutMilliseconds = 2_000 }, ct);
+            Assert.NotNull(result);
+        }
+
+        var lateEdit = addItem ? LateAddItem() : LateAddTrack();
+        try
+        {
+            await Task.WhenAny(paused.Arrived.Task, lateEdit).WaitAsync(ct);
+            Assert.True(paused.Arrived.Task.IsCompletedSuccessfully, lateEdit.Exception?.ToString() ?? "The edit did not reach the pre-lock coordination gate.");
+            Assert.False(lateEdit.IsCompleted);
+            var applyAccess = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+            var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+            var apply = new MovieMissingInsertDecisionService(applyDb, applyAccess, null!, references, new MovieTimelineService(applyDb, applyAccess));
+            var applied = await apply.ApplyAsync(fixture.UserId, fixture.DecisionId, ct);
+            Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, applied!.Status);
+        }
+        finally
+        {
+            paused.Release.TrySetResult();
+        }
+
+        var stale = await Assert.ThrowsAsync<MovieTimelineValidationException>(() => lateEdit);
+        Assert.Equal(MovieTimelineErrors.Stale, stale.Code);
+        await using var verify = CreateApplyDb(connection);
+        Assert.Equal(1, await verify.MovieTimelineTracks.CountAsync(item => item.MovieTimelineRevisionId == fixture.RevisionId, ct));
+        Assert.Equal(1, await verify.MovieTimelineItems.CountAsync(item => item.Track.MovieTimelineRevisionId == fixture.RevisionId, ct));
+    }
+
     private async Task CompeteForCurrentRevisionAsync(bool editorWins)
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
@@ -418,9 +565,10 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
             baseId = (await setup.MovieTimelines.SingleAsync(ct)).CurrentRevisionId!.Value;
         }
 
-        // Independent contexts have both validated revision one. Delay just one writer at its
-        // conditional database update so the competing request can actually commit first.
-        var paused = new PauseTimelineReservation();
+        // Pause the late writer before its SELECT ... FOR UPDATE executes. The test hook holds no
+        // database lock while waiting; the winner commits, then the late writer resumes and must
+        // observe the changed pointer. All coordination waits are bounded by the test token.
+        var paused = new PauseBeforeTimelineLock();
         await using var editorDb = CreateApplyDb(connection, editorWins ? null : paused);
         await using var insertDb = CreateApplyDb(connection, editorWins ? paused : null);
         var editor = MovieController(editorDb, fixture);
@@ -479,15 +627,16 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         Assert.Equal(1, await verify.MovieMissingInsertDecisions.CountAsync(ct));
     }
 
-    private sealed class PauseTimelineReservation : DbCommandInterceptor
+    private sealed class PauseBeforeTimelineLock : DbCommandInterceptor
     {
         public TaskCompletionSource Arrived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
-            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.StartsWith("UPDATE \"MovieTimelines\"", StringComparison.Ordinal))
+            if (command.CommandText.Contains("FROM \"MovieTimelines\"", StringComparison.Ordinal)
+                && command.CommandText.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase))
             {
                 Arrived.TrySetResult();
                 await Release.Task.WaitAsync(cancellationToken);

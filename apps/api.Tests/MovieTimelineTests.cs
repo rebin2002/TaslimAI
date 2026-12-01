@@ -142,6 +142,43 @@ public sealed class MovieTimelineTests
     }
 
     [Fact]
+    public async Task AddTrack_and_addItem_insert_service_assigned_guid_rows_into_the_draft()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var fixture = await SeedAsync(db);
+        var service = new MovieTimelineService(db, new MovieCollaborationAccess(db, new WorkspaceAccessService(db)));
+        var revision = await service.CreateRevisionAsync(fixture.UserId, fixture.MovieId, new MovieTimelineRevisionRequest
+        {
+            Tracks = [new MovieTimelineTrackRequest { Kind = MovieTimelineTrackKinds.Video, Name = "Picture" }],
+        }, CancellationToken.None);
+
+        var addedTrack = await service.AddTrackAsync(fixture.UserId, revision!.Id, new MovieTimelineTrackRequest
+        {
+            Kind = MovieTimelineTrackKinds.Video,
+            Name = "Secondary picture",
+        }, CancellationToken.None);
+        Assert.NotNull(addedTrack);
+        Assert.NotEqual(Guid.Empty, addedTrack!.Id);
+        var addedItem = await service.AddItemAsync(fixture.UserId, addedTrack.Id, new MovieTimelineItemRequest
+        {
+            Kind = MovieTimelineItemKinds.Gap,
+            TimelineInMilliseconds = 0,
+            TimelineOutMilliseconds = 1_000,
+        }, CancellationToken.None);
+
+        Assert.NotNull(addedItem);
+        Assert.NotEqual(Guid.Empty, addedItem!.Id);
+        Assert.Equal(EntityState.Unchanged, db.Entry(db.MovieTimelineTracks.Local.Single(item => item.Id == addedTrack.Id)).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(db.MovieTimelineItems.Local.Single(item => item.Id == addedItem.Id)).State);
+        var persisted = await service.GetAsync(fixture.UserId, fixture.MovieId, CancellationToken.None);
+        var persistedTrack = Assert.Single(persisted!.CurrentRevision!.Tracks, item => item.Id == addedTrack.Id);
+        Assert.Equal(addedItem.Id, Assert.Single(persistedTrack.Items).Id);
+        Assert.Equal(1_000, persisted.CurrentRevision.DurationMilliseconds);
+    }
+
+    [Fact]
     public async Task Timeline_rejects_same_track_overlap_and_unapproved_or_unselected_visual_sources()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");

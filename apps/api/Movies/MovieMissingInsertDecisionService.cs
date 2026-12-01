@@ -190,9 +190,18 @@ public sealed class MovieMissingInsertDecisionService(
         if (decision.ContractVersion != MovieMissingInsertPlanner.ContractVersion)
             throw Conflict("MOVIE_INSERT_CONTRACT_STALE", "The decision was created under an unsupported planner contract.");
 
+        var timelineSnapshot = await MovieTimelineWriteCoordination.ReadAsync(db, decision.MovieProjectId, cancellationToken);
+        if (timelineSnapshot is null)
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was reviewed.");
+        if (timelineSnapshot.CurrentRevisionId != decision.TimelineRevisionId
+            || timelineSnapshot.CurrentRevisionNumber != decision.TimelineRevisionNumber)
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was reviewed.");
+        var lockedTimeline = await MovieTimelineWriteCoordination.LockAsync(db, timelineSnapshot, cancellationToken);
+        if (lockedTimeline is null || !MovieTimelineWriteCoordination.Matches(lockedTimeline, timelineSnapshot))
+            throw new MovieTimelineValidationException(MovieTimelineErrors.Stale, "The canonical timeline revision changed. Reload the timeline before editing.");
         var timelineEntity = await db.MovieTimelines
             .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
-            .SingleOrDefaultAsync(item => item.MovieProjectId == decision.MovieProjectId, cancellationToken);
+            .SingleAsync(item => item.Id == timelineSnapshot.TimelineId, cancellationToken);
         var current = timelineEntity?.Revisions.SingleOrDefault(item => item.Id == timelineEntity.CurrentRevisionId);
         if (timelineEntity is null || current is null || current.Id != decision.TimelineRevisionId || current.RevisionNumber != decision.TimelineRevisionNumber)
             throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was reviewed.");
