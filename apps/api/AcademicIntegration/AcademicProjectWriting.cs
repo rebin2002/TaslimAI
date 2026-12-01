@@ -53,7 +53,7 @@ public sealed partial class AcademicProjectsController
         var previousRevision = state.Revision;
         state.WritingEdits = request.Mode == "humanized"
             ? preview.Changes.ToDictionary(c => c.BlockId, c => c.HumanizedText, StringComparer.Ordinal) : null;
-        var replacement = AcademicReportPayload.Serialize(state, AcademicWritingStyle.ActiveChapters(state));
+        var replacement = AcademicReportPayload.Serialize(state, AcademicWritingStyle.ActiveChapters(state), current);
         if (replacement.Length > AcademicReportPayload.MaximumCharacters)
             return ApiResults.Error(this, 409, "ACADEMIC_REPORT_TOO_LARGE", "This writing version exceeds the saved report size limit.");
 
@@ -112,7 +112,7 @@ public sealed partial class AcademicProjectsController
         if (payload is null)
             return (null, null, ApiResults.Error(this, 404, "PROJECT_NOT_FOUND", "Project not found."));
         if (payload.Length > AcademicReportPayload.MaximumCharacters ||
-            !string.Equals(payload, AcademicReportPayload.Serialize(state, AcademicWritingStyle.ActiveChapters(state)), StringComparison.Ordinal))
+            !string.Equals(payload, AcademicReportPayload.Serialize(state, AcademicWritingStyle.ActiveChapters(state), payload), StringComparison.Ordinal))
             return (null, null, WritingConflict());
         return (state, payload, null);
     }
