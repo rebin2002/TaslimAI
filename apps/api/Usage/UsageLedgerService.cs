@@ -98,7 +98,7 @@ public sealed class UsageCostControl(
             Unknown = row.Status != UsageTransactionStatus.Cancelled
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
-        var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, window)
+        var cancelled = CancelledGenerationSpend.ForCancelledReservations(db, window)
             .Select(cost => new { Cost = cost, Unknown = false });
         var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
         return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));

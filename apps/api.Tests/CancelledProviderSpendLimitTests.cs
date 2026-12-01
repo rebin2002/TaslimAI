@@ -10,10 +10,10 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
-public sealed class CancelledPresentationSpendLimitTests
+public sealed class CancelledProviderSpendLimitTests
 {
     [Fact]
-    public async Task Daily_and_monthly_workspace_caps_use_the_original_reservation_window_and_count_each_reported_attempt_once()
+    public async Task Daily_and_monthly_workspace_caps_count_cancelled_presentation_document_and_social_receipts_once()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -45,7 +45,15 @@ public sealed class CancelledPresentationSpendLimitTests
         AddAttempt(db, AddJob(db, user, workspace, previousDay, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 0.1m);
         AddAttempt(db, AddJob(db, user, workspace, today.AddMonths(-2), GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 5m);
         AddAttempt(db, AddJob(db, user, otherWorkspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 25m);
-        AddAttempt(db, AddJob(db, user, workspace, today, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled), 1, null, 12m);
+        var documentJob = AddJob(db, user, workspace, today, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        AddAttempt(db, documentJob, 1, 0.90m, 0.02m);
+        var socialJob = AddJob(db, user, workspace, today, GenerationJobTypes.SocialGenerate, UsageTransactionStatus.Cancelled);
+        AddAttempt(db, socialJob, 1, 0.90m, 0.04m);
+        db.UsageTransactions.Add(new UsageTransaction
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspace, UserId = user, GenerationJobId = socialJob.Id, CreatedAt = today,
+            RequestId = $"historical:{socialJob.Id:N}", Status = UsageTransactionStatus.Cancelled, Feature = UsageFeature.Social,
+        });
         // This completed job already has its cost on the normal ledger. A cancelled attempt from
         // the same job does not add that expense again.
         var completedJob = AddJob(db, user, workspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed, 0.04m);
@@ -67,7 +75,7 @@ public sealed class CancelledPresentationSpendLimitTests
             });
         await db.SaveChangesAsync();
 
-        const decimal daily = 0.36000001m;
+        const decimal daily = 0.42000001m;
         var monthly = daily + (previousDay.Month == today.Month ? 0.1m : 0m);
         foreach (var (settings, rejection) in new[]
         {
@@ -87,6 +95,12 @@ public sealed class CancelledPresentationSpendLimitTests
             Assert.Equal(0m, reservation.ChargedAmount);
             Assert.Equal(0m, reservation.ProviderCostUsd);
         });
+        var socialReservation = await db.UsageTransactions.SingleAsync(row =>
+            row.GenerationJobId == socialJob.Id && row.RequestId == $"generation:{socialJob.Id:N}");
+        Assert.Equal(UsageTransactionStatus.Cancelled, socialReservation.Status);
+        Assert.Equal(0m, socialReservation.ProviderCostUsd);
+        Assert.Equal(0m, socialReservation.ChargedAmount);
+        Assert.False(socialReservation.IsBillable);
     }
 
     [Fact]
@@ -111,15 +125,17 @@ public sealed class CancelledPresentationSpendLimitTests
         AddAttempt(db, source, 2, 20m, null);
         AddAttempt(db, AddJob(db, user, otherWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.20m);
         AddAttempt(db, AddJob(db, otherUser, workspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.10m);
+        AddAttempt(db, AddJob(db, user, workspace, past, GenerationJobTypes.SocialGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.05m);
+        AddAttempt(db, AddJob(db, user, otherWorkspace, past, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.05m);
         await db.SaveChangesAsync();
 
-        var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m, UserEstimatedCostCeilingUsd = 0.60m };
+        var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.55m, UserEstimatedCostCeilingUsd = 0.70m };
         var preflight = new GenerationCostGuardrailService(db, Options.Create(settings));
         var estimate = new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "test", past, "test", []);
         var atLimit = await preflight.EvaluateAsync(user, workspace, null, estimate, confirmationAccepted: true);
         Assert.True(atLimit.Allowed);
-        Assert.Equal(0.50m, atLimit.WorkspaceCap!.UsedUsd);
-        Assert.Equal(0.60m, atLimit.UserCap!.UsedUsd);
+        Assert.Equal(0.55m, atLimit.WorkspaceCap!.UsedUsd);
+        Assert.Equal(0.70m, atLimit.UserCap!.UsedUsd);
         var over = estimate with { AmountUsd = 0.01m };
         Assert.False((await preflight.EvaluateAsync(user, workspace, null, over, confirmationAccepted: true)).Allowed);
 
@@ -130,8 +146,8 @@ public sealed class CancelledPresentationSpendLimitTests
         await db.SaveChangesAsync();
         foreach (var (options, rejection) in new[]
         {
-            (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.75m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED"),
-            (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 0.85m }, "USER_COST_CAP_EXCEEDED"),
+            (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.80m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED"),
+            (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 0.95m }, "USER_COST_CAP_EXCEEDED"),
         })
         {
             var budget = new GenerationBudgetService(db, Options.Create(options), NullLogger<GenerationBudgetService>.Instance);
@@ -145,10 +161,10 @@ public sealed class CancelledPresentationSpendLimitTests
     }
 
     [DisposablePostgresFact]
-    public async Task PostgreSql_admission_counts_reported_cancellation_cost_once_for_each_approved_scope()
+    public async Task PostgreSql_admission_counts_cancelled_provider_cost_once_for_each_approved_scope()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
-        var schema = $"presentation_limits_{Guid.NewGuid():N}";
+        var schema = $"cancelled_provider_limits_{Guid.NewGuid():N}";
         await using var admin = new NpgsqlConnection(connection);
         await admin.OpenAsync();
         await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", admin))
@@ -200,6 +216,7 @@ public sealed class CancelledPresentationSpendLimitTests
             {
                 GenerationJobTypes.PresentationGenerate => UsageFeature.Presentation,
                 GenerationJobTypes.DocumentGenerate => UsageFeature.Document,
+                GenerationJobTypes.SocialGenerate => UsageFeature.Social,
                 _ => UsageFeature.Generation,
             },
             Provider = "synthetic", Model = "model",
