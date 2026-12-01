@@ -20,6 +20,7 @@ import {
   type SessionDraftStore,
 } from "@/lib/sessionDraftScope";
 import { accessLevels, type AccessLevel, type AcademicSource } from "./academicSourceLibrary";
+import type { AcademicDeliverable } from "@/lib/api";
 import { createDefaultBrief, type AcademicBrief, type AcademicLevel } from "./academicBrief";
 
 export const academicTabs = ["plan", "sources", "evidence", "chapters"] as const;
@@ -87,30 +88,36 @@ export const doctoralChapterTemplate: readonly string[] = [
   "Conclusion and Future Research",
 ];
 
-export function chapterTemplate(level: AcademicLevel): readonly string[] {
+const reviewHeadings = ["Review question and scope", "Evidence from the literature", "Interpretation and limits"];
+const proposalHeadings = ["Research question and aims", "Evidence from the literature", "Study design and selection",
+  "Data collection", "Analysis plan", "Ethics and data handling", "Limitations", "Intended contribution"];
+
+export function chapterTemplate(level: AcademicLevel, deliverable?: AcademicDeliverable): readonly string[] {
+  if (deliverable === "ResearchProposal") return proposalHeadings;
+  if (deliverable === "EvidenceReview") return reviewHeadings;
   return level === "doctoral" ? doctoralChapterTemplate : mastersChapterTemplate;
 }
 
-export function createChapterPlan(level: AcademicLevel): PlannedChapter[] {
-  return chapterTemplate(level).map((title, index) => ({
-    id: `chapter-${index + 1}`,
-    title,
-    status: "not_started",
-    targetWords: null,
-    notes: "",
-    fromTemplate: true,
+export function createChapterPlan(level: AcademicLevel, deliverable?: AcademicDeliverable): PlannedChapter[] {
+  return chapterTemplate(level, deliverable).map((title, index) => ({
+    id: `chapter-${index + 1}`, title, status: "not_started", targetWords: null, notes: "", fromTemplate: true,
   }));
 }
 
-/** Rebuilds the skeleton when the level changes, keeping student edits by index. */
-export function resizeChapterPlan(existing: readonly PlannedChapter[], level: AcademicLevel): PlannedChapter[] {
-  const template = chapterTemplate(level);
-  return template.map((title, index) => {
-    const chapter = existing[index];
-    if (chapter && chapter.fromTemplate) return { ...chapter, title };
-    if (chapter) return chapter;
-    return { id: `chapter-${index + 1}`, title, status: "not_started", targetWords: null, notes: "", fromTemplate: true };
+function hasChapterEdits(chapter: PlannedChapter) {
+  return !chapter.fromTemplate || Boolean(chapter.notes.trim()) || chapter.targetWords !== null || chapter.status !== "not_started";
+}
+
+export function resizeChapterPlan(existing: readonly PlannedChapter[], level: AcademicLevel, deliverable?: AcademicDeliverable): PlannedChapter[] {
+  const defaults = createChapterPlan(level, deliverable);
+  const byId = new Map(existing.map(chapter => [chapter.id, chapter]));
+  const next = defaults.map(defaultChapter => {
+    const chapter = byId.get(defaultChapter.id);
+    byId.delete(defaultChapter.id);
+    if (!chapter || !hasChapterEdits(chapter)) return defaultChapter;
+    return chapter.title === defaultChapter.title ? chapter : { ...chapter, fromTemplate: false };
   });
+  return [...next, ...Array.from(byId.values()).filter(hasChapterEdits).map(chapter => ({ ...chapter, fromTemplate: false }))];
 }
 
 export function updateChapter(plan: readonly PlannedChapter[], id: string, patch: Partial<Omit<PlannedChapter, "id">>): PlannedChapter[] {
@@ -191,7 +198,7 @@ export function createInitialWorkspaceState(level: AcademicLevel = "masters"): A
   return {
     brief: createDefaultBrief(level),
     tab: defaultAcademicTab,
-    chapters: createChapterPlan(level),
+    chapters: createChapterPlan(level, "EvidenceReview"),
     evidenceNotes: {},
     sources: [],
   };
@@ -212,6 +219,9 @@ export function parseWorkspaceState(value: unknown): AcademicWorkspaceState | nu
     brief: {
       ...base,
       ...brief,
+      deliverable: brief.deliverable === "ResearchProposal" ? "ResearchProposal" : "EvidenceReview",
+      plannedMethods: typeof brief.plannedMethods === "string" ? brief.plannedMethods : "",
+      researchRationale: typeof brief.researchRationale === "string" ? brief.researchRationale : "",
       requirements: { ...base.requirements, ...(brief.requirements ?? {}) },
       methodologies: Array.isArray(brief.methodologies) ? brief.methodologies.filter((m): m is AcademicBrief["methodologies"][number] => typeof m === "string") : [],
       keywords: Array.isArray(brief.keywords) ? brief.keywords.filter((k): k is string => typeof k === "string") : [],
@@ -252,6 +262,9 @@ export function parseWorkspaceState(value: unknown): AcademicWorkspaceState | nu
           }))
       : [],
   };
+  if (!brief.deliverable && restored.chapters.length && !restored.chapters.some(hasChapterEdits)) {
+    restored.chapters = createChapterPlan(restored.brief.level, restored.brief.deliverable);
+  }
   return restored;
 }
 

@@ -30,6 +30,24 @@ public static partial class AcademicSourceIdentity
         return slash > 2 && slash < doi.Length - 1 ? doi.ToLowerInvariant() : null;
     }
 
+    /// <summary>Keep a printed range intact. A repeated single endpoint carries one locator.
+    /// An explicit article number identifies electronic works without a distinct page span.</summary>
+    public static string? NormalizePageRange(string? page, string? articleNumber = null)
+    {
+        static string? Locator(string? text) => text?.Trim() is { Length: > 0 and <= 64 } trimmed ? trimmed : null;
+        var printed = Locator(page);
+        var article = Locator(articleNumber);
+        if (printed is null) return article;
+        var separator = printed.IndexOfAny(['-', '‐', '‑', '‒', '–', '—', '−']);
+        if (separator > 0 && separator < printed.Length - 1)
+        {
+            var first = printed[..separator].Trim();
+            var last = printed[(separator + 1)..].Trim();
+            return first == last ? article ?? first : printed;
+        }
+        return article ?? printed;
+    }
+
     public static bool IsValidDoi(string? value) => NormalizeDoi(value) is not null;
 
     /// <summary>
