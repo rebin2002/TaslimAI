@@ -488,7 +488,7 @@ test.describe("issue #700 onboarding and billing layout", () => {
     }
   });
 
-  test("mounts real first-login onboarding with intercepted read-only traffic without asserting module availability", async ({ page }) => {
+  test("mounts real first-login onboarding with intercepted read-only traffic without asserting module availability", async ({ authenticatedPage: page }) => {
     const traffic = await interceptLiveAppApi(page, null);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/account/billing");
@@ -544,7 +544,7 @@ test.describe("issue #700 onboarding and billing layout", () => {
     expectIsolatedReadOnlyTraffic(traffic, ["/api/auth/me", "/api/notifications/unread-count", `/api/workspaces/${liveWorkspace.id}/billing`]);
   });
 
-  test("mounts the real Account → Plan & credits route with intercepted billing data and disabled actions", async ({ page }) => {
+  test("mounts the real Account → Plan & credits route with intercepted billing data and disabled actions", async ({ authenticatedPage: page }) => {
     const traffic = await interceptLiveAppApi(page, "2026-10-01T00:00:00.000Z");
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/account/billing");
