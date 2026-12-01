@@ -72,7 +72,7 @@
 .stepIndex { display: grid; place-items: center; width: 1.875rem; height: 1.875rem; flex: none; color: #1d6667; background: #edf6f4; border: 1px solid #d0e5e0; border-radius: 50%; font-size: var(--academic-meta-size); font-weight: 650; font-variant-numeric: tabular-nums; }
 .draftActions { color: #304b5e; border: 1px solid #cfdae1; border-radius: 8px; }
 .saveDraft, .more summary { min-height: 36px; }
-.saveDraft { padding: 0 10px; gap: 6px; border: 0; background: transparent; font-size: 12px; font-weight: 650; color: inherit; cursor: pointer; }
+.saveDraft { padding: 0 10px; gap: 6px; border: 0; background: transparent; font-size: var(--academic-control-size); font-weight: 600; color: inherit; cursor: pointer; }
 .more { position: relative; border-inline-start: 1px solid #d7e1e6; }
 .more summary { display: grid; place-items: center; list-style: none; width: 29px; cursor: pointer; }
 .more summary::-webkit-details-marker { display: none; }

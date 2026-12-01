@@ -162,7 +162,7 @@ export function AcademicWorkflowOutputs({ project, section, t, language = "en" }
           </div>)}</div>
         </section>
       ) : null}
-      {project.assessment && (showEvidence || showPacket) ? <AcademicAssessment assessment={project.assessment} t={t} /> : null}
+      {project.assessment && (showEvidence || showPacket) ? <AcademicAssessment assessment={project.assessment} t={t} heading="h4" /> : null}
       {showEvidence && (evidence.length || themes.length || extra.length) ? (
         <section className={view.content}>
           <h4 className={styles.workflowSubheading}>{t("workflow.evidenceTitle")} · {evidence.length + extra.length}</h4>

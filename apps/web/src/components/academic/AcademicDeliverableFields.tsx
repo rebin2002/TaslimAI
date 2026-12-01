@@ -69,10 +69,10 @@ export function AcademicRevisionForm({ project, disabled, onStart, t }: {
   </fieldset>;
 }
 
-export function AcademicAssessment({ assessment, t }: { assessment: AcademicReportAssessment; t: AcademicTranslate }) {
+export function AcademicAssessment({ assessment, t, heading: Heading = "h5" }: { assessment: AcademicReportAssessment; t: AcademicTranslate; heading?: "h4" | "h5" }) {
   return <section className={styles.workflowArtifact} aria-label={t("report.basis")}>
-    <h5 className={styles.workflowSubheading}>{assessment.kind === "PreliminaryEvidenceBrief"
-      ? t("report.preliminary") : deliverableLabel(assessment.kind, t)}</h5>
+    <Heading className={styles.workflowSubheading}>{assessment.kind === "PreliminaryEvidenceBrief"
+      ? t("report.preliminary") : deliverableLabel(assessment.kind, t)}</Heading>
     <p>{t("report.access", { count: String(assessment.reviewedSourceCount), pdf: String(assessment.reviewedPdfSourceCount) })}</p>
     <p>{t(assessment.hasCrossSourceComparison ? "report.comparison" : "report.noComparison")}</p>
     {assessment.kind === "ResearchProposal" ? <p>{t("report.proposalBasis")}</p> : null}

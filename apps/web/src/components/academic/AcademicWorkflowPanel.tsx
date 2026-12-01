@@ -752,5 +752,5 @@ function PlanArtifact({ plan, language, t, labels }: { plan: AcademicResearchPla
 }
 
 function PlanList({ title, items }: { title: string; items: string[] }) {
-  return <div className={styles.workflowListBlock}><h6>{title}</h6><ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>;
+  return <div className={styles.workflowListBlock}><h5>{title}</h5><ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>;
 }

@@ -49,3 +49,7 @@
   font-size: var(--academic-control-size);
   line-height: 1.5;
 }
+
+@media (max-width: 560px) {
+  .design .options select { font-size: var(--academic-body-size); }
+}

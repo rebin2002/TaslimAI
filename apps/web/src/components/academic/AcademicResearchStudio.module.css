@@ -1243,18 +1243,20 @@
 }
 .workflowArtifact {
   display: grid;
-  gap: .75rem;
-  padding: 1rem;
+  gap: 10px;
+  padding: 14px;
   border: 1px solid #e6edf3;
   border-radius: 11px;
   background: #fff;
 }
 .workflowArtifact p {
   margin: 0;
-  color: var(--academic-ink, #183448);
-  font-size: var(--academic-body-size, 1rem);
+  color: var(--academic-ink, var(--ink, #172639));
+  font-size: var(--academic-body-size, 12px);
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+:where(:global(.academic-studio-page)) .workflowArtifact p {
   max-inline-size: 76ch;
 }
 .workflowArtifact p strong {
@@ -1263,13 +1265,15 @@
 }
 .workflowSubheading {
   margin: 0;
-  color: var(--academic-ink, #183448);
-  font-size: var(--academic-section-size, 1.125rem);
+  color: var(--academic-ink, var(--navy-900, #0b1829));
+  font-size: var(--academic-section-size, 12.5px);
+}
+:where(:global(.academic-studio-page)) .workflowSubheading {
   font-weight: 650;
   line-height: 1.35;
 }
 .workflowArtifact h6,
-.workflowListBlock h6 {
+.workflowListBlock h5 {
   margin: 0;
   color: var(--academic-ink, #183448);
   font-size: var(--academic-item-size, 1rem);
