@@ -403,6 +403,115 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     }
 
     [DisposablePostgresFact]
+    public async Task Story_approval_waits_for_authorized_timeline_apply_and_preserves_both_commits()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        StoryFixture story;
+        var applyEditorId = Guid.NewGuid();
+        var approvalEditorId = Guid.NewGuid();
+        var nextStoryRevisionId = Guid.NewGuid();
+        await using (var seedDb = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(seedDb);
+            story = await SeedApprovedStoryAsync(seedDb, fixture);
+            var workspaceId = await seedDb.MovieProjects.Where(item => item.Id == fixture.MovieId)
+                .Select(item => item.WorkspaceId).SingleAsync();
+            AddEditor(seedDb, workspaceId, fixture.MovieId, applyEditorId, "timeline-editor");
+            AddEditor(seedDb, workspaceId, fixture.MovieId, approvalEditorId, "story-editor");
+
+            var now = DateTime.UtcNow;
+            seedDb.MovieStoryRevisions.Add(new MovieStoryRevision
+            {
+                Id = nextStoryRevisionId, MovieStoryId = story.StoryId, ParentRevisionId = story.ApprovedRevisionId,
+                CreatedByUserId = fixture.UserId, RevisionNumber = 2,
+                Premise = "A second premise survives the concurrent edit.",
+                Logline = "A second logline remains available after timeline publication.",
+                Synopsis = "A second synthetic Story revision used for a concurrency regression.",
+                Treatment = "The approved editor advances this revision without losing the timeline insert.",
+                Status = MovieStoryRevisionStatuses.Submitted, Authorship = MovieStoryAuthorship.HumanEdited,
+                CreatedAt = now, UpdatedAt = now, SubmittedAt = now,
+            });
+            await seedDb.SaveChangesAsync();
+            var storyEntity = await seedDb.MovieStories.SingleAsync(item => item.Id == story.StoryId);
+            storyEntity.CurrentRevisionId = nextStoryRevisionId;
+            storyEntity.ApprovalState = MovieStoryApprovalStates.InReview;
+            await seedDb.SaveChangesAsync();
+        }
+
+        var applyGate = new HoldStoryRowLockInterceptor();
+        var approvalObserver = new ObserveStoryRowLockInterceptor();
+        await using var applyDb = CreateApplyDb(connection, applyGate);
+        await using var approvalDb = CreateApplyDb(connection, approvalObserver);
+        var applyAccess = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+        var approvalAccess = new MovieCollaborationAccess(approvalDb, new WorkspaceAccessService(approvalDb));
+        var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+        var applyService = new MovieMissingInsertDecisionService(applyDb, applyAccess, null!, references,
+            new MovieTimelineService(applyDb, applyAccess));
+        var storyService = new MovieStoryService(approvalDb, approvalAccess);
+
+        Assert.True(await applyAccess.HasPermissionAsync(applyEditorId, fixture.MovieId, MoviePermissions.Edit, CancellationToken.None));
+        Assert.True(await approvalAccess.HasPermissionAsync(approvalEditorId, fixture.MovieId, MoviePermissions.Approve, CancellationToken.None));
+
+        var applyTask = Task.Run(() => applyService.ApplyAsync(applyEditorId, fixture.DecisionId, CancellationToken.None));
+        await applyGate.StoryRowLocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var approvalTask = Task.Run(() => storyService.ApproveAsync(
+            approvalEditorId, fixture.MovieId, nextStoryRevisionId, CancellationToken.None));
+
+        try
+        {
+            await approvalObserver.StoryLockAttempted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var approvalAcquiredBeforeApplyCommit = await Task.WhenAny(
+                approvalObserver.StoryRowLocked.Task, Task.Delay(TimeSpan.FromMilliseconds(200)))
+                == approvalObserver.StoryRowLocked.Task;
+            Assert.False(approvalAcquiredBeforeApplyCommit,
+                "Story approval must wait while apply holds the same Story pointer row lock.");
+        }
+        finally
+        {
+            applyGate.ReleaseStoryRow.TrySetResult();
+        }
+
+        var applied = await applyTask.WaitAsync(TimeSpan.FromSeconds(20));
+        var approved = await approvalTask.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, applied!.Status);
+        Assert.Equal(nextStoryRevisionId, approved!.Id);
+        Assert.Equal(MovieStoryRevisionStatuses.Approved, approved.Status);
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var persistedDecision = await verifyDb.MovieMissingInsertDecisions.AsNoTracking()
+            .SingleAsync(item => item.Id == fixture.DecisionId);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, persistedDecision.Status);
+        Assert.Equal(applyEditorId, persistedDecision.AppliedByUserId);
+        Assert.Equal(story.ApprovedRevisionId, persistedDecision.ApprovedStoryRevisionId);
+        Assert.NotNull(persistedDecision.AppliedTimelineRevisionId);
+
+        var persistedStory = await verifyDb.MovieStories.AsNoTracking().SingleAsync(item => item.Id == story.StoryId);
+        Assert.Equal(nextStoryRevisionId, persistedStory.ApprovedRevisionId);
+        Assert.Equal(MovieStoryApprovalStates.Approved, persistedStory.ApprovalState);
+        var approvedRevisions = await verifyDb.MovieStoryRevisions.AsNoTracking()
+            .Where(item => item.Id == story.ApprovedRevisionId || item.Id == nextStoryRevisionId)
+            .ToDictionaryAsync(item => item.Id);
+        Assert.Equal(MovieStoryRevisionStatuses.Approved, approvedRevisions[story.ApprovedRevisionId].Status);
+        Assert.Equal(MovieStoryRevisionStatuses.Approved, approvedRevisions[nextStoryRevisionId].Status);
+        Assert.Equal(approvalEditorId, approvedRevisions[nextStoryRevisionId].ApprovedByUserId);
+
+        var timeline = await verifyDb.MovieTimelines.AsNoTracking().SingleAsync(item => item.MovieProjectId == fixture.MovieId);
+        Assert.Equal(persistedDecision.AppliedTimelineRevisionId, timeline.CurrentRevisionId);
+        Assert.Equal(2, timeline.CurrentRevisionNumber);
+        Assert.Equal(2, await verifyDb.MovieTimelineRevisions.CountAsync(item => item.MovieTimelineId == timeline.Id));
+        var insertedItems = await verifyDb.MovieTimelineItems.AsNoTracking()
+            .Where(item => item.Track.MovieTimelineRevisionId == persistedDecision.AppliedTimelineRevisionId)
+            .ToListAsync();
+        var inserted = Assert.Single(insertedItems);
+        Assert.Equal(MovieTimelineItemKinds.VisualTake, inserted.Kind);
+        Assert.Equal(fixture.TakeId, inserted.SourceTakeId);
+        using var metadata = JsonDocument.Parse(inserted.MetadataJson!);
+        Assert.Equal(fixture.DecisionId, metadata.RootElement.GetProperty("decisionId").GetGuid());
+        Assert.Equal(1, await verifyDb.MovieMissingInsertDecisions.CountAsync(item => item.Status == MovieMissingInsertDecisionStatuses.Applied));
+    }
+
+    [DisposablePostgresFact]
     public async Task Apply_rejects_an_in_place_draft_edit_that_replaces_a_saved_neighbor_without_changing_revision_identity()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
@@ -855,6 +964,26 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         return new StoryFixture(storyId, revisionId);
     }
 
+    private static void AddEditor(TaslimDbContext db, Guid workspaceId, Guid movieProjectId, Guid userId, string username)
+    {
+        var now = DateTime.UtcNow;
+        var userName = $"{username}-{userId:N}";
+        db.Users.Add(new ApplicationUser
+        {
+            Id = userId, UserName = userName, NormalizedUserName = userName.ToUpperInvariant(),
+            DisplayName = username, CreatedAt = now, UpdatedAt = now,
+        });
+        db.WorkspaceMembers.Add(new WorkspaceMember
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspaceId, UserId = userId, Role = WorkspaceRole.Member, JoinedAt = now,
+        });
+        db.MovieTeamMembers.Add(new MovieTeamMember
+        {
+            Id = Guid.NewGuid(), MovieProjectId = movieProjectId, UserId = userId,
+            Role = MovieTeamRoles.Editor, IsProjectOwner = false, CreatedAt = now, UpdatedAt = now,
+        });
+    }
+
     private static async Task<Guid> AdvanceApprovedStoryAsync(TaslimDbContext db, StoryFixture fixture, Guid userId)
     {
         var story = await db.MovieStories.SingleAsync(item => item.Id == fixture.StoryId);
@@ -878,6 +1007,47 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
 
     private sealed record ApplyFixture(Guid UserId, Guid MovieId, Guid SceneId, Guid ShotId, Guid DecisionId, Guid RevisionId, Guid TrackId, Guid TakeId, Guid BeforeNeighborItemId, Guid AfterNeighborItemId);
     private sealed record StoryFixture(Guid StoryId, Guid ApprovedRevisionId);
+
+    private sealed class HoldStoryRowLockInterceptor : DbCommandInterceptor
+    {
+        public TaskCompletionSource StoryRowLocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseStoryRow { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (IsStoryRowLock(command))
+            {
+                StoryRowLocked.TrySetResult();
+                await ReleaseStoryRow.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class ObserveStoryRowLockInterceptor : DbCommandInterceptor
+    {
+        public TaskCompletionSource StoryLockAttempted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource StoryRowLocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (IsStoryRowLock(command)) StoryLockAttempted.TrySetResult();
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (IsStoryRowLock(command)) StoryRowLocked.TrySetResult();
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private static bool IsStoryRowLock(DbCommand command) =>
+        command.CommandText.Contains("FROM \"MovieStories\"", StringComparison.Ordinal)
+        && command.CommandText.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase);
 
     private sealed class StaticReferencePackageService(Guid movieProjectId, Guid sceneId, Guid shotId, string packageHash) : IMovieProductionReferencePackageService
     {

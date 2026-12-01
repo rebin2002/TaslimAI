@@ -190,11 +190,11 @@ public sealed class MovieMissingInsertDecisionService(
         if (decision.ContractVersion != MovieMissingInsertPlanner.ContractVersion)
             throw Conflict("MOVIE_INSERT_CONTRACT_STALE", "The decision was created under an unsupported planner contract.");
 
-        var currentApprovedStoryRevisionId = await db.MovieStories.AsNoTracking()
-            .Where(item => item.MovieProjectId == decision.MovieProjectId)
-            .Select(item => item.ApprovedRevisionId)
-            .SingleOrDefaultAsync(cancellationToken);
-        if (currentApprovedStoryRevisionId != decision.ApprovedStoryRevisionId)
+        // Match Story approval's lock order: Story first, then Timeline. Hold the Story pointer
+        // lock through timeline publication so approval cannot change the grounding revision
+        // between this comparison and the canonical insert commit.
+        var lockedStory = await MovieStoryWriteCoordination.LockAsync(db, decision.MovieProjectId, cancellationToken);
+        if (lockedStory?.ApprovedRevisionId != decision.ApprovedStoryRevisionId)
             throw Conflict("MOVIE_INSERT_STORY_STALE", "The approved Story revision changed after this decision was reviewed.");
 
         var timelineSnapshot = await MovieTimelineWriteCoordination.ReadAsync(db, decision.MovieProjectId, cancellationToken);
