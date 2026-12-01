@@ -1,0 +1,31 @@
+.workspace, .content, .inner { display: grid; gap: 1.25rem; min-width: 0; }
+.toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: .6rem; padding-block: .25rem 1rem; border-bottom: 1px solid #dfe6ef; }
+.toolbar label { flex: 1 1 16rem; min-width: 0; }
+.toolbar label select { font-size: .875rem; }
+.toolbar button { flex: 0 0 auto; }
+.heading { display: grid; gap: .35rem; }
+.heading h3, .heading p { margin: 0; overflow-wrap: anywhere; }
+.heading h3 { font-size: clamp(1rem, 1.7vw, 1.3rem); line-height: 1.4; color: var(--ink, #172639); }
+.heading p, .hint { color: var(--muted, #526273); font-size: .86rem; line-height: 1.55; margin: 0; }
+.disclosure, .record, .chapter { border: 1px solid #dce5ef; border-radius: .7rem; background: var(--surface, white); min-width: 0; }
+.disclosure > summary, .chapter > summary { padding: .8rem 1rem; color: var(--ink, #172639); font-weight: 650; cursor: pointer; }
+.disclosure[open] > summary, .chapter[open] > summary { border-bottom: 1px solid #dce5ef; }
+.disclosure > .inner, .chapter > .inner { padding: 1rem; gap: .85rem; }
+.nav { display: flex; gap: .5rem; flex-wrap: wrap; }
+.library { border: 0; margin: 0; min-width: 0; padding: 0; }
+.library legend { font-weight: 650; }
+.recordList { max-height: min(64vh, 42rem); overflow: auto; overscroll-behavior: contain; padding: .2rem; display: grid; gap: .55rem; }
+.record { padding: .75rem .9rem; display: grid; gap: .45rem; }
+.record label { display: flex; align-items: baseline; gap: .6rem; font-weight: 650; line-height: 1.5; }
+.record input { flex-shrink: 0; accent-color: var(--blue, #1f5fb8); }
+.record a, .record summary, .inner > details > summary { cursor: pointer; font-size: .83rem; }
+.record p, .chapter p { margin: 0; overflow-wrap: anywhere; line-height: 1.65; }
+.record:has(input:checked) { border-color: var(--blue, #1f5fb8); }
+.meta { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; }
+.count { margin: .5rem 0; font-size: .85rem; color: var(--muted, #526273); }
+@media (max-width: 560px) { .toolbar label { flex-basis: 100%; } .toolbar button { flex: 1 1 auto; } }
+
+.switcher { color: var(--muted, #526273); font-size: .82rem; }
+.switcher > summary { cursor: pointer; width: fit-content; font-weight: 650; }
+.switcher[open] .toolbar { margin-top: .55rem; }
+.record .passageField { display: grid; align-items: start; gap: .4rem; }

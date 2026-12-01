@@ -235,7 +235,7 @@ public static class AcademicReportDocxRenderer
                     yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration), null, spec);
                 break;
             default:
-                var text = citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
+                var text = citations.ParagraphText(block);
                 if (!string.IsNullOrWhiteSpace(text))
                     yield return Paragraph(text, null, spec);
                 break;

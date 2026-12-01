@@ -54,6 +54,9 @@ public sealed class AcademicWorkflowSnapshot
     public Guid? ReportJobId { get; set; }
     // Only the presentation of the report changes. Chapters remain the original verified artifact.
     public Dictionary<string, string>? WritingEdits { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AcademicManuscriptState? Manuscript { get; set; }
+    public List<AcademicManuscriptSource> ManuscriptSources { get; set; } = [];
     public string? LastWritingPreviewToken { get; set; }
     public List<AcademicSourceRecord> Sources { get; set; } = [];
     public List<AcademicScreeningDecisionRecord> Screening { get; set; } = [];
@@ -396,7 +399,7 @@ public static class AcademicWorkflowSerialization
                 snapshot.Request.AllowedSourceTypes,
                 snapshot.Request.RequireFullText,
                 snapshot.Request.ProgrammeRequirements,
-                snapshot.Stage(stage).ApprovalFeedback, deliverable, snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale),
+                snapshot.Stage(stage).ApprovalFeedback, deliverable, snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale, snapshot.Request.UniversityWordLimit),
             AcademicStage.Discover => new DiscoverFingerprintSlice(snapshot.Plan, snapshot.Stage(stage).ApprovalFeedback),
             AcademicStage.Screen => new ScreenFingerprintSlice(snapshot.Plan, snapshot.Sources, snapshot.Stage(stage).ApprovalFeedback),
             AcademicStage.Extract => new ExtractFingerprintSlice(
@@ -469,7 +472,8 @@ public static class AcademicWorkflowSerialization
         string? Feedback,
         AcademicDeliverable? Deliverable,
         string? PlannedMethods,
-        string? ResearchRationale);
+        string? ResearchRationale,
+        int? UniversityWordLimit);
 
     private sealed record DiscoverFingerprintSlice(AcademicResearchPlan? Plan, string? Feedback);
 
@@ -505,3 +509,7 @@ public static class AcademicWorkflowSerialization
         IReadOnlyList<AcademicEvidenceItem> Evidence,
         string? Feedback);
 }
+
+public sealed record AcademicManuscriptState(int TargetWords, IReadOnlyList<AcademicManuscriptChapter> Chapters);
+public sealed record AcademicManuscriptSource(AcademicSourceRecord Source, AcademicEvidenceItem Evidence);
+public sealed record AcademicManuscriptChapter(string Id, string Heading, string Text);
