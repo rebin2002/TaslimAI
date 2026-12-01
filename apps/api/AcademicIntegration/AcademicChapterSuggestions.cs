@@ -93,6 +93,12 @@ public sealed class AcademicChapterSuggestionService(EfAcademicWorkflowStateStor
             // Serialize admission and its pending receipt. Concurrent passage requests must see each other's workspace exposure.
             await using (var admission = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken))
             {
+                // Serialize dispatch with plan deletion. Deletion checks pending receipts while
+                // holding this row, so it can never finish between this check and receipt creation.
+                var active = await db.Set<AcademicWorkflowProjectEntity>().Where(p => p.ProjectId == state.ProjectId && p.WorkspaceId == state.WorkspaceId)
+                    .ExecuteUpdateAsync(set => set.SetProperty(p => p.Revision, p => p.Revision), cancellationToken);
+                if (active == 0)
+                    throw new AcademicDraftProblem(404, "PROJECT_NOT_FOUND", "Project not found.");
                 var usageLimit = await usageLimits.CheckPreflightAsync(state.WorkspaceId, UsageFeature.Research, maximumCost, cancellationToken);
                 if (!usageLimit.Allowed) throw new AcademicDraftProblem(429, usageLimit.RejectionCode ?? "ACADEMIC_DRAFT_BUDGET",
                     usageLimit.RejectionMessage ?? "The workspace has reached its writing budget.");
@@ -127,6 +133,8 @@ public sealed class AcademicChapterSuggestionService(EfAcademicWorkflowStateStor
             else if (transaction?.Status == UsageTransactionStatus.Pending)
                 await ledger.FailAsync(transaction, UsageFailureCodes.FromException(exception), receipt, CancellationToken.None);
             await SettleProjectAsync(state, key, user, transaction);
+            if (exception.GetBaseException() is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.SerializationFailure })
+                throw new AcademicDraftProblem(409, "ACADEMIC_MANUSCRIPT_CONFLICT", "The project changed. Reload it before requesting a passage.");
             if (exception is AiProviderException or AiProviderTimeoutException)
                 throw new AcademicDraftProblem(503, "ACADEMIC_DRAFT_UNAVAILABLE", "Assisted drafting could not complete the passage. Your chapter is saved separately.");
             throw;
