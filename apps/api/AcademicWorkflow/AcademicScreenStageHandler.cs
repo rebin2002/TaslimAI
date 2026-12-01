@@ -25,7 +25,7 @@ public sealed class AcademicScreenStageHandler : IAcademicSourceReviewHandler
         return Task.FromResult(AcademicStageOutcome.Completed(new AcademicStageOutput { Screening = decisions }));
     }
 
-    private static string? ExclusionReason(AcademicWorkflowSnapshot snapshot, AcademicSourceRecord source)
+    internal static string? ExclusionReason(AcademicWorkflowSnapshot snapshot, AcademicSourceRecord source)
     {
         if (source.NeedsEditorialReview) return "A publication status update requires editorial review before this work can support evidence.";
         if (source.IsRetracted) return "Retraction flagged. Excluded from evidence.";

@@ -1,18 +1,3 @@
-/**
- * Issue #1267 (template ↔ saved-report export slice) — API client.
- *
- * A deliberately separate module: `api.ts` keeps its request/CSRF helpers private,
- * editing it would collide with other open lanes, and the export surface must stay
- * small enough to audit. It talks to exactly three endpoints:
- *
- *   GET  /api/generation/jobs?...jobType=research.generate&status=Succeeded
- *   GET  /api/academic-export/jobs/{jobId}/report
- *   POST /api/academic-export/jobs/{jobId}/export
- *
- * Nothing here can start content generation: the endpoints read an already-saved
- * report and render it under a versioned template configuration. This module never
- * reads, requests or displays provider, model, routing or billing data.
- */
 import { API_URL } from "./apiBase";
 import type { AcademicDeliverable, AcademicReportAssessment, AcademicWritingMode, GenerationJob, GenerationJobList } from "./api";
 
@@ -185,8 +170,15 @@ export async function exportAcademicReport(
   jobId: string,
   payload: AcademicExportRequestPayload,
 ): Promise<AcademicExportResult> {
+  return downloadAcademicExport(`/api/academic-export/jobs/${encodeURIComponent(jobId)}/export`, payload);
+}
+
+export async function downloadAcademicExport<T extends { format: AcademicExportFormat }>(
+  path: string,
+  payload: T,
+): Promise<AcademicExportResult> {
   const send = async (token: string) =>
-    fetch(`${API_URL}/api/academic-export/jobs/${encodeURIComponent(jobId)}/export`, {
+    fetch(`${API_URL}${path}`, {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json", "X-CSRF-TOKEN": token },
@@ -231,4 +223,16 @@ async function errorFromText(response: Response, text: string): Promise<Academic
       response.status,
     );
   }
+}
+
+export function downloadFile(blob: Blob, fileName: string): void {
+  if (typeof document === "undefined") return;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }

@@ -28,7 +28,7 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("Academic Research route visibility boundary", () => {
   it("returns notFound on both signed-in routes when visibility is disabled", async () => {
-    await expect(studioPage()).rejects.toThrow("NOT_FOUND");
+    await expect(studioPage({})).rejects.toThrow("NOT_FOUND");
     expect(requireAuthenticatedPage).toHaveBeenCalledWith(academicRoute);
     expect(notFound).toHaveBeenCalledTimes(1);
     expect(vi.mocked(requireAuthenticatedPage).mock.invocationCallOrder[0])
@@ -48,7 +48,7 @@ describe("Academic Research route visibility boundary", () => {
   it("returns the protected route elements only for the explicit true opt-in", async () => {
     vi.stubEnv("NEXT_PUBLIC_ACADEMIC_RESEARCH_ENABLED", "true");
 
-    await expect(studioPage()).resolves.toBeDefined();
+    await expect(studioPage({})).resolves.toBeDefined();
     await expect(exportPage({ searchParams: Promise.resolve({}) })).resolves.toBeDefined();
     expect(notFound).not.toHaveBeenCalled();
   });

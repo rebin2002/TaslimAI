@@ -40,7 +40,7 @@ public sealed record AcademicReportBlockModel(
     string? Text,
     IReadOnlyList<string>? Items,
     IReadOnlyList<IReadOnlyList<string>>? Rows,
-    IReadOnlyList<string> CitationIds, bool GeneratedNarration = false);
+    IReadOnlyList<string> CitationIds, bool GeneratedNarration = false, bool InlineCitations = false);
 
 public sealed record AcademicReportSectionModel(string Heading, IReadOnlyList<AcademicReportBlockModel> Blocks);
 
@@ -72,6 +72,20 @@ public sealed class AcademicSavedReport
     public required Guid JobId { get; init; }
     public required string Title { get; init; }
     public string? Subtitle { get; init; }
+    // The saved assessment drives both export covers. Older reports without it retain their own subtitle.
+    internal string? CoverSubtitle
+    {
+        get
+        {
+            if (Assessment is not { Kind: "ResearchProposal", IsPreliminary: true }) return Subtitle;
+            var status = Language switch
+            {
+                "ar" => "الأدلة أولية.", "ku" or "ckb" => "بەڵگەکان سەرەتایین.",
+                "zh" => "现有证据仍属初步。", _ => "The evidence is preliminary.",
+            };
+            return string.IsNullOrWhiteSpace(Subtitle) ? status : $"{Subtitle} · {status}";
+        }
+    }
     public string? Deliverable { get; init; }
     public AcademicReportAssessmentDto? Assessment { get; init; }
     /// <summary>"en" | "ar" | "ku" after normalisation.</summary>
@@ -335,7 +349,7 @@ public static class AcademicSavedReportReader
             ? array.EnumerateArray().Where(entry => entry.ValueKind == JsonValueKind.String).Select(entry => entry.GetString()!).ToArray()
             : null;
 
-    private static IReadOnlyList<AcademicReportSourceRow> ReadSources(GenerationJob job, IReadOnlyList<ResearchSource> sources, string language)
+    internal static IReadOnlyList<AcademicReportSourceRow> ReadSources(GenerationJob job, IReadOnlyList<ResearchSource> sources, string language)
     {
         var ordered = sources
             .OrderBy(source => source.Rank)

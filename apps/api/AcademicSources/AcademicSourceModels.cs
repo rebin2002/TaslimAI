@@ -141,7 +141,12 @@ public sealed record AcademicSourceRecord
     public string DedupKey => AcademicSourceIdentity.BuildDedupKey(this);
 }
 
-internal enum AcademicCatalogSearchScope { All, NonBookCatalogs, OpenAlexBooks, OpenAlexBookChapters, ExactDoi }
+internal enum AcademicCatalogSearchScope { All, NonBookCatalogs, OpenAlexBooks, OpenAlexBookChapters, ExactDoi, OpenAlexWorks, CrossrefWorks, BookCatalogs }
+
+/// <summary>The catalog had unscanned rows when a successful search reached its page or result limit.
+/// Some scanned rows can be inadmissible, so even an empty returned list can be capped.</summary>
+internal sealed class AcademicCappedSearchResults(IList<AcademicSourceRecord> records)
+    : System.Collections.ObjectModel.ReadOnlyCollection<AcademicSourceRecord>(records);
 
 /// <summary>A discovery request against scholarly catalogs.</summary>
 public sealed record AcademicDiscoveryQuery

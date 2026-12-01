@@ -11,7 +11,7 @@ namespace Taslim.Api.AcademicSources;
 /// open access, so this adapter never marks <see cref="AcademicAccessLevel.FullTextIndicated"/>
 /// from a bare link entry.
 /// </summary>
-public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicSourceDiscoveryOptions> optionsAccessor, ILogger<CrossrefDoiAdapter> logger) : IAcademicDoiValidator
+public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicSourceDiscoveryOptions> optionsAccessor, ILogger<CrossrefDoiAdapter> logger) : IAcademicDoiValidator, IAcademicWorkSearchProvider
 {
     public const string Key = "crossref";
     private static readonly IReadOnlySet<int> NotFound = new HashSet<int> { 404 };
@@ -22,6 +22,58 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
     public string ProviderKey => Key;
 
     public bool IsConfigured => options.Enabled && options.CrossrefEnabled;
+
+    public async Task<IReadOnlyList<AcademicSourceRecord>> SearchWorksAsync(AcademicDiscoveryQuery query, CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured) throw new AcademicSourceUnavailableException(new AcademicProviderErrorDetails(null, AcademicSourceFailureCategories.Configuration));
+        // A registration may advertise links but cannot establish an accessible copy.
+        if (string.IsNullOrWhiteSpace(query.SearchTerm) || query.OpenAccessOnly) return [];
+
+        var records = new List<AcademicSourceRecord>();
+        var target = Math.Clamp(query.MaxResults, 1, options.MaxResultsPerProvider);
+        var offset = 0;
+        var dateFilters = new List<string>();
+        if (query.YearFrom is int from) dateFilters.Add($"from-pub-date:{from}-01-01");
+        if (query.YearTo is int to) dateFilters.Add($"until-pub-date:{to}-12-31");
+        for (var page = 0; page < options.MaxPages && records.Count < target; page++)
+        {
+            var rows = Math.Min(options.MaxPerPage, target - records.Count);
+            var endpoint = AcademicEndpoint.Create(options.CrossrefBaseUrl, "works",
+            [
+                new("query.bibliographic", query.SearchTerm),
+                new("rows", rows.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                new("offset", offset.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                new("filter", dateFilters.Count == 0 ? null : string.Join(',', dateFilters)),
+            ]);
+            try
+            {
+                var response = await gateway.GetJsonAsync(endpoint, cancellationToken, allowance: query.Allowance);
+                if (response.Root.ValueKind != JsonValueKind.Object || !response.Root.TryGetProperty("message", out var message)
+                    || message.ValueKind != JsonValueKind.Object || !message.TryGetProperty("items", out var items)
+                    || items.ValueKind != JsonValueKind.Array)
+                    throw new AcademicSourceMalformedException(new AcademicProviderErrorDetails(response.StatusCode, AcademicSourceFailureCategories.Malformed));
+                foreach (var item in items.EnumerateArray().Take(rows))
+                {
+                    var doi = AcademicSourceIdentity.NormalizeDoi(ReadString(item, "DOI"));
+                    var path = doi is null ? null : AcademicSourceIdentity.ToPathSafeDoi(doi);
+                    if (path is not null && !string.IsNullOrWhiteSpace(ReadFirstString(item, "title") ?? ReadFirstString(item, "subtitle")) &&
+                        (string.IsNullOrWhiteSpace(query.Language) || string.Equals(query.Language, ReadString(item, "language"), StringComparison.OrdinalIgnoreCase)))
+                        records.Add(MapRegistration(item, path));
+                }
+                var scanned = Math.Min(rows, items.GetArrayLength());
+                offset += scanned;
+                var hasMore = TryInt(message, "total-results") is int total ? offset < total : scanned == rows;
+                if (!hasMore) return records;
+                if (scanned == 0 || page + 1 == options.MaxPages || records.Count == target)
+                    return new AcademicCappedSearchResults(records);
+            }
+            catch (Exception ex) when (records.Count > 0 && ex is AcademicSourceException or OperationCanceledException)
+            {
+                throw new AcademicPartialSearchException(records, ex);
+            }
+        }
+        return records;
+    }
 
     public async Task<AcademicDoiValidationResult> ValidateAsync(string doi, CancellationToken cancellationToken = default, AcademicSearchAllowance? allowance = null)
     {
@@ -78,7 +130,7 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
                 isbn10 ??= AcademicSourceIdentity.NormalizeIsbn(value)?.Length == 10 ? AcademicSourceIdentity.NormalizeIsbn(value) : AcademicSourceIdentity.ToIsbn10(value);
             }
         }
-        if (isbn13 is null && message.TryGetProperty("isbn", out var isbnList) && isbnList.ValueKind == JsonValueKind.Array)
+        if (isbn13 is null && (message.TryGetProperty("ISBN", out var isbnList) || message.TryGetProperty("isbn", out isbnList)) && isbnList.ValueKind == JsonValueKind.Array)
             isbn13 = isbnList.EnumerateArray().Select(element => element.ValueKind == JsonValueKind.String ? AcademicSourceIdentity.ToIsbn13(element.GetString()) : null).FirstOrDefault(value => value is not null);
         if (isbn10 is null && isbn13 is not null) isbn10 = AcademicSourceIdentity.ToIsbn10(isbn13);
 
@@ -117,6 +169,7 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
             Publisher = ReadString(message, "publisher") is { } publisher ? AcademicText.Trim(publisher, 300) : null,
             PublicationYear = ReadYear(message),
             SourceType = MapType(type),
+            Language = ReadString(message, "language"),
             ContainerTitle = ReadFirstString(message, "container-title") is { } container ? AcademicText.Trim(container, options.MaxTitleCharacters) : null,
             Volume = ReadString(message, "volume"),
             Issue = ReadString(message, "issue"),
@@ -163,14 +216,15 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
 
     private static int? ReadYear(JsonElement message)
     {
-        foreach (var property in new[] { "issued", "published-print", "published-online", "created" })
+        foreach (var property in new[] { "issued", "published", "published-print", "published-online" })
         {
             if (message.TryGetProperty(property, out var date) && date.ValueKind == JsonValueKind.Object
                 && date.TryGetProperty("date-parts", out var parts) && parts.ValueKind == JsonValueKind.Array
                 && parts.GetArrayLength() > 0)
             {
                 var first = parts[0];
-                if (first.ValueKind == JsonValueKind.Array && first.GetArrayLength() > 0 && first[0].TryGetInt32(out var year) && year >= 1000 && year <= 9999)
+                if (first.ValueKind == JsonValueKind.Array && first.GetArrayLength() > 0 && first[0].ValueKind == JsonValueKind.Number
+                    && first[0].TryGetInt32(out var year) && year >= 1000 && year <= 9999)
                     return year;
             }
         }
@@ -202,5 +256,5 @@ public sealed class CrossrefDoiAdapter(HttpClient httpClient, IOptions<AcademicS
     }
 
     private static int? TryInt(JsonElement element, string property) =>
-        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.TryGetInt32(out var result) ? result : null;
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var result) ? result : null;
 }
