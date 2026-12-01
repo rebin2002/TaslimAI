@@ -32,10 +32,8 @@ public sealed class MusicGenerationController(
             if (!await access.IsMemberAsync(GetUserId(), request.WorkspaceId, cancellationToken))
                 return Forbid();
 
-            if (!options.Value.Enabled
-                || string.IsNullOrWhiteSpace(options.Value.ProviderKey)
-                || string.Equals(options.Value.ProviderKey, "unconfigured", StringComparison.OrdinalIgnoreCase))
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "MUSIC_STUDIO_UNAVAILABLE", "Music generation is not available right now.");
+            if (GenerationStudioAvailability.ForMusic(options.Value) is { } unavailable)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = MusicGenerationContractMapper.ToInput(request);
             MusicGenerationRequestValidator.Validate(input, options.Value);
             var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, null, cancellationToken);

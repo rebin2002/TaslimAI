@@ -40,7 +40,17 @@ public static class AcademicExportFileValidator
                 violations.Add("docx-template-identity-missing");
             // A bibliography marker alone cannot attest to a citation in the report body.
             var contentParagraphs = paragraphs.Where(p => p.ParagraphProperties?.ParagraphStyleId?.Val?.Value != "Bibliography").ToList();
-            foreach (var id in report.CitedCitationIds)
+            var layout = new AcademicReportCitations(report);
+            if (layout.Scholarly)
+            {
+                if (report.KeyFindings.Concat(report.Sections.SelectMany(section => section.Blocks)).SelectMany(layout.CitedPassages)
+                    .Any(expected => !contentParagraphs.Any(p => p.InnerText.Contains(expected, StringComparison.Ordinal))))
+                    violations.Add("docx-scholarly-citation-missing");
+                var references = paragraphs.Where(p => p.ParagraphProperties?.ParagraphStyleId?.Val?.Value == "Bibliography").Select(p => p.InnerText).ToHashSet();
+                if (layout.References.Any(row => !references.Contains(layout.BibliographyLine(row))))
+                    violations.Add("docx-scholarly-reference-missing");
+            }
+            else foreach (var id in report.CitedCitationIds)
                 if (!contentParagraphs.Any(p => p.InnerText.Contains($"[{id}]", StringComparison.Ordinal)))
                     violations.Add($"docx-citation-missing-{id}");
             if (!allText.Contains(report.Labels.ReferencesHeading, StringComparison.Ordinal)) violations.Add("docx-bibliography-heading-missing");
@@ -56,9 +66,14 @@ public static class AcademicExportFileValidator
             // Body content must survive the round trip. Before the reader accepted the payload's real
             // nested spelling, every section decoded to an empty heading with no blocks, and this
             // document still "passed": title page, summary, references, no report.
-            foreach (var bodyText in report.Sections.SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text)).Select(block => block.Text!).Take(3))
+            foreach (var bodyText in report.Sections.SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text))
+                .Select(block => layout.Scholarly ? layout.ParagraphText(block) : block.Text!).Take(3))
                 if (!allText.Contains(Collapse(bodyText), StringComparison.Ordinal) && !allText.Contains(bodyText, StringComparison.Ordinal))
                     violations.Add("docx-body-content-missing");
+
+            var manuscript = report.Sections.SelectMany(section => section.Blocks).Where(block => block.InlineCitations)
+                .Select(block => layout.ParagraphText(block));
+            if (!ContainsInOrder(allText, manuscript)) violations.Add("docx-manuscript-passage-missing");
 
             // Section definitions, counted wherever they legally live: exactly one as a direct body
             // child (the final section) plus one per earlier section break inside a paragraph's
@@ -81,7 +96,7 @@ public static class AcademicExportFileValidator
         return new ValidationReport(violations.Count == 0, violations);
     }
 
-    public static ValidationReport ValidatePdf(byte[] bytes, AcademicSavedReport report)
+    public static ValidationReport ValidatePdf(byte[] bytes, AcademicSavedReport report, CancellationToken cancellationToken = default)
     {
         var violations = new List<string>();
         if (bytes.Length < 1024) violations.Add("pdf-suspiciously-small");
@@ -100,9 +115,15 @@ public static class AcademicExportFileValidator
             // on that geometry — so a sentence that wrapped the break read back as
             // "…was not accessed in this4 workspace." and the gate reported
             // pdf-access-note-missing on an export that printed the note correctly.
-            var readings = Readings(pages);
+            var readings = Readings(pages, report.Title);
 
-            bool Holds(string raw) => HoldsInText(raw, readings, StringComparison.Ordinal);
+            var manuscriptBlocks = report.Sections.SelectMany(section => section.Blocks).Where(b => b.InlineCitations).ToArray();
+            var alternate = new Lazy<IReadOnlyList<string>>(() => manuscriptBlocks.Length > 0 &&
+                (AcademicRtlPolicy.IsRtlLanguage(report.Language) || report.Language == "zh")
+                ? AcademicManuscriptPdfText.Readings(AcademicManuscriptPdfText.ReadAsync(bytes, cancellationToken)
+                    .GetAwaiter().GetResult(), report.Title) : []);
+            bool Holds(string raw, StringComparison comparison = StringComparison.Ordinal) => HoldsInText(raw, readings, comparison) ||
+                alternate.Value.Any(text => text.Contains(AcademicManuscriptPdfText.Normalize(raw), comparison));
 
             // Case-insensitive, because the PDF draws the transform rather than storing it. A
             // design with H1Uppercase (the chicago-humanities-monograph registry rows, including
@@ -114,7 +135,7 @@ public static class AcademicExportFileValidator
             // refused. The DOCX side stays ordinal on purpose: it emits w:caps over the original
             // text, so the stored characters are the report's own and an exact comparison is the
             // honest one there. This gate asserts presence, not letter case.
-            if (!HoldsInText(report.Title, readings, StringComparison.OrdinalIgnoreCase))
+            if (!Holds(report.Title, StringComparison.OrdinalIgnoreCase))
                 violations.Add("pdf-title-missing");
             // The cover must render: if the first page has zero extractable characters, layout failed.
             if (string.IsNullOrWhiteSpace(firstPageText) && document.NumberOfPages == 1) violations.Add("pdf-empty");
@@ -123,7 +144,23 @@ public static class AcademicExportFileValidator
             if (!Holds(report.Labels.ReferencesHeading)) violations.Add("pdf-bibliography-heading-missing");
             if (!Holds(report.Labels.DisclosureHeading)) violations.Add("pdf-disclosure-heading-missing");
             // Every ID appears once in the bibliography and at least once beside a claim.
-            foreach (var id in report.CitedCitationIds)
+            var layout = new AcademicReportCitations(report);
+            if (manuscriptBlocks.Length > 0)
+            {
+                var passages = manuscriptBlocks.Select(b => layout.ParagraphText(b)).ToArray();
+                var compact = passages.Select(Collapse).ToArray();
+                if (!readings.Any(reading => ContainsInOrder(reading, compact)) &&
+                    !alternate.Value.Any(text => ContainsInOrder(text, passages.Select(AcademicManuscriptPdfText.Normalize))))
+                    violations.Add("pdf-manuscript-passage-missing");
+            }
+            if (layout.Scholarly)
+            {
+                if (report.KeyFindings.Concat(report.Sections.SelectMany(section => section.Blocks)).SelectMany(layout.CitedPassages).Any(text => !Holds(text)))
+                    violations.Add("pdf-scholarly-citation-missing");
+                if (layout.References.Any(row => !Holds(layout.BibliographyLine(row))))
+                    violations.Add("pdf-scholarly-reference-missing");
+            }
+            else foreach (var id in report.CitedCitationIds)
             {
                 var marker = $"[{id}]";
                 if (!readings.Any(reading => reading.IndexOf(marker, StringComparison.Ordinal) != reading.LastIndexOf(marker, StringComparison.Ordinal)))
@@ -136,11 +173,12 @@ public static class AcademicExportFileValidator
             // are content the student paid to have filed, so the reopened PDF has to show it.
             foreach (var item in report.Sections.SelectMany(section => section.Blocks)
                          .SelectMany(block => block.Items ?? Array.Empty<string>()).Take(6))
-                if (!Holds(item)) violations.Add("pdf-list-item-missing");
+                if (!layout.Scholarly && !Holds(item)) violations.Add("pdf-list-item-missing");
             foreach (var untitled in report.Sections.Where(section => string.IsNullOrWhiteSpace(section.Heading))
                          .SelectMany(section => section.Blocks).Where(block => !string.IsNullOrWhiteSpace(block.Text)).Select(block => block.Text!).Take(3))
-                if (!Holds(untitled)) violations.Add("pdf-untitled-section-content-missing");
+                if (!layout.Scholarly && !Holds(untitled)) violations.Add("pdf-untitled-section-content-missing");
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
             violations.Add($"pdf-unopenable:{exception.GetType().Name}");
@@ -170,12 +208,14 @@ public static class AcademicExportFileValidator
     /// a line shared with other footer text.</description></item>
     /// </list>
     /// </summary>
-    private static IReadOnlyList<string> Readings(IReadOnlyList<Page> pages)
+    private static IReadOnlyList<string> Readings(IReadOnlyList<Page> pages, string reportTitle)
     {
         var plain = new StringBuilder();
         var banded = new StringBuilder();
         var folioless = new StringBuilder();
         var unnumbered = new StringBuilder();
+        var body = new StringBuilder();
+        var title = Collapse(reportTitle);
         foreach (var page in pages)
         {
             var words = page.GetWords().ToList();
@@ -188,6 +228,23 @@ public static class AcademicExportFileValidator
                 .Where(group => group.All(word => IsNumericToken(word.Text)))
                 .Select(group => group.Key)
                 .ToHashSet();
+            // A long cited paragraph may span several running-title pages. Omit a matching
+            // title only at the beginning of a page in this additional body-only reading.
+            var titleLength = 0;
+            var titleWords = 0;
+            if (title.Length > 0)
+            {
+                foreach (var word in words)
+                {
+                    var token = Collapse(word.Text);
+                    if (!title.AsSpan(titleLength).StartsWith(token, StringComparison.OrdinalIgnoreCase)) break;
+                    titleLength += token.Length;
+                    titleWords++;
+                    if (titleLength == title.Length) break;
+                }
+            }
+            if (titleLength != title.Length) titleWords = 0;
+            var index = 0;
             foreach (var word in words)
             {
                 var text = word.Text;
@@ -197,14 +254,18 @@ public static class AcademicExportFileValidator
                 plain.Append(text).Append(' ');
                 if (!numeric || !inBand) banded.Append(text).Append(' ');
                 if (!numeric || !numericLines.Contains((long)Math.Round((double)word.BoundingBox.Bottom / 2d)))
+                {
                     folioless.Append(text).Append(' ');
+                    if (index >= titleWords) body.Append(text).Append(' ');
+                }
+                index++;
                 if (!numeric) unnumbered.Append(text).Append(' ');
             }
         }
         return new[]
         {
             Collapse(plain.ToString()), Collapse(banded.ToString()),
-            Collapse(folioless.ToString()), Collapse(unnumbered.ToString()),
+            Collapse(folioless.ToString()), Collapse(unnumbered.ToString()), Collapse(body.ToString()),
         };
     }
 
@@ -214,6 +275,18 @@ public static class AcademicExportFileValidator
     /// True when the whitespace-free wanted string appears in one of the readings of the rendered
     /// pages. Inter-word spacing is not guaranteed by the extractor, so both sides are whitespace-free.
     /// </summary>
+    private static bool ContainsInOrder(string reading, IEnumerable<string> passages)
+    {
+        var offset = 0;
+        foreach (var passage in passages)
+        {
+            var index = reading.IndexOf(passage, offset, StringComparison.Ordinal);
+            if (index < 0) return false;
+            offset = index + passage.Length;
+        }
+        return true;
+    }
+
     private static bool HoldsInText(string raw, IReadOnlyList<string> readings, StringComparison comparison)
     {
         var wanted = Collapse(raw);

@@ -10,7 +10,7 @@ WORKDIR /app
 ENV ASPNETCORE_HTTP_PORTS=8080
 EXPOSE 8080
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libfontconfig1 libfreetype6 libharfbuzz0b \
+    && apt-get install -y --no-install-recommends libfontconfig1 libfreetype6 libharfbuzz0b poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && if ! getent group app >/dev/null; then groupadd --system app; fi \
     && if ! getent passwd app >/dev/null; then useradd --system --gid app --home-dir /app --no-create-home app; fi
