@@ -67,7 +67,9 @@ public sealed class CancelledPresentationSpendLimitTests
             });
         await db.SaveChangesAsync();
 
-        const decimal daily = 0.36000001m;
+        // This fixture also contains one confirmed cancelled-Document receipt; the shared
+        // UsageCostControl reader now adds that amount alongside the unchanged Presentation path.
+        const decimal daily = 12.36000001m;
         var monthly = daily + (previousDay.Month == today.Month ? 0.1m : 0m);
         foreach (var (settings, rejection) in new[]
         {

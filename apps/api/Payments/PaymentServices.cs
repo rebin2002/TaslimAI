@@ -265,9 +265,16 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
         }
         var plan = await db.Plans.SingleAsync(item => item.Id == subscription.PlanId, cancellationToken);
         subscription.Status = SubscriptionStatus.Active;
-        subscription.CurrentPeriodStart = periodStart;
-        subscription.CurrentPeriodEnd = periodEnd;
-        subscription.NextRenewalAt = periodEnd;
+        // Provider renewal events can arrive out of order. Always provision the delivered period
+        // below (an older period may need to be recorded as expired), but only advance the
+        // subscription summary when this period ends after the one already recorded. In
+        // particular, a late P2 event must not replace P3 or move NextRenewalAt backwards.
+        if (periodEnd > subscription.CurrentPeriodEnd)
+        {
+            subscription.CurrentPeriodStart = periodStart;
+            subscription.CurrentPeriodEnd = periodEnd;
+            subscription.NextRenewalAt = periodEnd;
+        }
         subscription.UpdatedAt = DateTime.UtcNow;
         AddLifecycleEvent(subscription, SubscriptionLifecycleEventType.Renewed, "payment", reason);
         await db.SaveChangesAsync(cancellationToken);

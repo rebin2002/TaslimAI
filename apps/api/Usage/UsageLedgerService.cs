@@ -101,7 +101,9 @@ public sealed class UsageCostControl(
         });
         var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, window)
             .Select(cost => new { Cost = cost, Unknown = false });
-        var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
+        var cancelledDocuments = CancelledDocumentSpend.ForCancelledReservations(db, window)
+            .Select(cost => new { Cost = cost, Unknown = false });
+        var rows = await amounts.Concat(cancelled).Concat(cancelledDocuments).ToListAsync(cancellationToken);
         return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
     }
 
