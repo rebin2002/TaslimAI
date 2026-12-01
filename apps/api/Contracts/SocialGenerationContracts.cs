@@ -100,6 +100,34 @@ public static class SocialGenerationContractMapper
             return false;
         }
     }
+
+    public static bool TryDeserializeRequestInput(string json, out SocialGenerationInput? input)
+    {
+        try
+        {
+            var request = JsonSerializer.Deserialize<SocialGenerationRequest>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (request is null)
+            {
+                input = null;
+                return false;
+            }
+
+            var validationResults = new List<ValidationResult>();
+            if (!Validator.TryValidateObject(request, new ValidationContext(request), validationResults, validateAllProperties: true))
+            {
+                input = null;
+                return false;
+            }
+
+            input = ToInput(request);
+            return true;
+        }
+        catch (JsonException)
+        {
+            input = null;
+            return false;
+        }
+    }
 }
 
 public static class SocialGenerationDefaults
