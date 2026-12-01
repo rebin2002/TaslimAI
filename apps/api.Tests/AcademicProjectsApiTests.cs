@@ -59,6 +59,7 @@ public partial class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFac
             ("GET", $"/api/workspaces/{workspace}/academic-projects"),
             ("POST", $"/api/workspaces/{workspace}/academic-projects"),
             ("GET", $"/api/academic-projects/{project}"),
+            ("DELETE", $"/api/academic-projects/{project}?expectedRevision=0"),
             ("POST", $"/api/academic-projects/{project}/run"),
             ("POST", $"/api/academic-projects/{project}/recover-abandoned"),
             ("POST", $"/api/academic-projects/{project}/approvals/plan"),
