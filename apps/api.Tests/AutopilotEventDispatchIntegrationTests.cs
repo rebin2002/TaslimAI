@@ -918,7 +918,8 @@ public sealed class AutopilotEventDispatchIntegrationTests
             var conflictingPayload = ReceiverContractPayload(
                 eventId,
                 $"wave-fenced-conflict-{Guid.NewGuid():N}",
-                $"task-fenced-conflict-{Guid.NewGuid():N}");
+                $"task-fenced-conflict-{Guid.NewGuid():N}",
+                AutopilotTaskOutcomes.Failed);
             var originalBytes = Encoding.UTF8.GetBytes(originalPayload);
             var conflictingBytes = Encoding.UTF8.GetBytes(conflictingPayload);
             Assert.NotEqual(originalBytes, conflictingBytes);
@@ -1431,7 +1432,11 @@ public sealed class AutopilotEventDispatchIntegrationTests
         return new HttpRequestMessage(HttpMethod.Post, "/api/autopilot/events") { Content = content };
     }
 
-    private static string ReceiverContractPayload(string eventId, string waveKey, string taskId)
+    private static string ReceiverContractPayload(
+        string eventId,
+        string waveKey,
+        string taskId,
+        string outcome = AutopilotTaskOutcomes.Succeeded)
     {
         var receipt = JsonSerializer.Serialize(new
         {
@@ -1446,7 +1451,7 @@ public sealed class AutopilotEventDispatchIntegrationTests
         {
             waveKey,
             taskId,
-            outcome = AutopilotTaskOutcomes.Succeeded,
+            outcome,
             evidence = receipt,
         });
     }

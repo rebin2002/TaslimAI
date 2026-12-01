@@ -557,7 +557,7 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
     {
         waveKey = "wave-ack-contract-mutated",
         taskId = "logical-ack-task-mutated",
-        outcome = "succeeded",
+        outcome = "failed",
         evidence = JsonSerializer.Serialize(new
         {
             kind = "taslim.manus.task_detail_terminal_receipt.v1",
