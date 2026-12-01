@@ -49,6 +49,7 @@ public sealed class GeneratedAssetPublisher(
         var storedFileId = output.StoredFileId;
         var storageResult = (GeneratedFileStorageResult?)null;
         var isResearchReport = string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase);
+        var isSocialGeneration = string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         var fileProjectId = isResearchReport ? null : job.ProjectId;
         if (output.FileArtifact is not null)
         {
@@ -84,7 +85,7 @@ public sealed class GeneratedAssetPublisher(
 
         if (storedFileId.HasValue && storedFile is null)
         {
-            storedFile = await db.StoredFiles.AsNoTracking().FirstOrDefaultAsync(
+            storedFile = await db.StoredFiles.AsNoTracking().Include(file => file.Project).FirstOrDefaultAsync(
                 file => file.Id == storedFileId
                     && file.WorkspaceId == job.WorkspaceId
                     && file.Status == StoredFileStatus.Ready
@@ -92,6 +93,9 @@ public sealed class GeneratedAssetPublisher(
                     && (!file.ProjectId.HasValue || file.ProjectId == job.ProjectId),
                 cancellationToken) ?? throw new InvalidOperationException("Generated output file is not available in the job scope.");
         }
+        if (isSocialGeneration && storedFileId.HasValue && storedFile is not null
+            && !AssetService.CanReadStoredFile(storedFile, job.CreatedByUserId, job.WorkspaceId))
+            throw new InvalidOperationException("Generated output file is not available in the job scope.");
         // Storage may return an older row after workspace-wide content deduplication.
         if (isResearchReport && storedFile is not null &&
             (storedFile.UserId != job.CreatedByUserId || storedFile.ProjectId.HasValue || storedFile.ConversationId.HasValue))

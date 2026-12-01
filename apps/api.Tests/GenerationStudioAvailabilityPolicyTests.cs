@@ -171,9 +171,16 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
             jobType = GenerationJobTypes.ResearchGenerate,
             inputJson = "{}",
         }, $"unauthorized-create-{Guid.NewGuid():N}");
+        using var socialCreate = await SendWithCsrf(otherClient, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = owner.PersonalWorkspace.Id,
+            jobType = GenerationJobTypes.SocialGenerate,
+            inputJson = "{}",
+        }, $"unauthorized-social-create-{Guid.NewGuid():N}");
         using var retry = await SendWithCsrf(otherClient, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, $"unauthorized-retry-{Guid.NewGuid():N}");
 
         Assert.Equal(HttpStatusCode.Forbidden, create.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, socialCreate.StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, retry.StatusCode);
     }
 
@@ -211,6 +218,25 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
         GenerationJobTypes.MusicGenerate => new { workspaceId, description = "A synthetic ambient track.", purpose = "Availability fixture", genre = "cinematic", mood = "calm", durationSeconds = 60, vocalPreference = "instrumental", language = "auto" },
         _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
     };
+
+    internal static string GenericInputJson(string jobType, Guid workspaceId)
+    {
+        if (!string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)) return "{}";
+        var input = SocialGenerationContractMapper.ToInput(new SocialGenerationRequest
+        {
+            WorkspaceId = workspaceId,
+            Prompt = "Write a synthetic launch announcement for the availability check.",
+            SocialType = "announcement",
+            Platform = "linkedin",
+            Tone = "professional",
+            Language = "en",
+            IncludeHashtags = true,
+            GenerateVariants = true,
+            AssetIds = Array.Empty<Guid>(),
+            AttachmentIds = Array.Empty<Guid>(),
+        });
+        return SocialGenerationContractMapper.SerializeInput(input);
+    }
 
     private static string ExpectedUnavailableCode(string jobType) => jobType switch
     {
@@ -301,7 +327,7 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = "{}",
+            inputJson = GenerationStudioDisabledAdmissionTests.GenericInputJson(jobType, auth.PersonalWorkspace.Id),
         }, createKey);
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
         var queued = (await create.Content.ReadFromJsonAsync<GenerationJobDto>())!;
@@ -402,7 +428,7 @@ public sealed class GenerationStudioProviderReadinessTests : IClassFixture<Enabl
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = "{}",
+            inputJson = GenerationStudioDisabledAdmissionTests.GenericInputJson(jobType, auth.PersonalWorkspace.Id),
         }, $"enabled-other-{Guid.NewGuid():N}");
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }
@@ -436,7 +462,7 @@ public sealed class GenerationStudioProductionPolicyParityTests : IClassFixture<
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = "{}",
+            inputJson = GenerationStudioDisabledAdmissionTests.GenericInputJson(jobType, auth.PersonalWorkspace.Id),
         }, $"production-generic-{Guid.NewGuid():N}");
         using var dedicated = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
             client,

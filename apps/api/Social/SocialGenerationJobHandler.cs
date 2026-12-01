@@ -1,6 +1,8 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Assets;
@@ -9,14 +11,13 @@ using Taslim.Api.Domain;
 using Taslim.Api.Files;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
-
 namespace Taslim.Api.Social;
-
 public sealed class SocialGenerationJobHandler(
     TaslimDbContext db,
     ISocialPromptBuilder promptBuilder,
     ISocialGenerationProvider provider,
-    IOptions<SocialGenerationOptions> socialOptions) : IGenerationJobHandler
+    IOptions<SocialGenerationOptions> socialOptions,
+    ILogger<SocialGenerationJobHandler> logger) : IGenerationJobHandler
 {
     private readonly SocialGenerationOptions settings = socialOptions.Value;
 
@@ -109,7 +110,7 @@ public sealed class SocialGenerationJobHandler(
             selectedSourceCount = input.AttachmentIds.Count,
             generatedAt = DateTime.UtcNow,
         });
-        var draftJson = JsonSerializer.Serialize(generated.Draft, new JsonSerializerOptions(CanonicalJsonOptions) { WriteIndented = true });
+        var draftJson = SerializePrivateDraft(generated.Draft, job.Id);
         var safeName = BuildFileName(generated.Draft.Title);
         var artifact = new GeneratedFileArtifact(safeName, "application/json", Encoding.UTF8.GetBytes(draftJson), metadata);
         var asset = new GeneratedAssetDescriptor(generated.Draft.Title, generated.Draft.Posts.FirstOrDefault()?.Hook, AssetTypes.Social, metadata);
@@ -155,18 +156,40 @@ public sealed class SocialGenerationJobHandler(
             .Where(file => !file.ProjectId.HasValue || (file.Project != null && file.Project.WorkspaceId == workspaceId))
             .Select(file => file.Id);
         var assets = await db.Assets.AsNoTracking()
-            .Include(asset => asset.StoredFile)
+            .Include(asset => asset.StoredFile).ThenInclude(file => file!.Project)
             .Where(asset => asset.WorkspaceId == workspaceId && input.AssetIds.Contains(asset.Id))
             .Where(AssetVisibility.ForWorkspaceMember(userId))
             .Where(asset => asset.StoredFileId.HasValue && visibleFileIds.Contains(asset.StoredFileId.Value))
             .ToListAsync(cancellationToken);
-        if (assets.Count != input.AssetIds.Count || assets.Any(asset =>
-                asset.Status != AssetStatus.Active
-                || !SocialGenerationDefaults.SelectableAssetTypes.Contains(asset.AssetType)
-                || asset.StoredFileId is null
-                || asset.StoredFile is not { Status: StoredFileStatus.Ready }))
-            throw new SocialGenerationStageException(SocialGenerationStages.Context, GenerationJobErrorCodes.SocialContextUnavailable, "One or more selected assets are unavailable.");
+        if (assets.Count != input.AssetIds.Count)
+            throw UnavailableAssets(workspaceId, userId, input.AssetIds.Except(assets.Select(asset => asset.Id)), "not present in this workspace or not visible to this member under the asset policy");
+        foreach (var asset in assets)
+        {
+            if (DescribeAssetRejection(asset, workspaceId, userId) is { } reason)
+                throw UnavailableAssets(workspaceId, userId, [asset.Id], reason);
+        }
         return input.AssetIds.Select(id => assets.First(asset => asset.Id == id)).ToArray();
+    }
+
+    private static string? DescribeAssetRejection(Asset asset, Guid workspaceId, Guid userId)
+    {
+        if (asset.Status != AssetStatus.Active) return "the asset is not active";
+        if (!SocialGenerationDefaults.SelectableAssetTypes.Contains(asset.AssetType)) return "the asset type is not selectable in Social Studio";
+        if (asset.StoredFileId is null) return "the asset has no backing file";
+        if (asset.StoredFile is not { Status: StoredFileStatus.Ready }) return "the backing file is not ready";
+        if (!AssetService.CanReadStoredFile(asset.StoredFile, userId, workspaceId)) return "the backing file is outside this member's file visibility";
+        return null;
+    }
+
+    /// <summary>
+    /// Fails the whole selection closed. Clients keep receiving the same static,
+    /// provider-neutral message so that asset existence cannot be probed through the error
+    /// text; the specific reason is recorded server-side only, and never carries content.
+    /// </summary>
+    private SocialGenerationStageException UnavailableAssets(Guid workspaceId, Guid userId, IEnumerable<Guid> assetIds, string reason)
+    {
+        logger.LogWarning("Social asset selection refused. WorkspaceId={WorkspaceId}; UserId={UserId}; AssetIds={AssetIds}; Reason={Reason}", workspaceId, userId, string.Join(',', assetIds), reason);
+        return new SocialGenerationStageException(SocialGenerationStages.Context, GenerationJobErrorCodes.SocialContextUnavailable, "One or more selected assets are unavailable.");
     }
 
     private static string? Trim(string? value, int max) => string.IsNullOrWhiteSpace(value) ? null : value.Length <= max ? value : value[..Math.Max(1, max - 3)].TrimEnd() + "...";
@@ -176,5 +199,18 @@ public sealed class SocialGenerationJobHandler(
         var safe = new string(title.Trim().Where(character => char.IsLetterOrDigit(character) || character is '-' or '_' or ' ').ToArray()).Trim().Replace(' ', '-');
         if (string.IsNullOrWhiteSpace(safe)) safe = "social-content";
         return $"{safe[..Math.Min(80, safe.Length)]}.json";
+    }
+
+    private static string SerializePrivateDraft(SocialDraft draft, Guid generationJobId)
+    {
+        // Keep the downloadable artifact's canonical SocialDraft fields intact while
+        // giving byte-identical drafts a stable, additive per-job provenance identity.
+        // This prevents workspace content deduplication from binding another owner's
+        // private Social output to the current job; the public ResultJson stays unchanged.
+        var options = new JsonSerializerOptions(CanonicalJsonOptions) { WriteIndented = true };
+        if (JsonSerializer.SerializeToNode(draft, options) is not JsonObject json)
+            throw new InvalidOperationException("The Social draft could not be serialized.");
+        json.Add("generationJobId", generationJobId);
+        return json.ToJsonString(options);
     }
 }
