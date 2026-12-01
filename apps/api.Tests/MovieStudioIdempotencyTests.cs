@@ -9,11 +9,6 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
-public sealed class MovieOperationalNoWorkerFactory : MovieOperationalApiFactory
-{
-    protected override bool WorkerEnabled => false;
-}
-
 public sealed class MovieStudioIdempotencyTests : IClassFixture<MovieOperationalNoWorkerFactory>
 {
     private readonly MovieOperationalNoWorkerFactory factory;

@@ -32,6 +32,19 @@ namespace Taslim.Api.Tests;
 /// The capturing adapter advertises the default native output profile and a
 /// five-second scene duration. This isolates the priced-intent decision from
 /// the separate duration-admission check. All provider and billing data are local.
+///
+/// Ownership: this is a new, independently owned test file only; it edits no
+/// production source. Per #677 the fail-closed/mapping guard belongs to the
+/// existing owner of <c>MovieVideoExecution.cs</c> (PR #269). On current main
+/// the second test is expected RED: the handler forwards <c>UpscalingRequested</c>
+/// but drops <c>TargetResolution</c> (it sends the never-populated
+/// <c>MasterResolution</c>) and <c>MovieVideoGenerationRequest</c> carries no
+/// <c>QualityTier</c> field, so a priced 2160p/Studio/upscale intent is submitted
+/// to an adapter that receives no equivalent instruction while a debit-shaped
+/// usage is returned. That silent acceptance is the defect under contract.
+///
+/// No real Runway/Manus provider calls, no paid inference, no customer charges,
+/// no production resources. The adapter is a local capturing fake.
 /// </summary>
 public sealed class MovieVideoQualityIntentContract677Tests
 {
@@ -116,6 +129,8 @@ public sealed class MovieVideoQualityIntentContract677Tests
             // no live provider operation, and no Ready clip.
             Assert.Equal(0, await db.UsageTransactions.CountAsync());
             Assert.Equal(0, await db.CreditLedgerEntries.CountAsync());
+            Assert.Empty(await db.MovieVideoProviderExecutions.AsNoTracking().ToListAsync());
+            Assert.Empty(await db.Assets.AsNoTracking().ToListAsync());
             Assert.False(await db.MovieVideoProviderExecutions.AsNoTracking().AnyAsync(item => item.ProviderJobId != null),
                 "Rejection must leave no live provider operation behind.");
             var rejectedClip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == clip.Id);
@@ -141,6 +156,33 @@ public sealed class MovieVideoQualityIntentContract677Tests
         Assert.NotNull(accepted!.Usage);
         Assert.Equal(0, await db.UsageTransactions.CountAsync());
         Assert.Equal(0, await db.CreditLedgerEntries.CountAsync());
+    }
+
+    [Fact]
+    public async Task Bound_nondefault_profile_without_adapter_capability_is_rejected_before_provider_or_usage()
+    {
+        var (provider, handler, db, job, clip, _) = await SetupAsync(static input => input with
+        {
+            SourceResolution = MovieResolutionTiers.P720,
+            TargetResolution = MovieResolutionTiers.P2160,
+            ProcessingPath = MovieResolutionPathKinds.SourceToMaster,
+            QualityTier = DirectorQualityLevels.Studio,
+            UpscalingRequested = true,
+            SelectedProviderKey = "contract677-capturing",
+            SelectedProviderModelKey = "contract677-model",
+        });
+
+        var rejection = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => handler.ExecuteAsync(job, new Progress<int>(), CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, rejection.Code);
+        Assert.Equal(0, provider.SubmitCalls);
+        Assert.Equal(0, provider.CancelCalls);
+        Assert.Empty(await db.MovieVideoProviderExecutions.AsNoTracking().ToListAsync());
+        Assert.Equal(0, await db.UsageTransactions.CountAsync());
+        Assert.Equal(0, await db.CreditLedgerEntries.CountAsync());
+        Assert.Empty(await db.Assets.AsNoTracking().ToListAsync());
+        Assert.NotEqual(MovieClipStatuses.Ready, (await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == clip.Id)).Status);
     }
 
     /// <summary>
@@ -329,12 +371,15 @@ public sealed class MovieVideoQualityIntentContract677Tests
     }
 
     /// <summary>
-    /// A local capturing adapter that can deliver the fixture's five-second default
-    /// scene clip. It cannot honor a nondefault output profile.
+    /// Local neutral capturing adapter that delivers the fixture's five-second default
+    /// scene clip, declares only the legacy default output profile, and cannot honor a
+    /// non-default priced intent. It models the enabled Runway/Manus adapter boundary
+    /// without inspecting quote data or performing network calls/paid inference.
     /// </summary>
     private sealed class ContractCapturingProvider : IMovieVideoProvider
     {
         public string Key => "contract677-capturing";
+        public string? SceneClipPricingModelKey => "contract677-model";
         public bool IsAvailable => true;
         public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
         public MovieClipDurationRange? SceneClipDurationRange => new(5, 5);
@@ -346,7 +391,6 @@ public sealed class MovieVideoQualityIntentContract677Tests
 
         private static bool IsDefault(string value, string expected) =>
             string.IsNullOrEmpty(value) || string.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
-
         public List<MovieVideoGenerationRequest> CapturedRequests { get; } = [];
         public int SubmitCalls { get; private set; }
         public int CancelCalls { get; private set; }

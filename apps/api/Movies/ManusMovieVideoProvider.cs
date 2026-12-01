@@ -32,6 +32,14 @@ public sealed class ManusMovieVideoProvider(
     private ManusMovieVideoOptions Manus => settings.Manus;
 
     public string Key => "manus";
+    // No priced output profile is verified for this adapter.
+    public string? SceneClipPricingModelKey => null;
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) => false;
 
     public bool IsAvailable => settings.Enabled
         && string.Equals(settings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
@@ -60,6 +68,9 @@ public sealed class ManusMovieVideoProvider(
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
     {
         EnsureAvailable();
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(request))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         // Reject unsupported paid execution intent before any source-image URL
         // policy lookup (including DNS) or outbound provider request.
         var payload = BuildCreateRequest(request);
@@ -279,17 +290,18 @@ public sealed class ManusMovieVideoProvider(
         if (!string.IsNullOrWhiteSpace(request.ContinuationProviderJobId))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         // Manus task.create accepts a descriptive prompt, not a verified
-        // resolution/quality/upscaling or multi-frame execution contract.
-        // Do not send a priced clip of either operation that cannot be
-        // faithfully executed. The Quick Movie operation must not silently
-        // discard priced intent or unsupported frame/reference controls.
-        // Legacy unpriced adapter requests remain unaffected.
-        if (request.UpscalingRequested
-                || !string.IsNullOrWhiteSpace(request.SourceResolution)
-                || !string.IsNullOrWhiteSpace(request.TargetResolution)
+        // non-default resolution/quality/upscaling or multi-frame execution contract.
+        // Preserve the legacy unbound default profile, but never discard a
+        // non-default or quote-bound paid intent.
+        if ((request.Operation == MovieStudioOperations.SceneClip
+                && MovieClipPricedIntent.IsNonDefaultPricedIntent(request))
+            || request.UpscalingRequested
                 || !string.IsNullOrWhiteSpace(request.MasterResolution)
-                || !string.IsNullOrWhiteSpace(request.QualityTier)
-                || !string.IsNullOrWhiteSpace(request.ProcessingPath)
+                || (request.Operation == MovieStudioOperations.QuickMovie
+                    && (!string.IsNullOrWhiteSpace(request.SourceResolution)
+                        || !string.IsNullOrWhiteSpace(request.TargetResolution)
+                        || !string.IsNullOrWhiteSpace(request.QualityTier)
+                        || !string.IsNullOrWhiteSpace(request.ProcessingPath)))
                 || !string.IsNullOrWhiteSpace(request.ReferencePackageJson)
                 || (request.Operation == MovieStudioOperations.SceneClip
                     && !string.IsNullOrWhiteSpace(request.SourceImageUri)

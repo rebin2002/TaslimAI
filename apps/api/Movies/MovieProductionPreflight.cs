@@ -105,7 +105,8 @@ public sealed record MovieProductionPreflightDto(
     GenerationCostPreviewDto CostGuardrails,
     string? RejectionCode = null,
     string? RejectionMessage = null,
-    MovieProductionPriceIntentDto? PriceIntent = null);
+    MovieProductionPriceIntentDto? PriceIntent = null,
+    string? QuoteFingerprint = null);
 
 public interface IMovieProductionPreflightService
 {
@@ -497,7 +498,8 @@ public sealed class MovieProductionPreflightService(
             GenerationCostPreviewMapper.ToDto(guardrail),
             rejectionCode,
             rejectionMessage,
-            priceIntent);
+            priceIntent,
+            priceIntent?.QuoteFingerprint);
     }
 
     // A missing canonical reference package is a blocking condition even if the

@@ -4,7 +4,9 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
@@ -105,9 +107,21 @@ public sealed class MovieSnapshotVersionReadBarrier : DbCommandInterceptor
 public sealed class MovieClipRetryPostgresApiFactory : MovieOperationalApiFactory
 {
     private readonly string connectionString = ReadSyntheticLocalConnectionString();
+    private readonly MovieClipCommitAcknowledgementLossState commitAcknowledgementLoss = new();
+    private readonly MovieClipCommitAcknowledgementCommandObserver commitCommandObserver;
+    private readonly MovieClipCommitAcknowledgementTransactionObserver commitTransactionObserver;
 
     public MovieClipCreationCollisionGate CollisionGate { get; } = new();
     public MovieSnapshotVersionReadBarrier SnapshotVersionBarrier { get; } = new();
+
+    public MovieClipRetryPostgresApiFactory()
+    {
+        commitCommandObserver = new MovieClipCommitAcknowledgementCommandObserver(commitAcknowledgementLoss);
+        commitTransactionObserver = new MovieClipCommitAcknowledgementTransactionObserver(commitAcknowledgementLoss);
+    }
+
+    public void ArmLostClipLinkCommitAcknowledgement() => commitAcknowledgementLoss.Arm();
+    public bool LostClipLinkCommitAcknowledgement => commitAcknowledgementLoss.AcknowledgementLost;
 
     protected override bool WorkerEnabled => false;
 
@@ -120,7 +134,10 @@ public sealed class MovieClipRetryPostgresApiFactory : MovieOperationalApiFactor
             services.AddSingleton(SnapshotVersionBarrier);
             services.AddDbContext<TaslimDbContext>((serviceProvider, options) =>
                 options.UseNpgsql(connectionString)
-                    .AddInterceptors(serviceProvider.GetRequiredService<MovieSnapshotVersionReadBarrier>()));
+                    .AddInterceptors(
+                        serviceProvider.GetRequiredService<MovieSnapshotVersionReadBarrier>(),
+                        commitCommandObserver,
+                        commitTransactionObserver));
 
             services.RemoveAll<IGenerationJobService>();
             services.AddSingleton(CollisionGate);
@@ -152,6 +169,101 @@ public sealed class MovieClipRetryPostgresApiFactory : MovieOperationalApiFactor
                 "TASLIM_TEST_POSTGRES must name a local test/synthetic database; production endpoints are refused.");
 
         return builder.ConnectionString;
+    }
+}
+
+// CreateAsync commits the job, reservation, and clip link atomically, so a deferred
+// constraint failure rolls back the whole graph. Model the uncertain outcome by
+// throwing only after the matching PostgreSQL transaction has actually committed.
+public sealed class MovieClipCommitAcknowledgementLossState
+{
+    [Flags]
+    private enum ObservedWrites { None = 0, Job = 1, Reservation = 2, ClipLink = 4 }
+
+    private const ObservedWrites RequiredWrites = ObservedWrites.Job | ObservedWrites.Reservation | ObservedWrites.ClipLink;
+    private readonly ConcurrentDictionary<DbTransaction, ObservedWrites> writes = new(ReferenceEqualityComparer.Instance);
+    private int armed;
+    private int acknowledgementLost;
+
+    public bool AcknowledgementLost => Volatile.Read(ref acknowledgementLost) == 1;
+
+    public void Arm()
+    {
+        writes.Clear();
+        Volatile.Write(ref acknowledgementLost, 0);
+        Volatile.Write(ref armed, 1);
+    }
+
+    public void Observe(DbCommand command)
+    {
+        if (Volatile.Read(ref armed) != 1 || command.Transaction is not { } transaction) return;
+        var observed = ObservedWrites.None;
+        if (command.CommandText.Contains("INSERT INTO \"GenerationJobs\"", StringComparison.Ordinal))
+            observed |= ObservedWrites.Job;
+        if (command.CommandText.Contains("INSERT INTO \"UsageTransactions\"", StringComparison.Ordinal))
+            observed |= ObservedWrites.Reservation;
+        if (command.CommandText.Contains("UPDATE \"MovieClips\"", StringComparison.Ordinal))
+            observed |= ObservedWrites.ClipLink;
+        if (observed != ObservedWrites.None)
+            writes.AddOrUpdate(transaction, observed, (_, previous) => previous | observed);
+    }
+
+    public bool TryLoseAcknowledgement(DbTransaction transaction)
+    {
+        if (Volatile.Read(ref armed) != 1 || !writes.TryRemove(transaction, out var observed)
+            || (observed & RequiredWrites) != RequiredWrites)
+            return false;
+        if (Interlocked.CompareExchange(ref armed, 0, 1) != 1) return false;
+        Volatile.Write(ref acknowledgementLost, 1);
+        return true;
+    }
+}
+
+public sealed class MovieClipCommitAcknowledgementCommandObserver(MovieClipCommitAcknowledgementLossState state)
+    : DbCommandInterceptor
+{
+    public override InterceptionResult<DbDataReader> ReaderExecuting(
+        DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+    {
+        state.Observe(command);
+        return result;
+    }
+
+    public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+        DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+        CancellationToken cancellationToken = default)
+    {
+        state.Observe(command);
+        return ValueTask.FromResult(result);
+    }
+
+    public override InterceptionResult<int> NonQueryExecuting(
+        DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
+    {
+        state.Observe(command);
+        return result;
+    }
+
+    public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+        DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+        CancellationToken cancellationToken = default)
+    {
+        state.Observe(command);
+        return ValueTask.FromResult(result);
+    }
+}
+
+public sealed class MovieClipCommitAcknowledgementTransactionObserver(MovieClipCommitAcknowledgementLossState state)
+    : DbTransactionInterceptor
+{
+    public override Task TransactionCommittedAsync(
+        DbTransaction transaction,
+        TransactionEndEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        if (state.TryLoseAcknowledgement(transaction))
+            throw new IOException("Synthetic Movie clip-link transaction commit acknowledgement loss.");
+        return base.TransactionCommittedAsync(transaction, eventData, cancellationToken);
     }
 }
 
@@ -246,15 +358,15 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
     }
 
     [SyntheticPostgresFact]
-    public async Task Deferred_clip_link_commit_failure_is_repaired_by_same_key_replay_without_duplicate_reservation()
+    public async Task Lost_clip_link_commit_ack_is_resolved_by_same_key_replay_without_duplicate_reservation()
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
-            client, title: "Synthetic PostgreSQL clip-link commit failure");
+            client, title: "Synthetic PostgreSQL clip-link commit acknowledgement loss");
         var key = $"pg-movie-link-commit-{Guid.NewGuid():N}";
         var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
         var request = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
-            factory, path, new { title = "PostgreSQL deferred commit request" });
+            factory, path, new { title = "PostgreSQL clip-link commit acknowledgement loss" });
 
         int clipsBefore;
         int snapshotsBefore;
@@ -269,85 +381,66 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
             usageBefore = await db.UsageTransactions.CountAsync();
         }
 
-        try
+        var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
+        factory.ArmLostClipLinkCommitAcknowledgement();
+        using (var failed = await MovieOperationalFixtures.SendWithCsrfAsync(
+                   client, HttpMethod.Post, path, request, idempotencyKey: key))
+            Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+        Assert.True(factory.LostClipLinkCommitAcknowledgement);
+
+        Guid committedJobId;
+        Guid committedClipId;
+        using (var afterCommitFailureScope = factory.Services.CreateScope())
         {
-            await DropClipLinkCommitFaultAsync();
-            await ExecuteSqlAsync("""
-                CREATE FUNCTION "synthetic_fail_movie_clip_link_commit_fn"() RETURNS trigger
-                LANGUAGE plpgsql AS $function$
-                BEGIN
-                    IF OLD."GenerationJobId" IS NULL AND NEW."GenerationJobId" IS NOT NULL THEN
-                        RAISE EXCEPTION 'synthetic deferred Movie clip-link commit failure';
-                    END IF;
-                    RETURN NEW;
-                END;
-                $function$;
-                """);
-            await ExecuteSqlAsync("""
-                CREATE CONSTRAINT TRIGGER "synthetic_fail_movie_clip_link_commit"
-                AFTER UPDATE ON "MovieClips"
-                DEFERRABLE INITIALLY DEFERRED
-                FOR EACH ROW EXECUTE FUNCTION "synthetic_fail_movie_clip_link_commit_fn"();
-                """);
-
-            var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
-            using (var failed = await MovieOperationalFixtures.SendWithCsrfAsync(
-                       client, HttpMethod.Post, path, request, idempotencyKey: key))
-                Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
-
-            using (var afterCommitFailureScope = factory.Services.CreateScope())
-            {
-                var db = afterCommitFailureScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-                var committedJob = Assert.Single(await db.GenerationJobs.AsNoTracking()
-                    .Where(item => item.IdempotencyKey == key).ToListAsync());
-                Assert.Equal("PostgreSQL deferred commit request", committedJob.Title);
-                var persistedClip = Assert.Single(await db.MovieClips.AsNoTracking()
-                    .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
-                Assert.Null(persistedClip.GenerationJobId);
-                Assert.Single(await db.UsageTransactions.AsNoTracking()
-                    .Where(item => item.RequestId == $"generation:{committedJob.Id:N}").ToListAsync());
-                Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
-                    item => item.MovieProjectId == fixture.Project.Project.Id));
-                Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
-                    item => item.MovieProjectId == fixture.Project.Project.Id));
-                Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
-                Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync());
-            }
-
-            await DropClipLinkCommitFaultAsync();
-            using var replay = await MovieOperationalFixtures.SendWithCsrfAsync(
-                client, HttpMethod.Post, path, request, idempotencyKey: key);
-            Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
-            var replayed = JsonSerializer.Deserialize<MovieStudioGenerationResponse>(
-                await replay.Content.ReadAsStringAsync(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
-
-            using (var finalScope = factory.Services.CreateScope())
-            {
-                var db = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-                var job = Assert.Single(await db.GenerationJobs.AsNoTracking()
-                    .Where(item => item.IdempotencyKey == key).ToListAsync());
-                Assert.Equal(job.Id, replayed.Job.Id);
-                var clip = Assert.Single(await db.MovieClips.AsNoTracking()
-                    .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
-                Assert.Equal(replayed.ClipId, clip.Id);
-                Assert.Equal(job.Id, clip.GenerationJobId);
-                Assert.Single(await db.UsageTransactions.AsNoTracking()
-                    .Where(item => item.RequestId == $"generation:{job.Id:N}").ToListAsync());
-                Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
-                    item => item.MovieProjectId == fixture.Project.Project.Id));
-                Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
-                    item => item.MovieProjectId == fixture.Project.Project.Id));
-                Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
-                Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync());
-            }
-
-            Assert.Equal(providerCallsBefore, factory.Calls.Calls(FakeProviderKind.Movie));
-            Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
+            var db = afterCommitFailureScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var committedJob = Assert.Single(await db.GenerationJobs.AsNoTracking()
+                .Where(item => item.IdempotencyKey == key).ToListAsync());
+            committedJobId = committedJob.Id;
+            Assert.Equal("PostgreSQL clip-link commit acknowledgement loss", committedJob.Title);
+            var persistedClip = Assert.Single(await db.MovieClips.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
+            committedClipId = persistedClip.Id;
+            Assert.Equal(committedJob.Id, persistedClip.GenerationJobId);
+            Assert.Single(await db.UsageTransactions.AsNoTracking()
+                .Where(item => item.RequestId == $"generation:{committedJob.Id:N}").ToListAsync());
+            Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
+            Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync());
         }
-        finally
+
+        using var replay = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, request, idempotencyKey: key);
+        Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+        var replayed = JsonSerializer.Deserialize<MovieStudioGenerationResponse>(
+            await replay.Content.ReadAsStringAsync(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(committedJobId, replayed.Job.Id);
+        Assert.Equal(committedClipId, replayed.ClipId);
+
+        using (var finalScope = factory.Services.CreateScope())
         {
-            await DropClipLinkCommitFaultAsync();
+            var db = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = Assert.Single(await db.GenerationJobs.AsNoTracking()
+                .Where(item => item.IdempotencyKey == key).ToListAsync());
+            Assert.Equal(committedJobId, job.Id);
+            var clip = Assert.Single(await db.MovieClips.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
+            Assert.Equal(committedClipId, clip.Id);
+            Assert.Equal(job.Id, clip.GenerationJobId);
+            Assert.Single(await db.UsageTransactions.AsNoTracking()
+                .Where(item => item.RequestId == $"generation:{job.Id:N}").ToListAsync());
+            Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
+            Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync());
         }
+
+        Assert.Equal(providerCallsBefore, factory.Calls.Calls(FakeProviderKind.Movie));
+        Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
     }
 
     [SyntheticPostgresFact]
@@ -456,14 +549,6 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
             .Database.ExecuteSqlRawAsync(sql);
     }
 
-    private async Task DropClipLinkCommitFaultAsync()
-    {
-        using var scope = factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER IF EXISTS \"synthetic_fail_movie_clip_link_commit\" ON \"MovieClips\";");
-        await db.Database.ExecuteSqlRawAsync("DROP FUNCTION IF EXISTS \"synthetic_fail_movie_clip_link_commit_fn\"();");
-    }
-
     private async Task DropGenerationJobCommitFaultAsync()
     {
         using var scope = factory.Services.CreateScope();
@@ -495,17 +580,20 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
                 .UseNpgsql(connection.ConnectionString)
                 .Options))
             {
-                await bootstrap.Database.EnsureCreatedAsync();
+                // EnsureCreated may see tables in public and leave this per-test schema empty.
+                await bootstrap.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
             }
 
-            using var factory = new MovieClipRetryPostgresApiFactory(connection.ConnectionString);
+            using var factory = new MovieClipCommitIsolationApiFactory(connection.ConnectionString);
             using var client = factory.CreateClient();
 
             var movie = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "PostgreSQL idempotency commit isolation");
             var path = $"/api/movie-studio/shots/{movie.Shot.Id}/generate";
             var key = $"movie-pg-conflict-{Guid.NewGuid():N}";
-            var requestA = new { title = "PostgreSQL candidate A" };
-            var requestB = new { title = "PostgreSQL candidate B" };
+            var requestA = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+                factory, path, new { title = "PostgreSQL candidate A" });
+            var requestB = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+                factory, path, new { title = "PostgreSQL candidate B" });
             var clipsBefore = await ClipCountAsync(factory, movie.Project.Project.Id);
             var usagesBefore = await UsageCountAsync(factory);
 
@@ -515,7 +603,13 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
                 CaptureAsync(client, path, requestA, key),
                 CaptureAsync(client, path, requestB, key));
 
-            var failedJob = Assert.IsType<FailedJob>(factory.CommitFailure.Failed);
+            var attemptSummaries = await Task.WhenAll(attempts.Select(async (attempt, index) =>
+                attempt.Response is { } response
+                    ? $"#{index}: HTTP {(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}"
+                    : $"#{index}: {attempt.Exception}"));
+            Assert.True(factory.CommitFailure.Failed is not null,
+                $"No generation-job commit was failed. {string.Join(" | ", attemptSummaries)}");
+            var failedJob = factory.CommitFailure.Failed!;
             var acceptedPosition = Assert.Single(Enumerable.Range(0, attempts.Length),
                 index => attempts[index].Response?.StatusCode == HttpStatusCode.Accepted);
             var failedPosition = Assert.Single(Enumerable.Range(0, attempts.Length), index => index != acceptedPosition);
@@ -523,7 +617,7 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
 
             var accepted = await ReadGenerationAsync(attempts[acceptedPosition].Response!);
             var failedPayload = acceptedPosition == 0 ? requestB : requestA;
-            Assert.Equal(failedPayload.title, failedJob.Title);
+            Assert.Equal(failedPayload["title"].GetString(), failedJob.Title);
             Assert.NotEqual(accepted.Job.Id, failedJob.Id);
             var afterRace = await SingleClipAsync(factory, movie.Project.Project.Id);
             Assert.Equal(clipsBefore + 1, await ClipCountAsync(factory, movie.Project.Project.Id));
@@ -597,14 +691,14 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
             body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
     }
 
-    private static async Task<int> ClipCountAsync(MovieClipRetryPostgresApiFactory factory, Guid movieProjectId)
+    private static async Task<int> ClipCountAsync(MovieClipCommitIsolationApiFactory factory, Guid movieProjectId)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         return await db.MovieClips.AsNoTracking().CountAsync(item => item.MovieProjectId == movieProjectId);
     }
 
-    private static async Task<MovieClip> SingleClipAsync(MovieClipRetryPostgresApiFactory factory, Guid movieProjectId)
+    private static async Task<MovieClip> SingleClipAsync(MovieClipCommitIsolationApiFactory factory, Guid movieProjectId)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -614,21 +708,21 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
         return Assert.Single(clips);
     }
 
-    private static async Task<int> JobCountAsync(MovieClipRetryPostgresApiFactory factory, string idempotencyKey)
+    private static async Task<int> JobCountAsync(MovieClipCommitIsolationApiFactory factory, string idempotencyKey)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         return await db.GenerationJobs.AsNoTracking().CountAsync(item => item.IdempotencyKey == idempotencyKey);
     }
 
-    private static async Task<int> ReservationCountAsync(MovieClipRetryPostgresApiFactory factory, Guid jobId)
+    private static async Task<int> ReservationCountAsync(MovieClipCommitIsolationApiFactory factory, Guid jobId)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         return await db.UsageTransactions.AsNoTracking().CountAsync(item => item.RequestId == $"generation:{jobId:N}");
     }
 
-    private static async Task<int> UsageCountAsync(MovieClipRetryPostgresApiFactory factory)
+    private static async Task<int> UsageCountAsync(MovieClipCommitIsolationApiFactory factory)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -637,14 +731,14 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
 
     private sealed record CapturedRequest(HttpResponseMessage? Response, Exception? Exception);
 
-    private sealed class MovieClipRetryPostgresApiFactory : MovieClipIdempotencyNoWorkerApiFactory
+    private sealed class MovieClipCommitIsolationApiFactory : MovieClipIdempotencyNoWorkerApiFactory
     {
         private readonly string connectionString;
         private readonly GenerationJobCommitFailureState commitState = new();
         private readonly GenerationJobTransactionObserver transactionObserver;
         private readonly FailGenerationJobCommitOnceInterceptor commitFailure;
 
-        public MovieClipRetryPostgresApiFactory(string connectionString)
+        public MovieClipCommitIsolationApiFactory(string connectionString)
         {
             this.connectionString = connectionString;
             transactionObserver = new GenerationJobTransactionObserver(commitState);

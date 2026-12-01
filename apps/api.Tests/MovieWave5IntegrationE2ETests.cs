@@ -396,6 +396,10 @@ public sealed class MovieWave5SafetyE2ETests : IClassFixture<MovieWave5SafetyApi
         Assert.Equal(clipsBefore, await db.MovieClips.CountAsync());
         Assert.Equal(transactionsBefore, await db.UsageTransactions.CountAsync());
         Assert.False(await db.GenerationJobs.AnyAsync(item => item.IdempotencyKey == key));
+        Assert.Empty(await db.MovieClips.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.UsageTransactions.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.Assets.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.GenerationJobOutputs.AsNoTracking().ToListAsync());
         Assert.Equal(0m, (await client.GetFromJsonAsync<UsageSummaryDto>(
             $"/api/workspaces/{fixture.Owner.PersonalWorkspace.Id}/usage/summary"))!.CustomerChargedAmount);
     }

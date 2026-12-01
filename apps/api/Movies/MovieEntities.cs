@@ -761,7 +761,11 @@ public sealed record MovieVideoGenerationRequest(
     string? TargetResolution = null,
     string? QualityTier = null,
     // A separate character snapshot avoids replacing the movie's visual guide.
-    string? CharacterContinuityJson = null);
+    string? CharacterContinuityJson = null,
+    string? SelectedProviderKey = null,
+    string? SelectedProviderModelKey = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? QuoteFingerprint = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -829,6 +833,13 @@ public interface IMovieVideoProvider
     // Unknown providers fail closed before usage reservation or paid submission.
     bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
         string qualityTier, string processingPath, string aspectRatio) => false;
+    bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => false;
     // SourceImageUri can select a distinct image-to-video execution mode.
     // It is not covered by the base scene-clip quote unless explicitly priced.
     bool SupportsSceneClipSourceImageCostIntent => false;
@@ -925,7 +936,10 @@ public sealed record MovieGenerationInput(
     // Older serialized jobs retain their historical execution path.
     string? SelectedProviderModelKey = null,
     // Approved production jobs pin the opaque quote fingerprint displayed at confirmation.
-    string? SelectedProviderQuoteFingerprint = null);
+    string? SelectedProviderQuoteFingerprint = null,
+    // Scene clips retain the exact priced intent and quote that admitted the job.
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? QuoteFingerprint = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -1085,7 +1099,9 @@ public sealed record MovieStudioGenerationRequest(
     // Server-side provider selection and price estimation remain authoritative.
     string? ExpectedProviderKey = null,
     string? ExpectedProviderModelKey = null,
-    decimal? ExpectedProviderCostUsd = null);
+    decimal? ExpectedProviderCostUsd = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? ExpectedQuoteFingerprint = null);
 
 
 public static class MovieStudioValidation

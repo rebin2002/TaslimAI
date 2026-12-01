@@ -86,7 +86,7 @@ public sealed class MovieCharacterContinuityTests
         await connection.OpenAsync();
         await using var db = CreateDb(connection);
         var seeded = await SeedAsync(db, "Mara waits.", "Mara waits.");
-        var service = new MovieCharacterContinuityService(db, new WorkspaceAccessService(db));
+        var service = new MovieCharacterContinuityService(db, new MovieCollaborationAccess(db, new WorkspaceAccessService(db)));
         var preview = await service.BuildSnapshotForTargetAsync(seeded.MovieId, seeded.SceneId, seeded.ShotId, persist: false);
 
         var persisted = await service.BuildSnapshotForTargetAsync(
@@ -107,7 +107,7 @@ public sealed class MovieCharacterContinuityTests
         await connection.OpenAsync();
         await using var db = CreateDb(connection);
         var seeded = await SeedAsync(db, "Mara waits.", "Mara waits.");
-        var service = new MovieCharacterContinuityService(db, new WorkspaceAccessService(db));
+        var service = new MovieCharacterContinuityService(db, new MovieCollaborationAccess(db, new WorkspaceAccessService(db)));
         var preview = await service.BuildSnapshotForTargetAsync(seeded.MovieId, seeded.SceneId, seeded.ShotId, persist: false);
 
         var mara = await db.MovieCharacters.SingleAsync(item => item.MovieProjectId == seeded.MovieId && item.Name == "Mara");

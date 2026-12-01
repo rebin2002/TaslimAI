@@ -559,6 +559,19 @@ public sealed class MovieVideoGenerationJobHandler(
         // take proves it was created for this exact queued input. Never submit
         // a paid provider request for an unlinked or mismatched shot candidate.
         await EnsureShotExecutionTakeLinkedAsync(job, input, clip, cancellationToken);
+        if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.IsNonDefaultPricedIntent(input)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                false,
+                "A non-default priced scene-clip profile must be bound to its selected provider and model.");
+        if (MovieClipPricedIntent.HasSelectedPricingProvider(input)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input))
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                false,
+                "The selected video provider and model must be bound together.");
         // A priced job must not silently move to a different provider if the
         // deployment's routing changes between admission and first submission.
         // This check also covers jobs with no provider-execution record yet.
@@ -579,6 +592,25 @@ public sealed class MovieVideoGenerationJobHandler(
             throw new MovieVideoProviderException(
                 GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false,
                 "The selected video model changed since this job was queued. Restore the quoted model or reconcile the job.");
+        }
+        if (string.Equals(input.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(input))
+        {
+            var intent = MovieClipPricedIntent.FromInput(input, clip.MovieProject.QualityLevel);
+            if (!MovieClipPricedIntent.HasCompletePricedProfile(input)
+                || !string.IsNullOrWhiteSpace(input.MasterResolution)
+                || intent.UpscalingRequested
+                || !provider.SupportsSceneClipCostIntent(
+                    intent.SourceResolution,
+                    intent.TargetResolution,
+                    intent.QualityTier,
+                    intent.ProcessingPath,
+                    input.DurationSeconds,
+                    input.AspectRatio))
+                throw new MovieVideoProviderException(
+                    GenerationJobErrorCodes.MovieProviderUnsupportedRequest,
+                    false,
+                    "The selected video provider cannot honor the priced scene-clip profile.");
         }
         if (!provider.IsAvailable || !provider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
             throw new MovieProviderUnavailableException();
@@ -678,7 +710,11 @@ public sealed class MovieVideoGenerationJobHandler(
             input.ReferenceImages,
             input.TargetResolution,
             input.QualityTier,
-            input.CharacterContinuityJson);
+            CharacterContinuityJson: input.CharacterContinuityJson,
+            SelectedProviderKey: input.SelectedProviderKey,
+            SelectedProviderModelKey: input.SelectedProviderModelKey,
+            ExpectedPriceIntent: input.ExpectedPriceIntent,
+            QuoteFingerprint: input.QuoteFingerprint);
         var execution = await executions.GetOrCreateAsync(job, clip.Id, provider.Key, cancellationToken);
         // A persisted provider id belongs to the original adapter. After a
         // configuration change, polling or cancelling it through another adapter

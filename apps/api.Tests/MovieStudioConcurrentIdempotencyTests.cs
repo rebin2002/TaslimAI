@@ -93,6 +93,19 @@ public sealed class MovieClipCollisionGenerationJobService(
             () => inner.CreateAsync(userId, request, cancellationToken, idempotencyKey, requestId, retryOfJobId),
             cancellationToken);
 
+    public Task<GenerationJob> CreatePendingMovieProductionAsync(
+        Guid userId, CreateGenerationJobRequest request, string idempotencyKey,
+        CancellationToken cancellationToken = default, string? requestId = null) =>
+        inner.CreatePendingMovieProductionAsync(userId, request, idempotencyKey, cancellationToken, requestId);
+
+    public Task<GenerationJob?> PublishPendingMovieProductionAsync(
+        Guid userId, Guid jobId, CancellationToken cancellationToken = default) =>
+        inner.PublishPendingMovieProductionAsync(userId, jobId, cancellationToken);
+
+    public Task<bool> AbortPendingMovieProductionAsync(
+        Guid userId, Guid jobId, CancellationToken cancellationToken = default) =>
+        inner.AbortPendingMovieProductionAsync(userId, jobId, cancellationToken);
+
     public Task<GenerationJob?> RetryAsync(
         Guid userId, Guid jobId, CancellationToken cancellationToken = default,
         string? idempotencyKey = null, string? requestId = null) =>

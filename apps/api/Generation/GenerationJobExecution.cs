@@ -15,7 +15,6 @@ using Taslim.Api.Documents;
 using Taslim.Api.Files;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Images;
-using Taslim.Api.Infrastructure;
 using Taslim.Api.Music;
 using Taslim.Api.Movies;
 using Taslim.Api.Notifications;
@@ -286,16 +285,37 @@ internal static class GenerationJobPublicationContract
             || !input.SourceProductionVersionId.HasValue || input.SourceProductionVersionId.Value == Guid.Empty)
             return false;
 
-        var clipExists = await db.MovieClips.AsNoTracking().AnyAsync(clip =>
-            clip.Id == input.MovieClipId
-            && clip.GenerationJobId == job.Id
-            && clip.MovieProjectId == input.MovieProjectId
-            && clip.MovieSceneId == input.MovieSceneId
-            && clip.MovieShotId == input.MovieShotId
-            && clip.MovieProject.WorkspaceId == job.WorkspaceId
-            && clip.MovieProject.ProjectId == job.ProjectId,
+        var clip = await db.MovieClips.AsNoTracking()
+            .Where(clip => clip.Id == input.MovieClipId
+                && clip.GenerationJobId == job.Id
+                && clip.MovieProjectId == input.MovieProjectId
+                && clip.MovieSceneId == input.MovieSceneId
+                && clip.MovieShotId == input.MovieShotId
+                && clip.MovieProject.WorkspaceId == job.WorkspaceId
+                && clip.MovieProject.ProjectId == job.ProjectId)
+            .Select(clip => new
+            {
+                clip.ContinuitySnapshotId,
+                clip.ContinuitySnapshotVersion,
+                clip.ContinuitySnapshotHash,
+                clip.ContinuitySnapshotJson,
+            })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (clip?.ContinuitySnapshotId is not Guid snapshotId
+            || clip.ContinuitySnapshotVersion is not int snapshotVersion
+            || string.IsNullOrWhiteSpace(clip.ContinuitySnapshotHash)
+            || string.IsNullOrWhiteSpace(clip.ContinuitySnapshotJson)) return false;
+
+        var snapshotExists = await db.MovieCharacterContinuitySnapshots.AsNoTracking().AnyAsync(snapshot =>
+            snapshot.Id == snapshotId
+            && snapshot.MovieProjectId == input.MovieProjectId
+            && snapshot.MovieSceneId == input.MovieSceneId
+            && snapshot.MovieShotId == input.MovieShotId
+            && snapshot.Version == snapshotVersion
+            && snapshot.SnapshotHash == clip.ContinuitySnapshotHash
+            && snapshot.SnapshotJson == clip.ContinuitySnapshotJson,
             cancellationToken);
-        if (!clipExists) return false;
+        if (!snapshotExists) return false;
 
         var sourceExists = await db.MovieProductionVersions.AsNoTracking().AnyAsync(source =>
             source.Id == input.SourceProductionVersionId.Value
@@ -315,10 +335,19 @@ internal static class GenerationJobPublicationContract
                 && version.Stage == MovieProductionStages.ProductionRender
                 && version.Status == MovieProductionVersionStatuses.PendingApproval
                 && version.CreatedByUserId == job.CreatedByUserId)
-            .Select(version => version.Id)
+            .Select(version => new
+            {
+                version.Id,
+                version.ContinuitySnapshotId,
+                version.ContinuitySnapshotVersion,
+                version.ContinuitySnapshotHash,
+            })
             .Take(2)
             .ToListAsync(cancellationToken);
-        if (linkedVersions.Count != 1) return false;
+        if (linkedVersions.Count != 1
+            || linkedVersions[0].ContinuitySnapshotId != snapshotId
+            || linkedVersions[0].ContinuitySnapshotVersion != snapshotVersion
+            || !string.Equals(linkedVersions[0].ContinuitySnapshotHash, clip.ContinuitySnapshotHash, StringComparison.Ordinal)) return false;
 
         var expectedFromStage = await db.MovieShots.AsNoTracking()
             .Where(shot => shot.Id == input.MovieShotId.Value
@@ -333,7 +362,7 @@ internal static class GenerationJobPublicationContract
         return await db.MovieProductionStageTransitions.AsNoTracking().AnyAsync(transition =>
             transition.GenerationJobId == job.Id
             && transition.MovieShotId == input.MovieShotId.Value
-            && transition.MovieProductionVersionId == linkedVersions[0]
+            && transition.MovieProductionVersionId == linkedVersions[0].Id
             && transition.SourceVersionId == input.SourceProductionVersionId.Value
             && transition.FromStage == expectedFromStage
             && transition.ToStage == MovieProductionStages.ProductionRender
@@ -932,9 +961,10 @@ public sealed class GenerationJobService(
         if (input is null || input.MovieProjectId == Guid.Empty || input.MovieClipId == Guid.Empty || (!isQuickMovie && input.MovieSceneId == Guid.Empty))
             throw new GenerationJobValidationException("MOVIE_JOB_TARGET_INVALID", "The movie job target is invalid.");
 
-        var clip = await db.MovieClips
-            .Include(item => item.MovieProject)
-            .FirstOrDefaultAsync(item => item.Id == input.MovieClipId, cancellationToken);
+        var clip = db.MovieClips.Local.FirstOrDefault(item => item.Id == input.MovieClipId)
+            ?? await db.MovieClips
+                .Include(item => item.MovieProject)
+                .FirstOrDefaultAsync(item => item.Id == input.MovieClipId, cancellationToken);
         if (clip is null || clip.MovieProjectId != input.MovieProjectId || clip.MovieProject.WorkspaceId != request.WorkspaceId
             || (isQuickMovie ? input.Operation != MovieStudioOperations.QuickMovie || input.MovieSceneId.HasValue || input.MovieShotId.HasValue
                 : input.Operation != MovieStudioOperations.SceneClip || clip.MovieSceneId != input.MovieSceneId || clip.MovieShotId != input.MovieShotId)
@@ -1298,6 +1328,23 @@ public sealed class GenerationJobService(
 
         var normalizedJobType = GenerationJobTypes.Supported.First(type => string.Equals(type, requestedJobType, StringComparison.OrdinalIgnoreCase));
         var normalizedTitle = string.IsNullOrWhiteSpace(request.Title) ? null : request.Title.Trim();
+        GenerationJob? retryOf = null;
+        if (request.InternalRetryOfJobId is { } retryOfJobId)
+        {
+            retryOf = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(
+                item => item.Id == retryOfJobId, cancellationToken);
+            var retryMarker = retryOf is null
+                ? (HasMarker: false, IsApprovedMovieProduction: false)
+                : GenerationJobPublicationContract.ReadMarker(retryOf.InputJson);
+            if (retryOf is null
+                || retryOf.WorkspaceId != request.WorkspaceId
+                || !string.Equals(retryOf.JobType, normalizedJobType, StringComparison.OrdinalIgnoreCase)
+                || retryOf.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled)
+                || !retryMarker.HasMarker || !retryMarker.IsApprovedMovieProduction)
+                throw new GenerationJobValidationException(
+                    "RETRY_SOURCE_NOT_FOUND",
+                    "The approved movie production retry source is not available.");
+        }
         var inputJson = GenerationJobPublicationContract.AddApprovedMovieProductionMarker(request.InputJson, normalizeMovieClipId: false);
         var fingerprintInputJson = GenerationJobPublicationContract.AddApprovedMovieProductionMarker(request.InputJson, normalizeMovieClipId: true);
         var requestFingerprint = ComputePendingMovieProductionFingerprint(
@@ -1310,7 +1357,7 @@ public sealed class GenerationJobService(
             userId,
             request,
             cancellationToken,
-            allowedLinkedGenerationJobId: existing?.Id);
+            allowedLinkedGenerationJobId: request.InternalGenerationJobId ?? existing?.Id);
         if (existing is not null)
         {
             var existingMarker = GenerationJobPublicationContract.ReadMarker(existing.InputJson);
@@ -1336,7 +1383,9 @@ public sealed class GenerationJobService(
         var now = DateTime.UtcNow;
         var job = new GenerationJob
         {
-            Id = Guid.NewGuid(),
+            Id = request.InternalGenerationJobId is { } preallocatedId && preallocatedId != Guid.Empty
+                ? preallocatedId
+                : Guid.NewGuid(),
             WorkspaceId = request.WorkspaceId,
             ProjectId = request.ProjectId,
             CreatedByUserId = userId,
@@ -1347,6 +1396,8 @@ public sealed class GenerationJobService(
             IdempotencyKey = normalizedKey,
             RequestFingerprint = requestFingerprint,
             RequestId = requestId,
+            RetryOfJobId = request.InternalRetryOfJobId,
+            RetryCount = retryOf is null ? 0 : retryOf.RetryCount + 1,
             EstimatedProviderCostUsd = request.EstimatedProviderCostUsd,
             EstimatedProviderCostKnown = request.EstimatedProviderCostUsd.HasValue,
             CostEstimateJson = request.InternalCostEstimateJson ?? request.InternalCostEstimate?.ToJson(),
@@ -1358,14 +1409,70 @@ public sealed class GenerationJobService(
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         try
         {
-            await db.SaveChangesAsync(cancellationToken);
+            var targetClip = db.MovieClips.Local.FirstOrDefault(item => item.Id == input.MovieClipId)
+                ?? await db.MovieClips.FirstOrDefaultAsync(item => item.Id == input.MovieClipId, cancellationToken);
+            if (targetClip is null
+                || (targetClip.GenerationJobId is not null && targetClip.GenerationJobId != job.Id))
+                throw new GenerationJobValidationException(
+                    "MOVIE_PRODUCTION_TARGET_INVALID",
+                    "The approved movie production clip is no longer available.");
+            targetClip.GenerationJobId = job.Id;
+
+            // The orchestrator stages the clip, continuity snapshot, production version, and
+            // transition in this context. Save them atomically with the pending job.
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await db.SaveChangesAsync(cancellationToken);
+                    break;
+                }
+                catch (DbUpdateException exception) when (attempt < 3
+                    && (MovieProductionGenerationOrchestrator.IsVersionNumberUniqueViolation(exception)
+                        || MovieProductionGenerationOrchestrator.IsContinuitySnapshotVersionUniqueViolation(exception)))
+                {
+                    if (MovieProductionGenerationOrchestrator.IsVersionNumberUniqueViolation(exception))
+                    {
+                        var candidateVersion = db.ChangeTracker.Entries<MovieProductionVersion>()
+                            .FirstOrDefault(entry => entry.Entity.GenerationJobId == job.Id)?.Entity
+                            ?? throw new InvalidOperationException("The pending approved-render production version was not tracked during version-conflict recovery.");
+                        candidateVersion.VersionNumber = (await db.MovieProductionVersions.AsNoTracking()
+                            .Where(item => item.MovieShotId == candidateVersion.MovieShotId)
+                            .MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
+                    }
+
+                    if (MovieProductionGenerationOrchestrator.IsContinuitySnapshotVersionUniqueViolation(exception))
+                    {
+                        var candidateSnapshot = db.ChangeTracker.Entries<MovieCharacterContinuitySnapshot>()
+                            .FirstOrDefault(entry => entry.Entity.Id == targetClip.ContinuitySnapshotId)?.Entity
+                            ?? throw new InvalidOperationException("The pending approved-render continuity snapshot was not tracked during snapshot-version recovery.");
+                        var candidateVersion = db.ChangeTracker.Entries<MovieProductionVersion>()
+                            .FirstOrDefault(entry => entry.Entity.GenerationJobId == job.Id)?.Entity
+                            ?? throw new InvalidOperationException("The pending approved-render production version was not tracked during snapshot-version recovery.");
+                        candidateSnapshot.Version = (await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                            .Where(item => item.MovieProjectId == candidateSnapshot.MovieProjectId
+                                && item.MovieSceneId == candidateSnapshot.MovieSceneId
+                                && item.MovieShotId == candidateSnapshot.MovieShotId)
+                            .MaxAsync(item => (int?)item.Version, cancellationToken) ?? 0) + 1;
+                        targetClip.ContinuitySnapshotVersion = candidateSnapshot.Version;
+                        candidateVersion.ContinuitySnapshotVersion = candidateSnapshot.Version;
+                        candidateVersion.ContinuitySnapshotReferenceJson = JsonSerializer.Serialize(new
+                        {
+                            snapshotId = candidateSnapshot.Id,
+                            candidateSnapshot.Version,
+                            candidateSnapshot.SnapshotHash,
+                        });
+                    }
+                }
+            }
             await usage.BeginAsync(job, request.EstimatedProviderCostUsd, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return job;
         }
         catch (DbUpdateException)
         {
-            await transaction.RollbackAsync(CancellationToken.None);
+            try { await transaction.RollbackAsync(CancellationToken.None); }
+            catch { /* A commit may already have completed; the caller performs durable read-back. */ }
             db.Entry(job).State = EntityState.Detached;
             var collisionExisting = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(
                 item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey,
@@ -1379,7 +1486,8 @@ public sealed class GenerationJobService(
         }
         catch
         {
-            await transaction.RollbackAsync(CancellationToken.None);
+            try { await transaction.RollbackAsync(CancellationToken.None); }
+            catch { /* Do not replace the persistence exception after an uncertain commit. */ }
             db.Entry(job).State = EntityState.Detached;
             throw;
         }
@@ -1472,7 +1580,7 @@ public sealed class GenerationJobService(
         return true;
     }
 
-    private static string ComputePendingMovieProductionFingerprint(
+    internal static string ComputePendingMovieProductionFingerprint(
         CreateGenerationJobRequest request,
         string jobType,
         string? title,
@@ -1485,7 +1593,7 @@ public sealed class GenerationJobService(
             title,
             normalizedInputJson,
             request.EstimatedProviderCostUsd,
-            retryOfJobId: null);
+            retryOfJobId: request.InternalRetryOfJobId);
         var trustedEstimateJson = request.InternalCostEstimateJson ?? request.InternalCostEstimate?.ToJson();
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
         {

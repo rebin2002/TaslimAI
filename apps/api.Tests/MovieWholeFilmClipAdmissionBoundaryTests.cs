@@ -197,6 +197,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.NotEmpty(body);
+        using var preflight = System.Text.Json.JsonDocument.Parse(body);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, preflight.RootElement.GetProperty("quoteFingerprint").ValueKind);
         Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == fixture.Owner.PersonalWorkspace.Id));
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
@@ -336,8 +338,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
         // Discrimination, so the refusal above is proven duration-driven rather than a blanket
         // admission failure: the same project admits a clip inside the provider's cap.
         await SetShotDurationAsync(guardrailFactory, clipSizedShotId, 10);
-        var admitted = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{clipSizedShotId}/generate",
+        var admitted = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            guardrailFactory, client, $"/api/movie-studio/shots/{clipSizedShotId}/generate",
             new { title = "Ten-second clip inside the provider cap" },
             idempotencyKey: "685-whole-film-compliant-clip");
         Assert.Equal(GenerationJobStatus.Queued.ToString(), admitted.Job.Status);
@@ -415,8 +417,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
             client, title: "Edited shot duration replay");
         await SetShotDurationAsync(renderableCapFactory, fixture.Shot.Id, 10);
 
-        var original = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+        var original = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            renderableCapFactory, client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Same request, initially ten seconds" },
             idempotencyKey: key);
         Assert.Equal(GenerationJobStatus.Queued.ToString(), original.Job.Status);

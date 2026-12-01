@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
-import { api, type MovieOverviewCost, type MovieProductionPriceIntent, type MovieProductionVersion, type MovieProject, type MovieSelectiveRegenerationResponse, type MovieTake } from "@/lib/api";
+import { api, type MovieOverviewCost, type MovieProductionPreflight, type MovieProductionPriceIntent, type MovieProductionVersion, type MovieProject, type MovieSelectiveRegenerationResponse, type MovieTake } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
 import { MovieBudgetReadinessPanel } from "@/components/MovieBudgetReadinessPanel";
 import {
@@ -37,6 +37,7 @@ import {
 } from "@/lib/movieProductionWorkspace";
 import { hasActiveMovieProductionExecution, nextMovieProductionPollDelay } from "@/lib/movieProductionPolling";
 import { productionIntentForTier, type MovieResolutionTier } from "@/lib/movieProductionResolution";
+import { bindMovieProductionRenderQuote, formatMovieProductionRenderQuote, readMovieProductionRenderQuote, type MovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 import { buildMovieRegenerationConfirmation, confirmMovieRegenerationIfAllowed, formatMovieRegenerationCost, isDefinitiveMovieRegenerationRefusal, movieRegenerationAttemptIsCurrent, newMovieRegenerationKeys, retireMovieRegenerationAttempt, type MovieRegenerationAttempt, type MovieRegenerationConfirmationState } from "@/lib/movieRegenerationConfirmation";
 
 const filters: Array<{ id: ProductionWorkspaceFilter; label: string }> = [
@@ -63,7 +64,11 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
     createKeyframe: (shotId, sourceVersionId, compositionJson) => api.createMovieProductionVersion(shotId, { stage: "ProductionKeyframe", sourceVersionId, compositionJson, label: "Source frame" }),
     reviewVersion: (versionId, input) => api.reviewMovieProductionVersion(versionId, input),
     createMotionPreview: (shotId, sourceVersionId) => api.createMovieMotionPreview(shotId, { sourceVersionId, label: "Motion check" }),
-    queueRender: (shotId, sourceVersionId, retry, intent, priceIntent, idempotencyKey) => { return api.queueMovieProductionRender(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier, label: retry ? "Master retry" : "Master pass", confirmationAccepted: true, expectedMaximumAmountUsd: priceIntent.expectedMaximumAmountUsd, expectedQuoteFingerprint: priceIntent.quoteFingerprint }, idempotencyKey); },
+    queueRender: (shotId, sourceVersionId, retry, intent, priceIntent, idempotencyKey) => {
+      const quote = { quoteFingerprint: priceIntent.quoteFingerprint, estimatedProviderCostUsd: priceIntent.expectedMaximumAmountUsd, currency: priceIntent.currency };
+      const confirmedInput = bindMovieProductionRenderQuote({ sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier, label: retry ? "Master retry" : "Master pass" }, quote);
+      return api.queueMovieProductionRender(shotId, { ...confirmedInput, confirmationAccepted: true, expectedMaximumAmountUsd: priceIntent.expectedMaximumAmountUsd, expectedQuoteFingerprint: priceIntent.quoteFingerprint }, idempotencyKey);
+    },
     createTake: (versionId) => api.createMovieTakeFromProduction(versionId, { label: "Master take" }),
     approveTake: (takeId) => api.approveMovieTake(takeId, { decision: "Approved", comment: "Take approved in Production." }),
     selectTake: (takeId) => api.selectMovieTake(takeId),
@@ -72,7 +77,22 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
   };
 }
 
-type PendingProductionConfirmation = { key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; attempt?: MovieRegenerationAttempt; priceIntent?: MovieProductionPriceIntent };
+function readProductionRenderQuote(preflight: MovieProductionPreflight): MovieProductionRenderQuote {
+  const priceIntent = preflight.priceIntent;
+  return readMovieProductionRenderQuote({
+    ...preflight,
+    quoteFingerprint: priceIntent?.quoteFingerprint ?? preflight.quoteFingerprint ?? null,
+    rejectionCode: preflight.rejectionCode ?? (preflight.decision === "cost_confirmation_required" ? "GENERATION_CONFIRMATION_REQUIRED" : null),
+    costGuardrails: priceIntent ? {
+      ...preflight.costGuardrails,
+      estimatedProviderCostUsd: priceIntent.expectedMaximumAmountUsd,
+      estimatedProviderCostKnown: true,
+      currency: priceIntent.currency,
+    } : preflight.costGuardrails,
+  });
+}
+
+type PendingProductionConfirmation = { key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; renderQuote?: MovieProductionRenderQuote; priceIntent?: MovieProductionPriceIntent; attempt?: MovieRegenerationAttempt };
 
 function isExpensiveProductionAction(key: string) {
   return /:(keyframe|motion|render|retry|master|regenerate)(?:$|-)/.test(key);
@@ -207,12 +227,13 @@ export function MovieProductionWorkspace({ project, completionPercent, onRefresh
     setError("");
     try {
       const preview = await api.getMovieProductionPreflight(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier });
-      const onlyCostConfirmationRequired = preview.decision === "cost_confirmation_required";
-      if (!preview.priceIntent || (!preview.canProceed && !onlyCostConfirmationRequired)) throw new Error(preview.rejectionMessage ?? preview.summary ?? "The production quote is not ready.");
-      const priceIntent = preview.priceIntent;
+      const onlyCostConfirmationRequired = preview.decision === "cost_confirmation_required" || preview.rejectionCode === "GENERATION_CONFIRMATION_REQUIRED";
+      if (!preview.canProceed && !onlyCostConfirmationRequired) throw new Error(preview.rejectionMessage ?? preview.summary ?? "The production quote is not ready.");
+      const renderQuote = readProductionRenderQuote(preview);
+      const priceIntent = preview.priceIntent ?? { expectedMaximumAmountUsd: renderQuote.estimatedProviderCostUsd, currency: renderQuote.currency, quoteFingerprint: renderQuote.quoteFingerprint };
       const idempotencyKey = globalThis.crypto?.randomUUID?.() ?? `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const work = () => adapter.queueRender(shotId, sourceVersionId, retry, intent, priceIntent, idempotencyKey);
-      setConfirmation({ key, confirm: work, priceIntent, title: retry ? "Confirm this production retry" : "Confirm this production pass", detail: `Quoted profile: ${intent.targetResolution} · ${intent.qualityTier}. The server checked the selected shot, adapter capability and current model-specific price. Review the maximum estimate before queueing.` });
+      setConfirmation({ key, confirm: work, priceIntent, renderQuote, title: retry ? "Confirm this production retry" : "Confirm this production pass", detail: `Quoted profile: ${intent.targetResolution} · ${intent.qualityTier}. The server checked the selected shot, adapter capability and current model-specific price. Review the maximum estimate before queueing.` });
     } catch (cause) { setError(cause instanceof Error ? cause.message : "The production quote could not be checked."); }
     finally { setBusyKey(""); }
   }
@@ -284,7 +305,7 @@ export function MovieProductionWorkspace({ project, completionPercent, onRefresh
     <ProductionStageRail currentStage={model.currentStage} counts={model.counts} />
 
     <MovieBudgetReadinessPanel project={project} workspace={model} cost={cost} selectedTier={selectedTier} interactionLocked={interactionLocked} onTierChange={(tier) => { if (!interactionLocked) setSelectedTier(tier); }} />
-    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {t("movieBody.production.nothingCharged")}</p>{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm); }}>{t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
+    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {t("movieBody.production.nothingCharged")}</p>{confirmation.renderQuote && <div className="movie-production-confirmation-preview" aria-live="polite"><span>Maximum estimated price:</span><strong>{formatMovieProductionRenderQuote(confirmation.renderQuote, locale)}</strong><small>{t("movieBody.production.costEstimate")}</small></div>}{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm, pending.priceIntent); }}>{confirmation.renderQuote ? "Confirm and queue" : t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
 
     <div className="movie-production-summary-grid" aria-label="Production summary">
       <SummaryMetric label="Shot plan" value={`${model.counts.shotPlanReady}/${model.counts.shots}`} detail="approved intent" />

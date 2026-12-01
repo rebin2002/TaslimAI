@@ -254,8 +254,13 @@ public sealed class MovieStoryRevisionAllocationConflictTests
     {
         var userId = Guid.NewGuid();
         var controller = new MovieStudioController(
-            null!, null!, null!, null!, new ConflictThrowingStoryService(), null!, null!, null!, null!, null!, null!,
-            null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!)
+            movies: null!, complexity: null!, durationBudgets: null!, guides: null!,
+            stories: new ConflictThrowingStoryService(), storyCast: null!, continuity: null!, worldContinuity: null!,
+            productionContinuity: null!, productionReferences: null!, productionPreflight: null!, timeline: null!,
+            transitionEdits: null!, takeSelects: null!, shotExecution: null!, authorization: null!,
+            shotImportance: null!, cinematographyPlanning: null!, productionSheets: null!, geographySheets: null!,
+            propBible: null!, referenceReadiness: null!, insertPlanner: null!,
+            videoProvider: new UnavailableMovieVideoProvider())
         {
             ControllerContext = new ControllerContext
             {

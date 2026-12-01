@@ -19,9 +19,6 @@ namespace Taslim.Api.Tests;
 // failure: a missing package must remain a hard blocker even when the video
 // adapter otherwise supports the requested short clip and priced output.
 public sealed class MovieMissingReferenceWithProviderFactory : MovieOperationalApiFactory
-// Test the real authenticated endpoint with a reference service that cannot
-// assemble a canonical package. No generation worker or provider is invoked.
-public sealed class MovieMissingReferencePackageApiFactory : GenerationJobsApiFactory
 {
     protected override bool WorkerEnabled => false;
 
@@ -43,6 +40,24 @@ public sealed class MovieMissingReferencePackageApiFactory : GenerationJobsApiFa
     }
 
     private sealed class MissingPackageService : IMovieProductionReferencePackageService
+    {
+        public Task<MovieProductionReferencePackageDto?> GetForShotAsync(
+            Guid userId, Guid shotId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<MovieProductionReferencePackageDto?>(null);
+    }
+}
+
+// Test the real authenticated endpoint with a reference service that cannot
+// assemble a canonical package. No generation worker or provider is invoked.
+public sealed class MovieMissingReferencePackageApiFactory : GenerationJobsApiFactory
+{
+    protected override bool WorkerEnabled => false;
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
             services.RemoveAll<IMovieProductionReferencePackageService>();
             services.AddSingleton<IMovieProductionReferencePackageService, MissingReferencePackageService>();
         });
@@ -459,6 +474,8 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
         Assert.Equal(callsBefore, providerLog.Calls(FakeProviderKind.Movie));
+    }
+
     [Fact]
     public async Task Authenticated_preflight_rejects_missing_canonical_reference_package_without_creating_work()
     {
@@ -864,6 +881,8 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         Assert.Equal(jobsAfterQueue, await db.GenerationJobs.CountAsync());
         Assert.Equal(usageAfterQueue, await db.UsageTransactions.CountAsync());
         Assert.Equal(providerCallsBefore, services.GetRequiredService<FakeProviderCallLog>().Calls(FakeProviderKind.Movie));
+    }
+
     [Theory]
     [InlineData(5, 7200, 7200, true)]
     [InlineData(null, 10, 7200, true)]
@@ -932,28 +951,6 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == project.Project.Id));
         Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
-    }
-
-    [Fact]
-    public void Reference_package_check_fails_closed_when_package_is_unavailable()
-    {
-        var unavailable = MovieProductionPreflightService.BuildReferencePackageCheck(null, []);
-
-        Assert.False(unavailable.Satisfied);
-        Assert.True(unavailable.Required);
-        Assert.Contains("unavailable", unavailable.Detail, StringComparison.OrdinalIgnoreCase);
-
-        var validPackage = new MovieProductionReferencePackageDto(
-            1, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "hash", DateTime.UnixEpoch,
-            null!, null!, [], [], null!, [], [], null, [], []);
-        var valid = MovieProductionPreflightService.BuildReferencePackageCheck(validPackage, []);
-        Assert.True(valid.Satisfied);
-
-        var blocked = MovieProductionPreflightService.BuildReferencePackageCheck(
-            validPackage,
-            [new MovieProductionReferenceWarningDto("hard_continuity_conflict", "error", "Resolve the conflict.")]);
-        Assert.False(blocked.Satisfied);
-        Assert.Contains("blocking reference conflict", blocked.Detail, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]

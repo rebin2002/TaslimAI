@@ -229,6 +229,7 @@ public sealed class FakeMovieVideoProvider(
     FakeProviderCallLog calls) : FakeProviderBase(FakeProviderKind.Movie, scenarios, calls), IMovieVideoProvider
 {
     private readonly ConcurrentDictionary<string, int> polls = new();
+    private readonly ConcurrentQueue<MovieVideoGenerationRequest> capturedRequests = new();
     public string Key => "fake-movie";
     public string? SceneClipPricingModelKey { get; set; } = "fake-model";
     public bool IsAvailable => Scenarios[FakeProviderKind.Movie] != FakeProviderScenario.AllProvidersUnavailable;
@@ -252,13 +253,32 @@ public sealed class FakeMovieVideoProvider(
     // Test-only opt-in for the approved-keyframe reference package route.
     public bool ReferencePackageCostIntentSupported { get; set; } = true;
     public bool SupportsReferencePackageCostIntent => ReferencePackageCostIntentSupported;
-    public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
-        string qualityTier, string processingPath, string aspectRatio) => SceneClipCostIntentSupported
+    public int? MaxSceneClipDurationSeconds { get; set; }
+    public IReadOnlyList<MovieVideoGenerationRequest> CapturedRequests => capturedRequests.ToArray();
+    public int SubmitCalls => capturedRequests.Count;
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) => SceneClipCostIntentSupported
         && Matches(RequiredSceneClipSourceResolution, sourceResolution)
         && Matches(RequiredSceneClipTargetResolution, targetResolution)
         && Matches(RequiredSceneClipQualityTier, qualityTier)
         && Matches(RequiredSceneClipProcessingPath, processingPath)
         && Matches(RequiredSceneClipAspectRatio, aspectRatio);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) =>
+        durationSeconds > 0
+        && (!MaxSceneClipDurationSeconds.HasValue || durationSeconds <= MaxSceneClipDurationSeconds.Value)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     private static bool Matches(string? required, string actual) => required is null
         || string.Equals(required, actual, StringComparison.OrdinalIgnoreCase);
@@ -275,6 +295,7 @@ public sealed class FakeMovieVideoProvider(
             throw;
         }
 
+        capturedRequests.Enqueue(request);
         var providerJobId = $"fake-movie-{Guid.NewGuid():N}";
         polls[providerJobId] = 0;
         return new MovieVideoSubmission(providerJobId);

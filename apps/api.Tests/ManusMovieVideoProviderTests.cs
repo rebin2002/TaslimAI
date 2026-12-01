@@ -202,6 +202,49 @@ public sealed class ManusMovieVideoProviderTests
     }
 
     [Fact]
+    public async Task Explicit_priced_scene_clip_fails_closed_before_Manus_HTTP_submission()
+    {
+        var handler = new RecordingHandler(_ => throw new InvalidOperationException("priced profile must not call Manus"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        Assert.Null(provider.SceneClipPricingModelKey);
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "16:9"));
+        var request = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            SelectedProviderKey = "manus",
+            SelectedProviderModelKey = "unverified-priced-model",
+        };
+
+        var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(request, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Unbound_legacy_scene_clip_resolution_fields_preserve_existing_Manus_submission_behavior()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse("{\"ok\":true,\"task_id\":\"" + TaskId + "\"}"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request() with
+        {
+            SourceResolution = "1080p",
+            TargetResolution = "1080p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+        };
+
+        var submission = await provider.SubmitAsync(request, CancellationToken.None);
+
+        Assert.Equal(TaskId, submission.ProviderJobId);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public async Task Status_normalizes_running_and_completed_attachment_with_internal_credit_estimate()
     {
         var calls = 0;

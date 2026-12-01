@@ -33,8 +33,30 @@ public sealed class RunwayMovieVideoProvider(
 
     public string Key => "runway";
     // Price against the same configured key serialized into the actual request.
-    // SupportsSceneClipCostIntent independently fails closed unless this is gen4.5.
+    // Only the verified Gen-4.5 native 720p baseline is represented in the payload.
     public string? SceneClipPricingModelKey => string.IsNullOrWhiteSpace(settings.Model) ? null : settings.Model.Trim();
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(sourceResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier.Trim(), DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath.Trim(), "native", StringComparison.OrdinalIgnoreCase)
+        && (string.Equals(aspectRatio.Trim(), "16:9", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(aspectRatio.Trim(), "9:16", StringComparison.OrdinalIgnoreCase));
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) =>
+        durationSeconds is >= 2 and <= 10
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
     public bool IsAvailable => settings.Enabled
         && string.Equals(settings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
         && !string.IsNullOrWhiteSpace(settings.ApiKey)
@@ -55,20 +77,16 @@ public sealed class RunwayMovieVideoProvider(
     // baseline, never imply a higher resolution or quality instruction.
     // This priced scene-clip contract does not carry a source-image capability.
     // Image-to-video remains a separate mode until its price intent is verified.
-    public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
-        string qualityTier, string processingPath, string aspectRatio) =>
-        string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(sourceResolution, "720p", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(targetResolution, "720p", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(qualityTier, DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase)
-        && aspectRatio is "16:9" or "9:16";
     public bool SupportsSceneClipSourceImageCostIntent => false;
     public bool SupportsReferencePackageCostIntent => false;
 
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
     {
         EnsureAvailable();
+        // Reject unsupported priced profiles, frame inputs and durations before
+        // resolving any user-supplied image host. This is a local validation only;
+        // a rejected request must not trigger DNS resolution or provider traffic.
+        var payload = BuildPayload(request, out var endpoint);
         // A reference image is addressed by an object-store URL whose scope is
         // enforced by the shared download policy. A refusal there is an admission
         // decision about this request, so it has to surface as the same
@@ -91,18 +109,12 @@ public sealed class RunwayMovieVideoProvider(
                 throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
             }
         }
-        // Reject unsupported priced profiles, frame inputs and durations before
-        // resolving any user-supplied image host. This is a local validation only;
-        // a rejected request must not trigger DNS resolution or provider traffic.
-        var payload = BuildPayload(request, out var endpoint);
         var response = await SendJsonWithRetryAsync(HttpMethod.Post, endpoint, payload, cancellationToken);
         var task = Deserialize<RunwayTaskResponse>(response) ?? throw Failure();
         if (!Guid.TryParse(task.Id, out _)) throw Failure();
-
         logger.LogInformation("Runway movie task submitted. Operation={Operation}; DurationSeconds={DurationSeconds}", request.Operation, request.DurationSeconds);
         return new MovieVideoSubmission(task.Id);
     }
-
     public async Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken)
     {
         EnsureAvailable();
@@ -231,10 +243,30 @@ public sealed class RunwayMovieVideoProvider(
     {
         if (request.Operation is not (MovieStudioOperations.QuickMovie or MovieStudioOperations.SceneClip))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
-        // The Quick Movie image path historically skipped the Scene Clip model gate.
-        // Until model-specific payload, pricing and reference support are admitted,
-        // reject other configured models before DNS or a potentially billable POST.
+        // Quick Movie's image path historically skipped the Scene Clip model gate.
+        // Until each configured model has a verified payload/quote contract,
+        // reject other models before DNS or a potentially billable POST.
         if (!string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.IsNonDefaultPricedIntent(request)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(request)
+            && (!MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request)
+                || !MovieClipPricedIntent.HasCompletePricedProfile(request)
+                || !string.Equals(request.SelectedProviderKey, Key, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(request.SelectedProviderModelKey?.Trim(), SceneClipPricingModelKey, StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrWhiteSpace(request.MasterResolution)
+                || request.UpscalingRequested
+                || !SupportsSceneClipCostIntent(
+                    request.SourceResolution ?? string.Empty,
+                    request.TargetResolution ?? string.Empty,
+                    request.QualityTier ?? string.Empty,
+                    request.ProcessingPath ?? string.Empty,
+                    request.DurationSeconds,
+                    request.AspectRatio)))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (!string.IsNullOrWhiteSpace(request.ContinuationProviderJobId))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
@@ -258,12 +290,13 @@ public sealed class RunwayMovieVideoProvider(
                 // Runway's current payload has only a fixed 720p output ratio;
                 // MasterResolution would otherwise be accepted then discarded.
                 || !string.IsNullOrWhiteSpace(request.MasterResolution)
-                || !SupportsSceneClipCostIntent(
-                request.SourceResolution ?? string.Empty,
-                request.TargetResolution ?? string.Empty,
-                request.QualityTier ?? string.Empty,
-                request.ProcessingPath ?? string.Empty,
-                request.AspectRatio)
+                || (MovieClipPricedIntent.HasSelectedPricingProvider(request)
+                    && !SupportsSceneClipCostIntent(
+                        request.SourceResolution ?? string.Empty,
+                        request.TargetResolution ?? string.Empty,
+                        request.QualityTier ?? string.Empty,
+                        request.ProcessingPath ?? string.Empty,
+                        request.AspectRatio))
                 || (!string.IsNullOrWhiteSpace(request.SourceImageUri)
                     && !SupportsSceneClipSourceImageCostIntent)))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);

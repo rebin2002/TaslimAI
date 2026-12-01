@@ -51,6 +51,11 @@ public class MovieOperationalApiFactory : GenerationJobsApiFactory
     }
 }
 
+public sealed class MovieOperationalNoWorkerFactory : MovieOperationalApiFactory
+{
+    protected override bool WorkerEnabled => false;
+}
+
 public sealed record MovieOperationalFixture(
     AuthResponse Owner,
     MovieStudioProjectResponse Project,
@@ -101,8 +106,8 @@ public static class MovieOperationalFixtures
         string title = "Operational E2E Feature",
         bool lastSeedStory = false,
         int? sceneDurationSeconds = null,
+        int projectDurationSeconds = 30,
         AuthResponse? existingOwner = null)
-        int projectDurationSeconds = 30)
     {
         var storyPremise = lastSeedStory
             ? "A young farmer must protect the last seed through drought until the first rain."
@@ -500,6 +505,10 @@ public static class MovieOperationalFixtures
         confirmedRequest["expectedProviderKey"] = JsonSerializer.SerializeToElement(provider.Key, JsonOptions);
         confirmedRequest["expectedProviderModelKey"] = JsonSerializer.SerializeToElement(providerModelKey, JsonOptions);
         confirmedRequest["expectedProviderCostUsd"] = JsonSerializer.SerializeToElement(maximumAmountUsd, JsonOptions);
+        confirmedRequest["expectedPriceIntent"] = JsonSerializer.SerializeToElement(estimateRequest, JsonOptions);
+        confirmedRequest["expectedQuoteFingerprint"] = JsonSerializer.SerializeToElement(
+            MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, estimateRequest, maximumAmountUsd),
+            JsonOptions);
         return confirmedRequest;
     }
 

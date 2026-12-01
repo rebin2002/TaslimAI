@@ -12,6 +12,15 @@ namespace Taslim.Api.Tests;
 public sealed class MovieVideoExecutionTests
 {
     [Fact]
+    public void Profile_only_video_provider_fails_closed_for_duration_aware_admission()
+    {
+        IMovieVideoProvider provider = new LegacyProfileOnlyMovieVideoProvider();
+
+        Assert.True(provider.SupportsSceneClipCostIntent("1080p", "1080p", "Standard", "native", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("1080p", "1080p", "Standard", "native", 24, "16:9"));
+    }
+
+    [Fact]
     public async Task Polling_timeout_cancels_remote_operation_and_marks_local_execution_timed_out()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -90,10 +99,15 @@ public sealed class MovieVideoExecutionTests
             null,
             null,
             null,
-            null,
-            SourceResolution: "720p",
-            TargetResolution: "1080p",
-            QualityTier: "cinema");
+            null) with
+        {
+            // Preserve the explicit scene planning profile without quote-bound
+            // provider/model identity while exercising timeout cleanup.
+            SourceResolution = "720p",
+            TargetResolution = "1080p",
+            ProcessingPath = "native",
+            QualityTier = "cinema",
+        };
         job.InputJson = System.Text.Json.JsonSerializer.Serialize(input);
 
         db.AddRange(
@@ -1039,13 +1053,6 @@ public sealed class MovieVideoExecutionTests
         await using var connection = fixture.Connection;
         await using var db = fixture.Db;
         var provider = new TransientSubmissionMovieVideoProvider();
-    [Fact]
-    public async Task Provider_output_without_duration_is_failed_before_it_can_be_published()
-    {
-        var fixture = await CreateRunningMovieJobAsync("Movie missing duration test", "A deterministic missing-duration fixture.");
-        await using var connection = fixture.Connection;
-        await using var db = fixture.Db;
-        var provider = new MissingDurationMovieVideoProvider();
         var options = new MovieVideoOptions
         {
             Enabled = true,
@@ -1087,6 +1094,33 @@ public sealed class MovieVideoExecutionTests
         Assert.False(refused.IsTransient);
         Assert.Equal(1, provider.SubmitCalls);
         Assert.Equal(1, (await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync()).AttemptCount);
+    }
+
+    [Fact]
+    public async Task Provider_output_without_duration_is_failed_before_it_can_be_published()
+    {
+        var fixture = await CreateRunningMovieJobAsync("Movie missing duration test", "A deterministic missing-duration fixture.");
+        await using var connection = fixture.Connection;
+        await using var db = fixture.Db;
+        var provider = new MissingDurationMovieVideoProvider();
+        var options = new MovieVideoOptions
+        {
+            Enabled = true,
+            ProviderKey = provider.Key,
+            MaxTransientRetries = 0,
+        };
+        var handler = new MovieVideoGenerationJobHandler(
+            db,
+            provider,
+            new MovieVideoExecutionStore(db, Options.Create(options)),
+            Options.Create(options),
+            NullLogger<MovieVideoGenerationJobHandler>.Instance);
+
+        await Assert.ThrowsAsync<MovieVideoProviderOutputException>(() => handler.ExecuteAsync(fixture.Job, new Progress<int>(), CancellationToken.None));
+
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
+        Assert.Equal(MovieVideoExecutionStatuses.Failed, execution.Status);
+        Assert.Equal(MovieClipStatuses.Failed, (await db.MovieClips.AsNoTracking().SingleAsync()).Status);
     }
 
     [Fact]
@@ -1365,20 +1399,6 @@ public sealed class MovieVideoExecutionTests
         var persisted = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
         Assert.Equal(1, persisted.AttemptCount);
         Assert.Null(persisted.ProviderJobId);
-            MaxTransientRetries = 0,
-        };
-        var handler = new MovieVideoGenerationJobHandler(
-            db,
-            provider,
-            new MovieVideoExecutionStore(db, Options.Create(options)),
-            Options.Create(options),
-            NullLogger<MovieVideoGenerationJobHandler>.Instance);
-
-        await Assert.ThrowsAsync<MovieVideoProviderOutputException>(() => handler.ExecuteAsync(fixture.Job, new Progress<int>(), CancellationToken.None));
-
-        var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
-        Assert.Equal(MovieVideoExecutionStatuses.Failed, execution.Status);
-        Assert.Equal(MovieClipStatuses.Failed, (await db.MovieClips.AsNoTracking().SingleAsync()).Status);
     }
 
     private static async Task<(SqliteConnection Connection, TaslimDbContext Db, GenerationJob Job)> CreateRunningMovieJobAsync(string title, string description)
@@ -1676,6 +1696,31 @@ public sealed class MovieVideoExecutionTests
                 null,
                 null,
                 null));
+
+        public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class LegacyProfileOnlyMovieVideoProvider : IMovieVideoProvider
+    {
+        public string Key => "legacy-profile-only-test";
+        public bool IsAvailable => true;
+        public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+
+        public bool SupportsSceneClipCostIntent(
+            string sourceResolution,
+            string targetResolution,
+            string qualityTier,
+            string processingPath,
+            string aspectRatio) => true;
+
+        public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoSubmission>(new InvalidOperationException("The profile-only test provider must not submit work."));
+
+        public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoProviderStatus>(new InvalidOperationException("The profile-only test provider must not poll."));
+
+        public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoProviderOutput>(new InvalidOperationException("The profile-only test provider must not retrieve output."));
 
         public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
     }

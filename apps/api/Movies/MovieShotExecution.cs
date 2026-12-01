@@ -140,7 +140,6 @@ public sealed class MovieShotExecutionService(
         var takeCount = request.TakeCount;
         if (takeCount is < 1 or > MaximumTakes)
             throw new MovieShotExecutionValidationException("SHOT_EXECUTION_TAKE_COUNT_INVALID", $"Choose between 1 and {MaximumTakes} takes.");
-        var movie = shot.Scene.MovieProject;
         var providerModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
         var normalizedIdempotencyKey = NormalizeIdempotencyKey(idempotencyKey);
         var normalizedLabel = string.IsNullOrWhiteSpace(request.Label) ? null : request.Label.Trim();

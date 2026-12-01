@@ -272,6 +272,37 @@ public sealed class RunwayMovieVideoProviderTests
     }
 
     [Fact]
+    public async Task Submission_maps_prompt_duration_ratio_and_reference_image_without_leaking_secrets()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\",\"estimatedCost\":{{\"credits\":60}}}}"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var requestInput = Request(sourceImageUri: "https://assets.example.test/frame.png") with
+        {
+            Operation = MovieStudioOperations.QuickMovie,
+            SourceResolution = null,
+            TargetResolution = null,
+            QualityTier = null,
+            ProcessingPath = null,
+        };
+
+        var submission = await provider.SubmitAsync(requestInput, CancellationToken.None);
+
+        Assert.Equal(TaskId.ToString(), submission.ProviderJobId);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        Assert.EndsWith("/image_to_video", request.RequestUri!.AbsoluteUri);
+        Assert.Equal("Bearer", request.Headers.Authorization!.Scheme);
+        Assert.Equal("synthetic-runway-token", request.Headers.Authorization.Parameter);
+        Assert.Equal("2024-11-06", request.Headers.GetValues("X-Runway-Version").Single());
+        var payload = JsonDocument.Parse(handler.RequestBodies.Single());
+        Assert.Equal("gen4.5", payload.RootElement.GetProperty("model").GetString());
+        Assert.Equal("1280:720", payload.RootElement.GetProperty("ratio").GetString());
+        Assert.Equal(5, payload.RootElement.GetProperty("duration").GetInt32());
+        Assert.Equal("https://assets.example.test/frame.png", payload.RootElement.GetProperty("promptImage").GetString());
+        Assert.DoesNotContain("synthetic-runway-token", payload.RootElement.GetProperty("promptText").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Quick_movie_image_to_video_payload_maps_prompt_duration_ratio_and_image_without_leaking_secrets()
     {
         var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\",\"estimatedCost\":{{\"credits\":60}}}}"));
@@ -477,7 +508,117 @@ public sealed class RunwayMovieVideoProviderTests
         };
 
         await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(request, CancellationToken.None));
+
         Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Priced_scene_clip_supports_only_the_configured_720p_native_standard_profile()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "16:9"));
+        Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "standard", "native", "9:16"));
+        Assert.False(provider.SupportsSceneClipCostIntent("1080p", "1080p", "Standard", "native", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "2160p", "Studio", "native", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "source-to-master", "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", "1:1"));
+        Assert.True(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", 10, "16:9"));
+        Assert.False(provider.SupportsSceneClipCostIntent("720p", "720p", "Standard", "native", 11, "16:9"));
+
+        var supported = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+        await provider.SubmitAsync(supported, CancellationToken.None);
+        var payload = JsonDocument.Parse(handler.RequestBodies.Single()).RootElement;
+        Assert.Equal("gen4.5", payload.GetProperty("model").GetString());
+        Assert.Equal("1280:720", payload.GetProperty("ratio").GetString());
+        Assert.Equal(5, payload.GetProperty("duration").GetInt32());
+    }
+
+    [Fact]
+    public async Task Bound_eleven_second_priced_profile_is_rejected_before_Runway_submission()
+    {
+        var handler = new RecordingHandler(_ => throw new InvalidOperationException("unsupported duration must not call Runway"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request(durationSeconds: 11) with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+
+        var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(request, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Unsupported_priced_scene_clip_and_unrepresented_master_resolution_are_rejected_before_Runway_HTTP_submission()
+    {
+        var handler = new RecordingHandler(_ => throw new InvalidOperationException("unsupported profile must not call Runway"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "2160p",
+            QualityTier = "Studio",
+            ProcessingPath = "native",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+
+        var exception = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(request, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, exception.Code);
+        Assert.Empty(handler.Requests);
+
+        var masterResolutionRequest = Request() with
+        {
+            SourceResolution = "720p",
+            TargetResolution = "720p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+            MasterResolution = "1080p",
+            SelectedProviderKey = "runway",
+            SelectedProviderModelKey = "gen4.5",
+        };
+        var masterResolutionException = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => provider.SubmitAsync(masterResolutionRequest, CancellationToken.None));
+
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, masterResolutionException.Code);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Unbound_legacy_scene_clip_resolution_fields_preserve_existing_Runway_submission_behavior()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse($"{{\"id\":\"{TaskId}\"}}"));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var request = Request() with
+        {
+            SourceResolution = "1080p",
+            TargetResolution = "1080p",
+            QualityTier = "Standard",
+            ProcessingPath = "native",
+        };
+
+        var submission = await provider.SubmitAsync(request, CancellationToken.None);
+
+        Assert.Equal(TaskId.ToString(), submission.ProviderJobId);
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
