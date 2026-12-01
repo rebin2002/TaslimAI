@@ -182,7 +182,6 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
   headers.delete("host");
   headers.delete("content-length");
   headers.delete("accept-encoding");
-  headers.delete("connection");
   // The API trusts one hosting-proxy hop for the original HTTPS scheme so it
   // can issue Secure cookies. Never let a browser manufacture that metadata
   // through this same-origin proxy.
@@ -229,6 +228,11 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
     responseHeaders.delete("content-length");
     responseHeaders.delete("content-encoding");
     stripHopByHopHeaders(responseHeaders);
+    // A personalized API response must never be stored by a shared cache.
+    // Public, unauthenticated API responses retain their upstream cache policy.
+    if (request.headers.has("cookie") || request.headers.has("authorization")) {
+      responseHeaders.set("cache-control", "private, no-store");
+    }
 
     const setCookies = getSetCookieHeaders(responseHeaders);
     responseHeaders.delete("set-cookie");

@@ -2,12 +2,14 @@
 import { localeTag } from "@/lib/i18n";
 
 import Link from "next/link";
-import { ArrowLeft, CalendarClock, CheckCircle2, Coins, CreditCard, History, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, CalendarClock, CheckCircle2, Coins, CreditCard, History, RefreshCw, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import { api, type BillingAccount, type BillingPlanOption } from "@/lib/api";
 import { describeCreditBalance, formatBillingDate, scopedBillingAccount } from "@/lib/billingCreditBalance";
+
+type BillingSnapshot = { userId: string; workspaceId: string; account: BillingAccount; refreshedAt: number };
 
 export function BillingView() {
   const { user, workspace, loading } = useAuth();
@@ -22,8 +24,40 @@ export function BillingView() {
 
 function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceId: string }) {
   const { t, locale } = useLocale();
-  const [snapshot, setSnapshot] = useState<{ userId: string; workspaceId: string; account: BillingAccount } | null>(null);
+  const [snapshot, setSnapshot] = useState<BillingSnapshot | null>(null);
   const [failedScope, setFailedScope] = useState<{ userId: string; workspaceId: string } | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(true);
+  const requestSequence = useRef(0);
+  const refresh = useCallback(async () => {
+    const sequence = ++requestSequence.current;
+    setIsRefreshing(true);
+    setFailedScope(null);
+    try {
+      const next = await api.getBillingAccount(workspaceId);
+      if (sequence !== requestSequence.current) return;
+      setSnapshot({ userId, workspaceId, account: next, refreshedAt: Date.now() });
+    } catch {
+      if (sequence === requestSequence.current) setFailedScope({ userId, workspaceId });
+    } finally {
+      if (sequence === requestSequence.current) setIsRefreshing(false);
+    }
+  }, [userId, workspaceId]);
+  useEffect(() => {
+    // Initial remote balance load intentionally updates freshness state.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh();
+    return () => { requestSequence.current += 1; };
+  }, [refresh]);
+  // A balance may change in another tab while this page is open. Revalidate
+  // when the browser tab becomes visible; do not poll in the background.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const revalidateWhenVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", revalidateWhenVisible);
+    return () => document.removeEventListener("visibilitychange", revalidateWhenVisible);
+  }, [refresh]);
   // Resolve against the *current* auth/workspace identity during render. Waiting
   // for an effect to clear previous state can briefly expose the old workspace's
   // private credit ledger and transaction reasons after a same-tab switch.
@@ -31,20 +65,18 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
   // On any failed current-scope refresh never leave a cached ledger visible
   // beside the error, even if the snapshot came from the same identity.
   const account = error ? null : scopedBillingAccount(snapshot, userId, workspaceId);
-  useEffect(() => {
-    if (!userId || !workspaceId) return;
-    let active = true;
-    void api.getBillingAccount(workspaceId).then((next) => {
-      if (!active) return;
-      setSnapshot({ userId, workspaceId, account: next });
-      setFailedScope(null);
-    }).catch(() => {
-      if (active) setFailedScope({ userId, workspaceId });
-    });
-    return () => { active = false; };
-  }, [userId, workspaceId]);
+  const currentSnapshot = snapshot?.userId === userId && snapshot.workspaceId === workspaceId ? snapshot : null;
   const dateFormatter = useMemo(() => new Intl.DateTimeFormat(localeTag(locale), { dateStyle: "medium" }), [locale]);
   const numberFormatter = useMemo(() => new Intl.NumberFormat(localeTag(locale)), [locale]);
+  const freshnessFormatter = useMemo(() => new Intl.DateTimeFormat(localeTag(locale), { dateStyle: "medium", timeStyle: "short" }), [locale]);
+  const refreshedAt = currentSnapshot ? freshnessFormatter.format(new Date(currentSnapshot.refreshedAt)) : null;
+  const refreshStatus = refreshedAt
+    ? isRefreshing
+      ? t("billing.refreshingWithLastUpdated", { time: refreshedAt })
+      : error
+        ? t("billing.refreshFailedWithLastUpdated", { time: refreshedAt })
+        : t("billing.lastUpdated", { time: refreshedAt })
+    : null;
   // Only the API's totalRemaining is a spendable balance; other figures
   // describe issued or allocated credit and must not be presented as usage.
   const balance = useMemo(() => describeCreditBalance(account?.credits), [account]);
@@ -61,7 +93,11 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
     <div className="detail-header usage-header"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("navigation.account")}</Link><p className="section-eyebrow">{t("billing.eyebrow")}</p><h1>{t("billing.title")}</h1><p>{t("billing.subtitle")}</p></div><div className="detail-icon"><CreditCard size={21} /></div></div>
     <div className="billing-notice"><CheckCircle2 size={16} /><span>{t("billing.transparentNotice")}</span></div>
     {error && <div className="form-error" role="alert" aria-live="assertive">{t("billing.loadError")}</div>}
-    {!account && !error && <div className="account-card usage-loading" role="status" aria-live="polite">{t("billing.loading")}</div>}
+    <div className="button-row billing-refresh-controls">
+      <button className="secondary-button" type="button" onClick={() => { void refresh(); }} disabled={isRefreshing}><RefreshCw size={15} aria-hidden="true" /> {t(error ? "billing.retry" : "billing.refresh")}</button>
+      {refreshStatus && <span role="status" aria-live="polite" aria-busy={isRefreshing}>{refreshStatus}</span>}
+    </div>
+    {!account && !error && <div className="account-card usage-loading" role="status" aria-live="polite" aria-busy={isRefreshing}>{t("billing.loading")}</div>}
     {account && <>
       <div className="billing-summary-grid">
         <div className="account-card billing-plan-card"><div className="card-title"><span className="card-title-icon"><Sparkles size={17} /></span><div><h2>{t("billing.currentPlan")}</h2><p>{t("billing.planStatus", { status: account.subscription.status })}</p></div></div><strong>{account.currentPlan.name}</strong><span>{formatPrice(account.currentPlan)}</span></div>

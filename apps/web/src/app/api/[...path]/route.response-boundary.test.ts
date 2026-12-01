@@ -62,11 +62,12 @@ describe("same-origin API proxy response boundary", () => {
     // Node Request constructor keeps them, so they do reach this code path.
     const request = new Request("http://localhost:3000/api/auth/me", {
       headers: {
-        connection: "keep-alive, Upgrade",
+        connection: "keep-alive, Upgrade, X-Client-Digest",
         "keep-alive": "timeout=2",
         te: "trailers",
         trailer: "X-Client-Digest",
         upgrade: "websocket",
+        "x-client-digest": "synthetic-client-metadata",
         "proxy-authorization": "Basic browser-supplied-credentials",
         "transfer-encoding": "chunked",
         "x-csrf-token": "legitimate-csrf",
@@ -78,11 +79,44 @@ describe("same-origin API proxy response boundary", () => {
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const forwarded = new Headers(init.headers);
 
-    for (const header of ["connection", "keep-alive", "te", "trailer", "upgrade", "proxy-authorization", "transfer-encoding"]) {
+    for (const header of ["connection", "keep-alive", "te", "trailer", "upgrade", "x-client-digest", "proxy-authorization", "transfer-encoding"]) {
       expect(forwarded.get(header)).toBeNull();
     }
     expect(forwarded.get("x-csrf-token")).toBe("legitimate-csrf");
     expect(forwarded.get("cookie")).toBe("taslim.auth=synthetic-session");
+    vi.unstubAllGlobals();
+  });
+
+  it("marks cookie- and Authorization-bearing proxy responses private and uncacheable", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": "public, max-age=600" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cookieResponse = await GET(new Request("http://localhost:3000/api/auth/me", {
+      headers: { cookie: "taslim.auth=synthetic-session" },
+    }), context(["auth", "me"]));
+    const authorizationResponse = await GET(new Request("http://localhost:3000/api/auth/me", {
+      headers: { authorization: "Bearer synthetic-token" },
+    }), context(["auth", "me"]));
+
+    expect(cookieResponse.headers.get("cache-control")).toBe("private, no-store");
+    expect(authorizationResponse.headers.get("cache-control")).toBe("private, no-store");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
+  });
+
+  it("preserves the upstream cache policy for unauthenticated public responses", async () => {
+    const cachePolicy = "public, max-age=600, stale-while-revalidate=60";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": cachePolicy },
+    })));
+
+    const response = await GET(new Request("http://localhost:3000/api/catalog/plans"), context(["catalog", "plans"]));
+
+    expect(response.headers.get("cache-control")).toBe(cachePolicy);
     vi.unstubAllGlobals();
   });
 
