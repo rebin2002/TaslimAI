@@ -155,16 +155,22 @@ public sealed class GenerationBudgetService(
 
     public async Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default)
     {
-        if (!TracksProviderReceipts(job) || reportedUsd < 0m)
+        var recordsCancelledProviderSpend = string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+        if ((!TracksProviderReceipts(job) && !recordsCancelledProviderSpend) || reportedUsd < 0m)
             return;
 
         await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
         var now = DateTime.UtcNow;
-        // A receipt belongs to the original attempt, even if publication later loses its claim.
-        // Presentation evidence is owned by the live lease under its existing cancellation contract.
-        await db.GenerationProviderAttempts.Where(row => row.Id == attempt.Id && row.GenerationJobId == job.Id
+        // Capture the first valid USD receipt on the original attempt. A late Document/Social
+        // receipt may arrive after cancellation; recording its cost must not change the terminal
+        // outcome. Configured caps keep #519's shared locks; Presentation evidence stays lease-bound.
+        var recorded = await db.GenerationProviderAttempts.Where(row => row.Id == attempt.Id && row.GenerationJobId == job.Id
                 && row.JobConcurrencyToken == job.ConcurrencyToken && row.GenerationJob.ProjectId == job.ProjectId
-                && row.GenerationJob.WorkspaceId == job.WorkspaceId && row.Status != GenerationProviderAttemptStatus.Rejected
+                && row.GenerationJob.WorkspaceId == job.WorkspaceId && row.GenerationJob.CreatedByUserId == job.CreatedByUserId
+                && row.GenerationJob.JobType == job.JobType
+                && (row.Status == GenerationProviderAttemptStatus.Started
+                    || (recordsCancelledProviderSpend && row.Status == GenerationProviderAttemptStatus.Cancelled))
                 && (!row.ActualProviderCostKnown || !row.ActualProviderCostUsd.HasValue || row.ActualProviderCostUsd < 0m || row.Currency != UsageCurrencies.Usd)
                 && (row.GenerationJob.JobType != GenerationJobTypes.PresentationGenerate
                     || (row.GenerationJob.Status == GenerationJobStatus.Running
@@ -173,6 +179,12 @@ public sealed class GenerationBudgetService(
                 .SetProperty(row => row.ActualProviderCostUsd, reportedUsd)
                 .SetProperty(row => row.ActualProviderCostKnown, true)
                 .SetProperty(row => row.Currency, UsageCurrencies.Usd), cancellationToken);
+        if (recorded == 1)
+        {
+            attempt.ActualProviderCostUsd = reportedUsd;
+            attempt.ActualProviderCostKnown = true;
+            attempt.Currency = UsageCurrencies.Usd;
+        }
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
     }
 
@@ -271,20 +283,23 @@ public sealed class GenerationBudgetService(
     private Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
     {
         // A shared ceiling reserves at least the estimate and includes any verified overrun.
-        // Cancelled Presentations use their lease-owned receipt exactly once.
-        var exposure = attempts.Where(item => !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+        // A cancelled generation contributes one settled USD receipt or known-estimate fallback;
+        // non-cancelled in-flight attempts retain their reservation and verified overrun.
+        var exposure = attempts.Where(item => !((item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
+                    || item.GenerationJob.JobType == GenerationJobTypes.DocumentGenerate
+                    || item.GenerationJob.JobType == GenerationJobTypes.SocialGenerate)
                 && item.GenerationJob.Status == GenerationJobStatus.Cancelled && item.Status == GenerationProviderAttemptStatus.Cancelled))
             .Select(item => new
             {
                 Reservation = item.EstimatedProviderCostKnown && item.EstimatedProviderCostUsd > 0m
                     ? item.EstimatedProviderCostUsd!.Value : 0m,
                 Receipt = item.Status != GenerationProviderAttemptStatus.Rejected
-                    && !(item.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate && item.Status == GenerationProviderAttemptStatus.Cancelled)
+                    && item.Status != GenerationProviderAttemptStatus.Cancelled
                     && item.ActualProviderCostKnown && item.Currency == UsageCurrencies.Usd && item.ActualProviderCostUsd >= 0m
                     ? item.ActualProviderCostUsd!.Value : 0m,
             })
             .Select(item => item.Receipt > item.Reservation ? item.Receipt : item.Reservation);
-        return SumAmountsAsync(exposure.Concat(CancelledPresentationSpend.ReportedUsd(attempts)), cancellationToken);
+        return SumAmountsAsync(exposure.Concat(CancelledGenerationSpend.ExposureUsd(attempts)), cancellationToken);
     }
 
     private Task<decimal> ProjectCostAsync(

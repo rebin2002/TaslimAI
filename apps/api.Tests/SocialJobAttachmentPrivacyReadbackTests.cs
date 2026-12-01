@@ -186,8 +186,56 @@ public sealed class SocialJobAttachmentPrivacyReadbackTests : IClassFixture<Soci
         Assert.Equal("Succeeded", (await WaitForTerminal(creator, creatorJob.Id)).Status);
 
         var memberAttachment = await Upload(member, creatorAuth.PersonalWorkspace.Id, $"{memberMarker}.txt", $"Member body {memberMarker}.", projectId: null);
-        var memberJob = await CreateSocialJob(member, creatorAuth, workspaceId: creatorAuth.PersonalWorkspace.Id, projectId: null, attachmentIds: [memberAttachment.Id], prompt: $"Summarise {memberMarker} for launch.");
+        var memberJob = await CreateSocialJob(member, memberAuth, workspaceId: creatorAuth.PersonalWorkspace.Id, projectId: null, attachmentIds: [memberAttachment.Id], prompt: $"Summarise {memberMarker} for launch.");
         Assert.Equal("Succeeded", (await WaitForTerminal(member, memberJob.Id)).Status);
+
+        // The deterministic provider emits the same draft for both principals. Their
+        // private exports must nevertheless retain distinct per-job identity rather
+        // than deduplicating onto the first owner's unreadable StoredFile row.
+        Guid creatorAssetId;
+        Guid memberAssetId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var assets = await db.Assets.AsNoTracking().Include(item => item.StoredFile)
+                .Where(item => item.SourceGenerationJobId == creatorJob.Id || item.SourceGenerationJobId == memberJob.Id)
+                .ToListAsync();
+            var creatorAsset = Assert.Single(assets, item => item.SourceGenerationJobId == creatorJob.Id);
+            var memberAsset = Assert.Single(assets, item => item.SourceGenerationJobId == memberJob.Id);
+            Assert.NotNull(creatorAsset.StoredFile);
+            Assert.NotNull(memberAsset.StoredFile);
+            creatorAssetId = creatorAsset.Id;
+            memberAssetId = memberAsset.Id;
+            Assert.Equal(creatorAuth.User.Id, creatorAsset.CreatedByUserId);
+            Assert.Equal(memberAuth.User.Id, memberAsset.CreatedByUserId);
+            Assert.Equal(creatorAuth.User.Id, creatorAsset.StoredFile!.UserId);
+            Assert.Equal(memberAuth.User.Id, memberAsset.StoredFile!.UserId);
+            Assert.Equal(creatorAuth.PersonalWorkspace.Id, creatorAsset.StoredFile.WorkspaceId);
+            Assert.Equal(creatorAuth.PersonalWorkspace.Id, memberAsset.StoredFile.WorkspaceId);
+            Assert.NotEqual(creatorAsset.StoredFile.Id, memberAsset.StoredFile.Id);
+            Assert.NotEqual(creatorAsset.StoredFile.ContentHashSha256, memberAsset.StoredFile.ContentHashSha256);
+        }
+
+        using var creatorOwnAsset = await creator.GetAsync($"/api/assets/{creatorAssetId}");
+        using var memberOwnAsset = await member.GetAsync($"/api/assets/{memberAssetId}");
+        Assert.Equal(HttpStatusCode.OK, creatorOwnAsset.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, memberOwnAsset.StatusCode);
+        using var creatorOwnDownload = await creator.GetAsync($"/api/assets/{creatorAssetId}/download");
+        using var memberOwnDownload = await member.GetAsync($"/api/assets/{memberAssetId}/download");
+        Assert.Equal(HttpStatusCode.OK, creatorOwnDownload.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, memberOwnDownload.StatusCode);
+        Assert.Equal("application/json", creatorOwnDownload.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("application/json", memberOwnDownload.Content.Headers.ContentType?.MediaType);
+        using var creatorDraft = JsonDocument.Parse(await creatorOwnDownload.Content.ReadAsStringAsync());
+        using var memberDraft = JsonDocument.Parse(await memberOwnDownload.Content.ReadAsStringAsync());
+        Assert.Equal(creatorJob.Id, creatorDraft.RootElement.GetProperty("generationJobId").GetGuid());
+        Assert.Equal(memberJob.Id, memberDraft.RootElement.GetProperty("generationJobId").GetGuid());
+        foreach (var property in new[] { "title", "platform", "socialType", "language", "posts" })
+            Assert.Equal(creatorDraft.RootElement.GetProperty(property).GetRawText(), memberDraft.RootElement.GetProperty(property).GetRawText());
+        using var creatorPeerDownload = await creator.GetAsync($"/api/assets/{memberAssetId}/download");
+        using var memberPeerDownload = await member.GetAsync($"/api/assets/{creatorAssetId}/download");
+        Assert.Equal(HttpStatusCode.NotFound, creatorPeerDownload.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, memberPeerDownload.StatusCode);
 
         // A single page must account for exactly the member's own record: the hidden creator
         // record may neither appear nor inflate TotalCount/TotalPages.
