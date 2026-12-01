@@ -17,97 +17,123 @@ public sealed class AcademicDraftChapterStageHandler : IAcademicStageHandler
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_REVIEW_REQUIRED",
                 "A saved outline, reviewed evidence and synthesis are required before drafting.", false));
 
+        var language = snapshot.Request.Language;
+        var text = AcademicReportLanguage.For(language);
         var copy = AcademicReportCopy.ForReviewedSources(snapshot);
+        var assessment = AcademicReportQuality.Assess(snapshot);
+        var proposal = assessment.Kind == AcademicReportKind.ResearchProposal;
         var headings = plan.ChapterOutline;
         var sections = headings.Select(_ => new List<AcademicChapterBlock>()).ToArray();
         var sources = snapshot.Sources.ToDictionary(s => s.SourceId, StringComparer.Ordinal);
         var passages = snapshot.Evidence.ToDictionary(e => e.EvidenceId, StringComparer.Ordinal);
-        int Section(int fallback, params string[] words)
+        int Section(string heading, int fallback, params string[] words)
         {
             for (var i = 0; i < headings.Count; i++)
-                if (words.Any(w => headings[i].Contains(w, StringComparison.OrdinalIgnoreCase))) return i;
+                if (string.Equals(headings[i], heading, StringComparison.OrdinalIgnoreCase)) return i;
+            for (var i = 0; i < headings.Count; i++)
+                if (words.Any(word => headings[i].Contains(word, StringComparison.OrdinalIgnoreCase))) return i;
             return fallback;
         }
 
-        void Add(int section, string text, IReadOnlyList<string>? ids = null, AcademicInlineQuote? quote = null)
+        void Add(int section, string paragraph, IReadOnlyList<string>? ids = null, AcademicInlineQuote? quote = null, bool generatedNarration = false)
         {
-            foreach (var chunk in Chunks(text))
+            foreach (var chunk in Chunks(paragraph))
             {
                 sections[section].Add(new AcademicChapterBlock
                 {
                     BlockId = $"chapter-{section + 1}-block-{sections[section].Count + 1}",
-                    Kind = AcademicBlockKind.Paragraph,
-                    Text = chunk,
-                    CitationSourceIds = ids ?? [],
-                    Quotes = quote is null ? [] : [quote],
+                    Kind = AcademicBlockKind.Paragraph, Text = chunk, CitationSourceIds = ids ?? [],
+                    Quotes = quote is null ? [] : [quote], GeneratedNarration = generatedNarration,
                 });
             }
         }
 
-        var intro = Section(0, "intro", "مقدمة", "پێشەکی", "引言");
-        var method = Section(intro, "method", "منهج", "میتۆد", "方法");
-        var literature = Section(intro, "literature", "adab", "أدبيات", "ئەدەبیات", "文献");
-        var findings = Section(Math.Min(literature + 1, headings.Count - 1), "finding", "result", "نتائج", "ئەنجام", "研究结果");
-        var discussion = Section(headings.Count - 1, "discussion", "limitation", "مناقشة", "گفتوگۆ", "讨论");
-        var conclusion = Section(headings.Count - 1, "conclu", "خاتمة", "کۆتایی", "结论");
-        Add(intro, string.Format(copy.Question, plan.ResearchQuestion));
-        foreach (var subQuestion in plan.SubQuestions) Add(intro, string.Format(copy.SubQuestion, subQuestion));
-        var scope = new[] { plan.GeographicScope, plan.PopulationOrContext, plan.TimePeriod }.Where(s => !string.IsNullOrWhiteSpace(s));
-        if (scope.Any()) Add(intro, string.Format(copy.Scope, string.Join(" · ", scope)));
-
-        var evidenceIds = snapshot.Evidence.Select(e => e.SourceId).Distinct(StringComparer.Ordinal).ToArray();
-        var metadata = snapshot.Sources.Count(s => s.AccessLevel == AcademicAccessLevel.MetadataOnly);
-        Add(method, string.Format(copy.Selection, snapshot.Sources.Count, snapshot.IncludedSourceIds.Count, evidenceIds.Length, metadata));
-        var retracted = snapshot.Sources.Count(s => s.IsRetracted);
-        if (retracted > 0) Add(method, string.Format(copy.Retractions, retracted));
-        if (snapshot.DiscoveryPartial) Add(method, copy.Partial);
-        var years = evidenceIds.Select(id => sources[id].PublicationYear).OfType<int>().ToArray();
-        if (years.Length > 0) Add(literature, string.Format(copy.Years, years.Min(), years.Max(), years.Length), evidenceIds.Where(id => sources[id].PublicationYear.HasValue).ToArray());
-
-        foreach (var theme in snapshot.Themes)
+        var intro = Section(proposal ? text.Aims : text.ReviewQuestion, 0, "intro", "aim", "مقدمة", "پێشەکی", "引言");
+        var literature = Section(text.Literature, Math.Min(1, headings.Count - 1), "literature", "review", "أدبيات", "ئەدەبیات", "文献");
+        var discussion = Section(text.Interpretation, headings.Count - 1, "discussion", "limitation", "مناقشة", "گفتوگۆ", "讨论");
+        var opening = proposal ? text.ProposalBasis : assessment.IsPreliminary ? text.BriefBasis : text.ReviewBasis;
+        Add(intro, string.Format(opening, plan.ResearchQuestion));
+        if (plan.ResearchRationale is { Length: > 0 } rationale)
         {
-            var citationIds = theme.SupportingEvidenceIds.Concat(theme.ContradictingEvidenceIds).Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray();
-            var section = theme.ThemeId.StartsWith("outcome-comparison-", StringComparison.Ordinal) ? conclusion :
-                citationIds.Length == 0 ? discussion : literature;
-            Add(section, theme.Statement, citationIds);
+            Add(intro, text.StudentRationale);
+            Add(intro, rationale);
         }
+        if (proposal) Add(intro, AcademicReportQuality.ProposalAim(plan, language));
+        var scope = new[] { plan.GeographicScope, plan.TimePeriod }.Where(s => !string.IsNullOrWhiteSpace(s)).ToArray();
+        if (scope.Length > 0) Add(intro, string.Format(copy.Scope, string.Join(" · ", scope).TrimEnd('.', '。')));
+        if (!proposal && plan.PopulationOrContext is { Length: > 0 } population) Add(intro, string.Format(text.Population, population));
+        if (plan.SubQuestions.Count > 0)
+        {
+            Add(intro, proposal ? text.ProposedQuestions : text.ReviewQuestions);
+            foreach (var question in plan.SubQuestions) Add(intro, question);
+        }
+
+        // Only reviewed, attributable analytical themes go into the narrative. A saved
+        // older synthesis may still contain search-term inventories, which are discovery metadata.
+        var complementary = assessment.HasCrossSourceComparison ? null : AcademicComplementaryEvidence.Discussion(snapshot);
+        foreach (var theme in snapshot.Themes.Where(theme =>
+            assessment.TopicalComparisonIds.Contains(theme.ThemeId) ||
+            theme.ThemeId.StartsWith("theoretical-scope-", StringComparison.Ordinal)))
+        {
+            var evidenceIds = theme.SupportingEvidenceIds.Concat(theme.ContradictingEvidenceIds).ToArray();
+            if (evidenceIds.Length == 0 || !evidenceIds.All(passages.ContainsKey)) continue;
+            if (complementary.HasValue && theme.ThemeId.StartsWith("theoretical-scope-", StringComparison.Ordinal) &&
+                evidenceIds.All(id => complementary.Value.SourceIds.Contains(passages[id].SourceId))) continue;
+            Add(literature, theme.Statement, evidenceIds.Select(id => passages[id].SourceId).Distinct(StringComparer.Ordinal).ToArray(), generatedNarration: true);
+        }
+        var includedSources = snapshot.IncludedSourceIds;
         foreach (var item in snapshot.Evidence)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            // A custom chapter that names a topic can hold its matching passages.
-            var home = headings.Select((h, i) => (h, i)).FirstOrDefault(entry =>
-                plan.Keywords.Any(k => AcademicExtractStageHandler.MatchingPhrase(entry.h, k) &&
-                                      AcademicExtractStageHandler.MatchingPhrase(item.Content, k)));
-            var target = home.h is not null ? home.i : item.AbstractSection switch
-            {
-                "Methods" => method,
-                "Limitations" => discussion,
-                _ => findings,
-            };
-            var source = sources[item.SourceId];
-            var text = source.ReviewedPdf is not null
-                ? $"{source.Title} ({item.Locator}): “{item.Content}”"
-                : string.Format(copy.AbstractExcerpt, source.Title, item.Content,
-                    AcademicReportCopy.PassageRole(snapshot.Request.Language, item.AbstractSection ?? "Abstract"));
-            Add(target, text, [item.SourceId],
+            if (!sources.TryGetValue(item.SourceId, out var source) || !includedSources.Contains(source.SourceId) || source.IsRetracted || source.NeedsEditorialReview ||
+                !item.Verbatim || !AcademicPdfEvidence.Supports(source, item.Content, item.Locator))
+                return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_EVIDENCE_UNANCHORED",
+                    "A report passage is missing its approved source or verified text.", false));
+            var quotation = source.ReviewedPdf is not null ? $"{source.Title} ({item.Locator}): “{item.Content}”" :
+                string.Format(copy.AbstractExcerpt, source.Title, item.Content,
+                    AcademicReportCopy.PassageRole(language, item.AbstractSection ?? "Abstract"));
+            Add(literature, quotation, [item.SourceId],
                 new AcademicInlineQuote { SourceId = item.SourceId, QuotedText = item.Content, Locator = item.Locator });
         }
 
-        Add(discussion, copy.Limits);
-        if (plan.MinimumSources is int minimum && evidenceIds.Length < minimum)
-            Add(discussion, string.Format(copy.SourceTarget, minimum, evidenceIds.Length));
-        if (plan.MinimumPeerReviewed is > 0)
-            Add(discussion, string.Format(copy.PeerTarget, plan.MinimumPeerReviewed));
-        Add(conclusion, string.Format(copy.Conclusion, evidenceIds.Length));
-        for (var i = 0; i < sections.Length; i++)
-            if (sections[i].Count == 0) Add(i, string.Format(copy.OutlineGap, headings[i]));
+        if (complementary is { } contextNote) Add(literature, contextNote.Paragraph, contextNote.SourceIds, generatedNarration: true);
 
-        var chapters = headings.Select((h, i) => new AcademicChapterDraft
+        var boundarySection = proposal ? literature : discussion;
+        Add(boundarySection, assessment.ReviewedSourceCount == 1 && assessment.ReviewedPdfSourceCount == 0 ? text.OneAbstract :
+            assessment.IsPreliminary ? text.ThinEvidence : text.ReviewedRange);
+        if (snapshot.DiscoveryPartial) Add(boundarySection, copy.Partial);
+        if (plan.MinimumSources is int minimum && assessment.ReviewedSourceCount < minimum)
+            Add(boundarySection, string.Format(copy.SourceTarget, minimum, assessment.ReviewedSourceCount));
+        if (plan.MinimumPeerReviewed is > 0) Add(boundarySection, string.Format(copy.PeerTarget, plan.MinimumPeerReviewed));
+        if (proposal)
         {
-            ChapterId = $"chapter-{i + 1}",
-            Heading = h,
-            Blocks = sections[i],
-        }).ToArray();
+            Add(literature, text.ProposalGap);
+            var design = AcademicProposalDesign.Sections(snapshot);
+            var method = Section(design[0].Heading, Math.Min(literature + 1, headings.Count - 1), "method", "design", "منهج", "میتۆد", "方法");
+            for (var i = 0; i < design.Count; i++)
+            {
+                var (heading, paragraphs) = design[i];
+                var target = Section(heading, i < 4 ? method : discussion);
+                // With a custom outline several design topics may share a chapter.
+                // Retain each topic's heading inside that chapter.
+                if (headings[target] != heading) Add(target, heading);
+                foreach (var paragraph in paragraphs) Add(target, paragraph);
+            }
+        }
+        else
+        {
+            if (snapshot.Request.SelectedMethods.Append(snapshot.Request.Method).Any(m =>
+                m is AcademicMethod.Qualitative or AcademicMethod.Quantitative or AcademicMethod.MixedMethods or AcademicMethod.CaseStudy))
+                Add(discussion, text.Fieldwork);
+            Add(discussion, plan.GeographicScope is { Length: > 0 } setting ? string.Format(text.NextEvidence, setting) : text.FurtherReading);
+        }
+
+        // An approved outline can also name future empirical chapters. Leave those
+        // out when no evidence has been assigned rather than exporting an empty Findings chapter.
+        var chapters = headings.Select((heading, i) => new AcademicChapterDraft
+        {
+            ChapterId = $"chapter-{i + 1}", Heading = heading, Blocks = sections[i],
+        }).Where(chapter => chapter.Blocks.Count > 0).ToArray();
         if (chapters.Sum(c => c.Heading.Length + c.Blocks.Sum(b => b.Text.Length)) > MaxDraftCharacters
             || AcademicReportPayload.Serialize(snapshot, chapters).Length > AcademicReportPayload.MaximumCharacters)
             return Task.FromResult(AcademicStageOutcome.Failure("ACADEMIC_REPORT_TOO_LARGE",
@@ -153,7 +179,7 @@ public sealed class AcademicVerifyStageHandler : IAcademicStageHandler
         {
             cancellationToken.ThrowIfCancellationRequested();
             var source = snapshot.FindSource(evidence.SourceId);
-            if (source is null || !included.Contains(source.SourceId) || source.IsRetracted ||
+            if (source is null || !included.Contains(source.SourceId) || source.IsRetracted || source.NeedsEditorialReview ||
                 !AcademicAccessRules.MayCarryContent(source.AccessLevel) ||
                 !evidence.Verbatim || !AcademicPdfEvidence.Supports(source, evidence.Content, evidence.Locator))
             {

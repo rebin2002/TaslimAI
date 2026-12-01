@@ -49,12 +49,16 @@ public sealed record AcademicProjectCreateInput
     public int MaxDiscoverySources { get; init; } = 120;
     public int MaxEvidencePerSource { get; init; } = 6;
     public IReadOnlyList<string> TargetChapterHeadings { get; init; } = [];
+    public AcademicDeliverable Deliverable { get; init; }
+    public string? PlannedMethods { get; init; }
+    public string? ResearchRationale { get; init; }
     public string? WorkingTitle { get; init; }
     public string? GeographicScope { get; init; }
     public string? PopulationOrContext { get; init; }
     public string? TimePeriod { get; init; }
     public IReadOnlyList<string> SubQuestions { get; init; } = [];
     public IReadOnlyList<string> Keywords { get; init; } = [];
+    public int? UniversityWordLimit { get; init; }
     public int? MinimumSources { get; init; }
     public int? MinimumPeerReviewed { get; init; }
     public IReadOnlyList<string> AllowedSourceTypes { get; init; } = [];
@@ -136,12 +140,16 @@ public sealed partial class AcademicProjectsService(
             MaxDiscoverySources = input.MaxDiscoverySources,
             MaxEvidencePerSource = input.MaxEvidencePerSource,
             TargetChapterHeadings = input.TargetChapterHeadings,
+            Deliverable = input.Deliverable,
+            PlannedMethods = NormalizeOptionalText(input.PlannedMethods),
+            ResearchRationale = NormalizeOptionalText(input.ResearchRationale),
             WorkingTitle = input.WorkingTitle,
             GeographicScope = input.GeographicScope,
             PopulationOrContext = input.PopulationOrContext,
             TimePeriod = input.TimePeriod,
             SubQuestions = input.SubQuestions,
             Keywords = input.Keywords,
+            UniversityWordLimit = input.UniversityWordLimit,
             MinimumSources = input.MinimumSources,
             MinimumPeerReviewed = input.MinimumPeerReviewed,
             AllowedSourceTypes = input.AllowedSourceTypes,
@@ -155,15 +163,27 @@ public sealed partial class AcademicProjectsService(
         return await CreateFromRequestAsync(request, createdByUserId, null, cancellationToken);
     }
 
+    private static string? NormalizeOptionalText(string? text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+
     internal Task<AcademicProjectServiceResult> StartRevisionAsync(AcademicWorkflowSnapshot original, Guid requestKey,
-        Guid userId, CancellationToken cancellationToken)
+        Guid userId, CancellationToken cancellationToken, AcademicDeliverable? deliverable = null,
+        string? plannedMethods = null, string? researchRationale = null)
     {
         if (!AcademicWorkflowReport.HasVerifiedReport(original) || !connectedStages.Contains(AcademicStage.Plan) ||
             (original.HasPrivateSourceHistory && AcademicWorkflowReport.OwnerUserId(original) != userId))
             return Task.FromResult(Conflict("ACADEMIC_REVISION_UNAVAILABLE", "A saved, verified report is required to start a revision."));
         var opaqueKey = AcademicWorkflowOrchestrator.DeriveProjectId(original.ProjectId, $"{userId:N}|{requestKey:N}");
         var key = $"revision-{opaqueKey:N}";
-        return CreateFromRequestAsync(original.Request with { RequestKey = key }, userId, original, cancellationToken);
+        var brief = original.Request;
+        var request = brief with
+        {
+            RequestKey = key,
+            Deliverable = deliverable ?? brief.Deliverable,
+            PlannedMethods = plannedMethods is null ? brief.PlannedMethods : NormalizeOptionalText(plannedMethods),
+            ResearchRationale = researchRationale is null ? brief.ResearchRationale : NormalizeOptionalText(researchRationale),
+            TargetChapterHeadings = deliverable is not null && deliverable != brief.Deliverable ? [] : brief.TargetChapterHeadings,
+        };
+        return CreateFromRequestAsync(request, userId, original, cancellationToken);
     }
 
     private async Task<AcademicProjectServiceResult> CreateFromRequestAsync(AcademicWorkflowRequest request,
@@ -216,6 +236,9 @@ public sealed partial class AcademicProjectsService(
             if (existing.HasPrivateSourceHistory &&
                 (createdByUserId is null || AcademicWorkflowReport.OwnerUserId(existing) != createdByUserId))
                 return AcademicProjectServiceResult.NotFound();
+            if (existing.Request.Deliverable != request.Deliverable || existing.Request.PlannedMethods != request.PlannedMethods
+                || existing.Request.ResearchRationale != request.ResearchRationale)
+                return Conflict("ACADEMIC_BRIEF_CONFLICT", "This request key was already used for a different research brief.");
             return new AcademicProjectServiceResult
             {
                 Status = AcademicProjectServiceStatus.Ok,
@@ -617,7 +640,8 @@ public sealed partial class AcademicProjectsService(
 
         try
         {
-            await projector.ProjectAsync(current, clock.GetUtcNow(), cancellationToken);
+            return await store.ProjectCurrentRevisionAsync(current,
+                () => projector.ProjectAsync(current, clock.GetUtcNow(), cancellationToken), cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -632,15 +656,6 @@ public sealed partial class AcademicProjectsService(
                 snapshot.ProjectId, snapshot.Revision);
             return false;
         }
-
-        // Claim the watermark only while the committed tree still matches exactly what was
-        // just written; a commit that landed during the writes makes this claim (and these
-        // rows) stale, and the newer revision's own caller owns the next projection.
-        var afterWrite = await store.LoadAsync(snapshot.ProjectId, cancellationToken);
-        if (afterWrite is null || afterWrite.Revision != current.Revision) return false;
-
-        await store.SetProjectedRevisionAsync(current.ProjectId, current.Revision, cancellationToken);
-        return true;
     }
 
     /// <summary>True when the snapshot has unprojected committed state the evidence lane should hold.</summary>

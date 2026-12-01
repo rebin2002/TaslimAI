@@ -13,10 +13,12 @@ import { defineConfig } from "vite";
 
 const webRoot = process.cwd();
 const harnessRoot = path.resolve(webRoot, "e2e/academic-identity-mount");
-const outDir = path.resolve(webRoot, "../../node_modules/.cache/taslim-academic-harness");
+const outDir = process.env.TASLIM_ACADEMIC_HARNESS_OUT ?? path.resolve(webRoot, "../../node_modules/.cache/taslim-academic-harness");
 
 export default defineConfig({
   root: harnessRoot,
+  // Vite stores its build lock here. Parallel workers must also own their cache.
+  cacheDir: `${outDir}.vite`,
   base: "./",
   logLevel: "warn",
   resolve: {

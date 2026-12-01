@@ -1,6 +1,7 @@
 using System.Text;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 
 namespace Taslim.PdfExtractionWorker;
 
@@ -51,7 +52,8 @@ internal static class PdfParser
             rawLength += heading.Length + Environment.NewLine.Length;
             if (!AppendLine(heading)) break;
 
-            var remaining = page.Text.AsSpan();
+            // Recover word gaps from glyph positions while retaining this physical page's content order.
+            var remaining = ContentOrderTextExtractor.GetText(page).AsSpan();
             rawLength += remaining.Length + Environment.NewLine.Length;
             while (true)
             {

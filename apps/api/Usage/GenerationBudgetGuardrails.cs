@@ -80,9 +80,11 @@ public static class GenerationBudgetGuardrail
 
 public interface IGenerationBudgetService
 {
-    bool TracksProviderReceipts(GenerationJob job);
+    // Preserve existing test and extension implementations that do not use the durable
+    // shared-cap receipt path; the production GenerationBudgetService overrides this.
+    bool TracksProviderReceipts(GenerationJob job) => false;
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
-    Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default);
+    Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
 }
 

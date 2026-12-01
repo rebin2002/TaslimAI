@@ -19,6 +19,7 @@ import {
   type ChapterStatus,
   type PlannedChapter,
 } from "./academicStudioState";
+import type { AcademicDeliverable } from "@/lib/api";
 import { AcademicNotice, AcademicStatusBadge } from "./AcademicPrimitives";
 import { asKey, type AcademicTranslate } from "./academicStrings";
 import styles from "./AcademicResearchStudio.module.css";
@@ -26,17 +27,18 @@ import styles from "./AcademicResearchStudio.module.css";
 export type AcademicChaptersPanelProps = {
   chapters: readonly PlannedChapter[];
   level: "masters" | "doctoral";
+  deliverable?: AcademicDeliverable;
   wordCountLimit: number | null;
   onChange: (next: PlannedChapter[]) => void;
   t: AcademicTranslate;
 };
 
-export function AcademicChaptersPanel({ chapters, level, wordCountLimit, onChange, t }: AcademicChaptersPanelProps) {
+export function AcademicChaptersPanel({ chapters, level, deliverable, wordCountLimit, onChange, t }: AcademicChaptersPanelProps) {
   const allocation = chapterAllocationStatus(chapters, wordCountLimit);
   const allocated = chapters.reduce((total, chapter) => total + (chapter.targetWords ?? 0), 0);
   const fillPercent = wordCountLimit && wordCountLimit > 0 ? Math.min(100, Math.round((allocated / wordCountLimit) * 100)) : 0;
   const formatNumber = (value: number) => value.toLocaleString("en-US");
-  const template = chapterTemplate(level);
+  const template = chapterTemplate(level, deliverable);
   const statuses = (status: ChapterStatus) => chapters.filter((chapter) => chapter.status === status).length;
 
   function patch(id: string, next: Partial<Omit<PlannedChapter, "id">>) {
@@ -72,7 +74,7 @@ export function AcademicChaptersPanel({ chapters, level, wordCountLimit, onChang
                   type="text"
                   maxLength={200}
                   value={chapter.title}
-                  onChange={(event) => patch(chapter.id, { title: event.target.value, fromTemplate: template.includes(event.target.value) })}
+                  onChange={(event) => patch(chapter.id, { title: event.target.value, fromTemplate: template[index] === event.target.value })}
                 />
                 <label className={styles.inlineSelect}>
                   <span className={styles.srLabel}>{t("chapters.statusFor", { n: String(index + 1) })}</span>
