@@ -40,14 +40,14 @@ public static class AcademicReportDocxRenderer
             settingsPart.Settings = new Settings(new UpdateFieldsOnOpen { Val = true });
             settingsPart.Settings.Save();
 
-            main.Document = BuildDocument(spec, report, studentDisclosure);
+            main.Document = BuildDocument(main, spec, report, studentDisclosure);
             main.Document.Save();
 
             var properties = package.PackageProperties;
             properties.Creator = "Taslim Academic Research Studio";
             properties.LastModifiedBy = "Taslim Academic Research Studio";
             properties.Title = report.Title;
-            properties.Subject = "Templated re-render of a saved research report";
+            properties.Subject = report.Assessment is null ? "Templated re-render of a saved research report" : report.Subtitle;
             properties.Keywords = $"{spec.TemplateId};{spec.ConfigurationId}";
             properties.Description = report.Labels.IntegrityNote;
             properties.Category = "academic-export";
@@ -55,18 +55,19 @@ public static class AcademicReportDocxRenderer
         return stream.ToArray();
     }
 
-    private static Document BuildDocument(AcademicDesignSpec spec, AcademicSavedReport report, string? studentDisclosure)
+    private static Document BuildDocument(MainDocumentPart main, AcademicDesignSpec spec, AcademicSavedReport report, string? studentDisclosure)
     {
         var body = new Body();
         var labels = report.Labels;
+        var citations = new AcademicReportCitations(report);
 
         // ── front matter ────────────────────────────────────────────────────────────────
         if (!string.Equals(spec.CoverStyle, "none", StringComparison.Ordinal))
         {
             body.Append(Paragraph(report.Title, null, spec, centered: true, sizePt: spec.HeadingSizePt(1), bold: spec.HeadingsBold));
-            if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                body.Append(Paragraph(report.Subtitle!, null, spec, centered: true));
-            body.Append(Paragraph($"Saved {report.GeneratedAtUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}", null, spec, centered: true));
+            if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                body.Append(Paragraph(report.CoverSubtitle!, null, spec, centered: true));
+            body.Append(Paragraph(report.SavedDate, null, spec, centered: true));
             body.Append(PageBreak());
         }
         else
@@ -75,17 +76,13 @@ public static class AcademicReportDocxRenderer
             // title page of their own) still has to identify itself: without this the export is a
             // stack of unlabelled prose, and the integrity check could not even locate the title.
             body.Append(Paragraph(report.Title, null, spec, centered: true, sizePt: spec.HeadingSizePt(1), bold: spec.HeadingsBold));
-            if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                body.Append(Paragraph(report.Subtitle!, null, spec, centered: true));
+            if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                body.Append(Paragraph(report.CoverSubtitle!, null, spec, centered: true));
         }
 
         if (spec.IncludesApprovalPage)
         {
-            foreach (var role in new[] { "Supervisor", "Examiner" })
-            {
-                body.Append(Paragraph($"{role} name: ______________________________", null, spec));
-                body.Append(Paragraph($"{role} signature: ________________________  Date: ____________", null, spec));
-            }
+            foreach (var line in report.ApprovalLines) body.Append(Paragraph(line, null, spec));
             body.Append(PageBreak());
         }
 
@@ -98,14 +95,12 @@ public static class AcademicReportDocxRenderer
         {
             var completed = !string.IsNullOrWhiteSpace(studentDisclosure);
             body.Append(Paragraph(completed ? studentDisclosure!.Trim() : labels.DisclosureMissing, null, spec));
-            if (!completed)
-                body.Append(Paragraph("This export leaves the disclosure visible and incomplete rather than removing it.", null, spec, italic: true));
         }
 
         if (spec.IncludeToc)
         {
             body.Append(Paragraph(labels.ContentsHeading, "Heading1", spec));
-            body.Append(TocField(spec));
+            body.Append(TocField(spec, report.ContentsFieldHint));
             body.Append(PageBreak());
         }
         // WordprocessingML allows exactly one SectionProperties as a direct child of the body: the final
@@ -125,7 +120,7 @@ public static class AcademicReportDocxRenderer
         {
             body.Append(Paragraph(labels.KeyFindingsHeading, "Heading1", spec));
             foreach (var block in report.KeyFindings)
-                foreach (var element in RenderBlock(block, spec))
+                foreach (var element in RenderBlock(block, spec, citations))
                     body.Append(element);
         }
         foreach (var section in report.Sections)
@@ -133,7 +128,7 @@ public static class AcademicReportDocxRenderer
             if (!string.IsNullOrWhiteSpace(section.Heading))
                 body.Append(Paragraph(section.Heading, "Heading1", spec));
             foreach (var block in section.Blocks)
-                foreach (var element in RenderBlock(block, spec))
+                foreach (var element in RenderBlock(block, spec, citations))
                     body.Append(element);
         }
         if (!string.IsNullOrWhiteSpace(report.Conclusion))
@@ -144,9 +139,21 @@ public static class AcademicReportDocxRenderer
 
         // ── bibliography from persisted sources ─────────────────────────────────────────
         body.Append(Paragraph(labels.ReferencesHeading, "Heading1", spec));
-        foreach (var source in report.Sources)
+        foreach (var source in citations.References)
         {
-            body.Append(Paragraph(BibliographyLine(source), "Bibliography", spec));
+            var entry = Paragraph("", "Bibliography", spec);
+            entry.RemoveAllChildren<Run>();
+            OpenXmlCompositeElement container = entry;
+            if (citations.PublicLink(source) is { } url)
+                container = entry.AppendChild(new Hyperlink { Id = main.AddHyperlinkRelationship(new Uri(url), true).Id });
+            foreach (var (value, italic) in citations.BibliographyRuns(source))
+            {
+                var run = new Run();
+                if (italic) run.Append(new RunProperties(new Italic(), new ItalicComplexScript()));
+                run.Append(new Text(value) { Space = SpaceProcessingModeValues.Preserve });
+                container.Append(run);
+            }
+            body.Append(entry);
             // Note-driven, not flag-driven: a row can hold a snippet (so "some content") and still have
             // to say plainly that the document itself was not read here.
             if (!string.IsNullOrWhiteSpace(source.AccessNote))
@@ -162,6 +169,12 @@ public static class AcademicReportDocxRenderer
 
     public static string BibliographyLine(AcademicReportSourceRow source)
     {
+        if (source.ScholarlyCitation is { } citation)
+        {
+            var locator = citation.Doi is not null ? $"https://doi.org/{citation.Doi}"
+                : citation.Isbn is not null ? $"ISBN {citation.Isbn}" : source.Url;
+            return $"[{source.CitationId}] {citation.ReferenceText} {locator}".TrimEnd();
+        }
         var parts = new List<string> { $"[{source.CitationId}] {source.Title}" };
         var tail = new List<string>();
         if (!string.IsNullOrWhiteSpace(source.Publisher)) tail.Add(source.Publisher!);
@@ -171,7 +184,7 @@ public static class AcademicReportDocxRenderer
         return string.Join(". ", parts);
     }
 
-    private static IEnumerable<OpenXmlElement> RenderBlock(AcademicReportBlockModel block, AcademicDesignSpec spec)
+    private static IEnumerable<OpenXmlElement> RenderBlock(AcademicReportBlockModel block, AcademicDesignSpec spec, AcademicReportCitations citations)
     {
         switch (block.Type.ToLowerInvariant())
         {
@@ -185,13 +198,13 @@ public static class AcademicReportDocxRenderer
                     foreach (var item in list)
                     {
                         var marker = block.Type.Equals("numbered_list", StringComparison.OrdinalIgnoreCase) ? $"{number++}.  " : "•  ";
-                        yield return Paragraph(marker + WithCitations(item, block.CitationIds), null, spec,
+                        yield return Paragraph(marker + citations.WithCitations(item, block.CitationIds, block.GeneratedNarration), null, spec,
                             indentLeftPt: spec.IsRtl ? 0 : 18, indentRightPt: spec.IsRtl ? 18 : 0);
                     }
                 }
                 else
                 {
-                    var prose = WithCitations(block.Text, block.CitationIds);
+                    var prose = citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
                     if (!string.IsNullOrWhiteSpace(prose)) yield return Paragraph(prose, null, spec);
                 }
                 break;
@@ -212,17 +225,17 @@ public static class AcademicReportDocxRenderer
                     // markers below still render, so nothing the student saved disappears.
                     var gridRows = Rectangularize(tableRows, out var gridWidth);
                     if (hasCaption)
-                        yield return Paragraph(WithCitations(block.Text, block.CitationIds), null, spec);
+                        yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration), null, spec);
                     if (gridWidth > 0)
                         yield return BuildTable(spec, gridRows);
                     if (!hasCaption && block.CitationIds.Count > 0)
-                        yield return Paragraph(CitationMarkers(block.CitationIds), null, spec, italic: true);
+                        yield return Paragraph(citations.Markers(block.CitationIds), null, spec, italic: true);
                 }
                 else
-                    yield return Paragraph(WithCitations(block.Text, block.CitationIds), null, spec);
+                    yield return Paragraph(citations.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration), null, spec);
                 break;
             default:
-                var text = WithCitations(block.Text, block.CitationIds);
+                var text = citations.ParagraphText(block);
                 if (!string.IsNullOrWhiteSpace(text))
                     yield return Paragraph(text, null, spec);
                 break;
@@ -290,7 +303,7 @@ public static class AcademicReportDocxRenderer
         return normalized;
     }
 
-    private static Paragraph TocField(AcademicDesignSpec spec)
+    private static Paragraph TocField(AcademicDesignSpec spec, string hint)
     {
         var properties = new ParagraphProperties();
         properties.Append(new ParagraphStyleId { Val = "TOCEntry" });
@@ -299,7 +312,7 @@ public static class AcademicReportDocxRenderer
         if (spec.IsRtl) properties.Append(new BiDi());
         var instruction = $"TOC \\o \"1-{Math.Max(1, spec.HeadingLevels)}\" \\h \\z \\u";
         var field = new SimpleField { Instruction = instruction };
-        field.Append(new Run(new Text("(Open in Word and accept the field update to populate the contents list.)") { Space = SpaceProcessingModeValues.Preserve }));
+        field.Append(new Run(new Text(hint) { Space = SpaceProcessingModeValues.Preserve }));
         return new Paragraph(properties, field);
     }
 

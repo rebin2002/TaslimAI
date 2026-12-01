@@ -16,9 +16,8 @@ namespace Taslim.Api.AcademicIntegration;
 /// <c>AddAcademicEvidence()</c> and <c>AddAcademicEvidencePersistence()</c>, registers
 /// the durable-state store over the shared context, builds the Phase C orchestrator per
 /// scope over the <em>registered</em> stage handlers, and wires the projection bridge.
-/// An explicit API opt-in registers the deterministic Plan stage. Discovery, screening, extraction,
-/// synthesis, drafting and verification remain unregistered and are reported as the exact
-/// missing stage; the Plan handler does not call an external service or create a charge.
+/// Plan and downstream scholarly workflow handlers have separate, default-off rollout switches.
+/// Catalog connections are configured independently of workflow orchestration.
 /// </summary>
 public static class AcademicIntegrationServiceCollectionExtensions
 {
@@ -29,12 +28,25 @@ public static class AcademicIntegrationServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(configuration);
 
         // The Phase B extensions resolve a bare DbContext against the shared context.
+        services.TryAddScoped<AcademicChapterSuggestionService>();
         services.TryAddScoped<DbContext>(provider => provider.GetRequiredService<TaslimDbContext>());
 
         services.AddAcademicEvidence();
         services.AddAcademicEvidencePersistence();
         if (string.Equals(configuration[AcademicWorkflowOptions.PlanEnabledKey], "true", StringComparison.OrdinalIgnoreCase))
+        {
             services.AddAcademicStageHandler<AcademicPlanStageHandler>();
+            if (string.Equals(configuration[AcademicWorkflowOptions.DiscoveryEnabledKey], "true", StringComparison.OrdinalIgnoreCase))
+            {
+                services.AddAcademicStageHandler<AcademicDiscoverStageHandler>();
+                services.AddAcademicStageHandler<AcademicScreenStageHandler>();
+                services.AddAcademicStageHandler<AcademicExtractStageHandler>();
+                services.AddAcademicStageHandler<AcademicSynthesizeStageHandler>();
+                services.AddAcademicStageHandler<AcademicDraftChapterStageHandler>();
+                services.AddAcademicStageHandler<AcademicVerifyStageHandler>();
+                services.AddScoped<AcademicWorkflowReport>();
+            }
+        }
 
         services.Configure<AcademicWorkflowEngineOptions>(configuration.GetSection(AcademicWorkflowOptions.SectionName));
 
@@ -73,5 +85,6 @@ public static class AcademicIntegrationServiceCollectionExtensions
 public static class AcademicWorkflowOptions
 {
     public const string SectionName = "AcademicWorkflow";
+    public const string DiscoveryEnabledKey = SectionName + ":DiscoveryEnabled";
     public const string PlanEnabledKey = SectionName + ":PlanEnabled";
 }

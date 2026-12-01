@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Taslim.Api.AcademicIntegration;
 using Taslim.Api.AcademicTemplates;
 using Taslim.Api.Domain;
 
@@ -31,14 +32,15 @@ public sealed record AcademicReportSourceRow(
     bool FullTextAccessed,
     /// <summary>Rendered beside every entry whose holdings fall short of the document itself, so a
     /// reader can never infer the work was read from the bibliography alone.</summary>
-    string AccessNote);
+    string AccessNote,
+    AcademicScholarlyCitation? ScholarlyCitation = null);
 
 public sealed record AcademicReportBlockModel(
     string Type,
     string? Text,
     IReadOnlyList<string>? Items,
     IReadOnlyList<IReadOnlyList<string>>? Rows,
-    IReadOnlyList<string> CitationIds);
+    IReadOnlyList<string> CitationIds, bool GeneratedNarration = false, bool InlineCitations = false);
 
 public sealed record AcademicReportSectionModel(string Heading, IReadOnlyList<AcademicReportBlockModel> Blocks);
 
@@ -70,6 +72,22 @@ public sealed class AcademicSavedReport
     public required Guid JobId { get; init; }
     public required string Title { get; init; }
     public string? Subtitle { get; init; }
+    // The saved assessment drives both export covers. Older reports without it retain their own subtitle.
+    internal string? CoverSubtitle
+    {
+        get
+        {
+            if (Assessment is not { Kind: "ResearchProposal", IsPreliminary: true }) return Subtitle;
+            var status = Language switch
+            {
+                "ar" => "الأدلة أولية.", "ku" or "ckb" => "بەڵگەکان سەرەتایین.",
+                "zh" => "现有证据仍属初步。", _ => "The evidence is preliminary.",
+            };
+            return string.IsNullOrWhiteSpace(Subtitle) ? status : $"{Subtitle} · {status}";
+        }
+    }
+    public string? Deliverable { get; init; }
+    public AcademicReportAssessmentDto? Assessment { get; init; }
     /// <summary>"en" | "ar" | "ku" after normalisation.</summary>
     public required string Language { get; init; }
     public required string ExecutiveSummary { get; init; }
@@ -92,17 +110,27 @@ public sealed class AcademicSavedReport
     public int SearchResultOnlySourceCount => Sources.Count(source => source.AccessTier == "search_result_only");
     public int ExtractedTextSourceCount => Sources.Count(source => source.AccessTier == "extracted_text");
 
+    public string SavedDate => (Language == "zh" ? "保存日期 " : "Saved ") + GeneratedAtUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    public IEnumerable<string> ApprovalLines => Language == "zh"
+        ? ["导师姓名：______________________________", "导师签名：________________________ 日期：____________", "评审人姓名：______________________________", "评审人签名：________________________ 日期：____________"]
+        : ["Supervisor name: ______________________________", "Supervisor signature: ________________________  Date: ____________",
+           "Examiner name: ______________________________", "Examiner signature: ________________________  Date: ____________"];
+    public string ContentsFieldHint => Language == "zh" ? "在 Word 中打开文件并更新目录。" : "(Open in Word and accept the field update to populate the contents list.)";
+
     private static readonly AcademicExportLabels DefaultLabels = LabelsFor("en");
 
     /// <summary>Stable labels for structural headings. Never content-bearing: no provider, model,
     /// routing or commercial wording is allowed to enter these strings (guarded in tests).</summary>
     public static AcademicExportLabels LabelsFor(string language) => language switch
     {
+        "zh" => new AcademicExportLabels("目录", "参考文献", "生成式人工智能使用声明", "学生尚未填写本声明。",
+            "参考文献旁的说明列出了本项目已查阅的材料。", "仅有目录记录，未查阅全文。", "仅有检索摘要，未查阅全文。",
+            "已保存摘录，未保存完整文献。", "摘要", "结论", "主要发现"),
         "ar" => new AcademicExportLabels(
             "جدول المحتويات",
             "المراجع",
             "بيان استخدام الذكاء الاصطناعي التوليدي",
-            "لم يُكمل الطالب هذا البيان. تقتضي السياسة الأكاديمية عادةً وصف مواضع استخدام أدوات الذكاء الاصطناعي وكيفية استخدامها قبل التقديم.",
+            "لم يُكمل الطالب بيان استخدام الذكاء الاصطناعي.",
             "ملاحظة النزاهة الأكاديمية: المراجع المعلَّمة بـ«سجل فهرسة فقط» حُددت من بيانات الفهرسة، والمعلَّمة بـ«نتيجة بحث فقط» لا تتجاوز سطراً من نتائج البحث، والمعلَّمة بـ«نص مستخرَج» تحتفظ بمقاطع دون المستند كاملًا؛ وفي جميع هذه الحالات لم يُطَّلع على النص الكامل داخل مساحة العمل هذه. تُعيد هذه الوثيقة عرض تقرير بحثي محفوظ، وهي لا تحتوي على أي مخرجات توليدية جديدة.",
             "سجل فهرسة فقط — لم يتم الوصول إلى النص الكامل عبر مساحة العمل هذه.",
             "ملخص نتيجة البحث فقط — لم يُطَّلع على النص الكامل للمقال داخل مساحة العمل هذه.",
@@ -114,7 +142,7 @@ public sealed class AcademicSavedReport
             "پێڕست",
             "سەرچاوەکان",
             "ڕاگەیاندنی بەکارهێنانی زیرەکی دەستکردی دروستکەر",
-            "قوتابی ئەم ڕاگەیاندنەی تەواو نەکردووە. سیاسەتی ئەکادیمی بە شێوەیەکی ئاسایی داوا دەکات پێش پێشکەشکردن باس لە شوێن و شێوازی بەکارهێنانی ئامرازەکانی زیرەکی دەستکرد بکرێت.",
+            "قوتابی ئەم ڕاگەیاندنەی تەواو نەکردووە.",
             "تێبینی ڕێزپارێزی ئەکادیمی: سەرچاوە پێناسکراوەکان بە «تۆماری کەتەلۆگ تەنها» لە زانیاری کەتەلۆگەوە دیاری کراون، ئەوانەی بە «دەرەنجامی گەڕان تەنها» تەنها دێڕێک لە ئەنجامەکانی گەڕانن، و ئەوانەی بە «دەقی وەرگیراو» بەشێک لەم شوێنە کارکردنەدا هەڵگیراوە نەک بەڵگەکە بەتەواوی؛ لە هیچ یەکێک لەم کاتانەدا دەقی تەواو لەم شوێنە کارکردنەدا نەخوێندراوەتەوە. ئەم بەڵگەیە دووبارە ڕووکارکردنەوەی توێژینەوەی پاشەکەوتکراوە و هیچ ناوەڕۆکی نوێی لێ دروست نەکراوە.",
             "تۆماری کەتەلۆگ تەنها — دەقی تەواوی لەم شوێنە کارکردنەدا بەردەست نەبوو.",
             "پوختەی دەرەنجامی گەڕان تەنها — دەقی تەواوی وتارەکە لەم شوێنە کارکردنەدا نەخوێندراوەتەوە.",
@@ -126,7 +154,7 @@ public sealed class AcademicSavedReport
             "Contents",
             "References",
             "Statement of Generative-AI Use",
-            "The student has not completed this disclosure. Academic policy normally requires describing where and how generative AI tools were used before submission.",
+            "The student has not completed this disclosure.",
             "Research integrity note: entries marked \"catalogue record only\" were identified from catalogue metadata, entries marked \"search-result summary only\" are backed by no more than a line the search surface printed, and entries marked \"extracted text\" hold saved passages rather than the document itself; in none of those cases was the full text read in this workspace. This document re-renders a saved research report and contains no newly generated content.",
             "Catalogue record only — the full text was not accessed in this workspace.",
             "Search-result summary only — the full text of the article itself was not accessed in this workspace.",
@@ -172,14 +200,13 @@ public static class AcademicSavedReportReader
             || !TryProperty(root, "sections", out var sectionsElement) || sectionsElement.ValueKind != JsonValueKind.Array)
             throw new AcademicSavedReportException("ACADEMIC_REPORT_UNAVAILABLE", "The saved report payload is not in the expected shape.");
 
-        var language = AcademicRtlPolicy.NormalizeLanguage(
-            TryProperty(root, "language", out var languageElement) && languageElement.ValueKind == JsonValueKind.String
-                ? languageElement.GetString()
-                : null);
+        var storedLanguage = ReadOptionalString(root, "language")?.Trim();
+        var language = string.Equals(storedLanguage?.Split('-')[0], "zh", StringComparison.OrdinalIgnoreCase)
+            ? "zh" : AcademicRtlPolicy.NormalizeLanguage(storedLanguage);
 
         var keyFindings = ReadBlocks(TryProperty(root, "keyFindings", out var findingsElement) ? findingsElement : default);
         var sections = ReadSections(sectionsElement);
-        var orderedSources = ReadSources(sources, language);
+        var orderedSources = ReadSources(job, sources, language);
 
         var cited = new List<string>();
         foreach (var block in keyFindings.Concat(sections.SelectMany(section => section.Blocks)))
@@ -187,11 +214,35 @@ public static class AcademicSavedReportReader
                 if (!cited.Contains(citation, StringComparer.OrdinalIgnoreCase))
                     cited.Add(citation);
 
+        var labels = AcademicSavedReport.LabelsFor(language);
+        AcademicReportAssessmentDto? assessment = null;
+        if (job.RequestId == $"academic-project:{job.Id:N}" && TryProperty(root, "assessment", out var assessmentElement))
+        {
+            if (assessmentElement.ValueKind != JsonValueKind.Object)
+                throw new AcademicSavedReportException("ACADEMIC_REPORT_UNAVAILABLE", "The saved report assessment could not be read.");
+            try { assessment = assessmentElement.Deserialize<AcademicReportAssessmentDto>(new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
+            catch (JsonException) { throw new AcademicSavedReportException("ACADEMIC_REPORT_UNAVAILABLE", "The saved report assessment could not be read."); }
+            var pdfCount = orderedSources.Count(row => row.ScholarlyCitation?.ReviewedPdfPage is > 0);
+            var abstracts = orderedSources.Count - pdfCount;
+            var holdings = new List<string>();
+            if (abstracts > 0) holdings.Add(abstracts == 1 ? "1 abstract" : $"{abstracts} abstracts");
+            if (pdfCount > 0) holdings.Add(pdfCount == 1 ? "1 reviewed PDF passage" : $"{pdfCount} reviewed PDF passages");
+            labels = labels with { IntegrityNote = language switch
+            {
+                "zh" => $"本文引用的材料包括 {abstracts} 篇摘要和 {pdfCount} 段已核对的 PDF 摘录。",
+                "ar" => "توضح الملاحظة بجانب كل مرجع المواد التي تمت مراجعتها.",
+                "ku" => "تێبینیی تەنیشت هەر سەرچاوەیەک ئەو ماددەیە دیاری دەکات کە پێداچوونەوەی بۆ کراوە.",
+                _ => holdings.Count == 0 ? "No reviewed sources are recorded." : "Evidence cited in this document comes from " + string.Join(" and ", holdings) + ".",
+            } };
+        }
+
         var report = new AcademicSavedReport
         {
             JobId = job.Id,
             Title = titleElement.GetString() ?? "Untitled research report",
             Subtitle = ReadOptionalString(root, "subtitle"),
+            Deliverable = assessment is null ? null : ReadOptionalString(root, "deliverable"),
+            Assessment = assessment,
             Language = language,
             ExecutiveSummary = ReadOptionalString(root, "executiveSummary") ?? string.Empty,
             KeyFindings = keyFindings,
@@ -200,7 +251,7 @@ public static class AcademicSavedReportReader
             Sources = orderedSources,
             GeneratedAtUtc = job.CompletedAt ?? job.CreatedAt,
             CitedCitationIds = cited,
-            Labels = AcademicSavedReport.LabelsFor(language),
+            Labels = labels,
             SourceContentHash = ComputeHash(job, orderedSources),
         };
         return report;
@@ -282,7 +333,8 @@ public static class AcademicSavedReportReader
                     .ToArray()
                 : null;
             var citations = ReadStrings(block, "citationIds") ?? Array.Empty<string>();
-            blocks.Add(new AcademicReportBlockModel(type, ReadOptionalString(block, "text"), items, rows, citations));
+            blocks.Add(new AcademicReportBlockModel(type, ReadOptionalString(block, "text"), items, rows, citations,
+                TryProperty(block, "generatedNarration", out var flag) && flag.ValueKind == JsonValueKind.True));
         }
         return blocks;
     }
@@ -297,7 +349,7 @@ public static class AcademicSavedReportReader
             ? array.EnumerateArray().Where(entry => entry.ValueKind == JsonValueKind.String).Select(entry => entry.GetString()!).ToArray()
             : null;
 
-    private static IReadOnlyList<AcademicReportSourceRow> ReadSources(IReadOnlyList<ResearchSource> sources, string language)
+    internal static IReadOnlyList<AcademicReportSourceRow> ReadSources(GenerationJob job, IReadOnlyList<ResearchSource> sources, string language)
     {
         var ordered = sources
             .OrderBy(source => source.Rank)
@@ -306,14 +358,17 @@ public static class AcademicSavedReportReader
         var labels = AcademicSavedReport.LabelsFor(language);
         return ordered.Select(source =>
         {
+            var citation = AcademicScholarlyCitation.Read(job, source);
+            var extracted = !string.IsNullOrWhiteSpace(source.ExtractedText);
+            // The recorded page and retained passage survive a cleanup of the original upload.
+            var reviewedPdf = citation?.ReviewedPdfPage is > 0 && extracted;
             var uploaded = string.Equals(source.SourceType, "uploaded", StringComparison.OrdinalIgnoreCase)
-                || source.StoredFileId is not null;
+                || source.StoredFileId is not null || reviewedPdf;
             // Three different claims, kept apart on purpose. A search-result snippet, or an excerpt the
             // pipeline saved beside it, says that SOMETHING was retrieved about the work; it does not
             // say anybody in this workspace opened the work. Marking either as "content accessed" made
             // the bibliography imply a reading that the persisted state never proved — and the panel's
             // own count said "full text reviewed here" about exactly those rows.
-            var extracted = !string.IsNullOrWhiteSpace(source.ExtractedText);
             var excerptOnly = !extracted
                 && (!string.IsNullOrWhiteSpace(source.Snippet) || source.Evidence.Count > 0);
             var (tier, note) = uploaded
@@ -323,9 +378,12 @@ public static class AcademicSavedReportReader
                     : excerptOnly
                         ? ("search_result_only", labels.SearchResultOnlyNote)
                         : ("metadata_only", labels.MetadataOnlyNote);
+            var accessNote = citation?.ReviewedPdfPage is int page ? AcademicScholarlyCitation.PdfNote(language, page)
+                : citation is null ? note : $"{AcademicScholarlyCitation.AbstractNote(language)} {citation.SourceAccessNote}".TrimEnd();
+            if (citation?.NeedsAuthorReview == true) accessNote += " " + AcademicScholarlyCitation.AuthorReviewNote(language);
             return new AcademicReportSourceRow(
                 source.CitationId,
-                source.Title,
+                citation?.Title ?? source.Title,
                 source.Publisher,
                 source.Url ?? source.CanonicalUrl,
                 source.PublishedAt?.ToString("yyyy", CultureInfo.InvariantCulture),
@@ -339,7 +397,8 @@ public static class AcademicSavedReportReader
                 uploaded || extracted,
                 tier,
                 uploaded,
-                note);
+                accessNote,
+                citation);
         }).ToArray();
     }
 
@@ -355,6 +414,8 @@ public static class AcademicSavedReportReader
         canonical.Append(job.ResultJson).Append('\u001f');
         foreach (var source in sources)
         {
+            if (source.ScholarlyCitation is { } citation)
+                canonical.Append(JsonSerializer.Serialize(citation)).Append('\u001f');
             canonical
                 .Append(source.CitationId).Append('|')
                 .Append(source.Title).Append('|')

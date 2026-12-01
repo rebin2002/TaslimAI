@@ -1,23 +1,10 @@
-/**
- * Issue #1267 (template ↔ saved-report export slice) — API client.
- *
- * A deliberately separate module: `api.ts` keeps its request/CSRF helpers private,
- * editing it would collide with other open lanes, and the export surface must stay
- * small enough to audit. It talks to exactly three endpoints:
- *
- *   GET  /api/generation/jobs?...jobType=research.generate&status=Succeeded
- *   GET  /api/academic-export/jobs/{jobId}/report
- *   POST /api/academic-export/jobs/{jobId}/export
- *
- * Nothing here can start content generation: the endpoints read an already-saved
- * report and render it under a versioned template configuration. This module never
- * reads, requests or displays provider, model, routing or billing data.
- */
 import { API_URL } from "./apiBase";
-import type { GenerationJob, GenerationJobList } from "./api";
+import type { AcademicDeliverable, AcademicReportAssessment, AcademicWritingMode, GenerationJob, GenerationJobList } from "./api";
 
 /** One source row of the saved report, exactly as the summary endpoint returns it. */
 export type AcademicExportSource = {
+  inTextCitation?: string | null;
+  referenceText?: string | null;
   citationId: string;
   title: string;
   url: string | null;
@@ -35,7 +22,21 @@ export type AcademicExportSource = {
 };
 
 /** Honest, content-free summary of what an export would contain. */
+export const academicExportMemoryKey = (jobId: string) => `taslim.academic-export.memory.${jobId}`;
+
+export function clearAcademicExportMemory(jobId: string) {
+  try {
+    window.localStorage.removeItem(academicExportMemoryKey(jobId));
+  } catch {
+    // A blocked store has no usable previous export snapshot.
+  }
+}
+
 export type AcademicReportSummary = {
+  deliverable?: AcademicDeliverable | null;
+  assessment?: AcademicReportAssessment | null;
+  academicProjectId?: string | null;
+  writingMode?: AcademicWritingMode | null;
   jobId: string;
   title: string;
   subtitle: string | null;
@@ -58,6 +59,7 @@ export type AcademicExportRequestPayload = {
   configurationId: string;
   format: AcademicExportFormat;
   previousSnapshotJson?: string | null;
+  expectedSourceContentHash?: string;
   studentOverrides?: Record<string, string> | null;
   aiDisclosureText?: string | null;
 };
@@ -108,6 +110,7 @@ async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     method: "GET",
     credentials: "include",
+    cache: "no-store",
     headers: { accept: "application/json" },
   });
   if (!response.ok) await parseError(response);
@@ -136,13 +139,21 @@ export async function listSavedResearchReports(
     status: "Succeeded",
   });
   const list = await getJson<GenerationJobList>(`/api/generation/jobs?${params.toString()}`);
-  return list.items
-    .filter((job: GenerationJob) => job.jobType === "research.generate" && job.status === "Succeeded" && job.resultJson)
-    .map((job) => ({
-      jobId: job.id,
-      title: job.title?.trim() || "Untitled research report",
-      savedAt: job.completedAt,
-    }));
+  return list.items.flatMap(job => {
+    const report = savedReportOption(job, workspaceId);
+    return report ? [report] : [];
+  });
+}
+
+function savedReportOption(job: GenerationJob, workspaceId: string): SavedReportOption | null {
+  if (job.workspaceId !== workspaceId || job.jobType !== "research.generate" || job.status !== "Succeeded" || !job.resultJson) return null;
+  return { jobId: job.id, title: job.title?.trim() || "Untitled research report", savedAt: job.completedAt };
+}
+
+/** Resolve a bookmarked report even after newer reports have pushed it off the first page. */
+export async function getSavedResearchReport(workspaceId: string, jobId: string): Promise<SavedReportOption | null> {
+  const job = await getJson<GenerationJob>(`/api/generation/jobs/${encodeURIComponent(jobId)}`);
+  return job.id === jobId ? savedReportOption(job, workspaceId) : null;
 }
 
 /** What an export of this saved report would contain, with honest access labels. */
@@ -159,8 +170,15 @@ export async function exportAcademicReport(
   jobId: string,
   payload: AcademicExportRequestPayload,
 ): Promise<AcademicExportResult> {
+  return downloadAcademicExport(`/api/academic-export/jobs/${encodeURIComponent(jobId)}/export`, payload);
+}
+
+export async function downloadAcademicExport<T extends { format: AcademicExportFormat }>(
+  path: string,
+  payload: T,
+): Promise<AcademicExportResult> {
   const send = async (token: string) =>
-    fetch(`${API_URL}/api/academic-export/jobs/${encodeURIComponent(jobId)}/export`, {
+    fetch(`${API_URL}${path}`, {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json", "X-CSRF-TOKEN": token },
@@ -205,4 +223,16 @@ async function errorFromText(response: Response, text: string): Promise<Academic
       response.status,
     );
   }
+}
+
+export function downloadFile(blob: Blob, fileName: string): void {
+  if (typeof document === "undefined") return;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }

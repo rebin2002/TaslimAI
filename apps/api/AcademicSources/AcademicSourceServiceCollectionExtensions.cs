@@ -28,6 +28,7 @@ public static class AcademicSourceServiceCollectionExtensions
         var section = configuration.GetSection(AcademicSourceDiscoveryOptions.SectionName);
         services.Configure<AcademicSourceDiscoveryOptions>(section);
         services.AddSingleton<IValidateOptions<AcademicSourceDiscoveryOptions>, AcademicSourceDiscoveryOptionsValidator>();
+        services.AddSingleton<AcademicRetractionRegistry>();
         services.AddSingleton<IAcademicHostResolver, SystemAcademicHostResolver>();
 
         RegisterProviderClient<OpenAlexWorksAdapter>(services);
@@ -36,11 +37,13 @@ public static class AcademicSourceServiceCollectionExtensions
         RegisterProviderClient<GoogleBooksAdapter>(services);
 
         services.AddSingleton<IAcademicWorkSearchProvider>(sp => sp.GetRequiredService<OpenAlexWorksAdapter>());
+        services.AddSingleton<IAcademicWorkSearchProvider>(sp => sp.GetRequiredService<CrossrefDoiAdapter>());
         services.AddSingleton<IAcademicWorkSearchProvider>(sp => sp.GetRequiredService<GoogleBooksAdapter>());
         services.AddSingleton<IAcademicBookCatalogProvider>(sp => sp.GetRequiredService<OpenLibraryBooksAdapter>());
         services.AddSingleton<IAcademicBookCatalogProvider>(sp => sp.GetRequiredService<GoogleBooksAdapter>());
         services.AddSingleton<IAcademicDoiValidator>(sp => sp.GetRequiredService<CrossrefDoiAdapter>());
         services.AddSingleton<IAcademicSourceDiscoveryService, AcademicSourceDiscoveryService>();
+        services.AddScoped<Taslim.Api.AcademicIntegration.AcademicProjectCatalog>();
         return services;
     }
 

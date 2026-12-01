@@ -40,6 +40,7 @@ public static class GenerationJobErrorMessages
             GenerationJobErrorCodes.PresentationCancelled => "The presentation generation was cancelled.",
             GenerationJobErrorCodes.ResearchSearchUnavailable => "Web research is temporarily unavailable. Please try again later.",
             GenerationJobErrorCodes.ResearchSearchFailed => "Web research could not be completed. Please try again.",
+            GenerationJobErrorCodes.ResearchStudioUnavailable => "Research Studio is not available right now.",
             GenerationJobErrorCodes.ResearchProviderUnavailable => "Research generation is temporarily unavailable. Please try again later.",
             GenerationJobErrorCodes.ResearchContextTooLarge => "The selected research context is too large. Choose fewer or shorter sources.",
             GenerationJobErrorCodes.ResearchOutputInvalid => "The research report was invalid. Please try again.",
@@ -50,6 +51,7 @@ public static class GenerationJobErrorMessages
             GenerationJobErrorCodes.ResearchRenderFailed => "The research report could not be rendered. Please try again.",
             GenerationJobErrorCodes.ResearchCancelled => "The research generation was cancelled.",
             GenerationJobErrorCodes.SocialProviderUnavailable or GenerationJobErrorCodes.SocialProviderConfiguration or GenerationJobErrorCodes.SocialProviderUnsupportedRequest or GenerationJobErrorCodes.SocialProviderRateLimited or GenerationJobErrorCodes.SocialProviderTransientFailure => "Social content generation is temporarily unavailable. Please try again later.",
+            GenerationJobErrorCodes.SocialStudioUnavailable => "Social content generation is not available right now.",
             GenerationJobErrorCodes.SocialContextTooLarge => "The selected social context is too large. Choose fewer or shorter sources.",
             GenerationJobErrorCodes.SocialOutputInvalid => "The generated social content was invalid. Please try again.",
             GenerationJobErrorCodes.SocialStorageFailed => "The social content was generated but could not be saved. Please try again.",
@@ -66,6 +68,7 @@ public static class GenerationJobErrorMessages
             GenerationJobErrorCodes.MovieSoundOutputStorageFailed => "The sound was generated but could not be saved. Your sound cue was saved.",
             GenerationJobErrorCodes.MovieSoundCancelled => "The movie sound generation was cancelled.",
             GenerationJobErrorCodes.MovieSoundGenerationFailed => "The movie sound could not be generated. Your sound cue was saved.",
+            GenerationJobErrorCodes.MusicStudioUnavailable => "Music generation is not available right now.",
             GenerationJobErrorCodes.MusicProviderUnavailable or GenerationJobErrorCodes.MusicProviderTimeout => "Music generation is temporarily unavailable. Please try again later.",
             GenerationJobErrorCodes.MusicProviderRateLimited => "Music generation is temporarily busy. Please try again later.",
             GenerationJobErrorCodes.MusicPromptRejected => "This music request could not be completed. Try a different description.",
@@ -98,6 +101,7 @@ public static class GenerationJobErrorMessages
             // Here the finished track IS established - polling saw it complete - and only the delivery
             // was lost to the cancellation, so the copy may say so without claiming a second generation.
             GenerationJobErrorCodes.MusicCancelledUndeliveredOutput => "Your music was generated, but the cancellation stopped it before the finished track could be delivered. It was not generated a second time. Please contact support to recover it.",
+            GenerationJobErrorCodes.VoiceStudioUnavailable => "Voice generation is not available right now.",
             GenerationJobErrorCodes.VoiceProviderUnavailable or GenerationJobErrorCodes.VoiceProviderAuthentication => "Voice generation is temporarily unavailable. Please try again later.",
             GenerationJobErrorCodes.VoiceProviderRateLimited => "Voice generation is busy right now. Please try again later.",
             GenerationJobErrorCodes.VoiceProviderTimeout => "Voice generation took too long to complete. Please try again.",

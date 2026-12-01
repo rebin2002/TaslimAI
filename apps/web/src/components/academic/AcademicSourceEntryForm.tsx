@@ -100,6 +100,7 @@ export function AcademicSourceEntryForm({ citationStyle, t, labels, onAdd, statu
         {t("sources.entryTitle")}
       </h3>
       <p className={styles.sectionIntro}>{t("sources.entryIntro")}</p>
+      <p className={styles.fieldHint}>{t("intake.libraryHint")}</p>
 
       <div className={styles.grid}>
         <AcademicField controlId={`${base}-title`} label={t("sources.fieldTitle")} required issues={errorIssues("title")} t={t}>

@@ -17,7 +17,7 @@ namespace Taslim.Api.AcademicIntegration.Persistence;
 /// whose <c>WorkspaceId</c> does not match the snapshot it was handed, so a forged
 /// snapshot cannot move another tenant's project even if the caller mis-scoped.
 /// </summary>
-public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkflowStateStore
+public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowReport? reports = null) : IAcademicWorkflowStateStore
 {
     private readonly DbContext _db = db ?? throw new ArgumentNullException(nameof(db));
 
@@ -46,7 +46,14 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
         return json is null ? null : AcademicWorkflowSerialization.Deserialize(json);
     }
 
-    public async Task<bool> TryCreateAsync(AcademicWorkflowSnapshot snapshot, CancellationToken cancellationToken)
+    public Task<bool> TryCreateAsync(AcademicWorkflowSnapshot snapshot, CancellationToken cancellationToken) =>
+        TryCreateCoreAsync(snapshot, null, null, cancellationToken);
+
+    internal Task<bool> TryCreateRevisionAsync(AcademicWorkflowSnapshot snapshot, Guid originalId, long originalRevision,
+        CancellationToken cancellationToken) => TryCreateCoreAsync(snapshot, originalId, originalRevision, cancellationToken);
+
+    private async Task<bool> TryCreateCoreAsync(AcademicWorkflowSnapshot snapshot, Guid? originalId, long? originalRevision,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var now = DateTime.UtcNow;
@@ -75,13 +82,23 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
             CommittedAtUtc = row.CreatedAtUtc,
         };
 
-        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
+        await using var transaction = originalId is null ? await _db.Database.BeginTransactionAsync(cancellationToken) :
+            await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+        if (originalId is Guid sourceId && !await _db.Set<AcademicWorkflowProjectEntity>().AnyAsync(e =>
+            e.ProjectId == sourceId && e.WorkspaceId == snapshot.WorkspaceId && e.Revision == originalRevision &&
+            e.State == nameof(AcademicProjectState.Completed) && _db.Set<Domain.WorkspaceMember>().Any(m =>
+                m.UserId == snapshot.CreatedByUserId && m.WorkspaceId == e.WorkspaceId && !m.Workspace.IsArchived), cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
 
         // Fast path before touching the change tracker: a replayed intake (same project id
         // or the same (workspace, request-key) pair) loses immediately, so a retry of a
         // committed create neither re-adds a tracked instance nor writes a second row.
         // Concurrent first-writers still race into the uniqueness constraint below.
-        if (await _db.Set<AcademicWorkflowProjectEntity>()
+        // Deleted plans still own their original idempotency keys.
+        if (await _db.Set<AcademicWorkflowProjectEntity>().IgnoreQueryFilters()
                 .AnyAsync(e => e.ProjectId == snapshot.ProjectId
                     || (e.WorkspaceId == snapshot.WorkspaceId && e.RequestKey == snapshot.RequestKey),
                     cancellationToken))
@@ -120,6 +137,21 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
         CancellationToken cancellationToken) =>
         TryCommitCoreAsync(snapshot, expectedRevision, checkpointKey, expectedAttemptId: null, enforceAttemptFence: false, cancellationToken);
 
+    internal Task<AcademicCommitOutcome> TryCommitSourceReviewAsync(
+        AcademicWorkflowSnapshot snapshot, long expectedRevision, Guid ownerId, CancellationToken cancellationToken, string? removedSourceId)
+    {
+        var key = $"source-review:{snapshot.ProjectId:N}:{snapshot.Revision}";
+        if (removedSourceId is not null)
+            key += $"|remove:{DeriveCheckpointId(removedSourceId):N}|{ownerId:N}";
+        return TryCommitCoreAsync(snapshot, expectedRevision, key,
+            expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
+    }
+
+    internal Task<AcademicCommitOutcome> TryCommitManuscriptAsync(AcademicWorkflowSnapshot snapshot,
+        long expectedRevision, Guid ownerId, CancellationToken cancellationToken) =>
+        TryCommitCoreAsync(snapshot, expectedRevision, $"manuscript:{snapshot.ProjectId:N}:{snapshot.Revision}",
+            expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
+
     public Task<AcademicCommitOutcome> TryCommitAttemptAsync(
         AcademicWorkflowSnapshot snapshot,
         long expectedRevision,
@@ -142,7 +174,8 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
         string checkpointKey,
         Guid? expectedAttemptId,
         bool enforceAttemptFence,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? requireCurrentMember = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         if (snapshot.Revision != expectedRevision + 1)
@@ -186,10 +219,21 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
             }
 
             var now = DateTime.UtcNow;
-            var json = AcademicWorkflowSerialization.Serialize(snapshot);
-            var affected = await _db.Set<AcademicWorkflowProjectEntity>()
-                .Where(e => e.ProjectId == snapshot.ProjectId && e.Revision == expectedRevision)
-                .ExecuteUpdateAsync(setters => setters
+            var report = reports is not null && snapshot.State == AcademicProjectState.Completed && snapshot.ReportJobId is null
+                ? reports.Materialize(snapshot) : null;
+            var committed = snapshot;
+            if (report is not null)
+            {
+                committed = snapshot.Clone();
+                committed.ReportJobId = report.Id;
+            }
+            var json = AcademicWorkflowSerialization.Serialize(committed);
+            var projectRows = _db.Set<AcademicWorkflowProjectEntity>()
+                .Where(e => e.ProjectId == snapshot.ProjectId && e.WorkspaceId == snapshot.WorkspaceId && e.Revision == expectedRevision);
+            if (requireCurrentMember is Guid userId)
+                projectRows = projectRows.Where(e => _db.Set<Domain.WorkspaceMember>().Any(m =>
+                    m.UserId == userId && m.WorkspaceId == e.WorkspaceId && !m.Workspace.IsArchived));
+            var affected = await projectRows.ExecuteUpdateAsync(setters => setters
                     .SetProperty(e => e.SnapshotJson, json)
                     .SetProperty(e => e.Revision, snapshot.Revision)
                     .SetProperty(e => e.State, snapshot.State.ToString())
@@ -204,6 +248,7 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
                 return new AcademicCommitOutcome(AcademicCommitStatus.RevisionConflict);
             }
 
+            if (report is not null) _db.Add(report);
             _db.Set<AcademicWorkflowCheckpointEntity>().Add(new AcademicWorkflowCheckpointEntity
             {
                 Id = DeriveCheckpointId(checkpointKey),
@@ -215,16 +260,20 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
             });
             await _db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            snapshot.ReportJobId = committed.ReportJobId;
             return new AcademicCommitOutcome(AcademicCommitStatus.Committed);
         }
         catch (DbUpdateException)
         {
-            // Lost the ledger race after the probe: the identical checkpoint was applied
+            // Check whether the ledger race was lost after the probe: the identical checkpoint was applied
             // concurrently. The project row was CAS-guarded, but the transaction is rolled
             // back anyway so the replay is reported as the duplicate it is.
             await transaction.RollbackAsync(cancellationToken);
             DetachAll();
-            return new AcademicCommitOutcome(AcademicCommitStatus.DuplicateCheckpoint);
+            if (await _db.Set<AcademicWorkflowCheckpointEntity>().AsNoTracking()
+                    .AnyAsync(e => e.CheckpointKey == checkpointKey, cancellationToken))
+                return new AcademicCommitOutcome(AcademicCommitStatus.DuplicateCheckpoint);
+            throw;
         }
     }
 
@@ -247,6 +296,22 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db) : IAcademicWorkfl
             .Where(e => e.ProjectId == projectId)
             .Select(e => e.EvidenceProjectedRevision)
             .FirstOrDefaultAsync(cancellationToken);
+
+    /// <summary>Hold the current project row while publishing its derived evidence.
+    /// A concurrent deletion either cleans up the committed projection or wins before
+    /// the first derived row is written, including across API instances.</summary>
+    internal async Task<bool> ProjectCurrentRevisionAsync(AcademicWorkflowSnapshot snapshot, Func<Task> project,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
+        var claimed = await _db.Set<AcademicWorkflowProjectEntity>().Where(e => e.ProjectId == snapshot.ProjectId &&
+                e.WorkspaceId == snapshot.WorkspaceId && e.Revision == snapshot.Revision && e.EvidenceProjectedRevision < snapshot.Revision)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.EvidenceProjectedRevision, snapshot.Revision), cancellationToken);
+        if (claimed == 0) return false;
+        await project();
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
 
     /// <summary>
     /// Advances the projection watermark. Monotonic by construction: the update only

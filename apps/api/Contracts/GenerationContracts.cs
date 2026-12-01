@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Taslim.Api.Domain;
+using Taslim.Api.Movies;
 using Taslim.Api.Usage;
 
 namespace Taslim.Api.Contracts;
@@ -33,7 +34,12 @@ public sealed class CreateGenerationJobRequest
     public string? InternalCostEstimateJson { get; set; }
     [JsonIgnore]
     public bool ConfirmationAccepted { get; set; }
+
+    [JsonIgnore, BindNever]
+    internal MovieClipPublicationTarget? InternalMovieClipPublicationTarget { get; set; }
 }
+
+internal sealed record MovieClipPublicationTarget(Guid MovieClipId, MovieTake? Take);
 
 public static class GenerationCostEstimateStatuses
 {
