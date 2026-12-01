@@ -59,7 +59,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
         if (!string.IsNullOrWhiteSpace(request.ProgrammeRequirements))
             inclusion.Add("Check the student's programme notes before finalizing scope: " + request.ProgrammeRequirements.Trim());
 
-        var queries = new AcademicSearchTopics(request.Keywords, request.GeographicScope).Queries(request);
+        var queries = AcademicPlanSearchQueries.Build(request);
         var filters = new List<string>
         {
             "Verify source type, publication details, and access level before citing.",
@@ -89,9 +89,12 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             .ToArray();
         if (outline.Length == 0)
         {
-            outline = request.Deliverable == AcademicDeliverable.ResearchProposal
-                ? [.. AcademicReportQuality.ProposalOutline(request.Language)]
-                : [.. AcademicReportQuality.ReviewOutline(request.Language)];
+            outline = request.Deliverable switch
+            {
+                AcademicDeliverable.Dissertation => [.. AcademicDissertationOutline.Headings(request.Level, request.Language)],
+                AcademicDeliverable.ResearchProposal => [.. AcademicReportQuality.ProposalOutline(request.Language)],
+                _ => [.. AcademicReportQuality.ReviewOutline(request.Language)],
+            };
         }
 
         var plan = new AcademicResearchPlan
@@ -121,6 +124,7 @@ public sealed class AcademicPlanStageHandler : IAcademicStageHandler
             TimePeriod = NullIfBlank(request.TimePeriod),
             SubQuestions = request.SubQuestions,
             Keywords = request.Keywords,
+            UniversityWordLimit = request.UniversityWordLimit,
             MinimumSources = request.MinimumSources,
             MinimumPeerReviewed = request.MinimumPeerReviewed,
             AllowedSourceTypes = request.AllowedSourceTypes,

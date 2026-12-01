@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, type AcademicProjectDto, type AcademicProjectSummary } from "@/lib/api";
 import { createDefaultBrief } from "./academicBrief";
 import { createAcademicLabels, createAcademicTranslator } from "./academicStrings";
-import { AcademicWorkflowPanel } from "./AcademicWorkflowPanel";
+import { AcademicWorkflowPanel, type AcademicWorkflowPanelProps } from "./AcademicWorkflowPanel";
 
 const workspaceId = "synthetic-workspace";
 const now = "2026-11-25T00:00:00Z";
@@ -117,13 +117,14 @@ function buttonNamed(container: HTMLElement, label: string): HTMLButtonElement {
   return button;
 }
 
-async function mountPanel(canStart = true, initialProjectId?: string) {
+async function mountPanel(canStart = true, initialProjectId?: string, navigation?: Pick<AcademicWorkflowPanelProps, "section" | "onSectionChange">) {
   const translate = createAcademicTranslator("en");
   await act(async () => {
     root.render(
       <AcademicWorkflowPanel
         workspaceId={workspaceId}
         initialProjectId={initialProjectId}
+        {...navigation}
         brief={createDefaultBrief("masters")}
         chapterHeadings={[]}
         language="en"
@@ -155,6 +156,20 @@ afterEach(() => {
 });
 
 describe("Academic workflow latest-intent guard", () => {
+  it("honours a stage selected while the latest project is reopening", async () => {
+    vi.spyOn(api, "listAcademicProjects").mockResolvedValue([summary("project-a")]);
+    const loading = deferred<AcademicProjectDto>();
+    vi.spyOn(api, "getAcademicProject").mockReturnValue(loading.promise);
+    const onSectionChange = vi.fn();
+
+    await mountPanel(true, undefined, { section: "plan", onSectionChange });
+    await mountPanel(true, undefined, { section: "sources", onSectionChange });
+    await act(async () => loading.resolve(project("project-a")));
+
+    expect(container.textContent).toContain("Plan project-a");
+    expect(onSectionChange).not.toHaveBeenCalled();
+  });
+
   it("keeps Plan B selected and approves B when the automatic get(A) resolves late", async () => {
     const initialProjectA = deferred<AcademicProjectDto>();
     const projects = [summary("project-a"), summary("project-b")];
@@ -238,6 +253,7 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
       buttonNamed(container, translate("workflow.createAction")).click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    await act(async () => buttonNamed(container, "New project").click());
     await act(async () => {
       buttonNamed(container, translate("workflow.createAction")).click();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -282,6 +298,7 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
       .mockResolvedValueOnce(approvedProject("new-project", "Running"));
     const run = vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("new-project"));
     const t = await mountPanel(false);
+    await act(async () => buttonNamed(container, "Plan").click());
     const select = container.querySelector("select")!;
     const start = () => buttonNamed(container, t("intake.startRevision")).click();
 
@@ -308,6 +325,7 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
     const revision = vi.spyOn(api, "startAcademicRevision").mockResolvedValue(approvedProject("new-proposal", "Running"));
     vi.spyOn(api, "runAcademicProject").mockResolvedValue(project("new-proposal"));
     const t = await mountPanel(false, "older-project");
+    await act(async () => buttonNamed(container, "Plan").click());
     expect(get).toHaveBeenCalledExactlyOnceWith("older-project");
     const controls = Array.from(container.querySelectorAll("fieldset")).find(group => group.textContent?.includes(t("report.newVersion")))!;
     const choice = controls.querySelector("select")!;
@@ -377,7 +395,7 @@ describe("Academic workflow create idempotency and conflict refresh", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(container.textContent).toContain(translate("workflow.conflictReloaded"));
-    expect(container.textContent).toContain("Running");
+    expect(container.textContent).toContain(translate("workflow.stageStatus.running"));
     expect(container.textContent).not.toContain(translate("workflow.resumeAction"));
     expect(api.runAcademicProject).toHaveBeenCalledTimes(1);
   });
@@ -449,6 +467,11 @@ describe("Academic discovery and evidence review", () => {
     expect(card.querySelector("a")?.getAttribute("href")).toBe("#academic-source-fresh");
     expect(container.querySelector<HTMLInputElement>("#academic-source-article")?.checked).toBe(true);
     expect(container.querySelector<HTMLInputElement>("#academic-source-fresh")?.checked).toBe(false);
+    await act(async () => buttonNamed(container, "Plan").click());
+    expect(container.querySelector("#academic-review-sources")?.closest("[hidden]")).not.toBeNull();
+    await act(async () => buttonNamed(container, "Sources").click());
+    expect(container.querySelector("#academic-review-sources")?.closest("[hidden]")).toBeNull();
+    expect(container.querySelector<HTMLInputElement>("#academic-source-article")?.checked).toBe(true);
     expect(submit).not.toHaveBeenCalled();
     await act(async () => buttonNamed(container, t("workflow.approveSources")).click());
     expect(submit).toHaveBeenCalledWith("review", "SourceLibrary", "sources:7", 7, "Approved", null, ["article"]);
@@ -470,6 +493,7 @@ describe("Academic discovery and evidence review", () => {
     const t = await mountPanel();
     await act(async () => { buttonNamed(container, t("workflow.approveFinal")).click(); });
     expect(run).toHaveBeenCalledWith(base.project.projectId);
+    await act(async () => buttonNamed(container, "Export").click());
     expect(container.querySelector('a[href$="?job=saved-job"]')).not.toBeNull();
   });
 
@@ -480,9 +504,11 @@ describe("Academic discovery and evidence review", () => {
       chapters: [{ chapterId: "c1", heading: "Reviewed studies", blocks: [{text: "Saved evidence from the abstract.", citationSourceIds: ["article"]}] }],
       reportJobId: "8e2ea012-f29b-42a7-8294-95df50fe685d",
     });
-    const t = await mountPanel();
+    await mountPanel();
+    expect(container.querySelector('a[href*="?job="]')).toBeNull();
+    await act(async () => buttonNamed(container, "Export").click());
     const report = container.querySelector("article");
-    expect(report?.textContent).toContain(t("workflow.reportTitle"));
+    expect(report?.textContent).toContain("Evidence report");
     expect(report?.textContent).toContain("Saved evidence from the abstract.");
     expect(report?.textContent).toContain("Article with reviewed abstract");
     expect(container.querySelector('a[href*="?job="]')?.getAttribute("href"))

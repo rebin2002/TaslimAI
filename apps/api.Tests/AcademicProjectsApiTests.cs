@@ -530,7 +530,7 @@ public partial class AcademicProjectsApiTests : IClassFixture<AcademicPlanApiFac
             item.GetString()!.Contains("journal articles", StringComparison.OrdinalIgnoreCase));
         var searches = plan.GetProperty("searchStrategy").EnumerateArray()
             .GroupBy(item => item.GetProperty("query").GetString()).ToArray();
-        Assert.Equal(new[] { "pharmaceutical market access Kurdistan Region of Iraq", "pharmaceutical market access", "medicine regulation" },
+        Assert.Equal(new[] { "pharmaceutical market access Kurdistan", "medicine regulation Iraq", "pharmaceutical market access" },
             searches.Select(group => group.Key));
         Assert.All(searches, group => Assert.Equal(3, group.Count()));
         Assert.Equal("ScholarlyRecords", plan.GetProperty("searchStrategy")[0].GetProperty("collection").GetString());

@@ -45,7 +45,8 @@ public sealed record AcademicProjectCreateRequest(
     string? ProgrammeRequirements,
     string? Deliverable = null,
     string? PlannedMethods = null,
-    string? ResearchRationale = null);
+    string? ResearchRationale = null,
+    int? UniversityWordLimit = null);
 
 public sealed record AcademicBudgetRequestDto(
     decimal? MaxTotalUsd,
@@ -147,7 +148,8 @@ public sealed record AcademicProjectDto(
     string Deliverable = nameof(AcademicDeliverable.EvidenceReview),
     string? PlannedMethods = null,
     string? ResearchRationale = null,
-    AcademicReportAssessmentDto? Assessment = null);
+    AcademicReportAssessmentDto? Assessment = null,
+    IReadOnlyList<AcademicManuscriptSourceSummary>? ManuscriptSources = null);
 
 public sealed record AcademicReportAssessmentDto(string Kind, bool IsPreliminary, int ReviewedSourceCount,
     int ReviewedPdfSourceCount, bool HasCrossSourceComparison);
@@ -185,7 +187,8 @@ public sealed record AcademicResearchPlanDto(
     string? ProgrammeRequirements,
     string Deliverable = nameof(AcademicDeliverable.EvidenceReview),
     string? PlannedMethods = null,
-    string? ResearchRationale = null);
+    string? ResearchRationale = null,
+    int? UniversityWordLimit = null);
 
 public sealed record AcademicSearchSpecificationDto(
     string Collection,
@@ -644,7 +647,8 @@ public sealed partial class AcademicProjectsController(
             service.CanEditSources(snapshot, GetUserId()), snapshot.Request.MaxDiscoverySources,
             AcademicWorkflowReport.HasVerifiedReport(snapshot) && service.ConnectedStages.Contains(AcademicStage.Plan),
             snapshot.Request.Deliverable.ToString(), snapshot.Request.PlannedMethods, snapshot.Request.ResearchRationale,
-            Assessment(snapshot));
+            Assessment(snapshot), ownsReport ? [.. snapshot.ManuscriptSources.Select(item => new AcademicManuscriptSourceSummary(
+                item.Evidence.EvidenceId, item.Source.SourceId, item.Source.Title, item.Evidence.Content, item.Evidence.Locator))] : null);
     }
 
     private static AcademicReportAssessmentDto? Assessment(AcademicWorkflowSnapshot snapshot)
@@ -688,7 +692,7 @@ public sealed partial class AcademicProjectsController(
         plan.MinimumPeerReviewed,
         plan.AllowedSourceTypes,
         plan.RequireFullText,
-        plan.ProgrammeRequirements, plan.Deliverable.ToString(), plan.PlannedMethods, plan.ResearchRationale);
+        plan.ProgrammeRequirements, plan.Deliverable.ToString(), plan.PlannedMethods, plan.ResearchRationale, plan.UniversityWordLimit);
 
     private static AcademicVerificationDto ToVerification(AcademicWorkflowSnapshot snapshot) => new(
         snapshot.Verification!.Passed,
@@ -795,7 +799,7 @@ public sealed partial class AcademicProjectsController(
             return (null, "The discipline is required.");
 
         if (!TryReadDeliverable(request.Deliverable, out var deliverable))
-            return (null, "Choose an evidence review or a research proposal.");
+            return (null, "Choose a dissertation, research proposal, or evidence review.");
         var level = ParseEnum<AcademicResearchLevel>(request.Level, AcademicResearchLevel.Masters);
         var method = ParseEnum<AcademicMethod>(request.Method, AcademicMethod.SystematicReview);
         var methods = new List<AcademicMethod>();
@@ -864,6 +868,7 @@ public sealed partial class AcademicProjectsController(
             TimePeriod = request.TimePeriod?.Trim(),
             SubQuestions = (request.SubQuestions ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()).ToArray(),
             Keywords = (request.Keywords ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()).ToArray(),
+            UniversityWordLimit = request.UniversityWordLimit,
             MinimumSources = request.MinimumSources,
             MinimumPeerReviewed = request.MinimumPeerReviewed,
             AllowedSourceTypes = (request.AllowedSourceTypes ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()).ToArray(),

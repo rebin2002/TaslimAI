@@ -9,7 +9,8 @@ import styles from "./AcademicResearchStudio.module.css";
 const pdfTypes = ["other", "journal_article", "book", "book_chapter", "report", "thesis"] as const;
 const normalize = (value: string) => value.trim().replace(/\s+/gu, " ");
 
-export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onConflict, t }: {
+export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onConflict, t, forManuscript = false }: {
+  forManuscript?: boolean;
   projectId: string;
   revision: number;
   busy: boolean;
@@ -46,7 +47,7 @@ export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onCon
     }
     setLoading(true);
     try {
-      const result = await api.previewAcademicPdf(projectId, file, revision);
+      const result = await (forManuscript ? api.previewAcademicPdf(projectId, file, revision, true) : api.previewAcademicPdf(projectId, file, revision));
       if (!live.current) return;
       setPreview(result);
       setPage(result.pages[0]?.pageNumber ?? 0);
@@ -72,7 +73,7 @@ export function AcademicPdfSourceForm({ projectId, revision, busy, commit, onCon
   function add(event: FormEvent) {
     event.preventDefault();
     if (!preview || !valid || !title.trim() || busy) return;
-    void commit(() => api.addAcademicPdf(projectId, { expectedRevision: revision, fileId: preview.fileId, pageNumber: page,
+    void commit(() => api.addAcademicPdf(projectId, { expectedRevision: revision, ...(forManuscript ? {forManuscript: true} : {}), fileId: preview.fileId, pageNumber: page,
       passage: words, title: title.trim(), sourceType, authors: authors.split(/[\r\n;؛]+/u).map(name => name.trim()).filter(Boolean),
       publicationYear: year ? Number(year) : undefined, doi: doi.trim() || undefined, url: url.trim() || undefined }));
   }

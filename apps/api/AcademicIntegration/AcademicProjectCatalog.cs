@@ -15,7 +15,7 @@ using WorkflowSource = Taslim.Api.AcademicWorkflow.AcademicSourceRecord;
 
 namespace Taslim.Api.AcademicIntegration;
 
-public sealed record AcademicCatalogLookupRequest(string? Query, long? ExpectedRevision, string? SourceId = null, string? ConfirmationToken = null);
+public sealed record AcademicCatalogLookupRequest(string? Query, long? ExpectedRevision, string? SourceId = null, string? ConfirmationToken = null, bool ForManuscript = false, string? Passage = null);
 
 public sealed record AcademicCatalogSearchResult(IReadOnlyList<WorkflowSource> Candidates, bool Partial, bool Unavailable)
 {
@@ -126,7 +126,7 @@ public sealed partial class AcademicProjectsController
     private async Task<IActionResult> ResolveProjectCatalogAsync(Guid projectId, AcademicCatalogLookupRequest request,
         AcademicProjectCatalog catalog, bool add, CancellationToken cancellationToken)
     {
-        var (snapshot, failure) = await LoadSourceReviewAsync(projectId, request.ExpectedRevision, cancellationToken);
+        var (snapshot, failure) = await LoadSourceReviewAsync(projectId, request.ExpectedRevision, cancellationToken, request.ForManuscript);
         if (failure is not null) return failure;
         var query = request.Query?.Trim();
         if (query is null or { Length: < 2 or > 500 } || query.Any(char.IsControl) || AcademicProjectCatalog.TitleKey(query).Length < 2 ||
@@ -158,6 +158,7 @@ public sealed partial class AcademicProjectsController
                 candidates = lookup!.Candidates.Select(record => new
                 {
                     record.SourceId, record.Title, record.Authors, record.PublicationYear, record.SourceType,
+                    abstractText = request.ForManuscript ? record.AbstractText : null,
                     record.IsRetracted, record.NeedsEditorialReview, hasAuthorByline = record.AuthorByline is { Count: > 0 },
                     confirmationToken = catalog.ConfirmableMatch(selection, lookup, record),
                     doi = record.IdentifierKind == AcademicIdentifierKind.Doi ? record.IdentifierValue : null,
@@ -172,6 +173,8 @@ public sealed partial class AcademicProjectsController
         match ??= lookup?.Candidates.FirstOrDefault(record => record.SourceId == request.SourceId);
         if (match is null)
             return ApiResults.Error(this, 409, "ACADEMIC_CATALOG_CHANGED", "This catalog match is no longer current. Find the source again to confirm it.");
-        return await CommitSourceReviewAsync(snapshot!, match, cancellationToken);
+        return request.ForManuscript
+            ? await CommitManuscriptSourceAsync(snapshot!, match, request.Passage, cancellationToken)
+            : await CommitSourceReviewAsync(snapshot!, match, cancellationToken);
     }
 }
