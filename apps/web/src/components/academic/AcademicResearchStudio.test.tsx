@@ -22,8 +22,8 @@ vi.mock("@/components/LocaleProvider", () => ({
   useLocale: () => ({ t: (key: string) => key, locale: "en" }),
 }));
 
-import { AcademicResearchStudio } from "./AcademicResearchStudio";
-import { createInitialWorkspaceState } from "./academicStudioState";
+import { AcademicResearchStudio, AcademicWorkspace } from "./AcademicResearchStudio";
+import { createChapterPlan, createInitialWorkspaceState } from "./academicStudioState";
 import { createDefaultBrief } from "./academicBrief";
 import { verifiedSource } from "./academicTestHelpers";
 import type { AcademicWorkspaceState } from "./academicStudioState";
@@ -38,9 +38,10 @@ function toText(html: string): string {
     .replace(/\s+/g, " ");
 }
 
-function renderTab(state?: Partial<AcademicWorkspaceState>) {
+function renderTab(state?: Partial<AcademicWorkspaceState>, loadingProjects = false) {
   const initialState: AcademicWorkspaceState = { ...createInitialWorkspaceState("masters"), ...state };
-  return renderToStaticMarkup(<AcademicResearchStudio initialState={initialState} />);
+  return renderToStaticMarkup(loadingProjects ? <AcademicResearchStudio initialState={initialState} /> :
+    <AcademicWorkspace principal={{userId: "user-synth-1", workspaceId: null}} initialState={initialState} />);
 }
 
 const rendered = renderTab();
@@ -55,12 +56,13 @@ describe("AcademicResearchStudio header and entries", () => {
   it("offers both research modes and keeps standard research reachable", () => {
     expect(rendered).toContain('href="/create/research"');
     expect(text).toContain("Standard research");
-    expect(text).toContain("Academic research");
+    expect(text).toContain("Academic Research");
     expect(rendered).toContain('aria-current="page"');
   });
 
   it("states the privacy position up front", () => {
     expect(text).toContain("stay in your workspace");
+    expect(text).toContain("Save local draft");
   });
 });
 
@@ -125,70 +127,40 @@ describe("AcademicResearchStudio brief form", () => {
   });
 });
 
-describe("AcademicResearchStudio tabs", () => {
-  it("renders the four sections the issue names", () => {
+describe("AcademicResearchStudio stages", () => {
+  it("offers five ordered steps and opens one workspace at a time", () => {
     expect(rendered).toContain('role="tablist"');
-    for (const tab of ["Plan", "Sources", "Evidence", "Chapters"]) expect(rendered).toContain(`>${tab}<`);
+    expect(rendered.match(/role="tabpanel"/g)).toHaveLength(1);
+    for (const tab of ["Plan", "Sources", "Evidence", "Chapters", "Export"]) expect(rendered).toContain(`aria-label="${tab}"`);
+    expect(toText(renderTab({tab: "evidence"}))).not.toContain("University requirements");
   });
 
-  it("opens on the Plan section with the workspace project controls", () => {
-    expect(rendered).toContain('aria-selected="true"');
-    expect(text).toContain("Saved academic research");
-    expect(text).toContain("Save and prepare plan");
+  it("loads the signed-in workspace before offering a fresh project", () => {
+    const loading = renderTab(undefined, true);
+    expect(loading).toContain('aria-selected="true"');
+    expect(toText(loading)).toContain("Saved plans");
+    expect(loading).not.toContain('data-academic-field="researchQuestion"');
   });
 
-  it("wires every tab to its own panel", () => {
-    expect(toText(renderTab({ tab: "sources" }))).toContain("Find records, then verify them");
-    expect(toText(renderTab({ tab: "evidence" }))).toContain("Add sources first");
-    expect(toText(renderTab({ tab: "chapters" }))).toContain("Word allocation");
+  it("keeps programme requirements and detailed scope behind native disclosures", () => {
+    expect(rendered).toContain("Study and citation settings");
+    expect(rendered).toContain("Scope and search terms");
+    expect(text).not.toContain("Needs attention");
+    expect(text).not.toContain("Choose how you want to research");
+  });
+
+  it("keeps locally saved notebook entries accessible from their relevant stage", () => {
+    const evidenceState: Partial<AcademicWorkspaceState> = {
+      tab: "evidence", sources: [verifiedSource()],
+      brief: { ...createDefaultBrief("masters"), reviewQuestions: ["Which rule applies?"] },
+    };
+    expect(toText(renderTab(evidenceState))).toContain("Personal evidence notes");
+    expect(toText(renderTab({tab: "chapters"}))).toContain("Chapter outline and word plan");
+    expect(toText(renderTab({tab: "sources"}))).toContain("No sources yet");
   });
 });
 
 describe("AcademicResearchStudio honesty", () => {
-  it("shows the workspace project workflow alongside the manual evidence and chapter planning tools", () => {
-    expect(text).toContain("Saved academic research");
-    const evidenceState: Partial<AcademicWorkspaceState> = {
-      tab: "evidence",
-      sources: [verifiedSource()],
-      brief: { ...createDefaultBrief("masters"), reviewQuestions: ["Which rule applies?"] },
-    };
-    expect(toText(renderTab(evidenceState))).toContain("Personal evidence notes");
-    expect(toText(renderTab({ tab: "chapters" }))).toContain("Chapter outline and word plan");
-  });
-
-  it("renders no control that would start a job, generate text or export a document", () => {
-    const allowed = new Set([
-      "Plan",
-      "Sources",
-      "Evidence",
-      "Chapters",
-      "Save draft",
-      "Start over",
-      "Load saved plan",
-      "Save and prepare plan",
-      "Use common practice for this discipline",
-      "Add another question",
-      "Remove",
-      "Needs attention",
-      "Optional",
-      "Add to library",
-      "Clear form",
-      // #1267 slice 1: standalone search and the persisted Plan checkpoint are
-      // explicit controls; the Plan action stops at its human-approval gate.
-      "Search",
-    ]);
-    for (const tab of ["plan", "sources", "evidence", "chapters"] as const) {
-      const html = renderTab({ tab });
-      const buttons = (html.match(/<button[^>]*>([\s\S]*?)<\/button>/g) ?? [])
-        // Tab buttons carry a live count ("Sources 3"), which is not part of the label.
-        .map((tag) => toText(tag.replace(/<[^>]+>/g, " ")).trim().replace(/\s+\d+$/, ""));
-      for (const button of buttons) {
-        expect([...allowed, ""], `unexpected button on ${tab}: ${button}`).toContain(button);
-      }
-      expect(toText(html), tab).not.toMatch(/generate chapter|run academic|start research|export (docx|pdf)|begin drafting/i);
-    }
-  });
-
   it("never exposes provider, model or cost information", () => {
     for (const tab of ["plan", "sources", "evidence", "chapters"] as const) {
       expect(toText(renderTab({ tab })).toLowerCase(), tab).not.toMatch(
@@ -201,16 +173,16 @@ describe("AcademicResearchStudio honesty", () => {
     expect(text).not.toMatch(/\b(tab|page|field|sources|plan|evidence|chapters|mode|status|action|error|warning|stage|capability)\.[a-zA-Z]/);
   });
 
-  it("says plainly that the saved plan is reviewed before source discovery begins", () => {
-    expect(text).toContain("approve your plan to search for books and journal articles");
-  });
+
 });
 
 describe("AcademicResearchStudio with a filled brief", () => {
   const filledState: AcademicWorkspaceState = {
     ...createInitialWorkspaceState("doctoral"),
+    chapters: createChapterPlan("doctoral", "EvidenceReview"),
     brief: {
       ...createDefaultBrief("doctoral"),
+      deliverable: "EvidenceReview",
       discipline: "pharmacy_and_pharmacotherapy",
       citationStyle: "vancouver",
       methodologies: ["systematic_review"],
@@ -221,18 +193,13 @@ describe("AcademicResearchStudio with a filled brief", () => {
     },
     sources: [verifiedSource()],
   };
-  const filledText = toText(renderTab({ ...filledState, tab: "plan" }));
+  const filled = renderTab({ ...filledState, tab: "plan" });
 
-  it("echoes the student's own brief back to them in the summary", () => {
-    expect(filledText).toContain("Kurdistan Region of Iraq");
-    expect(filledText).toContain("How has pharmaceutical market access regulation evolved");
-    expect(filledText).toContain("40,000");
-    expect(filledText).toContain("Which pricing rule applies to essential medicines?");
-  });
-
-  it("counts the recorded library against the plan", () => {
-    expect(filledText).toContain("Sources: 1");
-    expect(filledText).toContain("you have recorded 1");
+  it("preserves saved question, scope and programme limit in the brief", () => {
+    expect(filled).toContain("Kurdistan Region of Iraq");
+    expect(filled).toContain("How has pharmaceutical market access regulation evolved");
+    expect(filled).toContain('value="40000"');
+    expect(filled).toContain("Which pricing rule applies to essential medicines?");
   });
 
   it("uses review sections for a doctoral evidence review", () => {
@@ -251,6 +218,7 @@ describe("AcademicResearchStudio with a filled brief", () => {
   });
 
   it("reports the full-text requirement honestly", () => {
-    expect(filledText).toContain("only works you can read in full");
+    expect(filled).toMatch(/type="checkbox"[^>]*checked/);
+    expect(filled).toContain("Only cite works I can read in full");
   });
 });

@@ -97,7 +97,8 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
         // or the same (workspace, request-key) pair) loses immediately, so a retry of a
         // committed create neither re-adds a tracked instance nor writes a second row.
         // Concurrent first-writers still race into the uniqueness constraint below.
-        if (await _db.Set<AcademicWorkflowProjectEntity>()
+        // Deleted plans still own their original idempotency keys.
+        if (await _db.Set<AcademicWorkflowProjectEntity>().IgnoreQueryFilters()
                 .AnyAsync(e => e.ProjectId == snapshot.ProjectId
                     || (e.WorkspaceId == snapshot.WorkspaceId && e.RequestKey == snapshot.RequestKey),
                     cancellationToken))
@@ -145,6 +146,11 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
         return TryCommitCoreAsync(snapshot, expectedRevision, key,
             expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
     }
+
+    internal Task<AcademicCommitOutcome> TryCommitManuscriptAsync(AcademicWorkflowSnapshot snapshot,
+        long expectedRevision, Guid ownerId, CancellationToken cancellationToken) =>
+        TryCommitCoreAsync(snapshot, expectedRevision, $"manuscript:{snapshot.ProjectId:N}:{snapshot.Revision}",
+            expectedAttemptId: null, enforceAttemptFence: false, cancellationToken, ownerId);
 
     public Task<AcademicCommitOutcome> TryCommitAttemptAsync(
         AcademicWorkflowSnapshot snapshot,
@@ -290,6 +296,22 @@ public sealed class EfAcademicWorkflowStateStore(DbContext db, AcademicWorkflowR
             .Where(e => e.ProjectId == projectId)
             .Select(e => e.EvidenceProjectedRevision)
             .FirstOrDefaultAsync(cancellationToken);
+
+    /// <summary>Hold the current project row while publishing its derived evidence.
+    /// A concurrent deletion either cleans up the committed projection or wins before
+    /// the first derived row is written, including across API instances.</summary>
+    internal async Task<bool> ProjectCurrentRevisionAsync(AcademicWorkflowSnapshot snapshot, Func<Task> project,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken);
+        var claimed = await _db.Set<AcademicWorkflowProjectEntity>().Where(e => e.ProjectId == snapshot.ProjectId &&
+                e.WorkspaceId == snapshot.WorkspaceId && e.Revision == snapshot.Revision && e.EvidenceProjectedRevision < snapshot.Revision)
+            .ExecuteUpdateAsync(set => set.SetProperty(e => e.EvidenceProjectedRevision, snapshot.Revision), cancellationToken);
+        if (claimed == 0) return false;
+        await project();
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
 
     /// <summary>
     /// Advances the projection watermark. Monotonic by construction: the update only

@@ -15,6 +15,10 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
     // Older reports omit this field and retain their original export fingerprints.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? ReviewedPdfPage { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int[]? ReviewedPdfPages { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AlsoReviewedAbstract { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public AcademicCitationStyle? Style { get; init; }
@@ -172,6 +176,14 @@ public sealed record AcademicScholarlyCitation(string Title, string ReferenceTex
         "ku" => $"پارچە دەقە هەڵبژێردراوەکە لە لاپەڕەی {page}ی PDFە بارکراوەکە پشکنرا.",
         "zh" => $"所选摘录已在上传的 PDF 第 {page} 页核对。",
         _ => $"Selected passage verified in the uploaded PDF, p. {page}.",
+    };
+
+    internal static string AbstractReviewedAlongsidePdf(string language) => language switch
+    {
+        "ar" => "تمت مراجعة مقطع من الملخص أيضًا.",
+        "ku" => "هەروەها پێداچوونەوە بە پارچەیەک لە پوختەکە کراوە.",
+        "zh" => "另已核对一段摘要。",
+        _ => "A passage from the abstract was also reviewed.",
     };
 
     public static string AuthorReviewNote(string language) => language switch

@@ -58,6 +58,7 @@ public sealed record AcademicProjectCreateInput
     public string? TimePeriod { get; init; }
     public IReadOnlyList<string> SubQuestions { get; init; } = [];
     public IReadOnlyList<string> Keywords { get; init; } = [];
+    public int? UniversityWordLimit { get; init; }
     public int? MinimumSources { get; init; }
     public int? MinimumPeerReviewed { get; init; }
     public IReadOnlyList<string> AllowedSourceTypes { get; init; } = [];
@@ -148,6 +149,7 @@ public sealed partial class AcademicProjectsService(
             TimePeriod = input.TimePeriod,
             SubQuestions = input.SubQuestions,
             Keywords = input.Keywords,
+            UniversityWordLimit = input.UniversityWordLimit,
             MinimumSources = input.MinimumSources,
             MinimumPeerReviewed = input.MinimumPeerReviewed,
             AllowedSourceTypes = input.AllowedSourceTypes,
@@ -638,7 +640,8 @@ public sealed partial class AcademicProjectsService(
 
         try
         {
-            await projector.ProjectAsync(current, clock.GetUtcNow(), cancellationToken);
+            return await store.ProjectCurrentRevisionAsync(current,
+                () => projector.ProjectAsync(current, clock.GetUtcNow(), cancellationToken), cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -653,15 +656,6 @@ public sealed partial class AcademicProjectsService(
                 snapshot.ProjectId, snapshot.Revision);
             return false;
         }
-
-        // Claim the watermark only while the committed tree still matches exactly what was
-        // just written; a commit that landed during the writes makes this claim (and these
-        // rows) stale, and the newer revision's own caller owns the next projection.
-        var afterWrite = await store.LoadAsync(snapshot.ProjectId, cancellationToken);
-        if (afterWrite is null || afterWrite.Revision != current.Revision) return false;
-
-        await store.SetProjectedRevisionAsync(current.ProjectId, current.Revision, cancellationToken);
-        return true;
     }
 
     /// <summary>True when the snapshot has unprojected committed state the evidence lane should hold.</summary>

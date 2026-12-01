@@ -16,6 +16,14 @@ namespace Taslim.Api.AcademicExport;
 /// </summary>
 public static class AcademicReportPdfRenderer
 {
+    private static readonly Lazy<bool> ChineseFont = new(() =>
+    {
+        const string path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        if (!File.Exists(path)) return false;
+        QuestPDF.Drawing.FontManager.RegisterFontFromFile(path);
+        return true;
+    });
+
     /// <summary>A heading that the contents list tracks, in rendering order.</summary>
     private sealed record PlannedHeading(string Title, string AnchorId);
 
@@ -27,7 +35,7 @@ public static class AcademicReportPdfRenderer
             var bodyFont = Candidate(spec, spec.BodyFontToken, attempt);
             var headingFont = Candidate(spec, spec.HeadingFontToken, attempt);
             var captionFont = Candidate(spec, spec.CaptionFontToken, attempt);
-            if (report.Language == "zh" && attempt < 2)
+            if (report.Language == "zh" && attempt < 2 && ChineseFont.Value)
             {
                 // Use a CJK system face where the rendering host supplies it. Font fallback and
                 // validation still apply to every actual artifact, including mixed-script reports.
@@ -145,8 +153,8 @@ public static class AcademicReportPdfRenderer
                             });
                             text.Span(spec.H1Uppercase ? report.Title.ToUpperInvariant() : report.Title);
                         });
-                        if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                            column.Item().AlignCenter().Text(report.Subtitle!);
+                        if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                            column.Item().AlignCenter().Text(report.CoverSubtitle!);
                         column.Item().AlignCenter().Text(report.SavedDate);
                         column.Item().PageBreak();
                     }
@@ -159,8 +167,8 @@ public static class AcademicReportPdfRenderer
                             text.DefaultTextStyle(style => style.FontFamily(headingFont).FontSize((float)spec.HeadingSizePt(1)).FontColor(textColor));
                             text.Span(spec.H1Uppercase ? report.Title.ToUpperInvariant() : report.Title);
                         });
-                        if (!string.IsNullOrWhiteSpace(report.Subtitle))
-                            column.Item().AlignCenter().Text(report.Subtitle!);
+                        if (!string.IsNullOrWhiteSpace(report.CoverSubtitle))
+                            column.Item().AlignCenter().Text(report.CoverSubtitle!);
                     }
 
                     if (spec.IncludesApprovalPage)
@@ -328,7 +336,7 @@ public static class AcademicReportPdfRenderer
                 });
                 break;
             default:
-                var text = citationLayout.WithCitations(block.Text, block.CitationIds, block.GeneratedNarration);
+                var text = citationLayout.ParagraphText(block, rtlPdf: spec.IsRtl);
                 if (!string.IsNullOrWhiteSpace(text)) container.Text(text);
                 break;
         }
