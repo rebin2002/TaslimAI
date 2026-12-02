@@ -160,8 +160,8 @@ public sealed class MovieClipPublicationOrderingTests : IClassFixture<MovieClipP
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Synthetic standard publication");
 
-        using var response = await MovieOperationalFixtures.SendWithCsrfAsync(
-            client,
+        using var response = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, client,
             HttpMethod.Post,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic ordinary clip" },
@@ -276,7 +276,7 @@ public sealed class MovieClipPublicationOrderingTests : IClassFixture<MovieClipP
         factory.Probe.Reset();
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Synthetic invalid publication target");
-        var created = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(client,
+        var created = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(factory, client,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate", new { title = "Synthetic validated clip" },
             idempotencyKey: $"invalid-publication-{Guid.NewGuid():N}");
 

@@ -37,6 +37,10 @@ public sealed class CreateGenerationJobRequest
 
     [JsonIgnore, BindNever]
     internal MovieClipPublicationTarget? InternalMovieClipPublicationTarget { get; set; }
+    [JsonIgnore, BindNever]
+    internal Guid? InternalGenerationJobId { get; set; }
+    [JsonIgnore, BindNever]
+    internal Guid? InternalRetryOfJobId { get; set; }
 }
 
 internal sealed record MovieClipPublicationTarget(Guid MovieClipId, MovieTake? Take);

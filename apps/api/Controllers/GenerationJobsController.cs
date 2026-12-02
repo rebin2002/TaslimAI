@@ -9,6 +9,7 @@ using Taslim.Api.Documents;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
+using Taslim.Api.Movies;
 using Taslim.Api.Social;
 using Taslim.Api.Usage;
 
@@ -22,7 +23,8 @@ public sealed class GenerationJobsController(
     IOptions<DocumentGenerationOptions> documentOptions,
     IOptions<SocialGenerationOptions> socialOptions,
     WorkspaceAccessService access,
-    IUsageCostControl costControl) : ControllerBase
+    IUsageCostControl costControl,
+    IMovieProductionGenerationOrchestrator? productionOrchestrator = null) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -167,7 +169,12 @@ public sealed class GenerationJobsController(
                     : Accepted(GenerationJobContractMapper.ToDto(socialJob));
             }
 
-            var job = await jobs.RetryAsync(userId, id, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
+            var job = productionOrchestrator is not null
+                && source is not null
+                && string.Equals(source.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase)
+                && GenerationJobPublicationContract.ReadMarker(source.InputJson).HasMarker
+                    ? await productionOrchestrator.RetryAsync(userId, id, idempotencyKey ?? string.Empty, cancellationToken)
+                    : await jobs.RetryAsync(userId, id, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return job is null
                 ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
                 : Accepted(GenerationJobContractMapper.ToDto(job));
@@ -177,6 +184,10 @@ public sealed class GenerationJobsController(
         {
             var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
             return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
+        catch (MovieProductionValidationException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
         }
     }
 

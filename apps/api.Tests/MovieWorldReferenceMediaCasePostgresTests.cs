@@ -134,7 +134,7 @@ public sealed class MovieWorldReferenceMediaCasePostgresTests
             db,
             access,
             new MovieCollaborationAccess(db, access),
-            null!, null!, null!, null!, null!, null!, null!, null!);
+            null!, null!, null!, null!, null!, null!, null!, null!, null!);
 
         var world = await service.GetWorldAsync(fixture.UserId, fixture.MovieId, CancellationToken.None)
             ?? throw new InvalidOperationException("Expected a world read model for the mounted movie.");

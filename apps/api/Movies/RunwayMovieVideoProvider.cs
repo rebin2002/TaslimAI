@@ -32,16 +32,61 @@ public sealed class RunwayMovieVideoProvider(
     private readonly MovieVideoOptions settings = options.Value;
 
     public string Key => "runway";
+    // Price against the same configured key serialized into the actual request.
+    // Only the verified Gen-4.5 native 720p baseline is represented in the payload.
+    public string? SceneClipPricingModelKey => string.IsNullOrWhiteSpace(settings.Model) ? null : settings.Model.Trim();
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(sourceResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier.Trim(), DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath.Trim(), "native", StringComparison.OrdinalIgnoreCase)
+        && (string.Equals(aspectRatio.Trim(), "16:9", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(aspectRatio.Trim(), "9:16", StringComparison.OrdinalIgnoreCase));
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) =>
+        durationSeconds is >= 2 and <= 10
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
     public bool IsAvailable => settings.Enabled
         && string.Equals(settings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
         && !string.IsNullOrWhiteSpace(settings.ApiKey)
         && !string.IsNullOrWhiteSpace(settings.Model)
         && TryGetBaseUri(out _);
     public IReadOnlyCollection<string> SupportedOperations => Operations;
+    // Mirrors the existing BuildPayload duration gate; no new provider API claim.
+    public MovieClipDurationRange? SceneClipDurationRange => new(2, 10);
+    // Must remain equal to the BuildPrompt limit below.
+    public int? SceneClipPromptMaxCharacters => 1000;
+    // BuildPrompt adds five optional field labels (91 characters total) and
+    // at most six newlines. Reserve all 97 characters during early admission
+    // so a near-limit prompt is rejected before usage can be reserved.
+    public int SceneClipPromptFormattingOverheadCharacters => 97;
+
+    // Current BuildPayload sends fixed 1280:720 or 720:1280 and does not
+    // translate paid quality/upscale tiers. Permit only the unenhanced 720p
+    // baseline, never imply a higher resolution or quality instruction.
+    // This priced scene-clip contract does not carry a source-image capability.
+    // Image-to-video remains a separate mode until its price intent is verified.
+    public bool SupportsSceneClipSourceImageCostIntent => false;
+    public bool SupportsReferencePackageCostIntent => false;
 
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
     {
         EnsureAvailable();
+        // Reject unsupported priced profiles, frame inputs and durations before
+        // resolving any user-supplied image host. This is a local validation only;
+        // a rejected request must not trigger DNS resolution or provider traffic.
+        var payload = BuildPayload(request, out var endpoint);
         // A reference image is addressed by an object-store URL whose scope is
         // enforced by the shared download policy. A refusal there is an admission
         // decision about this request, so it has to surface as the same
@@ -64,15 +109,12 @@ public sealed class RunwayMovieVideoProvider(
                 throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
             }
         }
-        var payload = BuildPayload(request, out var endpoint);
         var response = await SendJsonWithRetryAsync(HttpMethod.Post, endpoint, payload, cancellationToken);
         var task = Deserialize<RunwayTaskResponse>(response) ?? throw Failure();
         if (!Guid.TryParse(task.Id, out _)) throw Failure();
-
         logger.LogInformation("Runway movie task submitted. Operation={Operation}; DurationSeconds={DurationSeconds}", request.Operation, request.DurationSeconds);
         return new MovieVideoSubmission(task.Id);
     }
-
     public async Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken)
     {
         EnsureAvailable();
@@ -177,7 +219,7 @@ public sealed class RunwayMovieVideoProvider(
             status.Currency ?? "USD",
             status.CostBasis ?? UsageCostBasis.Estimated,
             status.SafeMetadataJson,
-            settings.Model);
+            settings.Model.Trim());
     }
 
     public async Task CancelAsync(string providerJobId, CancellationToken cancellationToken)
@@ -201,17 +243,74 @@ public sealed class RunwayMovieVideoProvider(
     {
         if (request.Operation is not (MovieStudioOperations.QuickMovie or MovieStudioOperations.SceneClip))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
+        // Quick Movie's image path historically skipped the Scene Clip model gate.
+        // Until each configured model has a verified payload/quote contract,
+        // reject other models before DNS or a potentially billable POST.
+        if (!string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.IsNonDefaultPricedIntent(request)
+            && !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
+            && MovieClipPricedIntent.HasSelectedPricingProvider(request)
+            && (!MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request)
+                || !MovieClipPricedIntent.HasCompletePricedProfile(request)
+                || !string.Equals(request.SelectedProviderKey, Key, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(request.SelectedProviderModelKey?.Trim(), SceneClipPricingModelKey, StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrWhiteSpace(request.MasterResolution)
+                || request.UpscalingRequested
+                || !SupportsSceneClipCostIntent(
+                    request.SourceResolution ?? string.Empty,
+                    request.TargetResolution ?? string.Empty,
+                    request.QualityTier ?? string.Empty,
+                    request.ProcessingPath ?? string.Empty,
+                    request.DurationSeconds,
+                    request.AspectRatio)))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (!string.IsNullOrWhiteSpace(request.ContinuationProviderJobId))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
-        // The shared Movie contract carries approved keyframe/reference inputs, but this
-        // adapter has no provider-bound representation for them. Never silently turn a
-        // reference-backed production request into text-to-video.
         if (!string.IsNullOrWhiteSpace(request.ReferencePackageJson)
-            || !string.IsNullOrWhiteSpace(request.FirstFrameImageUri)
+            && !SupportsReferencePackageCostIntent)
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        // This adapter currently serializes only SourceImageUri as promptImage.
+        // Reject other frame/reference inputs instead of silently discarding
+        // direction that may have affected the user's generation decision.
+        if (!string.IsNullOrWhiteSpace(request.FirstFrameImageUri)
             || !string.IsNullOrWhiteSpace(request.LastFrameImageUri)
             || request.ReferenceImages is { Count: > 0 })
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (request.DurationSeconds is < 2 or > 10)
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        // Defence in depth: other production paths may still queue a priced
+        // scene request without legacy QueueClipAsync's admission check.
+        // Never submit a provider task for a profile this adapter cannot enact.
+        if (request.Operation == MovieStudioOperations.SceneClip
+            && (request.UpscalingRequested
+                // Runway's current payload has only a fixed 720p output ratio;
+                // MasterResolution would otherwise be accepted then discarded.
+                || !string.IsNullOrWhiteSpace(request.MasterResolution)
+                || (MovieClipPricedIntent.HasSelectedPricingProvider(request)
+                    && !SupportsSceneClipCostIntent(
+                        request.SourceResolution ?? string.Empty,
+                        request.TargetResolution ?? string.Empty,
+                        request.QualityTier ?? string.Empty,
+                        request.ProcessingPath ?? string.Empty,
+                        request.AspectRatio))
+                || (!string.IsNullOrWhiteSpace(request.SourceImageUri)
+                    && !SupportsSceneClipSourceImageCostIntent)))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+
+        // Quick Movie also uses this provider's fixed output payload. It cannot
+        // honor an independently priced resolution, quality or upscale request;
+        // refuse such requests rather than silently discarding their intent.
+        if (request.Operation == MovieStudioOperations.QuickMovie
+            && (request.UpscalingRequested
+                || !string.IsNullOrWhiteSpace(request.SourceResolution)
+                || !string.IsNullOrWhiteSpace(request.TargetResolution)
+                || !string.IsNullOrWhiteSpace(request.MasterResolution)
+                || !string.IsNullOrWhiteSpace(request.QualityTier)
+                || !string.IsNullOrWhiteSpace(request.ProcessingPath)))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
 
         var ratio = request.AspectRatio.Trim() switch
@@ -239,7 +338,7 @@ public sealed class RunwayMovieVideoProvider(
         }
         else
         {
-            if (!string.Equals(settings.Model, "gen4.5", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(settings.Model.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase))
                 throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
             endpoint = new Uri(GetBaseUri(), "text_to_video");
         }
@@ -255,12 +354,18 @@ public sealed class RunwayMovieVideoProvider(
             string.IsNullOrWhiteSpace(request.Style) ? null! : $"Visual style: {request.Style}",
             string.IsNullOrWhiteSpace(request.AdditionalInstructions) ? null! : request.AdditionalInstructions,
             string.IsNullOrWhiteSpace(request.ContinuityGuideJson) ? null! : $"Continuity direction: {request.ContinuityGuideJson}",
+            string.IsNullOrWhiteSpace(request.CharacterContinuityJson) ? null! : $"Character continuity: {request.CharacterContinuityJson}",
             string.IsNullOrWhiteSpace(request.SceneJson) ? null! : $"Scene direction: {request.SceneJson}",
             string.IsNullOrWhiteSpace(request.ShotJson) ? null! : $"Shot direction: {request.ShotJson}",
         };
         var prompt = string.Join("\n", visualDirection.Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()));
         if (prompt.Length < 1) throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
-        return prompt.Length <= 1000 ? prompt : prompt[..997].TrimEnd() + "...";
+        // Silently truncating a paid generation prompt can drop continuity and
+        // creative directions while preserving their original priced/idempotent
+        // identity. Reject it before resolving image hosts or posting to Runway.
+        if (prompt.Length > 1000)
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+        return prompt;
     }
 
     private MovieVideoProviderStatus MapStatus(RunwayTaskResponse task)
