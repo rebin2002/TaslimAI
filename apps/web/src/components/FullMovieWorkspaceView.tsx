@@ -51,7 +51,7 @@ import { MovieDirectorPanel } from "@/components/MovieDirectorPanel";
 import { MovieProductionResolutionPanel } from "@/components/MovieProductionResolutionPanel";
 import { displayProductionStage, displayProductionStatus, productionIntentForTier, type MovieResolutionTier } from "@/lib/movieProductionResolution";
 import { MovieProductionWorkspace } from "@/components/MovieProductionWorkspace";
-import { bindMovieProductionRenderQuote, formatMovieProductionRenderQuote, formatMovieQuoteAmount, readMovieProductionRenderQuote } from "@/lib/movieProductionQuote";
+import { formatMovieProductionRenderQuote, formatMovieQuoteAmount, readMovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 import { ProductionKitWorkspace } from "@/components/ProductionKitWorkspace";
 import { MovieSelectsWorkspace } from "@/components/MovieSelectsWorkspace";
 import { MovieAudioWorkspace } from "@/components/MovieAudioWorkspace";
@@ -60,6 +60,8 @@ import { MovieExportsWorkspace } from "@/components/MovieExportsWorkspace";
 import { MovieClipSegmentationPanel } from "@/components/MovieClipSegmentationPanel";
 import { MovieProjectDurationEditor } from "@/components/MovieProjectDurationEditor";
 import { MovieTeamWorkspace } from "@/components/MovieTeamWorkspace";
+import { useAuth } from "@/components/AuthProvider";
+import { queueMovieRenderWithReceipt, useMovieRenderOperation } from "@/lib/useMovieRenderOperation";
 import { useLocale } from "@/components/LocaleProvider";
 import { languagePackTag } from "@/lib/languagePackRegistry";
 import { buildMovieEditModel, clampMovieEditPlayhead, moveMovieEditSelection } from "@/lib/movieEditState";
@@ -78,102 +80,6 @@ function readProductionRenderQuote(preflight: MovieProductionPreflight) {
       currency: priceIntent.currency,
   } : preflight.costGuardrails,
   });
-}
-
-function createMovieRenderIdempotencyKey() {
-  return globalThis.crypto?.randomUUID?.() ?? `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
-type PendingMovieRenderOperation = {
-  idempotencyKey: string;
-  input: Parameters<typeof api.queueMovieProductionRender>[1];
-};
-
-const pendingMovieRenderStoragePrefix = "taslim:full-movie:pending-render:";
-const pendingMovieRenderRetryListeners = new globalThis.Map<string, Set<() => void>>();
-
-function pendingMovieRenderStorageKey(shotId: string) {
-  return `${pendingMovieRenderStoragePrefix}${shotId}`;
-}
-
-function subscribeToPendingMovieRenderRetry(shotId: string, listener: () => void) {
-  const listeners = pendingMovieRenderRetryListeners.get(shotId) ?? new Set<() => void>();
-  listeners.add(listener);
-  pendingMovieRenderRetryListeners.set(shotId, listeners);
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size) pendingMovieRenderRetryListeners.delete(shotId);
-  };
-}
-
-function notifyPendingMovieRenderRetry(shotId: string) {
-  pendingMovieRenderRetryListeners.get(shotId)?.forEach((listener) => listener());
-}
-
-function isPendingMovieRenderOperation(value: unknown): value is PendingMovieRenderOperation {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as { idempotencyKey?: unknown; input?: unknown };
-  if (typeof candidate.idempotencyKey !== "string" || !candidate.idempotencyKey.trim()
-    || typeof candidate.input !== "object" || candidate.input === null) return false;
-  const input = candidate.input as Record<string, unknown>;
-  return typeof input.sourceVersionId === "string"
-    && typeof input.targetResolution === "string"
-    && typeof input.qualityTier === "string"
-    && typeof input.label === "string"
-    && input.confirmationAccepted === true
-    && typeof input.expectedMaximumAmountUsd === "number"
-    && Number.isFinite(input.expectedMaximumAmountUsd)
-    && input.expectedMaximumAmountUsd >= 0
-    && typeof input.expectedQuoteFingerprint === "string"
-    && Boolean(input.expectedQuoteFingerprint.trim());
-}
-
-function readPendingMovieRenderOperation(shotId: string): PendingMovieRenderOperation | null {
-  try {
-    const raw = window.sessionStorage.getItem(pendingMovieRenderStorageKey(shotId));
-    if (!raw) return null;
-    let pending: unknown;
-    try {
-      pending = JSON.parse(raw);
-    } catch {
-      throw new Error("A saved render retry could not be read safely. Verify the persisted Production state before starting another pass.");
-    }
-    if (!isPendingMovieRenderOperation(pending)) {
-      throw new Error("A saved render retry is incomplete. Verify the persisted Production state before starting another pass.");
-    }
-    return pending;
-  } catch (cause) {
-    if (cause instanceof Error && cause.message.startsWith("A saved render retry")) throw cause;
-    throw new Error("This browser could not read the saved render retry safely. No new render was submitted.");
-  }
-}
-
-function persistPendingMovieRenderOperation(shotId: string, pending: PendingMovieRenderOperation) {
-  try {
-    window.sessionStorage.setItem(pendingMovieRenderStorageKey(shotId), JSON.stringify(pending));
-    notifyPendingMovieRenderRetry(shotId);
-  } catch {
-    throw new Error("This browser could not preserve the confirmed render request for retry. No render was submitted.");
-  }
-}
-
-function clearPendingMovieRenderOperation(shotId: string) {
-  try {
-    window.sessionStorage.removeItem(pendingMovieRenderStorageKey(shotId));
-    notifyPendingMovieRenderRetry(shotId);
-  } catch {
-    // Keeping the saved operation is safe: another click will reuse its exact key and payload.
-  }
-}
-
-function hasPendingMovieRenderRetry(shotId: string) {
-  if (typeof window === "undefined") return false;
-  try {
-    return Boolean(window.sessionStorage.getItem(pendingMovieRenderStorageKey(shotId)));
-  } catch {
-    // Fail closed in the label as well: a retry must not look like a fresh submission.
-    return true;
-  }
 }
 
 export const fullMovieModules = [
@@ -231,6 +137,7 @@ function WorldOnlyWorkspace({ projectId }: { projectId: string }) {
 
 function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; module: string }) {
   const { t } = useLocale();
+  const { user } = useAuth();
   const activeModule = moduleFromSlug(module);
   const [project, setProject] = useState<MovieProject | null>(null);
   const [overview, setOverview] = useState<MovieOverview | null>(null);
@@ -370,7 +277,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {activeModule === "world" && <WorldModule projectId={fullProject.id} />}
           {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedScene?.id ?? null} selectedShotId={selectedShotId} onSelectScene={(sceneId) => { setSelectedSceneId(sceneId); setSelectedShotId(null); }} onSelectShot={setSelectedShotId} onGenerate={generateScene} onPlanChange={applyShotPlan} />}
           {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule storyboard={storyboard} onRefresh={() => void refreshStoryboard()} onError={setError} />}
-          {activeModule === "production" && <MovieProductionWorkspace project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProject} />}
+          {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProject} />}
           {activeModule === "selects" && <MovieSelectsWorkspace project={fullProject} />}
           {activeModule === "edit" && <EditModule project={fullProject} onRefresh={refreshProject} />}
           {activeModule === "audio" && <MovieAudioWorkspace project={fullProject} />}
@@ -1287,6 +1194,8 @@ function cinematographyText(shot: MovieStoryboardShot) {
 
 export function ProductionModule({ project, completionPercent, onRefresh }: { project: MovieProject; completionPercent: number; onRefresh: () => Promise<void> }) {
   const { locale, t } = useLocale();
+  const { user } = useAuth();
+  const submitRender = useMovieRenderOperation(user?.id, project);
   const [busyKey, setBusyKey] = useState("");
   const [actionError, setActionError] = useState("");
   const [checkpoint, setCheckpoint] = useState<MovieProductionCheckpoint | null>(null);
@@ -1352,7 +1261,7 @@ export function ProductionModule({ project, completionPercent, onRefresh }: { pr
     {actionError && <div className="movie-workspace-error-inline" role="alert"><XCircleIcon /> {actionError}</div>}
     <section className="movie-production-board">
       <div className="movie-section-head"><div><span className="movie-workspace-kicker">Scene / shot rail</span><h3>Review the work, then choose a take</h3></div><span className="movie-section-count">{versions.length} work passes · {inFlight} active</span></div>
-      {shots.length ? <div className="movie-production-groups">{shots.map(({ scene, shot }) => <ProductionShotGroup key={shot.id} sceneTitle={scene.title} sceneSequence={scene.sequence} shot={shot} busyKey={busyKey} selectedTier={selectedTier} locale={locale} t={t} onAction={action} />)}</div> : <EmptyModule title={t("movieBody.scenes.noShots")} text={t("movieDeep.addShotBeforeProduction")} />}
+      {shots.length ? <div className="movie-production-groups">{shots.map(({ scene, shot }) => <ProductionShotGroup key={shot.id} submitRender={submitRender} sceneTitle={scene.title} sceneSequence={scene.sequence} shot={shot} busyKey={busyKey} selectedTier={selectedTier} locale={locale} t={t} onAction={action} />)}</div> : <EmptyModule title={t("movieBody.scenes.noShots")} text={t("movieDeep.addShotBeforeProduction")} />}
     </section>
     <ModuleIntro icon={<ShieldCheck size={18} />} title={t("movieDeep.noFootage")} text={t("movieDeep.finishSaved")} />
   </div>;
@@ -1368,7 +1277,7 @@ function ProductionCheckpointSummary({ checkpoint, recoveringJobId, onRecover }:
   </section>;
 }
 
-function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selectedTier, locale, t, onAction }: { sceneTitle: string; sceneSequence: number; shot: MovieShot; busyKey: string; selectedTier: MovieResolutionTier; locale: string; t: (key: string, variables?: Record<string, string>) => string; onAction: (key: string, work: () => Promise<unknown>) => Promise<void> }) {
+function ProductionShotGroup({ submitRender, sceneTitle, sceneSequence, shot, busyKey, selectedTier, locale, t, onAction }: { submitRender: ReturnType<typeof useMovieRenderOperation>; sceneTitle: string; sceneSequence: number; shot: MovieShot; busyKey: string; selectedTier: MovieResolutionTier; locale: string; t: (key: string, variables?: Record<string, string>) => string; onAction: (key: string, work: () => Promise<unknown>) => Promise<void> }) {
   const versions = [...(shot.productionVersions ?? [])].sort((a, b) => b.versionNumber - a.versionNumber);
   const keyframe = versions.find((version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval");
   const approvedKeyframe = versions.find((version) => version.stage === "ApprovedKeyframe" && version.status === "Approved");
@@ -1377,43 +1286,26 @@ function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selecte
   const renderFailed = render?.execution?.status === "Failed";
   const renderCancelled = render?.execution?.status === "Cancelled";
   const takes = [...(shot.takes ?? [])].sort((a, b) => b.versionNumber - a.versionNumber);
-  const hasPendingRetry = useSyncExternalStore(
-    (listener) => subscribeToPendingMovieRenderRetry(shot.id, listener),
-    () => hasPendingMovieRenderRetry(shot.id),
-    () => false,
-  );
+  const intent = productionIntentForTier(selectedTier);
+  const target = { shotId: shot.id, sourceVersionId: motionPreview?.id ?? "", previousRenderId: render?.id ?? null, ...intent };
+  const saved = useSyncExternalStore(submitRender.subscribe, () => submitRender.status(target), () => "none");
   const isBusy = (action: string) => busyKey === `${shot.id}:${action}`;
-  async function queueConfirmedRender() {
-    const pending = readPendingMovieRenderOperation(shot.id);
-    if (pending) {
-      const result = await api.queueMovieProductionRender(shot.id, pending.input, pending.idempotencyKey);
-      clearPendingMovieRenderOperation(shot.id);
-      return result;
-    }
+  const dispatch = (operation: { input: Parameters<typeof api.queueMovieProductionRender>[1]; idempotencyKey: string }) =>
+    queueMovieRenderWithReceipt(shot.id, operation.input, operation.idempotencyKey);
 
-    const intent = productionIntentForTier(selectedTier);
+  async function queueConfirmedRender() {
     const preflight = await api.getMovieProductionPreflight(shot.id, {
       sourceVersionId: motionPreview!.id,
       targetResolution: intent.targetResolution,
       qualityTier: intent.qualityTier,
     });
     const quote = readProductionRenderQuote(preflight);
+    const priceIntent = preflight.priceIntent ?? { expectedMaximumAmountUsd: quote.estimatedProviderCostUsd, currency: quote.currency, quoteFingerprint: quote.quoteFingerprint };
     const amount = formatMovieProductionRenderQuote(quote, locale);
     const retry = Boolean(render);
     const prompt = `${t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass")}\n${t("movieBody.production.maximumEstimatedPrice")}: ${amount}\n${t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier })}`;
     if (!window.confirm(prompt)) return;
-    const confirmedInput = bindMovieProductionRenderQuote({
-      sourceVersionId: motionPreview!.id,
-      targetResolution: intent.targetResolution,
-      qualityTier: intent.qualityTier,
-      label: retry ? "Master retry" : "Master pass",
-    }, quote);
-    const input = { ...confirmedInput, expectedMaximumAmountUsd: quote.estimatedProviderCostUsd };
-    const operation = { idempotencyKey: createMovieRenderIdempotencyKey(), input };
-    persistPendingMovieRenderOperation(shot.id, operation);
-    const result = await api.queueMovieProductionRender(shot.id, operation.input, operation.idempotencyKey);
-    clearPendingMovieRenderOperation(shot.id);
-    return result;
+    return submitRender.submit(target, priceIntent, dispatch, true);
   }
 
   return <article className="movie-production-group">
@@ -1428,7 +1320,11 @@ function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selecte
       {keyframe && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-keyframe`, () => api.reviewMovieProductionVersion(keyframe.id, { approve: true, reason: "Source frame approved in Production." }))}>{isBusy("approve-keyframe") ? "Approving…" : "Approve source frame"}</button>}
       {approvedKeyframe && !motionPreview && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:motion-preview`, () => api.createMovieMotionPreview(shot.id, { sourceVersionId: approvedKeyframe.id, label: "Motion check" }))}>{isBusy("motion-preview") ? "Preparing…" : "Create motion check"}</button>}
       {motionPreview?.status === "PendingApproval" && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-motion`, () => api.reviewMovieProductionVersion(motionPreview.id, { approve: true, reason: "Motion check approved in Production." }))}>{isBusy("approve-motion") ? "Approving…" : "Approve motion check"}</button>}
-      {motionPreview?.status === "Approved" && (!render || renderFailed || renderCancelled) && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:render`, queueConfirmedRender)}>{isBusy("render") ? t("movieBody.production.checkingQuote") : render || hasPendingRetry ? "Retry master pass" : "Create master pass"}</button>}
+      {motionPreview?.status === "Approved" && (!render || renderFailed || renderCancelled) && <>
+        {saved === "unowned" && <span role="status">{t("movieBody.production.unownedRender")}</span>}
+        {(saved === "pending" || saved === "unavailable") && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:render`, () => submitRender.retry(target, dispatch))}>Retry master pass</button>}
+        {saved !== "unavailable" && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:render`, queueConfirmedRender)}>{isBusy("render") ? t("movieBody.production.checkingQuote") : saved !== "none" ? t("movieBody.production.reviewCurrentQuote") : render ? "Retry master pass" : "Create master pass"}</button>}
+      </>}
       {render?.execution?.status === "Succeeded" && !takes.some((take) => take.generationJobId === render.generationJobId) && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:take`, () => api.createMovieTakeFromProduction(render.id, { label: "Master take" }))}>{isBusy("take") ? "Saving…" : "Save as take"}</button>}
     </div>
     {versions.length ? <div className="movie-production-version-list"><span className="movie-production-subhead">Work history</span>{versions.map((version) => <ProductionVersionCard key={version.id} version={version} shot={shot} busyKey={busyKey} onAction={onAction} />)}</div> : <div className="movie-production-empty-line">No work passes yet. Start from an approved visual plan.</div>}
