@@ -2414,7 +2414,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             || take.SelectedAt is not null
             || take.FinalizedAt is not null
             || take.ArchivedAt is not null
-            || !IsShotExecutionPlaceholder(take.MetadataJson))
+            || !MovieShotExecutionService.IsShotExecutionPlaceholder(take.MetadataJson))
             return false;
 
         return !await db.MovieTakeApprovals.AsNoTracking().AnyAsync(item => item.MovieTakeId == take.Id, cancellationToken)
@@ -2423,25 +2423,6 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             && !await db.MovieRegenerationRequests.AsNoTracking().AnyAsync(item => item.ResultingTakeId == take.Id, cancellationToken)
             && !await db.MovieTakes.AsNoTracking().AnyAsync(item => item.RetryOfTakeId == take.Id, cancellationToken)
             && !await db.MovieShots.AsNoTracking().AnyAsync(item => item.SelectedTakeId == take.Id || item.FinalTakeId == take.Id, cancellationToken);
-    }
-
-    private static bool IsShotExecutionPlaceholder(string? metadataJson)
-    {
-        if (string.IsNullOrWhiteSpace(metadataJson)) return false;
-        try
-        {
-            using var metadata = JsonDocument.Parse(metadataJson);
-            return metadata.RootElement.TryGetProperty("execution", out var execution)
-                && execution.ValueKind == JsonValueKind.String
-                && string.Equals(execution.GetString(), MovieShotExecutionOperations.ImageToVideo, StringComparison.Ordinal)
-                && metadata.RootElement.TryGetProperty("idempotencyKey", out var idempotencyKey)
-                && idempotencyKey.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(idempotencyKey.GetString());
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
     }
 
     // Legacy scene/shot clips persist the character-continuity snapshot in

@@ -942,6 +942,8 @@ public sealed class MovieShotExecutionService(
         CancellationToken cancellationToken)
     {
         var pendingTakes = await db.MovieTakes
+            .AsNoTracking()
+            .Include(item => item.MovieClip)
             .Where(item => item.MovieShotId == shotId
                 && item.GenerationJobId == null
                 && item.MovieClipId.HasValue
@@ -949,7 +951,6 @@ public sealed class MovieShotExecutionService(
             .ToListAsync(cancellationToken);
         var staleBefore = DateTime.UtcNow - AbandonedPlaceholderAge;
         var hasMatchingPendingPlaceholder = false;
-        var removedPlaceholder = false;
 
         foreach (var take in pendingTakes)
         {
@@ -957,42 +958,28 @@ public sealed class MovieShotExecutionService(
             var storedKey = ReadCandidateIdempotencyKey(take.MetadataJson);
             var keyMatchesRequest = storedKey is not null
                 && candidateKeys.Any(candidateKey => string.Equals(candidateKey, storedKey, StringComparison.Ordinal));
-            var clipId = take.MovieClipId;
-            var clip = clipId.HasValue
-                ? await db.MovieClips.SingleOrDefaultAsync(item => item.Id == clipId.Value, cancellationToken)
-                : null;
-            var referencedByJob = clipId.HasValue && await db.GenerationJobs.AsNoTracking()
-                .AnyAsync(job => job.JobType == GenerationJobTypes.MovieClipGenerate
-                    && job.InputJson.Contains(clipId.Value.ToString()), cancellationToken);
-
-            // A crash before GenerationJobService.CreateAsync leaves only this
-            // unlinked placeholder. Reclaim it after a generous lease only if
-            // no persisted job references the clip and neither row is linked.
+            // A crash can leave a batch snapshot shared with an earlier, committed take.
+            // Use the same durable ownership checks as an interrupted save.
             if (take.CreatedAt < staleBefore
                 && take.Status == MovieTakeStatuses.Queued
-                && !referencedByJob
-                && (clip is null || clip.GenerationJobId is null))
-            {
-                db.MovieTakes.Remove(take);
-                if (clip is not null) db.MovieClips.Remove(clip);
-                removedPlaceholder = true;
+                && take.MovieClip is { GenerationJobId: null } clip
+                && !await RemoveSpeculativeClipAsync(clip, take, storedKey))
                 continue;
-            }
 
             if (keyMatchesRequest) hasMatchingPendingPlaceholder = true;
         }
 
-        if (removedPlaceholder) await db.SaveChangesAsync(cancellationToken);
         return hasMatchingPendingPlaceholder;
     }
 
-    private static bool IsShotExecutionPlaceholder(string? metadataJson)
+    internal static bool IsShotExecutionPlaceholder(string? metadataJson)
     {
         if (string.IsNullOrWhiteSpace(metadataJson)) return false;
         try
         {
             using var metadata = JsonDocument.Parse(metadataJson);
-            return metadata.RootElement.TryGetProperty("execution", out var execution)
+            return metadata.RootElement.ValueKind == JsonValueKind.Object
+                && metadata.RootElement.TryGetProperty("execution", out var execution)
                 && execution.ValueKind == JsonValueKind.String
                 && string.Equals(execution.GetString(), MovieShotExecutionOperations.ImageToVideo, StringComparison.Ordinal)
                 && metadata.RootElement.TryGetProperty("queuedInputFingerprint", out var fingerprint)
