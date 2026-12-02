@@ -193,6 +193,8 @@ export type AdminUsageSummary = {
   totalCustomerChargesUsd: number;
   pendingEstimatedProviderCostUsd: number;
   anomalousCount: number;
+  overReversedTransactionCount: number;
+  excessReversedAmountUsd: number;
   currency: string;
 };
 export type AdminUsageFeatureBreakdown = { feature: string; transactionCount: number; successfulCount: number; failedCount: number; cancelledCount: number; providerCostUsd: number; customerChargesUsd: number };
@@ -202,7 +204,7 @@ export type AdminUsageUserBreakdown = { userId: string; email: string | null; di
 export type AdminUsageStatusBreakdown = { status: string; transactionCount: number; successfulCount: number; failedCount: number; cancelledCount: number; providerCostUsd: number; customerChargesUsd: number };
 export type AdminUsageBreakdowns = { byFeature: AdminUsageFeatureBreakdown[]; byDay: AdminUsageDailyBreakdown[]; byWorkspace: AdminUsageWorkspaceBreakdown[]; byUser: AdminUsageUserBreakdown[]; byStatus: AdminUsageStatusBreakdown[] };
 export type AdminUsageTransaction = {
-  id: string; createdAt: string; completedAt: string | null; workspaceId: string; workspaceName: string; userId: string; userEmail: string | null; userDisplayName: string; projectId: string | null; conversationId: string | null; generationJobId: string | null; feature: string; status: string; provider: string; model: string; inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null; imageInputTokens: number | null; imageOutputTokens: number | null; latencyMs: number | null; estimatedProviderCostUsd: number | null; providerCostUsd: number; chargedAmount: number; grossChargedAmount: number; reversedAmount: number; currency: string; costBasis: string | null; pricingVersion: string | null; pricingSnapshotJson: string | null; safeMetadataJson: string | null; failureCode: string | null; isAnomalous: boolean; anomalyCode: string | null; refundedAt: string | null;
+  id: string; createdAt: string; completedAt: string | null; workspaceId: string; workspaceName: string; userId: string; userEmail: string | null; userDisplayName: string; projectId: string | null; conversationId: string | null; generationJobId: string | null; feature: string; status: string; provider: string; model: string; inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null; imageInputTokens: number | null; imageOutputTokens: number | null; latencyMs: number | null; estimatedProviderCostUsd: number | null; providerCostUsd: number; chargedAmount: number; grossChargedAmount: number; reversedAmount: number; isOverReversed: boolean; excessReversedAmount: number; currency: string; costBasis: string | null; pricingVersion: string | null; pricingSnapshotJson: string | null; safeMetadataJson: string | null; failureCode: string | null; isAnomalous: boolean; anomalyCode: string | null; refundedAt: string | null;
 };
 export type AdminUsageTransactionList = { items: AdminUsageTransaction[]; page: number; pageSize: number; totalCount: number; totalPages: number };
 export type AdminUsageReport = { summary: AdminUsageSummary; breakdowns: AdminUsageBreakdowns; transactions: AdminUsageTransactionList };
@@ -253,6 +255,8 @@ export type AdminUsageOperations = {
   imageOutputTokens: number;
   providerCostUsd: number;
   customerChargesUsd: number;
+  overReversedTransactionCount: number;
+  excessReversedAmountUsd: number;
   pendingEstimatedProviderCostUsd: number;
   byFeature: { feature: string; requestCount: number; completedRequestCount: number; failedRequestCount: number; pendingRequestCount: number; inputTokens: number; cachedInputTokens: number; outputTokens: number; imageInputTokens: number; imageOutputTokens: number; providerCostUsd: number; customerChargesUsd: number }[];
 };

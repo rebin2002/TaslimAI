@@ -420,7 +420,9 @@ public sealed class AdminOperationsService(
             ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
             ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
             ProviderCostUsd = group.Sum(item => (double)item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => (double)(item.ChargedAmount - item.ReversedAmount)),
+            CustomerChargesUsd = group.Sum(item => (double)(item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m)),
+            OverReversedTransactionCount = group.Count(item => item.ReversedAmount > item.ChargedAmount),
+            ExcessReversedAmountUsd = group.Sum(item => item.ReversedAmount > item.ChargedAmount ? (double)(item.ReversedAmount - item.ChargedAmount) : 0d),
             PendingEstimatedProviderCostUsd = group.Sum(item => item.Status == UsageTransactionStatus.Pending ? (double)(item.EstimatedProviderCostUsd ?? 0m) : 0d),
         }).SingleOrDefaultAsync(cancellationToken);
         var features = await usage.GroupBy(item => item.Feature).Select(group => new
@@ -436,7 +438,7 @@ public sealed class AdminOperationsService(
             ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
             ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
             ProviderCostUsd = group.Sum(item => (double)item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => (double)(item.ChargedAmount - item.ReversedAmount)),
+            CustomerChargesUsd = group.Sum(item => (double)(item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m)),
         }).ToArrayAsync(cancellationToken);
 
         return new AdminUsageOperationsDto(
@@ -451,6 +453,8 @@ public sealed class AdminOperationsService(
             summary?.ImageOutputTokens ?? 0,
             (decimal)(summary?.ProviderCostUsd ?? 0d),
             (decimal)(summary?.CustomerChargesUsd ?? 0d),
+            summary?.OverReversedTransactionCount ?? 0,
+            (decimal)(summary?.ExcessReversedAmountUsd ?? 0d),
             (decimal)(summary?.PendingEstimatedProviderCostUsd ?? 0d),
             features.Select(item => new AdminUsageFeatureOperationsDto(
                 item.Feature.ToString(), item.RequestCount, item.CompletedRequestCount, item.FailedRequestCount, item.PendingRequestCount,

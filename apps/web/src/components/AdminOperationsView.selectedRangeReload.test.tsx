@@ -185,7 +185,7 @@ function dashboardFor(range: AdminOperationsRange): AdminOperationsDashboard {
     usage: {
       requestCount: 120, completedRequestCount: 110, failedRequestCount: 6, pendingRequestCount: 4,
       inputTokens: 1000, cachedInputTokens: 200, outputTokens: 500, imageInputTokens: 10, imageOutputTokens: 20,
-      providerCostUsd: 1.25, customerChargesUsd: 2.5, pendingEstimatedProviderCostUsd: 0.1,
+      providerCostUsd: 1.25, customerChargesUsd: 2.5, overReversedTransactionCount: 0, excessReversedAmountUsd: 0, pendingEstimatedProviderCostUsd: 0.1,
       byFeature: [{ feature: "movie", requestCount: 40, completedRequestCount: 38, failedRequestCount: 2, pendingRequestCount: 0, inputTokens: 400, cachedInputTokens: 20, outputTokens: 120, imageInputTokens: 0, imageOutputTokens: 8, providerCostUsd: 0.5, customerChargesUsd: 1 }],
     },
     usersAndWorkspaces: { totalUsers: 50, activeUsers: 40, disabledUsers: 10, totalWorkspaces: 20, personalWorkspaces: 15, businessWorkspaces: 4, archivedWorkspaces: 1 },

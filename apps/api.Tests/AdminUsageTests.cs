@@ -63,7 +63,7 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
-    public async Task Over_reversed_usage_preserves_admin_audit_amounts_without_changing_credits()
+    public async Task Over_reversed_usage_reconciles_customer_and_admin_net_while_preserving_audit_amounts()
     {
         using var customer = factory.CreateClient();
         var auth = await Register(customer, "Refunded Usage Customer");
@@ -115,12 +115,23 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         await AddAdminRole(adminAuth.User.Email!);
         var detail = await admin.GetFromJsonAsync<AdminUsageTransactionDto>(detailRoute);
         Assert.NotNull(detail);
+        Assert.Equal(0m, detail.ChargedAmount);
         Assert.Equal(1m, detail.GrossChargedAmount);
         Assert.Equal(2m, detail.ReversedAmount);
-        Assert.Equal(-1m, detail.ChargedAmount);
+        Assert.True(detail.IsOverReversed);
+        Assert.Equal(1m, detail.ExcessReversedAmount);
+        Assert.False(detail.IsAnomalous);
+        Assert.Null(detail.AnomalyCode);
         var report = await admin.GetFromJsonAsync<AdminUsageReportDto>($"/api/admin/usage/report?workspaceId={workspaceId}");
         Assert.NotNull(report);
-        Assert.Equal(-1m, report.Summary.TotalCustomerChargesUsd);
+        Assert.Equal(0m, report.Summary.TotalCustomerChargesUsd);
+        Assert.Equal(1, report.Summary.OverReversedTransactionCount);
+        Assert.Equal(1m, report.Summary.ExcessReversedAmountUsd);
+        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByFeature).CustomerChargesUsd);
+        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByDay).CustomerChargesUsd);
+        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByWorkspace).CustomerChargesUsd);
+        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByUser).CustomerChargesUsd);
+        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByStatus).CustomerChargesUsd);
         Assert.Equal(detail, Assert.Single(report.Transactions.Items));
 
         Assert.Equal(originalCredits, await credits.ToArrayAsync());

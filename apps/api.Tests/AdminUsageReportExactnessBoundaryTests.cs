@@ -60,6 +60,33 @@ public sealed class AdminUsageReportExactnessBoundaryTests
         Assert.Contains("\"totalCustomerChargesUsd\":0.00000003", json, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Over_reversed_rows_are_clamped_and_reported_as_excess_without_changing_audit_amounts()
+    {
+        await using var fixture = await BoundaryFixture.CreateAsync();
+        fixture.AddTransaction(fixture.Workspaces[0], fixture.Users[0], UsageTransactionStatus.Refunded, 0.25m, 1m, 2m);
+        await fixture.SaveChangesAsync();
+
+        var report = await fixture.Service.GetReportAsync(fixture.FullRange);
+
+        Assert.Equal(0m, report.Summary.TotalCustomerChargesUsd);
+        Assert.Equal(1, report.Summary.OverReversedTransactionCount);
+        Assert.Equal(1m, report.Summary.ExcessReversedAmountUsd);
+        Assert.Equal(0, report.Summary.AnomalousCount);
+        Assert.All(report.Breakdowns.ByFeature, item => Assert.Equal(0m, item.CustomerChargesUsd));
+        Assert.All(report.Breakdowns.ByDay, item => Assert.Equal(0m, item.CustomerChargesUsd));
+        Assert.All(report.Breakdowns.ByWorkspace, item => Assert.Equal(0m, item.CustomerChargesUsd));
+        Assert.All(report.Breakdowns.ByUser, item => Assert.Equal(0m, item.CustomerChargesUsd));
+        Assert.All(report.Breakdowns.ByStatus, item => Assert.Equal(0m, item.CustomerChargesUsd));
+
+        var row = Assert.Single(report.Transactions.Items);
+        Assert.Equal(0m, row.ChargedAmount);
+        Assert.Equal(1m, row.GrossChargedAmount);
+        Assert.Equal(2m, row.ReversedAmount);
+        Assert.True(row.IsOverReversed);
+        Assert.Equal(1m, row.ExcessReversedAmount);
+    }
+
     /// <summary>
     /// The fix orders the status breakdown by <c>item.Status, Ordinal</c> on the
     /// displayed name, and no existing test asserts that leg. It also pins that the
