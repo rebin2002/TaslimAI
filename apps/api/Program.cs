@@ -53,6 +53,7 @@ builder.Services.AddControllersWithViews(options =>
         // every double-submit rejection returns the same CSRF_VALIDATION_FAILED envelope.
         options.Filters.AddService<AntiforgeryFailureEnvelopeFilter>(
             AntiforgeryFailureEnvelopeFilter.EnvelopeOrder);
+        options.Filters.AddService<PublicFreeTierRuntimeAdmissionFilter>();
     })
     .ConfigureApiBehaviorOptions(options =>
     {
@@ -265,7 +266,14 @@ builder.Services.AddSingleton<IUpscalingProvider, UnavailableUpscalingProvider>(
 builder.Services.AddScoped<IProviderResilienceStore, EfProviderResilienceStore>();
 builder.Services.AddScoped<IProviderResilienceOrchestrator, ProviderResilienceOrchestrator>();
 builder.Services.AddScoped<IProviderBenchmarkService, ProviderBenchmarkService>();
-builder.Services.AddSingleton<IProviderCostGuard, AllowAllProviderCostGuard>();
+builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
+builder.Services.AddScoped(sp => sp.GetRequiredService<IOptions<PublicFreeTierPolicyOptions>>().Value);
+builder.Services.AddScoped<NpgsqlPublicFreeTierSpendLedger>();
+builder.Services.AddScoped<IPublicFreeTierSpendLedger>(sp =>
+    sp.GetRequiredService<NpgsqlPublicFreeTierSpendLedger>().BindToPrincipal(
+        sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.User ?? new ClaimsPrincipal()));
+builder.Services.AddScoped<PublicFreeTierRuntimeAdmissionFilter>();
+builder.Services.AddSingleton<IProviderCostGuard, ConfiguredProviderCostGuard>();
 builder.Services.AddSingleton(TimeProvider.System);
 // Academic Research Studio integration lane: Phase B evidence services + persistence and
 // the Phase C workflow engine over the shared context. The deterministic Plan handler is
