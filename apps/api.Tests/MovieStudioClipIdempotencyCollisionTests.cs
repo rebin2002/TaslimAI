@@ -174,8 +174,8 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         var clipsBefore = await ClipCountAsync(fixture.Project.Project.Id);
 
         var responses = await Task.WhenAll(
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload, null, key),
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload, null, key));
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, payload, idempotencyKey: key),
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, payload, idempotencyKey: key));
 
         var bodies = await Task.WhenAll(responses.Select(ReadGenerationAsync));
         Assert.All(responses, response => Assert.Equal(HttpStatusCode.Accepted, response.StatusCode));
@@ -205,8 +205,8 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         var clipsBefore = await ClipCountAsync(fixture.Project.Project.Id);
 
         var responses = await Task.WhenAll(
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Canonical race clip" }, null, key),
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Different title on the same key" }, null, key));
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "Canonical race clip" }, idempotencyKey: key),
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "Different title on the same key" }, idempotencyKey: key));
         var bodies = await Task.WhenAll(responses.Select(response => response.Content.ReadAsStringAsync()));
 
         // Either request can win the claim, so the outcome is asserted by role rather than
@@ -245,8 +245,8 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         var clipsBefore = await ClipCountAsync(fixture.Project.Project.Id);
 
         var responses = await Task.WhenAll(
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "First separate take" }, null, firstKey),
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Second separate take" }, null, secondKey));
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "First separate take" }, idempotencyKey: firstKey),
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "Second separate take" }, idempotencyKey: secondKey));
         Assert.All(responses, response => Assert.Equal(HttpStatusCode.Accepted, response.StatusCode));
         var bodies = await Task.WhenAll(responses.Select(ReadGenerationAsync));
 

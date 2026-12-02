@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -264,7 +265,7 @@ public sealed class MovieClipDurationAdmissionTests : IClassFixture<MovieClipDur
         var input = System.Text.Json.JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson)!;
         Assert.Equal("720p", input.SourceResolution);
         Assert.Equal("720p", input.TargetResolution);
-        Assert.Equal("Standard", input.QualityTier);
+        Assert.Equal(MovieQualityLevels.Standard.ToLowerInvariant(), input.QualityTier);
         Assert.Equal("native", input.ProcessingPath);
         Assert.Equal(5, input.DurationSeconds);
         Assert.Equal(GenerationJobStatus.Queued, job.Status);
@@ -545,12 +546,26 @@ public sealed class MovieClipDurationAdmissionTests : IClassFixture<MovieClipDur
             movie.AdditionalInstructions = new string('x', 20);
             await db.SaveChangesAsync();
         }
+        var provider = Assert.IsType<FakeMovieVideoProvider>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, fixture.Shot.Id, fixture.Owner.User.Id);
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        using var quoteResponse = await client.GetAsync(
+            $"/api/movie-studio/shots/{fixture.Shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=720p&qualityTier=Standard");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var preflight = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(preflight.PriceIntent);
         var countBefore = await db.UsageTransactions.CountAsync();
         var versionCountBefore = await db.MovieProductionVersions.CountAsync();
 
         using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, $"/api/movie-studio/shots/{fixture.Shot.Id}/production/render",
-            new { sourceVersionId = approvedMotion.Id, title = "Short", label = "Unsupported description", confirmationAccepted = true },
+            new { sourceVersionId = approvedMotion.Id, title = "Short", label = "Unsupported description",
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
             idempotencyKey: "production-prompt-overflow-admission");
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
         Assert.Contains("MOVIE_CLIP_PROMPT_UNSUPPORTED",

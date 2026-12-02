@@ -567,6 +567,7 @@ public sealed class MovieShotExecutionService(
                     InternalCostEstimate = estimate.ToGenerationCostEstimate(),
                     InternalCostEstimateJson = estimate.ToJson(),
                     InputJson = inputJson,
+                    InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, take),
                 }, cancellationToken, candidateKeys[index - 1]);
             }
             catch (GenerationJobValidationException exception) when (exception.Code == "IDEMPOTENCY_KEY_REUSED")
@@ -608,15 +609,12 @@ public sealed class MovieShotExecutionService(
                 throw;
             }
 
-            // The worker may claim immediately after CreateAsync. Detaching prevents
-            // a stale tracked job from overwriting its concurrency state when the
-            // clip and take links are persisted.
+            // The shared job service committed clip/take ownership before making the
+            // job claimable. Detach its returned entity, then mirror those links in
+            // memory for the response without issuing a post-enqueue database write.
             db.Entry(job).State = EntityState.Detached;
             clip.GenerationJobId = job.Id;
             take.GenerationJobId = job.Id;
-            await db.SaveChangesAsync(cancellationToken);
-            // Attach only after persistence; otherwise EF treats the detached
-            // job returned by the shared job service as a new graph node.
             take.GenerationJob = job;
             candidates.Add(take);
         }

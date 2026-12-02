@@ -131,6 +131,12 @@ public sealed class MovieProductionGenerationOrchestrator(
         var normalizedKey = NormalizeIdempotencyKey(request.IdempotencyKey);
         var operationKey = normalizedKey;
         var isRetry = request.RetryOfJobId.HasValue;
+        // Cheap caller-controlled bounds are independent of provider pricing and
+        // must reject before a quote lookup or any speculative production state.
+        var normalizedLabel = CleanBounded(request.Label, 160);
+        if (!string.IsNullOrWhiteSpace(request.Title) && request.Title.Trim().Length > 160)
+            throw new MovieProductionValidationException(
+                "PRODUCTION_TITLE_TOO_LARGE", "The production title must be 160 characters or fewer.");
         if ((request.ConfirmationAccepted || isRetry) && string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint))
             throw new MovieProductionValidationException(
                 "MOVIE_SCENE_QUOTE_REQUIRED",
@@ -140,10 +146,6 @@ public sealed class MovieProductionGenerationOrchestrator(
             throw new MovieProductionValidationException(
                 "MOVIE_PRODUCTION_QUOTE_REQUIRED",
                 "Run the read-only production preflight and provide its current maximum USD quote before queueing.");
-        if (!request.ConfirmationAccepted && !isRetry)
-            throw new MovieProductionValidationException(
-                "GENERATION_CONFIRMATION_REQUIRED",
-                "Review the current maximum USD quote and explicitly confirm before queueing this production render.");
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .Include(item => item.ProductionVersions)
@@ -151,23 +153,19 @@ public sealed class MovieProductionGenerationOrchestrator(
         if (shot is null || !await collaboration.HasPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Generate, cancellationToken))
             return null;
 
-        // Validate the user-supplied label before any speculative clip, job or usage
-        // reservation is created. The label used to be validated only when the
-        // production version was constructed, after the generation job was queued.
-        var normalizedLabel = CleanBounded(request.Label, 160);
-        // Match the API's existing 160-character title contract before a
-        // continuity snapshot, speculative clip, job, or cost reservation exists.
-        // A rejected title must not leave paid-generation state behind.
-        if (!string.IsNullOrWhiteSpace(request.Title) && request.Title.Trim().Length > 160)
-            throw new MovieProductionValidationException(
-                "PRODUCTION_TITLE_TOO_LARGE", "The production title must be 160 characters or fewer.");
+        // Existing requests are checked against raw current timing first. If the
+        // shot was edited beyond one-clip bounds, it is changed replay intent and
+        // must conflict with its key instead of bypassing replay as a fresh request.
+        var requestedClipDurationSeconds = shot.DurationSeconds
+            ?? shot.Scene.DurationSeconds
+            ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
+        var existing = await FindExistingAsync(
+            userId, shot, request, normalizedKey, requestedClipDurationSeconds, cancellationToken);
+        if (existing is not null)
+            return existing;
 
         var durationSeconds = ResolveSingleClipDuration(
             shot.DurationSeconds, shot.Scene.DurationSeconds, shot.Scene.MovieProject.DurationSeconds);
-        var existing = await FindExistingAsync(
-            userId, shot, request, normalizedKey, durationSeconds, cancellationToken);
-        if (existing is not null)
-            return existing;
 
         var source = await db.MovieProductionVersions.FirstOrDefaultAsync(
             item => item.Id == request.ApprovedSourceVersionId && item.MovieShotId == request.MovieShotId,
@@ -234,6 +232,10 @@ public sealed class MovieProductionGenerationOrchestrator(
             throw new MovieProductionValidationException(
                 "MOVIE_PRODUCTION_QUOTE_STALE",
                 "The selected adapter or maximum USD price changed after preview. Refresh the quote before queueing.");
+        if (!request.ConfirmationAccepted && !isRetry)
+            throw new MovieProductionValidationException(
+                "GENERATION_CONFIRMATION_REQUIRED",
+                "Review the current maximum USD quote and explicitly confirm before queueing this production render.");
 
         await referenceReadiness.EnsureCanGenerateAsync(
             userId,

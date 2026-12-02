@@ -778,8 +778,10 @@ public sealed class MovieStudioIdempotencyTests : IClassFixture<MovieOperational
             new { title = "Unsupported processing intent", upscalingRequested, processingPath },
             idempotencyKey: key);
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, rejected.StatusCode);
-        Assert.Contains("MOVIE_GENERATION_OPTIONS_UNSUPPORTED",
-            await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        var rejection = upscalingRequested
+            ? "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED"
+            : "MOVIE_GENERATION_OPTIONS_UNSUPPORTED";
+        Assert.Contains(rejection, await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();

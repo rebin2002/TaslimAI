@@ -98,7 +98,9 @@ public sealed class MovieApprovedQuoteConfirmationTests
 
         string providerKey;
         string selectedModelKey;
-        int durationSeconds;
+        var generatePath = $"/api/movie-studio/shots/{movie.Shot.Id}/generate";
+        const string title = "Do not queue using another model's quote";
+        Guid selectedModelRouteId;
         int snapshotsBefore;
         int clipsBefore;
         int jobsBefore;
@@ -112,15 +114,16 @@ public sealed class MovieApprovedQuoteConfirmationTests
             providerKey = provider.Key;
             selectedModelKey = Assert.IsType<string>(provider.SceneClipPricingModelKey);
             var differentModelKey = selectedModelKey + "-unverified";
+            var selectedModelRoute = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+                db, providerKey, selectedModelKey,
+                basePriceUsdPerSecondMin: 0.001m,
+                basePriceUsdPerSecondMax: 0.002m);
+            selectedModelRouteId = selectedModelRoute.Id;
             await MovieOperationalFixtures.AddMoviePricingRouteAsync(
                 db, providerKey, differentModelKey,
                 basePriceUsdPerSecondMin: 0.01m,
                 basePriceUsdPerSecondMax: 0.02m);
 
-            durationSeconds = await db.MovieShots.AsNoTracking()
-                .Where(item => item.Id == movie.Shot.Id)
-                .Select(item => item.DurationSeconds ?? item.Scene.DurationSeconds ?? 60)
-                .SingleAsync();
             snapshotsBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(
                 item => item.MovieProjectId == movie.Project.Project.Id);
             clipsBefore = await db.MovieClips.CountAsync(
@@ -131,24 +134,25 @@ public sealed class MovieApprovedQuoteConfirmationTests
                 .Calls(FakeProviderKind.Movie);
         }
 
-        // This amount exactly matches the other model's $0.02/second route.
-        var wrongModelMaximumUsd = durationSeconds * 0.02m;
+        // Obtain a real confirmation against the selected model's priced route,
+        // then remove that route while leaving the different model's higher
+        // quote in place. A quote for another model cannot authorize this one.
+        var confirmedRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, generatePath, new { title });
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var selectedModelRoute = await db.ProviderCapabilityPricings
+                .SingleAsync(item => item.Id == selectedModelRouteId);
+            db.ProviderCapabilityPricings.Remove(selectedModelRoute);
+            await db.SaveChangesAsync();
+        }
+
         using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
             client,
             HttpMethod.Post,
-            $"/api/movie-studio/shots/{movie.Shot.Id}/generate",
-            new
-            {
-                title = "Do not queue using another model's quote",
-                sourceResolution = "1080p",
-                targetResolution = "1080p",
-                qualityTier = DirectorQualityLevels.Standard,
-                processingPath = "native",
-                confirmationAccepted = true,
-                expectedProviderKey = providerKey,
-                expectedProviderModelKey = selectedModelKey,
-                expectedProviderCostUsd = wrongModelMaximumUsd,
-            },
+            generatePath,
+            confirmedRequest,
             idempotencyKey: "movie-wrong-model-price-must-not-queue");
 
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
@@ -184,6 +188,8 @@ public sealed class MovieApprovedQuoteConfirmationTests
         var db = services.GetRequiredService<TaslimDbContext>();
         var provider = Assert.IsType<FakeMovieVideoProvider>(services.GetRequiredService<IMovieVideoProvider>());
         var modelKey = Assert.IsType<string>(provider.SceneClipPricingModelKey);
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, movie.Shot.Id, movie.Owner.User.Id);
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, modelKey);
 
         var preflightPath = $"/api/movie-studio/shots/{movie.Shot.Id}/production/preflight"

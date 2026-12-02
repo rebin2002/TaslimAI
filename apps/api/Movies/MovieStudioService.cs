@@ -1547,20 +1547,6 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     {
         var shot = await db.MovieShots.Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide).FirstOrDefaultAsync(item => item.Id == shotId, cancellationToken);
         if (shot is null || !await collaboration.HasPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Generate, cancellationToken)) return null;
-        var durationSeconds = MovieStudioClipIdempotency.ResolveDurationSeconds(shot.Scene.MovieProject, shot.Scene, shot);
-        if (!MovieDurationBudgetPolicy.IsSupportedSingleClipDuration(durationSeconds))
-            throw new GenerationJobValidationException(
-                MovieDurationBudgetPolicy.SingleClipDurationUnsupportedCode,
-                MovieDurationBudgetPolicy.SingleClipDurationUnsupportedMessage);
-        var readiness = MovieShotReadiness.Evaluate(shot);
-        if (!readiness.Ready) throw new MovieStudioValidationException($"Shot is not ready for generation. {readiness.Summary}");
-        await referenceReadiness.EnsureCanGenerateAsync(
-            userId,
-            shot.Id,
-            request.AllowReferenceReadinessOverride,
-            request.ReferenceReadinessOverrideReason,
-            MovieReferenceReadinessOverrideSources.LegacyShotGeneration,
-            cancellationToken);
         return await QueueClipAsync(userId, shot.Scene.MovieProject, shot.Scene, shot, request, cancellationToken, idempotencyKey);
     }
 
@@ -1599,18 +1585,6 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     {
         // Normalize and validate the key before any speculative MovieClip or snapshot write.
         var normalizedKey = MovieStudioClipIdempotency.NormalizeKey(idempotencyKey);
-        // This legacy path has no per-request retry-count or multi-pass upscale
-        // execution contract. Do not price work that the queued job cannot perform.
-        if (request.RetryAttempts != 0 || request.UpscalePasses != 0)
-            throw new GenerationJobValidationException(
-                "MOVIE_GENERATION_OPTIONS_UNSUPPORTED",
-                "This generation route does not support per-request retries or upscale pass counts.");
-        // The priced-intent qualification also refuses an upscaling request this route
-        // cannot execute; keep the independent legacy retry/pass rejection above.
-        if (request.UpscalingRequested)
-            throw new GenerationJobValidationException(
-                "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
-                "This scene/shot route cannot execute retry or upscale passes. Choose a supported native clip profile.");
         var pricedIntent = MovieClipPricedIntent.FromRequest(request, movie.QualityLevel);
         if (normalizedKey is not null)
         {
@@ -1660,7 +1634,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                     throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
                 var canonicalClip = await db.MovieClips.SingleOrDefaultAsync(item => item.Id == existingInput.MovieClipId && item.MovieProjectId == movie.Id, cancellationToken);
                 if (canonicalClip is null)
-                    throw new MovieStudioValidationException("The idempotent generation target is no longer available.");
+                    throw new GenerationJobValidationException(
+                        MovieStudioClipIdempotency.MissingTargetCode,
+                        MovieStudioClipIdempotency.MissingTargetMessage);
                 // A job-first replay may repair a missing link, but it must never
                 // adopt a clip already attached to a different generation job.
                 // Otherwise, the response can pair one job's pricing/reservation
@@ -1681,6 +1657,16 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                     canonicalClip.Id);
             }
         }
+        // Resolve a claimed key before reporting unsupported execution options:
+        // a changed priced intent is a replay conflict, not a fresh-request error.
+        if (request.RetryAttempts != 0 || request.UpscalePasses != 0)
+            throw new GenerationJobValidationException(
+                "MOVIE_GENERATION_OPTIONS_UNSUPPORTED",
+                "This generation route does not support per-request retries or upscale pass counts.");
+        if (request.UpscalingRequested)
+            throw new GenerationJobValidationException(
+                "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
+                "This scene/shot route cannot execute retry or upscale passes. Choose a supported native clip profile.");
         if (shot is not null)
         {
             // Canonical idempotent retries return above before mutable shot readiness

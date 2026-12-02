@@ -479,7 +479,9 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
     [Fact]
     public async Task Authenticated_preflight_rejects_missing_canonical_reference_package_without_creating_work()
     {
-        using var unavailableFactory = new MovieMissingReferencePackageApiFactory();
+        using var unavailableFactory = new MovieMissingReferenceWithProviderFactory();
+        using (var setup = unavailableFactory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
         using var client = unavailableFactory.CreateClient();
         var auth = await Register(client);
         var project = await SendWithCsrf<MovieStudioProjectResponse>(client, HttpMethod.Post, "/api/movie-studio/projects", new
@@ -527,7 +529,9 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         // seven-second shot must not treat the enclosing two-hour film as one clip.
         // The legacy creation baseline is extended in the isolated test database;
         // long-form project creation is covered by the separate Movie owner PR.
-        using var isolatedFactory = new GenerationJobsNoWorkerFactory();
+        using var isolatedFactory = new MovieClipDurationApiFactory();
+        using (var setup = isolatedFactory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
         using var client = isolatedFactory.CreateClient();
         var auth = await Register(client);
         var project = await SendWithCsrf<MovieStudioProjectResponse>(
@@ -674,6 +678,8 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         var db = services.GetRequiredService<TaslimDbContext>();
         var provider = Assert.IsType<FakeMovieVideoProvider>(services.GetRequiredService<IMovieVideoProvider>());
         var modelKey = Assert.IsType<string>(provider.SceneClipPricingModelKey);
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, movie.Shot.Id, movie.Owner.User.Id);
         var exactRoute = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
             db, provider.Key, modelKey, 0.01m, 0.02m, 0.01m, 0.02m);
         _ = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
@@ -745,7 +751,7 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
                 qualityTier = DirectorQualityLevels.Standard, confirmationAccepted = true },
             idempotencyKey: "production-quote-required");
         Assert.Equal(HttpStatusCode.BadRequest, missingQuote.StatusCode);
-        Assert.Contains("MOVIE_PRODUCTION_QUOTE_REQUIRED",
+        Assert.Contains("MOVIE_SCENE_QUOTE_REQUIRED",
             await missingQuote.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         using var notConfirmed = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, renderPath,

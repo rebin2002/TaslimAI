@@ -1,9 +1,11 @@
 using System.Net;
+using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Taslim.Api.Tests.ProviderTesting;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -46,6 +48,8 @@ public sealed class MovieProductionLabelAdmissionTests
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var provider = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, shotId, movie.Owner.User.Id);
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(
             db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
         var quote = await MovieOperationalFixtures.GetAsync<MovieProductionPreflightDto>(
@@ -130,11 +134,23 @@ public sealed class MovieProductionLabelAdmissionTests
         using var client = factory.CreateClient();
         var movie = await MovieOperationalFixtures.CreateFullMovieAsync(
             client, title: "Approved render title boundary", sceneDurationSeconds: 5);
+        var approvedMotion = await MovieOperationalFixtures.CreateApprovedMotionPreviewAsync(client, movie.Shot.Id);
         var path = $"/api/movie-studio/shots/{movie.Shot.Id}/production/render";
         var nonexistentSource = Guid.NewGuid();
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = Assert.IsType<FakeMovieVideoProvider>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, movie.Shot.Id, movie.Owner.User.Id);
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        using var quoteResponse = await client.GetAsync(
+            $"/api/movie-studio/shots/{movie.Shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
         var versionsBefore = await db.MovieProductionVersions.CountAsync();
         var clipsBefore = await db.MovieClips.CountAsync();
         var jobsBefore = await db.GenerationJobs.CountAsync();
@@ -143,7 +159,9 @@ public sealed class MovieProductionLabelAdmissionTests
         using var oversized = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, path,
             new { sourceVersionId = nonexistentSource, title = new string('t', 161),
-                confirmationAccepted = true }, idempotencyKey: "render-title-over-160");
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint }, idempotencyKey: "render-title-over-160");
         Assert.Equal(HttpStatusCode.BadRequest, oversized.StatusCode);
         Assert.Contains("PRODUCTION_TITLE_TOO_LARGE",
             await oversized.Content.ReadAsStringAsync(), StringComparison.Ordinal);
@@ -154,7 +172,9 @@ public sealed class MovieProductionLabelAdmissionTests
         using var atBoundary = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, path,
             new { sourceVersionId = nonexistentSource, title = $"  {new string('t', 160)}  ",
-                confirmationAccepted = true }, idempotencyKey: "render-title-exact-160");
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint }, idempotencyKey: "render-title-exact-160");
         Assert.Equal(HttpStatusCode.BadRequest, atBoundary.StatusCode);
         var boundaryBody = await atBoundary.Content.ReadAsStringAsync();
         Assert.Contains("PRODUCTION_RENDER_INVALID", boundaryBody, StringComparison.Ordinal);
@@ -205,6 +225,8 @@ public sealed class MovieProductionLabelAdmissionTests
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var provider = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, shotId, movie.Owner.User.Id);
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(
             db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
         var quote = await MovieOperationalFixtures.GetAsync<MovieProductionPreflightDto>(
