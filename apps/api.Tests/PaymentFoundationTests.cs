@@ -522,6 +522,174 @@ public sealed class PaymentFoundationTests
     }
 
     [Fact]
+    public async Task Pending_refund_event_remains_durably_retryable_until_authenticated_readback_is_terminal()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var workspace = NewWorkspace();
+        db.Workspaces.Add(workspace);
+        await db.SaveChangesAsync();
+        var attempt = NewRefundAttempt(workspace.Id, 10_000, "wayl-link-pending");
+        db.PaymentAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+
+        var providerEvent = NewRefundEvent("refund-event-pending", workspace.Id, attempt.Id,
+            "wayl-link-pending", "wayl-order-pending", "wayl-refund-pending", 2_500);
+        var provider = new MutableRefundPaymentProvider(providerEvent);
+        var verifier = new FakePaymentRefundVerifier((_, _, current) => new PaymentRefundVerification(
+            PaymentRefundVerificationOutcome.Pending,
+            current.ProviderRefundReference,
+            current.ProviderPaymentReference,
+            current.ProviderOrderReference,
+            current.RefundAmount,
+            "IQD",
+            "Requested",
+            "Wayl still reports Requested."));
+        var service = NewRefundWebhookService(db, provider, verifier);
+        const string raw = "{\"id\":\"refund-event-pending\"}";
+
+        var pending = await service.ProcessAsync("wayl", raw, "valid");
+
+        Assert.False(pending.Accepted);
+        Assert.Equal("PAYMENT_REFUND_PENDING", pending.Code);
+        Assert.Equal(PaymentEventStatus.Received, (await db.PaymentEvents.SingleAsync()).Status);
+        Assert.Empty(await db.PaymentRefunds.ToListAsync());
+        Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
+
+        verifier.ResponseFactory = (_, _, current) => VerifiedRefund(current);
+        var completed = await service.ProcessAsync("wayl", raw, "valid");
+        var duplicate = await service.ProcessAsync("wayl", raw, "valid");
+
+        Assert.True(completed.Accepted);
+        Assert.Equal("WEBHOOK_PROCESSED", completed.Code);
+        Assert.True(duplicate.Duplicate);
+        Assert.Equal("WEBHOOK_DUPLICATE", duplicate.Code);
+        Assert.Equal(2, verifier.CallCount);
+        Assert.Single(await db.PaymentRefunds.ToListAsync());
+        Assert.Equal(PaymentAttemptStatus.PartiallyRefunded,
+            (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
+        Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Distinct_partial_refund_deliveries_for_one_refund_id_account_once_and_reverse_only_original_credits()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var workspace = NewWorkspace();
+        db.Workspaces.Add(workspace);
+        await db.SaveChangesAsync();
+        var creditLedger = new CreditLedgerService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = true }));
+        var grant = await creditLedger.GrantAsync(workspace.Id, CreditEntitlementType.Purchased, 1_000,
+            "synthetic-wayl-purchase", "Synthetic posted purchase credits");
+        var attempt = NewRefundAttempt(workspace.Id, 10_000, "wayl-link-partial", grant.Entry.Id);
+        db.PaymentAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+
+        var firstEvent = NewRefundEvent("refund-event-1", workspace.Id, attempt.Id,
+            "wayl-link-partial", "wayl-order-partial", "wayl-refund-1", 4_000);
+        var provider = new MutableRefundPaymentProvider(firstEvent);
+        var verifier = new FakePaymentRefundVerifier((_, _, current) => VerifiedRefund(current));
+        var service = NewRefundWebhookService(db, provider, verifier);
+
+        var first = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-1\"}", "valid");
+        var exactReplay = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-1\"}", "valid");
+        provider.CurrentEvent = NewRefundEvent("refund-event-1-redelivery", workspace.Id, attempt.Id,
+            "wayl-link-partial", "wayl-order-partial", "wayl-refund-1", 4_000);
+        var sameRefundNewEventId = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-1-redelivery\"}", "valid");
+
+        Assert.True(first.Accepted);
+        Assert.True(exactReplay.Duplicate);
+        Assert.True(sameRefundNewEventId.Accepted);
+        Assert.Equal(1, await db.PaymentRefunds.CountAsync());
+        Assert.Equal(4_000m, (await db.PaymentRefunds.SingleAsync()).Amount);
+        Assert.Equal(PaymentAttemptStatus.PartiallyRefunded,
+            (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
+        Assert.Empty(await db.CreditLedgerEntries.Where(item => item.Type == CreditLedgerEntryType.Refund).ToListAsync());
+
+        provider.CurrentEvent = NewRefundEvent("refund-event-2", workspace.Id, attempt.Id,
+            "wayl-link-partial", "wayl-order-partial", "wayl-refund-2", 6_000);
+        var finalPartial = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-2\"}", "valid");
+
+        Assert.True(finalPartial.Accepted);
+        var refunds = await db.PaymentRefunds.AsNoTracking().ToListAsync();
+        Assert.Equal(2, refunds.Count);
+        Assert.Equal(10_000m, refunds.Sum(item => item.Amount));
+        Assert.Equal(PaymentAttemptStatus.Refunded,
+            (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
+        var creditRefund = Assert.Single(await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.Type == CreditLedgerEntryType.Refund).ToListAsync());
+        Assert.Equal(-grant.Entry.Amount, creditRefund.Amount);
+        Assert.Equal(grant.Entry.Id, creditRefund.ReversesEntryId);
+        Assert.Equal(0, grant.Entry.Amount + creditRefund.Amount);
+    }
+
+    [Fact]
+    public async Task Cumulative_verified_refunds_cannot_exceed_original_payment_amount()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var workspace = NewWorkspace();
+        db.Workspaces.Add(workspace);
+        await db.SaveChangesAsync();
+        var attempt = NewRefundAttempt(workspace.Id, 10_000, "wayl-link-cap");
+        db.PaymentAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+
+        var provider = new MutableRefundPaymentProvider(NewRefundEvent("refund-event-cap-1", workspace.Id, attempt.Id,
+            "wayl-link-cap", "wayl-order-cap", "wayl-refund-cap-1", 7_000));
+        var verifier = new FakePaymentRefundVerifier((_, _, current) => VerifiedRefund(current));
+        var service = NewRefundWebhookService(db, provider, verifier);
+
+        var first = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-cap-1\"}", "valid");
+        provider.CurrentEvent = NewRefundEvent("refund-event-cap-2", workspace.Id, attempt.Id,
+            "wayl-link-cap", "wayl-order-cap", "wayl-refund-cap-2", 4_000);
+        var overCap = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-cap-2\"}", "valid");
+
+        Assert.True(first.Accepted);
+        Assert.False(overCap.Accepted);
+        Assert.Equal("WEBHOOK_PROCESSING_FAILED", overCap.Code);
+        Assert.Equal(PaymentEventStatus.Rejected,
+            (await db.PaymentEvents.SingleAsync(item => item.ProviderEventReference == "refund-event-cap-2")).Status);
+        Assert.Equal(7_000m, (await db.PaymentRefunds.Select(item => item.Amount).ToListAsync()).Sum());
+        Assert.Equal(PaymentAttemptStatus.PartiallyRefunded,
+            (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
+        Assert.Empty(await db.CreditLedgerEntries.Where(item => item.Type == CreditLedgerEntryType.Refund).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Full_verified_refund_without_a_posted_credit_entitlement_does_not_invent_a_ledger_reversal()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var workspace = NewWorkspace();
+        db.Workspaces.Add(workspace);
+        await db.SaveChangesAsync();
+        var attempt = NewRefundAttempt(workspace.Id, 10_000, "wayl-link-no-credit");
+        db.PaymentAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+
+        var provider = new MutableRefundPaymentProvider(NewRefundEvent("refund-event-no-credit", workspace.Id, attempt.Id,
+            "wayl-link-no-credit", "wayl-order-no-credit", "wayl-refund-no-credit", 10_000));
+        var verifier = new FakePaymentRefundVerifier((_, _, current) => VerifiedRefund(current));
+        var service = NewRefundWebhookService(db, provider, verifier);
+
+        var result = await service.ProcessAsync("wayl", "{\"id\":\"refund-event-no-credit\"}", "valid");
+
+        Assert.True(result.Accepted);
+        Assert.Equal(PaymentAttemptStatus.Refunded,
+            (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
+        Assert.Equal(10_000m, (await db.PaymentRefunds.SingleAsync()).Amount);
+        Assert.Null((await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).CreditLedgerEntryId);
+        Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
+        Assert.Empty(await db.CreditEntitlements.ToListAsync());
+    }
+
+    [Fact]
     public async Task Reusing_a_payment_idempotency_key_with_different_amount_is_rejected()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -1777,6 +1945,68 @@ public sealed class PaymentFoundationTests
 
     private static PaymentLifecycleService NewLifecycle(TaslimDbContext db) => new(db, new CreditLedgerService(db, Options.Create(new BillingOptions { CustomerChargingEnabled = true })), new NullNotificationEventWriter(), NullLogger<PaymentLifecycleService>.Instance);
 
+    private static PaymentWebhookService NewRefundWebhookService(
+        TaslimDbContext db,
+        MutableRefundPaymentProvider provider,
+        FakePaymentRefundVerifier verifier) => new(
+            db,
+            [provider],
+            NewLifecycle(db),
+            Options.Create(new BillingOptions { CustomerChargingEnabled = true, Provider = "wayl" }),
+            NullLogger<PaymentWebhookService>.Instance,
+            [],
+            [verifier]);
+
+    private static PaymentAttempt NewRefundAttempt(Guid workspaceId, decimal amount, string providerLinkId, Guid? creditLedgerEntryId = null)
+    {
+        var now = DateTime.UtcNow;
+        return new PaymentAttempt
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspaceId, Provider = "wayl",
+            ProviderPaymentReference = providerLinkId, Status = PaymentAttemptStatus.Succeeded,
+            Amount = amount, Currency = "IQD", IdempotencyKey = $"refund-attempt:{Guid.NewGuid():N}",
+            CreditLedgerEntryId = creditLedgerEntryId, CreatedAt = now, UpdatedAt = now, SucceededAt = now,
+        };
+    }
+
+    private static ProviderPaymentEvent NewRefundEvent(
+        string eventReference,
+        Guid workspaceId,
+        Guid paymentAttemptId,
+        string providerLinkId,
+        string orderReference,
+        string refundReference,
+        decimal refundAmount) => new(
+            eventReference,
+            PaymentEventType.RefundIssued,
+            workspaceId,
+            null,
+            null,
+            paymentAttemptId,
+            providerLinkId,
+            null,
+            "IQD",
+            DateTime.UtcNow,
+            "Synthetic refund event",
+            null,
+            null,
+            null,
+            false,
+            ProviderRefundReference: refundReference,
+            ProviderOrderReference: orderReference,
+            RefundAmount: refundAmount,
+            RefundStatus: "Refunded");
+
+    private static PaymentRefundVerification VerifiedRefund(ProviderPaymentEvent providerEvent) => new(
+        PaymentRefundVerificationOutcome.ProviderRefunded,
+        providerEvent.ProviderRefundReference,
+        providerEvent.ProviderPaymentReference,
+        providerEvent.ProviderOrderReference,
+        providerEvent.RefundAmount,
+        "IQD",
+        "Refunded",
+        "Synthetic authenticated provider readback fixture.");
+
     private static Workspace NewWorkspace() => new()
     {
         Id = Guid.NewGuid(), Name = "Payment Workspace", Slug = $"payment-{Guid.NewGuid():N}", Type = WorkspaceType.Personal,
@@ -2008,6 +2238,40 @@ public sealed class PaymentFoundationTests
             ParseCallCount++;
             parseSignal?.TrySetResult(true);
             return paymentEvent;
+        }
+    }
+
+    private sealed class MutableRefundPaymentProvider(ProviderPaymentEvent paymentEvent) : IPaymentProvider
+    {
+        public string Key => "wayl";
+        public IWebhookSignatureVerifier WebhookSignatureVerifier { get; } = new AcceptingSignatureVerifier();
+        public ProviderPaymentEvent CurrentEvent { get; set; } = paymentEvent;
+
+        public Task<ProviderCheckoutSessionResult> CreateCheckoutSessionAsync(
+            ProviderCheckoutRequest request,
+            CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Refund webhook fixtures must not create checkout sessions.");
+
+        public ProviderPaymentEvent ParseWebhook(string rawPayload) => CurrentEvent;
+    }
+
+    private sealed class FakePaymentRefundVerifier(
+        Func<PaymentAttempt, CheckoutSession?, ProviderPaymentEvent, PaymentRefundVerification> responseFactory)
+        : IPaymentRefundVerifier
+    {
+        public string ProviderKey => "wayl";
+        public int CallCount { get; private set; }
+        public Func<PaymentAttempt, CheckoutSession?, ProviderPaymentEvent, PaymentRefundVerification> ResponseFactory { get; set; } = responseFactory;
+
+        public Task<PaymentRefundVerification> VerifyAsync(
+            PaymentAttempt attempt,
+            CheckoutSession? checkoutSession,
+            ProviderPaymentEvent providerEvent,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CallCount++;
+            return Task.FromResult(ResponseFactory(attempt, checkoutSession, providerEvent));
         }
     }
 

@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Net.Http.Json;
+using Taslim.Api.Domain;
 
 namespace Taslim.Api.Payments;
 
@@ -210,12 +211,13 @@ public static class WaylPaymentStateMapper
 /// no code path for enabling live mode or granting credits. All HTTP in tests is intercepted by a
 /// local fake HttpMessageHandler. Do not use as production payment wiring.
 /// </summary>
-public sealed class WaylPaymentProvider
+public sealed class WaylPaymentProvider : IPaymentRefundVerifier
 {
     public const string ApiBaseUrl = "https://api.thewayl.com/";
     public const string TestEnvironment = "test";
     public const string ApiAuthenticationHeader = "X-WAYL-AUTHENTICATION";
     public const string WebhookSignatureHeader = "x-wayl-signature-256";
+    public string ProviderKey => "wayl";
     private const int MaximumWebhookBytes = 262_144;
     private const int MinimumWebhookSecretLength = 10;
     private const int ReferenceGateStripeCount = 64;
@@ -405,6 +407,136 @@ public sealed class WaylPaymentProvider
     }
 
     /// <summary>
+    /// Reads one authenticated refund and its associated order. Wayl documents refund amounts in
+    /// IQD, while the refund object does not expose a currency field; the linked order must therefore
+    /// also explicitly report IQD. Only the terminal Refunded value is actionable. Link status and
+    /// completedAt are deliberately not treated as evidence that funds settled or are available.
+    /// </summary>
+    public async Task<PaymentRefundVerification> VerifyRefundByApiAsync(
+        string refundId,
+        string expectedReferenceId,
+        string expectedLinkId,
+        decimal expectedOrderAmountIqd,
+        string expectedCurrency,
+        decimal? webhookReportedRefundAmount = null,
+        CancellationToken cancellationToken = default)
+    {
+        refundId = ValidateRequired(refundId, nameof(refundId), 180);
+        expectedReferenceId = ValidateReferenceId(expectedReferenceId);
+        expectedLinkId = ValidateRequired(expectedLinkId, nameof(expectedLinkId), 180);
+
+        if (expectedOrderAmountIqd <= 0 || decimal.Truncate(expectedOrderAmountIqd) != expectedOrderAmountIqd
+            || !string.Equals(expectedCurrency?.Trim(), "IQD", StringComparison.OrdinalIgnoreCase))
+            return RefundVerification(PaymentRefundVerificationOutcome.Mismatch, refundId, expectedLinkId,
+                expectedReferenceId, null, expectedCurrency, null,
+                "The recorded order amount or currency is not a positive integer IQD amount.");
+
+        if (webhookReportedRefundAmount.HasValue
+            && (webhookReportedRefundAmount.Value <= 0 || decimal.Truncate(webhookReportedRefundAmount.Value) != webhookReportedRefundAmount.Value))
+            return RefundVerification(PaymentRefundVerificationOutcome.Mismatch, refundId, expectedLinkId,
+                expectedReferenceId, null, "IQD", null,
+                "The signed webhook's refund amount is not a positive integer IQD amount.");
+
+        var refund = await GetRefundAsync(refundId, cancellationToken);
+        if (refund is null)
+            return RefundVerification(PaymentRefundVerificationOutcome.NotFound, refundId, expectedLinkId,
+                expectedReferenceId, null, "IQD", null,
+                "The authenticated Wayl refund lookup did not return this refund ID.");
+
+        if (refund.Status.Equals("Requested", StringComparison.OrdinalIgnoreCase))
+            return RefundVerification(PaymentRefundVerificationOutcome.Pending, refundId, refund.LinkId,
+                refund.ReferenceId, refund.Amount, "IQD", refund.Status,
+                "Wayl reports Requested, not terminal Refunded; no accounting reversal was applied.");
+        if (refund.Status.Equals("Rejected", StringComparison.OrdinalIgnoreCase)
+            || refund.Status.Equals("Cancelled", StringComparison.OrdinalIgnoreCase)
+            || refund.Status.Equals("Canceled", StringComparison.OrdinalIgnoreCase))
+            return RefundVerification(PaymentRefundVerificationOutcome.NotRefunded, refundId, refund.LinkId,
+                refund.ReferenceId, refund.Amount, "IQD", refund.Status,
+                $"Wayl reports terminal {refund.Status}, not Refunded; no accounting reversal was applied.");
+        if (!refund.Status.Equals("Refunded", StringComparison.OrdinalIgnoreCase))
+            return RefundVerification(PaymentRefundVerificationOutcome.Unknown, refundId, refund.LinkId,
+                refund.ReferenceId, refund.Amount, "IQD", refund.Status,
+                "Wayl returned an unrecognized refund status; it is not treated as a completed refund.");
+
+        if (refund.Id is not null && !string.Equals(refund.Id, refundId, StringComparison.Ordinal))
+            return RefundVerification(PaymentRefundVerificationOutcome.Mismatch, refundId, refund.LinkId,
+                refund.ReferenceId, refund.Amount, "IQD", refund.Status,
+                "The refund identifier in Wayl's response does not match the requested refund ID.");
+        if (refund.Amount is not decimal amountIqd
+            || amountIqd <= 0
+            || decimal.Truncate(amountIqd) != amountIqd
+            || amountIqd > expectedOrderAmountIqd
+            || webhookReportedRefundAmount.HasValue && webhookReportedRefundAmount.Value != amountIqd
+            || !string.Equals(refund.ReferenceId, expectedReferenceId, StringComparison.Ordinal)
+            || !string.Equals(refund.LinkId, expectedLinkId, StringComparison.Ordinal))
+            return RefundVerification(PaymentRefundVerificationOutcome.Mismatch, refundId, refund.LinkId,
+                refund.ReferenceId, refund.Amount, "IQD", refund.Status,
+                "Wayl's terminal refund ID, order reference, link ID, or integer IQD amount does not match the recorded order.");
+
+        var link = await GetLinkAsync(expectedReferenceId, cancellationToken);
+        if (link is null)
+            return RefundVerification(PaymentRefundVerificationOutcome.NotFound, refundId, refund.LinkId,
+                refund.ReferenceId, amountIqd, "IQD", refund.Status,
+                "The refund was terminal, but the authenticated Wayl order lookup did not return its referenceId.");
+
+        if (string.IsNullOrWhiteSpace(link.LinkId)
+            || !string.Equals(link.LinkId, refund.LinkId, StringComparison.Ordinal)
+            || !string.Equals(link.LinkId, expectedLinkId, StringComparison.Ordinal)
+            || !string.Equals(link.ReferenceId, expectedReferenceId, StringComparison.Ordinal)
+            || link.TotalIqd != expectedOrderAmountIqd
+            || !string.Equals(link.Currency, expectedCurrency, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(link.Currency, "IQD", StringComparison.OrdinalIgnoreCase))
+            return RefundVerification(PaymentRefundVerificationOutcome.Mismatch, refundId, refund.LinkId,
+                refund.ReferenceId, amountIqd, link.Currency, refund.Status,
+                "Wayl's linked order ID, referenceId, original total, or currency does not match the recorded payment.");
+
+        return RefundVerification(PaymentRefundVerificationOutcome.ProviderRefunded, refundId, link.LinkId,
+            link.ReferenceId, amountIqd, "IQD", refund.Status,
+            "Wayl's authenticated API reports this matching refund as Refunded.");
+    }
+
+    public Task<PaymentRefundVerification> VerifyAsync(
+        PaymentAttempt attempt,
+        CheckoutSession? checkoutSession,
+        ProviderPaymentEvent providerEvent,
+        CancellationToken cancellationToken = default)
+    {
+        if (!string.Equals(attempt.Provider, ProviderKey, StringComparison.OrdinalIgnoreCase)
+            || providerEvent.Type != PaymentEventType.RefundIssued
+            || string.IsNullOrWhiteSpace(attempt.ProviderPaymentReference)
+            || !string.Equals(providerEvent.ProviderPaymentReference, attempt.ProviderPaymentReference, StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(providerEvent.ProviderRefundReference)
+            || string.IsNullOrWhiteSpace(providerEvent.ProviderOrderReference))
+        {
+            return Task.FromResult(RefundVerification(PaymentRefundVerificationOutcome.Mismatch,
+                providerEvent.ProviderRefundReference, attempt.ProviderPaymentReference,
+                providerEvent.ProviderOrderReference, null, attempt.Currency, providerEvent.RefundStatus,
+                "The refund event does not match the recorded Wayl payment and order identifiers."));
+        }
+
+        if (checkoutSession is not null
+            && (checkoutSession.WorkspaceId != attempt.WorkspaceId
+                || !string.Equals(checkoutSession.Provider, ProviderKey, StringComparison.OrdinalIgnoreCase)
+                || checkoutSession.Amount != attempt.Amount
+                || !string.Equals(checkoutSession.Currency, attempt.Currency, StringComparison.OrdinalIgnoreCase)))
+        {
+            return Task.FromResult(RefundVerification(PaymentRefundVerificationOutcome.Mismatch,
+                providerEvent.ProviderRefundReference, attempt.ProviderPaymentReference,
+                providerEvent.ProviderOrderReference, null, attempt.Currency, providerEvent.RefundStatus,
+                "The local checkout session does not match the Wayl payment attempt."));
+        }
+
+        return VerifyRefundByApiAsync(
+            providerEvent.ProviderRefundReference,
+            providerEvent.ProviderOrderReference,
+            attempt.ProviderPaymentReference,
+            attempt.Amount,
+            attempt.Currency,
+            providerEvent.RefundAmount,
+            cancellationToken);
+    }
+
+    /// <summary>
     /// Verifies a webhook HMAC over the exact raw bytes, parses only after signature verification,
     /// and rejects repeated event identifiers. This volatile replay guard is for local tests only.
     /// No credit, subscription, refund, or payment-ledger mutation occurs here.
@@ -466,6 +598,27 @@ public sealed class WaylPaymentProvider
             return null;
         response.EnsureSuccessStatusCode();
         return await ReadLinkResponseAsync(response, cancellationToken);
+    }
+
+    private async Task<WaylRefundSnapshot?> GetRefundAsync(string refundId, CancellationToken cancellationToken)
+    {
+        var uri = new Uri(new Uri(ApiBaseUrl), "api/v1/refunds/" + Uri.EscapeDataString(refundId));
+        using var request = CreateAuthenticatedRequest(HttpMethod.Get, uri);
+        using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        if (!document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Wayl returned a refund response without a data object.");
+
+        return new WaylRefundSnapshot(
+            ReadString(data, "id"),
+            ReadString(data, "linkId"),
+            ReadString(data, "referenceId"),
+            TryReadDecimal(data, "amount"),
+            ReadString(data, "status") ?? string.Empty);
     }
 
     private async Task<WaylLinkSnapshot> ReadLinkResponseAsync(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -575,6 +728,28 @@ public sealed class WaylPaymentProvider
         return null;
     }
 
+    private static decimal? TryReadDecimal(JsonElement element, string name)
+    {
+        if (!element.TryGetProperty(name, out var value))
+            return null;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDecimal(out var number))
+            return number;
+        return value.ValueKind == JsonValueKind.String
+            && decimal.TryParse(value.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out number)
+                ? number
+                : null;
+    }
+
+    private static PaymentRefundVerification RefundVerification(
+        PaymentRefundVerificationOutcome outcome,
+        string? refundReference,
+        string? paymentReference,
+        string? orderReference,
+        decimal? amount,
+        string? currency,
+        string? status,
+        string reason) => new(outcome, refundReference, paymentReference, orderReference, amount, currency, status, reason);
+
     private sealed record WaylLinkSnapshot(
         string ReferenceId,
         int TotalIqd,
@@ -584,4 +759,11 @@ public sealed class WaylPaymentProvider
         string? LinkId,
         string? Code,
         DateTimeOffset? CompletedAt);
+
+    private sealed record WaylRefundSnapshot(
+        string? Id,
+        string? LinkId,
+        string? ReferenceId,
+        decimal? Amount,
+        string Status);
 }

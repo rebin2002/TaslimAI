@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Taslim.Api.Domain;
 using Taslim.Api.Payments;
 using Xunit;
 
@@ -329,6 +330,129 @@ public sealed class WaylPaymentProviderTests
         Assert.Equal(expected, WaylPaymentStateMapper.Map("refund.updated", null, status));
     }
 
+    [Fact]
+    public async Task Refund_verification_requires_terminal_refunded_and_matching_authenticated_order_readback()
+    {
+        var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            AssertAuthenticated(request);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            if (request.RequestUri!.AbsolutePath == "/api/v1/refunds/refund-local-001")
+                return Task.FromResult(RefundResponse("cmlink-local-test", ReferenceId, 2_500, "Refunded"));
+            Assert.Equal("/api/v1/links/" + ReferenceId, request.RequestUri.AbsolutePath);
+            // The order's status/timestamp is intentionally not used as evidence of final funds.
+            return Task.FromResult(LinkResponse(HttpStatusCode.OK, ReferenceId, "10000", "IQD", "Complete", HostedUrl, CompletedAt));
+        });
+        using var httpClient = new HttpClient(handler);
+        var provider = NewProvider(httpClient, new FakePriceCalculator(10_000));
+
+        var verification = await provider.VerifyRefundByApiAsync(
+            "refund-local-001", ReferenceId, "cmlink-local-test", 10_000, "IQD", 2_500);
+
+        Assert.Equal(PaymentRefundVerificationOutcome.ProviderRefunded, verification.Outcome);
+        Assert.Equal("refund-local-001", verification.ProviderRefundReference);
+        Assert.Equal("cmlink-local-test", verification.ProviderPaymentReference);
+        Assert.Equal(ReferenceId, verification.ProviderOrderReference);
+        Assert.Equal(2_500m, verification.Amount);
+        Assert.Equal("IQD", verification.Currency);
+        Assert.Equal("Refunded", verification.ProviderStatus);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+    }
+
+    [Theory]
+    [InlineData("Requested", PaymentRefundVerificationOutcome.Pending)]
+    [InlineData("Rejected", PaymentRefundVerificationOutcome.NotRefunded)]
+    [InlineData("Cancelled", PaymentRefundVerificationOutcome.NotRefunded)]
+    [InlineData("QueuedForReview", PaymentRefundVerificationOutcome.Unknown)]
+    public async Task Non_refunded_or_unrecognized_statuses_never_confirm_a_refund(
+        string status,
+        PaymentRefundVerificationOutcome expected)
+    {
+        var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            AssertAuthenticated(request);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/api/v1/refunds/refund-local-002", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(RefundResponse("cmlink-local-test", ReferenceId, 2_500, status));
+        });
+        using var httpClient = new HttpClient(handler);
+        var provider = NewProvider(httpClient, new FakePriceCalculator(10_000));
+
+        var verification = await provider.VerifyRefundByApiAsync(
+            "refund-local-002", ReferenceId, "cmlink-local-test", 10_000, "IQD", 2_500);
+
+        Assert.Equal(expected, verification.Outcome);
+        Assert.Single(handler.Requests);
+        Assert.All(handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+    }
+
+    [Fact]
+    public async Task Refund_readback_mismatch_in_link_order_or_amount_is_refused_without_any_write_request()
+    {
+        var wrongRefundLinkHandler = new StubHttpMessageHandler((request, _) =>
+        {
+            AssertAuthenticated(request);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Task.FromResult(RefundResponse("different-link", ReferenceId, 2_500, "Refunded"));
+        });
+        using var wrongRefundLinkClient = new HttpClient(wrongRefundLinkHandler);
+        var wrongRefundLinkProvider = NewProvider(wrongRefundLinkClient, new FakePriceCalculator(10_000));
+        var wrongLink = await wrongRefundLinkProvider.VerifyRefundByApiAsync(
+            "refund-local-003", ReferenceId, "cmlink-local-test", 10_000, "IQD", 2_500);
+
+        Assert.Equal(PaymentRefundVerificationOutcome.Mismatch, wrongLink.Outcome);
+        Assert.Single(wrongRefundLinkHandler.Requests);
+
+        var wrongOrderHandler = new StubHttpMessageHandler((request, _) =>
+        {
+            AssertAuthenticated(request);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            if (request.RequestUri!.AbsolutePath.StartsWith("/api/v1/refunds/", StringComparison.Ordinal))
+                return Task.FromResult(RefundResponse("cmlink-local-test", ReferenceId, 2_500, "Refunded"));
+            return Task.FromResult(LinkResponse(HttpStatusCode.OK, ReferenceId, "10000", "USD", "Complete", HostedUrl, CompletedAt));
+        });
+        using var wrongOrderClient = new HttpClient(wrongOrderHandler);
+        var wrongOrderProvider = NewProvider(wrongOrderClient, new FakePriceCalculator(10_000));
+        var wrongCurrency = await wrongOrderProvider.VerifyRefundByApiAsync(
+            "refund-local-003", ReferenceId, "cmlink-local-test", 10_000, "IQD", 2_500);
+
+        Assert.Equal(PaymentRefundVerificationOutcome.Mismatch, wrongCurrency.Outcome);
+        Assert.Equal(2, wrongOrderHandler.Requests.Count);
+        Assert.All(wrongOrderHandler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+    }
+
+    [Fact]
+    public async Task Wayl_refund_verifier_matches_the_local_payment_attempt_and_uses_readback_amount()
+    {
+        var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            AssertAuthenticated(request);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            if (request.RequestUri!.AbsolutePath.StartsWith("/api/v1/refunds/", StringComparison.Ordinal))
+                return Task.FromResult(RefundResponse("cmlink-local-test", ReferenceId, 2_500, "Refunded"));
+            return Task.FromResult(LinkResponse(HttpStatusCode.OK, ReferenceId, "10000", "IQD", "Returned", HostedUrl));
+        });
+        using var httpClient = new HttpClient(handler);
+        var provider = NewProvider(httpClient, new FakePriceCalculator(10_000));
+        var workspaceId = Guid.NewGuid();
+        var attempt = new PaymentAttempt
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspaceId, Provider = "wayl",
+            ProviderPaymentReference = "cmlink-local-test", Amount = 10_000, Currency = "IQD",
+        };
+        var providerEvent = new ProviderPaymentEvent(
+            "refund-event-local-1", PaymentEventType.RefundIssued, workspaceId, null, null, attempt.Id,
+            "cmlink-local-test", null, "IQD", DateTime.UtcNow, "Refund webhook", null, null, null, false,
+            ProviderRefundReference: "refund-local-004", ProviderOrderReference: ReferenceId, RefundAmount: 2_500);
+
+        var verification = await provider.VerifyAsync(attempt, null, providerEvent);
+
+        Assert.Equal(PaymentRefundVerificationOutcome.ProviderRefunded, verification.Outcome);
+        Assert.Equal(2_500m, verification.Amount);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
     [Theory]
     [InlineData("chargeback.opened", "", WaylPaymentState.ChargebackOpen)]
     [InlineData("chargeback.updated", "won", WaylPaymentState.ChargebackWon)]
@@ -355,6 +479,23 @@ public sealed class WaylPaymentProviderTests
 
     private static WaylPaymentProvider NewProvider(HttpClient httpClient, FakePriceCalculator priceCalculator) =>
         new(httpClient, priceCalculator, ApiToken, "https://taslim.example/hooks/wayl", WebhookSecret);
+
+    private static HttpResponseMessage RefundResponse(string linkId, string referenceId, decimal amount, string status)
+    {
+        var data = new Dictionary<string, object?>
+        {
+            ["reason"] = "Synthetic fixture refund; no provider refund is created.",
+            ["linkId"] = linkId,
+            ["referenceId"] = referenceId,
+            ["amount"] = amount,
+            ["initiatedBy"] = "Merchant",
+            ["status"] = status,
+        };
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { data, message = "local fixture" }), Encoding.UTF8, "application/json"),
+        };
+    }
 
     private static HttpResponseMessage LinkResponse(
         HttpStatusCode statusCode,

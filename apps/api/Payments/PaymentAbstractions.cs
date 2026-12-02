@@ -31,7 +31,11 @@ public sealed record ProviderPaymentEvent(
     string? ProviderSubscriptionReference,
     DateTime? PeriodStart,
     DateTime? PeriodEnd,
-    bool CancelAtPeriodEnd);
+    bool CancelAtPeriodEnd,
+    string? ProviderRefundReference = null,
+    string? ProviderOrderReference = null,
+    decimal? RefundAmount = null,
+    string? RefundStatus = null);
 
 public interface IWebhookSignatureVerifier
 {

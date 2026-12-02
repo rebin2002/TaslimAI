@@ -318,11 +318,15 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
         var normalizedKey = idempotencyKey.Trim();
         var normalizedReason = reason.Trim();
         var normalizedProviderReference = string.IsNullOrWhiteSpace(providerRefundReference) ? null : providerRefundReference.Trim();
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var ownsTransaction = db.Database.CurrentTransaction is null;
+        await using var transaction = ownsTransaction
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
+            : null;
         var existing = await db.PaymentRefunds.SingleOrDefaultAsync(item => item.WorkspaceId == workspaceId && item.IdempotencyKey == normalizedKey, cancellationToken);
         if (existing is not null)
         {
             EnsureRefundReplayMatches(existing, paymentAttemptId, normalizedProvider, amount, normalizedCurrency, normalizedReason, normalizedProviderReference);
+            if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
             return existing;
         }
         if (normalizedProviderReference is not null)
@@ -333,6 +337,7 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
                 if (duplicateReference.WorkspaceId != workspaceId)
                     throw new InvalidOperationException("The provider refund reference is already associated with another workspace.");
                 EnsureRefundReplayMatches(duplicateReference, paymentAttemptId, normalizedProvider, amount, normalizedCurrency, normalizedReason, normalizedProviderReference);
+                if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
                 return duplicateReference;
             }
         }
@@ -370,7 +375,7 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
         {
             await creditLedger.RefundAsync(workspaceId, attempt.CreditLedgerEntryId.Value, $"refund:{refund.Id}", $"Payment refund {refund.Id}: {reason}", cancellationToken: cancellationToken);
         }
-        await transaction.CommitAsync(cancellationToken);
+        if (ownsTransaction) await transaction!.CommitAsync(cancellationToken);
         logger.LogInformation("Payment refund recorded. PaymentRefundId={PaymentRefundId}; PaymentAttemptId={PaymentAttemptId}; WorkspaceId={WorkspaceId}; Status={Status}", refund.Id, paymentAttemptId, workspaceId, refund.Status);
         return refund;
     }
@@ -501,16 +506,49 @@ public interface IPaymentSettlementVerifier
         CancellationToken cancellationToken = default);
 }
 
+public enum PaymentRefundVerificationOutcome
+{
+    NotFound,
+    Pending,
+    NotRefunded,
+    Mismatch,
+    Unknown,
+    ProviderRefunded,
+}
+
+public sealed record PaymentRefundVerification(
+    PaymentRefundVerificationOutcome Outcome,
+    string? ProviderRefundReference,
+    string? ProviderPaymentReference,
+    string? ProviderOrderReference,
+    decimal? Amount,
+    string? Currency,
+    string? ProviderStatus,
+    string? Reason);
+
+public interface IPaymentRefundVerifier
+{
+    string ProviderKey { get; }
+
+    Task<PaymentRefundVerification> VerifyAsync(
+        PaymentAttempt attempt,
+        CheckoutSession? checkoutSession,
+        ProviderPaymentEvent providerEvent,
+        CancellationToken cancellationToken = default);
+}
+
 public sealed class PaymentWebhookService(
     TaslimDbContext db,
     IEnumerable<IPaymentProvider> providers,
     IPaymentLifecycleService lifecycle,
     IOptions<BillingOptions> options,
     ILogger<PaymentWebhookService> logger,
-    IEnumerable<IPaymentSettlementVerifier>? settlementVerifiers = null) : IPaymentWebhookService
+    IEnumerable<IPaymentSettlementVerifier>? settlementVerifiers = null,
+    IEnumerable<IPaymentRefundVerifier>? refundVerifiers = null) : IPaymentWebhookService
 {
     private readonly BillingOptions settings = options.Value;
     private readonly IPaymentSettlementVerifier[] settlementVerifierList = settlementVerifiers?.ToArray() ?? [];
+    private readonly IPaymentRefundVerifier[] refundVerifierList = refundVerifiers?.ToArray() ?? [];
 
     public async Task<WebhookProcessingResult> ProcessAsync(string providerKey, string rawPayload, string signature, CancellationToken cancellationToken = default)
     {
@@ -617,6 +655,9 @@ public sealed class PaymentWebhookService(
         CheckoutSession? settlementCheckoutSession = null;
         IPaymentSettlementVerifier? settlementVerifier = null;
         var settlementVerified = false;
+        PaymentAttempt? refundAttempt = null;
+        CheckoutSession? refundCheckoutSession = null;
+        IPaymentRefundVerifier? refundVerifier = null;
         if ((parsed.Type is PaymentEventType.PaymentSucceeded or PaymentEventType.RenewalSucceeded)
             && parsed.WorkspaceId.HasValue && parsed.PaymentAttemptId.HasValue)
         {
@@ -642,6 +683,26 @@ public sealed class PaymentWebhookService(
                 settlementCheckoutSession = checkoutSession;
                 settlementVerifier = verifier;
             }
+        }
+        if (parsed.Type == PaymentEventType.RefundIssued
+            && parsed.WorkspaceId.HasValue && parsed.PaymentAttemptId.HasValue)
+        {
+            refundAttempt = await db.PaymentAttempts.AsNoTracking().SingleOrDefaultAsync(item =>
+                item.Id == parsed.PaymentAttemptId.Value && item.WorkspaceId == parsed.WorkspaceId.Value, cancellationToken);
+            if (refundAttempt?.CheckoutSessionId is Guid checkoutSessionId)
+            {
+                refundCheckoutSession = await db.CheckoutSessions.AsNoTracking().SingleOrDefaultAsync(item =>
+                    item.Id == checkoutSessionId && item.WorkspaceId == refundAttempt.WorkspaceId, cancellationToken);
+                if (refundCheckoutSession is null)
+                    return new(false, false, "PAYMENT_CHECKOUT_SESSION_UNAVAILABLE", paymentEvent.Id,
+                        "The payment attempt's checkout session could not be verified for the refund.");
+            }
+
+            refundVerifier = refundVerifierList.SingleOrDefault(item =>
+                item.ProviderKey.Equals(provider.Key, StringComparison.OrdinalIgnoreCase));
+            if (refundVerifier is null)
+                return new(false, false, "PAYMENT_REFUND_VERIFIER_UNCONFIGURED", paymentEvent.Id,
+                    "An authenticated provider readback is required before a refund can be recorded.");
         }
 
         var ownsTransition = db.Database.CurrentTransaction is null;
@@ -686,6 +747,7 @@ public sealed class PaymentWebhookService(
             await db.Database.CurrentTransaction!.CreateSavepointAsync(domainSavepointName, cancellationToken);
             var retryableSettlementVerificationFailure = false;
             var retryableRenewalTransitionFailure = false;
+            PaymentRefundVerification? refundVerification = null;
 
             try
             {
@@ -708,6 +770,39 @@ public sealed class PaymentWebhookService(
                             verification.Reason ?? "The authenticated provider lookup did not confirm a matching completed payment with final funds available.");
                     }
                     retryableSettlementVerificationFailure = false;
+                }
+
+                if (refundAttempt is not null && refundVerifier is not null)
+                {
+                    var verification = await refundVerifier.VerifyAsync(
+                        refundAttempt, refundCheckoutSession, parsed, cancellationToken);
+                    if (!IsMatchingProviderRefund(verification, refundAttempt, refundCheckoutSession, parsed))
+                    {
+                        await db.Database.CurrentTransaction!.RollbackToSavepointAsync(domainSavepointName, CancellationToken.None);
+                        db.ChangeTracker.Clear();
+                        var unverifiedEvent = await db.PaymentEvents.SingleAsync(item => item.Id == paymentEventId, CancellationToken.None);
+                        var retryable = verification.Outcome is PaymentRefundVerificationOutcome.NotFound or PaymentRefundVerificationOutcome.Pending;
+                        var terminallyNotRefunded = verification.Outcome == PaymentRefundVerificationOutcome.NotRefunded;
+                        unverifiedEvent.Status = retryable
+                            ? PaymentEventStatus.Received
+                            : terminallyNotRefunded ? PaymentEventStatus.Ignored : PaymentEventStatus.Rejected;
+                        unverifiedEvent.FailureReason = verification.Reason
+                            ?? "The authenticated provider refund readback did not confirm a matching terminal Refunded record.";
+                        unverifiedEvent.ProcessedAt = terminallyNotRefunded ? DateTime.UtcNow : null;
+                        await db.SaveChangesAsync(CancellationToken.None);
+                        if (ownsTransition) await transition!.CommitAsync(CancellationToken.None);
+                        var code = verification.Outcome switch
+                        {
+                            PaymentRefundVerificationOutcome.NotFound => "PAYMENT_REFUND_READBACK_NOT_FOUND",
+                            PaymentRefundVerificationOutcome.Pending => "PAYMENT_REFUND_PENDING",
+                            PaymentRefundVerificationOutcome.NotRefunded => "PAYMENT_REFUND_NOT_COMPLETED",
+                            PaymentRefundVerificationOutcome.Mismatch => "PAYMENT_REFUND_MISMATCH",
+                            _ => "PAYMENT_REFUND_STATUS_UNRECOGNIZED",
+                        };
+                        return new(terminallyNotRefunded, false, code, unverifiedEvent.Id, unverifiedEvent.FailureReason);
+                    }
+
+                    refundVerification = verification;
                 }
 
                 ValidateProviderEventShape(parsed);
@@ -865,6 +960,22 @@ public sealed class PaymentWebhookService(
                                 throw new InvalidOperationException("The provider subscription reference does not match the stored subscription.");
                             await lifecycle.CancelSubscriptionAsync(parsed.WorkspaceId.Value, parsed.SubscriptionId.Value, parsed.Reason ?? "Provider cancelled the subscription.", cancellationToken);
                         }
+                        break;
+                    case PaymentEventType.RefundIssued:
+                        if (linkedAttempt is null || refundVerification is null)
+                            throw new InvalidOperationException("The refund was not confirmed by an authenticated provider readback.");
+                        var refundReference = refundVerification.ProviderRefundReference!;
+                        var refundIdempotencyKey = BuildProviderRefundIdempotencyKey(provider.Key, refundReference);
+                        await lifecycle.RecordRefundAsync(
+                            linkedAttempt.WorkspaceId,
+                            linkedAttempt.Id,
+                            provider.Key,
+                            refundVerification.Amount!.Value,
+                            refundVerification.Currency!,
+                            refundIdempotencyKey,
+                            $"Provider refund {refundReference} confirmed as Refunded.",
+                            refundReference,
+                            cancellationToken);
                         break;
                 }
 
@@ -1029,6 +1140,16 @@ public sealed class PaymentWebhookService(
                 Require(parsed.SubscriptionId, "subscription");
                 RequireText(parsed.ProviderSubscriptionReference, "provider subscription");
                 break;
+            case PaymentEventType.RefundIssued:
+                Require(parsed.WorkspaceId, "workspace");
+                Require(parsed.PaymentAttemptId, "payment attempt");
+                RequireText(parsed.ProviderRefundReference, "provider refund");
+                RequireText(parsed.ProviderPaymentReference, "provider order/link");
+                RequireText(parsed.ProviderOrderReference, "provider order reference");
+                RequireText(parsed.Currency, "refund currency");
+                if (parsed.RefundAmount.HasValue && parsed.RefundAmount.Value <= 0)
+                    throw new InvalidOperationException("The webhook refund amount must be positive when supplied.");
+                break;
             default:
                 throw new InvalidOperationException("The verified payment event type is not supported by the billing foundation.");
         }
@@ -1044,6 +1165,44 @@ public sealed class PaymentWebhookService(
     {
         if (string.IsNullOrWhiteSpace(value))
             throw new InvalidOperationException($"The payment event did not include a valid {name} reference.");
+    }
+
+    private static bool IsMatchingProviderRefund(
+        PaymentRefundVerification verification,
+        PaymentAttempt attempt,
+        CheckoutSession? checkoutSession,
+        ProviderPaymentEvent providerEvent)
+    {
+        if (verification.Outcome != PaymentRefundVerificationOutcome.ProviderRefunded
+            || string.IsNullOrWhiteSpace(providerEvent.ProviderRefundReference)
+            || !string.Equals(verification.ProviderRefundReference, providerEvent.ProviderRefundReference, StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(attempt.ProviderPaymentReference)
+            || !string.Equals(providerEvent.ProviderPaymentReference, attempt.ProviderPaymentReference, StringComparison.Ordinal)
+            || !string.Equals(verification.ProviderPaymentReference, attempt.ProviderPaymentReference, StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(providerEvent.ProviderOrderReference)
+            || !string.Equals(verification.ProviderOrderReference, providerEvent.ProviderOrderReference, StringComparison.Ordinal)
+            || !verification.Amount.HasValue
+            || verification.Amount.Value <= 0
+            || verification.Amount.Value > attempt.Amount
+            || providerEvent.RefundAmount.HasValue && providerEvent.RefundAmount.Value != verification.Amount.Value
+            || !string.Equals(verification.Currency, attempt.Currency, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(providerEvent.Currency, attempt.Currency, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (checkoutSession is not null
+            && (checkoutSession.WorkspaceId != attempt.WorkspaceId
+                || !string.Equals(checkoutSession.Provider, attempt.Provider, StringComparison.OrdinalIgnoreCase)
+                || checkoutSession.Amount != attempt.Amount
+                || !string.Equals(checkoutSession.Currency, attempt.Currency, StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        return true;
+    }
+
+    private static string BuildProviderRefundIdempotencyKey(string provider, string refundReference)
+    {
+        var material = Encoding.UTF8.GetBytes($"payment-refund.v1\0{provider.Trim().ToUpperInvariant()}\0{refundReference}");
+        return "provider-refund:" + Convert.ToHexString(SHA256.HashData(material)).ToLowerInvariant();
     }
 }
 
