@@ -7,8 +7,11 @@ import { languagePackIds, legacyLocaleForLanguagePack, translateLanguagePack } f
 import type { LanguagePackId } from "@/lib/languagePackTypes";
 import { formatMovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 import { productionIntentForTier } from "@/lib/movieProductionResolution";
-import { ProductionModule } from "./FullMovieWorkspaceView";
+import { FullMovieWorkspaceView, ProductionModule } from "./FullMovieWorkspaceView";
 import { MovieProductionWorkspace } from "./MovieProductionWorkspace";
+
+const authHarness = vi.hoisted(() => ({ userId: "account-a" }));
+vi.mock("@/components/AuthProvider", () => ({ useAuth: () => ({ user: { id: authHarness.userId } }) }));
 
 const localeHarness = vi.hoisted(() => ({ packId: "en" }));
 vi.mock("@/components/LocaleProvider", async (importOriginal) => {
@@ -54,6 +57,9 @@ afterEach(() => {
     container.remove();
   }
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  window.sessionStorage.clear();
+  authHarness.userId = "account-a";
 });
 
 function deferred<T>() {
@@ -238,7 +244,7 @@ describe("Movie production quote confirmation", () => {
       vi.restoreAllMocks();
       const preflight = deferred<MovieProductionPreflight>();
       const getPreflight = vi.spyOn(api, "getMovieProductionPreflight").mockReturnValue(preflight.promise);
-      const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({} as never);
+      const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({ job: { id: "job" }, clipId: "clip", version: { id: "version" } } as never);
       const project = projectWithApprovedMotion(retry);
       const onRefresh = vi.fn(async () => undefined);
       const { root, container } = mount(createElement(MovieProductionWorkspace, { project, completionPercent: 0, onRefresh }));
@@ -314,6 +320,121 @@ describe("Movie production quote confirmation", () => {
     expect(queueRender).not.toHaveBeenCalled();
     expect(container.textContent).toMatch(/complete current production quote is unavailable/i);
     dispose(root, container);
+  });
+
+  it.each([
+    { surface: "routed", retry: false }, { surface: "routed", retry: true },
+    { surface: "alternate", retry: false }, { surface: "alternate", retry: true },
+  ])("replays a confirmed $surface render (retry=$retry) after the server commits and the response is lost", async ({ surface, retry }) => {
+    localeHarness.packId = "en";
+    const project = projectWithApprovedMotion(retry);
+    vi.spyOn(api, "getMovieProject").mockResolvedValue(project);
+    vi.spyOn(api, "getMovieOverview").mockRejectedValue(new Error("No overview fixture"));
+    vi.spyOn(api, "getCinematographyPresets").mockResolvedValue([]);
+    vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());
+    let preview = quotePreflight();
+    vi.spyOn(api, "getMovieProductionPreflight").mockImplementation(async () => preview);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const posted: Array<{ key: string; body: string }> = [];
+    const accepted = new Map<string, string>();
+    let response: "lost" | "truncated" | "received" = "lost";
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/api/auth/csrf")) return Response.json({ token: "test-token" });
+      expect(url).toMatch(/\/api\/movie-studio\/shots\/shot-1\/production\/render$/);
+      expect(init.method).toBe("POST");
+      const key = new Headers(init.headers).get("Idempotency-Key");
+      expect(key).toBeTruthy();
+      const body = String(init.body);
+      posted.push({ key: key!, body });
+      if (accepted.has(key!)) expect(accepted.get(key!)).toBe(body);
+      accepted.set(key!, body);
+      if (response === "truncated") return new Response("{", { status: 200 });
+      if (response === "lost") throw new TypeError("Response lost after durable acceptance");
+      return Response.json({ version: { id: "version-" + key }, job: { id: "job-" + key }, clipId: "clip-" + key });
+    });
+    async function open() {
+      const view = surface === "routed"
+        ? mount(createElement(FullMovieWorkspaceView, { projectId: project.id, module: "production" }))
+        : mount(createElement(ProductionModule, { project, completionPercent: 0, onRefresh: async () => undefined }));
+      await act(async () => { await Promise.resolve(); });
+      return view;
+    }
+    async function submit(container: HTMLElement, action = retry ? "Retry master pass" : "Create master pass") {
+      await act(async () => { buttonWithText(container, action).click(); });
+      if (surface === "routed") {
+        const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+        expect(dialog.textContent).toContain(String(preview.priceIntent!.expectedMaximumAmountUsd));
+        await act(async () => { buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.confirmAndQueue")).click(); });
+      }
+    }
+
+    let view = await open();
+    await submit(view.container);
+    expect(view.container.querySelector('[role="alert"]')?.textContent || view.container.textContent).toContain("temporarily unavailable");
+    expect(accepted.size).toBe(1);
+    await submit(view.container);
+    expect(posted).toHaveLength(2);
+    expect(posted[1]).toEqual(posted[0]);
+    expect(accepted.size).toBe(1);
+
+    if (surface === "routed") {
+      await submit(view.container, "Retry last action");
+      expect(posted[2]).toEqual(posted[0]);
+    }
+    dispose(view.root, view.container);
+    view = await open();
+    response = "truncated";
+    await submit(view.container);
+    expect(view.container.textContent).toContain("The render confirmation could not be read.");
+    response = "received";
+    await submit(view.container);
+    expect(posted.at(-1)).toEqual(posted[0]);
+    expect(accepted.size).toBe(1);
+
+    await submit(view.container);
+    expect(posted.at(-1)?.key).not.toBe(posted[0].key);
+    expect(accepted.size).toBe(2);
+
+    response = "lost";
+    await submit(view.container);
+    const prior = posted.at(-1)!;
+    preview = {
+      ...preview,
+      costGuardrails: { ...preview.costGuardrails, estimatedProviderCostUsd: 0.625 },
+      priceIntent: { ...preview.priceIntent!, expectedMaximumAmountUsd: 0.625 },
+    };
+    await submit(view.container);
+    const repriced = posted.at(-1)!;
+    expect(repriced.key).not.toBe(prior.key);
+    expect(JSON.parse(repriced.body).expectedMaximumAmountUsd).toBe(0.625);
+
+    preview = {
+      ...preview, quoteFingerprint: "changed-provider-quote",
+      priceIntent: { ...preview.priceIntent!, quoteFingerprint: "changed-provider-quote" },
+    };
+    await submit(view.container);
+    const requoted = posted.at(-1)!;
+    expect(requoted.key).not.toBe(repriced.key);
+    expect(JSON.parse(requoted.body).expectedQuoteFingerprint).toBe("changed-provider-quote");
+
+    dispose(view.root, view.container);
+    authHarness.userId = "account-b";
+    view = await open();
+    await submit(view.container);
+    expect(posted.at(-1)?.body).toBe(requoted.body);
+    expect(posted.at(-1)?.key).not.toBe(requoted.key);
+
+    if (retry) {
+      const beforeNewFailure = posted.at(-1)!;
+      // A later failed pass is a new action even when its approved motion and price are identical.
+      const failedPass = project.scenes[0].shots[0].productionVersions!.find((item) => item.stage === "ProductionRender")!;
+      failedPass.id = "later-failed-version";
+      dispose(view.root, view.container);
+      view = await open();
+      await submit(view.container);
+      expect(posted.at(-1)?.body).toBe(beforeNewFailure.body);
+      expect(posted.at(-1)?.key).not.toBe(beforeNewFailure.key);
+    }
   });
 
   it("localizes the separate Full Movie render prompt without dropping the maximum quote", async () => {

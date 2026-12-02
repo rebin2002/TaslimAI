@@ -60,6 +60,8 @@ import { MovieExportsWorkspace } from "@/components/MovieExportsWorkspace";
 import { MovieClipSegmentationPanel } from "@/components/MovieClipSegmentationPanel";
 import { MovieProjectDurationEditor } from "@/components/MovieProjectDurationEditor";
 import { MovieTeamWorkspace } from "@/components/MovieTeamWorkspace";
+import { useAuth } from "@/components/AuthProvider";
+import { queueMovieRenderWithReceipt, useMovieRenderOperation } from "@/lib/useMovieRenderOperation";
 import { useLocale } from "@/components/LocaleProvider";
 import { languagePackTag } from "@/lib/languagePackRegistry";
 import { buildMovieEditModel, clampMovieEditPlayhead, moveMovieEditSelection } from "@/lib/movieEditState";
@@ -78,10 +80,6 @@ function readProductionRenderQuote(preflight: MovieProductionPreflight) {
       currency: priceIntent.currency,
   } : preflight.costGuardrails,
   });
-}
-
-function createMovieRenderIdempotencyKey() {
-  return globalThis.crypto?.randomUUID?.() ?? `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
 export const fullMovieModules = [
@@ -139,6 +137,7 @@ function WorldOnlyWorkspace({ projectId }: { projectId: string }) {
 
 function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; module: string }) {
   const { t } = useLocale();
+  const { user } = useAuth();
   const activeModule = moduleFromSlug(module);
   const [project, setProject] = useState<MovieProject | null>(null);
   const [overview, setOverview] = useState<MovieOverview | null>(null);
@@ -278,7 +277,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {activeModule === "world" && <WorldModule projectId={fullProject.id} />}
           {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedScene?.id ?? null} selectedShotId={selectedShotId} onSelectScene={(sceneId) => { setSelectedSceneId(sceneId); setSelectedShotId(null); }} onSelectShot={setSelectedShotId} onGenerate={generateScene} onPlanChange={applyShotPlan} />}
           {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule storyboard={storyboard} onRefresh={() => void refreshStoryboard()} onError={setError} />}
-          {activeModule === "production" && <MovieProductionWorkspace project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProject} />}
+          {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProject} />}
           {activeModule === "selects" && <MovieSelectsWorkspace project={fullProject} />}
           {activeModule === "edit" && <EditModule project={fullProject} onRefresh={refreshProject} />}
           {activeModule === "audio" && <MovieAudioWorkspace project={fullProject} />}
@@ -1195,6 +1194,8 @@ function cinematographyText(shot: MovieStoryboardShot) {
 
 export function ProductionModule({ project, completionPercent, onRefresh }: { project: MovieProject; completionPercent: number; onRefresh: () => Promise<void> }) {
   const { locale, t } = useLocale();
+  const { user } = useAuth();
+  const submitRender = useMovieRenderOperation(user?.id, project);
   const [busyKey, setBusyKey] = useState("");
   const [actionError, setActionError] = useState("");
   const [checkpoint, setCheckpoint] = useState<MovieProductionCheckpoint | null>(null);
@@ -1260,7 +1261,7 @@ export function ProductionModule({ project, completionPercent, onRefresh }: { pr
     {actionError && <div className="movie-workspace-error-inline" role="alert"><XCircleIcon /> {actionError}</div>}
     <section className="movie-production-board">
       <div className="movie-section-head"><div><span className="movie-workspace-kicker">Scene / shot rail</span><h3>Review the work, then choose a take</h3></div><span className="movie-section-count">{versions.length} work passes · {inFlight} active</span></div>
-      {shots.length ? <div className="movie-production-groups">{shots.map(({ scene, shot }) => <ProductionShotGroup key={shot.id} sceneTitle={scene.title} sceneSequence={scene.sequence} shot={shot} busyKey={busyKey} selectedTier={selectedTier} locale={locale} t={t} onAction={action} />)}</div> : <EmptyModule title={t("movieBody.scenes.noShots")} text={t("movieDeep.addShotBeforeProduction")} />}
+      {shots.length ? <div className="movie-production-groups">{shots.map(({ scene, shot }) => <ProductionShotGroup key={shot.id} submitRender={submitRender} sceneTitle={scene.title} sceneSequence={scene.sequence} shot={shot} busyKey={busyKey} selectedTier={selectedTier} locale={locale} t={t} onAction={action} />)}</div> : <EmptyModule title={t("movieBody.scenes.noShots")} text={t("movieDeep.addShotBeforeProduction")} />}
     </section>
     <ModuleIntro icon={<ShieldCheck size={18} />} title={t("movieDeep.noFootage")} text={t("movieDeep.finishSaved")} />
   </div>;
@@ -1276,7 +1277,7 @@ function ProductionCheckpointSummary({ checkpoint, recoveringJobId, onRecover }:
   </section>;
 }
 
-function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selectedTier, locale, t, onAction }: { sceneTitle: string; sceneSequence: number; shot: MovieShot; busyKey: string; selectedTier: MovieResolutionTier; locale: string; t: (key: string, variables?: Record<string, string>) => string; onAction: (key: string, work: () => Promise<unknown>) => Promise<void> }) {
+function ProductionShotGroup({ submitRender, sceneTitle, sceneSequence, shot, busyKey, selectedTier, locale, t, onAction }: { submitRender: ReturnType<typeof useMovieRenderOperation>; sceneTitle: string; sceneSequence: number; shot: MovieShot; busyKey: string; selectedTier: MovieResolutionTier; locale: string; t: (key: string, variables?: Record<string, string>) => string; onAction: (key: string, work: () => Promise<unknown>) => Promise<void> }) {
   const versions = [...(shot.productionVersions ?? [])].sort((a, b) => b.versionNumber - a.versionNumber);
   const keyframe = versions.find((version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval");
   const approvedKeyframe = versions.find((version) => version.stage === "ApprovedKeyframe" && version.status === "Approved");
@@ -1288,7 +1289,6 @@ function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selecte
   const isBusy = (action: string) => busyKey === `${shot.id}:${action}`;
   async function queueConfirmedRender() {
     const intent = productionIntentForTier(selectedTier);
-    const idempotencyKey = createMovieRenderIdempotencyKey();
     const preflight = await api.getMovieProductionPreflight(shot.id, {
       sourceVersionId: motionPreview!.id,
       targetResolution: intent.targetResolution,
@@ -1306,7 +1306,10 @@ function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selecte
       qualityTier: intent.qualityTier,
       label: retry ? "Master retry" : "Master pass",
     }, quote);
-    return api.queueMovieProductionRender(shot.id, { ...confirmedInput, expectedMaximumAmountUsd: priceIntent.expectedMaximumAmountUsd }, idempotencyKey);
+    return submitRender({
+      shotId: shot.id, sourceVersionId: motionPreview!.id, previousRenderId: render?.id ?? null,
+      ...intent, priceIntent,
+    }, (key) => queueMovieRenderWithReceipt(shot.id, { ...confirmedInput, expectedMaximumAmountUsd: priceIntent.expectedMaximumAmountUsd }, key));
   }
 
   return <article className="movie-production-group">
