@@ -1012,7 +1012,7 @@ let csrfToken: string | null = null;
 let csrfRequest: Promise<string> | null = null;
 let csrfRefreshRequest: Promise<string> | null = null;
 
-function requestId() {
+export function requestId() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
