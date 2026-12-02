@@ -121,6 +121,7 @@ public sealed class MovieClipRetryPostgresApiFactory : MovieOperationalApiFactor
     }
 
     public void ArmLostClipLinkCommitAcknowledgement() => commitAcknowledgementLoss.Arm();
+    public void ArmLostClipSnapshotCommitAcknowledgement() => commitAcknowledgementLoss.ArmForClipSnapshot();
     public bool LostClipLinkCommitAcknowledgement => commitAcknowledgementLoss.AcknowledgementLost;
 
     protected override bool WorkerEnabled => false;
@@ -178,9 +179,10 @@ public sealed class MovieClipRetryPostgresApiFactory : MovieOperationalApiFactor
 public sealed class MovieClipCommitAcknowledgementLossState
 {
     [Flags]
-    private enum ObservedWrites { None = 0, Job = 1, Reservation = 2, ClipLink = 4 }
+    private enum ObservedWrites { None = 0, Job = 1, Reservation = 2, ClipLink = 4, MovieClip = 8, Snapshot = 16 }
 
-    private const ObservedWrites RequiredWrites = ObservedWrites.Job | ObservedWrites.Reservation | ObservedWrites.ClipLink;
+    private const ObservedWrites RequiredJobWrites = ObservedWrites.Job | ObservedWrites.Reservation | ObservedWrites.ClipLink;
+    private const ObservedWrites RequiredClipSnapshotWrites = ObservedWrites.MovieClip | ObservedWrites.Snapshot;
     private readonly ConcurrentDictionary<DbTransaction, ObservedWrites> writes = new(ReferenceEqualityComparer.Instance);
     private int armed;
     private int acknowledgementLost;
@@ -194,26 +196,51 @@ public sealed class MovieClipCommitAcknowledgementLossState
         Volatile.Write(ref armed, 1);
     }
 
+    public void ArmForClipSnapshot()
+    {
+        writes.Clear();
+        Volatile.Write(ref acknowledgementLost, 0);
+        Volatile.Write(ref armed, 2);
+    }
+
     public void Observe(DbCommand command)
     {
-        if (Volatile.Read(ref armed) != 1 || command.Transaction is not { } transaction) return;
+        var mode = Volatile.Read(ref armed);
+        if (mode == 0 || command.Transaction is not { } transaction) return;
         var observed = ObservedWrites.None;
-        if (command.CommandText.Contains("INSERT INTO \"GenerationJobs\"", StringComparison.Ordinal))
-            observed |= ObservedWrites.Job;
-        if (command.CommandText.Contains("INSERT INTO \"UsageTransactions\"", StringComparison.Ordinal))
-            observed |= ObservedWrites.Reservation;
-        if (command.CommandText.Contains("UPDATE \"MovieClips\"", StringComparison.Ordinal))
-            observed |= ObservedWrites.ClipLink;
+        if (mode == 1)
+        {
+            if (command.CommandText.Contains("INSERT INTO \"GenerationJobs\"", StringComparison.Ordinal))
+                observed |= ObservedWrites.Job;
+            if (command.CommandText.Contains("INSERT INTO \"UsageTransactions\"", StringComparison.Ordinal))
+                observed |= ObservedWrites.Reservation;
+            if (command.CommandText.Contains("UPDATE \"MovieClips\"", StringComparison.Ordinal))
+                observed |= ObservedWrites.ClipLink;
+        }
+        else if (mode == 2)
+        {
+            if (command.CommandText.Contains("INSERT INTO \"MovieClips\"", StringComparison.Ordinal))
+                observed |= ObservedWrites.MovieClip;
+            if (command.CommandText.Contains("INSERT INTO \"MovieCharacterContinuitySnapshots\"", StringComparison.Ordinal))
+                observed |= ObservedWrites.Snapshot;
+        }
         if (observed != ObservedWrites.None)
             writes.AddOrUpdate(transaction, observed, (_, previous) => previous | observed);
     }
 
     public bool TryLoseAcknowledgement(DbTransaction transaction)
     {
-        if (Volatile.Read(ref armed) != 1 || !writes.TryRemove(transaction, out var observed)
-            || (observed & RequiredWrites) != RequiredWrites)
+        var mode = Volatile.Read(ref armed);
+        var requiredWrites = mode switch
+        {
+            1 => RequiredJobWrites,
+            2 => RequiredClipSnapshotWrites,
+            _ => ObservedWrites.None,
+        };
+        if (mode == 0 || !writes.TryRemove(transaction, out var observed)
+            || (observed & requiredWrites) != requiredWrites)
             return false;
-        if (Interlocked.CompareExchange(ref armed, 0, 1) != 1) return false;
+        if (Interlocked.CompareExchange(ref armed, 0, mode) != mode) return false;
         Volatile.Write(ref acknowledgementLost, 1);
         return true;
     }
@@ -287,7 +314,6 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
             client, title: "Synthetic PostgreSQL different-request collision");
         var key = $"pg-movie-collision-{Guid.NewGuid():N}";
         var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
-        factory.CollisionGate.Register(key);
         var firstRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
             factory, path, new { title = "PostgreSQL request alpha" });
         var secondRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
@@ -342,6 +368,175 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
             Assert.Equal(job.Id, clip.GenerationJobId);
             Assert.Single(await db.UsageTransactions.AsNoTracking()
                 .Where(item => item.RequestId == $"generation:{job.Id:N}").ToListAsync());
+            Assert.Single(await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id
+                    && item.MovieShotId == fixture.Shot.Id).ToListAsync());
+            Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
+            Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync());
+        }
+
+        Assert.Equal(providerCallsBefore, factory.Calls.Calls(FakeProviderKind.Movie));
+        Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
+    }
+
+    [SyntheticPostgresFact]
+    public async Task Lost_clip_snapshot_commit_ack_is_resolved_by_same_key_replay_without_extra_job_or_charge()
+    {
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Synthetic PostgreSQL clip/snapshot commit acknowledgement loss");
+        var key = $"pg-movie-claim-commit-{Guid.NewGuid():N}";
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var request = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path, new { title = "PostgreSQL clip/snapshot commit acknowledgement loss" });
+        int clipsBefore;
+        int snapshotsBefore;
+        int jobsBefore;
+        int usageBefore;
+        using (var baselineScope = factory.Services.CreateScope())
+        {
+            var db = baselineScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            clipsBefore = await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+            snapshotsBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+            jobsBefore = await db.GenerationJobs.CountAsync();
+            usageBefore = await db.UsageTransactions.CountAsync();
+        }
+
+        var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
+        factory.ArmLostClipSnapshotCommitAcknowledgement();
+        using (var failed = await MovieOperationalFixtures.SendWithCsrfAsync(
+                   client, HttpMethod.Post, path, request, idempotencyKey: key))
+            Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+        Assert.True(factory.LostClipLinkCommitAcknowledgement);
+
+        Guid committedClipId;
+        using (var afterCommitFailureScope = factory.Services.CreateScope())
+        {
+            var db = afterCommitFailureScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var pendingClip = Assert.Single(await db.MovieClips.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
+            committedClipId = pendingClip.Id;
+            Assert.Equal(key, pendingClip.IdempotencyKey);
+            Assert.NotNull(pendingClip.IdempotencyUserId);
+            Assert.Null(pendingClip.GenerationJobId);
+            Assert.NotNull(pendingClip.PendingGenerationJobJson);
+            Assert.Single(await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id
+                    && item.MovieShotId == fixture.Shot.Id).ToListAsync());
+            Assert.Empty(await db.GenerationJobs.AsNoTracking()
+                .Where(item => item.IdempotencyKey == key).ToListAsync());
+            Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
+            Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
+        }
+
+        using var replay = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, request, idempotencyKey: key);
+        Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+        var response = JsonSerializer.Deserialize<MovieStudioGenerationResponse>(
+            await replay.Content.ReadAsStringAsync(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(committedClipId, response.ClipId);
+
+        using (var finalScope = factory.Services.CreateScope())
+        {
+            var db = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = Assert.Single(await db.GenerationJobs.AsNoTracking()
+                .Where(item => item.IdempotencyKey == key).ToListAsync());
+            Assert.Equal(response.Job.Id, job.Id);
+            var clip = Assert.Single(await db.MovieClips.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
+            Assert.Equal(committedClipId, clip.Id);
+            Assert.Equal(job.Id, clip.GenerationJobId);
+            Assert.Null(clip.PendingGenerationJobJson);
+            var reservation = Assert.Single(await db.UsageTransactions.AsNoTracking()
+                .Where(item => item.RequestId == $"generation:{job.Id:N}").ToListAsync());
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.Equal(0m, reservation.ChargedAmount);
+            Assert.Equal(0m, reservation.ProviderCostUsd);
+            Assert.Null(reservation.CompletedAt);
+            Assert.Single(await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id
+                    && item.MovieShotId == fixture.Shot.Id).ToListAsync());
+            Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == fixture.Project.Project.Id));
+            Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
+            Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync());
+        }
+
+        Assert.Equal(providerCallsBefore, factory.Calls.Calls(FakeProviderKind.Movie));
+        Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
+    }
+
+    [SyntheticPostgresFact]
+    public async Task Concurrent_identical_same_key_requests_reuse_one_clip_snapshot_job_and_reservation()
+    {
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Synthetic PostgreSQL identical same-key requests");
+        var key = $"pg-movie-identical-{Guid.NewGuid():N}";
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var request = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path, new { title = "PostgreSQL identical same-key request" });
+        int clipsBefore;
+        int snapshotsBefore;
+        int jobsBefore;
+        int usageBefore;
+        using (var baselineScope = factory.Services.CreateScope())
+        {
+            var db = baselineScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            clipsBefore = await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+            snapshotsBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+            jobsBefore = await db.GenerationJobs.CountAsync();
+            usageBefore = await db.UsageTransactions.CountAsync();
+        }
+
+        var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
+        factory.SnapshotVersionBarrier.Arm();
+        var firstTask = MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, request, idempotencyKey: key);
+        await factory.SnapshotVersionBarrier.WaitForFirstReadAsync().WaitAsync(TimeSpan.FromSeconds(40));
+        var replayTask = MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, request, idempotencyKey: key);
+        await factory.SnapshotVersionBarrier.WaitForTwoReadsAsync().WaitAsync(TimeSpan.FromSeconds(40));
+        await Task.WhenAll(firstTask, replayTask).WaitAsync(TimeSpan.FromSeconds(90));
+
+        using var first = await firstTask;
+        using var replay = await replayTask;
+        Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var firstResponse = JsonSerializer.Deserialize<MovieStudioGenerationResponse>(
+            await first.Content.ReadAsStringAsync(), options)!;
+        var replayResponse = JsonSerializer.Deserialize<MovieStudioGenerationResponse>(
+            await replay.Content.ReadAsStringAsync(), options)!;
+        Assert.Equal(firstResponse.Job.Id, replayResponse.Job.Id);
+        Assert.Equal(firstResponse.ClipId, replayResponse.ClipId);
+
+        using (var verifyScope = factory.Services.CreateScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = Assert.Single(await db.GenerationJobs.AsNoTracking()
+                .Where(item => item.IdempotencyKey == key).ToListAsync());
+            var clip = Assert.Single(await db.MovieClips.AsNoTracking()
+                .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
+            Assert.Equal(firstResponse.ClipId, clip.Id);
+            Assert.Equal(job.Id, clip.GenerationJobId);
+            Assert.Null(clip.PendingGenerationJobJson);
+            var reservation = Assert.Single(await db.UsageTransactions.AsNoTracking()
+                .Where(item => item.RequestId == $"generation:{job.Id:N}").ToListAsync());
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.Equal(0m, reservation.ChargedAmount);
+            Assert.Equal(0m, reservation.ProviderCostUsd);
+            Assert.Null(reservation.CompletedAt);
             Assert.Single(await db.MovieCharacterContinuitySnapshots.AsNoTracking()
                 .Where(item => item.MovieProjectId == fixture.Project.Project.Id
                     && item.MovieShotId == fixture.Shot.Id).ToListAsync());
@@ -498,9 +693,14 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
                 var db = rollbackScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
                 Assert.Empty(await db.GenerationJobs.AsNoTracking()
                     .Where(item => item.IdempotencyKey == key).ToListAsync());
-                Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(
+                var pendingClip = Assert.Single(await db.MovieClips.AsNoTracking()
+                    .Where(item => item.MovieProjectId == fixture.Project.Project.Id).ToListAsync());
+                Assert.Equal(key, pendingClip.IdempotencyKey);
+                Assert.Null(pendingClip.GenerationJobId);
+                Assert.NotNull(pendingClip.PendingGenerationJobJson);
+                Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(
                     item => item.MovieProjectId == fixture.Project.Project.Id));
-                Assert.Equal(snapshotsBefore, await db.MovieCharacterContinuitySnapshots.CountAsync(
+                Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
                     item => item.MovieProjectId == fixture.Project.Project.Id));
                 Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
                 Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());

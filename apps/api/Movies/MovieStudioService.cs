@@ -1602,10 +1602,18 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var pricedIntent = MovieClipPricedIntent.FromRequest(request, movie.QualityLevel);
         if (normalizedKey is not null)
         {
+            var claimedClip = await db.MovieClips.AsNoTracking()
+                .FirstOrDefaultAsync(item => item.IdempotencyUserId == userId
+                    && item.IdempotencyKey == normalizedKey, cancellationToken);
+            if (claimedClip is not null && !string.IsNullOrWhiteSpace(claimedClip.PendingGenerationJobJson))
+                return await ResumePendingMovieClipGenerationAsync(
+                    userId, movie, scene, shot, request, normalizedKey, claimedClip, cancellationToken);
+
             var targetShotId = shot?.Id;
             var existingClip = await db.MovieClips
                 .Include(item => item.GenerationJob)
                 .FirstOrDefaultAsync(item => item.MovieProjectId == movie.Id
+                    && (claimedClip == null || item.Id == claimedClip.Id)
                     && item.MovieSceneId == scene.Id
                     && item.MovieShotId == targetShotId
                     && item.GenerationJob != null
@@ -1623,6 +1631,12 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                         MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey))
                     || !await LegacyContinuityMatchesAsync(existingClip.GenerationJob, movie, scene, shot, cancellationToken))
                     throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
+                if (existingClip.PendingGenerationJobJson is not null)
+                {
+                    existingClip.PendingGenerationJobJson = null;
+                    existingClip.UpdatedAt = DateTime.UtcNow;
+                    await db.SaveChangesAsync(cancellationToken);
+                }
                 return new MovieStudioGenerationResponse(
                     await GetAsync(userId, movie.Id, cancellationToken) ?? throw new InvalidOperationException("Movie project disappeared."),
                     GenerationJobContractMapper.ToMovieDto(existingClip.GenerationJob),
@@ -1641,6 +1655,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 try { existingInput = JsonSerializer.Deserialize<MovieGenerationInput>(existingJob.InputJson); }
                 catch (JsonException) { existingInput = null; }
                 if (existingInput is null
+                    || (claimedClip is not null && existingInput.MovieClipId != claimedClip.Id)
                     || !MovieStudioIdempotency.MatchesRequest(existingJob, movie, scene, shot, request, existingInput)
                     || !MatchesMovieClipPricedReplay(existingJob, movie, request, provider.Key,
                         MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey))
@@ -1663,13 +1678,25 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 {
                     canonicalClip.GenerationJobId = existingJob.Id;
                     canonicalClip.UpdatedAt = DateTime.UtcNow;
-                    await db.SaveChangesAsync(cancellationToken);
                 }
+                if (canonicalClip.PendingGenerationJobJson is not null)
+                {
+                    canonicalClip.PendingGenerationJobJson = null;
+                    canonicalClip.UpdatedAt = DateTime.UtcNow;
+                }
+                if (db.Entry(canonicalClip).State == EntityState.Modified)
+                    await db.SaveChangesAsync(cancellationToken);
                 return new MovieStudioGenerationResponse(
                     await GetAsync(userId, movie.Id, cancellationToken) ?? throw new InvalidOperationException("Movie project disappeared."),
                     GenerationJobContractMapper.ToMovieDto(existingJob),
                     canonicalClip.Id);
             }
+
+            if (claimedClip is not null)
+                throw new GenerationJobValidationException(
+                    MovieStudioClipIdempotency.MissingTargetCode,
+                    MovieStudioClipIdempotency.MissingTargetMessage);
+
         }
         // Resolve a claimed key before reporting unsupported execution options:
         // a changed priced intent is a replay conflict, not a fresh-request error.
@@ -1906,69 +1933,100 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var maximumContinuityPromptCharacters = provider.SceneClipPromptMaxCharacters is { } currentPromptLimit
             ? (int)Math.Max(0L, (long)currentPromptLimit - minimumCreativePromptLength)
             : (int?)null;
-        await using (var snapshotAndClipTransaction = await db.Database.BeginTransactionAsync(cancellationToken))
+        CreateGenerationJobRequest? jobRequest = null;
+        try
         {
-            MovieCharacterContinuitySnapshotDto continuitySnapshot;
-            try
+            await using (var snapshotAndClipTransaction = await db.Database.BeginTransactionAsync(cancellationToken))
             {
-                continuitySnapshot = await BuildClipSnapshotAsync(
-                    movie.Id,
-                    scene.Id,
-                    shot?.Id,
-                    cancellationToken: cancellationToken,
-                    maximumPromptCharacters: maximumContinuityPromptCharacters);
+                MovieCharacterContinuitySnapshotDto continuitySnapshot;
+                try
+                {
+                    continuitySnapshot = await BuildClipSnapshotAsync(
+                        movie.Id,
+                        scene.Id,
+                        shot?.Id,
+                        cancellationToken: cancellationToken,
+                        maximumPromptCharacters: maximumContinuityPromptCharacters);
+                }
+                catch (MovieContinuityPromptLimitException)
+                {
+                    throw new GenerationJobValidationException(
+                        "MOVIE_CLIP_PROMPT_UNSUPPORTED",
+                        "The clip's character-continuity context exceeds this provider's prompt limit. Shorten the continuity details before generating.");
+                }
+                clip.ContinuitySnapshotJson = continuitySnapshot.SnapshotJson;
+                clip.ContinuitySnapshotId = continuitySnapshot.SnapshotId;
+                clip.ContinuitySnapshotVersion = continuitySnapshot.Version;
+                clip.ContinuitySnapshotHash = continuitySnapshot.SnapshotHash;
+                jobRequest = new CreateGenerationJobRequest
+                {
+                    WorkspaceId = movie.WorkspaceId,
+                    ProjectId = movie.ProjectId,
+                    JobType = GenerationJobTypes.MovieClipGenerate,
+                    Title = string.IsNullOrWhiteSpace(request.Title) ? movie.Title : request.Title.Trim(),
+                    EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
+                    InternalCostEstimate = estimate.ToGenerationCostEstimate(),
+                    InternalCostEstimateJson = estimate.ToJson(),
+                    InputJson = JsonSerializer.Serialize(new MovieGenerationInput(
+                        MovieStudioOperations.SceneClip,
+                        movie.Id,
+                        clip.Id,
+                        scene.Id,
+                        shot?.Id,
+                        description,
+                        durationSeconds,
+                        movie.AspectRatio,
+                        movie.Style,
+                        movie.Language,
+                        movie.AdditionalInstructions,
+                        clip.ContinuitySnapshotJson,
+                        sceneSnapshot,
+                        shotSnapshot,
+                        WorldContextJson: worldContextSnapshot,
+                        SourceResolution: sourceResolution,
+                        TargetResolution: targetResolution,
+                        QualityTier: qualityTier,
+                        ProcessingPath: processingPath,
+                        UpscalingRequested: request.UpscalingRequested,
+                        SelectedProviderKey: provider.Key,
+                        SelectedProviderModelKey: providerModelKey,
+                        ExpectedPriceIntent: request.ExpectedPriceIntent,
+                        QuoteFingerprint: quoteFingerprint)),
+                    InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, null),
+                };
+                if (normalizedKey is not null)
+                {
+                    clip.IdempotencyUserId = userId;
+                    clip.IdempotencyKey = normalizedKey;
+                    clip.PendingGenerationJobJson = JsonSerializer.Serialize(new PendingMovieClipGenerationJobRequest(
+                        jobRequest.WorkspaceId,
+                        jobRequest.ProjectId,
+                        jobRequest.JobType,
+                        jobRequest.Title,
+                        jobRequest.EstimatedProviderCostUsd,
+                        jobRequest.InternalCostEstimateJson,
+                        jobRequest.InputJson));
+                }
+                db.MovieClips.Add(clip);
+                await db.SaveChangesAsync(cancellationToken);
+                await snapshotAndClipTransaction.CommitAsync(cancellationToken);
             }
-            catch (MovieContinuityPromptLimitException)
-            {
-                throw new GenerationJobValidationException(
-                    "MOVIE_CLIP_PROMPT_UNSUPPORTED",
-                    "The clip's character-continuity context exceeds this provider's prompt limit. Shorten the continuity details before generating.");
-            }
-            clip.ContinuitySnapshotJson = continuitySnapshot.SnapshotJson;
-            clip.ContinuitySnapshotId = continuitySnapshot.SnapshotId;
-            clip.ContinuitySnapshotVersion = continuitySnapshot.Version;
-            clip.ContinuitySnapshotHash = continuitySnapshot.SnapshotHash;
-            db.MovieClips.Add(clip);
-            await db.SaveChangesAsync(cancellationToken);
-            await snapshotAndClipTransaction.CommitAsync(cancellationToken);
         }
-        GenerationJob job;
-        var jobRequest = new CreateGenerationJobRequest
+        catch (DbUpdateException exception) when (normalizedKey is not null && IsMovieClipIdempotencyClaimViolation(exception))
         {
-            WorkspaceId = movie.WorkspaceId,
-            ProjectId = movie.ProjectId,
-            JobType = shot is null ? GenerationJobTypes.MovieClipGenerate : GenerationJobTypes.MovieClipGenerate,
-            Title = string.IsNullOrWhiteSpace(request.Title) ? movie.Title : request.Title.Trim(),
-            EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
-            InternalCostEstimate = estimate.ToGenerationCostEstimate(),
-            InternalCostEstimateJson = estimate.ToJson(),
-            InputJson = JsonSerializer.Serialize(new MovieGenerationInput(
-                MovieStudioOperations.SceneClip,
-                movie.Id,
-                clip.Id,
-                scene.Id,
-                shot?.Id,
-                description,
-                durationSeconds,
-                movie.AspectRatio,
-                movie.Style,
-                movie.Language,
-                movie.AdditionalInstructions,
-                clip.ContinuitySnapshotJson,
-                sceneSnapshot,
-                shotSnapshot,
-                WorldContextJson: worldContextSnapshot,
-                SourceResolution: sourceResolution,
-                TargetResolution: targetResolution,
-                QualityTier: qualityTier,
-                ProcessingPath: processingPath,
-                UpscalingRequested: request.UpscalingRequested,
-                SelectedProviderKey: provider.Key,
-                SelectedProviderModelKey: providerModelKey,
-                ExpectedPriceIntent: request.ExpectedPriceIntent,
-                QuoteFingerprint: quoteFingerprint)),
-            InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, null),
-        };
+            DetachUncommittedMovieClipClaim(clip);
+            var canonicalClip = await db.MovieClips.AsNoTracking()
+                .FirstOrDefaultAsync(item => item.IdempotencyUserId == userId
+                    && item.IdempotencyKey == normalizedKey, CancellationToken.None);
+            if (canonicalClip is null) throw;
+            if (canonicalClip.GenerationJobId.HasValue && canonicalClip.PendingGenerationJobJson is null)
+                return await QueueClipAsync(userId, movie, scene, shot, request, cancellationToken, normalizedKey);
+            return await ResumePendingMovieClipGenerationAsync(
+                userId, movie, scene, shot, request, normalizedKey, canonicalClip, cancellationToken);
+        }
+        if (jobRequest is null)
+            throw new InvalidOperationException("The Movie clip generation payload was not created.");
+        GenerationJob job;
         try
         {
             job = await jobs.CreateAsync(userId, jobRequest, cancellationToken, normalizedKey);
@@ -1985,37 +2043,36 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             }
             if (canonicalJob is null
                 || canonicalInput is null
+                || canonicalInput.MovieClipId != clip.Id
                 || !MovieStudioIdempotency.MatchesRequest(canonicalJob, movie, scene, shot, request, canonicalInput)
                 || !MatchesMovieClipPricedReplay(canonicalJob, movie, request, provider.Key, providerModelKey)
                 || !await LegacyContinuityMatchesAsync(canonicalJob, movie, scene, shot, cancellationToken))
             {
-                // A competing, different request may commit its job after our
-                // initial key lookup. Do not strand this request's persisted
-                // speculative clip when its idempotency fingerprint conflicts.
-                await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+                // A keyed clip claim is durable canonical state. Never delete it
+                // when a separate job-key race resolves to another input.
                 throw;
             }
-            var canonicalClip = await db.MovieClips.SingleOrDefaultAsync(item => item.Id == canonicalInput.MovieClipId && item.MovieProjectId == movie.Id, cancellationToken);
+            var canonicalClip = await db.MovieClips.SingleOrDefaultAsync(
+                item => item.Id == canonicalInput.MovieClipId && item.MovieProjectId == movie.Id,
+                cancellationToken);
             if (canonicalClip is null)
             {
-                // The winning job's original clip may have been removed while
-                // this request was being queued. Do not strand our speculative
-                // clip without a valid canonical generation target.
-                await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+                // Do not replace or delete a durable keyed target after removal.
                 throw new MovieStudioValidationException("The idempotent generation target is no longer available.");
             }
             if (!MovieStudioIdempotency.IsCompatibleClipLink(canonicalClip.GenerationJobId, canonicalJob.Id))
             {
                 // The job-creation collision path must respect the same clip/job
                 // identity boundary as the earlier job-first replay path.
-                await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
                 throw new GenerationJobValidationException(
                     "IDEMPOTENCY_KEY_REUSED",
                     "The idempotent generation clip is linked to a different job.");
             }
             if (canonicalClip.GenerationJobId is null)
                 canonicalClip.GenerationJobId = canonicalJob.Id;
-            await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+            canonicalClip.PendingGenerationJobJson = null;
+            canonicalClip.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(cancellationToken);
             return new MovieStudioGenerationResponse(
                 await GetAsync(userId, movie.Id, cancellationToken) ?? throw new InvalidOperationException("Movie project disappeared."),
                 GenerationJobContractMapper.ToMovieDto(canonicalJob),
@@ -2023,12 +2080,15 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         }
         catch
         {
-            // CreateAsync commits the job, usage reservation, and queue entry in
-            // one transaction. Any failure leaves this speculative clip unused.
+            // Retain a keyed claim and its accepted payload so a same-key retry
+            // can finish job creation after restart or a transient failure.
             try
             {
                 if (await DetachRolledBackMovieJobAttemptAsync(userId, normalizedKey))
-                    await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+                {
+                    if (normalizedKey is null)
+                        await TryDiscardSpeculativeClipAsync(clip, CancellationToken.None);
+                }
             }
             catch (Exception cleanupException)
             {
@@ -2044,6 +2104,10 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         // same job to a second clip row.
         if (MovieStudioIdempotency.TryGetMovieClipId(job.InputJson, out var canonicalClipId) && canonicalClipId != clip.Id)
         {
+            if (normalizedKey is not null)
+                throw new GenerationJobValidationException(
+                    "IDEMPOTENCY_KEY_REUSED",
+                    "This idempotency key is already associated with a different canonical Movie clip.");
             if (!MovieStudioIdempotency.MatchesRequest(job, movie, scene, shot, request)
                 || !MatchesMovieClipPricedReplay(job, movie, request, provider.Key, providerModelKey)
                 || !await LegacyContinuityMatchesAsync(job, movie, scene, shot, cancellationToken))
@@ -2087,8 +2151,149 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         // context links the clip. Do not keep a stale tracked job row in this save.
         db.Entry(job).State = EntityState.Detached;
         clip.GenerationJobId = job.Id;
+        clip.PendingGenerationJobJson = null;
+        clip.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
         return new MovieStudioGenerationResponse(await GetAsync(userId, movie.Id, cancellationToken) ?? throw new InvalidOperationException("Movie project disappeared."), GenerationJobContractMapper.ToMovieDto(job), clip.Id);
+    }
+
+    private async Task<MovieStudioGenerationResponse> ResumePendingMovieClipGenerationAsync(
+        Guid userId,
+        MovieProject movie,
+        MovieScene scene,
+        MovieShot? shot,
+        MovieStudioGenerationRequest request,
+        string normalizedKey,
+        MovieClip pendingClip,
+        CancellationToken cancellationToken)
+    {
+        GenerationJobValidationException ReusedKey() => new(
+            "IDEMPOTENCY_KEY_REUSED",
+            "This idempotency key was already used for a different generation request.");
+
+        if (pendingClip.IdempotencyUserId != userId
+            || !string.Equals(pendingClip.IdempotencyKey, normalizedKey, StringComparison.Ordinal)
+            || pendingClip.MovieProjectId != movie.Id
+            || pendingClip.MovieSceneId != scene.Id
+            || pendingClip.MovieShotId != shot?.Id
+            || string.IsNullOrWhiteSpace(pendingClip.PendingGenerationJobJson))
+            throw ReusedKey();
+
+        PendingMovieClipGenerationJobRequest? pendingRequest;
+        try
+        {
+            pendingRequest = JsonSerializer.Deserialize<PendingMovieClipGenerationJobRequest>(
+                pendingClip.PendingGenerationJobJson);
+        }
+        catch (JsonException)
+        {
+            pendingRequest = null;
+        }
+        if (pendingRequest is null
+            || pendingRequest.WorkspaceId != movie.WorkspaceId
+            || pendingRequest.ProjectId != movie.ProjectId
+            || !string.Equals(pendingRequest.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.Ordinal)
+            || !MovieStudioIdempotency.TryGetMovieClipId(pendingRequest.InputJson, out var requestedClipId)
+            || requestedClipId != pendingClip.Id)
+            throw ReusedKey();
+
+        var acceptedJob = new GenerationJob
+        {
+            CreatedByUserId = userId,
+            JobType = pendingRequest.JobType,
+            Title = pendingRequest.Title,
+            InputJson = pendingRequest.InputJson,
+            EstimatedProviderCostUsd = pendingRequest.EstimatedProviderCostUsd,
+        };
+        var providerModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
+        if (!MovieStudioIdempotency.MatchesRequest(acceptedJob, movie, scene, shot, request)
+            || !MatchesMovieClipPricedReplay(acceptedJob, movie, request, provider.Key, providerModelKey)
+            || !await LegacyContinuityMatchesAsync(acceptedJob, movie, scene, shot, cancellationToken))
+            throw ReusedKey();
+
+        var jobRequest = new CreateGenerationJobRequest
+        {
+            WorkspaceId = pendingRequest.WorkspaceId,
+            ProjectId = pendingRequest.ProjectId,
+            JobType = pendingRequest.JobType,
+            Title = pendingRequest.Title,
+            EstimatedProviderCostUsd = pendingRequest.EstimatedProviderCostUsd,
+            InternalCostEstimate = ParseMovieCostEstimate(pendingRequest.InternalCostEstimateJson)?.ToGenerationCostEstimate(),
+            InternalCostEstimateJson = pendingRequest.InternalCostEstimateJson,
+            InputJson = pendingRequest.InputJson,
+            InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(pendingClip.Id, null),
+        };
+        GenerationJob job;
+        try
+        {
+            job = await jobs.CreateAsync(userId, jobRequest, cancellationToken, normalizedKey);
+        }
+        catch
+        {
+            try
+            {
+                await DetachRolledBackMovieJobAttemptAsync(userId, normalizedKey);
+            }
+            catch (Exception reconciliationException)
+            {
+                logger.LogError(reconciliationException,
+                    "Failed to reconcile a pending Movie clip after job creation failed.");
+            }
+            throw;
+        }
+
+        if (!MovieStudioClipIdempotency.JobTargetsClip(job, pendingClip.Id)
+            || !MovieStudioIdempotency.MatchesRequest(job, movie, scene, shot, request)
+            || !MatchesMovieClipPricedReplay(job, movie, request, provider.Key, providerModelKey)
+            || !await LegacyContinuityMatchesAsync(job, movie, scene, shot, cancellationToken))
+            throw ReusedKey();
+
+        var canonicalClip = await db.MovieClips.SingleOrDefaultAsync(
+            item => item.Id == pendingClip.Id && item.MovieProjectId == movie.Id,
+            cancellationToken);
+        if (canonicalClip is null
+            || !MovieStudioIdempotency.IsCompatibleClipLink(canonicalClip.GenerationJobId, job.Id))
+            throw new MovieStudioValidationException("The idempotent generation target is no longer available.");
+
+        db.Entry(job).State = EntityState.Detached;
+        canonicalClip.GenerationJobId = job.Id;
+        canonicalClip.PendingGenerationJobJson = null;
+        canonicalClip.UpdatedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(cancellationToken);
+        return new MovieStudioGenerationResponse(
+            await GetAsync(userId, movie.Id, cancellationToken) ?? throw new InvalidOperationException("Movie project disappeared."),
+            GenerationJobContractMapper.ToMovieDto(job),
+            canonicalClip.Id);
+    }
+
+    private static bool IsMovieClipIdempotencyClaimViolation(DbUpdateException exception)
+    {
+        var cause = exception.GetBaseException();
+        if (cause is Npgsql.PostgresException postgresException)
+            return postgresException.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation
+                && string.Equals(
+                    postgresException.ConstraintName,
+                    "IX_MovieClips_IdempotencyUserId_IdempotencyKey",
+                    StringComparison.Ordinal);
+
+        // The API runs on PostgreSQL; SQLite is used only by provider-free tests.
+        // Recognize precisely the two-column claim-index failure without making
+        // the production project depend on SQLite's provider package.
+        return string.Equals(cause.GetType().FullName, "Microsoft.Data.Sqlite.SqliteException", StringComparison.Ordinal)
+            && cause.Message.Contains("UNIQUE constraint failed", StringComparison.OrdinalIgnoreCase)
+            && cause.Message.Contains("MovieClips.IdempotencyUserId", StringComparison.Ordinal)
+            && cause.Message.Contains("MovieClips.IdempotencyKey", StringComparison.Ordinal);
+    }
+
+    private void DetachUncommittedMovieClipClaim(MovieClip clip)
+    {
+        db.Entry(clip).State = EntityState.Detached;
+        if (clip.ContinuitySnapshotId is { } snapshotId)
+        {
+            var snapshot = db.MovieCharacterContinuitySnapshots.Local
+                .FirstOrDefault(item => item.Id == snapshotId);
+            if (snapshot is not null) db.Entry(snapshot).State = EntityState.Detached;
+        }
     }
 
     private static bool MatchesMovieClipPricedReplay(

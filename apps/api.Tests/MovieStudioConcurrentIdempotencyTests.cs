@@ -35,6 +35,13 @@ public sealed class MovieClipCreationCollisionGate
             ? rendezvous.WaitForFirstArrivalAsync()
             : throw new InvalidOperationException("No collision rendezvous is registered for this test key.");
 
+    public void ReleaseFirstArrival(string targetKey)
+    {
+        if (!rendezvousByKey.TryGetValue(targetKey, out var rendezvous))
+            throw new InvalidOperationException("No collision rendezvous is registered for this test key.");
+        rendezvous.ReleaseFirstArrival();
+    }
+
     public Task<GenerationJob> RunAsync(
         string? key, Func<Task<GenerationJob>> create, CancellationToken cancellationToken)
     {
@@ -51,6 +58,7 @@ public sealed class MovieClipCreationCollisionGate
         private int arrivals;
 
         public Task WaitForFirstArrivalAsync() => firstArrived.Task;
+        public void ReleaseFirstArrival() => secondArrived.TrySetResult(true);
 
         public async Task<GenerationJob> RunAsync(
             Func<Task<GenerationJob>> create, CancellationToken cancellationToken)
@@ -243,16 +251,15 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
         }
         var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
 
-        // The canonical request stops after persisting its speculative clip,
-        // before the generation job exists. Only then does the conflicting
-        // request enter, so both definitely cross the lookup-to-create gap.
+        // Race both requests at the initial clip/snapshot boundary. A unique
+        // owner/key claim makes one request canonical before either creates a job.
         var canonicalTask = MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, path, canonicalRequest,
             idempotencyKey: key);
         await factory.Gate.WaitForFirstArrivalAsync(key).WaitAsync(TimeSpan.FromSeconds(40));
-
         var conflictingTask = MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, path, conflictingRequest, idempotencyKey: key);
+        factory.Gate.ReleaseFirstArrival(key);
 
         await Task.WhenAll(canonicalTask, conflictingTask)
             .WaitAsync(TimeSpan.FromSeconds(90));
@@ -387,7 +394,7 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
     }
 
     [Fact]
-    public async Task Conflicting_same_key_preserves_original_error_when_loser_cleanup_fails()
+    public async Task Conflicting_same_key_does_not_create_or_cleanup_a_second_speculative_clip()
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
@@ -416,8 +423,9 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
         }
         var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
 
-        // Force the losing, still-unlinked speculative clip's cleanup DELETE to
-        // fail. This test factory owns a private SQLite database.
+        // Install a guard trigger: claim arbitration should reject a different
+        // same-key request before it inserts a second clip/snapshot or attempts
+        // speculative cleanup. A regression that does so cannot hide a delete.
         using (var triggerScope = factory.Services.CreateScope())
         {
             var db = triggerScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -455,6 +463,7 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
             await factory.Gate.WaitForFirstArrivalAsync(key).WaitAsync(TimeSpan.FromSeconds(40));
             var conflictingTask = MovieOperationalFixtures.SendWithCsrfAsync(
                 client, HttpMethod.Post, path, conflictingRequest, idempotencyKey: key);
+            factory.Gate.ReleaseFirstArrival(key);
 
             var bothRequests = Task.WhenAll(canonicalTask, conflictingTask);
             try
@@ -547,8 +556,8 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
             && canonicalSnapshotExists;
         var oneReservationPreserved = usageAfter == usageBefore + 1
             && usagesForCanonicalJob == 1;
-        var failedCleanupWasExercised = clipsAfter == clipsBefore + 2
-            && snapshotsAfter == snapshotsBefore + 2;
+        var loserSpeculationWasAvoided = clipsAfter == clipsBefore + 1
+            && snapshotsAfter == snapshotsBefore + 1;
         var providerCallsUnchanged = factory.Calls.Calls(FakeProviderKind.Movie)
             == providerCallsBefore;
 
@@ -568,7 +577,7 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
         conflictingResponse?.Dispose();
         Assert.True(originalErrorPreserved && canonicalReplyPreserved
             && canonicalRecordsPreserved && oneReservationPreserved
-            && failedCleanupWasExercised && providerCallsUnchanged, details);
+            && loserSpeculationWasAvoided && providerCallsUnchanged, details);
     }
 
     [Fact]
@@ -585,10 +594,9 @@ public sealed class MovieStudioConcurrentIdempotencyTests : IClassFixture<MovieC
         var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
         Assert.Equal(0, providerCallsBefore);
 
-        // Both requests cross the initial job lookup after saving distinct
-        // speculative clips. The gate commits the first job before releasing
-        // the second CreateAsync, exercising the canonical-job reconciliation
-        // path for an identical user intent and different server clip IDs.
+        // The first request persists the owner/key claim, then pauses at job
+        // creation. The replay resumes the same clip claim and races the same
+        // job key, so both responses must converge on one clip and reservation.
         var firstTask = MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, path, request, idempotencyKey: key);
         await factory.Gate.WaitForFirstArrivalAsync(key).WaitAsync(TimeSpan.FromSeconds(40));

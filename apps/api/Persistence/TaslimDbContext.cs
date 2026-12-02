@@ -1083,12 +1083,17 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         {
             entity.HasKey(item => item.Id);
             entity.Property(item => item.Status).HasMaxLength(30).IsRequired();
+            entity.Property(item => item.IdempotencyKey).HasMaxLength(80);
+            entity.Property(item => item.PendingGenerationJobJson).HasColumnType("text");
             entity.Property(item => item.ProviderKey).HasMaxLength(80);
             entity.Property(item => item.ProviderClipId).HasMaxLength(240);
             entity.Property(item => item.MetadataJson).HasMaxLength(20_000);
             entity.Property(item => item.ContinuitySnapshotJson).HasMaxLength(100_000);
             entity.HasIndex(item => new { item.MovieProjectId, item.Status });
             entity.HasIndex(item => item.GenerationJobId);
+            entity.HasIndex(item => new { item.IdempotencyUserId, item.IdempotencyKey })
+                .IsUnique()
+                .HasFilter("\"IdempotencyKey\" IS NOT NULL");
             entity.HasOne(item => item.MovieProject).WithMany(item => item.Clips).HasForeignKey(item => item.MovieProjectId).OnDelete(DeleteBehavior.Cascade);
             entity.HasOne(item => item.MovieScene).WithMany(item => item.Clips).HasForeignKey(item => item.MovieSceneId).OnDelete(DeleteBehavior.SetNull);
             entity.HasOne(item => item.MovieShot).WithMany(item => item.Clips).HasForeignKey(item => item.MovieShotId).OnDelete(DeleteBehavior.SetNull);

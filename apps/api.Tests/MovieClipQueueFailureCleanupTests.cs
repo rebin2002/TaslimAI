@@ -94,11 +94,16 @@ public sealed class MovieClipQueueFailureCleanupTests : IClassFixture<MovieQueue
             Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
         }
 
-        Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
-        Assert.Equal(snapshotsBefore, await db.MovieCharacterContinuitySnapshots.CountAsync(
+        var pendingClip = await db.MovieClips.SingleAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+        Assert.Equal(key, pendingClip.IdempotencyKey);
+        Assert.Null(pendingClip.GenerationJobId);
+        Assert.NotNull(pendingClip.PendingGenerationJobJson);
+        Assert.Equal(snapshotsBefore + 1, await db.MovieCharacterContinuitySnapshots.CountAsync(
             item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.False(await db.GenerationJobs.AnyAsync(item => item.IdempotencyKey == key));
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
+        var pendingClipId = pendingClip.Id;
+        db.Entry(pendingClip).State = EntityState.Detached;
 
         using (var retried = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
             factory,
@@ -107,7 +112,9 @@ public sealed class MovieClipQueueFailureCleanupTests : IClassFixture<MovieQueue
 
         var job = await db.GenerationJobs.SingleAsync(item => item.IdempotencyKey == key);
         var clip = await db.MovieClips.SingleAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+        Assert.Equal(pendingClipId, clip.Id);
         Assert.Equal(job.Id, clip.GenerationJobId);
+        Assert.Null(clip.PendingGenerationJobJson);
         var retainedSnapshotId = clip.ContinuitySnapshotId
             ?? throw new InvalidOperationException("The committed clip has no continuity snapshot.");
         Assert.True(await db.MovieCharacterContinuitySnapshots.AsNoTracking().AnyAsync(

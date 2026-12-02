@@ -662,6 +662,9 @@ public sealed class MovieClip
     public Guid? MovieSceneId { get; set; }
     public Guid? MovieShotId { get; set; }
     public Guid? GenerationJobId { get; set; }
+    public Guid? IdempotencyUserId { get; set; }
+    public string? IdempotencyKey { get; set; }
+    public string? PendingGenerationJobJson { get; set; }
     public Guid? AssetId { get; set; }
     public Guid? StoredFileId { get; set; }
     public string Status { get; set; } = MovieClipStatuses.Planned;

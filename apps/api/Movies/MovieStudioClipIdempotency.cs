@@ -5,6 +5,15 @@ using Taslim.Api.Generation;
 
 namespace Taslim.Api.Movies;
 
+internal sealed record PendingMovieClipGenerationJobRequest(
+    Guid WorkspaceId,
+    Guid? ProjectId,
+    string JobType,
+    string? Title,
+    decimal? EstimatedProviderCostUsd,
+    string? InternalCostEstimateJson,
+    string InputJson);
+
 /// <summary>
 /// Request-identity rules for replaying a Movie scene/shot clip request that carries
 /// an <c>Idempotency-Key</c>. The legacy Studio queue persists the <see cref="MovieClip"/>

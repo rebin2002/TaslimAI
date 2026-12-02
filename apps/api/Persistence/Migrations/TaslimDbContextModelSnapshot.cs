@@ -5602,6 +5602,13 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Property<Guid?>("GenerationJobId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("IdempotencyKey")
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<Guid?>("IdempotencyUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("MetadataJson")
                         .HasMaxLength(20000)
                         .HasColumnType("character varying(20000)");
@@ -5614,6 +5621,9 @@ namespace Taslim.Api.Persistence.Migrations
 
                     b.Property<Guid?>("MovieShotId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("PendingGenerationJobJson")
+                        .HasColumnType("text");
 
                     b.Property<string>("ProviderClipId")
                         .HasMaxLength(240)
@@ -5645,6 +5655,10 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("MovieShotId");
 
                     b.HasIndex("StoredFileId");
+
+                    b.HasIndex("IdempotencyUserId", "IdempotencyKey")
+                        .IsUnique()
+                        .HasFilter("\"IdempotencyKey\" IS NOT NULL");
 
                     b.HasIndex("MovieProjectId", "Status");
 
