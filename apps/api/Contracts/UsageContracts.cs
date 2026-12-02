@@ -10,6 +10,7 @@ public sealed record UsageSummaryDto(
     long CachedInputTokens,
     long OutputTokens,
     decimal CustomerChargedAmount,
+    decimal ReversalCreditAmount,
     string ChargedUnit);
 
 public sealed record UsageTransactionDto(
@@ -20,6 +21,7 @@ public sealed record UsageTransactionDto(
     int? CachedInputTokens,
     int? OutputTokens,
     decimal ChargedAmount,
+    decimal ReversalCreditAmount,
     string ChargedUnit,
     DateTime CreatedAt,
     DateTime? CompletedAt,

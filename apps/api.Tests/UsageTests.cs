@@ -127,7 +127,7 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
-    public async Task Usage_summary_aggregates_statuses_tokens_and_net_amount_without_loading_rows()
+    public async Task Usage_summary_aggregates_statuses_tokens_and_signed_net_amount()
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, "Usage Summary Aggregate");
@@ -158,7 +158,30 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
-    public async Task Usage_summary_clamps_over_reversed_legacy_rows_to_zero_net_charge()
+    public async Task Usage_summary_preserves_ledger_precision_for_large_signed_aggregates()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Usage Precision Boundary");
+        var now = DateTime.UtcNow;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.UsageTransactions.AddRange(
+                CreateTransaction(auth, UsageTransactionStatus.Completed, null, null, null, 1_000_000_000.00000001m, 0m, now),
+                CreateTransaction(auth, UsageTransactionStatus.Completed, null, null, null, 1_000_000_000m, 0m, now.AddSeconds(1)),
+                CreateTransaction(auth, UsageTransactionStatus.Refunded, null, null, null, 1m, 2m, now.AddSeconds(2)));
+            await db.SaveChangesAsync();
+        }
+
+        var summary = await client.GetFromJsonAsync<UsageSummaryDto>($"/api/workspaces/{auth.PersonalWorkspace.Id}/usage/summary");
+
+        Assert.NotNull(summary);
+        Assert.Equal(1_999_999_999.00000001m, summary.CustomerChargedAmount);
+        Assert.Equal(1m, summary.ReversalCreditAmount);
+    }
+
+    [Fact]
+    public async Task Usage_summary_reports_signed_net_and_separate_credit_for_over_reversed_legacy_rows()
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, "Usage Over Reversed");
@@ -181,11 +204,12 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
 
         Assert.NotNull(summary);
         Assert.Equal(1, summary.TotalRequests);
-        Assert.Equal(0m, summary.CustomerChargedAmount);
+        Assert.Equal(-1m, summary.CustomerChargedAmount);
+        Assert.Equal(1m, summary.ReversalCreditAmount);
     }
 
     [Fact]
-    public async Task Usage_history_clamps_over_reversed_legacy_rows_to_zero_net_charge()
+    public async Task Usage_history_reports_signed_net_and_separate_credit_for_mixed_reversal_rows()
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, "Usage History Over Reversed");
@@ -211,11 +235,15 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
         Assert.Equal(4, history.TotalCount);
         var items = history.Items.ToDictionary(item => item.Id);
         Assert.Equal("Refunded", items[overReversed.Id].Status);
-        Assert.Equal(0m, items[overReversed.Id].ChargedAmount);
+        Assert.Equal(-1m, items[overReversed.Id].ChargedAmount);
+        Assert.Equal(1m, items[overReversed.Id].ReversalCreditAmount);
         Assert.Equal(0m, items[fullyRefunded.Id].ChargedAmount);
+        Assert.Equal(0m, items[fullyRefunded.Id].ReversalCreditAmount);
         Assert.Equal(0.00000001m, items[partialRefund.Id].ChargedAmount);
+        Assert.Equal(0m, items[partialRefund.Id].ReversalCreditAmount);
         Assert.Equal(3m, items[paid.Id].ChargedAmount);
-        Assert.Equal(3.00000001m, summary.CustomerChargedAmount);
+        Assert.Equal(2.00000001m, summary.CustomerChargedAmount);
+        Assert.Equal(1m, summary.ReversalCreditAmount);
         Assert.Equal(summary.CustomerChargedAmount, items.Values.Sum(item => item.ChargedAmount));
 
         using var readScope = factory.Services.CreateScope();

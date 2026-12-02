@@ -156,6 +156,7 @@ export type UsageSummary = {
   cachedInputTokens: number;
   outputTokens: number;
   customerChargedAmount: number;
+  reversalCreditAmount: number;
   chargedUnit: string;
 };
 export type UsageTransaction = {
@@ -166,6 +167,7 @@ export type UsageTransaction = {
   cachedInputTokens: number | null;
   outputTokens: number | null;
   chargedAmount: number;
+  reversalCreditAmount: number;
   chargedUnit: string;
   createdAt: string;
   completedAt: string | null;

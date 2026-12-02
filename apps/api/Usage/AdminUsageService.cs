@@ -71,7 +71,7 @@ public sealed class AdminUsageService(TaslimDbContext db) : IAdminUsageService
             CancelledCount = group.Count(item => item.Status == UsageTransactionStatus.Cancelled),
             RefundedCount = group.Count(item => item.Status == UsageTransactionStatus.Refunded),
             TotalProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
-            TotalCustomerChargesUsd = group.Sum(item => item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m),
+            TotalCustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
             OverReversedTransactionCount = group.Count(item => item.ReversedAmount > item.ChargedAmount),
             ExcessReversedAmountUsd = group.Sum(item => item.ReversedAmount > item.ChargedAmount ? item.ReversedAmount - item.ChargedAmount : 0m),
             PendingEstimatedProviderCostUsd = group.Sum(item => item.Status == UsageTransactionStatus.Pending ? item.EstimatedProviderCostUsd ?? 0m : 0m),
@@ -105,7 +105,7 @@ Feature = group.Key,
             FailedCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
             CancelledCount = group.Count(item => item.Status == UsageTransactionStatus.Cancelled),
             ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m),
+            CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
         }).ToListAsync(cancellationToken);
         var byFeature = featureRows.Select(item => new AdminUsageFeatureBreakdownDto(item.Feature.ToString(), item.TransactionCount, item.SuccessfulCount, item.FailedCount, item.CancelledCount, item.ProviderCostUsd, item.CustomerChargesUsd)).OrderByDescending(item => item.ProviderCostUsd).ThenBy(item => item.Feature, Ordinal).ToArray();
 
@@ -114,7 +114,7 @@ Feature = group.Key,
             DayUtc = group.Key,
             TransactionCount = group.Count(),
             ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m),
+            CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
         }).ToListAsync(cancellationToken);
         var byDay = dayRows.Select(item => new AdminUsageDailyBreakdownDto(item.DayUtc, item.TransactionCount, item.ProviderCostUsd, item.CustomerChargesUsd)).OrderBy(item => item.DayUtc).ToArray();
 
@@ -127,7 +127,7 @@ Feature = group.Key,
                                        WorkspaceName = grouped.Key.Name,
                                        TransactionCount = grouped.Count(),
                                        ProviderCostUsd = grouped.Sum(item => item.ProviderCostUsd),
-                                       CustomerChargesUsd = grouped.Sum(item => item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m),
+                                       CustomerChargesUsd = grouped.Sum(item => item.ChargedAmount - item.ReversedAmount),
                                    }).ToListAsync(cancellationToken);
         // The rank list is truncated, so ties must be broken before the cut: without the
         // ordinal name and id tie-breakers the database decides which workspaces survive
@@ -144,7 +144,7 @@ Feature = group.Key,
                                   grouped.Key.DisplayName,
                                   TransactionCount = grouped.Count(),
                                   ProviderCostUsd = grouped.Sum(item => item.ProviderCostUsd),
-                                  CustomerChargesUsd = grouped.Sum(item => item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m),
+                                  CustomerChargesUsd = grouped.Sum(item => item.ChargedAmount - item.ReversedAmount),
                               }).ToListAsync(cancellationToken);
         var byUser = userRows.Select(item => new AdminUsageUserBreakdownDto(item.UserId, item.Email, item.DisplayName, item.TransactionCount, item.ProviderCostUsd, item.CustomerChargesUsd)).OrderByDescending(item => item.ProviderCostUsd).ThenBy(item => item.DisplayName, Ordinal).ThenBy(item => item.Email ?? string.Empty, Ordinal).ThenBy(item => item.UserId).Take(ReportRankLimit).ToArray();
 
@@ -156,7 +156,7 @@ Feature = group.Key,
             FailedCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
             CancelledCount = group.Count(item => item.Status == UsageTransactionStatus.Cancelled),
             ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => item.ChargedAmount > item.ReversedAmount ? item.ChargedAmount - item.ReversedAmount : 0m),
+            CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
         }).ToListAsync(cancellationToken);
         var byStatus = statusRows.Select(item => new AdminUsageStatusBreakdownDto(item.Status.ToString(), item.TransactionCount, item.SuccessfulCount, item.FailedCount, item.CancelledCount, item.ProviderCostUsd, item.CustomerChargesUsd)).OrderBy(item => item.Status, Ordinal).ToArray();
 
@@ -204,7 +204,7 @@ Feature = group.Key,
         transaction.EstimatedProviderCostUsd,
         transaction.ProviderCostUsd,
         transaction.ProviderCostKnown,
-        transaction.ChargedAmount > transaction.ReversedAmount ? transaction.ChargedAmount - transaction.ReversedAmount : 0m,
+        transaction.ChargedAmount - transaction.ReversedAmount,
         transaction.ChargedAmount,
         transaction.ReversedAmount,
         transaction.ReversedAmount > transaction.ChargedAmount,

@@ -298,11 +298,8 @@ internal static class AdminUsageSqliteAggregation
             if (status == UsageTransactionStatus.Pending) PendingEstimatedProviderCostUsd += estimatedProviderCostUsd ?? 0m;
             if (isAnomalous) AnomalousCount++;
             ProviderCostUsd += providerCostUsd;
-            if (chargedAmount > reversedAmount)
-            {
-                CustomerChargesUsd += chargedAmount - reversedAmount;
-            }
-            else if (reversedAmount > chargedAmount)
+            CustomerChargesUsd += chargedAmount - reversedAmount;
+            if (reversedAmount > chargedAmount)
             {
                 OverReversedTransactionCount++;
                 ExcessReversedAmountUsd += reversedAmount - chargedAmount;

@@ -102,11 +102,13 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         var history = await customer.GetFromJsonAsync<JsonElement>(customerRoute);
         var row = Assert.Single(history.GetProperty("items").EnumerateArray());
         Assert.Equal("Refunded", row.GetProperty("status").GetString());
-        Assert.Equal(0m, row.GetProperty("chargedAmount").GetDecimal());
+        Assert.Equal(-1m, row.GetProperty("chargedAmount").GetDecimal());
+        Assert.Equal(1m, row.GetProperty("reversalCreditAmount").GetDecimal());
         Assert.False(row.TryGetProperty("grossChargedAmount", out _));
         Assert.False(row.TryGetProperty("reversedAmount", out _));
         var customerSummary = await customer.GetFromJsonAsync<UsageSummaryDto>($"{customerRoute}/summary");
-        Assert.Equal(0m, customerSummary!.CustomerChargedAmount);
+        Assert.Equal(-1m, customerSummary!.CustomerChargedAmount);
+        Assert.Equal(1m, customerSummary.ReversalCreditAmount);
 
         var detailRoute = $"/api/admin/usage/transactions/{transactionId}";
         Assert.Equal(HttpStatusCode.Forbidden, (await customer.GetAsync(detailRoute)).StatusCode);
@@ -115,7 +117,7 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         await AddAdminRole(adminAuth.User.Email!);
         var detail = await admin.GetFromJsonAsync<AdminUsageTransactionDto>(detailRoute);
         Assert.NotNull(detail);
-        Assert.Equal(0m, detail.ChargedAmount);
+        Assert.Equal(-1m, detail.ChargedAmount);
         Assert.Equal(1m, detail.GrossChargedAmount);
         Assert.Equal(2m, detail.ReversedAmount);
         Assert.True(detail.IsOverReversed);
@@ -124,14 +126,14 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         Assert.Null(detail.AnomalyCode);
         var report = await admin.GetFromJsonAsync<AdminUsageReportDto>($"/api/admin/usage/report?workspaceId={workspaceId}");
         Assert.NotNull(report);
-        Assert.Equal(0m, report.Summary.TotalCustomerChargesUsd);
+        Assert.Equal(-1m, report.Summary.TotalCustomerChargesUsd);
         Assert.Equal(1, report.Summary.OverReversedTransactionCount);
         Assert.Equal(1m, report.Summary.ExcessReversedAmountUsd);
-        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByFeature).CustomerChargesUsd);
-        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByDay).CustomerChargesUsd);
-        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByWorkspace).CustomerChargesUsd);
-        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByUser).CustomerChargesUsd);
-        Assert.Equal(0m, Assert.Single(report.Breakdowns.ByStatus).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByFeature).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByDay).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByWorkspace).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByUser).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByStatus).CustomerChargesUsd);
         Assert.Equal(detail, Assert.Single(report.Transactions.Items));
 
         Assert.Equal(originalCredits, await credits.ToArrayAsync());
