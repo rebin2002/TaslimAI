@@ -14,6 +14,8 @@ public sealed record AdminUsageSummaryDto(
     decimal TotalCustomerChargesUsd,
     decimal PendingEstimatedProviderCostUsd,
     int AnomalousCount,
+    int OverReversedTransactionCount,
+    decimal ExcessReversedAmountUsd,
     string Currency);
 
 public sealed record AdminUsageFeatureBreakdownDto(
@@ -88,6 +90,10 @@ public sealed record AdminUsageTransactionDto(
     decimal ProviderCostUsd,
     bool ProviderCostKnown,
     decimal ChargedAmount,
+    decimal GrossChargedAmount,
+    decimal ReversedAmount,
+    bool IsOverReversed,
+    decimal ExcessReversedAmount,
     string Currency,
     string? CostBasis,
     string? PricingVersion,

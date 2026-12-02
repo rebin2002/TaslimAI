@@ -28,17 +28,15 @@
 // only, because RTL scroll-offset models differ between engines and coordinates would be fragile.
 //
 // SCOPE GUARD-RAILS (issue #700 acceptance gates)
-// - Real product route `/account/billing`; no production source touched and no component edited.
-//   The shared `globals.css` floor and the `.back-link` rule are only observed, never modified.
-// - Every `/api/` request is fulfilled locally with synthetic data: no real user, customer,
-//   database, migration, provider call, charge or checkout endpoint is reachable, and no
-//   credential or secret is used.
-// - Billing values are synthetic constants asserted only as literal round-trips; no calculation,
-//   balance, price, upgrade-enablement, authentication or onboarded-user logic is derived, and
-//   charging is never enabled.
+// - The real product route uses the disposable E2E authenticatedPage fixture for its server gate.
+//   Billing API calls are fulfilled locally with synthetic data; no production account, provider,
+//   charge, migration or checkout endpoint is reachable, and no secret is used.
+// - Billing values are synthetic constants asserted only as literal renderings; this file does not
+//   derive balances, prices, plan eligibility, or credit calculations, and charging stays disabled.
 // - Plan-action enablement semantics belong to #782, desktop 200% RTL legibility to #790, and the
 //   first-login onboarding surfaces to #846; this file does not re-assert them.
-import { test, expect, type Page, type Route } from "@playwright/test";
+import { type Page, type Route } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -90,9 +88,9 @@ const billingFixture = {
  * inside the page (browser ICU) because ckb digit shapes differ between Node's and Chromium's ICU.
  */
 const localized = {
-  en: { dir: "ltr", tag: "en", noCharge: "No charge", currentBadge: "Current", currentPlan: "Current plan", upgrade: "Upgrade unavailable", includedCredits: "{count} included credits", includedRemaining: "{count} included credits remaining" },
-  ar: { dir: "rtl", tag: "ar", noCharge: "بلا رسوم", currentBadge: "الحالية", currentPlan: "الخطة الحالية", upgrade: "الترقية غير متاحة", includedCredits: "{count} من الأرصدة المشمولة", includedRemaining: "{count} من الأرصدة المشمولة متبقية" },
-  ku: { dir: "rtl", tag: "ckb", noCharge: "بێ تێچوو", currentBadge: "ئێستا", currentPlan: "پلانی ئێستا", upgrade: "بەرزکردنەوە بەردەست نییە", includedCredits: "{count} خاڵی ناوخۆیی", includedRemaining: "{count} خاڵی ناوخۆیی ماوە" },
+  en: { dir: "ltr", tag: "en", noCharge: "No charge", currentBadge: "Current", currentPlan: "Current plan", upgrade: "Upgrade unavailable", refresh: "Refresh balance", includedCredits: "{count} included credits", includedRemaining: "{count} included credits remaining" },
+  ar: { dir: "rtl", tag: "ar", noCharge: "بلا رسوم", currentBadge: "الحالية", currentPlan: "الخطة الحالية", upgrade: "الترقية غير متاحة", refresh: "تحديث الرصيد", includedCredits: "{count} من الأرصدة المشمولة", includedRemaining: "{count} من الأرصدة المشمولة متبقية" },
+  ku: { dir: "rtl", tag: "ckb", noCharge: "بێ تێچوو", currentBadge: "ئێستا", currentPlan: "پلانی ئێستا", upgrade: "بەرزکردنەوە بەردەست نییە", refresh: "باڵانس نوێ بکەرەوە", includedCredits: "{count} خاڵی ناوخۆیی", includedRemaining: "{count} خاڵی ناوخۆیی ماوە" },
 } as const;
 
 type CaseLocale = keyof typeof localized;
@@ -242,7 +240,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
   for (const locale of ["en", "ar", "ku"] as const) {
     const strings = localized[locale];
 
-    test(`keeps the zoomed narrow layout inside the ${MINIMUM_CANVAS_CSS}px minimum canvas in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`keeps the zoomed narrow layout inside the ${MINIMUM_CANVAS_CSS}px minimum canvas in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       record({ case: "canvas", locale, ...m });
       expect.soft(m.lang, "document lang").toBe(strings.tag);
@@ -253,7 +251,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       await capture(page, testInfo, `700-canvas-${locale}`);
     });
 
-    test(`renders plan labels, credit amounts and CTA copy as distinct unclipped text at 200% zoom in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`renders plan labels, credit amounts and CTA copy as distinct unclipped text at 200% zoom in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       record({ case: "labels", locale, planTexts: m.planTexts, creditTotals: m.creditTotals, collisions: m.collisions.length, clippedText: m.clippedText });
       expect.soft(m.collisions, `run-on/colliding text boxes at 200% zoom: ${JSON.stringify(m.collisions.slice(0, 8))}`).toHaveLength(0);
@@ -265,19 +263,19 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       expect.soft(other.credits, "the plan credit allowance is localized text").toBe(strings.includedCredits.replace("{count}", await formatInPage(page, strings.tag, plans[1].monthlyCreditAllowance)));
       expect.soft(other.price, "the price text is rendered").not.toBe("");
       expect.soft(m.creditTotals.remaining, "the remaining-credit figure is rendered").not.toBe("");
-      expect(m.creditTotals.included, "the included-remaining figure is rendered").toBe(strings.includedRemaining.replace("{count}", await formatInPage(page, strings.tag, billingFixture.credits.includedRemaining)));
+      expect(m.creditTotals.included, "the included-allocation figure is rendered").toBe(strings.includedCredits.replace("{count}", await formatInPage(page, strings.tag, billingFixture.credits.includedRemaining)));
       await capture(page, testInfo, `700-labels-${locale}`);
     });
 
-    test(`keeps the keyboard reading order usable at 200% zoom in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`keeps the keyboard reading order usable at 200% zoom in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const m = await openBilling(page, locale, ZOOMED_VIEWPORT);
       const tabbable = m.tabStops.filter((stop) => stop.tabbable);
       record({ case: "keyboard", locale, tabStops: m.tabStops });
-      // While every plan action is disabled, the only *declared* billing tab stop is the account
-      // back-link; the ledger scroll region is reachable too (Chromium gives focusable scroll
-      // containers sequential-focus navigation with a reported tabIndex of -1), which is asserted
-      // from the real Tab walk below. Enablement semantics belong to #782.
-      expect.soft(tabbable.map((stop) => `${stop.tag}.${stop.cls}`), "the account back-link is the only declared billing tab stop while every plan action is disabled").toEqual(["a.back-link"]);
+      const refresh = page.getByRole("button", { name: strings.refresh, exact: true });
+      await expect(refresh).toBeEnabled();
+      // Mutation actions stay disabled. The account back-link is followed by the one enabled,
+      // read-only Refresh action; Chromium also tabs to the ledger scroll region below.
+      expect.soft(tabbable.map((stop) => `${stop.tag}.${stop.cls}`), "the account link and read-only Refresh are the only declared billing tab stops").toEqual(["a.back-link", "button.secondary-button"]);
       const visited: { seq: string; insideBilling: boolean; left: number; right: number; disabled: boolean }[] = [];
       for (let i = 0; i < 12; i += 1) {
         await page.keyboard.press("Tab");
@@ -301,7 +299,7 @@ test.describe("Plan & credits inside the documented canvas at 320 device px / 20
       const billingStops = visited.filter((step) => step.insideBilling);
       expect.soft(billingStops.length, `Tab reached the billing content: walk=${JSON.stringify(visited.map((s) => s.seq))}`).toBeGreaterThan(0);
       expect.soft(billingStops[0]?.seq, "the account back-link is the first billing tab stop, ahead of any plan action").toContain("back-link");
-      expect.soft(billingStops.map((step) => step.seq.split(":")[0]), "in Tab order the billing walk is the back-link then the ledger scroll region, with no plan action between them").toEqual(["a.back-link", "div.usage-table-wrap"]);
+      expect.soft(billingStops.map((step) => step.seq.split(":")[0]), "in Tab order the billing walk is the back-link, read-only Refresh, then ledger scroll region with no mutation action between them").toEqual(["a.back-link", "button.secondary-button", "div.usage-table-wrap"]);
       expect.soft(visited.some((step) => step.disabled), "focus never lands on a disabled plan action").toBe(false);
       const invisible = billingStops.filter((step) => step.right <= 0 || step.left >= m.viewport);
       expect(invisible, `every focused billing element is at least partly on screen so Tab cannot strand the user (2.4.3 / 2.4.7): ${JSON.stringify(invisible)}`).toHaveLength(0);
@@ -316,7 +314,7 @@ test.describe("Plan & credits target size at 320px and under 200% zoom (#700 B, 
   for (const locale of ["en", "ar", "ku"] as const) {
     const strings = localized[locale];
 
-    test(`gives every keyboard-operable billing control a ${MIN_TARGET_CSS}x${MIN_TARGET_CSS} target at 100% and 200% zoom in ${strings.dir} (${locale})`, async ({ page }, testInfo) => {
+    test(`gives every keyboard-operable billing control a ${MIN_TARGET_CSS}x${MIN_TARGET_CSS} target at 100% and 200% zoom in ${strings.dir} (${locale})`, async ({ authenticatedPage: page }, testInfo) => {
       const states = [
         { name: "320px-at-100", viewport: DEVICE_CSS_WIDTH },
         { name: "320px-at-200", viewport: ZOOMED_VIEWPORT },
