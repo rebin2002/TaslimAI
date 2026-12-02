@@ -2,6 +2,9 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Taslim.Api.Generation;
+using Taslim.Api.Usage;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
@@ -488,6 +491,70 @@ public sealed class MovieSelectiveRegenerationAdmissionTests
         Assert.Equal(MovieRegenerationStatuses.PendingConfirmation,
             await db.MovieRegenerationRequests.Where(item => item.Id == secondPreview.Request.Id)
                 .Select(item => item.Status).SingleAsync());
+    }
+
+    [Fact]
+    public async Task Unsubmitted_selective_regeneration_releases_original_reservation_without_replaying_an_unconfirmed_price()
+    {
+        using var factory = new MovieClipDurationApiFactory();
+        using var client = factory.CreateClient();
+        var movie = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Selective reservation recovery", sceneDurationSeconds: 5);
+        var sourceId = await ApprovedStoryboardAsync(client, movie.Shot.Id);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = Assert.IsType<FakeMovieVideoProvider>(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, provider.SceneClipPricingModelKey!);
+        var preview = await MovieOperationalFixtures.PostAsync<MovieSelectiveRegenerationResponse>(client,
+            $"/api/movie-studio/shots/{movie.Shot.Id}/regeneration-requests", Request(sourceId));
+        var confirmed = await MovieOperationalFixtures.PostAsync<MovieSelectiveRegenerationResponse>(client,
+            $"/api/movie-studio/regeneration-requests/{preview.Request.Id}/confirm", new { confirm = true });
+        Assert.NotNull(confirmed.Job);
+        var job = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == confirmed.Job.Id);
+        var input = Assert.IsType<MovieGenerationInput>(JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson));
+        Assert.Equal(preview.Request.Id, input.SelectiveRegenerationId);
+        Assert.Null(input.ExpectedPriceIntent);
+        Assert.Null(input.QuoteFingerprint);
+        Assert.True(job.EstimatedProviderCostKnown);
+        var amount = Assert.IsType<decimal>(job.EstimatedProviderCostUsd);
+        Assert.True(amount > 0m);
+        var limits = scope.ServiceProvider.GetRequiredService<IOptions<GenerationBudgetOptions>>().Value;
+        limits.Enabled = true;
+        limits.WorkspaceInternalSafetyCeilingUsd = amount;
+        var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+        var estimate = new GenerationCostEstimate(true, amount, UsageCurrencies.Usd, null, null, null, []);
+        var original = await budget.BeginAttemptAsync(job, provider.Key, provider.SceneClipPricingModelKey, estimate);
+        await db.GenerationJobs.Where(row => row.Id == job.Id).ExecuteUpdateAsync(update => update
+            .SetProperty(row => row.Status, GenerationJobStatus.Running)
+            .SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
+
+        using var worker = ActivatorUtilities.CreateInstance<GenerationJobWorker>(factory.Services);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        await worker.StartAsync(deadline.Token);
+        try
+        {
+            while (!await db.GenerationJobs.AsNoTracking().AnyAsync(row => row.Id == job.Id
+                    && row.Status == GenerationJobStatus.Failed, deadline.Token))
+                await Task.Delay(35, deadline.Token);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
+            Assert.Equal(original.Id, attempt.Id);
+            Assert.Equal(amount, attempt.EstimatedProviderCostUsd);
+            Assert.True(attempt.ActualProviderCostKnown);
+            Assert.Equal(0m, attempt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.Failed, attempt.Status);
+            Assert.Equal("MovieNotSubmitted", attempt.ResultClassification);
+            Assert.Null(attempt.ProviderExecutionId);
+            Assert.Equal(0, provider.SubmitCalls);
+            Assert.False(await db.MovieVideoProviderExecutions.AnyAsync(row => row.GenerationJobId == job.Id));
+            var next = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
+                CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.DocumentGenerate, CreatedAt = DateTime.UtcNow };
+            db.Add(next);
+            await db.SaveChangesAsync();
+            await budget.BeginAttemptAsync(next, "fixture", "document", estimate);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
     }
 
     private static object Request(Guid sourceId) => new

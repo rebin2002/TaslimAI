@@ -230,6 +230,7 @@ public sealed class FakeMovieVideoProvider(
 {
     private readonly ConcurrentDictionary<string, int> polls = new();
     private readonly ConcurrentQueue<MovieVideoGenerationRequest> capturedRequests = new();
+    private readonly ConcurrentQueue<string> cancelledProviderJobIds = new();
     public string Key => "fake-movie";
     public string? SceneClipPricingModelKey { get; set; } = "fake-model";
     public bool IsAvailable => Scenarios[FakeProviderKind.Movie] != FakeProviderScenario.AllProvidersUnavailable;
@@ -255,6 +256,8 @@ public sealed class FakeMovieVideoProvider(
     public bool SupportsReferencePackageCostIntent => ReferencePackageCostIntentSupported;
     public int? MaxSceneClipDurationSeconds { get; set; }
     public IReadOnlyList<MovieVideoGenerationRequest> CapturedRequests => capturedRequests.ToArray();
+    public IReadOnlyList<string> CancelledProviderJobIds => cancelledProviderJobIds.ToArray();
+    public Func<string, CancellationToken, Task>? OnCancelAsync { get; set; }
     public int SubmitCalls => capturedRequests.Count;
 
     public bool SupportsSceneClipCostIntent(
@@ -330,8 +333,9 @@ public sealed class FakeMovieVideoProvider(
 
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken)
     {
+        cancelledProviderJobIds.Enqueue(providerJobId);
         RecordCancellation();
-        return Task.CompletedTask;
+        return OnCancelAsync?.Invoke(providerJobId, cancellationToken) ?? Task.CompletedTask;
     }
 }
 

@@ -16,6 +16,44 @@ namespace Taslim.Api.Tests;
 
 public sealed class RunwayMovieVideoProviderTests
 {
+    [Theory]
+    [InlineData(HttpStatusCode.NoContent, true)]
+    [InlineData(HttpStatusCode.NotFound, true)]
+    [InlineData(HttpStatusCode.Unauthorized, false)]
+    [InlineData(HttpStatusCode.TooManyRequests, false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, false)]
+    public async Task Cancellation_acknowledges_only_success_or_an_absent_original_task(HttpStatusCode status, bool confirmed)
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(status));
+        var options = EnabledOptions();
+        var provider = CreateProvider(handler, options);
+        Assert.Equal(confirmed, await provider.TryCancelConfirmedAsync(TaskId.ToString(), CancellationToken.None));
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Delete, request.Method);
+        Assert.EndsWith($"/tasks/{TaskId}", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+        Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+        Assert.Equal(options.ApiKey, request.Headers.Authorization?.Parameter);
+        Assert.True(request.Headers.Contains("X-Runway-Version"));
+    }
+
+    [Fact]
+    public async Task Cancellation_remains_unconfirmed_on_transport_failure_timeout_or_invalid_configuration()
+    {
+        var disconnected = new RecordingHandler(_ => throw new HttpRequestException("Synthetic transport failure"));
+        var options = EnabledOptions();
+        var provider = CreateProvider(disconnected, options);
+        Assert.False(await provider.TryCancelConfirmedAsync(TaskId.ToString(), CancellationToken.None));
+        Assert.False(await provider.TryCancelConfirmedAsync("../invalid", CancellationToken.None));
+        options.Enabled = false;
+        Assert.False(await provider.TryCancelConfirmedAsync(TaskId.ToString(), CancellationToken.None));
+        Assert.Single(disconnected.Requests);
+        var timeout = CreateProvider(new RecordingHandler(_ => throw new OperationCanceledException()), EnabledOptions());
+        Assert.False(await timeout.TryCancelConfirmedAsync(TaskId.ToString(), CancellationToken.None));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timeout.TryCancelConfirmedAsync(TaskId.ToString(), cancelled.Token));
+    }
+
     private static readonly Guid TaskId = Guid.Parse("8d2d2e6e-88c7-4c47-a6ab-7c6ce6e1a6a4");
 
 

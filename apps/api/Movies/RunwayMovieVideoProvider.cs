@@ -222,21 +222,29 @@ public sealed class RunwayMovieVideoProvider(
             settings.Model.Trim());
     }
 
-    public async Task CancelAsync(string providerJobId, CancellationToken cancellationToken)
+    public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) =>
+        TryCancelConfirmedAsync(providerJobId, cancellationToken);
+
+    public async Task<bool> TryCancelConfirmedAsync(string providerJobId, CancellationToken cancellationToken)
     {
-        if (!IsAvailable || !Guid.TryParse(providerJobId, out _)) return;
+        if (!IsAvailable || !Guid.TryParse(providerJobId, out _)) return false;
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Delete, new Uri(GetBaseUri(), $"tasks/{Uri.EscapeDataString(providerJobId)}"));
+            AddHeaders(request);
             using var response = await SendAsync(request, cancellationToken);
-            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotFound)
-                logger.LogWarning("Runway cancellation returned a non-success status. StatusCode={StatusCode}", (int)response.StatusCode);
+            if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound) return true;
+            logger.LogWarning("Runway cancellation returned a non-success status. StatusCode={StatusCode}", (int)response.StatusCode);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+        catch (MovieVideoProviderTimeoutException)
+        {
+            logger.LogWarning("Runway cancellation timed out without exposing provider response details.");
+        }
         catch (HttpRequestException exception)
         {
             logger.LogWarning(exception, "Runway cancellation failed without exposing provider response details.");
         }
+        return false;
     }
 
     private object BuildPayload(MovieVideoGenerationRequest request, out Uri endpoint)

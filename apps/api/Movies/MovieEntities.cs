@@ -850,6 +850,11 @@ public interface IMovieVideoProvider
     Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken);
     Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken);
     Task CancelAsync(string providerJobId, CancellationToken cancellationToken);
+    async Task<bool> TryCancelConfirmedAsync(string providerJobId, CancellationToken cancellationToken)
+    {
+        await CancelAsync(providerJobId, cancellationToken);
+        return true;
+    }
 }
 
 public sealed class MovieProviderUnavailableException : Exception
@@ -870,6 +875,7 @@ public sealed class UnavailableMovieVideoProvider : IMovieVideoProvider
     public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) => Task.FromException<MovieVideoProviderStatus>(new MovieProviderUnavailableException());
     public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) => Task.FromException<MovieVideoProviderOutput>(new MovieProviderUnavailableException());
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task<bool> TryCancelConfirmedAsync(string providerJobId, CancellationToken cancellationToken) => Task.FromResult(false);
 }
 
 public sealed class MovieVideoProviderException(string code, bool transient, string message = "Movie provider request failed.") : Exception(message)
