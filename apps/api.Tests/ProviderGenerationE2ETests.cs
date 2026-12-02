@@ -40,6 +40,7 @@ public sealed class ProviderGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MovieVideo:MaxTransientRetries", "1");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.AddSingleton(Scenarios);
             services.AddSingleton(Calls);
             services.RemoveAll<IImageGenerationProvider>();

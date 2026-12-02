@@ -184,6 +184,7 @@ public class ResearchExportCancellationAttemptBoundaryApiFactory : GenerationJob
         builder.UseSetting("ResearchGeneration:MaxSourceCount", "8");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.AddSingleton(holder);
             services.RemoveAll<IResearchSearchProvider>();
             services.RemoveAll<IResearchReportProvider>();

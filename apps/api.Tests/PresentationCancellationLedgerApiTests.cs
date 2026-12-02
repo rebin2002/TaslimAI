@@ -42,6 +42,7 @@ public sealed class PresentationCancellationLedgerApiFactory : GenerationJobsApi
         builder.UseSetting("PresentationGeneration:ProviderTimeoutSeconds", "30");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             // Keep the production AiPresentationGenerationProvider registered as
             // IPresentationGenerationProvider: the cancellation re-assert under test is
             // that class's post-completion ThrowIfCancellationRequested. Only the chat

@@ -38,6 +38,7 @@ public sealed class MovieWave4ApiFactory : GenerationJobsApiFactory
         builder.UseSetting("VoiceGeneration:ProviderKey", "fake-voice");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.AddSingleton(Scenarios);
             services.AddSingleton(Calls);
             services.RemoveAll<IMovieVideoProvider>();

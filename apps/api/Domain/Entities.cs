@@ -681,6 +681,7 @@ public sealed class GenerationProviderAttempt
     public string Provider { get; set; } = string.Empty;
     public string? Model { get; set; }
     public string? ProviderExecutionId { get; set; }
+    public string? ProviderAccountKey { get; set; }
     public GenerationProviderAttemptStatus Status { get; set; } = GenerationProviderAttemptStatus.Started;
     public string ResultClassification { get; set; } = "Started";
     public bool RateLimited { get; set; }
@@ -691,6 +692,13 @@ public sealed class GenerationProviderAttempt
     public bool EstimatedProviderCostKnown { get; set; }
     public decimal? ActualProviderCostUsd { get; set; }
     public bool ActualProviderCostKnown { get; set; }
+    public bool ProviderSpendReceiptVerified { get; set; }
+    public string? ProviderSpendReceiptId { get; set; }
+    public string? ProviderSpendReceiptDigest { get; set; }
+    public string? ProviderSpendReceiptKind { get; set; }
+    public string? ProviderSpendReceiptCurrency { get; set; }
+    public string? ProviderSpendReceiptSource { get; set; }
+    public DateTime? ProviderSpendReceiptVerifiedAt { get; set; }
     public string? CostEstimateJson { get; set; }
     public string? FailureCode { get; set; }
     public string? PricingVersion { get; set; }

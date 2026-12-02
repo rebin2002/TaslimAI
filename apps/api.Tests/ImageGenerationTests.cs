@@ -23,6 +23,7 @@ public class ImageGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("ImageGeneration:ProviderKey", "openai");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.RemoveAll<IImageGenerationProvider>();
             services.AddSingleton<IImageGenerationProvider, DeterministicImageProvider>();
         });

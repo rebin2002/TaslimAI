@@ -96,10 +96,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             {
                 await using var db = new TaslimDbContext(options);
                 var claimedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
-                var budget = new GenerationBudgetService(
-                    db,
-                    Options.Create(new GenerationBudgetOptions()),
-                    NullLogger<GenerationBudgetService>.Instance);
+                var budget = CreateSyntheticBudget(db);
                 var estimate = new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "test", now, "synthetic", []);
                 return await budget.BeginAttemptAsync(claimedJob, "synthetic", "system.test", estimate, CancellationToken.None);
             }
@@ -171,10 +168,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             // then prove recovery's opposite ordering rotates the claim before an old
             // worker can create another durable Started receipt.
             var staleClaim = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
-            var budget = new GenerationBudgetService(
-                verification,
-                Options.Create(new GenerationBudgetOptions()),
-                NullLogger<GenerationBudgetService>.Instance);
+            var budget = CreateSyntheticBudget(verification);
             var syntheticAttempt = await verification.GenerationProviderAttempts
                 .SingleAsync(item => item.GenerationJobId == jobId);
             await budget.CompleteAttemptAsync(
@@ -296,10 +290,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             async Task<GenerationProviderAttempt> BeginSyntheticAttemptAsync(DbContextOptions<TaslimDbContext> options, GenerationJob staleClaim)
             {
                 await using var db = new TaslimDbContext(options);
-                var budget = new GenerationBudgetService(
-                    db,
-                    Options.Create(new GenerationBudgetOptions()),
-                    NullLogger<GenerationBudgetService>.Instance);
+                var budget = CreateSyntheticBudget(db);
                 var estimate = new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "synthetic-race", now, "synthetic", []);
                 return await budget.BeginAttemptAsync(
                     staleClaim,
@@ -447,6 +438,32 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             drop.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
             await drop.ExecuteNonQueryAsync();
         }
+    }
+
+    private static GenerationBudgetService CreateSyntheticBudget(TaslimDbContext db) => new(
+        db,
+        Options.Create(new GenerationBudgetOptions()),
+        NullLogger<GenerationBudgetService>.Instance,
+        [new NoSyntheticReceiptVerifier()],
+        new SyntheticRecoveryAccountScopeResolver());
+
+    private sealed class SyntheticRecoveryAccountScopeResolver : IProviderAccountScopeResolver
+    {
+        public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) =>
+            providerKey is "synthetic" or "synthetic-provider-no-dispatch"
+                ? $"synthetic-recovery-account:{providerKey}:{workspaceId:N}"
+                : null;
+    }
+
+    private sealed class NoSyntheticReceiptVerifier : IProviderSpendReceiptVerifier
+    {
+        public bool CanVerify(string providerKey) =>
+            providerKey is "synthetic" or "synthetic-provider-no-dispatch";
+
+        public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+            ProviderSpendReceiptVerificationRequest request,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<VerifiedProviderSpendReceipt?>(null);
     }
 
     private static GenerationJob CreateExpiredMovieJob(Guid jobId, Guid workspaceId, Guid userId, Guid claimToken, DateTime now) => new()

@@ -270,7 +270,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             await AssertDurableSuccessAsync(verification, jobId);
             var attempt = Assert.Single(await verification.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == jobId).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
             Assert.False(attempt.ActualProviderCostKnown);
             Assert.Null(attempt.ActualProviderCostUsd);
 
@@ -321,7 +321,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             await AssertDurableSuccessAsync(verification, jobId);
             var attempt = Assert.Single(await verification.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == jobId).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         }
 
         factory.CommitFault.ReleaseAfterCommit();
@@ -421,7 +421,11 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         {
             var attempt = Assert.Single(await verification.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == jobId).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            Assert.Equal(
+                faultMode == PublicationCommitFaultMode.BeforeCommit
+                    ? GenerationProviderAttemptStatus.Started
+                    : GenerationProviderAttemptStatus.SpendPending,
+                attempt.Status);
             Assert.False(attempt.ActualProviderCostKnown);
             Assert.Null(attempt.ActualProviderCostUsd);
 
@@ -482,7 +486,10 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         }
         Assert.Equal(1, await recoveryDb.GenerationProviderAttempts.AsNoTracking()
             .CountAsync(item => item.GenerationJobId == jobId));
-        Assert.Equal(GenerationProviderAttemptStatus.Started, await recoveryDb.GenerationProviderAttempts.AsNoTracking()
+        Assert.Equal(faultMode == PublicationCommitFaultMode.BeforeCommit
+                ? GenerationProviderAttemptStatus.Started
+                : GenerationProviderAttemptStatus.SpendPending,
+            await recoveryDb.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == jobId)
             .Select(item => item.Status)
             .SingleAsync());

@@ -27,6 +27,7 @@ public class DocumentGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("DocumentGeneration:RequestedTier", "Smart");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.RemoveAll<IDocumentGenerationProvider>();
             services.AddSingleton<IDocumentGenerationProvider, DeterministicDocumentProvider>();
         });

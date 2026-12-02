@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Ai;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 
@@ -78,6 +79,21 @@ public interface IGenerationBudgetService
 {
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
+
+    Task<VerifiedProviderSpendReceipt?> VerifyProviderSpendReceiptAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        AiUsageMetadata? adapterUsage,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+    Task<bool> FinalizeWithVerifiedProviderSpendReceiptAsync(
+        GenerationProviderAttempt attempt,
+        VerifiedProviderSpendReceipt receipt,
+        GenerationProviderAttemptStatus status,
+        string? failureCode = null,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(false);
 }
 
 public sealed class GenerationAttemptStartRejectedException(Guid jobId)
@@ -89,9 +105,12 @@ public sealed class GenerationAttemptStartRejectedException(Guid jobId)
 public sealed class GenerationBudgetService(
     TaslimDbContext db,
     IOptions<GenerationBudgetOptions> options,
-    ILogger<GenerationBudgetService> logger) : IGenerationBudgetService
+    ILogger<GenerationBudgetService> logger,
+    IEnumerable<IProviderSpendReceiptVerifier>? receiptVerifiers = null,
+    IProviderAccountScopeResolver? accountScopeResolver = null) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
+    private readonly IProviderSpendReceiptVerifier[] registeredReceiptVerifiers = receiptVerifiers?.ToArray() ?? [];
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
@@ -112,7 +131,8 @@ public sealed class GenerationBudgetService(
         }
 
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
-        if (priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched))
+        if (priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
+            && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
         {
             await attemptStart.RollbackAsync(cancellationToken);
             throw new GenerationBudgetRejectedException(
@@ -120,9 +140,14 @@ public sealed class GenerationBudgetService(
                 "A matching provider receipt proving final cost or no spend is unavailable. The reservation remains held and this job cannot start another provider attempt.");
         }
         var nextAttemptNumber = priorAttempts.Count == 0 ? 1 : priorAttempts.Max(item => item.AttemptNumber) + 1;
+        var cumulativeProviderCost = priorAttempts.Sum(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
+            ? 0m
+            : ProviderSpendReceiptValidation.IsPersistedAndValid(item)
+                ? item.ActualProviderCostUsd.GetValueOrDefault()
+                : item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd.GetValueOrDefault() : 0m);
         var snapshot = new GenerationBudgetSnapshot(
             priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.NotDispatched),
-            priorAttempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched && item.EstimatedProviderCostKnown).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
+            cumulativeProviderCost,
             await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken),
             await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken));
         var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
@@ -132,6 +157,26 @@ public sealed class GenerationBudgetService(
             throw new GenerationBudgetRejectedException(decision.RejectionCode!, decision.RejectionMessage!);
         }
 
+        var normalizedProvider = string.IsNullOrWhiteSpace(provider) ? "unknown" : provider.Trim();
+        string? accountScopeKey;
+        int verifierCount;
+        try
+        {
+            accountScopeKey = accountScopeResolver?.ResolveAccountScopeKey(normalizedProvider, job.WorkspaceId);
+            verifierCount = registeredReceiptVerifiers.Count(item => item.CanVerify(normalizedProvider));
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Provider spend verifier/account-scope discovery failed closed; provider dispatch is disabled. JobId={JobId}; Provider={Provider}",
+                job.Id, normalizedProvider);
+            throw ProviderReceiptVerifierUnavailable(normalizedProvider);
+        }
+
+        if (string.IsNullOrWhiteSpace(accountScopeKey) || accountScopeKey.Length > 180 || accountScopeKey.Any(char.IsControl))
+            accountScopeKey = null;
+        if (accountScopeKey is null || verifierCount != 1)
+            throw ProviderReceiptVerifierUnavailable(normalizedProvider);
+
         var attempt = new GenerationProviderAttempt
         {
             Id = Guid.NewGuid(),
@@ -140,8 +185,9 @@ public sealed class GenerationBudgetService(
             IdempotencyKey = $"generation:{job.Id:N}:attempt:{nextAttemptNumber}",
             Capability = job.JobType,
             AttemptNumber = nextAttemptNumber,
-            Provider = string.IsNullOrWhiteSpace(provider) ? "unknown" : provider.Trim(),
+            Provider = normalizedProvider,
             Model = string.IsNullOrWhiteSpace(model) ? null : model.Trim(),
+            ProviderAccountKey = accountScopeKey,
             Status = GenerationProviderAttemptStatus.Started,
             ResultClassification = "Started",
             EstimatedProviderCostUsd = estimate.AmountUsd,
@@ -158,12 +204,141 @@ public sealed class GenerationBudgetService(
         return attempt;
     }
 
+    public async Task<VerifiedProviderSpendReceipt?> VerifyProviderSpendReceiptAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        AiUsageMetadata? adapterUsage,
+        CancellationToken cancellationToken = default)
+    {
+        if (job.Id != attempt.GenerationJobId
+            || job.ConcurrencyToken != attempt.JobConcurrencyToken
+            || ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)
+            || string.IsNullOrWhiteSpace(attempt.ProviderAccountKey))
+            return null;
+
+        try
+        {
+            var verifiers = registeredReceiptVerifiers.Where(item => item.CanVerify(attempt.Provider)).Take(2).ToArray();
+            if (verifiers.Length != 1) return null;
+
+            var verified = await verifiers[0].VerifyAsync(new ProviderSpendReceiptVerificationRequest(
+                job.Id,
+                job.ConcurrencyToken,
+                attempt.Id,
+                attempt.Provider,
+                attempt.ProviderAccountKey,
+                attempt.ProviderExecutionId,
+                attempt.IdempotencyKey,
+                adapterUsage), cancellationToken);
+            if (verified is null || !ProviderSpendReceiptValidation.Matches(attempt, verified))
+            {
+                logger.LogWarning("Provider spend evidence did not match the active opaque attempt/account/currency scope; the reservation remains held. JobId={JobId}; AttemptId={AttemptId}; Provider={Provider}",
+                    job.Id, attempt.Id, attempt.Provider);
+                return null;
+            }
+
+            var alreadyUsed = await db.GenerationProviderAttempts.AsNoTracking().AnyAsync(item =>
+                item.Id != attempt.Id
+                && item.Provider == verified.ProviderKey
+                && item.ProviderAccountKey == verified.ProviderAccountKey
+                && item.ProviderSpendReceiptId == verified.ReceiptId,
+                cancellationToken);
+            return alreadyUsed ? null : verified;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Provider spend receipt verification failed closed. JobId={JobId}; AttemptId={AttemptId}; Provider={Provider}",
+                job.Id, attempt.Id, attempt.Provider);
+            return null;
+        }
+    }
+
+    public async Task<bool> FinalizeWithVerifiedProviderSpendReceiptAsync(
+        GenerationProviderAttempt attempt,
+        VerifiedProviderSpendReceipt receipt,
+        GenerationProviderAttemptStatus status,
+        string? failureCode = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (status == GenerationProviderAttemptStatus.NotDispatched
+            || !ProviderSpendReceiptValidation.Matches(attempt, receipt))
+            return false;
+
+        var durable = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
+        if (durable is null || !ProviderSpendReceiptValidation.Matches(durable, receipt)) return false;
+        if (ProviderSpendReceiptValidation.IsPersistedAndValid(durable))
+            return ProviderSpendReceiptValidation.PersistedReceiptMatches(durable, receipt);
+        if (durable.Status == GenerationProviderAttemptStatus.NotDispatched) return false;
+
+        var receiptAlreadyUsed = await db.GenerationProviderAttempts.AsNoTracking().AnyAsync(item =>
+            item.Id != durable.Id
+            && item.Provider == receipt.ProviderKey
+            && item.ProviderAccountKey == receipt.ProviderAccountKey
+            && item.ProviderSpendReceiptId == receipt.ReceiptId,
+            cancellationToken);
+        if (receiptAlreadyUsed) return false;
+
+        var finalStatus = durable.Status is GenerationProviderAttemptStatus.Started or GenerationProviderAttemptStatus.SpendPending
+            ? status
+            : durable.Status;
+        var verifiedAt = DateTime.UtcNow;
+        var finalFailureCode = failureCode ?? durable.FailureCode;
+        var affectedRows = await db.GenerationProviderAttempts
+            .Where(item => item.Id == durable.Id
+                && item.Status == durable.Status
+                && !item.ProviderSpendReceiptVerified)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, finalStatus)
+                .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
+                .SetProperty(item => item.ActualProviderCostKnown, true)
+                .SetProperty(item => item.Currency, UsageCurrencies.Usd)
+                .SetProperty(item => item.ProviderSpendReceiptVerified, true)
+                .SetProperty(item => item.ProviderSpendReceiptId, receipt.ReceiptId)
+                .SetProperty(item => item.ProviderSpendReceiptDigest, receipt.EvidenceDigest.ToUpperInvariant())
+                .SetProperty(item => item.ProviderSpendReceiptKind, receipt.Kind.ToString())
+                .SetProperty(item => item.ProviderSpendReceiptCurrency, receipt.Currency)
+                .SetProperty(item => item.ProviderSpendReceiptSource, receipt.Source.ToString())
+                .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
+                .SetProperty(item => item.FailureCode, finalFailureCode)
+                .SetProperty(item => item.ResultClassification, finalStatus.ToString())
+                .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
+                cancellationToken);
+
+        if (affectedRows == 0)
+        {
+            var committed = await db.GenerationProviderAttempts.AsNoTracking()
+                .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
+            return committed is not null && ProviderSpendReceiptValidation.PersistedReceiptMatches(committed, receipt);
+        }
+
+        attempt.Status = finalStatus;
+        attempt.ActualProviderCostUsd = receipt.FinalCostUsd;
+        attempt.ActualProviderCostKnown = true;
+        attempt.Currency = UsageCurrencies.Usd;
+        attempt.ProviderSpendReceiptVerified = true;
+        attempt.ProviderSpendReceiptId = receipt.ReceiptId;
+        attempt.ProviderSpendReceiptDigest = receipt.EvidenceDigest.ToUpperInvariant();
+        attempt.ProviderSpendReceiptKind = receipt.Kind.ToString();
+        attempt.ProviderSpendReceiptCurrency = receipt.Currency;
+        attempt.ProviderSpendReceiptSource = receipt.Source.ToString();
+        attempt.ProviderSpendReceiptVerifiedAt = verifiedAt;
+        attempt.FailureCode = finalFailureCode;
+        attempt.ResultClassification = finalStatus.ToString();
+        attempt.CompletedAt ??= verifiedAt;
+        await db.SaveChangesAsync(cancellationToken);
+        return true;
+    }
+
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
     {
-        if (attempt.Status is GenerationProviderAttemptStatus.Succeeded or GenerationProviderAttemptStatus.Failed
-            or GenerationProviderAttemptStatus.Cancelled or GenerationProviderAttemptStatus.SpendPending
-            or GenerationProviderAttemptStatus.Rejected or GenerationProviderAttemptStatus.NotDispatched) return;
-
+        // The tracked status may reflect a finalization inside an enclosing transaction
+        // that later rolled back. Let the durable Started compare-and-set below decide;
+        // a zero-row result adopts the actual committed outcome.
         var finalStatus = status;
         var finalActualCost = actualCostKnown ? actualProviderCostUsd : null;
         var finalActualCostKnown = actualCostKnown && actualProviderCostUsd.HasValue;
@@ -294,14 +469,37 @@ public sealed class GenerationBudgetService(
     private static bool HasFailureToken(string? value, string token) =>
         value?.Contains(token, StringComparison.OrdinalIgnoreCase) == true;
 
+    private static GenerationBudgetRejectedException ProviderReceiptVerifierUnavailable(string provider) => new(
+        GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+        $"Provider dispatch for '{provider}' is disabled until a trusted verifier can authenticate final USD cost or explicit no-spend evidence correlated to the exact job, attempt, concurrency token, provider account, and provider execution.");
+
     private async Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
     {
-        // Provider-reported actual costs are not a matching receipt. Keep every possibly-dispatched estimate held.
-        var amounts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+        var verifiedAttempts = attempts.Where(attempt => attempt.ProviderSpendReceiptVerified
+                && attempt.ActualProviderCostKnown
+                && attempt.ActualProviderCostUsd.HasValue
+                && attempt.ActualProviderCostUsd.Value >= 0m
+                && attempt.ProviderAccountKey != null
+                && attempt.ProviderSpendReceiptId != null
+                && attempt.ProviderSpendReceiptDigest != null
+                && attempt.ProviderSpendReceiptDigest.Length == 64
+                && attempt.ProviderSpendReceiptCurrency == UsageCurrencies.Usd
+                && (attempt.ProviderSpendReceiptKind == nameof(ProviderSpendReceiptKind.FinalCost)
+                    || attempt.ProviderSpendReceiptKind == nameof(ProviderSpendReceiptKind.ExplicitNoSpend)
+                        && attempt.ActualProviderCostUsd.Value == 0m)
+                && (attempt.ProviderSpendReceiptSource == nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse)
+                    || attempt.ProviderSpendReceiptSource == nameof(ProviderSpendReceiptSource.AuthenticatedReadback)
+                        && attempt.ProviderExecutionId != null
+                        && attempt.ProviderExecutionId != ""));
+        var verified = verifiedAttempts
+            .Select(attempt => attempt.ActualProviderCostUsd!.Value);
+        var held = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && !verifiedAttempts.Select(verifiedAttempt => verifiedAttempt.Id).Contains(attempt.Id)
                 && attempt.EstimatedProviderCostKnown
                 && attempt.EstimatedProviderCostUsd.HasValue
                 && attempt.EstimatedProviderCostUsd.Value >= 0m)
             .Select(attempt => attempt.EstimatedProviderCostUsd!.Value);
+        var amounts = verified.Concat(held);
         if (db.Database.IsNpgsql())
             return await amounts.SumAsync(cancellationToken);
 

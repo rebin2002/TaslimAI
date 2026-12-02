@@ -3015,9 +3015,39 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
 
+                    b.Property<string>("ProviderAccountKey")
+                        .HasMaxLength(180)
+                        .HasColumnType("character varying(180)");
+
                     b.Property<string>("ProviderExecutionId")
                         .HasMaxLength(240)
                         .HasColumnType("character varying(240)");
+
+                    b.Property<string>("ProviderSpendReceiptCurrency")
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<string>("ProviderSpendReceiptDigest")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ProviderSpendReceiptId")
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<string>("ProviderSpendReceiptKind")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderSpendReceiptSource")
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<bool>("ProviderSpendReceiptVerified")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("ProviderSpendReceiptVerifiedAt")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<bool>("QualityControlRejected")
                         .HasColumnType("boolean");
@@ -3059,6 +3089,10 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("GenerationJobId", "IdempotencyKey");
 
                     b.HasIndex("Provider", "Capability", "StartedAt");
+
+                    b.HasIndex("Provider", "ProviderAccountKey", "ProviderSpendReceiptId")
+                        .IsUnique()
+                        .HasFilter("\"ProviderAccountKey\" IS NOT NULL AND \"ProviderSpendReceiptId\" IS NOT NULL");
 
                     b.ToTable("GenerationProviderAttempts");
                 });
