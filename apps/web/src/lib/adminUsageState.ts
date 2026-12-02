@@ -1,3 +1,4 @@
+import type { Dispatch, SetStateAction } from "react";
 import type { AdminUsageDailyBreakdown, AdminUsageReport, AdminUsageTransaction } from "./api";
 
 export type AdminUsageRange = { fromUtc: string; toUtc: string };
@@ -20,6 +21,22 @@ export function presetRange(preset: "today" | "sevenDays" | "thirtyDays", now = 
 
 export function dailyCostMaximum(days: AdminUsageDailyBreakdown[]): number {
   return Math.max(0, ...days.map((day) => day.providerCostUsd));
+}
+
+export async function inspectAdminUsageTransaction(
+  transaction: AdminUsageTransaction,
+  readDetail: (id: string) => Promise<AdminUsageTransaction>,
+  select: Dispatch<SetStateAction<AdminUsageTransaction | null>>,
+) {
+  // A separate snapshot identifies each click, including repeated clicks on the same row.
+  const snapshot = { ...transaction };
+  select(snapshot);
+  try {
+    const detail = await readDetail(transaction.id);
+    select((current) => current === snapshot ? detail : current);
+  } catch {
+    // The report already supplied the selected transaction's summary.
+  }
 }
 
 export function inspectableTransaction(transaction: AdminUsageTransaction | null) {

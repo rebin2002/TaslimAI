@@ -72,6 +72,8 @@ public sealed class AdminUsageService(TaslimDbContext db) : IAdminUsageService
             RefundedCount = group.Count(item => item.Status == UsageTransactionStatus.Refunded),
             TotalProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
             TotalCustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
+            OverReversedTransactionCount = group.Count(item => item.ReversedAmount > item.ChargedAmount),
+            ExcessReversedAmountUsd = group.Sum(item => item.ReversedAmount > item.ChargedAmount ? item.ReversedAmount - item.ChargedAmount : 0m),
             PendingEstimatedProviderCostUsd = group.Sum(item => item.Status == UsageTransactionStatus.Pending ? item.EstimatedProviderCostUsd ?? 0m : 0m),
             AnomalousCount = group.Count(item => item.IsAnomalous),
         }).SingleOrDefaultAsync(cancellationToken);
@@ -88,6 +90,8 @@ public sealed class AdminUsageService(TaslimDbContext db) : IAdminUsageService
             aggregate?.TotalCustomerChargesUsd ?? 0m,
             aggregate?.PendingEstimatedProviderCostUsd ?? 0m,
             aggregate?.AnomalousCount ?? 0,
+            aggregate?.OverReversedTransactionCount ?? 0,
+            aggregate?.ExcessReversedAmountUsd ?? 0m,
             UsageCurrencies.Usd);
     }
 
@@ -201,6 +205,10 @@ Feature = group.Key,
         transaction.ProviderCostUsd,
         transaction.ProviderCostKnown,
         transaction.ChargedAmount - transaction.ReversedAmount,
+        transaction.ChargedAmount,
+        transaction.ReversedAmount,
+        transaction.ReversedAmount > transaction.ChargedAmount,
+        transaction.ReversedAmount > transaction.ChargedAmount ? transaction.ReversedAmount - transaction.ChargedAmount : 0m,
         transaction.Currency,
         transaction.CostBasis,
         transaction.PricingVersion,
