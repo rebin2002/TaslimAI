@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./fixtures";
 import { translate, type Locale } from "../src/lib/i18n";
 
@@ -155,6 +155,23 @@ async function interceptOnboardingApi(page: Page, options: { initialLocale?: Loc
   return { apiCalls, unexpectedApiCalls, externalRequests, csrfRequests, completionRequests, authMeResponses, state };
 }
 
+async function expectTabOrder(page: Page, dialog: Locator, stops: Locator[]) {
+  expect(stops.length, "the tab cycle needs at least one stop").toBeGreaterThan(0);
+  await stops[0].focus();
+  await expect(stops[0]).toBeFocused();
+  for (const stop of stops.slice(1)) {
+    await page.keyboard.press("Tab");
+    await expect(stop).toBeFocused();
+    expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+  }
+  await page.keyboard.press("Tab");
+  await expect(stops[0]).toBeFocused();
+  expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Shift+Tab");
+  await expect(stops[stops.length - 1]).toBeFocused();
+  expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+}
+
 test.describe("basic accessibility smoke", () => {
   test("project dialogs trap focus, dismiss with Escape, and restore the opener", async ({ authenticatedPage: page }) => {
     await page.goto("/projects");
@@ -247,6 +264,9 @@ test.describe("basic accessibility smoke", () => {
 
       const skip = dialog.locator(".onboarding-skip");
       const next = dialog.locator(".onboarding-actions .primary-button");
+      const back = dialog.locator(".onboarding-actions .onboarding-back");
+      const nameInput = dialog.locator("input[data-dialog-autofocus]");
+      const languageSelects = dialog.locator(".onboarding-fields select");
       await skip.focus();
       await page.keyboard.press("Shift+Tab");
       await expect(next).toBeFocused();
@@ -259,10 +279,15 @@ test.describe("basic accessibility smoke", () => {
       await dialog.locator(".onboarding-fields select").first().selectOption(profile.locale);
       await expect(page.locator("html")).toHaveAttribute("lang", profile.lang);
       await expect(page.locator("html")).toHaveAttribute("dir", profile.dir);
+      await expectTabOrder(page, dialog, [skip, nameInput, languageSelects.nth(0), languageSelects.nth(1), next]);
       await next.click();
       await assertProgressAndFocus(2);
+      await expectTabOrder(page, dialog, [skip, back, next]);
       await next.click();
       await assertProgressAndFocus(3);
+      const workflowButtons = dialog.locator(".onboarding-workflow");
+      const workflowStops = [skip, ...(await workflowButtons.all()), back];
+      await expectTabOrder(page, dialog, workflowStops);
 
       const workflowNames = await dialog.locator(".onboarding-workflow strong").allTextContents();
       expect(workflowNames.map((name) => name.trim()).sort()).toEqual([
