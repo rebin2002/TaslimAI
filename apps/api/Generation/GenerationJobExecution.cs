@@ -1638,10 +1638,31 @@ public sealed class GenerationJobWorker(
 
         foreach (var expired in expiredClaims)
         {
+            // Serialize this check/transition with BeginAttemptAsync on the durable job row.
+            // The first statement is a conditional write so PostgreSQL and SQLite both hold
+            // the row/database write fence until the unresolved-attempt decision is committed.
+            await using var recoveryFence = await db.Database.BeginTransactionAsync(cancellationToken);
+            var fenced = await db.GenerationJobs
+                .Where(item => item.Id == expired.Id
+                    && item.Status == GenerationJobStatus.Running
+                    && item.ConcurrencyToken == expired.ConcurrencyToken
+                    && item.ClaimExpiresAt.HasValue
+                    && item.ClaimExpiresAt < now)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
+            if (fenced == 0)
+            {
+                await recoveryFence.RollbackAsync(cancellationToken);
+                continue;
+            }
+
             var job = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == expired.Id, cancellationToken);
             if (job is null || job.Status != GenerationJobStatus.Running || job.ConcurrencyToken != expired.ConcurrencyToken
                 || job.ClaimExpiresAt is null || job.ClaimExpiresAt >= now)
+            {
+                await recoveryFence.RollbackAsync(cancellationToken);
                 continue;
+            }
 
             var hasUnresolvedProviderAttempt = await db.GenerationProviderAttempts.AsNoTracking()
                 .AnyAsync(item => item.GenerationJobId == job.Id
@@ -1649,6 +1670,7 @@ public sealed class GenerationJobWorker(
                     cancellationToken);
             if (hasUnresolvedProviderAttempt)
             {
+                await recoveryFence.CommitAsync(cancellationToken);
                 logger.LogWarning(
                     "Expired generation lease recovery was deferred because a provider attempt outcome is unresolved. JobId={JobId}; RetryCount={RetryCount}",
                     job.Id, job.RetryCount);
@@ -1658,7 +1680,6 @@ public sealed class GenerationJobWorker(
             if (job.CancellationRequested)
             {
                 var cancellationTerminalToken = Guid.NewGuid();
-                await using var cancellationFinalization = await db.Database.BeginTransactionAsync(cancellationToken);
                 await movieExecutions.MarkCancelledAsync(job.Id, expired.ConcurrencyToken, cancellationToken);
                 var cancelled = await db.GenerationJobs
                     .Where(item => item.Id == job.Id
@@ -1676,12 +1697,12 @@ public sealed class GenerationJobWorker(
                         .SetProperty(item => item.ConcurrencyToken, cancellationTerminalToken), cancellationToken);
                 if (cancelled == 0)
                 {
-                    await cancellationFinalization.RollbackAsync(cancellationToken);
+                    await recoveryFence.RollbackAsync(cancellationToken);
                     continue;
                 }
                 var transaction = await usage.BeginAsync(job, cancellationToken: cancellationToken);
                 await usage.CancelAsync(transaction, CancellationCode(job), cancellationToken);
-                await cancellationFinalization.CommitAsync(cancellationToken);
+                await recoveryFence.CommitAsync(cancellationToken);
                 logger.LogInformation("Expired cancelled generation lease finalized. JobId={JobId}; RetryReason={RetryReason}", job.Id, "cancellation_requested");
                 continue;
             }
@@ -1710,7 +1731,12 @@ public sealed class GenerationJobWorker(
                         .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
                         .SetProperty(item => item.RetryCount, item => item.RetryCount + 1)
                         .SetProperty(item => item.ConcurrencyToken, recoveryToken), cancellationToken);
-                if (recovered == 0) continue;
+                if (recovered == 0)
+                {
+                    await recoveryFence.RollbackAsync(cancellationToken);
+                    continue;
+                }
+                await recoveryFence.CommitAsync(cancellationToken);
                 logger.LogWarning("Expired generation lease recovered. JobId={JobId}; RetryReason={RetryReason}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
                     job.Id, "lease_expired", job.RetryCount + 1, maxAutomaticRetries);
                 await TryNotifyAsync(() => notifications.CreateGenerationAttentionAsync(job.Id, cancellationToken), job.Id, cancellationToken);
@@ -1718,7 +1744,6 @@ public sealed class GenerationJobWorker(
             }
 
             var poisonTerminalToken = Guid.NewGuid();
-            await using var poisonFinalization = await db.Database.BeginTransactionAsync(cancellationToken);
             await movieExecutions.MarkFailedAsync(job.Id, expired.ConcurrencyToken, GenerationJobErrorCodes.Poisoned, cancellationToken);
             var poisoned = await db.GenerationJobs
                 .Where(item => item.Id == job.Id
@@ -1736,12 +1761,12 @@ public sealed class GenerationJobWorker(
                     .SetProperty(item => item.ConcurrencyToken, poisonTerminalToken), cancellationToken);
             if (poisoned == 0)
             {
-                await poisonFinalization.RollbackAsync(cancellationToken);
+                await recoveryFence.RollbackAsync(cancellationToken);
                 continue;
             }
             var poisonUsage = await usage.BeginAsync(job, cancellationToken: cancellationToken);
             await usage.FailAsync(poisonUsage, GenerationJobErrorCodes.Poisoned, cancellationToken: cancellationToken);
-            await poisonFinalization.CommitAsync(cancellationToken);
+            await recoveryFence.CommitAsync(cancellationToken);
             logger.LogError("Generation job moved to poison terminal state after bounded lease recovery. JobId={JobId}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
                 job.Id, job.RetryCount, maxAutomaticRetries);
             await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(job.Id, cancellationToken), job.Id, cancellationToken);
@@ -2286,6 +2311,14 @@ public sealed class GenerationJobWorker(
                         .SetProperty(track => track.AssetId, publication == null ? (Guid?)null : publication.Asset!.Id)
                         .SetProperty(track => track.UpdatedAt, DateTime.UtcNow), stoppingToken);
             }
+        }
+        catch (GenerationAttemptStartRejectedException)
+        {
+            if (!publicationCommitted)
+                foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
+            logger.LogInformation(
+                "Generation worker stopped before provider dispatch because its claim was no longer current. JobId={JobId}; RequestId={RequestId}",
+                claimedJob.Id, claimedJob.RequestId);
         }
         catch (MovieVideoStaleWorkerException)
         {

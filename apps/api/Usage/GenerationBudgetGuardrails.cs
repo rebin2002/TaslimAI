@@ -80,6 +80,12 @@ public interface IGenerationBudgetService
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
 }
 
+public sealed class GenerationAttemptStartRejectedException(Guid jobId)
+    : Exception("The generation claim is no longer current.")
+{
+    public Guid JobId { get; } = jobId;
+}
+
 public sealed class GenerationBudgetService(
     TaslimDbContext db,
     IOptions<GenerationBudgetOptions> options,
@@ -89,6 +95,22 @@ public sealed class GenerationBudgetService(
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
+        // Recovery uses this same durable row as its serialization point. Lock and validate
+        // the claim before reading attempt counts, then keep the transaction open until the
+        // Started receipt is durable so recovery can never observe a false empty window.
+        await using var attemptStart = await db.Database.BeginTransactionAsync(cancellationToken);
+        var activeClaim = await db.GenerationJobs
+            .Where(item => item.Id == job.Id
+                && item.Status == GenerationJobStatus.Running
+                && item.ConcurrencyToken == job.ConcurrencyToken)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
+        if (activeClaim == 0)
+        {
+            await attemptStart.RollbackAsync(cancellationToken);
+            throw new GenerationAttemptStartRejectedException(job.Id);
+        }
+
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
         var snapshot = new GenerationBudgetSnapshot(
             priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),
@@ -124,6 +146,7 @@ public sealed class GenerationBudgetService(
         };
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync(cancellationToken);
+        await attemptStart.CommitAsync(cancellationToken);
         return attempt;
     }
 

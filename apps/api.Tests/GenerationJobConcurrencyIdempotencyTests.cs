@@ -735,12 +735,12 @@ public sealed class GenerationJobFinalizationSourceContractTests
         Assert.Equal(2, CountOccurrences(source, WorkerTokenFence));
         Assert.Equal(2, CountOccurrences(source, TerminalFence));
 
-        // The lease-recovery finalizations filter across wrapped lines; assert every
-        // Running-status guard inside RecoverExpiredClaimsAsync is paired with the
-        // expired token it is fencing against.
+        // The lease-recovery synchronization and finalizations filter across wrapped
+        // lines; assert every Running-status guard inside RecoverExpiredClaimsAsync is
+        // paired with the expired token it is fencing against.
         var recovery = ExtractMethod(source, "internal async Task RecoverExpiredClaimsAsync(");
-        Assert.Equal(4, CountOccurrences(recovery, "Status == GenerationJobStatus.Running"));
-        Assert.Equal(3, CountOccurrences(recovery, RecoveryFence));
+        Assert.Equal(5, CountOccurrences(recovery, "Status == GenerationJobStatus.Running"));
+        Assert.Equal(4, CountOccurrences(recovery, RecoveryFence));
 
         // Single-line Running guards that are not token-fenced must not finalize a
         // job. On current main exactly two exist and both are reads: the user-facing
