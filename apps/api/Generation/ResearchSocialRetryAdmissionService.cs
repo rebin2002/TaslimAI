@@ -183,6 +183,11 @@ public sealed class ResearchSocialRetryAdmissionService(
         var source = await jobs.GetAsync(userId, jobId, cancellationToken);
         if (source is null || !string.Equals(source.JobType, expectedJobType, StringComparison.OrdinalIgnoreCase))
             return CurrentRetryEvaluation.Reject(StatusCodes.Status404NotFound, GenerationJobErrorCodes.NotFound, "Job not found.");
+        var unavailable = string.Equals(expectedJobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            ? GenerationStudioAvailability.ForResearch(researchOptions.Value)
+            : GenerationStudioAvailability.ForSocial(socialOptions.Value);
+        if (unavailable is not null)
+            return CurrentRetryEvaluation.Reject(StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
         if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
             return CurrentRetryEvaluation.Reject(StatusCodes.Status409Conflict, "RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
         if (source.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed)

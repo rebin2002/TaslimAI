@@ -64,7 +64,10 @@ public sealed class GenerationJobsController(
     [HttpPost("api/generation/jobs/{id:guid}/retry")]
     [ValidateAntiForgeryToken]
     [EnableRateLimiting(RateLimiting.Generation)]
-    public async Task<IActionResult> Retry(Guid id, CancellationToken cancellationToken)
+    public async Task<IActionResult> Retry(
+        Guid id,
+        [FromServices] ResearchSocialRetryAdmissionService retryAdmission,
+        CancellationToken cancellationToken)
     {
         var source = await jobs.GetAsync(GetUserId(), id, cancellationToken);
         if (source is not null && !imageOptions.Value.Enabled && string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
@@ -80,9 +83,19 @@ public sealed class GenerationJobsController(
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
         if (source is not null && (string.Equals(source.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
             || string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)))
+        {
+            var eligibility = await retryAdmission.GetQuoteAsync(GetUserId(), source.Id, source.JobType, cancellationToken);
+            if (eligibility.Quote is null)
+            {
+                var statusCode = eligibility.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeRetryBlocked
+                    ? StatusCodes.Status400BadRequest
+                    : eligibility.StatusCode;
+                return ApiResults.Error(this, statusCode, eligibility.ErrorCode!, eligibility.ErrorMessage!);
+            }
             return ApiResults.Error(this, StatusCodes.Status409Conflict,
                 ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
                 "Use the Research or Social Studio retry flow so its current confirmation and spending-limit checks can run.");
+        }
         try
         {
             var job = await jobs.RetryAsync(GetUserId(), id, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);

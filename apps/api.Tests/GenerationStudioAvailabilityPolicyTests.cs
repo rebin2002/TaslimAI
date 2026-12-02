@@ -288,11 +288,9 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
     }
 
     [Theory]
-    [InlineData(GenerationJobTypes.ResearchGenerate)]
-    [InlineData(GenerationJobTypes.SocialGenerate)]
     [InlineData(GenerationJobTypes.VoiceGenerate)]
     [InlineData(GenerationJobTypes.MusicGenerate)]
-    public async Task Enabled_module_generic_create_and_retry_remain_available(string jobType)
+    public async Task Enabled_non_research_social_generic_create_and_retry_remain_available(string jobType)
     {
         using var client = factory.CreateClient();
         var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-enabled-{jobType}-{Guid.NewGuid():N}@example.com");
@@ -325,6 +323,26 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
             .ToListAsync();
         Assert.Equal(2, usageTransactions.Count);
         Assert.All(usageTransactions, transaction => Assert.Equal(0m, transaction.ChargedAmount));
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    public async Task Enabled_research_social_generic_retry_requires_the_dedicated_confirmation_route(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-retry-fenced-{jobType}-{Guid.NewGuid():N}@example.com");
+        var sourceId = await GenerationStudioDisabledAdmissionTests.SeedFailedSource(factory.Services, auth, jobType);
+        using var retry = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
+            client, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, $"fenced-retry-{Guid.NewGuid():N}");
+
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        var body = await retry.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
+            body.GetProperty("error").GetProperty("code").GetString());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.RetryOfJobId == sourceId));
     }
 
     [Theory]

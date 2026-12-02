@@ -214,7 +214,9 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
         Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
         Assert.Contains("not an authenticated final-spend receipt", error?.Error.Message, StringComparison.OrdinalIgnoreCase);
         using var genericRetry = await PostAsync(client, $"/api/generation/jobs/{sourceId}/retry", "generic-retry");
-        Assert.Equal(HttpStatusCode.Conflict, genericRetry.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, genericRetry.StatusCode);
+        var genericError = await genericRetry.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, genericError?.Error.Code);
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
