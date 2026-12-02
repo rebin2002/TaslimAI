@@ -820,6 +820,23 @@ public sealed class GenerationJobService(
                 || take.MovieProductionVersionId.HasValue)
                 throw new GenerationJobValidationException("MOVIE_TAKE_TARGET_INVALID", "The take publication target is invalid or outside the validated shot and clip.");
 
+            var persistedTake = await db.MovieTakes.AsNoTracking()
+                .SingleOrDefaultAsync(item => item.Id == take.Id, cancellationToken);
+            var isExactQueuedPlaceholder = persistedTake is not null
+                && persistedTake.MovieShotId == take.MovieShotId
+                && persistedTake.VersionNumber == take.VersionNumber
+                && persistedTake.Label == take.Label
+                && persistedTake.Status == MovieTakeStatuses.Queued
+                && persistedTake.MovieClipId == clip.Id
+                && persistedTake.GenerationJobId is null
+                && persistedTake.RetryOfTakeId == take.RetryOfTakeId
+                && persistedTake.QualityLevel == take.QualityLevel
+                && persistedTake.AssetId is null
+                && persistedTake.MovieProductionVersionId is null
+                && string.Equals(persistedTake.MetadataJson, take.MetadataJson, StringComparison.Ordinal);
+            if (persistedTake is not null && !isExactQueuedPlaceholder)
+                throw new GenerationJobValidationException("MOVIE_TAKE_TARGET_INVALID", "The take publication target is invalid or outside the validated shot and clip.");
+
             if (retryOfJobId.HasValue)
             {
                 if (!take.RetryOfTakeId.HasValue || !await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id == take.RetryOfTakeId.Value
@@ -833,8 +850,8 @@ public sealed class GenerationJobService(
                 throw new GenerationJobValidationException("MOVIE_TAKE_TARGET_INVALID", "A new shot take cannot claim another take as its retry source.");
             }
 
-            if (!replayAlreadyOwnsClip && await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id == take.Id
-                || (item.MovieShotId == take.MovieShotId && item.VersionNumber == take.VersionNumber), cancellationToken))
+            if (!replayAlreadyOwnsClip && await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id != take.Id
+                && item.MovieShotId == take.MovieShotId && item.VersionNumber == take.VersionNumber, cancellationToken))
                 throw new GenerationJobValidationException("MOVIE_TAKE_TARGET_INVALID", "The take version is already owned by another shot execution.");
         }
 
@@ -885,6 +902,27 @@ public sealed class GenerationJobService(
             throw new GenerationJobValidationException("MOVIE_CLIP_TARGET_INVALID", "The clip is outside the validated scope or its ownership changed before publication.");
 
         if (take is null) return;
+        var existingPlaceholder = await db.MovieTakes.AsNoTracking()
+            .AnyAsync(item => item.Id == take.Id, cancellationToken);
+        if (existingPlaceholder)
+        {
+            var linkedTake = await db.MovieTakes.Where(item => item.Id == take.Id
+                    && item.MovieShotId == take.MovieShotId
+                    && item.VersionNumber == take.VersionNumber
+                    && item.Label == take.Label
+                    && item.MovieClipId == clip.Id
+                    && item.GenerationJobId == null
+                    && item.Status == MovieTakeStatuses.Queued
+                    && item.RetryOfTakeId == take.RetryOfTakeId
+                    && item.QualityLevel == take.QualityLevel
+                    && item.AssetId == null
+                    && item.MovieProductionVersionId == null
+                    && item.MetadataJson == take.MetadataJson)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.GenerationJobId, (Guid?)job.Id), cancellationToken);
+            if (linkedTake != 1)
+                throw new GenerationJobValidationException("MOVIE_TAKE_TARGET_INVALID", "The take placeholder changed before publication.");
+            return;
+        }
         if (await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id == take.Id
             || (item.MovieShotId == take.MovieShotId && item.VersionNumber == take.VersionNumber), cancellationToken))
             throw new GenerationJobValidationException("MOVIE_TAKE_TARGET_INVALID", "The take version is already owned by another shot execution.");
@@ -965,13 +1003,17 @@ public sealed class GenerationJobService(
             ?? await db.MovieClips
                 .Include(item => item.MovieProject)
                 .FirstOrDefaultAsync(item => item.Id == input.MovieClipId, cancellationToken);
-        if (clip is null || clip.MovieProjectId != input.MovieProjectId || clip.MovieProject.WorkspaceId != request.WorkspaceId
+        var movieProject = clip is null
+            ? null
+            : clip.MovieProject ?? await db.MovieProjects.FirstOrDefaultAsync(
+                item => item.Id == clip.MovieProjectId, cancellationToken);
+        if (clip is null || movieProject is null || clip.MovieProjectId != input.MovieProjectId || movieProject.WorkspaceId != request.WorkspaceId
             || (isQuickMovie ? input.Operation != MovieStudioOperations.QuickMovie || input.MovieSceneId.HasValue || input.MovieShotId.HasValue
                 : input.Operation != MovieStudioOperations.SceneClip || clip.MovieSceneId != input.MovieSceneId || clip.MovieShotId != input.MovieShotId)
-            || request.ProjectId != clip.MovieProject.ProjectId
+            || request.ProjectId != movieProject.ProjectId
             || (clip.GenerationJobId is not null && clip.GenerationJobId != allowedLinkedGenerationJobId))
             throw new GenerationJobValidationException("MOVIE_JOB_TARGET_INVALID", "The movie job target does not belong to the selected project or is no longer available.");
-        if (clip.MovieProject.CreatedByUserId != userId && (movieCollaboration is null || !await movieCollaboration.HasPermissionAsync(userId, clip.MovieProjectId, MoviePermissions.Generate, cancellationToken)))
+        if (movieProject.CreatedByUserId != userId && (movieCollaboration is null || !await movieCollaboration.HasPermissionAsync(userId, clip.MovieProjectId, MoviePermissions.Generate, cancellationToken)))
             throw new GenerationJobForbiddenException();
         return null;
     }

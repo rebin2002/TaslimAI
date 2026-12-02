@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
@@ -309,6 +310,17 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var quoteProvider = Assert.IsType<FakeMovieVideoProvider>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, shotId, fixture.Owner.User.Id);
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, quoteProvider.Key, Assert.IsType<string>(quoteProvider.SceneClipPricingModelKey));
+        using var quoteResponse = await client.GetAsync(
+            $"/api/movie-studio/shots/{shotId}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=720p&qualityTier=Standard");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .SingleAsync(item => item.Id == shotId);
@@ -351,7 +363,9 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
         using var response = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, $"/api/movie-studio/shots/{shotId}/production/render",
             new { sourceVersionId = approvedMotion.Id, title, targetResolution = "720p",
-                qualityTier = "Standard", confirmationAccepted = true },
+                qualityTier = "Standard", confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
             idempotencyKey: "approved-provider-format-overflow");
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("MOVIE_CLIP_PROMPT_UNSUPPORTED",
@@ -400,6 +414,17 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var quoteProvider = Assert.IsType<FakeMovieVideoProvider>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, shotId, movie.Owner.User.Id);
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, quoteProvider.Key, Assert.IsType<string>(quoteProvider.SceneClipPricingModelKey));
+        using var quoteResponse = await client.GetAsync(
+            $"/api/movie-studio/shots/{shotId}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=720p&qualityTier=Standard");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject)
             .SingleAsync(item => item.Id == shotId);
@@ -421,7 +446,9 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
             client, HttpMethod.Post, $"/api/movie-studio/shots/{shotId}/production/render",
             new { sourceVersionId = approvedMotion.Id, title = "Short Movie",
                 targetResolution = "720p", qualityTier = "Standard",
-                confirmationAccepted = true }, idempotencyKey: "structured-prompt-too-long");
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint }, idempotencyKey: "structured-prompt-too-long");
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("MOVIE_CLIP_PROMPT_UNSUPPORTED",
             await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
@@ -470,6 +497,17 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var quoteProvider = Assert.IsType<FakeMovieVideoProvider>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
+            db, shotId, fixture.Owner.User.Id);
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, quoteProvider.Key, Assert.IsType<string>(quoteProvider.SceneClipPricingModelKey));
+        using var quoteResponse = await client.GetAsync(
+            $"/api/movie-studio/shots/{shotId}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=720p&qualityTier=Standard");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .SingleAsync(item => item.Id == shotId);
@@ -526,7 +564,9 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
             client, HttpMethod.Post, $"/api/movie-studio/shots/{shotId}/production/render",
             new { sourceVersionId = approvedMotion.Id, title,
                 targetResolution = "720p", qualityTier = "Standard",
-                confirmationAccepted = true }, idempotencyKey: "approved-character-prompt-overflow");
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint }, idempotencyKey: "approved-character-prompt-overflow");
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("MOVIE_CLIP_PROMPT_UNSUPPORTED",

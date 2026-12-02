@@ -225,6 +225,11 @@ public sealed class MovieSceneGenerationPreviewTests
         Assert.True(preview!.CanConfirmCost);
         Assert.Equal(0.10m, preview.CostGuardrails!.EstimatedProviderCostUsd);
 
+        var path = $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate";
+        var confirmedRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path,
+            new { sourceResolution = "720p", targetResolution = "720p", qualityTier = "Standard", processingPath = "native" });
+
         var exactPriceRow = await db.ProviderCapabilityPricings.SingleAsync(item => item.ModelKey == "fake-model");
         exactPriceRow.BasePriceUsdPerSecondMax = 0.03m;
         exactPriceRow.UpdatedAt = DateTime.UtcNow;
@@ -239,18 +244,8 @@ public sealed class MovieSceneGenerationPreviewTests
         using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
             client,
             HttpMethod.Post,
-            $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate",
-            new
-            {
-                sourceResolution = "720p",
-                targetResolution = "720p",
-                qualityTier = "Standard",
-                processingPath = "native",
-                confirmationAccepted = true,
-                expectedProviderKey = preview.ProviderKey,
-                expectedProviderModelKey = preview.ProviderModelKey,
-                expectedProviderCostUsd = preview.CostGuardrails!.EstimatedProviderCostUsd,
-            },
+            path,
+            confirmedRequest,
             idempotencyKey: "changed-movie-price-after-preview");
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
         Assert.Contains("MOVIE_SCENE_QUOTE_STALE", await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
@@ -295,21 +290,14 @@ public sealed class MovieSceneGenerationPreviewTests
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
 
         const string idempotencyKey = "exact-quoted-model-scene-queue";
-        var request = new
-        {
-            sourceResolution = "720p",
-            targetResolution = "720p",
-            qualityTier = "Standard",
-            processingPath = "native",
-            confirmationAccepted = true,
-            expectedProviderKey = preview.ProviderKey,
-            expectedProviderModelKey = preview.ProviderModelKey,
-            expectedProviderCostUsd = preview.CostGuardrails!.EstimatedProviderCostUsd,
-        };
+        var path = $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate";
+        var request = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, path,
+            new { sourceResolution = "720p", targetResolution = "720p", qualityTier = "Standard", processingPath = "native" });
         using var queueResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
             client,
             HttpMethod.Post,
-            $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate",
+            path,
             request,
             idempotencyKey: idempotencyKey);
         Assert.Equal(HttpStatusCode.Accepted, queueResponse.StatusCode);

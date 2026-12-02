@@ -261,7 +261,8 @@ public sealed class MovieProductionGenerationOrchestratorTests
                 requestedDurationSeconds, null, MovieDurationBudgetPolicy.MaxMovieDurationSeconds));
 
         Assert.Equal(MovieDurationBudgetPolicy.SingleClipDurationUnsupportedCode, exception.Code);
-        Assert.Contains($"{MovieDurationBudgetPolicy.MaxShotDurationSeconds}", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("one production clip", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("shorter shots", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
