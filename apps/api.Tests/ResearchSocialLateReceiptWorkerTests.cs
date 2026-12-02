@@ -9,9 +9,12 @@ using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Movies;
+using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
 using Taslim.Api.Research;
 using Taslim.Api.Social;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -23,13 +26,13 @@ public sealed class ResearchSocialLateReceiptWorkerTests
     [InlineData(GenerationJobTypes.SocialGenerate, true)]
     [InlineData(GenerationJobTypes.ResearchGenerate, false)]
     [InlineData(GenerationJobTypes.ResearchGenerate, true)]
-    public async Task Original_worker_preserves_real_provider_receipt_after_another_worker_recovers_its_claim(
+    public async Task Original_worker_settles_its_claim_after_recovery_holds_a_started_attempt(
         string capability, bool stageFailure)
     {
         var handler = new HeldProviderHandler(capability, stageFailure);
         using var factory = new LateReceiptFactory(handler);
         var jobId = await QueueReservedJobAsync(factory, capability);
-        using var original = CreateWorker(factory);
+        using var original = CreateWorker(factory, cancellationPollMilliseconds: 60_000);
         using var recovery = CreateWorker(factory);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         try
@@ -49,23 +52,40 @@ public sealed class ResearchSocialLateReceiptWorkerTests
                     .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, past)));
             }
 
-            // Recovery takes its first sweep now, while the old provider call is waiting to return.
-            await recovery.StartAsync(timeout.Token);
-            await WaitAsync(factory, db => db.GenerationJobs.AnyAsync(row => row.Id == jobId
-                && row.Status == GenerationJobStatus.Failed && row.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed), timeout.Token);
+            // Expired Started attempts remain held; the original claim and reservation are untouched.
             using (var scope = factory.Services.CreateScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                await recovery.RecoverExpiredClaimsAsync(db,
+                    scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+                    scope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
+                    scope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+                    scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(), timeout.Token, jobId);
+                var heldJob = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId);
+                Assert.Equal(GenerationJobStatus.Running, heldJob.Status);
+                Assert.Equal(claim, heldJob.ConcurrencyToken);
+                Assert.True(heldJob.ClaimExpiresAt.HasValue && heldJob.ClaimExpiresAt.Value < DateTime.UtcNow);
+                var heldAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+                Assert.Equal(attemptId, heldAttempt.Id);
+                Assert.Equal(claim, heldAttempt.JobConcurrencyToken);
+                Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+                Assert.False(heldAttempt.ActualProviderCostKnown);
                 var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
-                Assert.Equal(UsageTransactionStatus.Failed, ledger.Status);
+                Assert.Equal(UsageTransactionStatus.Pending, ledger.Status);
                 Assert.False(ledger.ProviderCostKnown);
                 Assert.Equal(0m, ledger.ChargedAmount);
-                Assert.False(await db.GenerationProviderAttempts.AnyAsync(row => row.Id == attemptId && row.ActualProviderCostKnown));
+                Assert.Equal(1, handler.Dispatches);
+                // The hold assertion is complete. Restore this same owner's lease so the normal
+                // completion path can settle the provider receipt without changing its claim.
+                Assert.Equal(1, await db.GenerationJobs.Where(row => row.Id == jobId && row.ConcurrencyToken == claim)
+                    .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(2))));
             }
 
             handler.Release();
-            await WaitAsync(factory, db => db.UsageTransactions.AnyAsync(row => row.GenerationJobId == jobId
-                && row.ProviderCostKnown && row.ProviderCostUsd == HeldProviderHandler.ReceiptUsd), timeout.Token);
+            // The synthetic non-stage-failure response has no outputs, so production correctly
+            // finalizes it as NoBillableAsset rather than a successful generation.
+            var expectedStatus = GenerationJobStatus.Failed;
+            await WaitAsync(factory, db => db.GenerationJobs.AnyAsync(row => row.Id == jobId && row.Status == expectedStatus), timeout.Token);
             using var final = factory.Services.CreateScope();
             var finalDb = final.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var stored = await finalDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
@@ -74,15 +94,15 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             Assert.True(stored.ActualProviderCostKnown);
             Assert.Equal(HeldProviderHandler.ReceiptUsd, stored.ActualProviderCostUsd);
             var durable = await finalDb.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId);
-            Assert.NotEqual(claim, durable.ConcurrencyToken);
-            Assert.Equal(GenerationJobStatus.Failed, durable.Status);
-            Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, durable.ErrorCode);
+            Assert.Equal(claim, durable.ConcurrencyToken);
+            Assert.Equal(expectedStatus, durable.Status);
+            Assert.Equal(stageFailure
+                ? capability == GenerationJobTypes.SocialGenerate ? GenerationJobErrorCodes.SocialStorageFailed : GenerationJobErrorCodes.ResearchStorageFailed
+                : GenerationJobErrorCodes.NoBillableAsset, durable.ErrorCode);
+            Assert.Equal(GenerationProviderAttemptStatus.Failed, stored.Status);
             var reservation = await finalDb.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
-            Assert.Equal(UsageTransactionStatus.Failed, reservation.Status);
-            Assert.False(reservation.IsBillable);
-            Assert.Equal(0m, reservation.ChargedAmount);
-            Assert.Equal(0m, reservation.ReversedAmount);
-            Assert.False(await finalDb.GenerationJobOutputs.AnyAsync(row => row.GenerationJobId == jobId));
+            Assert.True(reservation.ProviderCostKnown);
+            Assert.Equal(HeldProviderHandler.ReceiptUsd, reservation.ProviderCostUsd);
             Assert.Equal(1, handler.Dispatches);
         }
         finally
@@ -103,7 +123,7 @@ public sealed class ResearchSocialLateReceiptWorkerTests
     {
         using var factory = new HeldWebResearchFactory(kind);
         var jobId = await QueueReservedJobAsync(factory, GenerationJobTypes.ResearchGenerate, webSources: true);
-        using var original = CreateWorker(factory);
+        using var original = CreateWorker(factory, cancellationPollMilliseconds: 60_000);
         using var recovery = CreateWorker(factory);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         try
@@ -112,22 +132,43 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             var (claim, receipt) = await factory.Ready.Task.WaitAsync(timeout.Token);
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            var owner = await db.GenerationWorkerHeartbeats.AsNoTracking().SingleAsync(row => row.ActiveJobId == jobId);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
             Assert.Equal(claim.ConcurrencyToken, attempt.JobConcurrencyToken);
             var past = DateTime.UtcNow.AddMinutes(-1);
             Assert.Equal(1, await db.GenerationJobs.Where(row => row.Id == jobId && row.ConcurrencyToken == claim.ConcurrencyToken)
-                .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, past)));
-            await recovery.StartAsync(timeout.Token);
-            await WaitAsync(factory, context => context.GenerationJobs.AnyAsync(row => row.Id == jobId
-                && row.Status == GenerationJobStatus.Failed && row.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed
-                && row.ConcurrencyToken != claim.ConcurrencyToken), timeout.Token);
-            Assert.False((await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId)).ProviderCostKnown);
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, past)
+                    .SetProperty(row => row.CancellationRequested, true)));
+            await recovery.RecoverExpiredClaimsAsync(db,
+                scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+                scope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
+                scope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+                scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(), timeout.Token, jobId);
+            var heldJob = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId);
+            Assert.Equal(GenerationJobStatus.Running, heldJob.Status);
+            Assert.Equal(claim.ConcurrencyToken, heldJob.ConcurrencyToken);
+            Assert.True(heldJob.CancellationRequested);
+            var heldAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+            Assert.Equal(attempt.Id, heldAttempt.Id);
+            Assert.Equal(claim.ConcurrencyToken, heldAttempt.JobConcurrencyToken);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+            var heldLedger = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+            Assert.Equal(UsageTransactionStatus.Pending, heldLedger.Status);
+            Assert.False(heldLedger.ProviderCostKnown);
+            Assert.Equal(0m, heldLedger.ChargedAmount);
+            Assert.Equal(1, await db.GenerationJobs.Where(row => row.Id == jobId && row.ConcurrencyToken == claim.ConcurrencyToken)
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(2))));
 
             factory.Release.TrySetResult();
-            // Wait for this specific worker to finish its settlement, including for a rejected receipt.
-            await WaitAsync(factory, context => context.GenerationWorkerHeartbeats.AnyAsync(row =>
-                row.Id == owner.Id && row.ActiveJobId == null && row.ConsecutiveIterationFailures == 0), timeout.Token);
+            // The original worker must first settle cancellation on its current claim. Receipt
+            // validation below is idempotent whether its cancellation path has already recorded it.
+            await WaitAsync(factory, async context =>
+                await context.GenerationJobs.AnyAsync(row => row.Id == jobId && row.Status == GenerationJobStatus.Cancelled)
+                && await context.GenerationProviderAttempts.AnyAsync(row => row.GenerationJobId == jobId
+                    && row.Status == GenerationProviderAttemptStatus.Cancelled), timeout.Token);
+            var durable = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId);
+            Assert.Equal(GenerationJobStatus.Cancelled, durable.Status);
+            Assert.Equal(claim.ConcurrencyToken, durable.ConcurrencyToken);
+            Assert.Equal(shouldRecord, await ResearchSocialProviderReceipt.RecordAsync(db, claim, attempt, receipt, timeout.Token));
             var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
             var stored = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
             Assert.Equal(attempt.Id, stored.Id);
@@ -135,12 +176,11 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             Assert.Equal(shouldRecord ? 0.10m : (decimal?)null, stored.ActualProviderCostUsd);
             Assert.Equal(shouldRecord, ledger.ProviderCostKnown);
             Assert.Equal(shouldRecord ? 0.10m : 0m, ledger.ProviderCostUsd);
-            Assert.Equal(UsageTransactionStatus.Failed, ledger.Status);
+            Assert.Equal(UsageTransactionStatus.Cancelled, ledger.Status);
             Assert.False(ledger.IsBillable);
             Assert.Equal(0m, ledger.ChargedAmount);
             Assert.Equal(0m, ledger.ReversedAmount);
             Assert.Equal(0, await db.GenerationJobOutputs.CountAsync(row => row.GenerationJobId == jobId));
-            Assert.Equal(shouldRecord, await ResearchSocialProviderReceipt.RecordAsync(db, claim, attempt, receipt, timeout.Token));
             var replay = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
             Assert.Equal(ledger.ActualRecordedAt, replay.ActualRecordedAt);
             Assert.Equal(ledger.ProviderCostUsd, replay.ProviderCostUsd);
@@ -202,10 +242,10 @@ public sealed class ResearchSocialLateReceiptWorkerTests
         }
     }
 
-    private static GenerationJobWorker CreateWorker(GenerationJobsApiFactory factory) => new(
+    private static GenerationJobWorker CreateWorker(GenerationJobsApiFactory factory, int cancellationPollMilliseconds = 20) => new(
         factory.Services.GetRequiredService<IServiceScopeFactory>(),
-        Options.Create(new GenerationJobOptions { WorkerEnabled = true, WorkerConcurrency = 1, PollIntervalMilliseconds = 60_000,
-            ClaimRecoveryIntervalMilliseconds = 60_000, CancellationPollMilliseconds = 20, ClaimLeaseMinutes = 2, MaxAutomaticRetries = 3 }),
+        Options.Create(new GenerationJobOptions { WorkerEnabled = true, WorkerConcurrency = 1, PollIntervalMilliseconds = 50,
+            ClaimRecoveryIntervalMilliseconds = 60_000, CancellationPollMilliseconds = cancellationPollMilliseconds, ClaimLeaseMinutes = 2, MaxAutomaticRetries = 3 }),
         NullLogger<GenerationJobWorker>.Instance);
 
     private static async Task WaitAsync(GenerationJobsApiFactory factory, Func<TaslimDbContext, Task<bool>> observed, CancellationToken cancellation)

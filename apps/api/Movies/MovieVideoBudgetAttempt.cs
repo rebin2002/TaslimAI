@@ -75,6 +75,7 @@ internal static class MovieVideoBudgetAttempt
         if (!IsVideoJob(job.JobType)) return false;
 
         var attempts = await db.GenerationProviderAttempts
+            .AsNoTracking()
             .Where(row => row.GenerationJobId == job.Id && row.Status != GenerationProviderAttemptStatus.Rejected)
             .Take(2)
             .ToListAsync(token);

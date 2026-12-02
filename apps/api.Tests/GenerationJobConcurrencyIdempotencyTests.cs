@@ -7,12 +7,17 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Assets;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Movies;
+using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -496,15 +501,15 @@ public sealed class GenerationJobConcurrencyIdempotencyTests : IClassFixture<Gen
 }
 /// <summary>
 /// Holds the ORIGINAL claim of one specific generic job in flight so the test can
-/// let the production lease-recovery path requeue it underneath the running worker.
-/// Recovered claims (RetryCount greater than zero) execute normally, which is what
-/// creates the double execution the fencing contract has to survive.
+/// prove that an expired Started provider attempt is held rather than requeued into
+/// a second provider execution.
 /// </summary>
 public sealed class GateOriginalClaimGenerationHandler : IGenerationJobHandler
 {
     private readonly Guid gatedJobId;
     private readonly TaskCompletionSource<bool> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<bool> finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int dispatches;
 
     public GateOriginalClaimGenerationHandler(Guid gatedJobId)
     {
@@ -512,6 +517,7 @@ public sealed class GateOriginalClaimGenerationHandler : IGenerationJobHandler
     }
 
     public Task BlockedAsync => started.Task;
+    public int Dispatches => Volatile.Read(ref dispatches);
 
     public void Release() => finish.TrySetResult(true);
 
@@ -519,6 +525,7 @@ public sealed class GateOriginalClaimGenerationHandler : IGenerationJobHandler
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref dispatches);
         if (job.Id == gatedJobId && job.RetryCount == 0)
         {
             progress.Report(50);
@@ -546,9 +553,11 @@ public sealed class GenerationJobFencedExecutionFactory : GenerationJobsApiFacto
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
-        // A second worker keeps polling while the first holds the gated claim, so the
-        // production expired-lease recovery can requeue the job mid-execution.
+        // A second worker runs alongside the gated claim; expired-lease recovery must
+        // hold the Started attempt rather than dispatching a second execution.
         builder.UseSetting("GenerationJobs:WorkerConcurrency", "2");
+        builder.UseSetting("GenerationJobs:CancellationPollMilliseconds", "60000");
+        builder.UseSetting("GenerationJobs:LeaseRenewalIntervalMilliseconds", "60000");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
@@ -560,15 +569,12 @@ public sealed class GenerationJobFencedExecutionFactory : GenerationJobsApiFacto
 public sealed class GenerationJobClaimFencingTests
 {
     [Fact]
-    public async Task DoublyExecutedJobPublishesItsGenerationExactlyOnce()
+    public async Task ExpiredStartedClaimIsHeldAndOriginalExecutionPublishesExactlyOnce()
     {
-        // The gap this pins: when an expired lease requeues a job that a worker is
-        // still executing, the job legitimately runs twice. Claim-token fencing must
-        // converge that into ONE published generation - one asset, one stored file,
-        // one output row and one settled reservation - instead of duplicating billable
-        // side effects. Deterministic by construction: the original claim is parked on
-        // an explicit gate while the real recovery path requeues it, and the parked
-        // claim is only released after the recovered claim has finished.
+        // An expired lease with a Started attempt remains on the original claim and
+        // reservation. Recovery must not create a second dispatch; after the owner
+        // renews that same claim, its synthetic result publishes once and finalizes
+        // the zero-cost reservation.
         var jobId = Guid.NewGuid();
         using var factory = new GenerationJobFencedExecutionFactory(jobId);
         using var client = factory.CreateClient();
@@ -604,8 +610,7 @@ public sealed class GenerationJobClaimFencingTests
             activeToken = inFlight.ConcurrencyToken;
             Assert.NotEqual(seededToken, activeToken);
 
-            // Expire only this live lease; the recovery pass runs on its one-second
-            // cadence and reclaims under a fresh token.
+            // Expire only this live lease while the original provider call is held.
             var expiredAt = DateTime.UtcNow.AddSeconds(-1);
             var expired = await db.GenerationJobs
                 .Where(item => item.Id == jobId && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == activeToken)
@@ -613,22 +618,36 @@ public sealed class GenerationJobClaimFencingTests
             Assert.Equal(1, expired);
         }
 
-        GenerationJob? recovered = null;
-        for (var attempt = 0; attempt < 600; attempt++)
+        using (var recoveryScope = factory.Services.CreateScope())
         {
-            using var scope = factory.Services.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            recovered = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
-            if (recovered.RetryCount >= 1 && recovered.ConcurrencyToken != activeToken) break;
-            await Task.Delay(50);
+            var db = recoveryScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            using var recoveryWorker = new GenerationJobWorker(factory.Services.GetRequiredService<IServiceScopeFactory>(),
+                Options.Create(new GenerationJobOptions { MaxAutomaticRetries = 3 }), NullLogger<GenerationJobWorker>.Instance);
+            await recoveryWorker.RecoverExpiredClaimsAsync(db,
+                recoveryScope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+                recoveryScope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
+                recoveryScope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+                recoveryScope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(), CancellationToken.None, jobId);
+
+            var held = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+            Assert.Equal(GenerationJobStatus.Running, held.Status);
+            Assert.Equal(activeToken, held.ConcurrencyToken);
+            Assert.Equal(0, held.RetryCount);
+            Assert.True(held.ClaimExpiresAt.HasValue && held.ClaimExpiresAt.Value < DateTime.UtcNow);
+            var heldAttempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == jobId).ToListAsync());
+            Assert.Equal(activeToken, heldAttempt.JobConcurrencyToken);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+            Assert.Empty(await db.UsageTransactions.AsNoTracking()
+                .Where(item => item.GenerationJobId == jobId).ToListAsync());
+            Assert.Equal(1, factory.Handler.Dispatches);
+
+            // The hold is proven. Renew only the same claim so its owner can finish.
+            Assert.Equal(1, await db.GenerationJobs.Where(item => item.Id == jobId && item.ConcurrencyToken == activeToken)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(2))));
         }
 
-        Assert.NotNull(recovered);
-        Assert.True(recovered!.RetryCount >= 1, $"lease recovery did not requeue the in-flight job (RetryCount={recovered.RetryCount})");
-        Assert.NotEqual(activeToken, recovered.ConcurrencyToken);
-
-        // Release the abandoned claim last, so the recovered execution has already
-        // converged the job and the stale worker can only be fenced out.
+        // Release the only provider call after the same claim's lease is renewed.
         factory.Handler.Release();
 
         GenerationJobDto? terminal = null;
@@ -646,9 +665,6 @@ public sealed class GenerationJobClaimFencingTests
         Assert.Null(terminal.ErrorCode);
         Assert.NotNull(terminal.ResultJson);
 
-        // Give the fenced worker its full finalization window, then prove it wrote
-        // nothing: a publish from the abandoned claim would add a second row here.
-        await Task.Delay(1_000);
         using var finalScope = factory.Services.CreateScope();
         var finalDb = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var job = await finalDb.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
@@ -662,9 +678,9 @@ public sealed class GenerationJobClaimFencingTests
         Assert.Equal(1, await finalDb.StoredFiles.AsNoTracking().CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         Assert.Single(terminal.Outputs);
 
-        // The double execution really happened (two provider attempts), yet the
-        // reservation settled once and nothing was charged for the aborted claim.
-        Assert.Equal(2, await finalDb.GenerationProviderAttempts.AsNoTracking().CountAsync(item => item.GenerationJobId == jobId));
+        // One original attempt and one dispatch; no retry, duplicate output, or charge.
+        Assert.Equal(1, await finalDb.GenerationProviderAttempts.AsNoTracking().CountAsync(item => item.GenerationJobId == jobId));
+        Assert.Equal(1, factory.Handler.Dispatches);
         var usage = await finalDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);

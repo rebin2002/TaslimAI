@@ -11,6 +11,8 @@ using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Movies;
+using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
 using Taslim.Api.Social;
 using Taslim.Api.Usage;
@@ -21,11 +23,11 @@ namespace Taslim.Api.Tests;
 public sealed class ResearchSocialLateReceiptPostgresTests
 {
     [DisposablePostgresFact]
-    public Task Late_social_failure_after_recovery_reconciles_one_trusted_receipt_and_enforces_project_cap() =>
+    public Task Late_social_failure_stays_held_until_original_worker_reconciles_receipt_and_project_cap() =>
         RunLateSocialReceiptAsync(cancellationRequested: false);
 
     [DisposablePostgresFact]
-    public Task Late_social_cancellation_after_recovery_reconciles_one_trusted_receipt_and_enforces_project_cap() =>
+    public Task Late_social_cancellation_stays_held_until_original_worker_reconciles_receipt_and_project_cap() =>
         RunLateSocialReceiptAsync(cancellationRequested: true);
 
     private static async Task RunLateSocialReceiptAsync(bool cancellationRequested)
@@ -90,26 +92,34 @@ public sealed class ResearchSocialLateReceiptPostgresTests
                 Assert.Equal(1, affected);
             }
 
-            // The separate recovery worker takes over the expired claim while the original provider call remains held.
-            await recovery.StartAsync(timeout.Token);
             var expectedStatus = cancellationRequested ? GenerationJobStatus.Cancelled : GenerationJobStatus.Failed;
-            await WaitAsync(factory, db => db.GenerationJobs.AnyAsync(row => row.Id == jobId
-                && row.Status == expectedStatus, timeout.Token), timeout.Token);
-
             using (var scope = factory.Services.CreateScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-                var terminal = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId, timeout.Token);
-                Assert.Equal(expectedStatus, terminal.Status);
-                Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, terminal.ErrorCode);
-                Assert.NotEqual(originalClaim, terminal.ConcurrencyToken);
-                Assert.Null(terminal.ClaimExpiresAt);
-                Assert.Equal(cancellationRequested, terminal.CancellationRequested);
+                await recovery!.RecoverExpiredClaimsAsync(db,
+                    scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+                    scope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
+                    scope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+                    scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(), timeout.Token, jobId);
+                var held = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId, timeout.Token);
+                Assert.Equal(GenerationJobStatus.Running, held.Status);
+                Assert.Equal(originalClaim, held.ConcurrencyToken);
+                Assert.True(held.ClaimExpiresAt.HasValue && held.ClaimExpiresAt.Value < DateTime.UtcNow);
+                Assert.Equal(cancellationRequested, held.CancellationRequested);
+                var heldAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+                    .SingleAsync(row => row.GenerationJobId == jobId, timeout.Token);
+                Assert.Equal(attemptId, heldAttempt.Id);
+                Assert.Equal(originalClaim, heldAttempt.JobConcurrencyToken);
+                Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+                Assert.False(heldAttempt.ActualProviderCostKnown);
                 var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId, timeout.Token);
-                Assert.Equal(cancellationRequested ? UsageTransactionStatus.Cancelled : UsageTransactionStatus.Failed, ledger.Status);
+                Assert.Equal(UsageTransactionStatus.Pending, ledger.Status);
                 Assert.False(ledger.ProviderCostKnown);
                 Assert.Equal(0m, ledger.ChargedAmount);
-                Assert.False(await db.GenerationProviderAttempts.AnyAsync(row => row.Id == attemptId && row.ActualProviderCostKnown, timeout.Token));
+                Assert.Equal(1, handler.Dispatches);
+                // Complete the hold assertion before the same worker renews its still-current claim.
+                Assert.Equal(1, await db.GenerationJobs.Where(row => row.Id == jobId && row.ConcurrencyToken == originalClaim)
+                    .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(2)), timeout.Token));
             }
 
             handler.Release();
@@ -122,14 +132,13 @@ public sealed class ResearchSocialLateReceiptPostgresTests
                 var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
                 var job = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == jobId, timeout.Token);
                 Assert.Equal(expectedStatus, job.Status);
-                Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, job.ErrorCode);
-                Assert.NotEqual(originalClaim, job.ConcurrencyToken);
+                Assert.Equal(originalClaim, job.ConcurrencyToken);
                 var attempts = await db.GenerationProviderAttempts.AsNoTracking()
                     .Where(row => row.GenerationJobId == jobId).ToListAsync(timeout.Token);
                 var stored = Assert.Single(attempts);
                 Assert.Equal(attemptId, stored.Id);
                 Assert.Equal(originalClaim, stored.JobConcurrencyToken);
-                Assert.Equal(GenerationProviderAttemptStatus.Started, stored.Status);
+                Assert.Equal(cancellationRequested ? GenerationProviderAttemptStatus.Cancelled : GenerationProviderAttemptStatus.Failed, stored.Status);
                 Assert.Equal(0.10m, stored.EstimatedProviderCostUsd);
                 Assert.True(stored.ActualProviderCostKnown);
                 Assert.Equal(HeldSocialProviderHandler.ReceiptUsd, stored.ActualProviderCostUsd);

@@ -6,6 +6,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
+using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
 using Taslim.Api.Tests.ProviderTesting;
 using Taslim.Api.Usage;
@@ -155,6 +156,36 @@ public class MoviePaidAttemptRecoveryTests
 
         using var worker = ActivatorUtilities.CreateInstance<GenerationJobWorker>(factory.Services);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        if (prior is StoredSubmission.ForeignOperation or StoredSubmission.ForeignClaim or StoredSubmission.MissingOperation)
+        {
+            await worker.RecoverExpiredClaimsAsync(
+                db,
+                scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+                scope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
+                scope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+                scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(),
+                CancellationToken.None,
+                job.Id);
+
+            var held = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == job.Id);
+            Assert.Equal(GenerationJobStatus.Running, held.Status);
+            Assert.Equal(0, held.RetryCount);
+            Assert.Equal(job.ConcurrencyToken, held.ConcurrencyToken);
+            Assert.True(held.ClaimExpiresAt < DateTime.UtcNow);
+            Assert.Equal(1, provider.SubmitCalls);
+            Assert.Equal(0, (await db.MovieVideoProviderExecutions.AsNoTracking()
+                .SingleAsync(row => row.GenerationJobId == job.Id)).PollCount);
+            var heldAttempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(row => row.GenerationJobId == job.Id).ToListAsync());
+            Assert.Equal(originalAttemptId, heldAttempt.Id);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+            var pendingUsage = Assert.Single(await db.UsageTransactions.AsNoTracking()
+                .Where(row => row.RequestId == $"generation:{job.Id:N}").ToListAsync());
+            Assert.Equal(0m, pendingUsage.ChargedAmount);
+            Assert.Equal(UsageTransactionStatus.Pending, pendingUsage.Status);
+            return;
+        }
+
         await worker.StartAsync(deadline.Token);
         try
         {

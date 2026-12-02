@@ -67,6 +67,7 @@ public sealed class PublicationCommitFaultProbe
         if (Volatile.Read(ref claimed) != 1
             || !command.CommandText.Contains("SELECT", StringComparison.OrdinalIgnoreCase)
             || !command.CommandText.Contains("GenerationJobs", StringComparison.OrdinalIgnoreCase)
+            || !command.CommandText.Contains("ResultJson", StringComparison.OrdinalIgnoreCase)
             || Interlocked.CompareExchange(ref failNextOutcomeRead, 0, 1) != 1)
             return false;
 
@@ -449,6 +450,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
 
         var gate = factory.InstallGate();
+        gate.ReturnedActualCost = null;
         using var client = factory.CreateClient();
         var auth = await RegisterAsync(client, emailPrefix);
         var jobId = await CreateDocumentJobAsync(client, auth.PersonalWorkspace.Id);
@@ -516,6 +518,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             recoveryScope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
             recoveryScope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
             recoveryScope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+            recoveryScope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(),
             CancellationToken.None);
 
         var claim = await recoveryWorker.ClaimAsync(recoveryDb, CancellationToken.None);
