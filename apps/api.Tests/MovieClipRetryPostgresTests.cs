@@ -556,8 +556,10 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
         await db.Database.ExecuteSqlRawAsync("DROP TRIGGER IF EXISTS \"synthetic_fail_movie_job_commit\" ON \"GenerationJobs\";");
         await db.Database.ExecuteSqlRawAsync("DROP FUNCTION IF EXISTS \"synthetic_fail_movie_job_commit_fn\"();");
     }
+}
 
-
+public sealed class MovieClipRetryPostgresCommitIsolationTests
+{
     private const string InjectedCommitFailure = "Synthetic Movie generation-job commit failure.";
 
     [DisposablePostgresFact]
@@ -574,6 +576,7 @@ public sealed class MovieClipRetryPostgresTests : IClassFixture<MovieClipRetryPo
         }
 
         connection.SearchPath = schema;
+        connection.Pooling = false;
         try
         {
             await using (var bootstrap = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>()
