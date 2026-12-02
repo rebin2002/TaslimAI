@@ -60,6 +60,63 @@ public sealed class MovieMissingInsertDecisionRequestApiTests : IClassFixture<Ge
         Assert.Null(rejected.SelectedTakeId);
     }
 
+    [Fact]
+    public async Task Approve_only_reviewer_can_approve_own_proposal_but_cannot_apply_without_edit_permission()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var project = await CreateMovieAsync(client, auth.PersonalWorkspace.Id);
+        var decisionId = await SeedGroundedDecisionAsync(project.Project.Id, auth.User.Id);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var member = await db.MovieTeamMembers.Include(item => item.PermissionOverrides)
+                .SingleAsync(item => item.MovieProjectId == project.Project.Id && item.UserId == auth.User.Id);
+            member.Role = MovieTeamRoles.Writer;
+            member.IsProjectOwner = false;
+            member.PermissionOverrides.Clear();
+            member.PermissionOverrides.Add(new MovieTeamMemberPermission
+            {
+                Id = Guid.NewGuid(), MovieTeamMemberId = member.Id, Permission = MoviePermissions.Approve, Granted = true,
+            });
+            member.PermissionOverrides.Add(new MovieTeamMemberPermission
+            {
+                Id = Guid.NewGuid(), MovieTeamMemberId = member.Id, Permission = MoviePermissions.Edit, Granted = false,
+            });
+            member.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        using var capabilitiesResponse = await client.GetAsync($"/api/movie-studio/projects/{project.Project.Id}/capabilities");
+        Assert.Equal(HttpStatusCode.OK, capabilitiesResponse.StatusCode);
+        var capabilities = (await capabilitiesResponse.Content.ReadFromJsonAsync<MovieCapabilityResponse>())!;
+        Assert.Contains(MoviePermissions.Approve, capabilities.Permissions);
+        Assert.DoesNotContain(MoviePermissions.Edit, capabilities.Permissions);
+
+        using var approval = await SendWithCsrfAsync(client, HttpMethod.Post,
+            $"/api/movie-studio/insert-planner/decisions/{decisionId}/review",
+            new MovieMissingInsertReviewRequest { Decision = MovieMissingInsertDecisionStatuses.Approved });
+        Assert.Equal(HttpStatusCode.OK, approval.StatusCode);
+        var approved = (await approval.Content.ReadFromJsonAsync<MovieMissingInsertDecisionDto>())!;
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, approved.Status);
+        Assert.Equal(auth.User.Id, approved.ReviewedByUserId);
+
+        using var apply = await SendWithCsrfAsync(client, HttpMethod.Post,
+            $"/api/movie-studio/insert-planner/decisions/{decisionId}/apply", new { });
+        Assert.Equal(HttpStatusCode.NotFound, apply.StatusCode);
+        var error = await apply.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("MOVIE_INSERT_DECISION_NOT_FOUND", error.GetProperty("error").GetProperty("code").GetString());
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var persisted = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == decisionId);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, persisted.Status);
+        Assert.Null(persisted.AppliedByUserId);
+        Assert.Null(persisted.AppliedAt);
+        Assert.Null(persisted.AppliedTimelineRevisionId);
+    }
+
     private async Task AssertPendingAsync(Guid decisionId)
     {
         using var scope = factory.Services.CreateScope();

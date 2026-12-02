@@ -6,6 +6,7 @@ head=${PR_HEAD_SHA:?}
 migration=20261005160000_AddMovieMissingInsertDecisions
 retained_migration=20261127200658_RecordProviderFinalizationOutcome
 retained_chat_migration=20261130092500_RecordChatRegenerationTarget
+retained_upscale_migration=20261121191233_EnforceMovieTakeUpscaleActiveRequest
 path="apps/api/Persistence/Migrations/$migration.cs"
 [[ $base =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]]
 git cat-file -e "$base^{commit}"
@@ -15,7 +16,7 @@ if git cat-file -e "$base:$path" 2>/dev/null || ! git cat-file -e "$head:$path" 
   exit 0
 fi
 
-# Every connection below points at the local, digest-pinned service container in this job.
+# Every connection below points at a loopback-only disposable PostgreSQL 18 database.
 db="${MOVIE_UPGRADE_DATABASE:-taslim_movie_upgrade}"
 case "$db" in
   taslim_movie_upgrade | taslim_pg18_movie_upgrade) ;;
@@ -24,10 +25,15 @@ esac
 connection="Host=127.0.0.1;Port=5432;Database=$db;Username=taslim;Password=change-me"
 export ConnectionStrings__Postgres="$connection" Database__ApplyMigrations=false
 psql_in() {
-  docker exec -i "${POSTGRES_SERVICE_ID:?}" psql -X -qAt -v ON_ERROR_STOP=1 -U taslim "$@"
+  if [[ -n ${POSTGRES_SERVICE_ID:-} ]]; then
+    docker exec -i "$POSTGRES_SERVICE_ID" psql -X -qAt -v ON_ERROR_STOP=1 -U taslim "$@"
+  else
+    PGPASSWORD=change-me psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U taslim "$@"
+  fi
 }
 sql() { psql_in -d "$db" "$@"; }
 history() { sql -c 'SELECT "MigrationId" FROM "__EFMigrationsHistory" ORDER BY "MigrationId" COLLATE "C"'; }
+server_version_num() { sql -c 'SHOW server_version_num'; }
 fixture() {
   sql <<'SQL'
 SELECT row_to_json(w) FROM "Workspaces" w WHERE "Id"='00000000-0000-4000-8000-000000000001';
@@ -50,20 +56,28 @@ migrate() (
 )
 
 psql_in -d postgres -c "CREATE DATABASE $db"
-echo "Apply the PR base $base to the disposable database"
+server_version=$(server_version_num)
+[[ $server_version =~ ^18[0-9]{4}$ ]] || { echo "Expected PostgreSQL 18, got server_version_num=$server_version" >&2; exit 1; }
+echo "Apply the PR base $base to the disposable PostgreSQL 18 database"
 migrate "$work/base"
 before=$(history)
 grep -Fxq '20261124065935_AddAcademicResearchIntegration' <<<"$before"
 grep -Fxq "$retained_migration" <<<"$before"
 grep -Fxq '20261130081500_EnforceMovieFinalMasterActiveRequest' <<<"$before"
 grep -Fxq "$retained_chat_migration" <<<"$before"
-# Record the live predecessor index identity and definition on this disposable database.
+grep -Fxq "$retained_upscale_migration" <<<"$before"
+# Record live index identities and definitions from the refreshed main migration frontier.
 final_master_index() {
   sql -c 'SELECT indexrelid::text || $$|$$ || pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = to_regclass($$public."UX_MovieFinalMasters_ActiveTakeProfile"$$) AND indisvalid AND indisready AND indisunique'
 }
+upscale_index() {
+  sql -c 'SELECT indexrelid::text || $$|$$ || pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = to_regclass($$public."UX_MovieTakeUpscaleAudit_Active"$$) AND indisvalid AND indisready AND indisunique'
+}
 master_index_before=$(final_master_index)
 [[ -n $master_index_before ]]
-echo "Verified PR base retains $retained_migration, $retained_chat_migration, and the #306 active final-master index"
+upscale_index_before=$(upscale_index)
+[[ -n $upscale_index_before ]]
+echo "Verified the base retains $retained_migration, $retained_chat_migration, the #306 active final-master index, and the #312 unique upscale index"
 if grep -Fxq "$migration" <<<"$before"; then exit 1; fi
 [[ $(sql -c "SELECT to_regclass('public.\"MovieMissingInsertDecisions\"') IS NULL") == t ]]
 sql <<'SQL'
@@ -80,13 +94,13 @@ seed=$(fixture)
 echo "Upgrade the same database to $head"
 migrate "$work/candidate"
 expected=$(printf '%s\n' "$before" "$migration" | LC_ALL=C sort)
-[[ $(history) == "$expected" && $(fixture) == "$seed" && $(final_master_index) == "$master_index_before" ]]
+[[ $(history) == "$expected" && $(fixture) == "$seed" && $(final_master_index) == "$master_index_before" && $(upscale_index) == "$upscale_index_before" ]]
 table_oid=$(sql -c "SELECT 'public.\"MovieMissingInsertDecisions\"'::regclass::oid")
 [[ $table_oid =~ ^[0-9]+$ ]]
 [[ $(sql -c "SELECT count(*) FROM pg_constraint WHERE conrelid='$table_oid'::oid AND contype='f'") == 4 ]]
 
-echo "Repeat the upgrade and verify the migration history, table identity and original rows"
+echo "Repeat the upgrade and verify migration history, table identity, rows, and both active indexes"
 migrate "$work/candidate"
-[[ $(history) == "$expected" && $(fixture) == "$seed" && $(final_master_index) == "$master_index_before" ]]
+[[ $(history) == "$expected" && $(fixture) == "$seed" && $(final_master_index) == "$master_index_before" && $(upscale_index) == "$upscale_index_before" ]]
 [[ $(sql -c "SELECT 'public.\"MovieMissingInsertDecisions\"'::regclass::oid") == "$table_oid" ]]
-echo "PASS: base and academic rows survived, the Movie decision table was added once, and the repeat was a no-op."
+echo "PASS: base and academic rows survived, both active indexes remained identical, the Movie decision table was added once, and the repeat was a no-op."
