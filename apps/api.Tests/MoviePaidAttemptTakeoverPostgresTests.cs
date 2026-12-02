@@ -103,7 +103,7 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
 
                 var terminalHandoff = outcome is Outcome.CancelWhileQueued or Outcome.ExpiredCancellation;
                 var committedBeforeRemote = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                if (terminalHandoff)
+                if (outcome != Outcome.FinishPolling)
                 {
                     provider.OnCancelAsync = async (_, _) =>
                     {
@@ -180,8 +180,12 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
                 Assert.Equal(providerJobId, completed.ProviderExecutionId);
                 Assert.Equal(1, provider.SubmitCalls);
                 if (succeeded) Assert.Empty(provider.CancelledProviderJobIds);
-                else Assert.Equal(providerJobId, Assert.Single(provider.CancelledProviderJobIds));
-                if (terminalHandoff) Assert.True(await committedBeforeRemote.Task.WaitAsync(token));
+                else
+                {
+                    // The local commit is visible before the worker dispatches provider cleanup.
+                    Assert.True(await committedBeforeRemote.Task.WaitAsync(token));
+                    Assert.Equal(providerJobId, Assert.Single(provider.CancelledProviderJobIds));
+                }
                 var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.RequestId == $"generation:{jobId:N}", token);
                 Assert.Equal(0m, usage.ChargedAmount);
                 if (!succeeded) Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);

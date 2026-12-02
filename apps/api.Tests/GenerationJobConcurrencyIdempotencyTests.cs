@@ -741,7 +741,10 @@ public sealed class GenerationJobFinalizationSourceContractTests
             .Where(line => line.Contains("Status == GenerationJobStatus.Running", StringComparison.Ordinal)
                 && !line.Contains("ConcurrencyToken", StringComparison.Ordinal))
             .ToArray();
-        Assert.Equal(5, unfencedLines.Length);
+        // Publication acknowledgement recovery also inspects an already loaded job and usage row.
+        const string pendingPublication = "&& ((durableJob.Status == GenerationJobStatus.Running && durableUsage?.Status == UsageTransactionStatus.Pending)";
+        Assert.Single(unfencedLines, line => line == pendingPublication);
+        Assert.Equal(5, unfencedLines.Count(line => line != pendingPublication));
         Assert.DoesNotContain(unfencedLines, line => line.Contains("ExecuteUpdateAsync", StringComparison.Ordinal));
         Assert.Contains(unfencedLines, line => line.Contains("item.Id == jobId", StringComparison.Ordinal));
         Assert.Contains(unfencedLines, line => line.Contains("ClaimExpiresAt.HasValue", StringComparison.Ordinal));
