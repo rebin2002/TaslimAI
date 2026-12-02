@@ -13,6 +13,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -611,6 +612,22 @@ public sealed class GenerationJobClaimFencingTests
                 .Where(item => item.Id == jobId && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == activeToken)
                 .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.ClaimExpiresAt, expiredAt));
             Assert.Equal(1, expired);
+
+            // This regression uses only the built-in deterministic system.test handler;
+            // it never submits work to an external provider. Resolve its synthetic
+            // attempt before simulating lease recovery so the production guard remains
+            // conservative for every genuinely ambiguous Started provider attempt.
+            var syntheticAttempt = await db.GenerationProviderAttempts
+                .SingleAsync(item => item.GenerationJobId == jobId && item.Status == GenerationProviderAttemptStatus.Started);
+            Assert.Equal(GenerationJobTypes.SystemTest, syntheticAttempt.Capability);
+            Assert.Equal("selected", syntheticAttempt.Provider);
+            await scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>().CompleteAttemptAsync(
+                syntheticAttempt,
+                actualProviderCostUsd: 0m,
+                actualCostKnown: true,
+                GenerationProviderAttemptStatus.Failed,
+                failureCode: "SYNTHETIC_PROVIDER_FREE_ATTEMPT_RESOLVED",
+                CancellationToken.None);
         }
 
         GenerationJob? recovered = null;
