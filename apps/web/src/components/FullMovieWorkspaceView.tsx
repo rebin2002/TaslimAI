@@ -89,6 +89,12 @@ type PendingMovieRenderOperation = {
   input: Parameters<typeof api.queueMovieProductionRender>[1];
 };
 
+type ProductionActionHandler = <Result>(
+  key: string,
+  work: () => Promise<Result>,
+  afterRefresh?: (result: Result) => void,
+) => Promise<void>;
+
 const pendingMovieRenderStoragePrefix = "taslim:full-movie:pending-render:";
 const pendingMovieRenderRetryListeners = new globalThis.Map<string, Set<() => void>>();
 
@@ -157,8 +163,10 @@ function persistPendingMovieRenderOperation(shotId: string, pending: PendingMovi
   }
 }
 
-function clearPendingMovieRenderOperation(shotId: string) {
+function clearPendingMovieRenderOperation(shotId: string, expectedIdempotencyKey: string) {
   try {
+    const pending = readPendingMovieRenderOperation(shotId);
+    if (!pending || pending.idempotencyKey !== expectedIdempotencyKey) return;
     window.sessionStorage.removeItem(pendingMovieRenderStorageKey(shotId));
     notifyPendingMovieRenderRetry(shotId);
   } catch {
@@ -1309,12 +1317,13 @@ export function ProductionModule({ project, completionPercent, onRefresh }: { pr
 
   useEffect(() => { void loadCheckpoint(); }, [loadCheckpoint]);
 
-  async function action(key: string, work: () => Promise<unknown>) {
+  async function action<Result>(key: string, work: () => Promise<Result>, afterRefresh?: (result: Result) => void) {
     setBusyKey(key);
     setActionError("");
     try {
-      await work();
+      const result = await work();
       await onRefresh();
+      afterRefresh?.(result);
       await loadCheckpoint();
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : "The production action could not be completed.");
@@ -1368,7 +1377,7 @@ function ProductionCheckpointSummary({ checkpoint, recoveringJobId, onRecover }:
   </section>;
 }
 
-function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selectedTier, locale, t, onAction }: { sceneTitle: string; sceneSequence: number; shot: MovieShot; busyKey: string; selectedTier: MovieResolutionTier; locale: string; t: (key: string, variables?: Record<string, string>) => string; onAction: (key: string, work: () => Promise<unknown>) => Promise<void> }) {
+function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selectedTier, locale, t, onAction }: { sceneTitle: string; sceneSequence: number; shot: MovieShot; busyKey: string; selectedTier: MovieResolutionTier; locale: string; t: (key: string, variables?: Record<string, string>) => string; onAction: ProductionActionHandler }) {
   const versions = [...(shot.productionVersions ?? [])].sort((a, b) => b.versionNumber - a.versionNumber);
   const keyframe = versions.find((version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval");
   const approvedKeyframe = versions.find((version) => version.stage === "ApprovedKeyframe" && version.status === "Approved");
@@ -1383,37 +1392,32 @@ function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selecte
     () => false,
   );
   const isBusy = (action: string) => busyKey === `${shot.id}:${action}`;
-  async function queueConfirmedRender() {
-    const pending = readPendingMovieRenderOperation(shot.id);
-    if (pending) {
-      const result = await api.queueMovieProductionRender(shot.id, pending.input, pending.idempotencyKey);
-      clearPendingMovieRenderOperation(shot.id);
-      return result;
+  async function queueConfirmedRender(): Promise<PendingMovieRenderOperation | null> {
+    let operation = readPendingMovieRenderOperation(shot.id);
+    if (!operation) {
+      const intent = productionIntentForTier(selectedTier);
+      const preflight = await api.getMovieProductionPreflight(shot.id, {
+        sourceVersionId: motionPreview!.id,
+        targetResolution: intent.targetResolution,
+        qualityTier: intent.qualityTier,
+      });
+      const quote = readProductionRenderQuote(preflight);
+      const amount = formatMovieProductionRenderQuote(quote, locale);
+      const retry = Boolean(render);
+      const prompt = `${t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass")}\n${t("movieBody.production.maximumEstimatedPrice")}: ${amount}\n${t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier })}`;
+      if (!window.confirm(prompt)) return null;
+      const confirmedInput = bindMovieProductionRenderQuote({
+        sourceVersionId: motionPreview!.id,
+        targetResolution: intent.targetResolution,
+        qualityTier: intent.qualityTier,
+        label: retry ? "Master retry" : "Master pass",
+      }, quote);
+      const input = { ...confirmedInput, expectedMaximumAmountUsd: quote.estimatedProviderCostUsd };
+      operation = { idempotencyKey: createMovieRenderIdempotencyKey(), input };
+      persistPendingMovieRenderOperation(shot.id, operation);
     }
-
-    const intent = productionIntentForTier(selectedTier);
-    const preflight = await api.getMovieProductionPreflight(shot.id, {
-      sourceVersionId: motionPreview!.id,
-      targetResolution: intent.targetResolution,
-      qualityTier: intent.qualityTier,
-    });
-    const quote = readProductionRenderQuote(preflight);
-    const amount = formatMovieProductionRenderQuote(quote, locale);
-    const retry = Boolean(render);
-    const prompt = `${t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass")}\n${t("movieBody.production.maximumEstimatedPrice")}: ${amount}\n${t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier })}`;
-    if (!window.confirm(prompt)) return;
-    const confirmedInput = bindMovieProductionRenderQuote({
-      sourceVersionId: motionPreview!.id,
-      targetResolution: intent.targetResolution,
-      qualityTier: intent.qualityTier,
-      label: retry ? "Master retry" : "Master pass",
-    }, quote);
-    const input = { ...confirmedInput, expectedMaximumAmountUsd: quote.estimatedProviderCostUsd };
-    const operation = { idempotencyKey: createMovieRenderIdempotencyKey(), input };
-    persistPendingMovieRenderOperation(shot.id, operation);
-    const result = await api.queueMovieProductionRender(shot.id, operation.input, operation.idempotencyKey);
-    clearPendingMovieRenderOperation(shot.id);
-    return result;
+    await api.queueMovieProductionRender(shot.id, operation.input, operation.idempotencyKey);
+    return operation;
   }
 
   return <article className="movie-production-group">
@@ -1428,7 +1432,7 @@ function ProductionShotGroup({ sceneTitle, sceneSequence, shot, busyKey, selecte
       {keyframe && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-keyframe`, () => api.reviewMovieProductionVersion(keyframe.id, { approve: true, reason: "Source frame approved in Production." }))}>{isBusy("approve-keyframe") ? "Approving…" : "Approve source frame"}</button>}
       {approvedKeyframe && !motionPreview && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:motion-preview`, () => api.createMovieMotionPreview(shot.id, { sourceVersionId: approvedKeyframe.id, label: "Motion check" }))}>{isBusy("motion-preview") ? "Preparing…" : "Create motion check"}</button>}
       {motionPreview?.status === "PendingApproval" && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-motion`, () => api.reviewMovieProductionVersion(motionPreview.id, { approve: true, reason: "Motion check approved in Production." }))}>{isBusy("approve-motion") ? "Approving…" : "Approve motion check"}</button>}
-      {motionPreview?.status === "Approved" && (!render || renderFailed || renderCancelled) && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:render`, queueConfirmedRender)}>{isBusy("render") ? t("movieBody.production.checkingQuote") : render || hasPendingRetry ? "Retry master pass" : "Create master pass"}</button>}
+      {motionPreview?.status === "Approved" && (!render || renderFailed || renderCancelled) && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:render`, queueConfirmedRender, (operation) => { if (operation) clearPendingMovieRenderOperation(shot.id, operation.idempotencyKey); })}>{isBusy("render") ? t("movieBody.production.checkingQuote") : render || hasPendingRetry ? "Retry master pass" : "Create master pass"}</button>}
       {render?.execution?.status === "Succeeded" && !takes.some((take) => take.generationJobId === render.generationJobId) && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:take`, () => api.createMovieTakeFromProduction(render.id, { label: "Master take" }))}>{isBusy("take") ? "Saving…" : "Save as take"}</button>}
     </div>
     {versions.length ? <div className="movie-production-version-list"><span className="movie-production-subhead">Work history</span>{versions.map((version) => <ProductionVersionCard key={version.id} version={version} shot={shot} busyKey={busyKey} onAction={onAction} />)}</div> : <div className="movie-production-empty-line">No work passes yet. Start from an approved visual plan.</div>}

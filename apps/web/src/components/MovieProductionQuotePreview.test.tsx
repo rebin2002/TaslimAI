@@ -366,6 +366,48 @@ describe("Movie production quote confirmation", () => {
     dispose(retryMount.root, retryMount.container);
   });
 
+  it("reuses an accepted Full Movie render operation after the project refresh fails", async () => {
+    localeHarness.packId = "en";
+    vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());
+    const getPreflight = vi.spyOn(api, "getMovieProductionPreflight").mockResolvedValue(quotePreflight());
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({} as never);
+    const onRefresh = vi.fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("Project refresh failed after the render was accepted."))
+      .mockResolvedValueOnce(undefined);
+    const { root, container } = mount(createElement(ProductionModule, {
+      project: projectWithApprovedMotion(false),
+      completionPercent: 0,
+      onRefresh,
+    }));
+
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      buttonWithText(container, "Create master pass").click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(queueRender).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem("taslim:full-movie:pending-render:shot-1"))
+      .toContain(queueRender.mock.calls[0][2]);
+    expect(buttonWithText(container, "Retry master pass")).toBeDefined();
+    const acceptedOperation = queueRender.mock.calls[0];
+
+    await act(async () => {
+      buttonWithText(container, "Retry master pass").click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(queueRender).toHaveBeenCalledTimes(2);
+    expect(queueRender.mock.calls[1]).toEqual(acceptedOperation);
+    expect(getPreflight).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+    expect(window.sessionStorage.getItem("taslim:full-movie:pending-render:shot-1")).toBeNull();
+    dispose(root, container);
+  });
+
   it.each([
     { description: "non-USD", currency: "EUR" },
     { description: "missing", currency: undefined },
