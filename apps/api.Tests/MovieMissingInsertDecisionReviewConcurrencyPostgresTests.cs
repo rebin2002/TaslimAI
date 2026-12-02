@@ -208,14 +208,14 @@ public sealed class MovieMissingInsertDecisionReviewConcurrencyPostgresTests : I
 
         await using var reviewer = NewContext();
         var conflict = await Assert.ThrowsAsync<MovieMissingInsertDecisionException>(() => CreateService(reviewer)
-            .ReviewAsync(fixture.FirstReviewerId, decision.Id, new MovieMissingInsertReviewRequest { SelectId = alternateId }, CancellationToken.None));
+            .ReviewAsync(fixture.FirstReviewerId, decision.Id, new MovieMissingInsertReviewRequest { Decision = "Approved", SelectId = alternateId }, CancellationToken.None));
         Assert.Equal("MOVIE_INSERT_SELECT_NOT_GROUNDED", conflict.Code);
         await using var verify = NewContext();
         var persisted = await verify.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == decision.Id);
         Assert.Equal(MovieMissingInsertDecisionStatuses.PendingReview, persisted.Status);
         Assert.Null(persisted.SelectedSelectId);
         var approved = await CreateService(verify).ReviewAsync(fixture.FirstReviewerId, decision.Id,
-            new MovieMissingInsertReviewRequest { SelectId = anchorId }, CancellationToken.None);
+            new MovieMissingInsertReviewRequest { Decision = "Approved", SelectId = anchorId }, CancellationToken.None);
         Assert.Equal(anchorId, approved!.SelectedSelectId);
     }
 
