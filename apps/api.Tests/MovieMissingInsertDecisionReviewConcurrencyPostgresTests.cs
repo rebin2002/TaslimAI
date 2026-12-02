@@ -61,7 +61,7 @@ public sealed class MovieMissingInsertDecisionReviewConcurrencyPostgresTests : I
 
     private DbContextOptions<TaslimDbContext> BuildOptions(string connectionString) =>
         new DbContextOptionsBuilder<TaslimDbContext>()
-            .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+            .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString)
             .Options;
 
     private TaslimDbContext NewContext() => new(options);

@@ -237,7 +237,7 @@ public sealed class MovieTimelineSnapshotPostgresTests : IAsyncLifetime
     }
 
     private TaslimDbContext CreateDb(string connectionString) => new(new DbContextOptionsBuilder<TaslimDbContext>()
-        .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString).Options);
+        .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString).Options);
 
     private static MovieTimelineService CreateService(TaslimDbContext db) =>
         new(db, new MovieCollaborationAccess(db, new WorkspaceAccessService(db)));

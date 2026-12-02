@@ -1250,7 +1250,7 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     private TaslimDbContext CreateApplyDb(string connectionString, DbCommandInterceptor? interceptor = null)
     {
         var options = new DbContextOptionsBuilder<TaslimDbContext>()
-            .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString);
+            .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString);
         if (interceptor is not null) options.AddInterceptors(interceptor);
         return new TaslimDbContext(options.Options);
     }
