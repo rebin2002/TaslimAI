@@ -584,6 +584,12 @@ public sealed class MovieVideoGenerationJobHandler(
                     "The original video provider is unavailable for read-only recovery.");
             executionProvider = originalProvider;
         }
+        // Provider availability is an independent service condition, not a price
+        // intent failure. Preserve the stable provider-disabled error before
+        // requiring trusted quote fields for fresh submissions.
+        if (!executionProvider.IsAvailable
+            || !executionProvider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
+            throw new MovieProviderUnavailableException();
         // Shot-execution persists the canonical take before queueing the job.
         // Recover the narrow job-commit/link-save crash window only when that
         // take proves it was created for this exact queued input. Never submit
@@ -651,9 +657,6 @@ public sealed class MovieVideoGenerationJobHandler(
                 }
             }
         }
-        if (!executionProvider.IsAvailable || !executionProvider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
-            throw new MovieProviderUnavailableException();
-
         // Enforce the same fail-closed scene/shot capabilities at execution time.
         // Older queued jobs and other admission routes must not bypass the
         // provider's priced-output contract or submit unsupported paid work.
