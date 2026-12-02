@@ -22,6 +22,33 @@ namespace Taslim.Api.Tests;
 
 public sealed class ResearchMultiStageUsageAccountingTests
 {
+    [Theory]
+    [InlineData(ResearchSearchScenario.ActualUsd, "{", GenerationJobErrorCodes.ResearchOutputInvalid, true)]
+    [InlineData(ResearchSearchScenario.ActualUsd, "null", GenerationJobErrorCodes.ResearchGenerationFailed, true)]
+    [InlineData(ResearchSearchScenario.OpenAiEstimatedNoActual, "{", GenerationJobErrorCodes.ResearchOutputInvalid, false)]
+    [InlineData(ResearchSearchScenario.OpenAiEstimatedNoActual, "null", GenerationJobErrorCodes.ResearchGenerationFailed, false)]
+    public async Task Invalid_report_from_chat_keeps_its_receipt_and_requires_a_complete_search_receipt_for_the_total(
+        ResearchSearchScenario searchScenario, string content, string expectedCode, bool complete)
+    {
+        var result = await RunResearchAsync(searchScenario, failDocx: false, reportResponse: content);
+
+        Assert.Equal("Failed", result.Job.Status);
+        Assert.Equal(expectedCode, result.Job.ErrorCode);
+        Assert.Empty(result.Job.Outputs);
+        Assert.Equal(UsageTransactionStatus.Failed, result.Usage.Status);
+        Assert.False(result.Usage.IsBillable);
+        Assert.Equal(0m, result.Usage.ChargedAmount);
+        Assert.Equal(complete, result.Usage.ProviderCostKnown);
+        Assert.Equal(complete ? 0.10m : 0m, result.Usage.ProviderCostUsd);
+        Assert.Equal(complete ? UsageCostBasis.Actual : UsageCostBasis.Unknown, result.Usage.CostBasis);
+        Assert.Equal(complete, result.Attempt.ActualProviderCostKnown);
+        Assert.Equal(complete ? 0.10m : (decimal?)null, result.Attempt.ActualProviderCostUsd);
+        var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);
+        Assert.Equal("actual", evidence.Report.GetProperty("status").GetString());
+        Assert.Equal(0.06m, evidence.Report.GetProperty("reportedAmount").GetDecimal());
+        Assert.Equal(complete ? "complete" : "incomplete", evidence.Total.GetProperty("status").GetString());
+    }
+
     [Fact]
     public async Task Successful_web_research_records_both_independently_proven_usd_stage_charges_once()
     {
@@ -142,13 +169,62 @@ public sealed class ResearchMultiStageUsageAccountingTests
             Assert.Equal("conflicting_actual_amounts", evidence.Search.GetProperty("issue").GetString());
     }
 
+    [Theory]
+    [InlineData(ResearchSearchScenario.SearchTimedOut, GenerationJobErrorCodes.ResearchSearchFailed)]
+    [InlineData(ResearchSearchScenario.SearchUnauthorized, GenerationJobErrorCodes.ResearchSearchUnavailable)]
+    [InlineData(ResearchSearchScenario.SearchRateLimited, GenerationJobErrorCodes.ResearchSearchUnavailable)]
+    [InlineData(ResearchSearchScenario.SearchMalformed, GenerationJobErrorCodes.ResearchSearchFailed)]
+    public async Task First_search_failure_without_a_receipt_keeps_cost_unknown_and_blocks_a_paid_retry(
+        ResearchSearchScenario scenario, string expectedError)
+    {
+        using var factory = new ResearchMultiStageUsageApiFactory(scenario, false, false);
+        using var client = factory.CreateClient();
+        var terminal = await RunResearchAndWaitAsync(client);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(expectedError, terminal.ErrorCode);
+        Assert.Equal(1, factory.SearchHttpRequests);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == terminal.Id);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == terminal.Id);
+        Assert.False(reservation.ProviderCostKnown);
+        Assert.Equal(UsageCostBasis.Unknown, reservation.CostBasis);
+        Assert.False(reservation.IsBillable);
+        Assert.Equal(0m, reservation.ChargedAmount);
+        var evidence = ReadCostEvidence(reservation.SafeMetadataJson);
+        Assert.Equal("incomplete", evidence.Total.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, evidence.Search.GetProperty("reportedAmount").ValueKind);
+        Assert.Equal("report_not_attempted", evidence.Report.GetProperty("issue").GetString());
+
+        client.DefaultRequestHeaders.Add("Idempotency-Key", $"retry-{terminal.Id:N}");
+        using var retry = await SendWithCsrfAsync(client, HttpMethod.Post, $"/api/generation/jobs/{terminal.Id}/retry", new {});
+        Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, (await retry.Content.ReadFromJsonAsync<ErrorEnvelope>())?.Error.Code);
+        Assert.False(await db.GenerationJobs.AnyAsync(job => job.RetryOfJobId == terminal.Id));
+        Assert.Equal(1, factory.SearchHttpRequests);
+    }
+
     private static async Task<(GenerationJobDto Job, UsageTransaction Usage, GenerationProviderAttempt Attempt, int SearchHttpRequests)> RunResearchAsync(
         ResearchSearchScenario searchScenario,
         bool failDocx,
-        bool failOutputPublication = false)
+        bool failOutputPublication = false,
+        string? reportResponse = null)
     {
-        using var factory = new ResearchMultiStageUsageApiFactory(searchScenario, failDocx, failOutputPublication);
+        using var factory = new ResearchMultiStageUsageApiFactory(searchScenario, failDocx, failOutputPublication, reportResponse);
         using var client = factory.CreateClient();
+        var terminal = await RunResearchAndWaitAsync(client);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == terminal.Id);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == terminal.Id);
+        return (terminal, usage, attempt, factory.SearchHttpRequests);
+    }
+
+    private static async Task<GenerationJobDto> RunResearchAndWaitAsync(HttpClient client)
+    {
         var auth = await RegisterAsync(client);
         var created = await SendWithCsrfAsync<CreateResearchGenerationResponse>(client, HttpMethod.Post, "/api/research-generation/jobs", new
         {
@@ -160,13 +236,7 @@ public sealed class ResearchMultiStageUsageAccountingTests
             useWebSources = true,
             attachmentIds = Array.Empty<Guid>(),
         });
-        var terminal = await WaitForTerminalAsync(client, created.Job.Id);
-
-        using var scope = factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
-        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
-        return (terminal, usage, attempt, factory.SearchHttpRequests);
+        return await WaitForTerminalAsync(client, created.Job.Id);
     }
 
     private static (JsonElement Search, JsonElement Report, JsonElement Total) ReadCostEvidence(string? safeMetadataJson)
@@ -225,6 +295,10 @@ public sealed class ResearchMultiStageUsageAccountingTests
     {
         ActualUsd,
         OpenAiEstimatedNoActual,
+        SearchTimedOut,
+        SearchUnauthorized,
+        SearchRateLimited,
+        SearchMalformed,
         MissingUsd,
         EstimatedUsd,
         NonUsdActual,
@@ -237,7 +311,8 @@ public sealed class ResearchMultiStageUsageAccountingTests
 internal sealed class ResearchMultiStageUsageApiFactory(
     ResearchMultiStageUsageAccountingTests.ResearchSearchScenario searchScenario,
     bool failDocx,
-    bool failOutputPublication) : GenerationJobsApiFactory
+    bool failOutputPublication,
+    string? reportResponse = null) : GenerationJobsApiFactory
 {
     private HttpClient? searchClient;
     private OpenAiSearchResponseHandler? searchHandler;
@@ -254,9 +329,13 @@ internal sealed class ResearchMultiStageUsageApiFactory(
             services.RemoveAll<IResearchSearchProvider>();
             services.AddSingleton<IResearchSearchProvider>(provider =>
             {
-                if (searchScenario == ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.OpenAiEstimatedNoActual)
+                if (searchScenario is ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.OpenAiEstimatedNoActual
+                    or ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchTimedOut
+                    or ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchUnauthorized
+                    or ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchRateLimited
+                    or ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchMalformed)
                 {
-                    searchHandler = new OpenAiSearchResponseHandler();
+                    searchHandler = new OpenAiSearchResponseHandler(searchScenario);
                     searchClient = new HttpClient(searchHandler);
                     return new OpenAiResearchSearchProvider(
                         searchClient,
@@ -272,7 +351,11 @@ internal sealed class ResearchMultiStageUsageApiFactory(
             });
 
             services.RemoveAll<IResearchReportProvider>();
-            services.AddSingleton<IResearchReportProvider, StageOnlyResearchReportProvider>();
+            if (reportResponse is null)
+                services.AddSingleton<IResearchReportProvider, StageOnlyResearchReportProvider>();
+            else
+                services.AddSingleton<IResearchReportProvider>(provider => new AiResearchReportProvider(
+                    new ReceivedResearchChatResponse(reportResponse), provider.GetRequiredService<IResearchPromptBuilder>()));
             services.RemoveAll<IDocumentRenderer>();
             if (failDocx) services.AddSingleton<IDocumentRenderer, FailDocxRenderer>();
             else services.AddSingleton<IDocumentRenderer, DocumentRenderer>();
@@ -378,7 +461,7 @@ internal sealed class StageOnlyResearchReportProvider : IResearchReportProvider
     }
 }
 
-internal sealed class OpenAiSearchResponseHandler : HttpMessageHandler
+internal sealed class OpenAiSearchResponseHandler(ResearchMultiStageUsageAccountingTests.ResearchSearchScenario scenario) : HttpMessageHandler
 {
     private int requestCount;
     public int RequestCount => Volatile.Read(ref requestCount);
@@ -388,6 +471,17 @@ internal sealed class OpenAiSearchResponseHandler : HttpMessageHandler
         Interlocked.Increment(ref requestCount);
         Assert.Equal("https://unit.test/v1/responses", request.RequestUri?.ToString());
         Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+        switch (scenario)
+        {
+            case ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchTimedOut:
+                throw new TaskCanceledException("Synthetic timeout after dispatch.");
+            case ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchUnauthorized:
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            case ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchRateLimited:
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+            case ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchMalformed:
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("malformed") });
+        }
         const string response = """
         {"model":"gpt-5.5","usage":{"input_tokens":10,"output_tokens":5},"output":[{"type":"web_search_call","action":{"sources":[{"url":"https://example.gov/solar","title":"Official energy evidence"},{"url":"https://example.org/market","title":"Independent market evidence"}]}}]}
         """;
@@ -410,4 +504,17 @@ internal sealed class FailingResearchOutputPublisher : IGeneratedAssetPublisher
         Task.FromException<PreparedGenerationOutput>(new InvalidOperationException("provider-free synthetic output publication failure"));
 
     public Task DiscardAsync(PreparedGenerationOutput publication, CancellationToken cancellationToken = default) => Task.CompletedTask;
+}
+
+internal sealed class ReceivedResearchChatResponse(string content) : IChatCompletionService
+{
+    public IAsyncEnumerable<AiStreamEvent> StreamAsync(AiChatRequest request, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    public Task<AiGenerationResult> CompleteAsync(AiChatRequest request, CancellationToken cancellationToken = default)
+    {
+        var usage = new AiUsageMetadata("synthetic-report", "synthetic-model", null, null, null, null, 0.06m,
+            18, "stop", false, Currency: "USD", CostBasis: UsageCostBasis.Actual) { ProviderReport = (0.06m, "USD") };
+        return Task.FromResult(new AiGenerationResult(content, usage));
+    }
 }

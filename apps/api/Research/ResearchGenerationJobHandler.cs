@@ -30,6 +30,9 @@ public sealed class ResearchGenerationJobHandler(
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
+        AiUsageMetadata MergeUsage(AiUsageMetadata search, AiUsageMetadata? report, int sourceCount, bool webSearch, bool reportAttempted = true)
+            => MergeResearchUsage(job, search, report, sourceCount, webSearch, reportAttempted);
+
         ResearchGenerationInput input;
         try
         {
@@ -71,21 +74,20 @@ public sealed class ResearchGenerationJobHandler(
                 evidenceCandidates.AddRange(searched.Evidence);
                 usage = searched.Usage;
             }
-            catch (ResearchSearchUnavailableException exception)
+            catch (Exception exception) when (exception is ResearchSearchUnavailableException or ResearchSearchFailedException or ResearchSearchTimeoutException)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", usage, exception);
-            }
-            catch (ResearchSearchFailedException exception) when (exception.Details?.FailureCategory is "configuration" or "rate_limited" or "transient")
-            {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", usage, exception);
-            }
-            catch (ResearchSearchTimeoutException exception)
-            {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research took too long to complete.", usage, exception);
-            }
-            catch (ResearchSearchFailedException exception)
-            {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research could not be completed.", usage, exception);
+                var (code, message) = exception switch
+                {
+                    ResearchSearchUnavailableException or ResearchSearchFailedException { Details.FailureCategory: "configuration" or "rate_limited" or "transient" }
+                        => (GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable."),
+                    ResearchSearchTimeoutException => (GenerationJobErrorCodes.ResearchSearchFailed, "Web research took too long to complete."),
+                    _ => (GenerationJobErrorCodes.ResearchSearchFailed, "Web research could not be completed."),
+                };
+                // Search returned no receipt. The local-source zero above cannot establish the cost of that request.
+                var unconfirmed = new AiUsageMetadata("system", "research", null, null, null, null, null, 0, "search_failed", false,
+                    CostBasis: UsageCostBasis.Unknown, SafeMetadataJson: """{"researchStage":"search","providerCostScope":"stage"}""");
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, code, message,
+                    MergeUsage(unconfirmed, null, 0, webSearch: true, reportAttempted: false), exception);
             }
         }
         progress.Report(42);
@@ -145,14 +147,15 @@ public sealed class ResearchGenerationJobHandler(
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                var code = exception switch
+                (string code, AiUsageMetadata? reportUsage) = exception switch
                 {
-                    AiProviderUnavailableException or AiProviderTimeoutException or ResearchSearchUnavailableException => GenerationJobErrorCodes.ResearchProviderUnavailable,
-                    AiProviderException => GenerationJobErrorCodes.ResearchProviderUnavailable,
-                    ResearchOutputInvalidException => GenerationJobErrorCodes.ResearchOutputInvalid,
-                    _ => GenerationJobErrorCodes.ResearchGenerationFailed,
+                    AiProviderUnavailableException or AiProviderTimeoutException or ResearchSearchUnavailableException or AiProviderException
+                        => (GenerationJobErrorCodes.ResearchProviderUnavailable, null),
+                    ResearchOutputInvalidException invalid => (GenerationJobErrorCodes.ResearchOutputInvalid, invalid.ReportUsage),
+                    ResearchOutputValidationException invalid => (GenerationJobErrorCodes.ResearchGenerationFailed, invalid.ReportUsage),
+                    _ => (GenerationJobErrorCodes.ResearchGenerationFailed, null),
                 };
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Report, code, "The research report could not be generated.", MergeUsage(usage, null, sourceCandidates.Count, input.UseWebSources), exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Report, code, "The research report could not be generated.", MergeUsage(usage, reportUsage, sourceCandidates.Count, input.UseWebSources), exception);
             }
             try
             {
@@ -310,12 +313,13 @@ public sealed class ResearchGenerationJobHandler(
         public decimal? ActualUsd { get; init; }
     }
 
-    private static AiUsageMetadata MergeUsage(
+    private static AiUsageMetadata MergeResearchUsage(
+        GenerationJob job,
         AiUsageMetadata search,
         AiUsageMetadata? report,
         int sourceCount,
         bool webSearch,
-        bool reportAttempted = true)
+        bool reportAttempted)
     {
         var searchProof = webSearch ? InspectStageCost(search, "search") : MissingStageCost("not_applicable_local_sources");
         var reportProof = report is null
@@ -348,7 +352,7 @@ public sealed class ResearchGenerationJobHandler(
         }
 
         var basis = report ?? search;
-        var totalLatency = SaturatingLatency(search.LatencyMs, webSearch ? report?.LatencyMs ?? 0 : 0);
+        var totalLatency = SaturatingLatency(webSearch ? search.LatencyMs : 0, report?.LatencyMs ?? 0);
         var metadata = JsonSerializer.Serialize(new
         {
             researchStages = webSearch ? new[] { "search", "report" } : new[] { "report" },
@@ -396,6 +400,9 @@ public sealed class ResearchGenerationJobHandler(
                 Currency = UsageCurrencies.Usd,
                 CostBasis = UsageCostBasis.Actual,
                 ProviderReport = (totalUsd, UsageCurrencies.Usd),
+                VerifiedWebResearchCost = webSearch && report is not null && totalUsd is decimal amount
+                    ? new VerifiedWebResearchCost(job.Id, job.ConcurrencyToken, amount)
+                    : null,
                 LatencyMs = totalLatency,
                 SafeMetadataJson = metadata,
             };
@@ -417,6 +424,7 @@ public sealed class ResearchGenerationJobHandler(
             Currency = null,
             CostBasis = UsageCostBasis.Unknown,
             ProviderReport = null,
+            VerifiedWebResearchCost = null,
             LatencyMs = totalLatency,
             SafeMetadataJson = metadata,
         };

@@ -20,8 +20,8 @@ internal static class ResearchSocialProviderReceipt
         if (!research && job.JobType != GenerationJobTypes.SocialGenerate) return false;
         if (research && (!ResearchGenerationContractMapper.TryDeserializeInput(job.InputJson, out var input)
                 || input is null || input.WorkspaceId != job.WorkspaceId || input.ProjectId != job.ProjectId
-                || input.UseWebSources))
-            return false; // The report receipt excludes the separately metered web search.
+                || (input.UseWebSources && !IsOriginalWebResearchTotal(usage, job, amount))))
+            return false;
 
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         // Serialize with lease recovery and reservation on this job. The terminal job has a new
@@ -113,6 +113,11 @@ internal static class ResearchSocialProviderReceipt
         if (trackedUsage is not null) await db.Entry(trackedUsage).ReloadAsync(cancellationToken);
         return true;
     }
+
+    private static bool IsOriginalWebResearchTotal(AiUsageMetadata? usage, GenerationJob job, decimal amount) =>
+        usage is { VerifiedWebResearchCost: { } verified, CostBasis: UsageCostBasis.Actual, Currency: UsageCurrencies.Usd }
+        && verified.JobId == job.Id && verified.ClaimToken == job.ConcurrencyToken
+        && verified.AmountUsd == amount && usage.ActualCost == amount;
 
     private static decimal? ReportedUsd(AiUsageMetadata? usage)
     {

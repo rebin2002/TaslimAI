@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -92,13 +93,122 @@ public sealed class ResearchSocialLateReceiptWorkerTests
         }
     }
 
-    private static GenerationJobWorker CreateWorker(LateReceiptFactory factory) => new(
+    [Theory]
+    [InlineData(WebReceiptCase.Complete, true)]
+    [InlineData(WebReceiptCase.MissingSearch, false)]
+    [InlineData(WebReceiptCase.ReportSubtotalWithCompleteJson, false)]
+    [InlineData(WebReceiptCase.ChangedAmount, false)]
+    [InlineData(WebReceiptCase.DifferentClaim, false)]
+    public async Task Late_web_research_records_only_the_original_workers_verified_two_stage_total(WebReceiptCase kind, bool shouldRecord)
+    {
+        using var factory = new HeldWebResearchFactory(kind);
+        var jobId = await QueueReservedJobAsync(factory, GenerationJobTypes.ResearchGenerate, webSources: true);
+        using var original = CreateWorker(factory);
+        using var recovery = CreateWorker(factory);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        try
+        {
+            await original.StartAsync(timeout.Token);
+            var (claim, receipt) = await factory.Ready.Task.WaitAsync(timeout.Token);
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var owner = await db.GenerationWorkerHeartbeats.AsNoTracking().SingleAsync(row => row.ActiveJobId == jobId);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+            Assert.Equal(claim.ConcurrencyToken, attempt.JobConcurrencyToken);
+            var past = DateTime.UtcNow.AddMinutes(-1);
+            Assert.Equal(1, await db.GenerationJobs.Where(row => row.Id == jobId && row.ConcurrencyToken == claim.ConcurrencyToken)
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.ClaimExpiresAt, past)));
+            await recovery.StartAsync(timeout.Token);
+            await WaitAsync(factory, context => context.GenerationJobs.AnyAsync(row => row.Id == jobId
+                && row.Status == GenerationJobStatus.Failed && row.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed
+                && row.ConcurrencyToken != claim.ConcurrencyToken), timeout.Token);
+            Assert.False((await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId)).ProviderCostKnown);
+
+            factory.Release.TrySetResult();
+            // Wait for this specific worker to finish its settlement, including for a rejected receipt.
+            await WaitAsync(factory, context => context.GenerationWorkerHeartbeats.AnyAsync(row =>
+                row.Id == owner.Id && row.ActiveJobId == null && row.ConsecutiveIterationFailures == 0), timeout.Token);
+            var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+            var stored = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+            Assert.Equal(attempt.Id, stored.Id);
+            Assert.Equal(shouldRecord, stored.ActualProviderCostKnown);
+            Assert.Equal(shouldRecord ? 0.10m : (decimal?)null, stored.ActualProviderCostUsd);
+            Assert.Equal(shouldRecord, ledger.ProviderCostKnown);
+            Assert.Equal(shouldRecord ? 0.10m : 0m, ledger.ProviderCostUsd);
+            Assert.Equal(UsageTransactionStatus.Failed, ledger.Status);
+            Assert.False(ledger.IsBillable);
+            Assert.Equal(0m, ledger.ChargedAmount);
+            Assert.Equal(0m, ledger.ReversedAmount);
+            Assert.Equal(0, await db.GenerationJobOutputs.CountAsync(row => row.GenerationJobId == jobId));
+            Assert.Equal(shouldRecord, await ResearchSocialProviderReceipt.RecordAsync(db, claim, attempt, receipt, timeout.Token));
+            var replay = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
+            Assert.Equal(ledger.ActualRecordedAt, replay.ActualRecordedAt);
+            Assert.Equal(ledger.ProviderCostUsd, replay.ProviderCostUsd);
+        }
+        finally
+        {
+            factory.Release.TrySetResult();
+            await original.StopAsync(CancellationToken.None);
+            await recovery.StopAsync(CancellationToken.None);
+        }
+    }
+
+    public enum WebReceiptCase { Complete, MissingSearch, ReportSubtotalWithCompleteJson, ChangedAmount, DifferentClaim }
+
+    private sealed class HeldWebResearchFactory(WebReceiptCase kind) : GenerationJobsApiFactory
+    {
+        internal TaskCompletionSource<(GenerationJob, AiUsageMetadata)> Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override bool WorkerEnabled => false;
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("ResearchGeneration:Enabled", "true");
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IResearchSearchProvider>();
+                services.AddSingleton<IResearchSearchProvider>(new StageOnlyResearchSearchProvider(kind == WebReceiptCase.MissingSearch
+                    ? ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.MissingUsd
+                    : ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.ActualUsd));
+                services.RemoveAll<IResearchReportProvider>();
+                services.AddSingleton<IResearchReportProvider, StageOnlyResearchReportProvider>();
+                services.RemoveAll<IGenerationJobHandler>();
+                services.AddScoped<ResearchGenerationJobHandler>();
+                services.AddScoped<IGenerationJobHandler>(provider => new HoldCompletedResearchHandler(
+                    provider.GetRequiredService<ResearchGenerationJobHandler>(), this, kind));
+            });
+        }
+    }
+
+    private sealed class HoldCompletedResearchHandler(ResearchGenerationJobHandler handler, HeldWebResearchFactory gate, WebReceiptCase kind)
+        : IGenerationJobHandler
+    {
+        public bool CanHandle(string jobType) => handler.CanHandle(jobType);
+
+        public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
+        {
+            var result = await handler.ExecuteAsync(job, progress, cancellationToken);
+            var receipt = Assert.IsType<AiUsageMetadata>(result.Usage);
+            if (kind == WebReceiptCase.ReportSubtotalWithCompleteJson)
+                receipt = JsonSerializer.Deserialize<AiUsageMetadata>(JsonSerializer.Serialize(receipt))! with { ActualCost = 0.06m };
+            if (kind == WebReceiptCase.ChangedAmount)
+                receipt = receipt with { ActualCost = 0.06m, ProviderReport = (0.06m, "USD") };
+            if (kind == WebReceiptCase.DifferentClaim)
+                receipt = receipt with { VerifiedWebResearchCost = receipt.VerifiedWebResearchCost! with { ClaimToken = Guid.NewGuid() } };
+            gate.Ready.SetResult((job, receipt));
+            await gate.Release.Task.WaitAsync(TimeSpan.FromSeconds(45));
+            return result with { Usage = receipt };
+        }
+    }
+
+    private static GenerationJobWorker CreateWorker(GenerationJobsApiFactory factory) => new(
         factory.Services.GetRequiredService<IServiceScopeFactory>(),
         Options.Create(new GenerationJobOptions { WorkerEnabled = true, WorkerConcurrency = 1, PollIntervalMilliseconds = 60_000,
             ClaimRecoveryIntervalMilliseconds = 60_000, CancellationPollMilliseconds = 20, ClaimLeaseMinutes = 2, MaxAutomaticRetries = 3 }),
         NullLogger<GenerationJobWorker>.Instance);
 
-    private static async Task WaitAsync(LateReceiptFactory factory, Func<TaslimDbContext, Task<bool>> observed, CancellationToken cancellation)
+    private static async Task WaitAsync(GenerationJobsApiFactory factory, Func<TaslimDbContext, Task<bool>> observed, CancellationToken cancellation)
     {
         while (true)
         {
@@ -109,7 +219,7 @@ public sealed class ResearchSocialLateReceiptWorkerTests
         }
     }
 
-    private static async Task<Guid> QueueReservedJobAsync(LateReceiptFactory factory, string capability)
+    private static async Task<Guid> QueueReservedJobAsync(GenerationJobsApiFactory factory, string capability, bool webSources = false)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -119,7 +229,7 @@ public sealed class ResearchSocialLateReceiptWorkerTests
         db.Workspaces.Add(new Workspace { Id = workspace, Name = "Synthetic", Slug = workspace.ToString("N"), Type = WorkspaceType.Personal });
         var input = capability == GenerationJobTypes.ResearchGenerate
             ? ResearchGenerationContractMapper.SerializeInput(ResearchGenerationContractMapper.ToInput(new ResearchGenerationRequest
-                { WorkspaceId = workspace, Question = "Synthetic question", UseWebSources = false }))
+                { WorkspaceId = workspace, Question = "Synthetic question", UseWebSources = webSources }))
             : SocialGenerationContractMapper.SerializeInput(SocialGenerationContractMapper.ToInput(new SocialGenerationRequest
                 { WorkspaceId = workspace, Prompt = "Synthetic prompt" }));
         var job = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = workspace, CreatedByUserId = user, JobType = capability,

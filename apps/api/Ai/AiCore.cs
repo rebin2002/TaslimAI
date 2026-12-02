@@ -32,6 +32,8 @@ public sealed record AiProviderSelection(
     string Tier,
     bool IsTestProvider);
 
+internal sealed record VerifiedWebResearchCost(Guid JobId, Guid ClaimToken, decimal AmountUsd);
+
 public sealed record AiUsageMetadata(
     string ProviderKey,
     string ModelKey,
@@ -54,6 +56,10 @@ public sealed record AiUsageMetadata(
     // Catalog prices are USD. Keep the vendor's original amount and unit together
     // when enrichment assigns the catalog currency to the priced usage.
     internal (decimal? Amount, string? Currency)? ProviderReport { get; init; }
+
+    // The Research handler sets this only after verifying both provider-stage receipts.
+    // It is carried in process with the original worker result, never through JSON.
+    internal VerifiedWebResearchCost? VerifiedWebResearchCost { get; init; }
 }
 
 public sealed record AiGenerationResult(string Content, AiUsageMetadata Usage);
