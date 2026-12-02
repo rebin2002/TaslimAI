@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Claims;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
@@ -8,6 +9,7 @@ namespace Taslim.Api.Infrastructure;
 public static class RateLimiting
 {
     public const string Authentication = "authentication";
+    public const string Registration = "registration";
     public const string Health = "health";
     public const string HealthLiveness = "health-live";
     public const string Chat = "chat-generation";
@@ -39,6 +41,7 @@ public static class RateLimiting
             var permitLimit = policyName switch
             {
                 Authentication => 4,
+                Registration => 2,
                 Health => 4,
                 HealthLiveness => 4,
                 Chat => 2,
@@ -52,7 +55,9 @@ public static class RateLimiting
 
             return permitLimit > 0
                 ? RateLimitPartition.GetConcurrencyLimiter(
-                    Partition($"concurrency:{policyName}", httpContext),
+                    policyName == Registration
+                        ? $"concurrency:{RegistrationPartition(httpContext)}"
+                        : Partition($"concurrency:{policyName}", httpContext),
                     _ => new ConcurrencyLimiterOptions
                     {
                         PermitLimit = permitLimit,
@@ -71,6 +76,31 @@ public static class RateLimiting
                 QueueLimit = 0,
                 AutoReplenishment = true,
             }));
+
+        options.AddPolicy(Registration, httpContext =>
+        {
+            // Sign-up provisions a user, workspace, owner membership, and billing
+            // ledger. Keep it separate from the login-tuned authentication bucket.
+            // The immediate transport peer—not a forwarded header, connection id,
+            // or newly authenticated user—owns both registration limiter arms.
+            var peerAddress = httpContext.Connection.RemoteIpAddress;
+            var normalizedPeer = peerAddress is not null && peerAddress.IsIPv4MappedToIPv6
+                ? peerAddress.MapToIPv4()
+                : peerAddress;
+            var sameHost = normalizedPeer is not null && IPAddress.IsLoopback(normalizedPeer);
+
+            return RateLimitPartition.GetFixedWindowLimiter(
+                RegistrationPartition(httpContext),
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    // A missing peer shares the strict remote budget; only an
+                    // observed loopback transport receives the finite local allowance.
+                    PermitLimit = sameHost ? 600 : 10,
+                    Window = TimeSpan.FromMinutes(15),
+                    QueueLimit = 0,
+                    AutoReplenishment = true,
+                });
+        });
 
         // Keep cheap process checks independent from readiness work on database and storage.
         // Anonymous requests behind the same ingress peer can share a partition. Four
@@ -224,6 +254,18 @@ public static class RateLimiting
     private static string Digest(string material) =>
         Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
             AnonymousKeySalt, System.Text.Encoding.UTF8.GetBytes(material)))[..32].ToLowerInvariant();
+
+    // Registration is the deliberate exception to authenticated-user partitioning:
+    // a successful signup issues an auth cookie, but that must not mint a fresh signup
+    // budget. Key only from the immediate transport peer, using #898's process-keyed
+    // digest; missing-peer requests share one strict (10/15m) fallback bucket.
+    private static string RegistrationPartition(HttpContext context)
+    {
+        var peerAddress = context.Connection.RemoteIpAddress;
+        return peerAddress is null
+            ? "registration:peerless"
+            : $"registration:peer:{Digest(NormalizeAddress(peerAddress))}";
+    }
 
     private const string AnonymousPartitionPrefix = "anon";
     private static readonly byte[] AnonymousKeySalt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
