@@ -357,11 +357,13 @@ public sealed class UsageLedgerService(
         decimal? estimatedProviderCostUsd,
         CancellationToken cancellationToken)
     {
-        if (!costControl.GuardrailsEnabled || !generationJobId.HasValue || !estimatedProviderCostUsd.HasValue)
+        if (!costControl.GuardrailsEnabled || !generationJobId.HasValue)
             return false;
 
         // Only generation types whose existing API admission contract uses UsageControls participate.
-        // Movie-specific and unpriced worker paths retain their independent GenerationBudget policy.
+        // Movie-specific paths retain their independent GenerationBudget policy. A missing estimate
+        // for an applicable provider job must still reach CheckPreflightAsync so strict
+        // RejectUnknownEstimates policy can refuse admission; disabled policy remains a no-op there.
         var jobType = await db.GenerationJobs.AsNoTracking()
             .Where(job => job.Id == generationJobId.Value)
             .Select(job => job.JobType)

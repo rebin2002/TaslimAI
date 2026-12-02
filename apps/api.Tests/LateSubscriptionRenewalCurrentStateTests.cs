@@ -293,6 +293,90 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
         Assert.Equal(3, await verify.CreditLedgerEntries.CountAsync(row => row.WorkspaceId == subscription.Workspace.Id));
     }
 
+    [DisposablePostgresFact]
+    public async Task Authentic_same_event_redelivery_retries_a_serializable_renewal_race_and_applies_once()
+    {
+        var subscription = await SeedSubscriptionAsync("webhook-race-redelivery");
+        await ActivateAsync(subscription);
+        var p2AttemptId = await CreateRenewalAttemptAsync(subscription, "evt-p2-race-redelivery");
+        var p3AttemptId = await CreateRenewalAttemptAsync(subscription, "evt-p3-race-redelivery");
+
+        var gate = new FirstSaveChangesGate();
+        var p3ConnectionProbe = new SubscriptionWriteProcessIdProbe();
+        var p2Options = OptionsWithInterceptor(gate);
+        var p3Options = OptionsWithInterceptor(p3ConnectionProbe);
+        var losingP2Task = Task.Run(() => DeliverRenewalWebhookAsync(
+            subscription, PeriodTwoStart, PeriodTwoEnd, "evt-p2-race-redelivery", p2AttemptId, p2Options));
+
+        // P2 has persisted its authentic event receipt and read P1, then pauses just before saving
+        // the subscription inside its serializable transaction.
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.NotNull(gate.BackendProcessId);
+
+        // An independent PostgreSQL connection commits P3 while P2 still holds its earlier snapshot.
+        var p3 = await DeliverRenewalWebhookAsync(
+            subscription, PeriodThreeStart, PeriodThreeEnd, "evt-p3-race-redelivery", p3AttemptId, p3Options);
+        Assert.True(p3.Result.Accepted, p3.Result.Code);
+        Assert.NotNull(p3ConnectionProbe.BackendProcessId);
+        Assert.NotEqual(gate.BackendProcessId.Value, p3ConnectionProbe.BackendProcessId.Value);
+
+        gate.Release.TrySetResult();
+        var failedP2 = await losingP2Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.False(failedP2.Result.Accepted);
+        Assert.Equal("WEBHOOK_PROCESSING_FAILED", failedP2.Result.Code);
+
+        await using (var afterRace = new TaslimDbContext(options))
+        {
+            var receipt = await afterRace.PaymentEvents.AsNoTracking()
+                .SingleAsync(row => row.ProviderEventReference == "evt-p2-race-redelivery");
+            Assert.Equal(PaymentEventStatus.Received, receipt.Status);
+            Assert.Contains("Transient database race", receipt.FailureReason);
+            Assert.Equal(PaymentAttemptStatus.Created, (await afterRace.PaymentAttempts.AsNoTracking()
+                .SingleAsync(row => row.Id == p2AttemptId)).Status);
+        }
+
+        // Redeliver the exact same signed payload/provider event. It reuses the durable event id,
+        // retries the transition, and a subsequent copy is a normal processed duplicate.
+        var retriedP2 = await DeliverRenewalWebhookAsync(
+            subscription, PeriodTwoStart, PeriodTwoEnd, "evt-p2-race-redelivery", p2AttemptId);
+        Assert.True(retriedP2.Result.Accepted, retriedP2.Result.Code);
+        Assert.False(retriedP2.Result.Duplicate);
+        Assert.Equal("WEBHOOK_PROCESSED", retriedP2.Result.Code);
+
+        var duplicateP2 = await DeliverRenewalWebhookAsync(
+            subscription, PeriodTwoStart, PeriodTwoEnd, "evt-p2-race-redelivery", p2AttemptId);
+        Assert.True(duplicateP2.Result.Accepted);
+        Assert.True(duplicateP2.Result.Duplicate);
+        Assert.Equal("WEBHOOK_DUPLICATE", duplicateP2.Result.Code);
+
+        await using var verify = new TaslimDbContext(options);
+        var current = await verify.Subscriptions.AsNoTracking().SingleAsync(row => row.Id == subscription.Subscription.Id);
+        Assert.Equal(PeriodThreeStart, current.CurrentPeriodStart);
+        Assert.Equal(PeriodThreeEnd, current.CurrentPeriodEnd);
+        Assert.Equal(PeriodThreeEnd, current.NextRenewalAt);
+
+        var p2 = await verify.BillingPeriods.AsNoTracking().SingleAsync(row =>
+            row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodTwoStart);
+        Assert.Equal(BillingPeriodStatus.Expired, p2.Status);
+        Assert.Equal(PeriodTwoEnd, p2.ClosedAt);
+        var p3Period = await verify.BillingPeriods.AsNoTracking().SingleAsync(row =>
+            row.SubscriptionId == subscription.Subscription.Id && row.StartsAt == PeriodThreeStart);
+        Assert.Equal(BillingPeriodStatus.Open, p3Period.Status);
+        Assert.Null(p3Period.ClosedAt);
+
+        Assert.Equal(2, await verify.PaymentEvents.CountAsync(row => row.SubscriptionId == subscription.Subscription.Id));
+        Assert.All(await verify.PaymentEvents.AsNoTracking().Where(row => row.SubscriptionId == subscription.Subscription.Id).ToListAsync(),
+            row => Assert.Equal(PaymentEventStatus.Processed, row.Status));
+        Assert.Equal(1, await verify.PaymentEvents.CountAsync(row => row.ProviderEventReference == "evt-p2-race-redelivery"));
+        Assert.Equal(PaymentAttemptStatus.Succeeded, (await verify.PaymentAttempts.AsNoTracking().SingleAsync(row => row.Id == p2AttemptId)).Status);
+        Assert.Equal(2, await verify.SubscriptionLifecycleEvents.CountAsync(row =>
+            row.SubscriptionId == subscription.Subscription.Id && row.Type == SubscriptionLifecycleEventType.Renewed));
+        Assert.Equal(3, await verify.BillingPeriods.CountAsync(row => row.SubscriptionId == subscription.Subscription.Id));
+        Assert.Equal(3, await verify.CreditLedgerEntries.CountAsync(row => row.WorkspaceId == subscription.Workspace.Id));
+        Assert.Equal(Allowance * 3, await verify.CreditLedgerEntries.Where(row => row.WorkspaceId == subscription.Workspace.Id)
+            .SumAsync(row => (long?)row.Amount) ?? 0);
+    }
+
     private async Task<(Workspace Workspace, Plan Plan, Subscription Subscription)> SeedSubscriptionAsync(string prefix)
     {
         await using var db = new TaslimDbContext(options);
@@ -348,9 +432,10 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
 
     private async Task<(WebhookProcessingResult Result, Guid PaymentAttemptId)> DeliverRenewalWebhookAsync(
         (Workspace Workspace, Plan Plan, Subscription Subscription) seeded,
-        DateTime periodStart, DateTime periodEnd, string providerEventReference, Guid? existingPaymentAttemptId = null)
+        DateTime periodStart, DateTime periodEnd, string providerEventReference, Guid? existingPaymentAttemptId = null,
+        DbContextOptions<TaslimDbContext>? contextOptions = null)
     {
-        await using var db = new TaslimDbContext(options);
+        await using var db = new TaslimDbContext(contextOptions ?? options);
         var lifecycle = NewLifecycle(db);
         var paymentAttemptId = existingPaymentAttemptId ?? (await lifecycle.RecordPaymentAttemptAsync(
             seeded.Workspace.Id, "fake", $"attempt:{providerEventReference}", 9m, "USD",
@@ -361,8 +446,31 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
             "Synthetic provider renewal delivery.", null, periodStart, periodEnd, false);
         var webhook = new PaymentWebhookService(db, [new SyntheticPaymentProvider(providerEvent)], lifecycle,
             NullLogger<PaymentWebhookService>.Instance);
-        var result = await webhook.ProcessAsync("fake", "synthetic-webhook-payload", "valid");
+        var result = await webhook.ProcessAsync("fake", $"synthetic-webhook-payload:{providerEventReference}", "valid");
         return (result, paymentAttemptId);
+    }
+
+    private async Task<Guid> CreateRenewalAttemptAsync(
+        (Workspace Workspace, Plan Plan, Subscription Subscription) seeded, string eventReference)
+    {
+        await using var db = new TaslimDbContext(options);
+        var attempt = await NewLifecycle(db).RecordPaymentAttemptAsync(
+            seeded.Workspace.Id, "fake", $"attempt:{eventReference}", 9m, "USD",
+            subscriptionId: seeded.Subscription.Id);
+        return attempt.Id;
+    }
+
+    private DbContextOptions<TaslimDbContext> OptionsWithInterceptor(ISaveChangesInterceptor interceptor)
+    {
+        var scoped = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!)
+        {
+            SearchPath = schema,
+            Pooling = false,
+        };
+        return new DbContextOptionsBuilder<TaslimDbContext>()
+            .UseNpgsql(scoped.ConnectionString)
+            .AddInterceptors(interceptor)
+            .Options;
     }
 
     private static PaymentLifecycleService NewLifecycle(TaslimDbContext db) => new(
@@ -405,16 +513,37 @@ public sealed class LateSubscriptionRenewalCurrentStateTests : IAsyncLifetime
         private int entered;
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int? BackendProcessId { get; private set; }
 
         public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (Interlocked.Exchange(ref entered, 1) == 0)
+            var context = eventData.Context;
+            if (context is not null
+                && context.ChangeTracker.Entries<Subscription>().Any(entry => entry.State == EntityState.Modified)
+                && Interlocked.Exchange(ref entered, 1) == 0)
             {
+                BackendProcessId = ((NpgsqlConnection)context.Database.GetDbConnection()).ProcessID;
                 Entered.TrySetResult();
                 await Release.Task.WaitAsync(cancellationToken);
             }
             return result;
+        }
+    }
+
+    private sealed class SubscriptionWriteProcessIdProbe : SaveChangesInterceptor
+    {
+        public int? BackendProcessId { get; private set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            var context = eventData.Context;
+            if (BackendProcessId is null
+                && context is not null
+                && context.ChangeTracker.Entries<Subscription>().Any(entry => entry.State == EntityState.Modified))
+                BackendProcessId = ((NpgsqlConnection)context.Database.GetDbConnection()).ProcessID;
+            return ValueTask.FromResult(result);
         }
     }
 

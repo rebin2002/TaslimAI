@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using Taslim.Api.Billing;
 using Taslim.Api.Domain;
 using Taslim.Api.Notifications;
@@ -608,6 +609,8 @@ public sealed class PaymentWebhookService(
     IPaymentLifecycleService lifecycle,
     ILogger<PaymentWebhookService> logger) : IPaymentWebhookService
 {
+    private const string RetryableDatabaseRaceFailureReason = "Transient database race; authentic redelivery can retry this event.";
+
     public async Task<WebhookProcessingResult> ProcessAsync(string providerKey, string rawPayload, string signature, CancellationToken cancellationToken = default)
     {
         var provider = providers.SingleOrDefault(item => item.Key.Equals(providerKey, StringComparison.OrdinalIgnoreCase));
@@ -633,25 +636,33 @@ public sealed class PaymentWebhookService(
             return new(false, false, "WEBHOOK_PAYLOAD_INVALID", null, "The payment event payload is invalid.");
         }
 
+        var payloadHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawPayload)));
         var duplicate = await db.PaymentEvents.SingleOrDefaultAsync(item => item.Provider == provider.Key && item.ProviderEventReference == parsed.ProviderEventReference, cancellationToken);
-        if (duplicate is not null)
+        var duplicateCanRetry = duplicate is not null
+            && duplicate.Status == PaymentEventStatus.Received
+            && string.Equals(duplicate.FailureReason, RetryableDatabaseRaceFailureReason, StringComparison.Ordinal)
+            && string.Equals(duplicate.PayloadHash, payloadHash, StringComparison.Ordinal);
+        if (duplicate is not null && !duplicateCanRetry)
         {
             logger.LogInformation("Duplicate payment webhook ignored. ProviderKey={ProviderKey}; PaymentEventId={PaymentEventId}; Status={Status}", provider.Key, duplicate.Id, duplicate.Status);
             return new(true, true, "WEBHOOK_DUPLICATE", duplicate.Id, "The already-recorded payment event was not applied twice.");
         }
 
-        var paymentEvent = new PaymentEvent
+        var paymentEvent = duplicate ?? new PaymentEvent
         {
             Id = Guid.NewGuid(), Provider = provider.Key, ProviderEventReference = parsed.ProviderEventReference,
             Type = parsed.Type, Status = PaymentEventStatus.Received, WorkspaceId = parsed.WorkspaceId,
             SubscriptionId = parsed.SubscriptionId, CheckoutSessionId = parsed.CheckoutSessionId, PaymentAttemptId = parsed.PaymentAttemptId,
-            PayloadHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawPayload))),
+            PayloadHash = payloadHash,
             PayloadJson = rawPayload.Length > 100_000 ? rawPayload[..100_000] : rawPayload,
             SignatureVerified = true, Reason = parsed.Reason, OccurredAt = parsed.OccurredAt, ReceivedAt = DateTime.UtcNow,
         };
-        db.PaymentEvents.Add(paymentEvent);
-        await db.SaveChangesAsync(cancellationToken);
-        logger.LogInformation("Payment webhook recorded. ProviderKey={ProviderKey}; PaymentEventId={PaymentEventId}; EventType={EventType}; SignatureVerified={SignatureVerified}", provider.Key, paymentEvent.Id, paymentEvent.Type, paymentEvent.SignatureVerified);
+        if (duplicate is null)
+        {
+            db.PaymentEvents.Add(paymentEvent);
+            await db.SaveChangesAsync(cancellationToken);
+            logger.LogInformation("Payment webhook recorded. ProviderKey={ProviderKey}; PaymentEventId={PaymentEventId}; EventType={EventType}; SignatureVerified={SignatureVerified}", provider.Key, paymentEvent.Id, paymentEvent.Type, paymentEvent.SignatureVerified);
+        }
 
         var ownsTransition = db.Database.CurrentTransaction is null;
         await using var transition = ownsTransition
@@ -710,6 +721,7 @@ public sealed class PaymentWebhookService(
             }
             paymentEvent.Status = PaymentEventStatus.Processed;
             paymentEvent.ProcessedAt = DateTime.UtcNow;
+            paymentEvent.FailureReason = null;
             await db.SaveChangesAsync(cancellationToken);
             if (ownsTransition) await transition!.CommitAsync(cancellationToken);
             logger.LogInformation("Payment webhook processed. ProviderKey={ProviderKey}; PaymentEventId={PaymentEventId}; EventType={EventType}; Status={Status}", provider.Key, paymentEvent.Id, paymentEvent.Type, paymentEvent.Status);
@@ -727,12 +739,30 @@ public sealed class PaymentWebhookService(
 
             db.ChangeTracker.Clear();
             var rejectedEvent = await db.PaymentEvents.SingleAsync(item => item.Id == paymentEvent.Id, CancellationToken.None);
-            rejectedEvent.Status = PaymentEventStatus.Rejected;
-            rejectedEvent.FailureReason = "The verified event was recorded but its domain transition was not applied.";
+            var retryableDatabaseRace = IsRetryableDatabaseRace(exception);
+            rejectedEvent.Status = retryableDatabaseRace ? PaymentEventStatus.Received : PaymentEventStatus.Rejected;
+            rejectedEvent.FailureReason = retryableDatabaseRace
+                ? RetryableDatabaseRaceFailureReason
+                : "The verified event was recorded but its domain transition was not applied.";
             await db.SaveChangesAsync(CancellationToken.None);
-            logger.LogError(exception, "Verified payment webhook could not be applied. EventId={EventId}", paymentEvent.Id);
+            if (retryableDatabaseRace)
+                logger.LogWarning(exception, "Verified payment webhook hit a transient database race and can be retried by redelivery. EventId={EventId}", rejectedEvent.Id);
+            else
+                logger.LogError(exception, "Verified payment webhook could not be applied. EventId={EventId}", rejectedEvent.Id);
             return new(false, false, "WEBHOOK_PROCESSING_FAILED", rejectedEvent.Id, rejectedEvent.FailureReason);
         }
+    }
+
+    private static bool IsRetryableDatabaseRace(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is PostgresException postgres
+                && (postgres.SqlState == PostgresErrorCodes.SerializationFailure
+                    || postgres.SqlState == PostgresErrorCodes.DeadlockDetected))
+                return true;
+        }
+        return false;
     }
 
     private static void ValidateProviderEventShape(ProviderPaymentEvent parsed)
