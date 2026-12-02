@@ -601,24 +601,34 @@ public sealed class GenerationJobService(
                 GenerationJobErrorCodes.MusicRetrievalRetryBlocked,
                 "This retry was blocked because the music was already generated and only delivery failed. Generating again would create a duplicate.");
         }
-        // Accepted-but-unconfirmed: the provider took the submission and we never saw its outcome -
-        // either because polling lost contact with it (MUSIC_PROVIDER_SUBMISSION_UNCONFIRMED) or because
-        // the member cancelled it (MUSIC_CANCELLED_UNCONFIRMED_SUBMISSION, F-36). A retry would be a
-        // SECOND paid submission in both cases, so the endpoint refuses it until the first attempt is
-        // reconciled (explicit user policy 15:59Z: avoid duplicate charges over immediate retry). This
-        // supersedes the earlier informed-customer-retry posture: "you may retry once" was truthful
-        // about the risk but still let the duplicate happen, and there is no verified safe-recovery path
-        // for an accepted generation today - RecoverExpiredClaimsAsync already refuses to re-dispatch
-        // music, so nothing on this branch can reattach to the first attempt.
-        if (string.Equals(source.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
+        var isMusicRetry = string.Equals(source.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
+        var musicAttemptExists = false;
+        var unresolvedMusicAttempt = false;
+        if (isMusicRetry)
+        {
+            musicAttemptExists = await db.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == source.Id, cancellationToken);
+            unresolvedMusicAttempt = await GenerationJobWorker.HasUnresolvedMusicAttemptAsync(
+                db, source.Id, null, cancellationToken);
+        }
+        // A recovered unconfirmed job is manually retryable only when an attempt row positively proves
+        // the request never crossed the current durable dispatch marker, or carries authoritative provider
+        // no-charge proof. An absent ledger row is not proof. Accepted/cancelled-unknown attempts, marker-only
+        // attempts, and legacy/malformed evidence stay closed; automatic Music lease recovery still never requeues.
+        if (isMusicRetry
             && source.ErrorCode is GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed or GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission)
         {
-            throw new GenerationJobValidationException(
-                GenerationJobErrorCodes.MusicSubmissionRetryBlocked,
-                "This retry was blocked because the first attempt may already have reached the provider and its outcome has not been reconciled yet. Starting another would risk a duplicate paid generation.");
+            var provenSafeSubmission = source.ErrorCode == GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed
+                && musicAttemptExists
+                && !unresolvedMusicAttempt;
+            if (!provenSafeSubmission)
+            {
+                throw new GenerationJobValidationException(
+                    GenerationJobErrorCodes.MusicSubmissionRetryBlocked,
+                    "This retry was blocked because the first attempt may already have reached the provider and its outcome has not been reconciled yet. Starting another would risk a duplicate paid generation.");
+            }
         }
-        if (string.Equals(source.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-            && await GenerationJobWorker.HasUnresolvedMusicAttemptAsync(db, source.Id, null, cancellationToken))
+        if (isMusicRetry && unresolvedMusicAttempt)
         {
             throw new GenerationJobValidationException(
                 GenerationJobErrorCodes.MusicSubmissionRetryBlocked,

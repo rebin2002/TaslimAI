@@ -1196,6 +1196,148 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task Expired_pre_dispatch_music_lease_allows_manual_retry_when_attempt_proves_zero_dispatch()
+    {
+        var provider = Provider();
+        var submissionsBefore = provider.SubmittedGenerations;
+        provider.Reset(AcceptedCancellationMode.ReportThenFinishOnRelease);
+        var preDispatchReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePreDispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var lost = await StartClaimThatWillBeLostAsync(
+            provider,
+            "f361b-pre-dispatch-expiry",
+            waitAccepted: false,
+            beforeDispatch: _ =>
+            {
+                preDispatchReached.TrySetResult();
+                return releasePreDispatch.Task;
+            });
+        await preDispatchReached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // The production worker reserved the attempt before entering the fake provider. Its current
+        // protocol marker and blank provider id are positive evidence that the create POST was not sent.
+        using (var evidenceScope = factory.Services.CreateScope())
+        {
+            var attempt = await evidenceScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+                .GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            Assert.Null(attempt.ProviderExecutionId);
+            using var metadata = JsonDocument.Parse(attempt.SafeMetadataJson!);
+            Assert.Equal("durable_marker_v1", metadata.RootElement.GetProperty("musicDispatchProtocol").GetString());
+        }
+        Assert.Equal(submissionsBefore, provider.SubmittedGenerations);
+
+        using (var stage = factory.Services.CreateScope())
+        {
+            var expired = await stage.ServiceProvider.GetRequiredService<TaslimDbContext>().GenerationJobs
+                .Where(item => item.Id == lost.JobId && item.Status == GenerationJobStatus.Running)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
+            Assert.Equal(1, expired);
+        }
+
+        using (var recoveryProcess = new CancellationTokenSource())
+        {
+            var recoveryWorker = CreateWorker(cancellationPollMilliseconds: 10);
+            await ((IHostedService)recoveryWorker).StartAsync(recoveryProcess.Token);
+            try
+            {
+                var failed = await WaitForStatusAsync(lost.Client, lost.JobId, "Failed");
+                Assert.Equal(GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed, failed.ErrorCode);
+                Assert.Equal(0, failed.RetryCount);
+                Assert.Equal(0, await CountChildrenAsync(lost.JobId));
+                Assert.Equal(submissionsBefore, provider.SubmittedGenerations);
+            }
+            finally
+            {
+                recoveryProcess.Cancel();
+                await ((IHostedService)recoveryWorker).StopAsync(CancellationToken.None);
+            }
+        }
+
+        // Let the abandoned process continue: its now-stale claim must reject the dispatch stamp before the
+        // fake transport increments its submission counter. Only the later member retry may submit.
+        releasePreDispatch.TrySetResult();
+        for (var attempt = 0; attempt < 400 && provider.DispatchSinkFaults == 0; attempt++) await Task.Delay(25);
+        Assert.Equal(1, provider.DispatchSinkFaults);
+        Assert.Equal(submissionsBefore, provider.SubmittedGenerations);
+        await lost.StopAsync();
+
+        var retry = await SendWithCsrf(lost.Client, HttpMethod.Post, $"/api/generation/jobs/{lost.JobId}/retry", null, $"f361b-pre-dispatch-retry-{Guid.NewGuid():N}");
+        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
+        var child = (await retry.Content.ReadFromJsonAsync<GenerationJobDto>(Json))!;
+        Assert.Equal(lost.JobId, child.RetryOfJobId);
+        Assert.Equal(1, await CountChildrenAsync(lost.JobId));
+
+        provider.Reset(AcceptedCancellationMode.ReportThenFinishOnRelease);
+        using var childProcess = new CancellationTokenSource();
+        var childWorker = CreateWorker(cancellationPollMilliseconds: 60_000);
+        await ((IHostedService)childWorker).StartAsync(childProcess.Token);
+        try
+        {
+            for (var attempt = 0; attempt < 400 && provider.ReportedAcceptances == 0; attempt++) await Task.Delay(25);
+            Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
+            Assert.Equal(1, provider.ReportedAcceptances);
+            provider.Release();
+            var succeeded = await WaitForStatusAsync(lost.Client, child.Id, "Succeeded");
+            Assert.Equal("Succeeded", succeeded.Status);
+        }
+        finally
+        {
+            provider.Release();
+            childProcess.Cancel();
+            await ((IHostedService)childWorker).StopAsync(CancellationToken.None);
+        }
+        Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
+    }
+
+    [Fact]
+    public async Task Expired_music_lease_with_dispatch_marker_and_no_receipt_stays_held()
+    {
+        var provider = Provider();
+        var submissionsBefore = provider.SubmittedGenerations;
+        provider.Reset(AcceptedCancellationMode.DispatchThenHang);
+        using var lost = await StartClaimThatWillBeLostAsync(provider, "f361b-dispatch-marker-expiry", waitAccepted: false);
+        for (var attempt = 0; attempt < 400 && provider.SubmittedGenerations == submissionsBefore; attempt++) await Task.Delay(25);
+        Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
+        Assert.Equal(0, provider.ReportedAcceptances);
+        var (_, marker, _) = await AttemptEvidenceAsync(lost.JobId);
+        Assert.Equal("taslim:dispatch-pending", marker);
+
+        using (var stage = factory.Services.CreateScope())
+        {
+            var expired = await stage.ServiceProvider.GetRequiredService<TaslimDbContext>().GenerationJobs
+                .Where(item => item.Id == lost.JobId && item.Status == GenerationJobStatus.Running)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
+            Assert.Equal(1, expired);
+        }
+
+        using (var recoveryProcess = new CancellationTokenSource())
+        {
+            var recoveryWorker = CreateWorker(cancellationPollMilliseconds: 10);
+            await ((IHostedService)recoveryWorker).StartAsync(recoveryProcess.Token);
+            try
+            {
+                var failed = await WaitForStatusAsync(lost.Client, lost.JobId, "Failed");
+                Assert.Equal(GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed, failed.ErrorCode);
+                Assert.Equal(0, failed.RetryCount);
+                Assert.Equal(0, await CountChildrenAsync(lost.JobId));
+                Assert.Equal(0, provider.ReconciliationCalls);
+                Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
+            }
+            finally
+            {
+                recoveryProcess.Cancel();
+                await ((IHostedService)recoveryWorker).StopAsync(CancellationToken.None);
+            }
+        }
+
+        await lost.StopAsync();
+        await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
+        Assert.Equal(0, await CountChildrenAsync(lost.JobId));
+        Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
+    }
+
+    [Fact]
     public async Task Reconciled_completed_generation_cancels_as_undelivered_output_and_keeps_the_retrieval_posture()
     {
         // A provider status lookup that answers with the audio means the paid generation exists and only
