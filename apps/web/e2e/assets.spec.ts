@@ -69,6 +69,51 @@ test.describe("Asset Library lifecycle", () => {
       new RegExp(`/api/assets/${asset!.id}/download$`),
     );
 
+    const detailOpener = card.locator(".asset-card-title");
+    await detailOpener.focus();
+    await page.keyboard.press("Enter");
+    const detail = page.getByRole("dialog", { name: title, exact: true });
+    await expect(detail).toBeVisible();
+    await expect(detail).toBeFocused();
+    const detailClose = detail.getByRole("button", { name: /close/i });
+    const detailDownload = detail.getByRole("link", { name: /download/i });
+    const detailOpen = detail.getByRole("link", { name: /open/i });
+    const detailEdit = detail.getByRole("button", { name: /edit/i });
+
+    await page.evaluate(() => {
+      const probe = document.createElement("button");
+      probe.id = "asset-detail-outside-focus-probe";
+      probe.textContent = "Outside focus probe";
+      document.body.appendChild(probe);
+      probe.focus();
+    });
+    await expect(detail).toBeFocused();
+    await page.locator("#asset-detail-outside-focus-probe").evaluate((probe) => probe.remove());
+
+    for (const stop of [detailClose, detailDownload, detailOpen, detailEdit]) {
+      await page.keyboard.press("Tab");
+      await expect(stop).toBeFocused();
+      expect(await detail.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press("Tab");
+    await expect(detailClose).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(detailEdit).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(detail).toHaveCount(0);
+    await expect(detailOpener).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(detail).toBeVisible();
+    await detailEdit.click();
+    const handoffEditForm = page.locator("form.asset-edit-modal");
+    await expect(detail).toHaveCount(0);
+    await expect(handoffEditForm).toBeVisible();
+    await expect(handoffEditForm.locator("[data-dialog-autofocus]")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(handoffEditForm).toHaveCount(0);
+    await expect(detailOpener).toBeFocused();
+
     const downloadPromise = page.waitForEvent("download");
     await card.getByRole("link", { name: /download/i }).click();
     const download = await downloadPromise;

@@ -959,10 +959,11 @@ public sealed class BillingDebitLotAttributionTests
     }
 
     [DisposablePostgresFact]
-    public async Task Postgres_allocation_migration_is_additive_and_preserves_unknown_ledger_rows()
+    public async Task Postgres_allocation_migrations_round_trip_with_old_signed_usage_and_synthetic_ledger_rows()
     {
         const string previousMigration = "20261127200658_RecordProviderFinalizationOutcome";
         const string allocationMigration = "20261129155309_AddCreditLedgerSplitAllocations";
+        const string integrityMigration = "20261130063500_EnforceCreditAllocationIntegrity";
         var rawConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"billing_migration_{Guid.NewGuid():N}";
         var adminBuilder = new NpgsqlConnectionStringBuilder(rawConnectionString) { Pooling = false };
@@ -998,12 +999,50 @@ public sealed class BillingDebitLotAttributionTests
                 CreatedAt = now,
                 UpdatedAt = now,
             };
+            var userName = $"billing-migration-{Guid.NewGuid():N}@example.test";
+            var user = new ApplicationUser
+            {
+                Id = Guid.NewGuid(),
+                UserName = userName,
+                NormalizedUserName = userName.ToUpperInvariant(),
+                Email = userName,
+                NormalizedEmail = userName.ToUpperInvariant(),
+                DisplayName = "Disposable Migration User",
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            var signedUsage = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UserId = user.Id,
+                RequestId = $"migration-signed-{Guid.NewGuid():N}",
+                Feature = UsageFeature.Image,
+                Provider = "synthetic",
+                Model = "synthetic-image",
+                Status = UsageTransactionStatus.Refunded,
+                ProviderCostUsd = 0.00000001m,
+                ProviderCostKnown = true,
+                ChargedAmount = 1.00000001m,
+                ReversedAmount = 2.00000002m,
+                IsBillable = true,
+                Currency = UsageCurrencies.Usd,
+                CostBasis = "Actual",
+                PricingVersion = "synthetic-migration-v1",
+                PricingSnapshotJson = "{\"unitAmount\":\"1.00000001\"}",
+                CreatedAt = now,
+                CompletedAt = now,
+                RefundedAt = now,
+            };
             db.Workspaces.Add(workspace);
+            db.Users.Add(user);
+            db.UsageTransactions.Add(signedUsage);
             await db.SaveChangesAsync();
             var historical = new CreditLedgerEntry
             {
                 Id = Guid.NewGuid(),
                 WorkspaceId = workspace.Id,
+                UsageTransactionId = signedUsage.Id,
                 Type = CreditLedgerEntryType.Debit,
                 Amount = -9,
                 IdempotencyKey = $"legacy-migration:{Guid.NewGuid():N}",
@@ -1023,6 +1062,83 @@ public sealed class BillingDebitLotAttributionTests
             Assert.Empty(await db.CreditLedgerAllocations.AsNoTracking()
                 .Where(item => item.CreditLedgerEntryId == historical.Id).ToListAsync());
             Assert.Contains(allocationMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Contains(integrityMigration, await db.Database.GetAppliedMigrationsAsync());
+
+            var expiredEntitlement = new CreditEntitlement
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                Type = CreditEntitlementType.Purchased,
+                GrantedCredits = 9,
+                GrantedAt = now.AddDays(-20),
+                ExpiresAt = now.AddDays(-1),
+                IdempotencyKey = $"migration-expired-lot:{Guid.NewGuid():N}",
+                CreatedAt = now.AddDays(-20),
+            };
+            var grant = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(), WorkspaceId = workspace.Id, CreditEntitlementId = expiredEntitlement.Id,
+                Type = CreditLedgerEntryType.Grant, Amount = 9, IdempotencyKey = $"migration-grant:{Guid.NewGuid():N}",
+                Reason = "Synthetic expired-lot grant", CreatedAt = now.AddDays(-20),
+            };
+            var refund = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(), WorkspaceId = workspace.Id, CreditEntitlementId = expiredEntitlement.Id,
+                ReversesEntryId = historical.Id, Type = CreditLedgerEntryType.Refund, Amount = 9,
+                IdempotencyKey = $"migration-refund:{Guid.NewGuid():N}", Reason = "Synthetic refund", CreatedAt = now,
+            };
+            var expiry = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(), WorkspaceId = workspace.Id, CreditEntitlementId = expiredEntitlement.Id,
+                ReversesEntryId = grant.Id, Type = CreditLedgerEntryType.Expiry, Amount = -9,
+                IdempotencyKey = $"migration-expiry:{Guid.NewGuid():N}", Reason = "Synthetic expiry", CreatedAt = now,
+            };
+            var split = new CreditLedgerAllocation
+            {
+                Id = Guid.NewGuid(), CreditLedgerEntryId = historical.Id,
+                CreditEntitlementId = expiredEntitlement.Id, Amount = -9,
+            };
+            db.CreditEntitlements.Add(expiredEntitlement);
+            db.CreditLedgerEntries.AddRange(grant, refund, expiry);
+            db.CreditLedgerAllocations.Add(split);
+            await db.SaveChangesAsync();
+            Assert.Equal(-9L, await db.CreditLedgerAllocations.AsNoTracking()
+                .Where(item => item.CreditLedgerEntryId == historical.Id).SumAsync(item => item.Amount));
+            var signedBeforeRollback = await db.UsageTransactions.AsNoTracking()
+                .SingleAsync(item => item.Id == signedUsage.Id);
+            Assert.Equal(1.00000001m, signedBeforeRollback.ChargedAmount);
+            Assert.Equal(2.00000002m, signedBeforeRollback.ReversedAmount);
+            Assert.Equal("synthetic-migration-v1", signedBeforeRollback.PricingVersion);
+
+            var migrator = db.Database.GetService<IMigrator>();
+            await migrator.MigrateAsync(previousMigration);
+            db.ChangeTracker.Clear();
+            Assert.DoesNotContain(allocationMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.DoesNotContain(integrityMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.False(await db.Database.SqlQueryRaw<bool>(
+                "SELECT to_regclass('\"CreditLedgerAllocations\"') IS NOT NULL AS \"Value\"").SingleAsync());
+            Assert.Equal(before, ToLedgerRow(await db.CreditLedgerEntries.AsNoTracking()
+                .SingleAsync(item => item.Id == historical.Id)));
+            var signedAfterRollback = await db.UsageTransactions.AsNoTracking()
+                .SingleAsync(item => item.Id == signedUsage.Id);
+            Assert.Equal(1.00000001m, signedAfterRollback.ChargedAmount);
+            Assert.Equal(2.00000002m, signedAfterRollback.ReversedAmount);
+            Assert.Equal("{\"unitAmount\":\"1.00000001\"}", signedAfterRollback.PricingSnapshotJson);
+
+            await migrator.MigrateAsync();
+            db.ChangeTracker.Clear();
+            Assert.Contains(allocationMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Contains(integrityMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.True(await db.Database.SqlQueryRaw<bool>(
+                "SELECT to_regclass('\"CreditLedgerAllocations\"') IS NOT NULL AS \"Value\"").SingleAsync());
+            Assert.Equal(0, await db.CreditLedgerAllocations.CountAsync());
+            Assert.Equal(before, ToLedgerRow(await db.CreditLedgerEntries.AsNoTracking()
+                .SingleAsync(item => item.Id == historical.Id)));
+            var signedAfterReapply = await db.UsageTransactions.AsNoTracking()
+                .SingleAsync(item => item.Id == signedUsage.Id);
+            Assert.Equal(1.00000001m, signedAfterReapply.ChargedAmount);
+            Assert.Equal(2.00000002m, signedAfterReapply.ReversedAmount);
+            Assert.Equal("synthetic-migration-v1", signedAfterReapply.PricingVersion);
         }
         finally
         {

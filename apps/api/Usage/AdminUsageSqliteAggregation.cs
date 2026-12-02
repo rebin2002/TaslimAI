@@ -156,6 +156,8 @@ internal static class AdminUsageSqliteAggregation
             summaryTotals.CustomerChargesUsd,
             summaryTotals.PendingEstimatedProviderCostUsd,
             summaryTotals.AnomalousCount,
+            summaryTotals.OverReversedTransactionCount,
+            summaryTotals.ExcessReversedAmountUsd,
             UsageCurrencies.Usd);
 
         var byFeature = featureTotals
@@ -274,8 +276,10 @@ internal static class AdminUsageSqliteAggregation
         internal int CancelledCount { get; private set; }
         internal int RefundedCount { get; private set; }
         internal int AnomalousCount { get; private set; }
+        internal int OverReversedTransactionCount { get; private set; }
         internal decimal ProviderCostUsd { get; private set; }
         internal decimal CustomerChargesUsd { get; private set; }
+        internal decimal ExcessReversedAmountUsd { get; private set; }
         internal decimal PendingEstimatedProviderCostUsd { get; private set; }
 
         internal void Add(
@@ -295,6 +299,11 @@ internal static class AdminUsageSqliteAggregation
             if (isAnomalous) AnomalousCount++;
             ProviderCostUsd += providerCostUsd;
             CustomerChargesUsd += chargedAmount - reversedAmount;
+            if (reversedAmount > chargedAmount)
+            {
+                OverReversedTransactionCount++;
+                ExcessReversedAmountUsd += reversedAmount - chargedAmount;
+            }
         }
     }
 }

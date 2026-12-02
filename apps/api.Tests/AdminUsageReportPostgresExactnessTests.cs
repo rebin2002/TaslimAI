@@ -106,6 +106,134 @@ public sealed class AdminUsageReportPostgresExactnessTests
     }
 
     [DisposablePostgresFact]
+    public async Task Native_numeric_over_reversal_keeps_signed_net_and_separate_credit_without_writes()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"usage_report_signed_{Guid.NewGuid():N}";
+        await using (var admin = new NpgsqlConnection(connectionString))
+        {
+            await admin.OpenAsync();
+            await using var createSchema = admin.CreateCommand();
+            createSchema.CommandText = $"CREATE SCHEMA \"{schema}\"";
+            await createSchema.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var options = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+                .Options;
+            await using var db = new TaslimDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+
+            var now = DateTime.UtcNow;
+            var workspace = new Workspace
+            {
+                Id = Guid.NewGuid(),
+                Name = "Signed over-reversal workspace",
+                Slug = $"usage-signed-{Guid.NewGuid():N}",
+                Type = WorkspaceType.Business,
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            var userName = $"usage-signed-{Guid.NewGuid():N}@example.test";
+            var user = new ApplicationUser
+            {
+                Id = Guid.NewGuid(),
+                UserName = userName,
+                NormalizedUserName = userName.ToUpperInvariant(),
+                Email = userName,
+                NormalizedEmail = userName.ToUpperInvariant(),
+                DisplayName = "Signed Over-Reversal User",
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            var usage = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                UserId = user.Id,
+                RequestId = $"signed-over-reversal-{Guid.NewGuid():N}",
+                Feature = UsageFeature.Image,
+                Provider = "synthetic",
+                Model = "synthetic-image",
+                Status = UsageTransactionStatus.Refunded,
+                ProviderCostUsd = 0.00000001m,
+                ProviderCostKnown = true,
+                ChargedAmount = 1.00000001m,
+                ReversedAmount = 2.00000002m,
+                IsBillable = true,
+                Currency = UsageCurrencies.Usd,
+                CostBasis = "Actual",
+                PricingVersion = "synthetic-signed-v1",
+                PricingSnapshotJson = "{\"unitAmount\":\"1.00000001\"}",
+                CreatedAt = now,
+                CompletedAt = now,
+                RefundedAt = now,
+            };
+            var ledger = new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspace.Id,
+                Type = CreditLedgerEntryType.Grant,
+                Amount = 17,
+                IdempotencyKey = $"signed-report-grant-{Guid.NewGuid():N}",
+                Reason = "Synthetic credit ledger control",
+                CreatedAt = now,
+            };
+            db.Workspaces.Add(workspace);
+            db.Users.Add(user);
+            db.UsageTransactions.Add(usage);
+            db.CreditLedgerEntries.Add(ledger);
+            await db.SaveChangesAsync();
+
+            var ledgerBefore = await db.CreditLedgerEntries.AsNoTracking()
+                .Where(item => item.WorkspaceId == workspace.Id)
+                .OrderBy(item => item.Id)
+                .Select(item => new { item.Id, item.Type, item.Amount, item.CreditEntitlementId, item.ReversesEntryId })
+                .ToArrayAsync();
+            var adjustmentsBefore = await db.UsageTransactionAdjustments.CountAsync(item => item.WorkspaceId == workspace.Id);
+            var filter = new AdminUsageFilter(now.AddDays(-1), now.AddDays(1), null, null, workspace.Id, null, null, 1, 20);
+
+            var report = await new AdminUsageService(db).GetReportAsync(filter);
+            var detail = Assert.Single(report.Transactions.Items);
+            Assert.Equal(-1.00000001m, report.Summary.TotalCustomerChargesUsd);
+            Assert.Equal(1, report.Summary.OverReversedTransactionCount);
+            Assert.Equal(1.00000001m, report.Summary.ExcessReversedAmountUsd);
+            Assert.Equal(-1.00000001m, Assert.Single(report.Breakdowns.ByFeature).CustomerChargesUsd);
+            Assert.Equal(-1.00000001m, Assert.Single(report.Breakdowns.ByDay).CustomerChargesUsd);
+            Assert.Equal(-1.00000001m, Assert.Single(report.Breakdowns.ByWorkspace).CustomerChargesUsd);
+            Assert.Equal(-1.00000001m, Assert.Single(report.Breakdowns.ByUser).CustomerChargesUsd);
+            Assert.Equal(-1.00000001m, Assert.Single(report.Breakdowns.ByStatus).CustomerChargesUsd);
+            Assert.Equal(-1.00000001m, detail.ChargedAmount);
+            Assert.Equal(1.00000001m, detail.GrossChargedAmount);
+            Assert.Equal(2.00000002m, detail.ReversedAmount);
+            Assert.True(detail.IsOverReversed);
+            Assert.Equal(1.00000001m, detail.ExcessReversedAmount);
+
+            var stored = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == usage.Id);
+            Assert.Equal(1.00000001m, stored.ChargedAmount);
+            Assert.Equal(2.00000002m, stored.ReversedAmount);
+            Assert.Equal("synthetic-signed-v1", stored.PricingVersion);
+            Assert.Equal("{\"unitAmount\":\"1.00000001\"}", stored.PricingSnapshotJson);
+            Assert.Equal(ledgerBefore, await db.CreditLedgerEntries.AsNoTracking()
+                .Where(item => item.WorkspaceId == workspace.Id)
+                .OrderBy(item => item.Id)
+                .Select(item => new { item.Id, item.Type, item.Amount, item.CreditEntitlementId, item.ReversesEntryId })
+                .ToArrayAsync());
+            Assert.Equal(adjustmentsBefore, await db.UsageTransactionAdjustments.CountAsync(item => item.WorkspaceId == workspace.Id));
+        }
+        finally
+        {
+            await using var admin = new NpgsqlConnection(connectionString);
+            await admin.OpenAsync();
+            await using var dropSchema = admin.CreateCommand();
+            dropSchema.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [DisposablePostgresFact]
     public async Task Unallocated_credit_debits_are_reported_for_review_without_postgres_writes()
     {
         var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
