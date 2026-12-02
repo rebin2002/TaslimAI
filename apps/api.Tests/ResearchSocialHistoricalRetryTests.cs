@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
 using Xunit;
 
@@ -27,9 +28,9 @@ public sealed class ResearchSocialHistoricalRetryTests(GenerationJobLeaseRecover
         using var retry = await PostAsync(client, $"/api/generation/jobs/{sourceId}/retry",
             idempotencyKey: $"retry-{Guid.NewGuid():N}");
 
-        Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
         var error = await retry.Content.ReadFromJsonAsync<ErrorEnvelope>();
-        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
+        Assert.Equal(ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode, error?.Error.Code);
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await db.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
@@ -43,7 +44,7 @@ public sealed class ResearchSocialHistoricalRetryTests(GenerationJobLeaseRecover
     [InlineData(GenerationJobTypes.SocialGenerate, GenerationProviderAttemptStatus.Cancelled, true)]
     [InlineData(GenerationJobTypes.ResearchGenerate, null, false)]
     [InlineData(GenerationJobTypes.SystemTest, GenerationProviderAttemptStatus.Cancelled, false)]
-    public async Task Legacy_retry_remains_available_without_an_unresolved_research_or_social_attempt(
+    public async Task Generic_retry_requires_the_studio_route_for_research_and_social_and_remains_available_for_other_jobs(
         string jobType, GenerationProviderAttemptStatus? attemptStatus, bool knownZero)
     {
         using var client = factory.CreateClient();
@@ -52,13 +53,23 @@ public sealed class ResearchSocialHistoricalRetryTests(GenerationJobLeaseRecover
         using var retry = await PostAsync(client, $"/api/generation/jobs/{sourceId}/retry",
             idempotencyKey: $"retry-{Guid.NewGuid():N}");
 
-        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
-        var child = await retry.Content.ReadFromJsonAsync<GenerationJobDto>();
-        Assert.NotNull(child);
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        Assert.Equal(child.Id, await db.GenerationJobs.Where(job => job.RetryOfJobId == sourceId)
-            .Select(job => job.Id).SingleAsync());
+        if (jobType is GenerationJobTypes.ResearchGenerate or GenerationJobTypes.SocialGenerate)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+            var error = await retry.Content.ReadFromJsonAsync<ErrorEnvelope>();
+            Assert.Equal(ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode, error?.Error.Code);
+            Assert.False(await db.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+        }
+        else
+        {
+            Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
+            var child = await retry.Content.ReadFromJsonAsync<GenerationJobDto>();
+            Assert.NotNull(child);
+            Assert.Equal(child.Id, await db.GenerationJobs.Where(job => job.RetryOfJobId == sourceId)
+                .Select(job => job.Id).SingleAsync());
+        }
     }
 
     private async Task<Guid> SeedHistoricalJobAsync(HttpClient client, string jobType,

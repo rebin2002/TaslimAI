@@ -78,6 +78,11 @@ public sealed class GenerationJobsController(
             return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
         if (source is not null && string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
+        if (source is not null && (string.Equals(source.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)))
+            return ApiResults.Error(this, StatusCodes.Status409Conflict,
+                ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
+                "Use the Research or Social Studio retry flow so its current confirmation and spending-limit checks can run.");
         try
         {
             var job = await jobs.RetryAsync(GetUserId(), id, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);

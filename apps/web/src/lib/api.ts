@@ -324,6 +324,14 @@ export type GenerationCostPreview = {
   projectCap: GenerationCostCap | null;
   warnings: GenerationCostWarning[];
 };
+export type GenerationRetryQuote = {
+  jobId: string;
+  confirmationRequired: boolean;
+  priorVerifiedProviderSpendUsd: number | null;
+  estimatedNextAttemptProviderCostUsd: number | null;
+  currency: string;
+  confirmationToken: string;
+};
 export type GenerationJob = {
   id: string;
   workspaceId: string;
@@ -1707,6 +1715,10 @@ export const api = {
   executeMovieDirectorAction: (actionId: string) => request<DirectorActionExecutionResponse>(`/api/movie-director/actions/${actionId}/execute`, { method: "POST", body: JSON.stringify({}) }, true),
   createMusicGenerationJob: (input: MusicGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/music-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
   getGenerationJob: (jobId: string) => request<GenerationJob>(`/api/generation/jobs/${jobId}`),
+  getResearchGenerationRetryQuote: (jobId: string) => request<GenerationRetryQuote>(`/api/research-generation/jobs/${encodeURIComponent(jobId)}/retry-quote`),
+  retryResearchGenerationJob: (jobId: string, input: { confirmationToken: string; confirmed: boolean }, idempotencyKey: string) => request<GenerationJob>(`/api/research-generation/jobs/${encodeURIComponent(jobId)}/retry`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  getSocialGenerationRetryQuote: (jobId: string) => request<GenerationRetryQuote>(`/api/social-generation/jobs/${encodeURIComponent(jobId)}/retry-quote`),
+  retrySocialGenerationJob: (jobId: string, input: { confirmationToken: string; confirmed: boolean }, idempotencyKey: string) => request<GenerationJob>(`/api/social-generation/jobs/${encodeURIComponent(jobId)}/retry`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   getResearchSources: (jobId: string) => request<{ jobId: string; sources: ResearchSource[] }>(`/api/research-generation/jobs/${jobId}/sources`),
   downloadResearchSourcesExport: async (jobId: string) => {
     const response = await fetch(`${API_URL}/api/research-generation/jobs/${jobId}/sources/export`, { credentials: "include" });
