@@ -61,6 +61,8 @@ public sealed record AdminUsageOperationsDto(
     long ImageOutputTokens,
     decimal ProviderCostUsd,
     decimal CustomerChargesUsd,
+    int OverReversedTransactionCount,
+    decimal ExcessReversedAmountUsd,
     decimal PendingEstimatedProviderCostUsd,
     IReadOnlyList<AdminUsageFeatureOperationsDto> ByFeature);
 
