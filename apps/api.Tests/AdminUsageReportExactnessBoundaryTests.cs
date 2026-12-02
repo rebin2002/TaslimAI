@@ -60,6 +60,42 @@ public sealed class AdminUsageReportExactnessBoundaryTests
         Assert.Contains("\"totalCustomerChargesUsd\":0.00000003", json, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Mixed_reversals_aggregate_signed_net_and_separate_credit_at_ledger_precision()
+    {
+        await using var fixture = await BoundaryFixture.CreateAsync();
+        var workspace = fixture.Workspaces[0];
+        var user = fixture.Users[0];
+        fixture.AddTransaction(workspace, user, UsageTransactionStatus.Refunded, 0.25m, 1m, 2m);
+        fixture.AddTransaction(workspace, user, UsageTransactionStatus.Refunded, 0.25m, 2m, 2m);
+        fixture.AddTransaction(workspace, user, UsageTransactionStatus.Refunded, 0.25m, 1m, 0.99999999m);
+        fixture.AddTransaction(workspace, user, UsageTransactionStatus.Completed, 0.25m, 3m, 0m);
+        await fixture.SaveChangesAsync();
+
+        var report = await fixture.Service.GetReportAsync(fixture.FullRange);
+
+        const decimal expectedNet = 2.00000001m;
+        Assert.Equal(expectedNet, report.Summary.TotalCustomerChargesUsd);
+        Assert.Equal(1, report.Summary.OverReversedTransactionCount);
+        Assert.Equal(1m, report.Summary.ExcessReversedAmountUsd);
+        Assert.Equal(0, report.Summary.AnomalousCount);
+        Assert.Equal(expectedNet, Assert.Single(report.Breakdowns.ByFeature).CustomerChargesUsd);
+        Assert.Equal(expectedNet, Assert.Single(report.Breakdowns.ByDay).CustomerChargesUsd);
+        Assert.Equal(expectedNet, Assert.Single(report.Breakdowns.ByWorkspace).CustomerChargesUsd);
+        Assert.Equal(expectedNet, Assert.Single(report.Breakdowns.ByUser).CustomerChargesUsd);
+        Assert.Equal(-0.99999999m, Assert.Single(report.Breakdowns.ByStatus, item => item.Status == nameof(UsageTransactionStatus.Refunded)).CustomerChargesUsd);
+        Assert.Equal(3m, Assert.Single(report.Breakdowns.ByStatus, item => item.Status == nameof(UsageTransactionStatus.Completed)).CustomerChargesUsd);
+
+        Assert.Equal(new[] { -1m, 0m, 0.00000001m, 3m }, report.Transactions.Items.Select(item => item.ChargedAmount).OrderBy(amount => amount));
+        var row = Assert.Single(report.Transactions.Items, item => item.IsOverReversed);
+        Assert.Equal(-1m, row.ChargedAmount);
+        Assert.Equal(1m, row.GrossChargedAmount);
+        Assert.Equal(2m, row.ReversedAmount);
+        Assert.Equal(1m, row.ExcessReversedAmount);
+        var json = JsonSerializer.Serialize(report.Summary, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Contains("\"totalCustomerChargesUsd\":2.00000001", json, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// The fix orders the status breakdown by <c>item.Status, Ordinal</c> on the
     /// displayed name, and no existing test asserts that leg. It also pins that the
