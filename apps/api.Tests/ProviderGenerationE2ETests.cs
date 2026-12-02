@@ -118,69 +118,21 @@ public sealed class ProviderGenerationE2ETests : IClassFixture<ProviderGeneratio
         await AssertSuccessfulLifecycle(voice, auth.PersonalWorkspace.Id, UsageFeature.Voice, AssetTypes.Audio);
 
         factory.Scenarios[FakeProviderKind.Movie] = FakeProviderScenario.QueuedRunningCompleted;
-        Guid movieJobId;
-        using (var scope = factory.Services.CreateScope())
+        var movieFixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Fake movie", sceneDurationSeconds: 1);
+        using (var movieResponse = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+                   factory,
+                   client,
+                   HttpMethod.Post,
+                   $"/api/movie-studio/projects/{movieFixture.Project.Project.Id}/scenes/{movieFixture.Scene.Id}/generate",
+                   new { title = "Fake movie" }))
         {
-            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            var now = DateTime.UtcNow;
-            var movieProject = new MovieProject
-            {
-                Id = Guid.NewGuid(),
-                WorkspaceId = auth.PersonalWorkspace.Id,
-                CreatedByUserId = auth.User.Id,
-                Mode = MovieProjectModes.Quick,
-                Status = MovieProjectStatuses.Draft,
-                Title = "Fake movie",
-                Description = "A deterministic movie provider contract output.",
-                DurationSeconds = 1,
-                AspectRatio = "16:9",
-                Style = "cinematic",
-                Language = "en",
-                CreatedAt = now,
-                UpdatedAt = now,
-                Guide = new MovieContinuityGuide { Id = Guid.NewGuid(), UpdatedAt = now },
-            };
-            var clip = new MovieClip
-            {
-                Id = Guid.NewGuid(),
-                MovieProjectId = movieProject.Id,
-                Status = MovieClipStatuses.Queued,
-                ContinuitySnapshotJson = "{}",
-                CreatedAt = now,
-                UpdatedAt = now,
-            };
-            db.MovieProjects.Add(movieProject);
-            db.MovieClips.Add(clip);
-            await db.SaveChangesAsync();
-            var jobs = scope.ServiceProvider.GetRequiredService<IGenerationJobService>();
-            var job = await jobs.CreateAsync(auth.User.Id, new CreateGenerationJobRequest
-            {
-                WorkspaceId = auth.PersonalWorkspace.Id,
-                JobType = GenerationJobTypes.MovieQuickGenerate,
-                Title = movieProject.Title,
-                InputJson = JsonSerializer.Serialize(new MovieGenerationInput(
-                    MovieStudioOperations.QuickMovie,
-                    movieProject.Id,
-                    clip.Id,
-                    null,
-                    null,
-                    movieProject.Description,
-                    movieProject.DurationSeconds,
-                    movieProject.AspectRatio,
-                    movieProject.Style,
-                    movieProject.Language,
-                    null,
-                    "{}",
-                    null,
-                    null)),
-            });
-            await db.MovieClips
-                .Where(item => item.Id == clip.Id)
-                .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.GenerationJobId, job.Id));
-            movieJobId = job.Id;
+            Assert.Equal(HttpStatusCode.Accepted, movieResponse.StatusCode);
+            var queuedMovie = (await movieResponse.Content.ReadFromJsonAsync<MovieStudioGenerationResponse>())!;
+            var movie = await WaitForTerminal(client, queuedMovie.Job.Id);
+            await AssertSuccessfulLifecycle(
+                movie, movieFixture.Owner.PersonalWorkspace.Id, UsageFeature.Movie, AssetTypes.Video);
         }
-        var movie = await WaitForTerminal(client, movieJobId);
-        await AssertSuccessfulLifecycle(movie, auth.PersonalWorkspace.Id, UsageFeature.Movie, AssetTypes.Video);
         Assert.True(factory.Calls.Calls(FakeProviderKind.Image) > 0);
         Assert.True(factory.Calls.Calls(FakeProviderKind.Music) > 0);
         Assert.True(factory.Calls.Calls(FakeProviderKind.Voice) > 0);

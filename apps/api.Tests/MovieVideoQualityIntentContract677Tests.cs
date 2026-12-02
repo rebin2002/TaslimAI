@@ -8,6 +8,7 @@ using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -25,8 +26,8 @@ namespace Taslim.Api.Tests;
 ///       intent (target resolution, quality tier, upscaling target) so the one
 ///       canonical debit matches what was priced.
 ///
-/// The default/absent-intent path must keep being accepted with exactly one
-/// canonical submission and exactly one canonical usage candidate — guarding
+/// The production-bound default-profile path must keep being accepted with exactly
+/// one canonical submission and exactly one canonical usage candidate — guarding
 /// against an over-eager fix that rejects defaults or double-books usage.
 ///
 /// The capturing adapter advertises the default native output profile and a
@@ -51,9 +52,9 @@ public sealed class MovieVideoQualityIntentContract677Tests
     [Fact]
     public async Task DefaultPricedIntent_IsAcceptedAndCarriesExactlyOneCanonicalUsage()
     {
-        // Mirrors the legacy QueueClipAsync route on current main: the serialized
-        // MovieGenerationInput carries no resolution/quality/upscaling intent, so
-        // every cost-relevant intent stays at its default (null / false).
+        // Mirrors the real QueueClipAsync default quote: the server persists a
+        // complete native 1080p/standard profile and binds its trusted USD amount,
+        // provider/model, price intent, and quote fingerprint before queueing.
         var (provider, handler, db, job, clip, priced) = await SetupAsync(static input => input);
 
         var result = await handler.ExecuteAsync(job, new Progress<int>(), CancellationToken.None);
@@ -63,11 +64,15 @@ public sealed class MovieVideoQualityIntentContract677Tests
         Assert.Equal(0, provider.CancelCalls);
         var captured = Assert.Single(provider.CapturedRequests);
 
-        // Nothing may be silently injected on the default path either.
-        Assert.Null(captured.SourceResolution);
+        // The canonical default profile is explicit at the adapter boundary.
+        Assert.Equal("1080p", captured.SourceResolution);
         Assert.Null(captured.MasterResolution);
-        Assert.Null(captured.ProcessingPath);
+        Assert.Equal("native", captured.ProcessingPath);
         Assert.False(captured.UpscalingRequested);
+        Assert.Equal("1080p", captured.TargetResolution);
+        Assert.Equal(DirectorQualityLevels.Standard, captured.QualityTier);
+        Assert.Equal(provider.Key, captured.SelectedProviderKey);
+        Assert.Equal(provider.SceneClipPricingModelKey, captured.SelectedProviderModelKey);
 
         // Disjunctive #677 contract holds trivially: defaults impose no representation
         // obligation, so the request must be accepted and be intent-consistent.
@@ -265,6 +270,9 @@ public sealed class MovieVideoQualityIntentContract677Tests
         var db = new TaslimDbContext(dbOptions);
         await db.Database.EnsureCreatedAsync();
 
+        const string selectedProviderKey = "contract677-capturing";
+        const string selectedProviderModelKey = "contract677-model";
+        const decimal estimatedProviderCostUsd = 0.50m;
         var now = DateTime.UtcNow;
         var workspace = new Workspace
         {
@@ -309,6 +317,8 @@ public sealed class MovieVideoQualityIntentContract677Tests
             InputJson = "{}",
             ConcurrencyToken = Guid.NewGuid(),
             CreatedAt = now,
+            EstimatedProviderCostUsd = estimatedProviderCostUsd,
+            EstimatedProviderCostKnown = true,
         };
         var clip = new MovieClip
         {
@@ -333,7 +343,25 @@ public sealed class MovieVideoQualityIntentContract677Tests
             null,
             null,
             null,
-            null));
+            null,
+            SourceResolution: "1080p",
+            TargetResolution: "1080p",
+            ProcessingPath: "native",
+            QualityTier: DirectorQualityLevels.Standard));
+        var quoteIntent = new MovieGenerationCostRequest(
+            input.DurationSeconds,
+            input.SourceResolution!,
+            input.TargetResolution!,
+            input.QualityTier!,
+            input.ProcessingPath!);
+        input = input with
+        {
+            SelectedProviderKey = selectedProviderKey,
+            SelectedProviderModelKey = selectedProviderModelKey,
+            ExpectedPriceIntent = quoteIntent,
+            QuoteFingerprint = MovieClipPricedIntent.CreateQuoteFingerprint(
+                selectedProviderKey, selectedProviderModelKey, quoteIntent, estimatedProviderCostUsd),
+        };
         job.InputJson = JsonSerializer.Serialize(input);
 
         db.AddRange(
@@ -388,6 +416,11 @@ public sealed class MovieVideoQualityIntentContract677Tests
             aspectRatio == "16:9"
             && IsDefault(sourceResolution, "1080p") && IsDefault(targetResolution, "1080p")
             && IsDefault(qualityTier, DirectorQualityLevels.Standard) && IsDefault(processingPath, "native");
+
+        public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+            string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+            durationSeconds == 5
+            && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
         private static bool IsDefault(string value, string expected) =>
             string.IsNullOrEmpty(value) || string.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
