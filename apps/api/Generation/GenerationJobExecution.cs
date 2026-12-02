@@ -1643,9 +1643,8 @@ public sealed class GenerationJobWorker(
             // the row/database write fence until the unresolved-attempt decision is committed.
             await using var recoveryFence = await db.Database.BeginTransactionAsync(cancellationToken);
             var fenced = await db.GenerationJobs
-                .Where(item => item.Id == expired.Id
-                    && item.Status == GenerationJobStatus.Running
-                    && item.ConcurrencyToken == expired.ConcurrencyToken
+                .Where(item => item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken
+                    && item.Id == expired.Id
                     && item.ClaimExpiresAt.HasValue
                     && item.ClaimExpiresAt < now)
                 .ExecuteUpdateAsync(setters => setters
