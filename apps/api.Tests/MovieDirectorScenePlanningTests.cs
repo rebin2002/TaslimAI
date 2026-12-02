@@ -2,10 +2,15 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Data.Common;
+using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Movies;
@@ -103,6 +108,142 @@ public sealed class MovieDirectorScenePlanningTests : IClassFixture<ScenePlanApi
         Assert.Equal(DirectorActionStatuses.Failed, applied.Action.Status);
         Assert.Equal("DIRECTOR_SCENE_PLAN_STALE", applied.Action.FailureCode);
         Assert.Empty((await client.GetFromJsonAsync<MovieStudioProjectDto>($"/api/movie-studio/projects/{movie.Project.Id}"))!.Scenes);
+    }
+
+    [DisposablePostgresFact]
+    public async Task PostgreSql_claim_revalidates_current_context_and_authorization_in_one_transaction()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"director_claim_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(baseConnectionString);
+        await admin.OpenAsync();
+        await using (var create = admin.CreateCommand())
+        {
+            create.CommandText = $"CREATE SCHEMA \"{schema}\"";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        var scopedConnectionString = new NpgsqlConnectionStringBuilder(baseConnectionString)
+        {
+            SearchPath = schema,
+            Pooling = false,
+        }.ConnectionString;
+        try
+        {
+            await using (var bootstrap = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(scopedConnectionString).Options))
+                await bootstrap.Database.EnsureCreatedAsync();
+
+            var gate = new PostgreSqlDirectorClaimGate();
+            using var postgresFactory = new PostgreSqlScenePlanApiFactory(scopedConnectionString, gate);
+            using var client = postgresFactory.CreateClient();
+
+            // Normal execution proves that the current authorization/context reads and the
+            // action CAS run on the exact same open PostgreSQL transaction and connection.
+            var (_, claimProjectId, claimActionId) = await CreateApprovedPostgresScenePlanAsync(client, "Atomic claim transaction");
+            var successfulGate = gate.ArmNextTransactionalRead();
+            var successfulExecutionTask = SendWithCsrf(client, HttpMethod.Post, $"/api/movie-director/actions/{claimActionId}/execute", null);
+            await successfulGate.WaitUntilBlockedAsync(TimeSpan.FromSeconds(30));
+            await using (var independent = new NpgsqlConnection(scopedConnectionString))
+            {
+                await independent.OpenAsync();
+                Assert.NotSame(successfulGate.ValidationConnection, independent);
+                successfulGate.Release();
+                using var response = await successfulExecutionTask;
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                var result = (await response.Content.ReadFromJsonAsync<DirectorActionExecutionResponse>())!;
+                Assert.Equal(DirectorActionStatuses.Succeeded, result.Action.Status);
+                Assert.True(successfulGate.ValidationAndClaimUsedSameOpenTransactionAndConnection);
+            }
+
+            // A synthetic Movie edit committed on an independent connection while the claim
+            // transaction is paused must be visible to its in-transaction freshness check.
+            var (_, staleProjectId, staleActionId) = await CreateApprovedPostgresScenePlanAsync(client, "Concurrent context change");
+            var staleGate = gate.ArmNextTransactionalRead();
+            var staleExecutionTask = SendWithCsrf(client, HttpMethod.Post, $"/api/movie-director/actions/{staleActionId}/execute", null);
+            await staleGate.WaitUntilBlockedAsync(TimeSpan.FromSeconds(30));
+            await using (var editor = new NpgsqlConnection(scopedConnectionString))
+            {
+                await editor.OpenAsync();
+                Assert.NotSame(staleGate.ValidationConnection, editor);
+                await using var mutation = await editor.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+                await using var readsClaim = editor.CreateCommand();
+                readsClaim.Transaction = mutation;
+                readsClaim.CommandText = "SELECT \"Status\" FROM \"DirectorActions\" WHERE \"Id\" = @id";
+                readsClaim.Parameters.AddWithValue("id", staleActionId);
+                Assert.NotNull(await readsClaim.ExecuteScalarAsync());
+                await using var update = editor.CreateCommand();
+                update.Transaction = mutation;
+                update.CommandText = "UPDATE \"MovieProjects\" SET \"Description\" = @description WHERE \"Id\" = @id";
+                update.Parameters.AddWithValue("description", "A synthetic project-context mutation committed during claim validation.");
+                update.Parameters.AddWithValue("id", staleProjectId);
+                Assert.Equal(1, await update.ExecuteNonQueryAsync());
+                await mutation.CommitAsync();
+                staleGate.Release();
+                using var response = await staleExecutionTask;
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                var result = (await response.Content.ReadFromJsonAsync<DirectorActionExecutionResponse>())!;
+                Assert.Equal(DirectorActionStatuses.Failed, result.Action.Status);
+                Assert.Equal("DIRECTOR_SCENE_PLAN_STALE", result.Action.FailureCode);
+            }
+
+            using (var verifyScope = postgresFactory.Services.CreateScope())
+            {
+                var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var stale = await verifyDb.DirectorActions.AsNoTracking().Include(item => item.Proposal)
+                    .SingleAsync(item => item.Id == staleActionId);
+                Assert.Equal(DirectorActionStatuses.Failed, stale.Status);
+                Assert.Equal(DirectorProposalStatuses.Expired, stale.Proposal.Status);
+                Assert.Equal(1, await verifyDb.DirectorActionResults.CountAsync(item => item.DirectorActionId == staleActionId));
+                Assert.Equal(1, await verifyDb.DirectorHistoryEvents.CountAsync(item => item.DirectorActionId == staleActionId && item.EventType == DirectorHistoryEventTypes.ActionFailed));
+                Assert.False(await verifyDb.DirectorHistoryEvents.AnyAsync(item => item.DirectorActionId == staleActionId && item.EventType == DirectorHistoryEventTypes.ActionStarted));
+            }
+
+            // Revoke current project permission on a second PostgreSQL connection while
+            // the transaction is paused. Its earlier route check must not authorize a claim.
+            var (revokedAuth, revokedProjectId, revokedActionId) = await CreateApprovedPostgresScenePlanAsync(client, "Concurrent authorization revocation");
+            var revokeGate = gate.ArmNextTransactionalRead(pauseBeforeFirstRead: true);
+            var revokedExecutionTask = SendWithCsrf(client, HttpMethod.Post, $"/api/movie-director/actions/{revokedActionId}/execute", null);
+            await revokeGate.WaitUntilBlockedAsync(TimeSpan.FromSeconds(30));
+            await using (var revoker = new NpgsqlConnection(scopedConnectionString))
+            {
+                await revoker.OpenAsync();
+                Assert.NotSame(revokeGate.ValidationConnection, revoker);
+                await using var mutation = await revoker.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+                await using var readsClaim = revoker.CreateCommand();
+                readsClaim.Transaction = mutation;
+                readsClaim.CommandText = "SELECT \"Status\" FROM \"DirectorActions\" WHERE \"Id\" = @id";
+                readsClaim.Parameters.AddWithValue("id", revokedActionId);
+                Assert.NotNull(await readsClaim.ExecuteScalarAsync());
+                await using var update = revoker.CreateCommand();
+                update.Transaction = mutation;
+                update.CommandText = "UPDATE \"MovieTeamMembers\" SET \"IsProjectOwner\" = FALSE, \"Role\" = 'Writer' WHERE \"MovieProjectId\" = @projectId AND \"UserId\" = @userId";
+                update.Parameters.AddWithValue("projectId", revokedProjectId);
+                update.Parameters.AddWithValue("userId", revokedAuth.User.Id);
+                Assert.Equal(1, await update.ExecuteNonQueryAsync());
+                await mutation.CommitAsync();
+                revokeGate.Release();
+                using var response = await revokedExecutionTask;
+                Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            }
+
+            using (var verifyScope = postgresFactory.Services.CreateScope())
+            {
+                var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var revoked = await verifyDb.DirectorActions.AsNoTracking().Include(item => item.Proposal)
+                    .SingleAsync(item => item.Id == revokedActionId);
+                Assert.Equal(DirectorActionStatuses.Ready, revoked.Status);
+                Assert.Equal(DirectorProposalStatuses.Approved, revoked.Proposal.Status);
+                Assert.False(await verifyDb.DirectorActionResults.AnyAsync(item => item.DirectorActionId == revokedActionId));
+                Assert.False(await verifyDb.DirectorHistoryEvents.AnyAsync(item => item.DirectorActionId == revokedActionId && item.EventType == DirectorHistoryEventTypes.ActionStarted));
+            }
+        }
+        finally
+        {
+            await using var drop = admin.CreateCommand();
+            drop.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
+            await drop.ExecuteNonQueryAsync();
+        }
     }
 
     [Fact]
@@ -421,6 +562,20 @@ public sealed class MovieDirectorScenePlanningTests : IClassFixture<ScenePlanApi
         return action.Id;
     }
 
+    private static async Task<(AuthResponse Auth, Guid MovieProjectId, Guid ActionId)> CreateApprovedPostgresScenePlanAsync(HttpClient client, string ownerDisplayName)
+    {
+        var auth = await Register(client, ownerDisplayName);
+        var movie = await CreateMovie(client, auth.PersonalWorkspace.Id);
+        await CreateCharacter(client, movie.Project.Id);
+        await CreateStory(client, movie.Project.Id);
+        await LockGuide(client, movie.Project.Id);
+        var proposal = await SendWithCsrf<DirectorProposalResponse>(client, HttpMethod.Post,
+            $"/api/movie-director/projects/{movie.Project.Id}/proposals", new { scenePlanAction = DirectorScenePlanActionTypes.PlanScenes });
+        var approved = await SendWithCsrf<DirectorProposalDto>(client, HttpMethod.Post,
+            $"/api/movie-director/proposals/{proposal.Proposal.Id}/approve", null);
+        return (auth, movie.Project.Id, approved.Actions.Single().Id);
+    }
+
     private static async Task<AuthResponse> Register(HttpClient client, string displayName)
     {
         var response = await SendWithCsrf(client, HttpMethod.Post, "/api/auth/register", new { displayName, email = $"scene-plan-{Guid.NewGuid():N}@example.com", password = "StrongPassword!123", preferredLanguage = "en" });
@@ -476,6 +631,109 @@ public sealed class ScenePlanApiFactory : TaslimApiFactory
             services.RemoveAll<IChatCompletionService>();
             services.AddSingleton<IChatCompletionService, ValidScenePlanCompletionService>();
         });
+    }
+}
+
+internal sealed class PostgreSqlScenePlanApiFactory(string connectionString, PostgreSqlDirectorClaimGate gate) : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseEnvironment("Testing");
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<DbContextOptions<TaslimDbContext>>();
+            services.AddDbContext<TaslimDbContext>(options => options.UseNpgsql(connectionString).AddInterceptors(gate));
+            services.RemoveAll<IChatCompletionService>();
+            services.AddSingleton<IChatCompletionService, ValidScenePlanCompletionService>();
+        });
+    }
+}
+
+internal sealed class PostgreSqlDirectorClaimGate : DbCommandInterceptor
+{
+    private readonly ConcurrentQueue<ValidationRun> armed = new();
+    private ValidationRun? current;
+
+    public ValidationRun ArmNextTransactionalRead(bool pauseBeforeFirstRead = false)
+    {
+        var run = new ValidationRun(pauseBeforeFirstRead);
+        armed.Enqueue(run);
+        return run;
+    }
+
+    public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+        DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+        CancellationToken cancellationToken = default)
+    {
+        if (command.Transaction is not null && armed.TryDequeue(out var run))
+        {
+            current = run;
+            run.ObserveValidationRead(command.Connection!, command.Transaction);
+            if (run.PauseBeforeFirstRead)
+            {
+                run.SignalPaused();
+                await run.ReleaseClaim.Task.WaitAsync(cancellationToken);
+            }
+        }
+        return result;
+    }
+
+    public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+        DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+        CancellationToken cancellationToken = default)
+    {
+        var run = current;
+        if (run is not null && command.Transaction is not null
+            && command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+            && command.CommandText.Contains("DirectorActions", StringComparison.Ordinal)
+            && command.CommandText.Contains("StartedAt", StringComparison.Ordinal))
+        {
+            run.ObserveClaim(command.Connection!, command.Transaction);
+            await run.ReleaseClaim.Task.WaitAsync(cancellationToken);
+        }
+        return result;
+    }
+
+    internal sealed class ValidationRun
+    {
+        public ValidationRun(bool pauseBeforeFirstRead) => PauseBeforeFirstRead = pauseBeforeFirstRead;
+
+        private readonly TaskCompletionSource<bool> claimReached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private DbConnection? validationConnection;
+        private DbTransaction? validationTransaction;
+        private bool validationConnectionWasOpen;
+        private bool claimConnectionWasOpen;
+        private bool sameClaimConnection;
+        private bool sameClaimTransaction;
+        private int claimObserved;
+
+        public bool PauseBeforeFirstRead { get; }
+        public DbConnection? ValidationConnection => validationConnection;
+        public TaskCompletionSource<bool> ReleaseClaim { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool ValidationAndClaimUsedSameOpenTransactionAndConnection => validationConnectionWasOpen
+            && claimConnectionWasOpen && sameClaimConnection && sameClaimTransaction;
+
+        public Task WaitUntilBlockedAsync(TimeSpan timeout) => claimReached.Task.WaitAsync(timeout);
+        public void Release() => ReleaseClaim.TrySetResult(true);
+        public void SignalPaused() => claimReached.TrySetResult(true);
+
+        public void ObserveValidationRead(DbConnection connection, DbTransaction transaction)
+        {
+            validationConnection = connection;
+            validationTransaction = transaction;
+            validationConnectionWasOpen = connection.State == System.Data.ConnectionState.Open
+                && ReferenceEquals(transaction.Connection, connection);
+        }
+
+        public void ObserveClaim(DbConnection connection, DbTransaction transaction)
+        {
+            if (Interlocked.Exchange(ref claimObserved, 1) != 0) return;
+            claimConnectionWasOpen = connection.State == System.Data.ConnectionState.Open
+                && ReferenceEquals(transaction.Connection, connection);
+            sameClaimConnection = ReferenceEquals(validationConnection, connection);
+            sameClaimTransaction = ReferenceEquals(validationTransaction, transaction);
+            claimReached.TrySetResult(true);
+        }
     }
 }
 

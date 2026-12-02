@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Data;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Taslim.Api.Authorization;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
@@ -807,42 +809,22 @@ public sealed class MovieDirectorService(
             throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
         }
         if (action.Status != DirectorActionStatuses.Ready || action.Proposal.Status != DirectorProposalStatuses.Approved) throw new DirectorActionNotApprovedException();
-        if (!await IsProposalCurrentAsync(action.Proposal, userId, cancellationToken))
-        {
-            var failureCode = action.ActionType switch
-            {
-                DirectorActionTypes.EditRepairAudio => "DIRECTOR_EDIT_REPAIR_AUDIO_STALE",
-                DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots => DirectorShotPlanningFailureCodes.Stale,
-                DirectorActionTypes.ScenePlanning or DirectorActionTypes.ShotPlanning => "DIRECTOR_SCENE_PLAN_STALE",
-                _ => null,
-            };
-            if (failureCode is null)
-            {
-                await ExpireStaleProposalAsync(action.Proposal, cancellationToken);
-                throw new DirectorProposalStaleException();
-            }
-
-            var staleResult = new DirectorActionResult
-            {
-                Id = Guid.NewGuid(), DirectorActionId = action.Id, Status = DirectorActionStatuses.Failed,
-                SafeMessage = "The Director proposal is stale. Create a new proposal from the current movie planning context.", CreatedAt = DateTime.UtcNow,
-            };
-            if (!await TrySettleDirectorActionAsync(db, action, DirectorActionStatuses.Ready, staleResult, failureCode, cancellationToken, expireProposal: true))
-                throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
-            return new DirectorActionExecutionResponse(ToDto(action), ToDto(staleResult));
-        }
         var executor = executors.FirstOrDefault(item => string.Equals(item.ActionType, action.ActionType, StringComparison.OrdinalIgnoreCase));
-        if (executor is null) throw new DirectorActionExecutionException("DIRECTOR_ACTION_UNSUPPORTED", "This Director action is not available.");
         var startedAt = DateTime.UtcNow;
-        await using (var claimTransaction = await db.Database.BeginTransactionAsync(cancellationToken))
+        var claim = await TryClaimCurrentReadyActionAsync(userId, action, executor is not null, startedAt, cancellationToken);
+        if (claim.Outcome == DirectorActionClaimOutcome.Unauthorized) return null;
+        if (claim.Outcome == DirectorActionClaimOutcome.AlreadyClaimed)
+            throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
+        if (claim.Outcome == DirectorActionClaimOutcome.Stale)
         {
-            if (!await TryClaimReadyActionAsync(db, action.Id, startedAt, cancellationToken))
-                throw new DirectorActionExecutionException("DIRECTOR_ACTION_ALREADY_RUNNING", "This Director action is already running or has already completed.");
-            await db.Entry(action).ReloadAsync(cancellationToken);
-            db.DirectorHistoryEvents.Add(new DirectorHistoryEvent { Id = Guid.NewGuid(), WorkspaceId = action.WorkspaceId, DirectorActionId = action.Id, DirectorProposalId = action.DirectorProposalId, EventType = DirectorHistoryEventTypes.ActionStarted, CreatedAt = startedAt });
-            await db.SaveChangesAsync(cancellationToken);
-            await claimTransaction.CommitAsync(cancellationToken);
+            if (claim.StaleResult is not null)
+                return new DirectorActionExecutionResponse(ToDto(action), ToDto(claim.StaleResult));
+            throw new DirectorProposalStaleException();
         }
+        if (claim.Outcome == DirectorActionClaimOutcome.Unsupported)
+            throw new DirectorActionExecutionException("DIRECTOR_ACTION_UNSUPPORTED", "This Director action is not available.");
+        if (executor is null)
+            throw new DirectorActionExecutionException("DIRECTOR_ACTION_UNSUPPORTED", "This Director action is not available.");
 
         DirectorActionExecution execution;
         try { execution = await executor.ExecuteAsync(action, userId, cancellationToken); }
@@ -864,6 +846,16 @@ public sealed class MovieDirectorService(
         string? failureCode, CancellationToken cancellationToken, bool expireProposal = false)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await TrySettleDirectorActionInTransactionAsync(db, action, expectedStatus, result, failureCode, cancellationToken, expireProposal))
+            return false;
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    private static async Task<bool> TrySettleDirectorActionInTransactionAsync(
+        TaslimDbContext db, DirectorAction action, string expectedStatus, DirectorActionResult result,
+        string? failureCode, CancellationToken cancellationToken, bool expireProposal)
+    {
         // Serialize stale decisions on the proposal before touching its individual actions.
         var expiryEvent = expireProposal
             ? await MarkProposalExpiredAsync(db, action.Proposal, result.CreatedAt, cancellationToken, action.Id)
@@ -889,7 +881,6 @@ public sealed class MovieDirectorService(
             SafeDetailsJson = JsonSerializer.Serialize(new { FailureCode = failureCode }), CreatedAt = result.CreatedAt,
         });
         await db.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
         return true;
     }
 
@@ -897,17 +888,136 @@ public sealed class MovieDirectorService(
         TaslimDbContext db,
         Guid actionId,
         DateTime startedAt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? expectedContextVersion = null,
+        string? expectedContextSnapshotHash = null)
     {
-        var affected = await db.DirectorActions
+        var query = db.DirectorActions
             .Where(item => item.Id == actionId
                 && item.Status == DirectorActionStatuses.Ready
-                && item.Proposal.Status == DirectorProposalStatuses.Approved)
+                && item.Proposal.Status == DirectorProposalStatuses.Approved);
+        if (expectedContextVersion.HasValue && expectedContextSnapshotHash is not null)
+        {
+            query = query.Where(item => item.Proposal.ContextVersion == expectedContextVersion.Value
+                && item.Proposal.ContextSnapshotHash == expectedContextSnapshotHash
+                && item.Proposal.Context.ContextVersion == expectedContextVersion.Value
+                && item.Proposal.Context.SnapshotHash == expectedContextSnapshotHash);
+        }
+
+        var affected = await query
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, DirectorActionStatuses.Running)
                 .SetProperty(item => item.StartedAt, startedAt), cancellationToken);
         return affected == 1;
     }
+
+    private async Task<DirectorActionClaimAttempt> TryClaimCurrentReadyActionAsync(
+        Guid userId, DirectorAction action, bool executorAvailable, DateTime startedAt, CancellationToken cancellationToken)
+    {
+        const int maxSerializationAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+
+                // Authorization and proposal freshness are deliberately read again inside the
+                // same serializable transaction as the Ready->Running CAS. The earlier route
+                // authorization only preserves the existing not-found behavior for denied users.
+                DetachTrackedProjectAuthorization(userId, action.MovieProjectId);
+                if (!await authorization.CanAsync(userId, action.MovieProjectId, MovieOperationalActions.DirectorProposalExecution, cancellationToken))
+                    return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.Unauthorized);
+
+                var proposal = await db.DirectorProposals.AsNoTracking()
+                    .FirstOrDefaultAsync(item => item.Id == action.DirectorProposalId
+                        && item.MovieProjectId == action.MovieProjectId && item.WorkspaceId == action.WorkspaceId, cancellationToken);
+                if (proposal is null || proposal.Status != DirectorProposalStatuses.Approved)
+                    return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.AlreadyClaimed);
+
+                if (!await IsProposalCurrentAsync(proposal, userId, cancellationToken))
+                {
+                    var failureCode = StaleFailureCode(action.ActionType);
+                    if (failureCode is null)
+                    {
+                        var expiryEvent = await MarkProposalExpiredAsync(db, action.Proposal, DateTime.UtcNow, cancellationToken);
+                        if (expiryEvent is null) return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.AlreadyClaimed);
+                        db.DirectorHistoryEvents.Add(expiryEvent);
+                        await db.SaveChangesAsync(cancellationToken);
+                        await transaction.CommitAsync(cancellationToken);
+                        return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.Stale);
+                    }
+
+                    var staleResult = new DirectorActionResult
+                    {
+                        Id = Guid.NewGuid(), DirectorActionId = action.Id, Status = DirectorActionStatuses.Failed,
+                        SafeMessage = "The Director proposal is stale. Create a new proposal from the current movie planning context.", CreatedAt = DateTime.UtcNow,
+                    };
+                    if (!await TrySettleDirectorActionInTransactionAsync(db, action, DirectorActionStatuses.Ready,
+                        staleResult, failureCode, cancellationToken, expireProposal: true))
+                        return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.AlreadyClaimed);
+                    await transaction.CommitAsync(cancellationToken);
+                    return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.Stale, staleResult);
+                }
+
+                if (!executorAvailable)
+                    return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.Unsupported);
+
+                if (!await TryClaimReadyActionAsync(db, action.Id, startedAt, cancellationToken,
+                    proposal.ContextVersion, proposal.ContextSnapshotHash))
+                    return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.AlreadyClaimed);
+                await db.Entry(action).ReloadAsync(cancellationToken);
+                db.DirectorHistoryEvents.Add(new DirectorHistoryEvent
+                {
+                    Id = Guid.NewGuid(), WorkspaceId = action.WorkspaceId, DirectorActionId = action.Id,
+                    DirectorProposalId = action.DirectorProposalId, EventType = DirectorHistoryEventTypes.ActionStarted,
+                    CreatedAt = startedAt,
+                });
+                await db.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return new DirectorActionClaimAttempt(DirectorActionClaimOutcome.Claimed);
+            }
+            catch (Exception exception) when (IsSerializationFailure(exception) && attempt < maxSerializationAttempts)
+            {
+                // A concurrent Movie edit or permission change can invalidate the snapshot
+                // after validation. Retry from a new serializable snapshot so it is re-read
+                // before any executor is invoked.
+            }
+        }
+    }
+
+    private void DetachTrackedProjectAuthorization(Guid userId, Guid movieProjectId)
+    {
+        var members = db.ChangeTracker.Entries<MovieTeamMember>()
+            .Where(entry => entry.Entity.UserId == userId && entry.Entity.MovieProjectId == movieProjectId)
+            .ToArray();
+        if (members.Length == 0) return;
+
+        var memberIds = members.Select(entry => entry.Entity.Id).ToHashSet();
+        foreach (var permission in db.ChangeTracker.Entries<MovieTeamMemberPermission>()
+            .Where(entry => memberIds.Contains(entry.Entity.MovieTeamMemberId)).ToArray())
+            permission.State = EntityState.Detached;
+        foreach (var member in members)
+            member.State = EntityState.Detached;
+    }
+
+    private static string? StaleFailureCode(string actionType) => actionType switch
+    {
+        DirectorActionTypes.EditRepairAudio => "DIRECTOR_EDIT_REPAIR_AUDIO_STALE",
+        DirectorShotPlanningActionTypes.ProposeShots or DirectorShotPlanningActionTypes.RegenerateShots => DirectorShotPlanningFailureCodes.Stale,
+        DirectorActionTypes.ScenePlanning or DirectorActionTypes.ShotPlanning => "DIRECTOR_SCENE_PLAN_STALE",
+        _ => null,
+    };
+
+    private static bool IsSerializationFailure(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure }) return true;
+        return false;
+    }
+
+    private enum DirectorActionClaimOutcome { Claimed, Stale, Unauthorized, AlreadyClaimed, Unsupported }
+
+    private sealed record DirectorActionClaimAttempt(DirectorActionClaimOutcome Outcome, DirectorActionResult? StaleResult = null);
 
     /// <summary>
     /// A Running claim becomes eligible for recovery after this interval. A late executor must
