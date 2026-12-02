@@ -397,6 +397,10 @@ public sealed class MovieMissingInsertDecisionReviewConcurrencyPostgresTests : I
         var shotId = Guid.NewGuid();
         var takeId = Guid.NewGuid();
         var decisionId = Guid.NewGuid();
+        var timelineId = Guid.NewGuid();
+        var revisionId = Guid.NewGuid();
+        var trackId = Guid.NewGuid();
+        var gapItemId = Guid.NewGuid();
 
         db.Users.Add(new ApplicationUser { Id = firstReviewer, UserName = "reviewer-a", NormalizedUserName = "REVIEWER-A", DisplayName = "Reviewer A", CreatedAt = now, UpdatedAt = now });
         db.Users.Add(new ApplicationUser { Id = secondReviewer, UserName = "reviewer-b", NormalizedUserName = "REVIEWER-B", DisplayName = "Reviewer B", CreatedAt = now, UpdatedAt = now });
@@ -412,17 +416,51 @@ public sealed class MovieMissingInsertDecisionReviewConcurrencyPostgresTests : I
         // SelectedAt timestamp alone satisfies ValidateSourceAsync's selected-source check.
         db.MovieShots.Add(new MovieShot { Id = shotId, MovieSceneId = sceneId, Sequence = 1, Description = "Grounding shot", CreatedAt = now, UpdatedAt = now });
         db.MovieTakes.Add(new MovieTake { Id = takeId, MovieShotId = shotId, VersionNumber = 1, Label = "Selected take", Status = MovieTakeStatuses.Selected, SelectedAt = now, CreatedAt = now, UpdatedAt = now });
+        db.MovieTimelines.Add(new MovieTimeline
+        {
+            Id = timelineId, MovieProjectId = movieId, CurrentRevisionNumber = 1, CreatedAt = now, UpdatedAt = now,
+            Revisions =
+            [
+                new MovieTimelineRevision
+                {
+                    Id = revisionId, MovieTimelineId = timelineId, RevisionNumber = 1,
+                    Status = MovieTimelineRevisionStatuses.Draft, CreatedByUserId = firstReviewer,
+                    CreatedAt = now, UpdatedAt = now,
+                    Tracks =
+                    [
+                        new MovieTimelineTrack
+                        {
+                            Id = trackId, MovieTimelineRevisionId = revisionId, TrackNumber = 1,
+                            Kind = MovieTimelineTrackKinds.Video,
+                            Items =
+                            [
+                                new MovieTimelineItem
+                                {
+                                    Id = gapItemId, MovieTimelineTrackId = trackId, Sequence = 0,
+                                    Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 0,
+                                    TimelineOutMilliseconds = 1_000, DurationMilliseconds = 1_000,
+                                    CreatedAt = now, UpdatedAt = now,
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        });
         db.MovieMissingInsertDecisions.Add(new MovieMissingInsertDecision
         {
             Id = decisionId, MovieProjectId = movieId, ProposalId = Guid.NewGuid(), GapId = Guid.NewGuid(),
-            TimelineRevisionId = Guid.NewGuid(), TimelineRevisionNumber = 2, TrackId = Guid.NewGuid(),
-            TimelineInMilliseconds = 1_000, TimelineOutMilliseconds = 2_000, SceneId = sceneId,
+            TimelineRevisionId = revisionId, TimelineRevisionNumber = 1, TrackId = trackId,
+            AfterTimelineItemId = gapItemId, TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000, SceneId = sceneId,
             AnchorShotId = shotId, AnchorTakeId = takeId, ProductionKitHash = "kit-hash",
             ContractVersion = MovieMissingInsertPlanner.ContractVersion, InsertType = MovieMissingInsertProposalTypes.Detail,
             DurationMilliseconds = 1_000, Description = "Bounded proposal", Purpose = "Review race",
             ProposalGroundingJson = "{}", ContinuityAnchorJson = "{}", ScreenDirectionAnchorJson = "{}",
             Status = MovieMissingInsertDecisionStatuses.PendingReview, CreatedByUserId = firstReviewer, CreatedAt = now,
         });
+        await db.SaveChangesAsync();
+        var timeline = await db.MovieTimelines.SingleAsync(item => item.Id == timelineId);
+        timeline.CurrentRevisionId = revisionId;
         await db.SaveChangesAsync();
         return new Fixture(decisionId, firstReviewer, secondReviewer, takeId);
     }

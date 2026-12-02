@@ -102,18 +102,38 @@ public sealed class MovieMissingInsertDecisionService(
         if (decision.Status != MovieMissingInsertDecisionStatuses.PendingReview)
             throw Invalid("MOVIE_INSERT_REVIEW_STATE_INVALID", "Only a pending missing-insert decision can be reviewed.");
 
+        await using var transaction = outcome == MovieMissingInsertDecisionStatuses.Approved
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+
         // Approval sources are validated before anything is persisted, so a review that cannot
         // produce a server-grounded source leaves the decision untouched in PendingReview.
         Guid? selectedTakeId = null;
         Guid? selectedSelectId = null;
         if (outcome == MovieMissingInsertDecisionStatuses.Approved)
         {
+            var currentRevision = await LockCurrentTimelineRevisionAsync(decision, cancellationToken);
+            var targetTrack = await SnapshotTrackAsync(currentRevision, decision.TrackId, cancellationToken);
+            var currentDuration = TimelineDuration(currentRevision);
+            if (targetTrack is null || !MovieMissingInsertPlanner.HasExactGapAnchors(
+                    targetTrack,
+                    currentDuration,
+                    decision.TimelineInMilliseconds,
+                    decision.TimelineOutMilliseconds,
+                    decision.BeforeTimelineItemId,
+                    decision.AfterTimelineItemId,
+                    decision.BeforeShotId,
+                    decision.AfterShotId))
+                throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The saved insert gap no longer matches the current draft timeline.");
+
             var takeId = request.TakeId ?? decision.AnchorTakeId;
             if (takeId is not Guid groundedTakeId)
                 throw Invalid("MOVIE_INSERT_SOURCE_REQUIRED", "Approval requires a server-grounded selected take.");
             if (decision.AnchorTakeId != groundedTakeId)
                 throw Invalid("MOVIE_INSERT_SOURCE_NOT_GROUNDED", "The selected take must be the take grounded by the server planner.");
-            var selection = await ValidateSourceAsync(decision, groundedTakeId, request.SelectId ?? decision.AnchorSelectId, cancellationToken);
+            var requestedSelectId = request.SelectId ?? decision.AnchorSelectId;
+            await LockSourceSelectAsync(requestedSelectId, cancellationToken);
+            var selection = await ValidateSourceAsync(decision, groundedTakeId, requestedSelectId, cancellationToken);
             selectedTakeId = selection.TakeId;
             selectedSelectId = selection.SelectId;
         }
@@ -151,6 +171,7 @@ public sealed class MovieMissingInsertDecisionService(
         decision.SelectedTakeId = selectedTakeId;
         decision.SelectedSelectId = selectedSelectId;
         var persisted = await db.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == decisionId, cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return ToDto(persisted);
     }
 
@@ -219,6 +240,7 @@ public sealed class MovieMissingInsertDecisionService(
         if (package is null || !string.Equals(package.PackageHash, decision.ProductionKitHash, StringComparison.Ordinal))
             throw Conflict("MOVIE_INSERT_PRODUCTION_KIT_STALE", "The grounded Production Kit changed after this decision was reviewed.");
         await ValidateContinuityAnchorsAsync(decision, cancellationToken);
+        await LockSourceSelectAsync(decision.SelectedSelectId, cancellationToken);
         var source = await ValidateSourceAsync(decision, selectedTakeId, decision.SelectedSelectId, cancellationToken);
         var duration = source.SelectDurationMilliseconds ?? decision.DurationMilliseconds;
         if (duration != decision.DurationMilliseconds)
@@ -228,27 +250,9 @@ public sealed class MovieMissingInsertDecisionService(
         if (targetTrack is null || targetTrack.IsMuted)
             throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The planned video track is no longer active on the canonical revision.");
 
-        var sourceTakeIds = current.Tracks.SelectMany(item => item.Items).Where(item => item.SourceTakeId.HasValue)
-            .Select(item => item.SourceTakeId!.Value).Distinct().ToArray();
-        var shotIdsByTake = await db.MovieTakes.AsNoTracking()
-            .Where(item => sourceTakeIds.Contains(item.Id))
-            .ToDictionaryAsync(item => item.Id, item => item.MovieShotId, cancellationToken);
-        var targetTrackSnapshot = new MovieMissingInsertTimelineTrackSnapshot(
-            targetTrack.Id,
-            targetTrack.TrackNumber,
-            targetTrack.Kind,
-            targetTrack.IsMuted,
-            targetTrack.Items.Select(item => new MovieMissingInsertTimelineItemSnapshot(
-                item.Id,
-                item.Kind,
-                item.SourceTakeId is Guid takeId && shotIdsByTake.TryGetValue(takeId, out var shotId) ? shotId : null,
-                item.SourceTakeId,
-                item.TimelineInMilliseconds,
-                item.TimelineOutMilliseconds,
-                item.SourceSelectId)).ToArray());
-        var currentDuration = Math.Max(current.DurationMilliseconds,
-            current.Tracks.SelectMany(item => item.Items).Select(item => item.TimelineOutMilliseconds).DefaultIfEmpty(0).Max());
-        if (!MovieMissingInsertPlanner.HasExactGapAnchors(
+        var targetTrackSnapshot = await SnapshotTrackAsync(current, targetTrack.Id, cancellationToken);
+        var currentDuration = TimelineDuration(current);
+        if (targetTrackSnapshot is null || !MovieMissingInsertPlanner.HasExactGapAnchors(
                 targetTrackSnapshot,
                 currentDuration,
                 decision.TimelineInMilliseconds,
@@ -266,8 +270,8 @@ public sealed class MovieMissingInsertDecisionService(
         {
             var items = track.Items.OrderBy(item => item.Sequence)
                 .Where(item => !(track.Id == decision.TrackId && item.Kind == MovieTimelineItemKinds.Gap
-                    && item.TimelineInMilliseconds == decision.TimelineInMilliseconds
-                    && item.TimelineOutMilliseconds == decision.TimelineOutMilliseconds))
+                    && Overlaps(item.TimelineInMilliseconds, item.TimelineOutMilliseconds,
+                        decision.TimelineInMilliseconds, decision.TimelineOutMilliseconds)))
                 .Select(ToTimelineItemRequest)
                 .ToList();
             if (track.Id == decision.TrackId)
@@ -341,7 +345,7 @@ public sealed class MovieMissingInsertDecisionService(
     {
         if (decision.AnchorSelectId is Guid anchorSelectId && selectId != anchorSelectId)
             throw Conflict("MOVIE_INSERT_SELECT_NOT_GROUNDED", "The selected range must match the range grounded by the server planner.");
-        var take = await db.MovieTakes
+        var take = await db.MovieTakes.AsNoTracking()
             .Include(item => item.MovieShot).ThenInclude(item => item.Scene)
             .Include(item => item.Asset)
             .Include(item => item.MovieClip).ThenInclude(item => item!.Asset)
@@ -357,6 +361,86 @@ public sealed class MovieMissingInsertDecisionService(
             if (select is null) throw Conflict("MOVIE_INSERT_SELECT_STALE", "The selected take range is no longer approved.");
         }
         return new SourceSelection(take.Id, select?.Id, select?.DurationMilliseconds);
+    }
+
+    private async Task<MovieTimelineRevision> LockCurrentTimelineRevisionAsync(MovieMissingInsertDecision decision, CancellationToken cancellationToken)
+    {
+        var snapshot = await MovieTimelineWriteCoordination.ReadAsync(db, decision.MovieProjectId, cancellationToken);
+        if (snapshot is null)
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was materialized.");
+
+        var lockedTimeline = await MovieTimelineWriteCoordination.LockAsync(db, snapshot, cancellationToken);
+        if (lockedTimeline is null
+            || !MovieTimelineWriteCoordination.Matches(lockedTimeline, snapshot)
+            || lockedTimeline.CurrentRevisionId != decision.TimelineRevisionId
+            || lockedTimeline.CurrentRevisionNumber != decision.TimelineRevisionNumber)
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was materialized.");
+
+        var current = await db.MovieTimelineRevisions.AsNoTracking()
+            .Include(item => item.Tracks).ThenInclude(item => item.Items)
+            .SingleOrDefaultAsync(item => item.Id == snapshot.CurrentRevisionId && item.MovieTimelineId == snapshot.TimelineId, cancellationToken);
+        if (current is null || current.Id != decision.TimelineRevisionId || current.RevisionNumber != decision.TimelineRevisionNumber)
+            throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was materialized.");
+        return current;
+    }
+
+    private async Task<MovieMissingInsertTimelineTrackSnapshot?> SnapshotTrackAsync(
+        MovieTimelineRevision revision,
+        Guid trackId,
+        CancellationToken cancellationToken)
+    {
+        var track = revision.Tracks.SingleOrDefault(item => item.Id == trackId);
+        if (track is null) return null;
+
+        var sourceTakeIds = track.Items.Where(item => item.SourceTakeId.HasValue)
+            .Select(item => item.SourceTakeId!.Value).Distinct().ToArray();
+        var shotIdsByTake = sourceTakeIds.Length == 0
+            ? new Dictionary<Guid, Guid>()
+            : await db.MovieTakes.AsNoTracking()
+                .Where(item => sourceTakeIds.Contains(item.Id))
+                .ToDictionaryAsync(item => item.Id, item => item.MovieShotId, cancellationToken);
+
+        return new MovieMissingInsertTimelineTrackSnapshot(
+            track.Id,
+            track.TrackNumber,
+            track.Kind,
+            track.IsMuted,
+            track.Items.Select(item => new MovieMissingInsertTimelineItemSnapshot(
+                item.Id,
+                item.Kind,
+                item.SourceTakeId is Guid takeId && shotIdsByTake.TryGetValue(takeId, out var shotId) ? shotId : null,
+                item.SourceTakeId,
+                item.TimelineInMilliseconds,
+                item.TimelineOutMilliseconds,
+                item.SourceSelectId)).ToArray());
+    }
+
+    private static int TimelineDuration(MovieTimelineRevision revision) => Math.Max(
+        revision.DurationMilliseconds,
+        revision.Tracks.SelectMany(item => item.Items).Select(item => item.TimelineOutMilliseconds).DefaultIfEmpty(0).Max());
+
+    private async Task LockSourceSelectAsync(Guid? selectId, CancellationToken cancellationToken)
+    {
+        if (selectId is not Guid id) return;
+
+        MovieTakeSelect? select;
+        if (db.Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL")
+        {
+            // Take-select review/revocation updates this same row. Holding its row lock through
+            // decision review/apply makes the source-status check and timeline commit one ordered
+            // operation instead of a check-then-use window.
+            select = await db.MovieTakeSelects
+                .FromSqlInterpolated($"SELECT * FROM \"MovieTakeSelects\" WHERE \"Id\" = {id} FOR UPDATE")
+                .AsNoTracking()
+                .SingleOrDefaultAsync(cancellationToken);
+        }
+        else
+        {
+            select = await db.MovieTakeSelects.AsNoTracking().SingleOrDefaultAsync(item => item.Id == id, cancellationToken);
+        }
+
+        if (select?.Status != MovieTakeSelectStatuses.Approved)
+            throw Conflict("MOVIE_INSERT_SELECT_STALE", "The approved source range was revoked or changed after review.");
     }
 
     private static MovieTimelineItemRequest ToTimelineItemRequest(MovieTimelineItem item) => new()

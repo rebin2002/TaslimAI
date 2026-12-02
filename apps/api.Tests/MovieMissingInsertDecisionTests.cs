@@ -332,6 +332,219 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     }
 
     [DisposablePostgresFact]
+    public async Task Apply_replaces_every_explicit_segment_of_one_merged_gap()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        await using (var seedDb = CreateApplyDb(connection))
+            fixture = await SeedApplyFixtureAsync(seedDb, segmentedGap: true);
+
+        await using (var applyDb = CreateApplyDb(connection))
+        {
+            var access = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+            var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+            var service = new MovieMissingInsertDecisionService(applyDb, access, null!, references, new MovieTimelineService(applyDb, access));
+            var applied = await service.ApplyAsync(fixture.UserId, fixture.DecisionId, CancellationToken.None);
+            Assert.Equal(MovieMissingInsertDecisionStatuses.Applied, applied!.Status);
+        }
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var appliedDecision = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId);
+        var items = await verifyDb.MovieTimelineItems.AsNoTracking()
+            .Where(item => item.Track.MovieTimelineRevisionId == appliedDecision.AppliedTimelineRevisionId)
+            .ToArrayAsync();
+        var inserted = Assert.Single(items);
+        Assert.Equal(MovieTimelineItemKinds.VisualTake, inserted.Kind);
+        Assert.Equal(fixture.TakeId, inserted.SourceTakeId);
+        Assert.DoesNotContain(items, item => item.Kind == MovieTimelineItemKinds.Gap);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Apply_rejects_a_decision_when_its_gap_has_merged_with_an_adjacent_range()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        await using (var editDb = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(editDb);
+            var access = new MovieCollaborationAccess(editDb, new WorkspaceAccessService(editDb));
+            var timeline = new MovieTimelineService(editDb, access);
+            await timeline.AddItemAsync(fixture.UserId, fixture.TrackId, new MovieTimelineItemRequest
+            {
+                Kind = MovieTimelineItemKinds.Gap,
+                TimelineInMilliseconds = 1_000,
+                TimelineOutMilliseconds = 2_000,
+            }, CancellationToken.None);
+        }
+
+        await using (var applyDb = CreateApplyDb(connection))
+        {
+            var access = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+            var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+            var service = new MovieMissingInsertDecisionService(applyDb, access, null!, references, new MovieTimelineService(applyDb, access));
+            var stale = await Assert.ThrowsAsync<MovieMissingInsertDecisionException>(() =>
+                service.ApplyAsync(fixture.UserId, fixture.DecisionId, CancellationToken.None));
+            Assert.Equal("MOVIE_INSERT_TIMELINE_STALE", stale.Code);
+            Assert.True(stale.IsConflict);
+        }
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var timelineRow = await verifyDb.MovieTimelines.AsNoTracking().SingleAsync(item => item.MovieProjectId == fixture.MovieId);
+        var persisted = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId);
+        Assert.Equal(fixture.RevisionId, timelineRow.CurrentRevisionId);
+        Assert.Equal(1, timelineRow.CurrentRevisionNumber);
+        Assert.Equal(1, await verifyDb.MovieTimelineRevisions.CountAsync(item => item.MovieTimelineId == timelineRow.Id));
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, persisted.Status);
+        Assert.Null(persisted.AppliedTimelineRevisionId);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Review_endpoint_returns_conflict_instead_of_approving_a_stale_timeline_decision()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        ApplyFixture fixture;
+        await using (var setup = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(setup);
+            var decision = await setup.MovieMissingInsertDecisions.SingleAsync(item => item.Id == fixture.DecisionId);
+            decision.Status = MovieMissingInsertDecisionStatuses.PendingReview;
+            decision.SelectedTakeId = null;
+            decision.SelectedSelectId = null;
+            await setup.SaveChangesAsync();
+        }
+
+        await using (var editDb = CreateApplyDb(connection))
+        {
+            var access = new MovieCollaborationAccess(editDb, new WorkspaceAccessService(editDb));
+            var timeline = new MovieTimelineService(editDb, access);
+            var advanced = await timeline.CreateRevisionAsync(fixture.UserId, fixture.MovieId,
+                new MovieTimelineRevisionRequest { BaseRevisionId = fixture.RevisionId, Label = "New current cut" },
+                CancellationToken.None);
+            Assert.NotNull(advanced);
+        }
+
+        await using (var reviewDb = CreateApplyDb(connection))
+        {
+            var result = await MovieController(reviewDb, fixture).ReviewMissingInsertDecision(fixture.DecisionId,
+                new MovieMissingInsertReviewRequest { Decision = MovieMissingInsertDecisionStatuses.Approved, TakeId = fixture.TakeId },
+                CancellationToken.None);
+            var conflict = Assert.IsType<ObjectResult>(result);
+            Assert.Equal(StatusCodes.Status409Conflict, conflict.StatusCode);
+            Assert.Equal("MOVIE_INSERT_TIMELINE_STALE", Assert.IsType<ErrorEnvelope>(conflict.Value).Error.Code);
+        }
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var persisted = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.PendingReview, persisted.Status);
+        Assert.Null(persisted.ReviewedByUserId);
+        Assert.Null(persisted.SelectedTakeId);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Review_waiting_for_timeline_lock_conflicts_after_a_revision_writer_advances_first()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = timeout.Token;
+        ApplyFixture fixture;
+        await using (var setup = CreateApplyDb(connection))
+        {
+            fixture = await SeedApplyFixtureAsync(setup);
+            var decision = await setup.MovieMissingInsertDecisions.SingleAsync(item => item.Id == fixture.DecisionId, ct);
+            decision.Status = MovieMissingInsertDecisionStatuses.PendingReview;
+            decision.SelectedTakeId = null;
+            decision.SelectedSelectId = null;
+            await setup.SaveChangesAsync(ct);
+        }
+
+        var pause = new PauseBeforeTimelineLock();
+        await using var reviewDb = CreateApplyDb(connection, pause);
+        var controller = MovieController(reviewDb, fixture);
+        var review = controller.ReviewMissingInsertDecision(fixture.DecisionId,
+            new MovieMissingInsertReviewRequest { Decision = MovieMissingInsertDecisionStatuses.Approved, TakeId = fixture.TakeId }, ct);
+
+        try
+        {
+            await pause.Arrived.Task.WaitAsync(ct);
+            Assert.False(review.IsCompleted, "Approval must wait at the canonical timeline pointer lock.");
+
+            await using var writerDb = CreateApplyDb(connection);
+            var access = new MovieCollaborationAccess(writerDb, new WorkspaceAccessService(writerDb));
+            var advanced = await new MovieTimelineService(writerDb, access).CreateRevisionAsync(fixture.UserId, fixture.MovieId,
+                new MovieTimelineRevisionRequest { BaseRevisionId = fixture.RevisionId, Label = "Concurrent current cut" }, ct);
+            Assert.NotNull(advanced);
+        }
+        finally
+        {
+            pause.Release.TrySetResult();
+        }
+
+        var conflict = Assert.IsType<ObjectResult>(await review.WaitAsync(ct));
+        Assert.Equal(StatusCodes.Status409Conflict, conflict.StatusCode);
+        Assert.Equal("MOVIE_INSERT_TIMELINE_STALE", Assert.IsType<ErrorEnvelope>(conflict.Value).Error.Code);
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var decisionRow = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId, ct);
+        var timelineRow = await verifyDb.MovieTimelines.AsNoTracking().SingleAsync(item => item.MovieProjectId == fixture.MovieId, ct);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.PendingReview, decisionRow.Status);
+        Assert.Null(decisionRow.ReviewedByUserId);
+        Assert.NotEqual(fixture.RevisionId, timelineRow.CurrentRevisionId);
+        Assert.Equal(2, timelineRow.CurrentRevisionNumber);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Apply_waits_for_source_range_revocation_and_then_fails_closed()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = timeout.Token;
+        ApplyFixture fixture;
+        await using (var seedDb = CreateApplyDb(connection))
+            fixture = await SeedApplyFixtureAsync(seedDb, withSelect: true);
+
+        await using var revokeDb = CreateApplyDb(connection);
+        await using var revokeTransaction = await revokeDb.Database.BeginTransactionAsync(ct);
+        var revokeAccess = new MovieCollaborationAccess(revokeDb, new WorkspaceAccessService(revokeDb));
+        var revokedRange = await new MovieTakeSelectService(revokeDb, revokeAccess).ReviewAsync(
+            fixture.UserId, fixture.MovieId, fixture.TakeId, fixture.SelectId!.Value,
+            new MovieTakeSelectReviewRequest { Decision = MovieTakeSelectStatuses.Rejected, Comment = "Revoked during apply race test" }, ct);
+        Assert.Equal(MovieTakeSelectStatuses.Rejected, revokedRange!.Status);
+        var revocationCommitted = false;
+
+        var observer = new ObserveSourceSelectLock();
+        await using var applyDb = CreateApplyDb(connection, observer);
+        var access = new MovieCollaborationAccess(applyDb, new WorkspaceAccessService(applyDb));
+        var references = new StaticReferencePackageService(fixture.MovieId, fixture.SceneId, fixture.ShotId, "kit-hash");
+        var service = new MovieMissingInsertDecisionService(applyDb, access, null!, references, new MovieTimelineService(applyDb, access));
+        var apply = service.ApplyAsync(fixture.UserId, fixture.DecisionId, ct);
+
+        try
+        {
+            await observer.SelectLockAttempted.Task.WaitAsync(ct);
+            var completedBeforeRevocation = await Task.WhenAny(apply, Task.Delay(TimeSpan.FromMilliseconds(200), ct)) == apply;
+            Assert.False(completedBeforeRevocation, "Apply must wait for the source-range row whose revocation is being committed.");
+            await revokeTransaction.CommitAsync(ct);
+            revocationCommitted = true;
+
+            var stale = await Assert.ThrowsAsync<MovieMissingInsertDecisionException>(() => apply);
+            Assert.Equal("MOVIE_INSERT_SELECT_STALE", stale.Code);
+            Assert.True(stale.IsConflict);
+        }
+        finally
+        {
+            if (!revocationCommitted) await revokeTransaction.RollbackAsync(CancellationToken.None);
+        }
+
+        await using var verifyDb = CreateApplyDb(connection);
+        var persistedDecision = await verifyDb.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == fixture.DecisionId, ct);
+        var timeline = await verifyDb.MovieTimelines.AsNoTracking().SingleAsync(item => item.MovieProjectId == fixture.MovieId, ct);
+        Assert.Equal(MovieMissingInsertDecisionStatuses.Approved, persistedDecision.Status);
+        Assert.Null(persistedDecision.AppliedTimelineRevisionId);
+        Assert.Equal(fixture.RevisionId, timeline.CurrentRevisionId);
+        Assert.Equal(1, await verifyDb.MovieTimelineRevisions.CountAsync(item => item.MovieTimelineId == timeline.Id, ct));
+    }
+
+    [DisposablePostgresFact]
     public async Task Apply_rejects_a_changed_approved_story_revision_without_publishing()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
@@ -825,6 +1038,20 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         }
     }
 
+    private sealed class ObserveSourceSelectLock : DbCommandInterceptor
+    {
+        public TaskCompletionSource SelectLockAttempted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FROM \"MovieTakeSelects\"", StringComparison.Ordinal)
+                && command.CommandText.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase))
+                SelectLockAttempted.TrySetResult();
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private static MovieStudioController MovieController(TaslimDbContext db, ApplyFixture fixture)
     {
         var access = new MovieCollaborationAccess(db, new WorkspaceAccessService(db));
@@ -851,7 +1078,11 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         return new TaslimDbContext(options.Options);
     }
 
-    private static async Task<ApplyFixture> SeedApplyFixtureAsync(TaslimDbContext db, bool withNeighbors = false)
+    private static async Task<ApplyFixture> SeedApplyFixtureAsync(
+        TaslimDbContext db,
+        bool withNeighbors = false,
+        bool segmentedGap = false,
+        bool withSelect = false)
     {
         db.Database.EnsureCreated();
         var now = DateTime.UtcNow;
@@ -866,6 +1097,8 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         var trackId = Guid.NewGuid();
         var decisionId = Guid.NewGuid();
         var gapItemId = Guid.NewGuid();
+        var adjacentGapItemId = Guid.NewGuid();
+        var sourceSelectId = withSelect ? Guid.NewGuid() : (Guid?)null;
         var beforeNeighborItemId = Guid.NewGuid();
         var afterNeighborItemId = Guid.NewGuid();
         db.Users.Add(new ApplicationUser { Id = userId, UserName = "apply-owner", NormalizedUserName = "APPLY-OWNER", DisplayName = "Apply Owner", CreatedAt = now, UpdatedAt = now });
@@ -890,6 +1123,13 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         db.StoredFiles.Add(file);
         db.Assets.Add(asset);
         db.MovieTakes.Add(new MovieTake { Id = takeId, MovieShotId = shotId, AssetId = asset.Id, VersionNumber = 1, Label = "Selected take", Status = MovieTakeStatuses.Selected, SelectedAt = now, CreatedAt = now, UpdatedAt = now });
+        if (sourceSelectId is Guid approvedSelectId)
+            db.MovieTakeSelects.Add(new MovieTakeSelect
+            {
+                Id = approvedSelectId, MovieTakeId = takeId, SelectNumber = 1, Label = "Approved source range",
+                Status = MovieTakeSelectStatuses.Approved, StartMilliseconds = 0, EndMilliseconds = 1_000,
+                CreatedByUserId = userId, CreatedAt = now, UpdatedAt = now,
+            });
         db.MovieTimelines.Add(new MovieTimeline
         {
             Id = timelineId, MovieProjectId = movieId, CurrentRevisionNumber = 1, CreatedAt = now, UpdatedAt = now,
@@ -909,7 +1149,12 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
                                     new MovieTimelineItem { Id = beforeNeighborItemId, MovieTimelineTrackId = trackId, Sequence = 0, Kind = MovieTimelineItemKinds.VisualTake, SourceTakeId = takeId, TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000, SourceInMilliseconds = 0, SourceOutMilliseconds = 1_000, DurationMilliseconds = 1_000, CreatedAt = now, UpdatedAt = now },
                                     new MovieTimelineItem { Id = afterNeighborItemId, MovieTimelineTrackId = trackId, Sequence = 1, Kind = MovieTimelineItemKinds.VisualTake, SourceTakeId = takeId, TimelineInMilliseconds = 2_000, TimelineOutMilliseconds = 3_000, SourceInMilliseconds = 0, SourceOutMilliseconds = 1_000, DurationMilliseconds = 1_000, CreatedAt = now, UpdatedAt = now },
                                 ]
-                                : [new MovieTimelineItem { Id = gapItemId, MovieTimelineTrackId = trackId, Sequence = 0, Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000, DurationMilliseconds = 1_000, CreatedAt = now, UpdatedAt = now }],
+                                : segmentedGap
+                                    ? [
+                                        new MovieTimelineItem { Id = gapItemId, MovieTimelineTrackId = trackId, Sequence = 0, Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 0, TimelineOutMilliseconds = 500, DurationMilliseconds = 500, CreatedAt = now, UpdatedAt = now },
+                                        new MovieTimelineItem { Id = adjacentGapItemId, MovieTimelineTrackId = trackId, Sequence = 1, Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 500, TimelineOutMilliseconds = 1_000, DurationMilliseconds = 500, CreatedAt = now, UpdatedAt = now },
+                                    ]
+                                    : [new MovieTimelineItem { Id = gapItemId, MovieTimelineTrackId = trackId, Sequence = 0, Kind = MovieTimelineItemKinds.Gap, TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000, DurationMilliseconds = 1_000, CreatedAt = now, UpdatedAt = now }],
                         },
                     ],
                 },
@@ -926,14 +1171,16 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         db.MovieMissingInsertDecisions.Add(new MovieMissingInsertDecision
         {
             Id = decisionId, MovieProjectId = movieId, ProposalId = Guid.NewGuid(), GapId = Guid.NewGuid(), TimelineRevisionId = revisionId, TimelineRevisionNumber = 1,
-            TrackId = trackId, BeforeTimelineItemId = withNeighbors ? beforeNeighborItemId : null, AfterTimelineItemId = withNeighbors ? afterNeighborItemId : gapItemId,
-            TimelineInMilliseconds = withNeighbors ? 1_000 : 0, TimelineOutMilliseconds = withNeighbors ? 2_000 : 1_000, BeforeShotId = beforeShotId, AfterShotId = afterShotId, SceneId = sceneId, AnchorShotId = shotId,
-            AnchorTakeId = takeId, SelectedTakeId = takeId, ProductionKitHash = "kit-hash", ContractVersion = MovieMissingInsertPlanner.ContractVersion,
+            TrackId = trackId, BeforeTimelineItemId = withNeighbors ? beforeNeighborItemId : null,
+            AfterTimelineItemId = withNeighbors ? afterNeighborItemId : segmentedGap ? adjacentGapItemId : gapItemId,
+            TimelineInMilliseconds = withNeighbors ? 1_000 : 0, TimelineOutMilliseconds = withNeighbors ? 2_000 : 1_000, BeforeShotId = beforeShotId, AfterShotId = afterShotId, SceneId = sceneId,
+            AnchorShotId = shotId, AnchorTakeId = takeId, AnchorSelectId = sourceSelectId,
+            SelectedTakeId = takeId, SelectedSelectId = sourceSelectId, ProductionKitHash = "kit-hash", ContractVersion = MovieMissingInsertPlanner.ContractVersion,
             InsertType = MovieMissingInsertProposalTypes.Detail, DurationMilliseconds = 1_000, Description = "Bounded", Purpose = "Bounded", ProposalGroundingJson = "{}",
             ContinuityAnchorJson = continuityAnchor, ScreenDirectionAnchorJson = screenDirectionAnchor, Status = MovieMissingInsertDecisionStatuses.Approved, CreatedByUserId = userId, CreatedAt = now,
         });
         await db.SaveChangesAsync();
-        return new ApplyFixture(userId, movieId, sceneId, shotId, decisionId, revisionId, trackId, takeId, beforeNeighborItemId, afterNeighborItemId);
+        return new ApplyFixture(userId, movieId, sceneId, shotId, decisionId, revisionId, trackId, takeId, beforeNeighborItemId, afterNeighborItemId, sourceSelectId);
     }
 
     private static async Task<StoryFixture> SeedApprovedStoryAsync(TaslimDbContext db, ApplyFixture fixture)
@@ -1005,7 +1252,7 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         return revisionId;
     }
 
-    private sealed record ApplyFixture(Guid UserId, Guid MovieId, Guid SceneId, Guid ShotId, Guid DecisionId, Guid RevisionId, Guid TrackId, Guid TakeId, Guid BeforeNeighborItemId, Guid AfterNeighborItemId);
+    private sealed record ApplyFixture(Guid UserId, Guid MovieId, Guid SceneId, Guid ShotId, Guid DecisionId, Guid RevisionId, Guid TrackId, Guid TakeId, Guid BeforeNeighborItemId, Guid AfterNeighborItemId, Guid? SelectId);
     private sealed record StoryFixture(Guid StoryId, Guid ApprovedRevisionId);
 
     private sealed class HoldStoryRowLockInterceptor : DbCommandInterceptor

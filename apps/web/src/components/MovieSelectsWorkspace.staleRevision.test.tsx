@@ -84,6 +84,37 @@ it.each([
   expect(api.applyMovieMissingInsertDecision).toHaveBeenCalledTimes(1);
 });
 
+it.each(["MOVIE_INSERT_TIMELINE_STALE", "MOVIE_INSERT_SELECT_STALE"] as const)(
+  "refreshes and removes a proposal when review detects %s",
+  async (code) => {
+  const pendingDecision = {
+    ...decision,
+    status: "PendingReview",
+    anchorSelectId: "range",
+    selectedTakeId: null,
+    selectedSelectId: null,
+  };
+  api.materializeMovieMissingInsertDecisions.mockResolvedValue([pendingDecision]);
+  api.reviewMovieMissingInsertDecision.mockRejectedValueOnce(
+    new ApiError(409, "The canonical timeline revision or source range changed.", undefined, code),
+  );
+
+  await click("Review server proposal below");
+  expect(button("movieBody.selects.approveInsert")).toBeDefined();
+  revision = 2;
+  await click("movieBody.selects.approveInsert");
+
+  expect(api.reviewMovieMissingInsertDecision).toHaveBeenCalledExactlyOnceWith("decision", {
+    decision: "Approved", takeId: "take", selectId: "range",
+  });
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Review the current revision");
+  expect(api.getMovieTimeline).toHaveBeenCalledTimes(2);
+  expect(button("movieBody.selects.approveInsert")).toBeUndefined();
+  expect(api.applyMovieMissingInsertDecision).not.toHaveBeenCalled();
+  if (code === "MOVIE_INSERT_SELECT_STALE")
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("approved source range was revoked");
+});
+
 it("rejects materialized decisions for a different revision number even if the ID matches", async () => {
   api.materializeMovieMissingInsertDecisions.mockResolvedValue([{ ...decision, timelineRevisionNumber: 2 }]);
   await click("Review server proposal below");
