@@ -80,7 +80,8 @@ public class MoviePaidAttemptRecoveryTests
         {
             var other = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId,
                 ProjectId = job.ProjectId, CreatedByUserId = job.CreatedByUserId,
-                JobType = GenerationJobTypes.DocumentGenerate, Status = GenerationJobStatus.Pending, CreatedAt = DateTime.UtcNow };
+                JobType = GenerationJobTypes.DocumentGenerate, Status = GenerationJobStatus.Running, CreatedAt = DateTime.UtcNow,
+                StartedAt = DateTime.UtcNow, ConcurrencyToken = Guid.NewGuid(), ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2) };
             db.Add(other);
             await db.SaveChangesAsync();
             var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
@@ -112,7 +113,8 @@ public class MoviePaidAttemptRecoveryTests
                 {
                     var other = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
                         CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.DocumentGenerate,
-                        Status = GenerationJobStatus.Pending, CreatedAt = DateTime.UtcNow };
+                        Status = GenerationJobStatus.Running, CreatedAt = DateTime.UtcNow, StartedAt = DateTime.UtcNow,
+                        ConcurrencyToken = Guid.NewGuid(), ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2) };
                     db.Add(other);
                     await db.SaveChangesAsync();
                     var otherAttempt = await budget.BeginAttemptAsync(other, "fixture", "document",
@@ -222,7 +224,8 @@ public class MoviePaidAttemptRecoveryTests
 
                 var followup = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
                     CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.DocumentGenerate,
-                    Status = GenerationJobStatus.Pending, CreatedAt = DateTime.UtcNow };
+                    Status = GenerationJobStatus.Running, CreatedAt = DateTime.UtcNow, StartedAt = DateTime.UtcNow,
+                    ConcurrencyToken = Guid.NewGuid(), ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2) };
                 db.Add(followup);
                 await db.SaveChangesAsync();
                 var available = quote.ExpectedMaximumAmountUsd - (prior == StoredSubmission.ReservationOverrun ? 0.01m : 0m);

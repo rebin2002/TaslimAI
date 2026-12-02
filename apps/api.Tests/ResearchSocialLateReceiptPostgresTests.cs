@@ -162,8 +162,9 @@ public sealed class ResearchSocialLateReceiptPostgresTests
                 {
                     Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = projectId,
                     CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.SocialGenerate,
-                    InputJson = job.InputJson, Status = GenerationJobStatus.Queued, CreatedAt = DateTime.UtcNow,
-                    QueuedAt = DateTime.UtcNow, EstimatedProviderCostKnown = true, EstimatedProviderCostUsd = 0.02m,
+                    InputJson = job.InputJson, Status = GenerationJobStatus.Running, CreatedAt = DateTime.UtcNow,
+                    QueuedAt = DateTime.UtcNow, StartedAt = DateTime.UtcNow, ConcurrencyToken = Guid.NewGuid(),
+                    ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2), EstimatedProviderCostKnown = true, EstimatedProviderCostUsd = 0.02m,
                 };
                 db.GenerationJobs.Add(probe);
                 await db.SaveChangesAsync(timeout.Token);

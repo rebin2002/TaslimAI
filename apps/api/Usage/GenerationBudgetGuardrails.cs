@@ -91,6 +91,12 @@ public interface IGenerationBudgetService
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
 }
 
+public sealed class GenerationAttemptStartRejectedException(Guid jobId)
+    : Exception("The generation claim is no longer current.")
+{
+    public Guid JobId { get; } = jobId;
+}
+
 public sealed class GenerationBudgetService(
     TaslimDbContext db,
     IOptions<GenerationBudgetOptions> options,
@@ -107,7 +113,29 @@ public sealed class GenerationBudgetService(
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
-        await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+        // Admission caps and attempt/recovery serialization share one transaction. The cap
+        // rows are locked first in their established order; the job row is then fenced before
+        // reading attempt counts and remains locked until the Started receipt is durable.
+        await using var attemptStart = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        await using var admissionTransaction = await BeginAdmissionTransactionAsync(
+            job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+
+        var activeClaim = await db.GenerationJobs
+            .Where(item => item.Id == job.Id
+                && item.Status == GenerationJobStatus.Running
+                && item.ConcurrencyToken == job.ConcurrencyToken)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
+        if (activeClaim == 0)
+        {
+            if (attemptStart is not null)
+                await attemptStart.RollbackAsync(cancellationToken);
+            else if (admissionTransaction is not null)
+                await admissionTransaction.RollbackAsync(cancellationToken);
+            throw new GenerationAttemptStartRejectedException(job.Id);
+        }
 
         var snapshot = await EvaluateAttemptAsync(job, estimate, excludedReservation: null, cancellationToken);
 
@@ -133,8 +161,10 @@ public sealed class GenerationBudgetService(
         };
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync(cancellationToken);
-        if (transaction is not null)
-            await transaction.CommitAsync(cancellationToken);
+        if (attemptStart is not null)
+            await attemptStart.CommitAsync(cancellationToken);
+        else if (admissionTransaction is not null)
+            await admissionTransaction.CommitAsync(cancellationToken);
         return attempt;
     }
 

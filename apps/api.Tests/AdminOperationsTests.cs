@@ -312,6 +312,87 @@ public sealed class AdminOperationsTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task Admin_movie_recovery_holds_unresolved_started_attempt_without_requeue_or_audit()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Movie Attempt Hold Administrator");
+        await AddAdminRole(auth.User.Email);
+        var jobId = Guid.NewGuid();
+        var claimToken = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        var claimExpiresAt = now.AddMinutes(-5);
+        var attemptId = Guid.NewGuid();
+        const string idempotencyKey = "generation-admin-movie-attempt-hold-0001";
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = new GenerationJob
+            {
+                Id = jobId,
+                WorkspaceId = auth.PersonalWorkspace.Id,
+                CreatedByUserId = auth.User.Id,
+                JobType = GenerationJobTypes.MovieClipGenerate,
+                Status = GenerationJobStatus.Running,
+                InputJson = "{}",
+                CreatedAt = now.AddMinutes(-30),
+                StartedAt = now.AddMinutes(-20),
+                ClaimExpiresAt = claimExpiresAt,
+                CancellationRequested = true,
+                RetryCount = 3,
+                ConcurrencyToken = claimToken,
+            };
+            db.GenerationJobs.Add(job);
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = attemptId,
+                GenerationJobId = jobId,
+                JobConcurrencyToken = claimToken,
+                IdempotencyKey = idempotencyKey,
+                Capability = job.JobType,
+                AttemptNumber = 1,
+                Provider = "synthetic-movie-provider",
+                Model = "synthetic-movie-model",
+                Status = GenerationProviderAttemptStatus.Started,
+                ResultClassification = "Started",
+                EstimatedProviderCostUsd = 0.25m,
+                EstimatedProviderCostKnown = true,
+                ActualProviderCostKnown = false,
+                Currency = UsageCurrencies.Usd,
+                CostEstimateJson = "{}",
+                FinalizationKey = idempotencyKey,
+                StartedAt = now.AddMinutes(-10),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var response = await SendWithCsrf(
+            client,
+            HttpMethod.Post,
+            $"/api/admin/operations/jobs/{jobId}/recover",
+            new { reason = "An ambiguous Movie provider attempt must remain held until its outcome is resolved." });
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("RECOVERY_PROVIDER_ATTEMPT_UNRESOLVED", error.GetProperty("error").GetProperty("code").GetString());
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var recovered = await verifyDb.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+        Assert.Equal(GenerationJobStatus.Running, recovered.Status);
+        Assert.Equal(3, recovered.RetryCount);
+        Assert.Equal(claimToken, recovered.ConcurrencyToken);
+        Assert.Equal(claimExpiresAt, recovered.ClaimExpiresAt);
+        Assert.True(recovered.CancellationRequested);
+        var heldAttempt = await verifyDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == attemptId);
+        Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+        Assert.Equal(claimToken, heldAttempt.JobConcurrencyToken);
+        Assert.Null(heldAttempt.ProviderExecutionId);
+        Assert.False(heldAttempt.ActualProviderCostKnown);
+        Assert.Null(heldAttempt.ActualProviderCostUsd);
+        Assert.Empty(await verifyDb.AdminOperationAuditEvents.Where(item => item.TargetId == jobId).ToListAsync());
+    }
+
+    [Fact]
     public async Task Replayed_admin_recovery_request_returns_the_original_result_once()
     {
         using var client = factory.CreateClient();

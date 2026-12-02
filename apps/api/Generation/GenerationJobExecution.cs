@@ -1984,21 +1984,47 @@ public sealed class GenerationJobWorker(
 
         foreach (var expired in expiredClaims)
         {
+            // Attempt start and every recovery decision serialize on the durable job row.
+            // Acquire this write fence before reading the current claim or its attempts, then
+            // retain it through the receipt decision and any finalization.
+            await using var recovery = await db.Database.BeginTransactionAsync(cancellationToken);
+            var fenced = await db.GenerationJobs
+                .Where(item => item.Id == expired.Id
+                    && item.Status == GenerationJobStatus.Running
+                    && item.ConcurrencyToken == expired.ConcurrencyToken
+                    && item.ClaimExpiresAt.HasValue
+                    && item.ClaimExpiresAt < now)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
+            if (fenced == 0)
+            {
+                await recovery.RollbackAsync(cancellationToken);
+                continue;
+            }
+
             var job = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(item => item.Id == expired.Id, cancellationToken);
             if (job is null || job.Status != GenerationJobStatus.Running || job.ConcurrencyToken != expired.ConcurrencyToken
                 || job.ClaimExpiresAt is null || job.ClaimExpiresAt >= now)
+            {
+                await recovery.RollbackAsync(cancellationToken);
                 continue;
+            }
 
             var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
-            await using var recovery = await db.Database.BeginTransactionAsync(cancellationToken);
             if (movieVideo && await db.GenerationJobs.Where(row => row.Id == job.Id
                     && row.Status == GenerationJobStatus.Running && row.ConcurrencyToken == expired.ConcurrencyToken
                     && row.CancellationRequested == job.CancellationRequested && row.ClaimExpiresAt < now)
                 .ExecuteUpdateAsync(update => update.SetProperty(row => row.ConcurrencyToken, row => row.ConcurrencyToken), cancellationToken) == 0)
+            {
+                await recovery.RollbackAsync(cancellationToken);
                 continue;
+            }
             var protectedProvider = GenerationProviderRecovery.AppliesTo(job.JobType);
             if (protectedProvider && !await GenerationProviderRecovery.LockClaimAsync(db, job, expired: true, cancellationToken))
+            {
+                await recovery.RollbackAsync(cancellationToken);
                 continue;
+            }
             var unresolvedAttempts = GenerationProviderRecovery.UnconfirmedAttempts(db, job.Id)
                 .Where(attempt => attempt.JobConcurrencyToken == expired.ConcurrencyToken);
             var unresolved = protectedProvider && await unresolvedAttempts.AnyAsync(cancellationToken);
@@ -2013,6 +2039,7 @@ public sealed class GenerationJobWorker(
                     db, job, expired.ConcurrencyToken, cancellationToken);
             if (hasUnresolvedProviderAttempt && !canResumeProvenMovieAttempt)
             {
+                await recovery.CommitAsync(cancellationToken);
                 logger.LogWarning(
                     "Expired generation lease recovery was deferred because a provider attempt outcome is unresolved. JobId={JobId}; RetryCount={RetryCount}",
                     job.Id, job.RetryCount);
@@ -2084,7 +2111,11 @@ public sealed class GenerationJobWorker(
                         .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
                         .SetProperty(item => item.RetryCount, item => item.RetryCount + 1)
                         .SetProperty(item => item.ConcurrencyToken, recoveryToken), cancellationToken);
-                if (recovered == 0) continue;
+                if (recovered == 0)
+                {
+                    await recovery.RollbackAsync(cancellationToken);
+                    continue;
+                }
                 if (movieVideo)
                     await MovieVideoBudgetAttempt.BindLegacyBeforeRequeueAsync(db, job, recoveryToken, cancellationToken);
                 await recovery.CommitAsync(cancellationToken);
@@ -2732,6 +2763,14 @@ public sealed class GenerationJobWorker(
                         .SetProperty(track => track.AssetId, publication == null ? (Guid?)null : publication.Asset!.Id)
                         .SetProperty(track => track.UpdatedAt, DateTime.UtcNow), stoppingToken);
             }
+        }
+        catch (GenerationAttemptStartRejectedException)
+        {
+            if (!publicationCommitted)
+                foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
+            logger.LogInformation(
+                "Generation worker stopped before provider dispatch because its claim was no longer current. JobId={JobId}; RequestId={RequestId}",
+                claimedJob.Id, claimedJob.RequestId);
         }
         catch (MovieVideoStaleWorkerException)
         {

@@ -156,6 +156,9 @@ public sealed class CancelledPresentationSpendLimitTests
         {
             var budget = new GenerationBudgetService(db, Options.Create(options), NullLogger<GenerationBudgetService>.Instance);
             var candidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending);
+            candidate.Status = GenerationJobStatus.Running;
+            candidate.StartedAt = DateTime.UtcNow;
+            candidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
             await db.SaveChangesAsync();
             var accepted = await budget.BeginAttemptAsync(candidate, "synthetic", "model", estimate);
             Assert.Equal(GenerationProviderAttemptStatus.Started, accepted.Status);

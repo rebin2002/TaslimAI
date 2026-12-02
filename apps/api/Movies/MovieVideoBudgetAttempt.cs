@@ -93,8 +93,12 @@ internal static class MovieVideoBudgetAttempt
         if (await MatchesUnsubmittedReservationAsync(db, job, input, execution, attempt, token))
             return true;
 
-        return execution is not null
-            && await MatchesSubmittedOperationAsync(db, job, input, execution, attempt, token);
+        if (execution is null || input is null
+            || !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(input)
+            || !MovieClipPricedIntent.HasCompletePricedProfile(input))
+            return false;
+
+        return await MatchesSubmittedOperationAsync(db, job, input, execution, attempt, token);
     }
 
     // Called inside the winning expired-job requeue transaction, while the original claim is known.

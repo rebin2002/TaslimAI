@@ -12,7 +12,10 @@ using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Movies;
+using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -127,6 +130,174 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
 
         stopping.Cancel();
         await StopWorkerAsync(worker);
+    }
+
+    [Fact]
+    public async Task Expired_movie_claim_with_a_persisted_provider_operation_remains_held()
+    {
+        // The Movie handler can still issue remote CancelAsync after losing its
+        // generation claim, so a durable provider ID alone is not safe to reattach.
+        var now = DateTime.UtcNow;
+        var workspaceId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var projectId = Guid.NewGuid();
+        var clipId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var claimToken = Guid.NewGuid();
+        var providerJobId = "persisted-provider-operation";
+        var workspace = new Workspace
+        {
+            Id = workspaceId,
+            Name = "Movie recovery hold",
+            Slug = $"movie-recovery-{workspaceId:N}",
+            Type = WorkspaceType.Personal,
+            CreatedAt = now,
+            UpdatedAt = now,
+        };
+        var user = new ApplicationUser
+        {
+            Id = userId,
+            UserName = $"movie-recovery-{userId:N}@example.test",
+            NormalizedUserName = $"MOVIE-RECOVERY-{userId:N}@EXAMPLE.TEST",
+            Email = $"movie-recovery-{userId:N}@example.test",
+            NormalizedEmail = $"MOVIE-RECOVERY-{userId:N}@EXAMPLE.TEST",
+            SecurityStamp = Guid.NewGuid().ToString("N"),
+            ConcurrencyStamp = Guid.NewGuid().ToString("N"),
+            DisplayName = "Movie recovery hold",
+            CreatedAt = now,
+            UpdatedAt = now,
+        };
+        var movie = new MovieProject
+        {
+            Id = projectId,
+            WorkspaceId = workspaceId,
+            CreatedByUserId = userId,
+            Title = "Recovery hold project",
+            Description = "Provider-free recovery fixture.",
+            DurationSeconds = 5,
+            CreatedAt = now,
+            UpdatedAt = now,
+            Guide = new MovieContinuityGuide { Id = Guid.NewGuid(), MovieProjectId = projectId, UpdatedAt = now },
+        };
+        var clip = new MovieClip
+        {
+            Id = clipId,
+            MovieProjectId = projectId,
+            GenerationJobId = jobId,
+            Status = MovieClipStatuses.Generating,
+            ProviderKey = "synthetic-provider",
+            ProviderClipId = providerJobId,
+            CreatedAt = now,
+            UpdatedAt = now,
+        };
+        var input = new MovieGenerationInput(
+            MovieStudioOperations.SceneClip,
+            projectId,
+            clipId,
+            null,
+            null,
+            "Synthetic recovery hold",
+            5,
+            "16:9",
+            "cinematic",
+            "en",
+            null,
+            null,
+            null,
+            null);
+        var job = new GenerationJob
+        {
+            Id = jobId,
+            WorkspaceId = workspaceId,
+            CreatedByUserId = userId,
+            JobType = GenerationJobTypes.MovieClipGenerate,
+            Status = GenerationJobStatus.Running,
+            InputJson = JsonSerializer.Serialize(input),
+            EstimatedProviderCostUsd = 0m,
+            EstimatedProviderCostKnown = true,
+            ConcurrencyToken = claimToken,
+            ClaimExpiresAt = now.AddMinutes(-1),
+            CreatedAt = now.AddMinutes(-5),
+            QueuedAt = now.AddMinutes(-4),
+            StartedAt = now.AddMinutes(-3),
+        };
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.AddRange(
+            workspace,
+            user,
+            new WorkspaceMember
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                UserId = userId,
+                Role = WorkspaceRole.Owner,
+                JoinedAt = now,
+            },
+            movie,
+            clip,
+            job,
+            new MovieVideoProviderExecution
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = jobId,
+                MovieClipId = clipId,
+                ProviderKey = "synthetic-provider",
+                ProviderJobId = providerJobId,
+                Status = MovieVideoExecutionStatuses.Queued,
+                AttemptCount = 1,
+                CreatedAt = now,
+                UpdatedAt = now,
+            },
+            new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = jobId,
+                JobConcurrencyToken = claimToken,
+                IdempotencyKey = $"generation:{jobId:N}:attempt:1",
+                Capability = GenerationJobTypes.MovieClipGenerate,
+                AttemptNumber = 1,
+                Provider = "synthetic-provider",
+                Model = "video-test",
+                ProviderExecutionId = providerJobId,
+                Status = GenerationProviderAttemptStatus.Started,
+                ResultClassification = "Started",
+                EstimatedProviderCostUsd = 0m,
+                EstimatedProviderCostKnown = true,
+                FinalizationKey = $"generation:{jobId:N}:attempt:1",
+                Currency = UsageCurrencies.Usd,
+                StartedAt = now,
+            });
+        await db.SaveChangesAsync();
+        var reservation = await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>()
+            .BeginAsync(job, 0m, CancellationToken.None);
+
+        var worker = CreateWorker(maxAutomaticRetries: 3);
+        await worker.RecoverExpiredClaimsAsync(
+            db,
+            scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+            new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())),
+            scope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+            scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(),
+            CancellationToken.None);
+
+        var held = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+        Assert.Equal(GenerationJobStatus.Running, held.Status);
+        Assert.Equal(0, held.RetryCount);
+        Assert.Equal(claimToken, held.ConcurrencyToken);
+        Assert.True(held.ClaimExpiresAt < DateTime.UtcNow);
+        Assert.Equal(GenerationProviderAttemptStatus.Started, await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == jobId)
+            .Select(item => item.Status)
+            .SingleAsync());
+        var persistedOperation = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(providerJobId, persistedOperation.ProviderJobId);
+        Assert.Equal(1, persistedOperation.AttemptCount);
+        Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+        Assert.Equal(0m, reservation.ChargedAmount);
+        Assert.Equal(1, await db.GenerationProviderAttempts.AsNoTracking().CountAsync(item => item.GenerationJobId == jobId));
+        Assert.Equal(1, await db.MovieVideoProviderExecutions.AsNoTracking().CountAsync(item => item.GenerationJobId == jobId));
     }
 
     [Fact]
