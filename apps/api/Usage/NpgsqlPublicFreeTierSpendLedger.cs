@@ -46,11 +46,11 @@ public sealed record PublicFreeTierServerAdmissionIntent(
 }
 
 /// <summary>
-/// PostgreSQL durable store for #699's reservation contract. It is intentionally not registered
-/// in Program.cs and does not create schema on application startup. A reviewed migration/schema
-/// owner must install the companion qualification DDL before production integration. Every
-/// admission re-reads trusted eligibility, locks the user/workspace/global budget scopes, reads
-/// the exposure snapshot, evaluates the policy, and inserts the reservation in one transaction.
+/// PostgreSQL durable store for #699's reservation contract. It does not create schema on
+/// application startup. A reviewed migration/schema owner must install the companion qualification
+/// DDL before production use. Every admission re-reads trusted eligibility, locks the
+/// user/workspace/global budget scopes, reads the exposure snapshot, evaluates the policy, and
+/// inserts the reservation in one transaction.
 /// </summary>
 public sealed class NpgsqlPublicFreeTierSpendLedger
 {
@@ -262,7 +262,9 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
         PublicFreeTierProviderOutcome outcome,
         bool actualCostKnown,
         decimal? actualProviderCostUsd,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? expectedDispatchIdempotencyKey = null,
+        string? receiptEvidenceFingerprint = null)
     {
         if (!ValidIdempotencyKey(completionIdempotencyKey))
             return new PublicFreeTierSettlementResult(false, false, false, "COMPLETION_IDEMPOTENCY_KEY_INVALID");
@@ -277,7 +279,8 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
             kind: ReservationOutcomeKind.Provider,
             outcome,
             actualCostKnown,
-            actualProviderCostUsd);
+            actualProviderCostUsd,
+            receiptEvidenceFingerprint);
 
         return await InTransactionAsync(async (connection, transaction) =>
         {
@@ -290,6 +293,13 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
             var current = await ReadReservationForUpdateAsync(connection, transaction, reservationId, principalUserId, cancellationToken);
             if (current is null)
                 return new PublicFreeTierSettlementResult(false, false, false, "RESERVATION_NOT_FOUND");
+
+            if (actualCostKnown && expectedDispatchIdempotencyKey is null)
+                return new PublicFreeTierSettlementResult(false, false, false, "FINAL_PROVIDER_RECEIPT_REQUIRED");
+
+            if (expectedDispatchIdempotencyKey is not null
+                && !string.Equals(current.DispatchKey, expectedDispatchIdempotencyKey, StringComparison.Ordinal))
+                return new PublicFreeTierSettlementResult(false, false, true, "PROVIDER_DISPATCH_KEY_MISMATCH");
 
             var previous = await FindOutcomeAsync(
                 connection,
@@ -348,6 +358,76 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
                 newState == PublicFreeTierReservationState.ReconciliationRequired,
                 newState == PublicFreeTierReservationState.ReconciliationRequired ? "RECONCILIATION_REQUIRED" : "SETTLED");
         }, cancellationToken);
+    }
+
+    internal async Task<PublicFreeTierSettlementResult> RecordFinalProviderReceiptAsync(
+        Guid principalUserId,
+        Guid reservationId,
+        string dispatchIdempotencyKey,
+        PublicFreeTierProviderOutcome outcome,
+        PublicFreeTierFinalProviderReceipt? receipt,
+        CancellationToken cancellationToken)
+    {
+        if (!Enum.IsDefined(outcome))
+            return new PublicFreeTierSettlementResult(false, false, false, "PROVIDER_OUTCOME_INVALID");
+
+        var receiptId = receipt?.ReceiptId?.Trim();
+        var matchingReceipt = receipt is not null
+            && receipt.IsFinal
+            && receipt.ReservationId == reservationId
+            && string.Equals(receipt.DispatchIdempotencyKey, dispatchIdempotencyKey, StringComparison.Ordinal)
+            && receiptId is { Length: > 0 and <= 160 }
+            && !string.IsNullOrWhiteSpace(receiptId)
+            && string.Equals(receipt.Currency?.Trim(), "USD", StringComparison.OrdinalIgnoreCase)
+            && receipt.ActualProviderCostUsd >= 0m
+            && ValidIdempotencyKey(dispatchIdempotencyKey);
+
+        if (receipt is null || !matchingReceipt)
+        {
+            return await RecordOutcomeAsync(
+                principalUserId,
+                reservationId,
+                UnverifiedReceiptKey(reservationId, dispatchIdempotencyKey, receipt, outcome),
+                outcome,
+                actualCostKnown: false,
+                actualProviderCostUsd: null,
+                cancellationToken);
+        }
+
+        var verifiedReceipt = receipt ?? throw new InvalidOperationException("Receipt validation lost its non-null provider evidence.");
+        receiptId = verifiedReceipt.ReceiptId.Trim();
+        var evidence = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            ReservationId = reservationId,
+            DispatchIdempotencyKey = dispatchIdempotencyKey,
+            ReceiptId = receiptId,
+            Currency = verifiedReceipt.Currency.Trim().ToUpperInvariant(),
+            verifiedReceipt.ActualProviderCostUsd,
+            verifiedReceipt.IsFinal,
+            Outcome = (short)outcome,
+        })));
+        var result = await RecordOutcomeAsync(
+            principalUserId,
+            reservationId,
+            $"provider-receipt:{receiptId}",
+            outcome,
+            actualCostKnown: true,
+            actualProviderCostUsd: verifiedReceipt.ActualProviderCostUsd,
+            cancellationToken,
+            expectedDispatchIdempotencyKey: dispatchIdempotencyKey,
+            receiptEvidenceFingerprint: evidence);
+        if (!string.Equals(result.Code, "PROVIDER_DISPATCH_KEY_MISMATCH", StringComparison.Ordinal))
+            return result;
+
+        // A valid-looking but uncorrelated receipt cannot release a possibly dispatched hold.
+        return await RecordOutcomeAsync(
+            principalUserId,
+            reservationId,
+            UnverifiedReceiptKey(reservationId, dispatchIdempotencyKey, receipt, outcome),
+            outcome,
+            actualCostKnown: false,
+            actualProviderCostUsd: null,
+            cancellationToken);
     }
 
     internal async Task<PublicFreeTierSettlementResult> ReleaseAsync(
@@ -894,9 +974,31 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
         ReservationOutcomeKind kind,
         PublicFreeTierProviderOutcome? outcome,
         bool actualCostKnown,
-        decimal? actualProviderCostUsd) =>
+        decimal? actualProviderCostUsd,
+        string? receiptEvidenceFingerprint = null) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new OutcomePayload((short)kind, outcome is null ? null : (short)outcome.Value, actualCostKnown, actualProviderCostUsd))));
+            new OutcomePayload(
+                (short)kind,
+                outcome is null ? null : (short)outcome.Value,
+                actualCostKnown,
+                actualProviderCostUsd,
+                receiptEvidenceFingerprint))));
+
+    private static string UnverifiedReceiptKey(
+        Guid reservationId,
+        string? dispatchIdempotencyKey,
+        PublicFreeTierFinalProviderReceipt? receipt,
+        PublicFreeTierProviderOutcome outcome)
+    {
+        var fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            ReservationId = reservationId,
+            DispatchIdempotencyKey = dispatchIdempotencyKey,
+            Receipt = receipt,
+            Outcome = (short)outcome,
+        })));
+        return $"unverified-receipt:{fingerprint}";
+    }
 
     private static bool ValidIdempotencyKey(string? value) =>
         !string.IsNullOrWhiteSpace(value) && value.Length <= 200;
@@ -945,7 +1047,12 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
     private sealed record ExistingReservation(Guid Id, string RequestFingerprint, PublicFreeTierReservationState State);
     private sealed record ReservationScope(Guid UserId, Guid WorkspaceId);
     private sealed record ReservationForUpdate(PublicFreeTierReservationState State, string? DispatchKey);
-    private sealed record OutcomePayload(short Kind, short? Outcome, bool ActualCostKnown, decimal? ActualProviderCostUsd);
+    private sealed record OutcomePayload(
+        short Kind,
+        short? Outcome,
+        bool ActualCostKnown,
+        decimal? ActualProviderCostUsd,
+        string? ReceiptEvidenceFingerprint);
 
     private enum ReservationOutcomeKind : short
     {
@@ -958,7 +1065,7 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
 /// #699's ledger contract bound to one authenticated principal. It overwrites every caller-supplied
 /// identity/eligibility/plan fact and leaves only server-derived route and pricing inputs intact.
 /// </summary>
-public sealed class PrincipalBoundPublicFreeTierSpendLedger : IPublicFreeTierSpendLedger
+public sealed class PrincipalBoundPublicFreeTierSpendLedger : IPublicFreeTierSpendLedger, IPublicFreeTierFinalReceiptLedger
 {
     private readonly NpgsqlPublicFreeTierSpendLedger _owner;
     private readonly bool _authenticated;
@@ -1022,6 +1129,20 @@ public sealed class PrincipalBoundPublicFreeTierSpendLedger : IPublicFreeTierSpe
             outcome,
             actualCostKnown,
             actualProviderCostUsd,
+            cancellationToken);
+
+    public Task<PublicFreeTierSettlementResult> RecordFinalProviderReceiptAsync(
+        Guid reservationId,
+        string dispatchIdempotencyKey,
+        PublicFreeTierProviderOutcome outcome,
+        PublicFreeTierFinalProviderReceipt? receipt,
+        CancellationToken cancellationToken = default) =>
+        _owner.RecordFinalProviderReceiptAsync(
+            _userId,
+            reservationId,
+            dispatchIdempotencyKey,
+            outcome,
+            receipt,
             cancellationToken);
 
     public Task<PublicFreeTierSettlementResult> ReleaseUndispatchedAsync(

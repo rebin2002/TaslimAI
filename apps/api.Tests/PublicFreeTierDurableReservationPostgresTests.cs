@@ -179,12 +179,27 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
         Assert.True(repeatedUnknownUnderNewKey.ReconciliationRequired);
         Assert.Equal("RECONCILIATION_REQUIRED", repeatedUnknownUnderNewKey.Code);
 
-        var reconciled = await bound.RecordProviderOutcomeAsync(
+        var unverifiedKnownCost = await bound.RecordProviderOutcomeAsync(
             first.ReservationId.Value,
-            "completion-reconciled",
+            "completion-unverified-known-cost",
             PublicFreeTierProviderOutcome.Failed,
             actualCostKnown: true,
             actualProviderCostUsd: 0.01m);
+        Assert.False(unverifiedKnownCost.Applied);
+        Assert.Equal("FINAL_PROVIDER_RECEIPT_REQUIRED", unverifiedKnownCost.Code);
+
+        var finalReceipt = new PublicFreeTierFinalProviderReceipt(
+            first.ReservationId.Value,
+            "dispatch-once",
+            "receipt-reconciled-010",
+            "USD",
+            0.01m,
+            IsFinal: true);
+        var reconciled = await bound.RecordFinalProviderReceiptAsync(
+            first.ReservationId.Value,
+            "dispatch-once",
+            PublicFreeTierProviderOutcome.Failed,
+            finalReceipt);
         Assert.True(reconciled.Applied);
         Assert.False(reconciled.ReconciliationRequired);
 
@@ -198,12 +213,11 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
         Assert.True(oldOutcomeReplayAfterReconciliation.IsIdempotentReplay);
         Assert.False(oldOutcomeReplayAfterReconciliation.ReconciliationRequired);
 
-        var reconciliationReplay = await bound.RecordProviderOutcomeAsync(
+        var reconciliationReplay = await bound.RecordFinalProviderReceiptAsync(
             first.ReservationId.Value,
-            "completion-reconciled",
+            "dispatch-once",
             PublicFreeTierProviderOutcome.Failed,
-            actualCostKnown: true,
-            actualProviderCostUsd: 0.01m);
+            finalReceipt);
         Assert.True(reconciliationReplay.Applied);
         Assert.True(reconciliationReplay.IsIdempotentReplay);
         Assert.False(reconciliationReplay.ReconciliationRequired);
@@ -220,7 +234,7 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
             Assert.Equal("ck_public_free_tier_reservation_outcome_state", reservationConstraint.ConstraintName);
 
             await using var invalidHistoryOutcome = new NpgsqlCommand(
-                "UPDATE public_free_tier_reservation_outcomes SET provider_outcome = NULL WHERE reservation_id = @reservation_id AND idempotency_key = 'completion-reconciled'",
+                "UPDATE public_free_tier_reservation_outcomes SET provider_outcome = NULL WHERE reservation_id = @reservation_id AND idempotency_key = 'provider-receipt:receipt-reconciled-010'",
                 constraintConnection);
             invalidHistoryOutcome.Parameters.Add("reservation_id", NpgsqlDbType.Uuid).Value = first.ReservationId.Value;
             var historyConstraint = await Assert.ThrowsAsync<PostgresException>(
@@ -228,12 +242,11 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
             Assert.Equal("ck_public_free_tier_outcome_payload", historyConstraint.ConstraintName);
         }
 
-        var outcomeKeyConflict = await bound.RecordProviderOutcomeAsync(
+        var outcomeKeyConflict = await bound.RecordFinalProviderReceiptAsync(
             first.ReservationId.Value,
-            "completion-reconciled",
+            "dispatch-once",
             PublicFreeTierProviderOutcome.Failed,
-            actualCostKnown: true,
-            actualProviderCostUsd: 0.011m);
+            finalReceipt with { ActualProviderCostUsd = 0.011m });
         Assert.False(outcomeKeyConflict.Applied);
         Assert.Equal("COMPLETION_KEY_CONFLICT", outcomeKeyConflict.Code);
 
@@ -254,8 +267,8 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
         Assert.False(replayDispatch.ProviderInvoked);
         Assert.Equal(0, providerCalls);
 
-        // The strict #699 in-memory contract replaces a known estimate with the reported actual.
-        // A new $0.019 hold therefore fits below the $0.03 cap only if the known $0.01 is used.
+        // The final receipt replaces the $0.02 estimate with known $0.01 provider exposure.
+        // A new $0.019 hold therefore fits below the $0.03 cap only if the final receipt is used.
         var afterSettlement = await bound.TryReserveBeforeProviderCallAsync(
             bound.CreateAdmissionRequest(Intent(workspace, "after-settlement", 0.019m)));
         Assert.True(afterSettlement.Reserved);
@@ -285,6 +298,143 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
             releaseBound.CreateAdmissionRequest(Intent(releaseWorkspace, "new-after-release", 0.025m)));
         Assert.True(afterRelease.Reserved);
         Assert.Equal(3, await ReadOutcomeCountAsync(store));
+    }
+
+    [DisposablePostgresFact]
+    public async Task Matching_final_receipt_replaces_the_060_hold_with_040_and_refunds_do_not_erase_provider_spend()
+    {
+        await using var store = await CreateIsolatedStoreAsync();
+        var user = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        await SeedAsync(store, [new UserSeed(user)], [new WorkspaceSeed(workspace)], [new MembershipSeed(user, workspace)]);
+
+        var now = Utc(2026, 11, 30, 12);
+        var options = Options(userDaily: 0.80m, workspaceDaily: 0.80m, globalDaily: 0.80m);
+        var bound = CreateLedger(store, options, now).BindToPrincipal(Principal(user));
+        var reservation = await bound.TryReserveBeforeProviderCallAsync(
+            bound.CreateAdmissionRequest(Intent(workspace, "reserve-060", 0.60m)));
+        Assert.True(reservation.Reserved);
+        var reservationId = reservation.ReservationId!.Value;
+        const string dispatchKey = "provider-dispatch-060";
+        Assert.True((await bound.TryAuthorizeProviderDispatchAsync(reservationId, dispatchKey)).DispatchAuthorized);
+
+        var receipt = new PublicFreeTierFinalProviderReceipt(
+            reservationId,
+            dispatchKey,
+            "synthetic-receipt-040",
+            "USD",
+            0.40m,
+            IsFinal: true);
+        var settled = await bound.RecordFinalProviderReceiptAsync(
+            reservationId,
+            dispatchKey,
+            PublicFreeTierProviderOutcome.Succeeded,
+            receipt);
+        Assert.True(settled.Applied);
+        Assert.False(settled.ReconciliationRequired);
+        Assert.Equal("SETTLED", settled.Code);
+
+        var duplicate = await bound.RecordFinalProviderReceiptAsync(
+            reservationId,
+            dispatchKey,
+            PublicFreeTierProviderOutcome.Succeeded,
+            receipt);
+        Assert.True(duplicate.Applied);
+        Assert.True(duplicate.IsIdempotentReplay);
+        Assert.False(duplicate.ReconciliationRequired);
+
+        // A customer credit refund is separate from this provider-spend ledger. Even a full
+        // customer reversal cannot lower the known provider receipt exposure.
+        await RecordSyntheticCustomerRefundAsync(store, user, workspace, now.UtcDateTime, 0.40m);
+
+        // The old $0.60 hold would have blocked this; the matching final receipt releases $0.20.
+        var afterSettlement = await bound.TryReserveBeforeProviderCallAsync(
+            bound.CreateAdmissionRequest(Intent(workspace, "admit-040-after-receipt", 0.40m)));
+        Assert.True(afterSettlement.Reserved);
+        var overLimit = await bound.TryReserveBeforeProviderCallAsync(
+            bound.CreateAdmissionRequest(Intent(workspace, "admit-over-080-limit", 0.001m)));
+        Assert.False(overLimit.Reserved);
+        Assert.Equal("PUBLIC_FREE_TIER_USER_DAILY_SPEND_LIMIT", overLimit.Decision.Code);
+    }
+
+    [DisposablePostgresFact]
+    public async Task Foreign_or_wrong_dispatch_receipts_keep_the_hold_until_an_explicit_final_zero_receipt()
+    {
+        await using var store = await CreateIsolatedStoreAsync();
+        var user = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        await SeedAsync(store, [new UserSeed(user)], [new WorkspaceSeed(workspace)], [new MembershipSeed(user, workspace)]);
+
+        var now = Utc(2026, 12, 1, 12);
+        var options = Options(userDaily: 0.60m, workspaceDaily: 0.60m, globalDaily: 0.60m);
+        var bound = CreateLedger(store, options, now).BindToPrincipal(Principal(user));
+        var reservation = await bound.TryReserveBeforeProviderCallAsync(
+            bound.CreateAdmissionRequest(Intent(workspace, "reserve-for-receipt-check", 0.60m)));
+        Assert.True(reservation.Reserved);
+        var reservationId = reservation.ReservationId!.Value;
+        const string dispatchKey = "expected-dispatch-key";
+        Assert.True((await bound.TryAuthorizeProviderDispatchAsync(reservationId, dispatchKey)).DispatchAuthorized);
+
+        var foreignReceipt = new PublicFreeTierFinalProviderReceipt(
+            Guid.NewGuid(),
+            dispatchKey,
+            "foreign-reservation-receipt",
+            "USD",
+            0m,
+            IsFinal: true);
+        var foreign = await bound.RecordFinalProviderReceiptAsync(
+            reservationId,
+            dispatchKey,
+            PublicFreeTierProviderOutcome.Succeeded,
+            foreignReceipt);
+        Assert.True(foreign.Applied);
+        Assert.True(foreign.ReconciliationRequired);
+
+        var wrongDispatchReceipt = foreignReceipt with
+        {
+            ReservationId = reservationId,
+            DispatchIdempotencyKey = "another-attempt",
+            ReceiptId = "wrong-dispatch-receipt",
+        };
+        var wrongDispatch = await bound.RecordFinalProviderReceiptAsync(
+            reservationId,
+            dispatchKey,
+            PublicFreeTierProviderOutcome.Succeeded,
+            wrongDispatchReceipt);
+        Assert.True(wrongDispatch.ReconciliationRequired);
+
+        var blocked = await bound.TryReserveBeforeProviderCallAsync(
+            bound.CreateAdmissionRequest(Intent(workspace, "blocked-until-zero-proven", 0.001m)));
+        Assert.False(blocked.Reserved);
+        Assert.Equal("PUBLIC_FREE_TIER_UNKNOWN_PROVIDER_EXPOSURE", blocked.Decision.Code);
+
+        var zeroReceipt = new PublicFreeTierFinalProviderReceipt(
+            reservationId,
+            dispatchKey,
+            "explicit-final-zero",
+            "USD",
+            0m,
+            IsFinal: true);
+        var zeroSettlement = await bound.RecordFinalProviderReceiptAsync(
+            reservationId,
+            dispatchKey,
+            PublicFreeTierProviderOutcome.Succeeded,
+            zeroReceipt);
+        Assert.True(zeroSettlement.Applied);
+        Assert.False(zeroSettlement.ReconciliationRequired);
+        Assert.Equal("SETTLED", zeroSettlement.Code);
+
+        var zeroReplay = await bound.RecordFinalProviderReceiptAsync(
+            reservationId,
+            dispatchKey,
+            PublicFreeTierProviderOutcome.Succeeded,
+            zeroReceipt);
+        Assert.True(zeroReplay.IsIdempotentReplay);
+        Assert.False(zeroReplay.ReconciliationRequired);
+
+        var afterZero = await bound.TryReserveBeforeProviderCallAsync(
+            bound.CreateAdmissionRequest(Intent(workspace, "admit-after-explicit-zero", 0.60m)));
+        Assert.True(afterZero.Reserved);
     }
 
     [DisposablePostgresFact]
@@ -331,12 +481,17 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
             options,
             new FixedTimeProvider(Utc(2026, 11, 30, 12)))
             .BindToPrincipal(Principal(user));
-        var settlementTask = settlementLedger.RecordProviderOutcomeAsync(
+        var settlementTask = settlementLedger.RecordFinalProviderReceiptAsync(
             initial.ReservationId.Value,
-            "serialize-settlement-outcome",
+            "serialize-dispatch",
             PublicFreeTierProviderOutcome.Succeeded,
-            actualCostKnown: true,
-            actualProviderCostUsd: 0.04m);
+            new PublicFreeTierFinalProviderReceipt(
+                initial.ReservationId.Value,
+                "serialize-dispatch",
+                "serialize-receipt-040",
+                "USD",
+                0.04m,
+                IsFinal: true));
         await WaitForLockWaitAsync(store, "pf699-settlement-waiter");
 
         var admissionConnection = new NpgsqlConnectionStringBuilder(store.ScopedConnectionString)
@@ -440,18 +595,25 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
                 participant.WorkspaceId,
                 $"{phase}-{index}",
                 0.06m));
-            return await new PublicFreeTierProviderDispatchGate(bound).ExecuteAsync(
+            return await new PublicFreeTierProviderDispatchGate(bound).ExecuteWithDispatchContextAsync(
                 request,
                 $"dispatch-{phase}-{index}",
                 $"completion-{phase}-{index}",
-                _ =>
+                (dispatch, _) =>
                 {
                     Interlocked.Increment(ref providerCalls);
                     return Task.FromResult(new PublicFreeTierProviderCallResult<string>(
                         "provider-free-synthetic-result",
                         PublicFreeTierProviderOutcome.Succeeded,
                         true,
-                        0.06m));
+                        0.06m,
+                        new PublicFreeTierFinalProviderReceipt(
+                            dispatch.ReservationId,
+                            dispatch.DispatchIdempotencyKey,
+                            $"receipt-{phase}-{index}",
+                            "USD",
+                            0.06m,
+                            IsFinal: true)));
                 });
         }));
         return new ParallelPhaseResult(providerCalls, results);
@@ -664,6 +826,60 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
 
     private static async Task<int> ReadOutcomeCountAsync(IsolatedStore store) =>
         await ReadCountAsync(store, "SELECT COUNT(*) FROM public_free_tier_reservation_outcomes");
+
+    private static async Task RecordSyntheticCustomerRefundAsync(
+        IsolatedStore store,
+        Guid userId,
+        Guid workspaceId,
+        DateTime occurredAt,
+        decimal amountUsd)
+    {
+        var transactionId = Guid.NewGuid();
+        await using var db = CreateDbContext(store.ScopedConnectionString);
+        db.UsageTransactions.Add(new UsageTransaction
+        {
+            Id = transactionId,
+            WorkspaceId = workspaceId,
+            UserId = userId,
+            RequestId = $"synthetic-refund-{transactionId:N}",
+            Feature = UsageFeature.Chat,
+            Provider = "synthetic-provider",
+            Model = "synthetic-model",
+            Status = UsageTransactionStatus.Refunded,
+            ProviderCostUsd = amountUsd,
+            ProviderCostKnown = true,
+            ChargedAmount = amountUsd,
+            ReversedAmount = amountUsd,
+            IsBillable = true,
+            Currency = "USD",
+            CostBasis = UsageCostBasis.Actual,
+            PricingVersion = "synthetic-refund-test-v1",
+            CreatedAt = occurredAt,
+            ActualRecordedAt = occurredAt,
+            BillableAt = occurredAt,
+            CompletedAt = occurredAt,
+            RefundedAt = occurredAt,
+        });
+        db.UsageTransactionAdjustments.Add(new UsageTransactionAdjustment
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            UsageTransactionId = transactionId,
+            Type = UsageTransactionAdjustmentType.Refund,
+            AmountUsd = amountUsd,
+            Currency = "USD",
+            IdempotencyKey = $"synthetic-refund-{transactionId:N}",
+            Reason = "Synthetic customer refund; provider cost remains known.",
+            CreatedAt = occurredAt,
+        });
+        await db.SaveChangesAsync();
+
+        var persisted = await db.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.Id == transactionId);
+        Assert.Equal(UsageTransactionStatus.Refunded, persisted.Status);
+        Assert.True(persisted.ProviderCostKnown);
+        Assert.Equal(amountUsd, persisted.ProviderCostUsd);
+    }
 
     private static async Task<int> ReadCountAsync(IsolatedStore store, string sql)
     {

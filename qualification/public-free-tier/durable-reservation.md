@@ -1,31 +1,43 @@
-# #699 durable reservation qualification candidate
+# #699 public-Free reservation qualification
 
-This is an additive, provider-free qualification candidate for the durable reservation component missing from PR #699. It deliberately leaves the original PR head, six-file policy/UI/docs refresh, and strict RED tests unchanged. It is not registered in `Program.cs`, connected to an HTTP route or worker, enabled by default, deployed, or applied as an EF migration.
+This isolated qualification branch starts from #699, reconciles current `main`, and reuses the PostgreSQL candidate. It does not change #699, production settings, migrations, customer balances, or any real provider integration. Public Free remains off by default.
 
-## What is implemented
+## Implemented boundary
 
-`apps/api/Usage/NpgsqlPublicFreeTierSpendLedger.cs` binds the ledger contract to the authenticated `ClaimTypes.NameIdentifier` principal. The ledger ignores caller-supplied user, active-account, email, membership, workspace-state, and plan facts. Within a PostgreSQL transaction it locks and re-reads `AspNetUsers`, `Workspaces`, `WorkspaceMembers`, and the current active subscription/plan; then acquires deterministic global, user, and workspace budget locks; checks the unique idempotency key; aggregates day/week/month exposure; evaluates the existing #699 policy; and inserts a reservation before commit. This makes admission shared across independent API replicas using the same PostgreSQL database.
+`PublicFreeTierRuntimeAdmissionFilter` is registered for MVC actions that can enqueue or dispatch provider work. It uses the authenticated principal, server-read account/workspace/membership/active-plan facts, server-classified route capability, and server-owned pricing inputs. Known non-Free active subscriptions continue through the existing action unchanged. A Free or unknown-plan action cannot reach its controller body unless the durable ledger admits a fresh reservation.
 
-The reservation lifecycle is persisted before provider I/O. Only a one-shot `Reserved -> Dispatched` transition authorizes one call. Dispatch, settlement/reconciliation, and release are all scoped to the authenticated owner; another principal receives no authority over an existing reservation. Exposure-changing settlement and release acquire the same deterministically ordered global/user/workspace locks as admissions before locking a reservation row. Admission chooses its UTC day/week/month window after acquiring those locks, so lock waits across a UTC boundary cannot write stale window keys. Provider outcomes and releases have a separate append-only idempotency-history table, so a previously unknown completion key remains replayable after a later reconciliation key settles the reservation. Unknown post-dispatch cost retains the estimated exposure and blocks new admissions until known-cost reconciliation. Release applies only before dispatch. Reservation and outcome history remain durable after those transitions.
+The filter intentionally does not authorize a Free provider call. Current adapters do not expose an authoritative final USD receipt correlated to a persisted one-shot dispatch. A Free request that could otherwise reserve is released only as provably undispatched and rejected with a 503. In addition, chat lacks a complete server-side prompt token quote and non-chat capabilities are not enabled by the policy; those paths fail closed. The global policy default is `Enabled = false`; no default or production configuration was turned on.
 
-`qualification/public-free-tier/durable-reservation-schema.sql` is qualification-only DDL, not a migration. It has explicit non-NULL provider-outcome checks for settled/reconciliation states and outcome rows. The tests create a random schema in the disposable `taslim_tests` database, run EF `EnsureCreated` there, apply only this candidate DDL, and drop the schema in `finally`/async disposal. Concurrency cases use separate `TaslimDbContext` and ledger instances and synthetic provider callbacks; they cover independent concurrent admission, principal isolation, and settlement queued ahead of admission under a held budget lock. No provider is configured or called.
+`NpgsqlPublicFreeTierSpendLedger` binds user identity to `ClaimTypes.NameIdentifier`, ignores forged eligibility and plan fields, re-reads account/workspace/membership/active-subscription rows in PostgreSQL, and serializes admission, outcome and release exposure changes with deterministic global/user/workspace budget locks. Reservation history and outcome history are durable and idempotent. Only a fresh `Reserved -> Dispatched` transition permits a provider invocation; an unknown post-dispatch outcome retains the full estimated hold and blocks new admissions until reconciled.
 
-## Run locally
+The final-receipt contract requires an internal server receipt that is final, USD-denominated (including explicit zero), nonnegative, tied to the exact reservation and dispatch key, and has a bounded receipt ID. The PostgreSQL ledger additionally verifies the dispatch key persisted by the one-shot authorization. Matching duplicate receipts replay idempotently; reusing a receipt ID with different evidence conflicts. Foreign, wrong-dispatch, non-final or otherwise unverified evidence cannot settle or release the hold and leaves the reservation in reconciliation. The generic PostgreSQL outcome API rejects known-cost settlement without the receipt-aware path. No receipt is accepted from a client request.
 
-The tests use the repository's `DisposablePostgresFact` guard. It requires `CI=true`, a PostgreSQL connection string in `ConnectionStrings__Postgres`, and database name exactly `taslim_tests`.
+`ConfiguredProviderCostGuard` replaces the runtime allow-all cost guard while preserving the existing configured paid-provider behavior and defaults; public-Free exposure admission is a separate boundary.
+
+## Qualification tests
+
+The API tests include fake-adapter runtime coverage for Image, Document, Presentation and Movie dispatch rejection before fake provider calls, runtime DI verification that the allow-all cost guard is absent, and a gate test proving a reported amount without matching final receipt remains unknown and blocks replay.
+
+The PostgreSQL candidate tests use unique schemas in the disposable `taslim_tests` database, apply only the qualification DDL, and drop their schemas on disposal. Added settlement cases prove:
+
+- `$0.60` reserved followed by a matching final `$0.40` receipt settles at `$0.40`; the same receipt replays idempotently; after recording a synthetic customer refund, a new `$0.40` reservation still fits under an `$0.80` cap while the next `$0.001` attempt is rejected. This demonstrates the `$0.20` headroom release and that a refund does not erase known provider spend.
+- A foreign reservation receipt or wrong dispatch key leaves the hold unreconciled and blocks new admission; only a matching final receipt proving `$0.00` clears it, and a `$0.60` admission then fits under a `$0.60` cap.
+- Existing tests continue to exercise principal isolation, direct-settlement rejection, outcome idempotency/conflict, cross-instance caps, unknown-cost blocking, undispatched-only release, and serialized settlement/admission.
+
+No test calls a real provider. `DisposablePostgresFact` requires `CI=true`, a `ConnectionStrings__Postgres` connection string, and database name exactly `taslim_tests`:
 
 ```bash
-CI=true ConnectionStrings__Postgres='Host=localhost;Database=taslim_tests;Username=<test-user>;Password=<test-password>' \
-  dotnet test apps/api.Tests/Taslim.Api.Tests.csproj \
+CI=true ConnectionStrings__Postgres='Host=/var/run/postgresql;Database=taslim_tests;Username=ubuntu' \
+  /home/ubuntu/.dotnet/dotnet test apps/api.Tests/Taslim.Api.Tests.csproj \
   --filter FullyQualifiedName~PublicFreeTierDurableReservationPostgresTests
 ```
 
-The tests create uniquely named schemas and remove them afterward; use only a disposable test database.
+Use only a disposable test database; each test creates and removes its own uniquely named schema.
 
-## Explicit integration gates / unresolved decisions
+## Remaining gates before any Free dispatch or enablement
 
-1. **Schema and migration ownership:** decide which billing/usage owner owns the durable reservation and outcome tables, EF entity/model configuration, migration, migration snapshot, index maintenance, and eventual outcome-history and budget-lock-row retention/cleanup policy. None of those production migrations or cleanup processes are included here.
-2. **Route, DI, and quote integration:** the API owner must identify the approved route/worker boundary and build `PublicFreeTierServerAdmissionIntent` from server-side route classification and a trusted price quote, including the authoritative capability, input/output limits, amount, currency, and pricing version. Client-supplied values are not trusted. No route calls this candidate today.
-3. **Spend-ledger bridge:** decide with #877 how to combine this reservation/outcome history with existing provider spend already recorded in the usage ledger, including which component is authoritative and how duplicate or late usage records reconcile. This candidate counts only reservations/outcomes it owns; it does not query integer credit balances, convert credits to USD, or assume the existing usage ledger is a complete public-Free spend source.
-4. **Known-cost accounting rule:** the candidate follows the existing #699 in-memory ledger fixture: once actual provider cost is known, it replaces the estimate for subsequent exposure sums; unknown cost keeps the estimate held and blocks admission. The production accounting owner must explicitly approve or change that known-cost rule before integration, including authority for estimates and reconciliation corrections. No unknown cost is stored or aggregated as zero.
-5. **Enablement:** public Free must remain disabled (`PublicFreeTierPolicyOptions.Enabled` defaults to `false`) until the preceding integration and accounting decisions have been resolved and reviewed. No provider, production database, customer credit balance, or real user/workspace data was used by this candidate.
+1. **Schema ownership and retention:** the billing/usage owner must approve ownership of the reservation/outcome/lock tables, a production migration and snapshot, index maintenance, and outcome-history / budget-lock retention or cleanup. The candidate DDL is not a migration and no persistent schema-retention or destructive cleanup policy was invented here.
+2. **Real receipt source:** each supported provider adapter and retry/fallback path must produce a trusted, final, per-attempt USD receipt correlated to the reservation ID and persisted dispatch key. No current real adapter is wired to that receipt source. Until then Free requests cannot dispatch.
+3. **Complete server-owned quote:** Chat prompt construction does not yet expose a trustworthy complete-input token count; its filter path is held. Media/background capabilities remain denied unless their bounds and pricing are explicitly approved and configured.
+4. **Spend-ledger bridge:** coordinate with the existing usage-ledger owner (#877) on authority and reconciliation with existing provider-cost rows. This candidate accounts only for reservations/outcomes it owns and never converts customer credits or refunds into provider spend.
+5. **Enablement:** keep `PublicFreeTierPolicyOptions.Enabled` false in default and real environments until all preceding gates are reviewed and resolved. No production data, setting changes, provider calls or charges were used for this qualification.

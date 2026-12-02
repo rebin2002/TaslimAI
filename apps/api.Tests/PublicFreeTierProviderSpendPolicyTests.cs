@@ -865,6 +865,49 @@ public sealed class PublicFreeTierProviderSpendPolicyTests
         Assert.Equal(0.001m, ledger.GlobalExposureUsd);
     }
 
+    [Fact]
+    public async Task Dispatch_gate_does_not_trust_a_reported_actual_without_a_matching_final_receipt()
+    {
+        var ledger = new AtomicTestLedger(EnabledOptions(), NowUtc);
+        var gate = new PublicFreeTierProviderDispatchGate(ledger);
+        var request = ValidRequest(idempotencyKey: "known-cost-without-receipt");
+        var providerCalls = 0;
+
+        var result = await gate.ExecuteWithDispatchContextAsync(
+            request,
+            "receipt-required-dispatch",
+            "receipt-required-completion",
+            (_, _) =>
+            {
+                providerCalls++;
+                return Task.FromResult(new PublicFreeTierProviderCallResult<string>(
+                    "synthetic-result",
+                    PublicFreeTierProviderOutcome.Succeeded,
+                    ActualCostKnown: true,
+                    ActualProviderCostUsd: 0.0005m));
+            });
+
+        var replay = await gate.ExecuteAsync(
+            request,
+            "receipt-required-replay",
+            "receipt-required-replay-completion",
+            _ =>
+            {
+                providerCalls++;
+                return Task.FromResult(new PublicFreeTierProviderCallResult<string>("unexpected", PublicFreeTierProviderOutcome.Succeeded, true, 0m));
+            });
+
+        Assert.True(result.ProviderInvoked);
+        Assert.True(result.OutcomeRecorded);
+        Assert.True(result.ReconciliationRequired);
+        Assert.Equal("PUBLIC_FREE_TIER_RECONCILIATION_REQUIRED", result.Code);
+        Assert.False(replay.ProviderInvoked);
+        Assert.Equal("PUBLIC_FREE_TIER_RECONCILIATION_REQUIRED", replay.Code);
+        Assert.Equal(1, providerCalls);
+        Assert.Equal(1, ledger.UnknownExposureCount);
+        Assert.Equal(0.001m, ledger.GlobalExposureUsd);
+    }
+
     private static PublicFreeTierPolicyOptions EnabledOptions() => new() { Enabled = true };
 
     private static PublicFreeTierAdmissionDecision Evaluate(

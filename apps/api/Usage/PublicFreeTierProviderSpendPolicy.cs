@@ -32,6 +32,22 @@ public enum PublicFreeTierProviderOutcome
     CancelledAfterDispatch = 3,
 }
 
+/// <summary>
+/// Trusted provider-adapter evidence for the final cost of exactly one authorized dispatch.
+/// The receipt is internal server data; it must never be accepted from a client payload.
+/// </summary>
+public sealed record PublicFreeTierFinalProviderReceipt(
+    Guid ReservationId,
+    string DispatchIdempotencyKey,
+    string ReceiptId,
+    string Currency,
+    decimal ActualProviderCostUsd,
+    bool IsFinal);
+
+public sealed record PublicFreeTierProviderDispatchContext(
+    Guid ReservationId,
+    string DispatchIdempotencyKey);
+
 /// <summary>Lifecycle state of one provider-attempt exposure reservation.</summary>
 public enum PublicFreeTierReservationState
 {
@@ -140,9 +156,9 @@ public sealed record PublicFreeTierAdmissionDecision(
 }
 
 /// <summary>
-/// Pure admission rules for public free access. This class is deliberately not wired into
-/// Program.cs or provider routes in this isolated owner-safe change; do not treat it as an
-/// active production firewall until every integration item in the handoff document is done.
+/// Pure admission rules used by the runtime admission filter and durable spend ledger. The
+/// default remains disabled, and Free requests are rejected before provider dispatch until each
+/// route has a verified final-receipt source and approved qualification DDL.
 /// </summary>
 public static class PublicFreeTierPolicy
 {
@@ -304,8 +320,8 @@ public static class PublicFreeTierPolicy
 }
 
 /// <summary>
-/// Provider-cost reservation boundary for the eventual server integration. Implementations
-/// must be durable and cross-replica atomic: read all applicable user/workspace/global windows,
+/// Provider-cost reservation boundary for server admission. Implementations must be durable and
+/// cross-replica atomic: read all applicable user/workspace/global windows,
 /// evaluate this policy, and persist the idempotent reservation in one transaction. A reservation
 /// only holds exposure; neither Reserved nor Decision.Allowed authorizes a provider call. The
 /// successful one-shot TryAuthorizeProviderDispatchAsync transition is the only dispatch permit.
@@ -343,6 +359,20 @@ public interface IPublicFreeTierSpendLedger
 }
 
 /// <summary>
+/// Receipt-aware settlement. Durable implementations also verify that the receipt's dispatch
+/// key is the one already persisted by the Reserved-to-Dispatched transition.
+/// </summary>
+public interface IPublicFreeTierFinalReceiptLedger
+{
+    Task<PublicFreeTierSettlementResult> RecordFinalProviderReceiptAsync(
+        Guid reservationId,
+        string dispatchIdempotencyKey,
+        PublicFreeTierProviderOutcome outcome,
+        PublicFreeTierFinalProviderReceipt? receipt,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// Reserved indicates a live exposure hold, not dispatch permission. Use only the separate
 /// dispatch-authorization result to decide whether one provider call may be made.
 /// </summary>
@@ -371,7 +401,8 @@ public sealed record PublicFreeTierProviderCallResult<T>(
     T Value,
     PublicFreeTierProviderOutcome Outcome,
     bool ActualCostKnown,
-    decimal? ActualProviderCostUsd);
+    decimal? ActualProviderCostUsd,
+    PublicFreeTierFinalProviderReceipt? FinalReceipt = null);
 
 /// <summary>Provider-free observable result of the reserve-authorize-dispatch-settle sequence.</summary>
 public sealed record PublicFreeTierGuardedDispatchResult<T>(
@@ -390,12 +421,46 @@ public sealed record PublicFreeTierGuardedDispatchResult<T>(
 /// </summary>
 public sealed class PublicFreeTierProviderDispatchGate(IPublicFreeTierSpendLedger ledger)
 {
-    public async Task<PublicFreeTierGuardedDispatchResult<T>> ExecuteAsync<T>(
+    public Task<PublicFreeTierGuardedDispatchResult<T>> ExecuteAsync<T>(
         PublicFreeTierAdmissionRequest request,
         string dispatchIdempotencyKey,
         string completionIdempotencyKey,
         Func<CancellationToken, Task<PublicFreeTierProviderCallResult<T>>> providerCall,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(providerCall);
+        return ExecuteCoreAsync(
+            request,
+            dispatchIdempotencyKey,
+            completionIdempotencyKey,
+            (_, _, token) => providerCall(token),
+            cancellationToken);
+    }
+
+    public Task<PublicFreeTierGuardedDispatchResult<T>> ExecuteWithDispatchContextAsync<T>(
+        PublicFreeTierAdmissionRequest request,
+        string dispatchIdempotencyKey,
+        string completionIdempotencyKey,
+        Func<PublicFreeTierProviderDispatchContext, CancellationToken, Task<PublicFreeTierProviderCallResult<T>>> providerCall,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(providerCall);
+        return ExecuteCoreAsync(
+            request,
+            dispatchIdempotencyKey,
+            completionIdempotencyKey,
+            (reservationId, dispatchKey, token) => providerCall(
+                new PublicFreeTierProviderDispatchContext(reservationId, dispatchKey),
+                token),
+            cancellationToken);
+    }
+
+    private async Task<PublicFreeTierGuardedDispatchResult<T>> ExecuteCoreAsync<T>(
+        PublicFreeTierAdmissionRequest request,
+        string dispatchIdempotencyKey,
+        string completionIdempotencyKey,
+        Func<Guid, string, CancellationToken, Task<PublicFreeTierProviderCallResult<T>>> providerCall,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(ledger);
         ArgumentNullException.ThrowIfNull(request);
@@ -447,7 +512,7 @@ public sealed class PublicFreeTierProviderDispatchGate(IPublicFreeTierSpendLedge
         PublicFreeTierProviderCallResult<T>? providerResult;
         try
         {
-            providerResult = await providerCall(cancellationToken);
+            providerResult = await providerCall(reservationId, dispatchIdempotencyKey, cancellationToken);
         }
         catch (Exception exception)
         {
@@ -472,17 +537,36 @@ public sealed class PublicFreeTierProviderDispatchGate(IPublicFreeTierSpendLedge
             return new(true, false, true, default, "PUBLIC_FREE_TIER_PROVIDER_COST_INVALID");
         }
 
+        var receiptMatchesDispatch = providerResult.ActualCostKnown
+            && IsMatchingFinalReceipt(
+                providerResult.FinalReceipt,
+                reservationId,
+                dispatchIdempotencyKey,
+                providerResult.ActualProviderCostUsd!.Value);
+        var actualCostKnown = providerResult.ActualCostKnown && receiptMatchesDispatch;
         PublicFreeTierSettlementResult? settlement;
         try
         {
             // Persist outcome even if the client disconnected after the provider may have run.
-            settlement = await ledger.RecordProviderOutcomeAsync(
-                reservationId,
-                completionIdempotencyKey,
-                providerResult.Outcome,
-                providerResult.ActualCostKnown,
-                providerResult.ActualProviderCostUsd,
-                CancellationToken.None);
+            if (actualCostKnown && ledger is IPublicFreeTierFinalReceiptLedger receiptLedger)
+            {
+                settlement = await receiptLedger.RecordFinalProviderReceiptAsync(
+                    reservationId,
+                    dispatchIdempotencyKey,
+                    providerResult.Outcome,
+                    providerResult.FinalReceipt,
+                    CancellationToken.None);
+            }
+            else
+            {
+                settlement = await ledger.RecordProviderOutcomeAsync(
+                    reservationId,
+                    completionIdempotencyKey,
+                    providerResult.Outcome,
+                    actualCostKnown,
+                    actualCostKnown ? providerResult.ActualProviderCostUsd : null,
+                    CancellationToken.None);
+            }
         }
         catch (Exception)
         {
@@ -521,6 +605,21 @@ public sealed class PublicFreeTierProviderDispatchGate(IPublicFreeTierSpendLedge
             // Never release a possibly dispatched hold when outcome persistence is unavailable.
         }
     }
+
+    private static bool IsMatchingFinalReceipt(
+        PublicFreeTierFinalProviderReceipt? receipt,
+        Guid reservationId,
+        string dispatchIdempotencyKey,
+        decimal actualProviderCostUsd) =>
+        receipt is not null
+        && receipt.IsFinal
+        && receipt.ReservationId == reservationId
+        && string.Equals(receipt.DispatchIdempotencyKey, dispatchIdempotencyKey, StringComparison.Ordinal)
+        && !string.IsNullOrWhiteSpace(receipt.ReceiptId)
+        && receipt.ReceiptId.Length <= 160
+        && string.Equals(receipt.Currency?.Trim(), "USD", StringComparison.OrdinalIgnoreCase)
+        && receipt.ActualProviderCostUsd >= 0m
+        && receipt.ActualProviderCostUsd == actualProviderCostUsd;
 
     private static PublicFreeTierGuardedDispatchResult<T> Blocked<T>(string code) =>
         new(false, false, false, default, code);

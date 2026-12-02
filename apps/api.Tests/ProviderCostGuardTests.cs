@@ -27,6 +27,27 @@ public sealed class ProviderCostGuardTests
     }
 
     [Fact]
+    public async Task Configured_guard_preserves_a_priced_paid_attempt_within_its_cost_ceiling()
+    {
+        var guard = new ConfiguredProviderCostGuard();
+        var context = new ProviderCostGuardContext(
+            Guid.NewGuid(),
+            "synthetic.generate",
+            "synthetic-provider",
+            AttemptNumber: 1,
+            EstimatedCostUsd: 0.25m,
+            CumulativeEstimatedCostUsd: 0.50m,
+            MaxEstimatedCostUsd: 5.00m);
+
+        var allowed = await guard.CanAttemptAsync(context);
+        var unknown = await guard.CanAttemptAsync(context with { EstimatedCostUsd = null });
+
+        Assert.True(allowed.Allowed);
+        Assert.False(unknown.Allowed);
+        Assert.Equal("COST_ESTIMATE_REQUIRED", unknown.Code);
+    }
+
+    [Fact]
     public async Task Unknown_estimate_denial_stops_before_provider_invocation_and_attempt_recording()
     {
         var store = new RecordingStore();
