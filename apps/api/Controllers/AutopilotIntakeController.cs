@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -24,6 +25,7 @@ public sealed class AutopilotIntakeController(
     IAutopilotEventIntake intake,
     TaslimDbContext db,
     IAutopilotEventAuthenticator authenticator,
+    TimeProvider timeProvider,
     AutopilotOptions options,
     IAutopilotLockService locks,
     IServiceScopeFactory serviceScopeFactory,
@@ -33,6 +35,7 @@ public sealed class AutopilotIntakeController(
     private readonly Action eventNotifier = notifyCommittedEvent ?? AutopilotEventDispatchSignal.NotifyCommittedEvent;
     public const string SignatureHeader = "X-Autopilot-Signature";
     public const string TimestampHeader = "X-Autopilot-Timestamp";
+    public const string SignatureVersionHeader = "X-Autopilot-Signature-Version";
     public const string SourceHeader = "X-Autopilot-Source";
     public const string EventIdHeader = "X-Autopilot-Event-Id";
     public const string EventTypeHeader = "X-Autopilot-Event-Type";
@@ -47,49 +50,91 @@ public sealed class AutopilotIntakeController(
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> Submit(CancellationToken cancellationToken)
     {
-        var payloadResult = await ReadPayloadAsync(Request.Body, options.MaxEventPayloadCharacters, cancellationToken);
-        if (payloadResult.TooLarge)
+        var rawPayloadResult = await ReadRawBodyAsync(Request.Body, options.MaxEventPayloadCharacters, cancellationToken);
+        if (rawPayloadResult.TooLarge)
             return ApiResults.Error(this, StatusCodes.Status413RequestEntityTooLarge, "AUTOPILOT_EVENT_TOO_LARGE", "The event payload is too large.");
 
-        var source = Request.Headers[SourceHeader].ToString();
-        var externalEventId = Request.Headers[EventIdHeader].ToString();
-        var eventType = Request.Headers[EventTypeHeader].ToString();
+        var versionValues = Request.Headers[SignatureVersionHeader];
+        if (versionValues.Count > 1)
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
+        var signatureVersion = versionValues.Count == 1 ? versionValues[0] : null;
+        var signatureHeader = Request.Headers[SignatureHeader].ToString();
+        var hasV2SignaturePrefix = signatureHeader.TrimStart().StartsWith("v2=", StringComparison.Ordinal);
+        var isV2Request = string.Equals(signatureVersion, "v2", StringComparison.Ordinal) || hasV2SignaturePrefix;
+        if (signatureVersion is not null && !string.Equals(signatureVersion, "v2", StringComparison.Ordinal))
+            return Unauthorized(new { error = new { code = "AUTOPILOT_EVENT_UNAUTHENTICATED", message = "The event could not be authenticated." } });
+        if (isV2Request && !string.Equals(signatureVersion, "v2", StringComparison.Ordinal))
+            return Unauthorized(new { error = new { code = "AUTOPILOT_EVENT_UNAUTHENTICATED", message = "The event could not be authenticated." } });
+
+        string source;
+        string externalEventId;
+        string eventType;
+        string timestamp;
+        if (isV2Request)
+        {
+            if (!TryGetSingleHeader(Request.Headers, SignatureHeader, out signatureHeader)
+                || !TryGetSingleHeader(Request.Headers, TimestampHeader, out timestamp)
+                || !TryGetSingleHeader(Request.Headers, SourceHeader, out source)
+                || !TryGetSingleHeader(Request.Headers, EventIdHeader, out externalEventId)
+                || !TryGetSingleHeader(Request.Headers, EventTypeHeader, out eventType)
+                || !HasV2ContentType(Request.Headers["Content-Type"], Request.ContentType)
+                || Request.QueryString.HasValue
+                || !string.Equals(Request.Method, "POST", StringComparison.Ordinal)
+                || !string.Equals(Request.Path.Value, "/api/autopilot/events", StringComparison.Ordinal))
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
+        }
+        else
+        {
+            source = Request.Headers[SourceHeader].ToString();
+            externalEventId = Request.Headers[EventIdHeader].ToString();
+            eventType = Request.Headers[EventTypeHeader].ToString();
+            timestamp = Request.Headers[TimestampHeader].ToString();
+        }
 
         if (string.IsNullOrWhiteSpace(source.Trim())
             || string.IsNullOrWhiteSpace(externalEventId.Trim())
             || !AutopilotEventTypes.Supported.Contains(eventType.Trim()))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
 
+        string payload;
         AutopilotSignatureResult verification;
-        try
+        if (isV2Request)
         {
-            // Reuse the intake's common HMAC/timestamp verifier before acquiring
-            // the shared launch fence. SubmitWithFenceAsync verifies again while
-            // holding the fence before persistence, so this is only an admission preflight.
+            verification = authenticator.VerifyMethodPathV2(
+                signatureHeader,
+                timestamp,
+                rawPayloadResult.Body,
+                Request.Method,
+                Request.Path.Value,
+                source,
+                externalEventId,
+                eventType,
+                timeProvider.GetUtcNow().UtcDateTime);
+            if (!verification.Valid)
+                return SignatureFailure(verification);
+
+            if (!TryDecodeV2Payload(rawPayloadResult.Body, options.MaxEventPayloadCharacters, out payload, out var payloadTooLarge))
+                return payloadTooLarge
+                    ? ApiResults.Error(this, StatusCodes.Status413RequestEntityTooLarge, "AUTOPILOT_EVENT_TOO_LARGE", "The event payload is too large.")
+                    : ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
+        }
+        else
+        {
+            if (!TryDecodeLegacyPayload(rawPayloadResult.Body, options.MaxEventPayloadCharacters, out payload))
+                return ApiResults.Error(this, StatusCodes.Status413RequestEntityTooLarge, "AUTOPILOT_EVENT_TOO_LARGE", "The event payload is too large.");
+
+            // Reuse the legacy v1 verifier before acquiring the shared launch fence.
+            // SubmitWithFenceAsync verifies again while holding the fence before persistence.
             verification = authenticator.Verify(
-                Request.Headers[SignatureHeader].ToString(),
-                Request.Headers[TimestampHeader].ToString(),
-                payloadResult.Payload,
-                DateTime.UtcNow);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
+                signatureHeader,
+                timestamp,
+                payload,
+                timeProvider.GetUtcNow().UtcDateTime);
+            if (!verification.Valid)
+                return SignatureFailure(verification);
         }
 
-        if (!verification.Valid)
-        {
-            // Both stale timestamps and Unix values outside DateTimeOffset's
-            // supported range are rejected as malformed/replayed event input.
-            // Keep the original #718 400 envelope and return before taking the fence.
-            if (string.Equals(verification.FailureReason, "timestamp_out_of_tolerance", StringComparison.Ordinal)
-                || string.Equals(verification.FailureReason, "timestamp_invalid", StringComparison.Ordinal))
-                return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
-
-            return Unauthorized(new { error = new { code = "AUTOPILOT_EVENT_UNAUTHENTICATED", message = "The event could not be authenticated." } });
-        }
-
-        if (!AutopilotEventIntake.HasValidManusBridgeReceiptEventIdBinding(payloadResult.Payload, source, externalEventId, eventType))
+        if (!AutopilotEventIntake.HasValidManusBridgeReceiptEventIdBinding(payload, source, externalEventId, eventType))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
 
         AutopilotLockHandle fence;
@@ -186,13 +231,17 @@ public sealed class AutopilotIntakeController(
                     && string.Equals(transactionFence.OwnerToken, fence.OwnerToken, StringComparison.Ordinal))
                 {
                     result = await intake.SubmitWithFenceAsync(new AutopilotIntakeRequest(
-                        Request.Headers[SignatureHeader].ToString(),
-                        Request.Headers[TimestampHeader].ToString(),
-                        payloadResult.Payload,
+                        signatureHeader,
+                        timestamp,
+                        payload,
                         source,
                         externalEventId,
                         eventType,
-                        HttpContext.TraceIdentifier), transactionFence, cancellationToken);
+                        HttpContext.TraceIdentifier,
+                        isV2Request ? "v2" : null,
+                        isV2Request ? rawPayloadResult.Body : null,
+                        isV2Request ? Request.Method : null,
+                        isV2Request ? Request.Path.Value : null), transactionFence, cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
                 }
                 else
@@ -258,19 +307,99 @@ public sealed class AutopilotIntakeController(
         };
     }
 
-    private static async Task<(string Payload, bool TooLarge)> ReadPayloadAsync(Stream body, int configuredMaximumCharacters, CancellationToken cancellationToken)
+    private IActionResult SignatureFailure(AutopilotSignatureResult verification)
+    {
+        if (string.Equals(verification.FailureReason, "timestamp_out_of_tolerance", StringComparison.Ordinal)
+            || string.Equals(verification.FailureReason, "timestamp_invalid", StringComparison.Ordinal))
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "AUTOPILOT_EVENT_REJECTED", "The event was rejected.");
+
+        return Unauthorized(new { error = new { code = "AUTOPILOT_EVENT_UNAUTHENTICATED", message = "The event could not be authenticated." } });
+    }
+
+    private static async Task<(byte[] Body, bool TooLarge)> ReadRawBodyAsync(
+        Stream body,
+        int configuredMaximumCharacters,
+        CancellationToken cancellationToken)
+    {
+        var maximumCharacters = Math.Clamp(configuredMaximumCharacters, 256, 1_000_000);
+        var maximumBytes = (long)maximumCharacters * 4 + 4;
+        var buffer = new byte[8192];
+        using var bytes = new MemoryStream();
+        while (true)
+        {
+            var read = await body.ReadAsync(buffer.AsMemory(), cancellationToken);
+            if (read == 0) return (bytes.ToArray(), false);
+            if (bytes.Length + read > maximumBytes) return (Array.Empty<byte>(), true);
+            bytes.Write(buffer, 0, read);
+        }
+    }
+
+    private static bool TryDecodeLegacyPayload(byte[] rawBody, int configuredMaximumCharacters, out string payload)
     {
         var maximumCharacters = Math.Clamp(configuredMaximumCharacters, 256, 1_000_000);
         var buffer = new char[Math.Min(4096, maximumCharacters + 1)];
-        var payload = new StringBuilder(Math.Min(maximumCharacters, 4096));
-
-        using var reader = new StreamReader(body, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
+        var builder = new StringBuilder(Math.Min(maximumCharacters, 4096));
+        using var reader = new StreamReader(new MemoryStream(rawBody), Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: false);
         while (true)
         {
-            var read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken);
-            if (read == 0) return (payload.ToString(), false);
-            if (payload.Length > maximumCharacters - read) return (string.Empty, true);
-            payload.Append(buffer, 0, read);
+            var read = reader.Read(buffer, 0, buffer.Length);
+            if (read == 0)
+            {
+                payload = builder.ToString();
+                return true;
+            }
+            if (builder.Length > maximumCharacters - read)
+            {
+                payload = string.Empty;
+                return false;
+            }
+            builder.Append(buffer, 0, read);
         }
+    }
+
+    private static bool TryDecodeV2Payload(byte[] rawBody, int configuredMaximumCharacters, out string payload, out bool tooLarge)
+    {
+        payload = string.Empty;
+        tooLarge = false;
+        if (rawBody.Length >= 3 && rawBody[0] == 0xef && rawBody[1] == 0xbb && rawBody[2] == 0xbf)
+            return false;
+
+        try
+        {
+            payload = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(rawBody);
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
+
+        var maximumCharacters = Math.Clamp(configuredMaximumCharacters, 256, 1_000_000);
+        if (payload.Length > maximumCharacters)
+        {
+            payload = string.Empty;
+            tooLarge = true;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TryGetSingleHeader(IHeaderDictionary headers, string name, out string value)
+    {
+        value = string.Empty;
+        var values = headers[name];
+        if (values.Count != 1 || string.IsNullOrEmpty(values[0])) return false;
+        value = values[0]!;
+        return !value.Contains('\r') && !value.Contains('\n');
+    }
+
+    private static bool HasV2ContentType(Microsoft.Extensions.Primitives.StringValues values, string? contentType)
+    {
+        if (values.Count != 1 || !string.Equals(values[0], contentType, StringComparison.Ordinal)) return false;
+        if (!MediaTypeHeaderValue.TryParse(contentType, out var parsed)
+            || !string.Equals(parsed.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var charset = parsed.CharSet?.Trim('"');
+        return string.IsNullOrEmpty(charset) || string.Equals(charset, "utf-8", StringComparison.OrdinalIgnoreCase);
     }
 }

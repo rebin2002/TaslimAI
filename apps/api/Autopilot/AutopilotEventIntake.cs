@@ -11,7 +11,11 @@ public sealed record AutopilotIntakeRequest(
     string SourceSystem,
     string ExternalEventId,
     string EventType,
-    string? RequestId = null);
+    string? RequestId = null,
+    string? SignatureVersion = null,
+    byte[]? RawBody = null,
+    string? HttpMethod = null,
+    string? HttpPath = null);
 
 public sealed record AutopilotIntakeResult(string Outcome, Guid? EventId, string? Reason);
 
@@ -117,7 +121,22 @@ public sealed class AutopilotEventIntake(
         if (request.PayloadJson.Length > Math.Max(256, options.MaxEventPayloadCharacters))
             return await RejectAsync(request, AutopilotEventStatuses.RejectedInvalid, "payload_too_large", cancellationToken);
 
-        var verification = authenticator.Verify(request.SignatureHeader, request.TimestampHeader, request.PayloadJson, now);
+        var verification = string.Equals(request.SignatureVersion, "v2", StringComparison.Ordinal)
+            ? request.RawBody is null
+                ? AutopilotSignatureResult.Invalid("signature_v2_raw_body_missing")
+                : authenticator.VerifyMethodPathV2(
+                    request.SignatureHeader,
+                    request.TimestampHeader,
+                    request.RawBody,
+                    request.HttpMethod,
+                    request.HttpPath,
+                    source,
+                    externalId,
+                    eventType,
+                    now)
+            : request.SignatureVersion is not null
+                ? AutopilotSignatureResult.Invalid("signature_version_invalid")
+                : authenticator.Verify(request.SignatureHeader, request.TimestampHeader, request.PayloadJson, now);
         if (!verification.Valid)
         {
             // A stale timestamp is a replay, not an authentication failure.

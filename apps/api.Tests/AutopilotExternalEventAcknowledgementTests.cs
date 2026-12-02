@@ -622,7 +622,7 @@ public sealed class AutopilotExternalEventAcknowledgementTests : IClassFixture<A
 }
 
 // LEGACY_EXPERIMENTAL_NOT_ACCEPTED: retained only to characterize the historical
-// 323-byte / 158-byte helper. It is not the proposed integration contract.
+// 323-byte / 158-byte helper. It is not the owner-selected method/path contract.
 public sealed class AutopilotLegacyExperimentalNotAcceptedV2OfflineParityTests
 {
     private const string LegacyExperimentalNotAcceptedTestOnlySecret = "provider-free-external-ack-contract-secret";
@@ -706,16 +706,15 @@ public sealed class AutopilotLegacyExperimentalNotAcceptedV2OfflineParityTests
     }
 }
 
-// This is the sole proposed integration-acceptance vector in this file: the
-// owner-supplied 369-byte / 166-byte method-and-path-bound form. Owners accepted
-// it as offline test material; runtime support and activation remain deferred.
-public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTests
+// This is the owner-selected 369-byte / 166-byte method-and-path-bound vector.
+// Receiver support is opt-in; default-off behavior remains compatible with v1.
+public sealed class AutopilotOwnerSelectedMethodPathV2IntegrationAcceptanceVectorFixtureTests
 {
     // The JSON is retained exactly as supplied; its original status field is not
-    // a runtime decision. The 369/166 form is the sole proposed integration vector.
+    // a runtime decision. This is the selected offline vector, not an activation setting.
     private const string OwnerGoldenVectorJson = """
       {
-        "status": "PROPOSED_UNAPPROVED_TEST_VECTOR",
+        "status": "OWNER_SELECTED_OFFLINE_TEST_VECTOR_NOT_ACTIVE",
         "values": {
           "version": "v2",
           "method": "POST",
@@ -760,7 +759,7 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
     """;
 
     [Fact]
-    public void Sole_proposed_integration_acceptance_vector_pins_exact_body_canonical_bytes_and_hmac()
+    public void Owner_selected_method_path_v2_vector_pins_exact_body_canonical_bytes_and_hmac()
     {
         using var document = JsonDocument.Parse(OwnerGoldenVectorJson);
         var root = document.RootElement;
@@ -770,7 +769,7 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
         var canonicalVector = root.GetProperty("canonical");
         var keyVector = root.GetProperty("test_only_key");
 
-        Assert.Equal("PROPOSED_UNAPPROVED_TEST_VECTOR", ReadString(root, "status"));
+        Assert.Equal("OWNER_SELECTED_OFFLINE_TEST_VECTOR_NOT_ACTIVE", ReadString(root, "status"));
         Assert.True(keyVector.GetProperty("not_for_production").GetBoolean());
         Assert.Equal("v2", ReadString(values, "version"));
         Assert.Equal("application/json", ReadString(headers, "Content-Type"));
@@ -811,7 +810,37 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
     }
 
     [Fact]
-    public async Task Sole_proposed_integration_v2_vector_is_rejected_by_current_v1_http_receiver_without_side_effects()
+    public void Explicit_v2_cutover_guard_cannot_be_bypassed_by_disabling_generic_signature_requirement()
+    {
+        var authenticator = new AutopilotEventAuthenticator(new AutopilotOptions
+        {
+            RequireSignedEvents = false,
+            RequireMethodPathV2Signatures = true,
+            EnableMethodPathV2Signatures = true,
+        });
+
+        var legacy = authenticator.Verify(null, null, "{}", DateTime.UtcNow);
+        Assert.False(legacy.Valid);
+        Assert.Equal("signature_v2_required", legacy.FailureReason);
+
+        var now = DateTime.UtcNow;
+        var timestamp = new DateTimeOffset(now).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        var v2 = authenticator.VerifyMethodPathV2(
+            null,
+            timestamp,
+            ReadOnlyMemory<byte>.Empty,
+            "POST",
+            "/api/autopilot/events",
+            "manus-bridge",
+            "evt:v2-001",
+            "wave.task.completed",
+            now);
+        Assert.False(v2.Valid);
+        Assert.Equal("signature_v2_format_invalid", v2.FailureReason);
+    }
+
+    [Fact]
+    public async Task Owner_selected_method_path_v2_vector_is_rejected_when_receiver_opt_in_is_off()
     {
         using var vectorDocument = JsonDocument.Parse(OwnerGoldenVectorJson);
         var root = vectorDocument.RootElement;
@@ -823,7 +852,11 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
         Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", Encoding.UTF8.GetString(testKey));
         try
         {
-            using var isolatedFactory = new AutopilotAcknowledgementFactory();
+            var vectorTime = DateTimeOffset.FromUnixTimeSeconds(long.Parse(ReadString(values, "timestamp"), CultureInfo.InvariantCulture));
+            using var isolatedFactory = new AutopilotAcknowledgementFactory(
+                enableMethodPathV2Signatures: false,
+                requireMethodPathV2Signatures: false,
+                fixedNowUtc: vectorTime);
             using var client = isolatedFactory.CreateClient();
             using (var setupScope = isolatedFactory.Services.CreateScope())
                 setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
@@ -852,8 +885,9 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
 
             using var response = await client.SendAsync(request);
             var responseText = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
             Assert.False(response.IsSuccessStatusCode,
-                $"The current v1 receiver must not ACK the proposed v2 vector. Status={(int)response.StatusCode}; body={responseText}");
+                $"The default-off receiver must not ACK the v2 vector. Status={(int)response.StatusCode}; body={responseText}");
             using var responseDocument = JsonDocument.Parse(responseText);
             var responseRoot = responseDocument.RootElement;
             Assert.False(responseRoot.TryGetProperty("externalEventId", out _));
@@ -877,7 +911,304 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
     }
 
     [Fact]
-    public void Legacy_experimental_not_accepted_helper_and_hmac_cannot_reproduce_the_proposed_vector()
+    public async Task Owner_selected_method_path_v2_vector_is_accepted_only_with_receiver_opt_in_and_replay_conflicts_are_safe()
+    {
+        using var vectorDocument = JsonDocument.Parse(OwnerGoldenVectorJson);
+        var root = vectorDocument.RootElement;
+        var values = root.GetProperty("values");
+        var timestamp = ReadString(values, "timestamp");
+        var vectorTime = DateTimeOffset.FromUnixTimeSeconds(long.Parse(timestamp, CultureInfo.InvariantCulture));
+        var previous = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", Encoding.UTF8.GetString(key));
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory(
+                enableMethodPathV2Signatures: true,
+                requireMethodPathV2Signatures: false,
+                fixedNowUtc: vectorTime);
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            var originalBody = Convert.FromBase64String(ReadString(root.GetProperty("raw_body"), "base64"));
+            using var firstRequest = CreateV2Request(root);
+            using var first = await client.SendAsync(firstRequest);
+            Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
+            using var accepted = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
+            Assert.Equal("accepted", accepted.RootElement.GetProperty("status").GetString());
+            Assert.Equal(ReadString(values, "event_id"), accepted.RootElement.GetProperty("externalEventId").GetString());
+            Assert.True(Guid.TryParse(accepted.RootElement.GetProperty("eventId").GetString(), out var internalEventId));
+            Assert.NotEqual(Guid.Empty, internalEventId);
+            Assert.NotEqual(ReadString(values, "event_id"), internalEventId.ToString());
+
+            using var duplicateRequest = CreateV2Request(root);
+            using var duplicate = await client.SendAsync(duplicateRequest);
+            Assert.Equal(HttpStatusCode.OK, duplicate.StatusCode);
+            using var duplicateAck = JsonDocument.Parse(await duplicate.Content.ReadAsStringAsync());
+            Assert.Equal("duplicate", duplicateAck.RootElement.GetProperty("status").GetString());
+            Assert.Equal(ReadString(values, "event_id"), duplicateAck.RootElement.GetProperty("externalEventId").GetString());
+            Assert.Equal(internalEventId.ToString(), duplicateAck.RootElement.GetProperty("eventId").GetString());
+
+            var changedBody = originalBody.Concat(new byte[] { (byte)' ' }).ToArray();
+            using var conflictRequest = CreateV2Request(root, rawBodyOverride: changedBody, recomputeSignature: true);
+            using var conflict = await client.SendAsync(conflictRequest);
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            using var conflictAck = JsonDocument.Parse(await conflict.Content.ReadAsStringAsync());
+            Assert.Equal("payload_conflict", conflictAck.RootElement.GetProperty("status").GetString());
+            Assert.Equal(ReadString(values, "event_id"), conflictAck.RootElement.GetProperty("externalEventId").GetString());
+            Assert.Equal(internalEventId.ToString(), conflictAck.RootElement.GetProperty("eventId").GetString());
+
+            Assert.Equal(0, isolatedFactory.ProviderProbe.ProviderCalls);
+            using var scope = isolatedFactory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+            Assert.Equal(internalEventId, stored.Id);
+            Assert.Equal(ReadString(values, "event_id"), stored.ExternalEventId);
+            Assert.Equal(ReadString(values, "source"), stored.SourceSystem);
+            Assert.Equal(ReadString(values, "event_type"), stored.EventType);
+            Assert.Equal("task-demo-01", stored.TaskId);
+            Assert.Equal(Encoding.UTF8.GetString(originalBody), stored.SignalJson);
+            Assert.True(stored.SignatureVerified);
+            Assert.True(stored.ReplayProtected);
+            Assert.Equal(AutopilotEventStatuses.Queued, stored.Status);
+            using var storedSignal = JsonDocument.Parse(stored.SignalJson!);
+            using var storedReceipt = JsonDocument.Parse(storedSignal.RootElement.GetProperty("evidence").GetString()!);
+            Assert.Equal("AbCdEf0123456789GhIjKl", storedReceipt.RootElement.GetProperty("task_id").GetString());
+            Assert.Equal(ReadString(values, "event_id"), storedReceipt.RootElement.GetProperty("event_id").GetString());
+            Assert.Empty(await db.AutopilotWaveLaunchTasks.AsNoTracking().ToListAsync());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previous);
+        }
+    }
+
+    [Fact]
+    public async Task Signed_v2_accepts_a_comma_bearing_single_external_event_id_header()
+    {
+        using var vectorDocument = JsonDocument.Parse(OwnerGoldenVectorJson);
+        var root = vectorDocument.RootElement;
+        var timestamp = ReadString(root.GetProperty("values"), "timestamp");
+        var vectorTime = DateTimeOffset.FromUnixTimeSeconds(long.Parse(timestamp, CultureInfo.InvariantCulture));
+        var previous = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", Encoding.UTF8.GetString(key));
+        try
+        {
+            using var isolatedFactory = new AutopilotAcknowledgementFactory(
+                enableMethodPathV2Signatures: true,
+                requireMethodPathV2Signatures: false,
+                fixedNowUtc: vectorTime);
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            const string externalEventId = "evt:v2,qualified";
+            var templateBody = Encoding.UTF8.GetString(Convert.FromBase64String(ReadString(root.GetProperty("raw_body"), "base64")));
+            var payload = templateBody.Replace("evt:v2-001", externalEventId, StringComparison.Ordinal);
+            using var request = CreateV2Request(
+                root,
+                rawBodyOverride: Encoding.UTF8.GetBytes(payload),
+                externalEventIdOverride: externalEventId,
+                recomputeSignature: true);
+
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            using var acknowledgment = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(externalEventId, acknowledgment.RootElement.GetProperty("externalEventId").GetString());
+            Assert.True(Guid.TryParse(acknowledgment.RootElement.GetProperty("eventId").GetString(), out var internalEventId));
+            Assert.NotEqual(Guid.Empty, internalEventId);
+            Assert.Equal(0, isolatedFactory.ProviderProbe.ProviderCalls);
+
+            using var scope = isolatedFactory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+            Assert.Equal(externalEventId, stored.ExternalEventId);
+            Assert.Equal(payload, stored.SignalJson);
+            Assert.Equal(internalEventId, stored.Id);
+            Assert.True(stored.SignatureVerified);
+            Assert.True(stored.ReplayProtected);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previous);
+        }
+    }
+
+    [Fact]
+    public async Task V2_header_body_and_receipt_tampering_is_rejected_before_persistence_or_dispatch()
+    {
+        using var vectorDocument = JsonDocument.Parse(OwnerGoldenVectorJson);
+        var root = vectorDocument.RootElement;
+        var values = root.GetProperty("values");
+        var originalBody = Convert.FromBase64String(ReadString(root.GetProperty("raw_body"), "base64"));
+        var timestamp = ReadString(values, "timestamp");
+        var vectorTime = DateTimeOffset.FromUnixTimeSeconds(long.Parse(timestamp, CultureInfo.InvariantCulture));
+        var previous = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", Encoding.UTF8.GetString(key));
+        try
+        {
+            var changedBody = originalBody.Concat(new byte[] { (byte)' ' }).ToArray();
+            var bomBody = new byte[] { 0xef, 0xbb, 0xbf }.Concat(originalBody).ToArray();
+            var invalidUtf8Body = originalBody.Concat(new byte[] { 0xff }).ToArray();
+            var mismatchedReceiptText = Encoding.UTF8.GetString(originalBody)
+                .Replace("evt:v2-001", "evt:v2-other", StringComparison.Ordinal);
+            var mismatchedReceiptBody = Encoding.UTF8.GetBytes(mismatchedReceiptText);
+            var wrongPrefix = "sha256=" + ReadString(root.GetProperty("headers"), "X-Autopilot-Signature")[3..];
+            var requests = new List<(HttpRequestMessage Request, HttpStatusCode Expected)>
+            {
+                (CreateV2Request(root, sourceOverride: "alternate-source"), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, eventTypeOverride: AutopilotEventTypes.WaveCompleted), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, externalEventIdOverride: "evt:v2-other"), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, timestampOverride: "1760000001"), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, rawBodyOverride: changedBody), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, omitSignatureVersion: true), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, signatureVersionOverride: "v1"), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, signatureOverride: wrongPrefix), HttpStatusCode.Unauthorized),
+                (CreateV2Request(root, pathOverride: "/api/autopilot/events?unbound=1"), HttpStatusCode.BadRequest),
+                (CreateV2Request(root, contentTypeOverride: "text/plain"), HttpStatusCode.BadRequest),
+                (CreateV2Request(root, rawBodyOverride: bomBody, recomputeSignature: true), HttpStatusCode.BadRequest),
+                (CreateV2Request(root, rawBodyOverride: invalidUtf8Body, recomputeSignature: true), HttpStatusCode.BadRequest),
+                (CreateV2Request(root, rawBodyOverride: mismatchedReceiptBody, recomputeSignature: true), HttpStatusCode.BadRequest),
+            };
+            var duplicateHeader = CreateV2Request(root);
+            duplicateHeader.Headers.Remove("X-Autopilot-Source");
+            duplicateHeader.Headers.TryAddWithoutValidation("X-Autopilot-Source", new[] { "manus-bridge", "alternate-source" });
+            requests.Add((duplicateHeader, HttpStatusCode.BadRequest));
+
+            // The real endpoint limit is 12 requests/minute. Use a fresh isolated
+            // test host for each small batch so 429 cannot mask a negative contract.
+            const int batchSize = 10;
+            for (var batchStart = 0; batchStart < requests.Count; batchStart += batchSize)
+            {
+                using var isolatedFactory = new AutopilotAcknowledgementFactory(
+                    enableMethodPathV2Signatures: true,
+                    requireMethodPathV2Signatures: false,
+                    fixedNowUtc: vectorTime);
+                using var client = isolatedFactory.CreateClient();
+                using (var setupScope = isolatedFactory.Services.CreateScope())
+                    setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+                foreach (var (request, expected) in requests.Skip(batchStart).Take(batchSize))
+                {
+                    using (request)
+                    using (var response = await client.SendAsync(request))
+                        Assert.Equal(expected, response.StatusCode);
+                    await AssertNoAcceptedSideEffectsAsync(isolatedFactory);
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previous);
+        }
+    }
+
+    [Fact]
+    public async Task Legacy_v1_sender_remains_compatible_when_v2_verification_is_enabled_but_not_required()
+    {
+        using var vectorDocument = JsonDocument.Parse(OwnerGoldenVectorJson);
+        var root = vectorDocument.RootElement;
+        var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
+        var secret = Encoding.UTF8.GetString(key);
+        var previous = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", secret);
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            using var isolatedFactory = new AutopilotAcknowledgementFactory(
+                enableMethodPathV2Signatures: true,
+                requireMethodPathV2Signatures: false,
+                fixedNowUtc: now);
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            const string externalEventId = "evt:v1-compatible-during-v2-opt-in";
+            var originalBody = Encoding.UTF8.GetString(Convert.FromBase64String(ReadString(root.GetProperty("raw_body"), "base64")));
+            var payload = originalBody.Replace("evt:v2-001", externalEventId, StringComparison.Ordinal);
+            var timestamp = now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+            var signature = Convert.ToHexString(HMACSHA256.HashData(
+                key,
+                Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/autopilot/events")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("X-Autopilot-Timestamp", timestamp);
+            request.Headers.Add("X-Autopilot-Source", "manus-bridge");
+            request.Headers.Add("X-Autopilot-Event-Id", externalEventId);
+            request.Headers.Add("X-Autopilot-Event-Type", "wave.task.completed");
+            request.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
+
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(externalEventId, body.RootElement.GetProperty("externalEventId").GetString());
+            Assert.Equal(0, isolatedFactory.ProviderProbe.ProviderCalls);
+            using var scope = isolatedFactory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var stored = Assert.Single(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+            Assert.Equal(externalEventId, stored.ExternalEventId);
+            Assert.Equal(payload, stored.SignalJson);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previous);
+        }
+    }
+
+    [Fact]
+    public async Task Explicit_v2_cutover_guard_rejects_legacy_v1_downgrade_before_fence_or_persistence()
+    {
+        using var vectorDocument = JsonDocument.Parse(OwnerGoldenVectorJson);
+        var root = vectorDocument.RootElement;
+        var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
+        var secret = Encoding.UTF8.GetString(key);
+        var previous = Environment.GetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET");
+        Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", secret);
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            using var isolatedFactory = new AutopilotAcknowledgementFactory(
+                enableMethodPathV2Signatures: true,
+                requireMethodPathV2Signatures: true,
+                fixedNowUtc: now);
+            using var client = isolatedFactory.CreateClient();
+            using (var setupScope = isolatedFactory.Services.CreateScope())
+                setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+            const string externalEventId = "evt:v1-downgrade-rejected";
+            var templateBody = Encoding.UTF8.GetString(Convert.FromBase64String(ReadString(root.GetProperty("raw_body"), "base64")));
+            var payload = templateBody.Replace("evt:v2-001", externalEventId, StringComparison.Ordinal);
+            var timestamp = now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+            var signature = Convert.ToHexString(HMACSHA256.HashData(
+                key,
+                Encoding.UTF8.GetBytes($"{timestamp}.{payload}"))).ToLowerInvariant();
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/autopilot/events")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("X-Autopilot-Timestamp", timestamp);
+            request.Headers.Add("X-Autopilot-Source", "manus-bridge");
+            request.Headers.Add("X-Autopilot-Event-Id", externalEventId);
+            request.Headers.Add("X-Autopilot-Event-Type", "wave.task.completed");
+            request.Headers.Add("X-Autopilot-Signature", $"sha256={signature}");
+
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            await AssertNoAcceptedSideEffectsAsync(isolatedFactory);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOPILOT_WEBHOOK_SECRET", previous);
+        }
+    }
+
+    [Fact]
+    public void Legacy_experimental_not_accepted_helper_and_hmac_cannot_reproduce_the_owner_selected_vector()
     {
         using var document = JsonDocument.Parse(OwnerGoldenVectorJson);
         var root = document.RootElement;
@@ -886,7 +1217,7 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
         var acceptedCanonical = Convert.FromBase64String(ReadString(root.GetProperty("canonical"), "base64"));
         var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
 
-        // Reuse the proposed vector's exact metadata, body, and synthetic key so
+        // Reuse the owner-selected vector's exact metadata, body, and synthetic key so
         // this isolates the legacy canonicalization difference, not key choice.
         var legacyCanonical = AutopilotLegacyExperimentalNotAcceptedV2OfflineParityTests.LegacyExperimentalNotAcceptedSigningInput(
             ReadString(values, "timestamp"),
@@ -913,8 +1244,8 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
     }
 
     // Expected canonical Base64 and HMAC values were independently recomputed
-    // from the sole proposed owner-supplied fixture with its synthetic key.
-    public static object[][] SoleProposedIntegrationAcceptanceVectorMutationCases =>
+    // from the owner-selected fixture with its synthetic key.
+    public static object[][] OwnerSelectedIntegrationAcceptanceVectorMutationCases =>
         new object[][]
         {
             new object[]
@@ -955,8 +1286,8 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
         };
 
     [Theory]
-    [MemberData(nameof(SoleProposedIntegrationAcceptanceVectorMutationCases))]
-    public void Each_sole_proposed_integration_vector_mutation_changes_pinned_canonical_bytes_and_rejects_original_hmac(
+    [MemberData(nameof(OwnerSelectedIntegrationAcceptanceVectorMutationCases))]
+    public void Each_owner_selected_integration_vector_mutation_changes_pinned_canonical_bytes_and_rejects_original_hmac(
         string field,
         string mutatedValue,
         string expectedCanonicalBase64,
@@ -1021,8 +1352,95 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
         return string.Join("\n", lines);
     }
 
+    private static HttpRequestMessage CreateV2Request(
+        JsonElement root,
+        byte[]? rawBodyOverride = null,
+        string? methodOverride = null,
+        string? pathOverride = null,
+        string? sourceOverride = null,
+        string? externalEventIdOverride = null,
+        string? eventTypeOverride = null,
+        string? timestampOverride = null,
+        string? signatureVersionOverride = null,
+        string? signatureOverride = null,
+        string? contentTypeOverride = null,
+        bool omitSignatureVersion = false,
+        bool recomputeSignature = false)
+    {
+        var values = root.GetProperty("values");
+        var headers = root.GetProperty("headers");
+        var body = rawBodyOverride ?? Convert.FromBase64String(ReadString(root.GetProperty("raw_body"), "base64"));
+        var method = methodOverride ?? ReadString(values, "method");
+        var path = pathOverride ?? ReadString(values, "path");
+        var source = sourceOverride ?? ReadString(values, "source");
+        var externalEventId = externalEventIdOverride ?? ReadString(values, "event_id");
+        var eventType = eventTypeOverride ?? ReadString(values, "event_type");
+        var timestamp = timestampOverride ?? ReadString(values, "timestamp");
+        var signatureVersion = signatureVersionOverride ?? ReadString(headers, "X-Autopilot-Signature-Version");
+        var contentType = contentTypeOverride ?? ReadString(headers, "Content-Type");
+        var signature = signatureOverride ?? (recomputeSignature
+            ? ComputeV2Signature(root, body, method, path, timestamp, source, externalEventId, eventType)
+            : ReadString(headers, "X-Autopilot-Signature"));
+
+        var request = new HttpRequestMessage(new HttpMethod(method), path)
+        {
+            Content = new ByteArrayContent(body)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        if (!omitSignatureVersion)
+            request.Headers.Add("X-Autopilot-Signature-Version", signatureVersion);
+        request.Headers.Add("X-Autopilot-Timestamp", timestamp);
+        request.Headers.Add("X-Autopilot-Source", source);
+        request.Headers.Add("X-Autopilot-Event-Id", externalEventId);
+        request.Headers.Add("X-Autopilot-Event-Type", eventType);
+        request.Headers.Add("X-Autopilot-Signature", signature);
+        return request;
+    }
+
+    private static string ComputeV2Signature(
+        JsonElement root,
+        byte[] rawBody,
+        string method,
+        string path,
+        string timestamp,
+        string source,
+        string externalEventId,
+        string eventType)
+    {
+        var bodyDigest = Convert.ToHexString(SHA256.HashData(rawBody)).ToLowerInvariant();
+        var frame = Encoding.ASCII.GetBytes(string.Join("\n", new[]
+        {
+            "AUTOPILOT-EVENT-V2",
+            method,
+            path,
+            timestamp,
+            source,
+            externalEventId,
+            eventType,
+            bodyDigest,
+            string.Empty,
+        }));
+        var key = Convert.FromBase64String(ReadString(root.GetProperty("test_only_key"), "base64"));
+        var mac = Convert.ToHexString(HMACSHA256.HashData(key, frame)).ToLowerInvariant();
+        return $"v2={mac}";
+    }
+
     private static string ReadString(JsonElement element, string propertyName) =>
         element.GetProperty(propertyName).GetString() ?? throw new InvalidOperationException($"Missing string property '{propertyName}'.");
+
+    private static async Task AssertNoAcceptedSideEffectsAsync(AutopilotAcknowledgementFactory isolatedFactory)
+    {
+        using var scope = isolatedFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Empty(await db.AutopilotEvents.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotAuditEvents.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotRuns.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveTasks.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotGateEvaluations.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveLaunchBatches.AsNoTracking().ToListAsync());
+        Assert.Empty(await db.AutopilotWaveLaunchTasks.AsNoTracking().ToListAsync());
+        Assert.Equal(0, isolatedFactory.ProviderProbe.ProviderCalls);
+    }
 }
 
 // Each request/context owns its SQLite connection. Sharing one opened connection
@@ -1030,17 +1448,45 @@ public sealed class AutopilotSoleProposedV2IntegrationAcceptanceVectorFixtureTes
 public sealed class AutopilotAcknowledgementFactory : WebApplicationFactory<Program>
 {
     private readonly string databasePath = Path.Combine(Path.GetTempPath(), $"taslim-ack-{Guid.NewGuid():N}.sqlite");
+    private readonly bool enableMethodPathV2Signatures;
+    private readonly bool requireMethodPathV2Signatures;
+    private readonly DateTimeOffset? fixedNowUtc;
     public AcknowledgementProviderProbe ProviderProbe { get; } = new();
+
+    public AutopilotAcknowledgementFactory()
+        : this(enableMethodPathV2Signatures: false, requireMethodPathV2Signatures: false, fixedNowUtc: null)
+    {
+    }
+
+    internal AutopilotAcknowledgementFactory(
+        bool enableMethodPathV2Signatures,
+        bool requireMethodPathV2Signatures,
+        DateTimeOffset? fixedNowUtc)
+    {
+        this.enableMethodPathV2Signatures = enableMethodPathV2Signatures;
+        this.requireMethodPathV2Signatures = requireMethodPathV2Signatures;
+        this.fixedNowUtc = fixedNowUtc;
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
         builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
-            new Dictionary<string, string?> { ["Autopilot:WatchdogEnabled"] = "false" }));
+            new Dictionary<string, string?>
+            {
+                ["Autopilot:WatchdogEnabled"] = "false",
+                ["Autopilot:EnableMethodPathV2Signatures"] = enableMethodPathV2Signatures ? "true" : "false",
+                ["Autopilot:RequireMethodPathV2Signatures"] = requireMethodPathV2Signatures ? "true" : "false",
+            }));
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite($"Data Source={databasePath};Default Timeout=30"));
+            if (fixedNowUtc is not null)
+            {
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(new FixedTimeProvider(fixedNowUtc.Value));
+            }
             services.RemoveAll<IWaveLaunchProvider>();
             services.AddSingleton<IWaveLaunchProvider>(ProviderProbe);
         });
@@ -1054,6 +1500,11 @@ public sealed class AutopilotAcknowledgementFactory : WebApplicationFactory<Prog
             foreach (var suffix in new[] { "", "-wal", "-shm" })
                 if (File.Exists(databasePath + suffix)) File.Delete(databasePath + suffix);
         }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset fixedNowUtc) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => fixedNowUtc;
     }
 }
 
