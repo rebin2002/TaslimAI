@@ -178,6 +178,16 @@ public sealed class UsageTests : IClassFixture<TaslimApiFactory>
         Assert.NotNull(summary);
         Assert.Equal(1_999_999_999.00000001m, summary.CustomerChargedAmount);
         Assert.Equal(1m, summary.ReversalCreditAmount);
+
+        var endpoint = $"/api/workspaces/{auth.PersonalWorkspace.Id}/usage";
+        var wire = await client.GetFromJsonAsync<JsonElement>($"{endpoint}/summary");
+        Assert.Equal("1999999999.00000001", wire.GetProperty("customerChargedAmountExact").GetString());
+        Assert.Equal("1.00000000", wire.GetProperty("reversalCreditAmountExact").GetString());
+        var history = await client.GetFromJsonAsync<JsonElement>(endpoint);
+        var items = history.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Contains(items, item => item.GetProperty("chargedAmountExact").GetString() == "1000000000.00000001");
+        Assert.Contains(items, item => item.GetProperty("chargedAmountExact").GetString() == "-1.00000000"
+            && item.GetProperty("reversalCreditAmountExact").GetString() == "1.00000000");
     }
 
     [Fact]

@@ -119,4 +119,34 @@ describe("UsageView signed net credit display", () => {
     expect(container.textContent).toContain("-1.00000000 USD");
     expect(container.textContent).toContain("Over-reversal credit: 1.00000000 USD");
   });
+
+  it("preserves the API's eight decimal places in both the customer summary and history", async () => {
+    harness.api.getUsageSummary.mockResolvedValue({
+      ...summary,
+      customerChargedAmount: -1000000000,
+      customerChargedAmountExact: "-1000000000.00000001",
+      reversalCreditAmount: 1000000000,
+      reversalCreditAmountExact: "1000000000.00000001",
+    });
+    harness.api.getUsageHistory.mockResolvedValue({
+      ...history,
+      items: [{
+        ...history.items[0],
+        chargedAmount: -2000000000,
+        chargedAmountExact: "-2000000000.00000003",
+        reversalCreditAmount: 2000000000,
+        reversalCreditAmountExact: "2000000000.00000003",
+      }],
+    });
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<UsageView />);
+    });
+    expect(container.textContent).toContain("-1000000000.00000001 USD");
+    expect(container.textContent).toContain("Over-reversal credit: 1000000000.00000001 USD");
+    const row = container.querySelector("tbody")?.textContent;
+    expect(row).toContain("-2000000000.00000003 USD");
+    expect(row).toContain("Over-reversal credit: 2000000000.00000003 USD");
+  });
 });

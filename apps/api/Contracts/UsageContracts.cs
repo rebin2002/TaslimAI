@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Taslim.Api.Contracts;
 
 public sealed record UsageSummaryDto(
@@ -11,7 +13,11 @@ public sealed record UsageSummaryDto(
     long OutputTokens,
     decimal CustomerChargedAmount,
     decimal ReversalCreditAmount,
-    string ChargedUnit);
+    string ChargedUnit)
+{
+    public string CustomerChargedAmountExact => CustomerChargedAmount.ToString("F8", CultureInfo.InvariantCulture);
+    public string ReversalCreditAmountExact => ReversalCreditAmount.ToString("F8", CultureInfo.InvariantCulture);
+}
 
 public sealed record UsageTransactionDto(
     Guid Id,
@@ -25,7 +31,11 @@ public sealed record UsageTransactionDto(
     string ChargedUnit,
     DateTime CreatedAt,
     DateTime? CompletedAt,
-    string? FailureCode);
+    string? FailureCode)
+{
+    public string ChargedAmountExact => ChargedAmount.ToString("F8", CultureInfo.InvariantCulture);
+    public string ReversalCreditAmountExact => ReversalCreditAmount.ToString("F8", CultureInfo.InvariantCulture);
+}
 
 public sealed record UsageHistoryDto(
     IReadOnlyList<UsageTransactionDto> Items,
