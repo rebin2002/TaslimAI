@@ -7,7 +7,7 @@ import { Check, CheckCircle2, Copy, FileText, Image as ImageIcon, LoaderCircle, 
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import { ApiError, api, type Asset, type GenerationJob, type Project, type SocialJobResult, type SocialPost, type StoredFile } from "@/lib/api";
-import { canCancelSocialJob, clearSocialActiveJobId, clearSocialDraft, clearSocialSubmission, displaySocialProgress, formatSocialPostForCopy, isSocialAssetSelectable, isSocialJobForWorkspace, isSocialSourceReady, nextSocialPollDelay, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, readSocialActiveJobId, readSocialDraft, shouldPollSocialJob, socialStudioState, socialSubmissionKey, type SocialPreviewPlatform } from "@/lib/socialStudioState";
+import { canCancelSocialJob, clearSocialActiveJobId, clearSocialDraft, clearSocialSubmission, displaySocialProgress, formatSocialPostForCopy, isSocialAssetSelectable, isSocialJobForWorkspace, isSocialSourceReady, nextSocialPollDelay, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, readSocialActiveJobId, readSocialDraft, shouldPollSocialJob, socialStudioState, resolveSocialSubmission, type SocialPreviewPlatform } from "@/lib/socialStudioState";
 
 const extensions = [".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"];
 type Language = "auto" | "en" | "ar" | "ku";
@@ -131,7 +131,7 @@ export function SocialStudioView() {
   // returning to it reuses the same id, so requests started by the replaced session would still
   // match an id comparison. Every identity change advances this counter.
   const sessionGeneration = useRef(0);
-  const pendingCreate = useRef<{ signature: string; key: Promise<string>; inFlight: boolean } | null>(null);
+  const pendingCreate = useRef<{ signature: string; submission: ReturnType<typeof resolveSocialSubmission>; inFlight: boolean } | null>(null);
   const initializedDraftWorkspace = useRef<string | null>(null);
   const skipNextDraftSave = useRef(false);
   const inputsRequest = useRef(0);
@@ -317,7 +317,7 @@ export function SocialStudioView() {
     if (pendingCreate.current?.signature !== signature) {
       const session = sessionGeneration.current;
       const isCurrent = () => sessionGeneration.current === session && pendingCreate.current?.signature === signature;
-      pendingCreate.current = { signature, key: socialSubmissionKey(accountId, requestWorkspaceId, signature, isCurrent), inFlight: false };
+      pendingCreate.current = { signature, submission: resolveSocialSubmission(accountId, requestWorkspaceId, signature, isCurrent), inFlight: false };
     }
     const attempt = pendingCreate.current;
     attempt.inFlight = true;
@@ -325,16 +325,16 @@ export function SocialStudioView() {
     restoreJobId.current = null;
     setWorking(true); setError(""); setRestoreError(""); setCopyState("");
     try {
-      const key = await attempt.key;
+      const submission = await attempt.submission;
       if (pendingCreate.current !== attempt) return;
-      const job = await api.createSocialGenerationJob(input, key);
+      const job = await api.createSocialGenerationJob(input, submission.key);
       if (pendingCreate.current !== attempt) return;
       if (!isSocialJobForWorkspace(job, requestWorkspaceId)) {
         setError(t("social.createError"));
         return;
       }
       persistSocialActiveJobId(requestWorkspaceId, job.id);
-      clearSocialSubmission(accountId, requestWorkspaceId, key);
+      clearSocialSubmission(accountId, requestWorkspaceId, submission);
       accepted = true;
       setCurrent(job); setPollRetry(0);
     } catch {
