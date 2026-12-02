@@ -99,7 +99,7 @@ public sealed class MovieMissingInsertMaterializeRequest
 
 public sealed class MovieMissingInsertReviewRequest
 {
-    public string Decision { get; set; } = "Approved";
+    public string? Decision { get; set; }
     public Guid? TakeId { get; set; }
     public Guid? SelectId { get; set; }
     public string? Comment { get; set; }

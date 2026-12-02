@@ -2,14 +2,21 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, Clock3, Film, GitBranch, ListVideo, Plus, RefreshCw, ShieldAlert, Sparkles, X } from "lucide-react";
-import { api, ApiError, type MovieMissingInsertDecision, type MovieMissingInsertPlan, type MovieProject, type MovieTakeSelectRecord, type MovieTimeline } from "@/lib/api";
-import { matchesInsertRevision, resolveInsertSelection, selectsForRange, type MovieSourceRange } from "@/lib/movieInsertSelection";
+import { api, ApiError, type MovieMissingInsertDecision, type MovieMissingInsertPlan, type MovieMissingInsertProposal, type MovieProject, type MovieTakeSelectRecord, type MovieTimeline } from "@/lib/api";
+import { matchesInsertRevision, resolveInsertSelection, selectsForRange, type MovieInsertProposalIdentity, type MovieSourceRange } from "@/lib/movieInsertSelection";
 import { assetFileUrl } from "@/lib/apiBase";
 import { useLocale } from "@/components/LocaleProvider";
 import { buildMovieSubclips, buildSalvageRecommendations, formatSalvageTime, type MovieSubclip, type SalvageDecision, type SalvageRecommendation } from "@/lib/movieSalvage";
 
 type SelectsFilter = "all" | "needs-review" | "accepted" | "timeline-ready";
 type RangeOverride = MovieSourceRange;
+type ServerProposalChoice = {
+  proposal: MovieMissingInsertProposal;
+  gap: MovieMissingInsertPlan["gaps"][number];
+  decision: MovieMissingInsertDecision;
+  trackNumber: number | null;
+  trackName: string | null;
+};
 const staleProposalMessage = "The canonical timeline or approved Story revision changed. Review the current revision and prepare the insert proposal again.";
 const filters: Array<{ id: SelectsFilter; label: string }> = [
   { id: "all", label: "All usable takes" },
@@ -34,6 +41,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
   const [rangeOverrides, setRangeOverrides] = useState<Record<string, RangeOverride>>({});
   const [selectsByTake, setSelectsByTake] = useState<Record<string, MovieTakeSelectRecord[]>>({});
   const [proposalId, setProposalId] = useState<string | null>(null);
+  const [selectedServerProposal, setSelectedServerProposal] = useState<MovieInsertProposalIdentity | null>(null);
   const [busy, setBusy] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [message, setMessage] = useState("");
@@ -100,17 +108,36 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
   const readyCount = recommendations.filter(isTimelineReady).length;
   const selectedRecommendation = recommendations.find((recommendation) => recommendation.id === proposalId) ?? null;
   const selectedRange = selectedRecommendation ? rangeFor(selectedRecommendation.subclip, rangeOverrides) : null;
-  const selection = selectedRecommendation && selectedRange
+  const selection = selectedRecommendation && selectedRange && selectedServerProposal
     ? resolveInsertSelection(selectsByTake[selectedRecommendation.subclip.takeId] ?? [], selectedRecommendation.subclip.takeId,
-      selectedRange, serverDecisions, timeline?.currentRevision)
+      selectedRange, serverDecisions, timeline?.currentRevision, selectedServerProposal)
     : null;
-  const selectedApprovedSelect = selection?.approved ?? null;
-  const selectedPendingSelect = selection?.pending ?? null;
+  const rangeSelects = selectedRecommendation && selectedRange
+    ? selectsForRange(selectsByTake[selectedRecommendation.subclip.takeId] ?? [], selectedRecommendation.subclip.takeId, selectedRange)
+    : [];
+  const selectedApprovedSelect = selection?.approved ?? rangeSelects.find((record) => record.status === "Approved") ?? null;
+  const selectedPendingSelect = selection?.pending ?? rangeSelects.find((record) => record.status === "Draft") ?? null;
   const selectedServerDecision = selection?.decision ?? null;
+  const currentRevision = timeline?.currentRevision;
+  const proposalChoices: ServerProposalChoice[] = selectedRecommendation && selectedRange && serverPlan && currentRevision
+    ? serverPlan.proposals.flatMap((proposal) => {
+      if (proposal.anchorTakeId !== selectedRecommendation.subclip.takeId) return [];
+      const gap = serverPlan.gaps.find((item) => item.id === proposal.gapId);
+      if (!gap) return [];
+      const candidate = resolveInsertSelection(
+        selectsByTake[selectedRecommendation.subclip.takeId] ?? [], selectedRecommendation.subclip.takeId,
+        selectedRange, serverDecisions, currentRevision, { id: proposal.id, gapId: proposal.gapId },
+      );
+      if (!candidate.decision) return [];
+      const track = currentRevision.tracks.find((item) => item.id === gap.trackId);
+      return [{ proposal, gap, decision: candidate.decision, trackNumber: track?.trackNumber ?? null, trackName: track?.name ?? null }];
+    })
+    : [];
   const timelineItems = timeline?.currentRevision?.tracks.flatMap((track) => track.items) ?? [];
   const proposalCanWrite = Boolean(
     selectedRecommendation && selectedRecommendation.subclip.selected && ["Approved", "Selected"].includes(selectedRecommendation.subclip.status)
       && selectedApprovedSelect && selectedServerDecision?.status === "Approved"
+      && selectedServerDecision.proposalId === selectedServerProposal?.id && selectedServerDecision.gapId === selectedServerProposal.gapId
       && selectedServerDecision.anchorTakeId === selectedRecommendation.subclip.takeId
       && selectedApprovedSelect.durationMilliseconds === selectedServerDecision.durationMilliseconds,
   );
@@ -141,6 +168,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
         setSelectsByTake((current) => ({ ...current, [recommendation.subclip.takeId]: existing ? current[recommendation.subclip.takeId] ?? [] : [record, ...(current[recommendation.subclip.takeId] ?? [])] }));
         setDecisions((previous) => ({ ...previous, [recommendation.id]: "accepted" }));
         setProposalId(recommendation.id);
+        setSelectedServerProposal(null);
         setMessage(record.status === "Approved" ? "Bounded range saved and approved. The server proposal still requires review before apply." : "Bounded range saved as a draft select. Approve the persisted range before the server proposal can be reviewed.");
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "The bounded range could not be saved.");
@@ -151,11 +179,15 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
     }
     setDecisions((previous) => ({ ...previous, [recommendation.id]: decision }));
     setMessage("Recommendation rejected. The original take remains untouched.");
-    if (proposalId === recommendation.id) setProposalId(null);
+    if (proposalId === recommendation.id) {
+      setProposalId(null);
+      setSelectedServerProposal(null);
+    }
   }
 
   async function refreshStaleProposal() {
     setProposalId(null);
+    setSelectedServerProposal(null);
     setServerDecisions([]);
     setServerPlan(null);
     setError(staleProposalMessage);
@@ -189,13 +221,22 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
         return;
       }
       const { subclip } = recommendation;
-      const { decision } = resolveInsertSelection(selectsByTake[subclip.takeId] ?? [], subclip.takeId,
-        rangeFor(subclip, rangeOverrides), materialized, revision);
-      if (!decision) throw new Error("No current server proposal matches this take and its saved range.");
+      const range = rangeFor(subclip, rangeOverrides);
+      const matchingProposals = plan.proposals.filter((proposal) => {
+        if (proposal.anchorTakeId !== subclip.takeId || !plan.gaps.some((gap) => gap.id === proposal.gapId)) return false;
+        return Boolean(resolveInsertSelection(selectsByTake[subclip.takeId] ?? [], subclip.takeId,
+          range, materialized, revision, { id: proposal.id, gapId: proposal.gapId }).decision);
+      });
+      if (matchingProposals.length === 0) throw new Error("No current server proposal matches this take and its saved range.");
       setServerPlan(plan);
       setServerDecisions(materialized);
       setProposalId(recommendation.id);
-      setMessage("Server-grounded proposal loaded. Review the bounded range and the durable decision before applying it.");
+      setSelectedServerProposal(matchingProposals.length === 1
+        ? { id: matchingProposals[0].id, gapId: matchingProposals[0].gapId }
+        : null);
+      setMessage(matchingProposals.length > 1
+        ? "Several server destinations match this source. Choose the exact placement before reviewing the insert."
+        : "Server-grounded proposal loaded. Review the bounded range and the durable decision before applying it.");
     } catch (cause) {
       await handleProposalError(cause, "The server proposal could not be prepared.");
     } finally {
@@ -220,6 +261,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
 
   async function reviewServerDecision() {
     if (selectedServerDecision?.status !== "PendingReview" || !selectedRecommendation || !selectedApprovedSelect) return;
+    if (selectedServerDecision.proposalId !== selectedServerProposal?.id || selectedServerDecision.gapId !== selectedServerProposal.gapId) return;
     if (selectedApprovedSelect.durationMilliseconds !== selectedServerDecision.durationMilliseconds) {
       setError("The approved source range must exactly cover the server-planned gap before the insert can be approved.");
       return;
@@ -249,6 +291,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
       await reload();
       setMessage("Server-approved minimal insert applied to a new draft timeline revision. No footage was copied or regenerated.");
       setProposalId(null);
+      setSelectedServerProposal(null);
     } catch (cause) {
       await handleProposalError(cause, "The server insert could not be applied.");
     } finally {
@@ -263,7 +306,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
     {message && <div className="movie-selects-notice is-success" role="status"><CheckCircle2 size={15} /><span>{message}</span></div>}
     {error && <div className="movie-selects-notice is-error" role="alert"><AlertTriangle size={15} /><span>{error}</span><button type="button" onClick={() => setError("")} aria-label="Dismiss error"><X size={13} /></button></div>}
     <section className="movie-selects-review" aria-labelledby="movie-selects-review-title"><div className="movie-selects-section-heading"><div><span className="movie-workspace-kicker">{t("movieDeep.reviewQueue")}</span><h3 id="movie-selects-review-title">{t("movieDeep.findSmallerFix")}</h3><p>Each card points to one persisted take and one bounded source range. The final insert is always planned by the server.</p></div><button type="button" className="movie-workspace-button is-quiet" onClick={() => void reload()}><RefreshCw size={13} /> {t("movieBody.refresh")}</button></div><div className="movie-selects-filters" role="tablist" aria-label="Filter select recommendations">{filters.map((item) => <button key={item.id} type="button" role="tab" aria-selected={filter === item.id} className={filter === item.id ? "is-active" : ""} onClick={() => setFilter(item.id)}>{item.label}<span>{item.id === "timeline-ready" ? readyCount : recommendations.filter((recommendation) => matchesFilter(recommendation, item.id)).length}</span></button>)}</div>{visibleRecommendations.length ? <div className="movie-selects-list">{visibleRecommendations.map((recommendation) => <SalvageRecommendationCard key={recommendation.id} recommendation={recommendation} range={rangeFor(recommendation.subclip, rangeOverrides)} selects={recordsFor(recommendation.subclip)} onRangeChange={(key, value) => updateRange(recommendation.subclip.id, key, value)} onDecision={(decision) => void decide(recommendation, decision)} onPropose={() => void prepareServerProposal(recommendation)} proposing={proposalId === recommendation.id} busy={busy} />)}</div> : <SelectsEmptyState hasTakes={subclips.length > 0} />}</section>
-    {selectedRecommendation && selectedRange && <InsertProposalPanel recommendation={selectedRecommendation} range={selectedRange} approvedSelect={selectedApprovedSelect} pendingSelect={selectedPendingSelect} serverPlan={serverPlan} serverDecision={selectedServerDecision} onApply={() => void applyInsert()} onApproveDecision={() => void reviewServerDecision()} onReview={(record, decision) => void reviewRange(selectedRecommendation, record, decision)} busy={busy} reviewing={reviewing} canWrite={proposalCanWrite} />}
+    {selectedRecommendation && selectedRange && <InsertProposalPanel recommendation={selectedRecommendation} range={selectedRange} approvedSelect={selectedApprovedSelect} pendingSelect={selectedPendingSelect} serverPlan={serverPlan} serverDecision={selectedServerDecision} proposalChoices={proposalChoices} selectedServerProposal={selectedServerProposal} onSelectProposal={setSelectedServerProposal} onApply={() => void applyInsert()} onApproveDecision={() => void reviewServerDecision()} onReview={(record, decision) => void reviewRange(selectedRecommendation, record, decision)} busy={busy} reviewing={reviewing} canWrite={proposalCanWrite} />}
     <section className="movie-selects-timeline" aria-labelledby="movie-selects-timeline-title"><div className="movie-selects-section-heading"><div><span className="movie-workspace-kicker">Canonical timeline hand-off</span><h3 id="movie-selects-timeline-title">Keep the edit model authoritative.</h3><p>{timeline?.currentRevision ? `Draft revision ${timeline.currentRevision.revisionNumber} · ${formatSalvageTime(timeline.currentRevision.durationMilliseconds)} total` : "No timeline revision exists yet. The server planner will wait for a canonical revision."}</p></div><GitBranch size={18} /></div>{timelineItems.length ? <div className="movie-selects-timeline-items">{timelineItems.map((item) => <div className="movie-selects-timeline-item" key={item.id}><span>{formatSalvageTime(item.timelineInMilliseconds)}–{formatSalvageTime(item.timelineOutMilliseconds)}</span><strong>{item.label || (item.isGap ? "Gap" : "Timeline item")}</strong><small>{item.kind === "VisualTake" ? "Visual take / subclip" : item.kind}</small></div>)}</div> : <div className="movie-selects-timeline-empty"><Film size={17} /><span>The existing timeline stays unchanged until a server-grounded decision is approved and applied.</span></div>}</section>
     <div className="movie-selects-footnote"><Clock3 size={14} /><span>Time values are source ranges in milliseconds. The full NLE remains out of scope; this room prepares reviewed, non-destructive hand-offs for the existing timeline.</span></div>
   </div>;
@@ -276,13 +319,23 @@ function SalvageRecommendationCard({ recommendation, range, selects, onRangeChan
   const pending = selects.find((record) => record.status === "Draft") ?? null;
   return <article className={`movie-selects-card ${decisionTone}`} aria-labelledby={`salvage-${recommendation.id}`}><header className="movie-selects-card-header"><div><span className="movie-selects-card-kicker">Scene {String(subclip.sceneSequence).padStart(2, "0")} · Shot {String(subclip.shotSequence).padStart(2, "0")}</span><h4 id={`salvage-${recommendation.id}`}>{recommendation.title}</h4><p>{subclip.shotDescription}</p></div><DecisionBadge decision={recommendation.decision} /></header><div className="movie-selects-card-body"><div className="movie-selects-preview">{subclip.assetId ? <video src={assetFileUrl(subclip.assetId, true)} controls preload="metadata" aria-label={`${subclip.label} source preview`} /> : <Film size={18} />}</div><div className="movie-selects-card-copy"><p>{recommendation.summary}</p><div className="movie-selects-rationale">{recommendation.rationale.map((reason) => <span key={reason}>{reason}</span>)}</div>{selects.length > 0 && <div className="movie-selects-rationale">{selects.slice(0, 2).map((record) => <span key={record.id}>{record.status === "Approved" ? "Approved range" : record.status} · {formatSalvageTime(record.startMilliseconds)}–{formatSalvageTime(record.endMilliseconds)}</span>)}</div>}</div><div className="movie-selects-range"><span className="movie-inspector-label">Usable source range</span><div><label>In<input type="number" min={0} value={range.sourceInMilliseconds} onChange={(event) => onRangeChange("sourceInMilliseconds", Number(event.target.value))} /><em>ms</em></label><span>→</span><label>Out<input type="number" min={1} max={subclip.durationMilliseconds} value={range.sourceOutMilliseconds} onChange={(event) => onRangeChange("sourceOutMilliseconds", Number(event.target.value))} /><em>ms</em></label></div><small>{formatSalvageTime(range.sourceInMilliseconds)} – {formatSalvageTime(range.sourceOutMilliseconds)} · {formatSalvageTime(Math.max(0, range.sourceOutMilliseconds - range.sourceInMilliseconds))}</small></div></div>{subclip.issues.length > 0 && <div className="movie-selects-qc"><span className="movie-inspector-label">QC evidence</span><div>{subclip.issues.map((issue) => <span key={issue.code} className={`is-${issue.severity}`}><AlertTriangle size={11} /><strong>{issue.label}</strong><small>{issue.detail}</small></span>)}</div></div>}<footer className="movie-selects-card-actions"><span>{subclip.selected ? "Selected take" : "Not selected"}{subclip.finalized ? " · Final take" : ""}{approved ? " · Range approved" : pending ? " · Range awaiting review" : ""}</span>{recommendation.decision === "rejected" ? <button type="button" className="movie-text-action" onClick={() => onDecision("pending")}>Reconsider</button> : <><button type="button" className="movie-text-action is-danger" onClick={() => onDecision("rejected")}><X size={12} /> Reject</button>{recommendation.decision !== "accepted" && <button type="button" className="movie-workspace-button is-secondary" onClick={() => onDecision("accepted")} disabled={busy}><Check size={12} /> Accept and persist range</button>}{recommendation.decision === "accepted" && <button type="button" className="movie-workspace-button is-primary" onClick={onPropose} disabled={busy}><Plus size={12} /> {proposing ? "Review server proposal below" : "Propose minimal insert"}</button>}</>}</footer></article>;
 }
-function InsertProposalPanel({ recommendation, range, approvedSelect, pendingSelect, serverPlan, serverDecision, onApply, onApproveDecision, onReview, busy, reviewing, canWrite }: { recommendation: SalvageRecommendation; range: RangeOverride; approvedSelect: MovieTakeSelectRecord | null; pendingSelect: MovieTakeSelectRecord | null; serverPlan: MovieMissingInsertPlan | null; serverDecision: MovieMissingInsertDecision | null; onApply: () => void; onApproveDecision: () => void; onReview: (record: MovieTakeSelectRecord, decision: "Approved" | "Rejected") => void; busy: boolean; reviewing: boolean; canWrite: boolean }) {
+function InsertProposalPanel({ recommendation, range, approvedSelect, pendingSelect, serverPlan, serverDecision, proposalChoices, selectedServerProposal, onSelectProposal, onApply, onApproveDecision, onReview, busy, reviewing, canWrite }: { recommendation: SalvageRecommendation; range: RangeOverride; approvedSelect: MovieTakeSelectRecord | null; pendingSelect: MovieTakeSelectRecord | null; serverPlan: MovieMissingInsertPlan | null; serverDecision: MovieMissingInsertDecision | null; proposalChoices: ServerProposalChoice[]; selectedServerProposal: MovieInsertProposalIdentity | null; onSelectProposal: (identity: MovieInsertProposalIdentity) => void; onApply: () => void; onApproveDecision: () => void; onReview: (record: MovieTakeSelectRecord, decision: "Approved" | "Rejected") => void; busy: boolean; reviewing: boolean; canWrite: boolean }) {
   const { t } = useLocale();
   const durationMatches = Boolean(approvedSelect && serverDecision && approvedSelect.durationMilliseconds === serverDecision.durationMilliseconds);
   const decisionPending = serverDecision?.status === "PendingReview";
   const decisionApproved = serverDecision?.status === "Approved";
   const plannerHasProposal = Boolean(serverPlan?.proposals.some((proposal) => proposal.anchorTakeId === recommendation.subclip.takeId));
-  return <section className="movie-selects-proposal" aria-labelledby="movie-selects-proposal-title"><div className="movie-selects-proposal-heading"><div><span className="movie-workspace-kicker">{t("movieBody.selects.serverPlan")} · insert proposal</span><h3 id="movie-selects-proposal-title">Add only the missing beat.</h3><p>The browser never constructs a timeline revision. The server planner records the gap, its continuity anchors, and the approved source before apply.</p></div><Sparkles size={18} /></div><div className="movie-selects-proposal-grid"><div><span>Source range</span><strong>{formatSalvageTime(range.sourceInMilliseconds)} – {formatSalvageTime(range.sourceOutMilliseconds)}</strong><small>{formatSalvageTime(Math.max(0, range.sourceOutMilliseconds - range.sourceInMilliseconds))} persisted select duration</small></div><div><span>{t("movieBody.selects.serverPlan")}</span><strong>{serverDecision ? `${serverDecision.status} · ${formatSalvageTime(serverDecision.durationMilliseconds)} gap` : plannerHasProposal ? t("movieBody.selects.serverPlanPending") : t("movieBody.selects.serverPlanUnavailable")}</strong><small>{serverDecision ? "Revision and continuity are re-checked on apply." : "No client-supplied timeline position is accepted."}</small></div><div><span>Persisted select</span><strong>{approvedSelect ? `Approved · ${formatSalvageTime(approvedSelect.startMilliseconds)}–${formatSalvageTime(approvedSelect.endMilliseconds)}` : pendingSelect ? "Draft · review required" : "Not saved"}</strong><small>{durationMatches ? "The range exactly matches the server-planned gap." : serverDecision ? "The approved range must exactly match the server-planned gap." : "Persist and approve the bounded range first."}</small></div></div><div className="movie-selects-proposal-actions">{pendingSelect && <button type="button" className="movie-workspace-button is-secondary" onClick={() => onReview(pendingSelect, "Approved")} disabled={reviewing}><Check size={12} /> {t("movieBody.selects.approveRange")}</button>}{approvedSelect && <button type="button" className="movie-text-action is-danger" onClick={() => onReview(approvedSelect, "Rejected")} disabled={reviewing}><X size={12} /> Withdraw range approval</button>}{decisionPending && approvedSelect && <button type="button" className="movie-workspace-button is-secondary" onClick={onApproveDecision} disabled={reviewing || !durationMatches}><Check size={12} /> {t("movieBody.selects.approveInsert")}</button>}{decisionApproved && !canWrite && <span>The server proposal is approved, but source selection or range evidence is no longer ready.</span>}{decisionApproved && <button type="button" className="movie-workspace-button is-primary" onClick={onApply} disabled={busy || !canWrite}>{busy ? "Applying server decision…" : t("movieBody.selects.applyInsert")}</button>}</div></section>;
+  return <section className="movie-selects-proposal" aria-labelledby="movie-selects-proposal-title"><div className="movie-selects-proposal-heading"><div><span className="movie-workspace-kicker">{t("movieBody.selects.serverPlan")} · insert proposal</span><h3 id="movie-selects-proposal-title">Add only the missing beat.</h3><p>The browser never constructs a timeline revision. The server planner records the gap, its continuity anchors, and the approved source before apply.</p></div><Sparkles size={18} /></div>
+    {proposalChoices.length > 0 && <div className="movie-selects-proposal-choices" role="group" aria-label={t("movieBody.selects.chooseDestination")}><p>{t("movieBody.selects.chooseDestination")}</p>{proposalChoices.map(({ proposal, gap, trackNumber, trackName }) => {
+      const isSelected = selectedServerProposal?.id === proposal.id && selectedServerProposal.gapId === proposal.gapId;
+      return <button key={`${proposal.id}:${proposal.gapId}`} type="button" className={`movie-selects-proposal-choice${isSelected ? " is-selected" : ""}`} data-testid={`movie-insert-proposal-${proposal.id}-${proposal.gapId}`} aria-pressed={isSelected} onClick={() => onSelectProposal({ id: proposal.id, gapId: proposal.gapId })}>
+        <span>{t("movieBody.selects.destinationPlacement")}</span><strong>{t("movieBody.selects.videoTrack")} {trackNumber ?? "—"}{trackName ? ` · ${trackName}` : ""}</strong>
+        <small>{t("movieBody.selects.insertAt")} {formatSalvageTime(gap.timelineInMilliseconds)} · {t("movieBody.selects.withinGap")} {formatSalvageTime(gap.timelineInMilliseconds)}–{formatSalvageTime(gap.timelineOutMilliseconds)}</small><small>{proposal.description}</small>
+      </button>;
+    })}</div>}
+    {proposalChoices.length > 1 && !selectedServerProposal && <p className="movie-selects-proposal-choice-hint" role="status">{t("movieBody.selects.chooseDestination")}</p>}
+    <div className="movie-selects-proposal-grid"><div><span>Source range</span><strong>{formatSalvageTime(range.sourceInMilliseconds)} – {formatSalvageTime(range.sourceOutMilliseconds)}</strong><small>{formatSalvageTime(Math.max(0, range.sourceOutMilliseconds - range.sourceInMilliseconds))} persisted select duration</small></div><div><span>{t("movieBody.selects.serverPlan")}</span><strong>{serverDecision ? `${serverDecision.status} · ${formatSalvageTime(serverDecision.durationMilliseconds)} gap` : proposalChoices.length > 1 ? t("movieBody.selects.chooseDestination") : plannerHasProposal ? t("movieBody.selects.serverPlanPending") : t("movieBody.selects.serverPlanUnavailable")}</strong><small>{serverDecision ? "Revision and continuity are re-checked on apply." : "No client-supplied timeline position is accepted."}</small></div><div><span>Persisted select</span><strong>{approvedSelect ? `Approved · ${formatSalvageTime(approvedSelect.startMilliseconds)}–${formatSalvageTime(approvedSelect.endMilliseconds)}` : pendingSelect ? "Draft · review required" : "Not saved"}</strong><small>{durationMatches ? "The range exactly matches the server-planned gap." : serverDecision ? "The approved range must exactly match the server-planned gap." : "Persist and approve the bounded range first."}</small></div></div><div className="movie-selects-proposal-actions">{pendingSelect && <button type="button" className="movie-workspace-button is-secondary" onClick={() => onReview(pendingSelect, "Approved")} disabled={reviewing}><Check size={12} /> {t("movieBody.selects.approveRange")}</button>}{approvedSelect && <button type="button" className="movie-text-action is-danger" onClick={() => onReview(approvedSelect, "Rejected")} disabled={reviewing}><X size={12} /> Withdraw range approval</button>}{decisionPending && approvedSelect && <button type="button" className="movie-workspace-button is-secondary" onClick={onApproveDecision} disabled={reviewing || !durationMatches}><Check size={12} /> {t("movieBody.selects.approveInsert")}</button>}{decisionApproved && !canWrite && <span>The server proposal is approved, but source selection or range evidence is no longer ready.</span>}{decisionApproved && <button type="button" className="movie-workspace-button is-primary" onClick={onApply} disabled={busy || !canWrite}>{busy ? "Applying server decision…" : t("movieBody.selects.applyInsert")}</button>}</div>
+  </section>;
 }
 function rangeFor(subclip: MovieSubclip, overrides: Record<string, RangeOverride>): RangeOverride { return overrides[subclip.id] ?? { sourceInMilliseconds: subclip.sourceInMilliseconds, sourceOutMilliseconds: subclip.sourceOutMilliseconds }; }
 function matchesFilter(recommendation: SalvageRecommendation, filter: SelectsFilter) { if (filter === "needs-review") return recommendation.subclip.issues.length > 0 || recommendation.decision === "pending"; if (filter === "accepted") return recommendation.decision === "accepted"; if (filter === "timeline-ready") return recommendation.subclip.selected && ["Approved", "Selected"].includes(recommendation.subclip.status); return true; }

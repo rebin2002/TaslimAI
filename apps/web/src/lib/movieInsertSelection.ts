@@ -1,7 +1,8 @@
-import type { MovieMissingInsertDecision, MovieMissingInsertPlan, MovieTakeSelectRecord, MovieTimelineRevision } from "./api";
+import type { MovieMissingInsertDecision, MovieMissingInsertPlan, MovieMissingInsertProposal, MovieTakeSelectRecord, MovieTimelineRevision } from "./api";
 
 export type MovieSourceRange = { sourceInMilliseconds: number; sourceOutMilliseconds: number };
 type Revision = Pick<MovieTimelineRevision, "id" | "revisionNumber">;
+export type MovieInsertProposalIdentity = Pick<MovieMissingInsertProposal, "id" | "gapId">;
 
 export function matchesInsertRevision(item: Pick<MovieMissingInsertPlan, "timelineRevisionId" | "timelineRevisionNumber">, revision: Revision | null | undefined) {
   return !!revision && item.timelineRevisionId === revision.id && item.timelineRevisionNumber === revision.revisionNumber;
@@ -15,19 +16,23 @@ export function selectsForRange(records: MovieTakeSelectRecord[], takeId: string
   );
 }
 
-// Only pair decisions with a persisted record for the range currently displayed.
+// A decision is usable only when the caller chose its exact server proposal and gap.
+// Revision, take, range, and duration alone are not unique when a source can fill
+// more than one destination gap.
 export function resolveInsertSelection(
   records: MovieTakeSelectRecord[],
   takeId: string,
   range: MovieSourceRange,
   decisions: MovieMissingInsertDecision[],
   revision: Revision | null | undefined,
+  proposal: MovieInsertProposalIdentity,
 ) {
   const matching = selectsForRange(records, takeId, range);
   const approved = matching.filter((record) => record.status === "Approved");
   const drafts = matching.filter((record) => record.status === "Draft");
   const pending = drafts[0] ?? null;
   for (const decision of decisions) {
+    if (decision.proposalId !== proposal.id || decision.gapId !== proposal.gapId) continue;
     if (!matchesInsertRevision(decision, revision) || decision.anchorTakeId !== takeId) continue;
     if (decision.status !== "PendingReview" && decision.status !== "Approved") continue;
     const select = approved.find((record) =>

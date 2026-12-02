@@ -18,7 +18,9 @@ const project = { id: "movie", scenes: [{ id: "scene", sequence: 1, title: "Scen
   takes: [{ id: "take", assetId: "asset", status: "Approved", selectedAt: "2026-01-01", label: "Take" }],
 }] }] } as unknown as MovieProject;
 const select = { id: "range", movieTakeId: "take", status: "Approved", startMilliseconds: 0, endMilliseconds: 1000, durationMilliseconds: 1000 };
-const decision = { id: "decision", status: "Approved", anchorTakeId: "take", selectedTakeId: "take", selectedSelectId: "range", durationMilliseconds: 1000, timelineRevisionId: "revision-1", timelineRevisionNumber: 1 };
+const proposal = { id: "proposal", gapId: "gap", anchorTakeId: "take", durationMilliseconds: 1000, description: "Bridge the uncovered beat" };
+const gap = { id: "gap", trackId: "track-1", timelineInMilliseconds: 0, timelineOutMilliseconds: 1000 };
+const decision = { id: "decision", proposalId: "proposal", gapId: "gap", status: "Approved", anchorTakeId: "take", selectedTakeId: "take", selectedSelectId: "range", durationMilliseconds: 1000, timelineRevisionId: "revision-1", timelineRevisionNumber: 1, trackId: "track-1", timelineInMilliseconds: 0, timelineOutMilliseconds: 1000 };
 let revision: number;
 let container: HTMLDivElement;
 let root: Root;
@@ -27,8 +29,11 @@ beforeEach(async () => {
   vi.resetAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   revision = 1;
-  api.getMovieTimeline.mockImplementation(async () => ({ currentRevision: { id: `revision-${revision}`, revisionNumber: revision, durationMilliseconds: 1000, tracks: [] } }));
-  api.getMovieMissingInsertPlan.mockImplementation(async () => ({ timelineRevisionId: `revision-${revision}`, timelineRevisionNumber: revision, proposals: [] }));
+  api.getMovieTimeline.mockImplementation(async () => ({ currentRevision: { id: `revision-${revision}`, revisionNumber: revision, durationMilliseconds: 10000, tracks: [
+    { id: "track-1", trackNumber: 1, kind: "Video", name: "Main", items: [] },
+    { id: "track-2", trackNumber: 2, kind: "Video", name: "Secondary", items: [] },
+  ] } }));
+  api.getMovieMissingInsertPlan.mockImplementation(async () => ({ timelineRevisionId: `revision-${revision}`, timelineRevisionNumber: revision, proposals: [proposal], gaps: [gap] }));
   api.getMovieTakeSelects.mockResolvedValue([select]);
   api.getMovieMissingInsertDecisions.mockResolvedValue([decision]);
   api.materializeMovieMissingInsertDecisions.mockResolvedValue([decision]);
@@ -37,6 +42,7 @@ beforeEach(async () => {
   root = createRoot(container);
   await act(async () => root.render(<MovieSelectsWorkspace project={project} />));
   await click("Accept and persist range");
+  await click("Review server proposal below");
 });
 
 afterEach(async () => {
@@ -91,10 +97,42 @@ it.each([
   { timelineRevisionId: "another-revision", timelineRevisionNumber: 1 },
   { timelineRevisionId: "revision-1", timelineRevisionNumber: 2 },
 ])("refreshes a mismatched plan before creating any decisions ($timelineRevisionId, $timelineRevisionNumber)", async (stale) => {
+  const materializeCallsBefore = api.materializeMovieMissingInsertDecisions.mock.calls.length;
   api.getMovieMissingInsertPlan.mockResolvedValueOnce({ ...stale, proposals: [] });
   await click("Review server proposal below");
-  expect(api.materializeMovieMissingInsertDecisions).not.toHaveBeenCalled();
+  expect(api.materializeMovieMissingInsertDecisions).toHaveBeenCalledTimes(materializeCallsBefore);
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Review the current revision");
   expect(api.getMovieTimeline).toHaveBeenCalledTimes(2);
   expect(button("movieBody.selects.applyInsert")).toBeUndefined();
+});
+
+it("shows colliding server proposals by destination and reviews/applies only the selected proposal and gap", async () => {
+  const proposalA = { ...proposal, id: "proposal-a", gapId: "gap-a", description: "Bridge the first uncovered beat" };
+  const proposalB = { ...proposal, id: "proposal-b", gapId: "gap-b", description: "Bridge the second uncovered beat" };
+  const gapA = { id: "gap-a", trackId: "track-1", timelineInMilliseconds: 1000, timelineOutMilliseconds: 2000 };
+  const gapB = { id: "gap-b", trackId: "track-2", timelineInMilliseconds: 9000, timelineOutMilliseconds: 10000 };
+  const decisionA = { ...decision, id: "decision-a", proposalId: "proposal-a", gapId: "gap-a", status: "PendingReview", selectedTakeId: null, selectedSelectId: null, anchorSelectId: "range", trackId: "track-1", timelineInMilliseconds: 1000, timelineOutMilliseconds: 2000 };
+  const decisionB = { ...decision, id: "decision-b", proposalId: "proposal-b", gapId: "gap-b", status: "PendingReview", selectedTakeId: null, selectedSelectId: null, anchorSelectId: "range", trackId: "track-2", timelineInMilliseconds: 9000, timelineOutMilliseconds: 10000 };
+  api.getMovieMissingInsertPlan.mockResolvedValueOnce({ timelineRevisionId: "revision-1", timelineRevisionNumber: 1, proposals: [proposalA, proposalB], gaps: [gapA, gapB] });
+  api.materializeMovieMissingInsertDecisions.mockResolvedValueOnce([decisionA, decisionB]);
+  api.reviewMovieMissingInsertDecision.mockResolvedValueOnce({ ...decisionB, status: "Approved", selectedTakeId: "take", selectedSelectId: "range" });
+  api.applyMovieMissingInsertDecision.mockResolvedValueOnce({ ...decisionB, status: "Applied" });
+
+  await click("Review server proposal below");
+  expect(container.textContent).toContain("movieBody.selects.destinationPlacement");
+  expect(container.textContent).toContain("movieBody.selects.videoTrack 1 · Main");
+  expect(container.textContent).toContain("movieBody.selects.videoTrack 2 · Secondary");
+  const firstChoice = container.querySelector('[data-testid="movie-insert-proposal-proposal-a-gap-a"]') as HTMLButtonElement;
+  const secondChoice = container.querySelector('[data-testid="movie-insert-proposal-proposal-b-gap-b"]') as HTMLButtonElement;
+  expect(firstChoice?.getAttribute("aria-pressed")).toBe("false");
+  expect(secondChoice?.getAttribute("aria-pressed")).toBe("false");
+
+  await act(async () => secondChoice.click());
+  expect(secondChoice.getAttribute("aria-pressed")).toBe("true");
+  await click("movieBody.selects.approveInsert");
+  expect(api.reviewMovieMissingInsertDecision).toHaveBeenCalledExactlyOnceWith("decision-b", {
+    decision: "Approved", takeId: "take", selectId: "range",
+  });
+  await click("movieBody.selects.applyInsert");
+  expect(api.applyMovieMissingInsertDecision).toHaveBeenCalledExactlyOnceWith("decision-b");
 });
