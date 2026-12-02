@@ -2753,6 +2753,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             await budget.CompleteAttemptAsync(attempt, reportedCostUsd, reportedCostUsd.HasValue,
                 GenerationProviderAttemptStatus.Cancelled, GenerationJobErrorCodes.Cancelled, cancellationToken);
         await finalization.CommitAsync(cancellationToken);
+        await finalization.DisposeAsync();
         if (movieVideo && !providerCancelled) await movieExecutions.TryCancelPendingAsync(job.Id, CancellationToken.None);
     }
 
