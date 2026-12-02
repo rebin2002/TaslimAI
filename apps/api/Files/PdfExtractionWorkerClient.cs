@@ -102,7 +102,13 @@ public sealed class PdfExtractionWorkerClient(
 
             await using var responseStream = await response.Content.ReadAsStreamAsync(linkedSource.Token);
             var responseBytes = await ReadBoundedResponseAsync(responseStream, linkedSource.Token);
-            return responseBytes is null ? Failed() : ParseWorkerResponse(responseBytes);
+            if (responseBytes is null) return Failed();
+            var result = ParseWorkerResponse(responseBytes);
+            // Older workers use the same text envelope without escaping document-supplied page labels.
+            var trustedPageLabels = result.Status == FileExtractionStatus.Ready
+                && response.Headers.TryGetValues("X-Taslim-Pdf-Page-Format", out var formats)
+                && formats.SequenceEqual(["escaped-v1"], StringComparer.Ordinal);
+            return result with { TrustedPdfPageLabels = trustedPageLabels };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
