@@ -654,6 +654,7 @@ app.MapGet("/readiness", ReadinessEndpoint)
     .WithTags("System")
     .RequireRateLimiting(RateLimiting.Health)
     .AllowAnonymous();
+RegistrationPartitionQualificationEndpoint.MapIfEnabled(app);
 app.MapControllers();
 
 var shutdown = app.Lifetime.ApplicationStopping;

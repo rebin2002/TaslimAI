@@ -261,10 +261,36 @@ public static class RateLimiting
     // digest; missing-peer requests share one strict (10/15m) fallback bucket.
     private static string RegistrationPartition(HttpContext context)
     {
-        var peerAddress = context.Connection.RemoteIpAddress;
-        return peerAddress is null
+        var peerMaterial = RegistrationPeerMaterial(context);
+        return peerMaterial is null
             ? "registration:peerless"
-            : $"registration:peer:{Digest(NormalizeAddress(peerAddress))}";
+            : $"registration:peer:{Digest(peerMaterial)}";
+    }
+
+    // Qualification-only projection of that same peer choice. Its separate
+    // short-lived key is supplied by the staging-only endpoint; the raw peer and
+    // limiter digest are never returned. Keeping selection in one helper prevents
+    // forwarded headers, user identity, or connection ids from drifting into this
+    // observation path.
+    internal static string RegistrationPartitionEqualityTag(HttpContext context, byte[] ephemeralKey)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(ephemeralKey);
+        if (ephemeralKey.Length < 32)
+            throw new ArgumentException("The ephemeral qualification key must contain at least 32 bytes.", nameof(ephemeralKey));
+
+        var peerMaterial = RegistrationPeerMaterial(context);
+        var partitionMaterial = peerMaterial is null
+            ? "registration:peerless"
+            : $"registration:peer:{peerMaterial}";
+        return Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
+            ephemeralKey, System.Text.Encoding.UTF8.GetBytes(partitionMaterial)))[..32].ToLowerInvariant();
+    }
+
+    private static string? RegistrationPeerMaterial(HttpContext context)
+    {
+        var peerAddress = context.Connection.RemoteIpAddress;
+        return peerAddress is null ? null : NormalizeAddress(peerAddress);
     }
 
     private const string AnonymousPartitionPrefix = "anon";
