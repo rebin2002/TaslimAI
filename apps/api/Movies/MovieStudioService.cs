@@ -72,7 +72,7 @@ public interface IMovieStudioService
 public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger) : IMovieStudioService
 {
     // Persisted only while best-effort deletion is pending; all MovieStudio read DTOs exclude it.
-    private const string SpeculativeCleanupPendingStatus = "CleanupPending";
+    internal const string SpeculativeCleanupPendingStatus = "CleanupPending";
 
     public async Task<MovieStudioProjectResponse?> CreateAsync(Guid userId, MovieStudioCreateRequest request, CancellationToken cancellationToken, string? idempotencyKey = null)
     {
@@ -276,7 +276,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             })
             .ToListAsync(cancellationToken);
         var clips = await db.MovieClips.AsNoTracking()
-            .Where(item => item.MovieProjectId == id && item.Status != SpeculativeCleanupPendingStatus)
+            .Where(item => item.MovieProjectId == id
+                && (item.Status != SpeculativeCleanupPendingStatus || item.GenerationJobId != null))
             .OrderByDescending(item => item.CreatedAt)
             .Select(item => new MovieWorkspaceClipDto(item.Id, item.MovieSceneId, item.MovieShotId, item.AssetId, item.Status, item.DurationSeconds))
             .ToListAsync(cancellationToken);
@@ -2218,15 +2219,162 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     {
         if (clip.GenerationJobId is not null)
             throw new InvalidOperationException("A linked Movie clip cannot be discarded as speculative.");
+        var clipIdText = clip.Id.ToString();
+        var possibleJobOwners = await db.GenerationJobs.AsNoTracking()
+            .Where(item => item.JobType == GenerationJobTypes.MovieClipGenerate
+                && item.InputJson.Contains(clipIdText))
+            .Select(item => item.InputJson)
+            .ToListAsync(cancellationToken);
+        if (possibleJobOwners.Count > 0)
+        {
+            // The direct clip link may be the write whose acknowledgement raced
+            // cleanup. Any durable job payload that might own this clip wins over
+            // speculative deletion; restore visibility if it was quarantined.
+            if (string.Equals(clip.Status, SpeculativeCleanupPendingStatus, StringComparison.Ordinal))
+            {
+                await db.MovieClips
+                    .Where(item => item.Id == clip.Id && item.Status == SpeculativeCleanupPendingStatus)
+                    .ExecuteUpdateAsync(update => update
+                        .SetProperty(item => item.Status, MovieClipStatuses.Queued)
+                        .SetProperty(item => item.UpdatedAt, DateTime.UtcNow), cancellationToken);
+            }
+            return;
+        }
         if (!string.Equals(clip.Status, SpeculativeCleanupPendingStatus, StringComparison.Ordinal))
         {
-            clip.Status = SpeculativeCleanupPendingStatus;
-            clip.UpdatedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync(cancellationToken);
+            // Mark a loser for read filtering only while the exact queued row is
+            // still unowned. Recheck under serializable isolation so a concurrent
+            // job publication cannot be hidden by a stale tracked clip instance.
+            await using var quarantineTransaction = await db.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.Serializable, cancellationToken);
+            var currentClip = await db.MovieClips.AsNoTracking()
+                .Where(item => item.Id == clip.Id)
+                .Select(item => new
+                {
+                    item.Status, item.GenerationJobId, item.MovieProjectId, item.MovieSceneId,
+                    item.MovieShotId, item.ContinuitySnapshotId, item.AssetId, item.StoredFileId,
+                    item.ProviderKey, item.ProviderClipId,
+                })
+                .SingleOrDefaultAsync(cancellationToken);
+            var currentJobMayOwnClip = await db.GenerationJobs.AsNoTracking()
+                .AnyAsync(item => item.JobType == GenerationJobTypes.MovieClipGenerate
+                    && item.InputJson.Contains(clipIdText), cancellationToken);
+            if (currentClip is null)
+            {
+                await quarantineTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+            if (currentClip.GenerationJobId is not null || currentJobMayOwnClip)
+            {
+                if (currentClip.Status == SpeculativeCleanupPendingStatus)
+                {
+                    await db.MovieClips
+                        .Where(item => item.Id == clip.Id && item.Status == SpeculativeCleanupPendingStatus)
+                        .ExecuteUpdateAsync(update => update
+                            .SetProperty(item => item.Status, MovieClipStatuses.Queued)
+                            .SetProperty(item => item.UpdatedAt, DateTime.UtcNow), cancellationToken);
+                }
+                await quarantineTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+            if (currentClip.Status != MovieClipStatuses.Queued
+                || currentClip.MovieProjectId != clip.MovieProjectId
+                || currentClip.MovieSceneId != clip.MovieSceneId
+                || currentClip.MovieShotId != clip.MovieShotId
+                || currentClip.ContinuitySnapshotId != clip.ContinuitySnapshotId
+                || currentClip.AssetId is not null
+                || currentClip.StoredFileId is not null
+                || currentClip.ProviderKey is not null
+                || currentClip.ProviderClipId is not null)
+            {
+                await quarantineTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+            await db.MovieClips
+                .Where(item => item.Id == clip.Id
+                    && item.Status == MovieClipStatuses.Queued
+                    && item.GenerationJobId == null
+                    && item.MovieProjectId == clip.MovieProjectId
+                    && item.MovieSceneId == clip.MovieSceneId
+                    && item.MovieShotId == clip.MovieShotId
+                    && item.ContinuitySnapshotId == clip.ContinuitySnapshotId
+                    && item.AssetId == null
+                    && item.StoredFileId == null
+                    && item.ProviderKey == null
+                    && item.ProviderClipId == null
+                    && !db.GenerationJobs.Any(job => job.JobType == GenerationJobTypes.MovieClipGenerate
+                        && job.InputJson.Contains(clipIdText)))
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(item => item.Status, SpeculativeCleanupPendingStatus)
+                    .SetProperty(item => item.UpdatedAt, DateTime.UtcNow), cancellationToken);
+            await quarantineTransaction.CommitAsync(cancellationToken);
         }
 
         await using var transaction = await db.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.Serializable, cancellationToken);
+        var durableClip = await db.MovieClips.AsNoTracking()
+            .Where(item => item.Id == clip.Id)
+            .Select(item => new
+            {
+                item.Status, item.GenerationJobId, item.MovieProjectId, item.MovieSceneId,
+                item.MovieShotId, item.ContinuitySnapshotId, item.AssetId, item.StoredFileId,
+                item.ProviderKey, item.ProviderClipId,
+            })
+            .SingleOrDefaultAsync(cancellationToken);
+        var durableJobMayOwnClip = await db.GenerationJobs.AsNoTracking()
+            .AnyAsync(item => item.JobType == GenerationJobTypes.MovieClipGenerate
+                && item.InputJson.Contains(clipIdText), cancellationToken);
+        if (durableClip is null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
+        if (durableClip.GenerationJobId is not null || durableJobMayOwnClip)
+        {
+            if (durableClip.Status == SpeculativeCleanupPendingStatus)
+            {
+                await db.MovieClips
+                    .Where(item => item.Id == clip.Id && item.Status == SpeculativeCleanupPendingStatus)
+                    .ExecuteUpdateAsync(update => update
+                        .SetProperty(item => item.Status, MovieClipStatuses.Queued)
+                        .SetProperty(item => item.UpdatedAt, DateTime.UtcNow), cancellationToken);
+            }
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
+        if (durableClip.Status != SpeculativeCleanupPendingStatus
+            || durableClip.MovieProjectId != clip.MovieProjectId
+            || durableClip.MovieSceneId != clip.MovieSceneId
+            || durableClip.MovieShotId != clip.MovieShotId
+            || durableClip.ContinuitySnapshotId != clip.ContinuitySnapshotId
+            || durableClip.AssetId is not null
+            || durableClip.StoredFileId is not null
+            || durableClip.ProviderKey is not null
+            || durableClip.ProviderClipId is not null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
+        var associatedTakes = await db.MovieTakes
+            .Where(item => item.MovieClipId == clip.Id)
+            .ToListAsync(cancellationToken);
+        foreach (var take in associatedTakes)
+        {
+            if (!await IsUnownedShotExecutionPlaceholderAsync(take, cancellationToken))
+            {
+                // A take with an unknown or durable owner is not speculative.
+                // Keep the clip and make the exact work visible again.
+                await db.MovieClips
+                    .Where(item => item.Id == clip.Id && item.Status == SpeculativeCleanupPendingStatus)
+                    .ExecuteUpdateAsync(update => update
+                        .SetProperty(item => item.Status, MovieClipStatuses.Queued)
+                        .SetProperty(item => item.UpdatedAt, DateTime.UtcNow), cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return;
+            }
+            db.MovieTakes.Remove(take);
+        }
+
         if (clip.ContinuitySnapshotId is { } snapshotId)
         {
             // Snapshots can also be created independently or retained by a
@@ -2235,7 +2383,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             var referencedByAnotherClip = await db.MovieClips.AsNoTracking()
                 .AnyAsync(item => item.Id != clip.Id && item.ContinuitySnapshotId == snapshotId, cancellationToken);
             var referencedByProductionVersion = await db.MovieProductionVersions.AsNoTracking()
-                .AnyAsync(item => item.ContinuitySnapshotId == snapshotId, cancellationToken);
+                .AnyAsync(item => item.ContinuitySnapshotId == snapshotId
+                    || (item.ContinuitySnapshotReferenceJson != null
+                        && item.ContinuitySnapshotReferenceJson.Contains(snapshotId.ToString())), cancellationToken);
             var referencedByProductionKit = await db.MovieProductionKitReferences.AsNoTracking()
                 .AnyAsync(item => item.ReferenceType == MovieProductionKitReferenceTypes.ContinuitySnapshot
                     && item.SourceId == snapshotId, cancellationToken);
@@ -2251,6 +2401,47 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         db.MovieClips.Remove(clip);
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    private async Task<bool> IsUnownedShotExecutionPlaceholderAsync(
+        MovieTake take,
+        CancellationToken cancellationToken)
+    {
+        if (take.GenerationJobId is not null
+            || take.Status != MovieTakeStatuses.Queued
+            || take.MovieProductionVersionId is not null
+            || take.AssetId is not null
+            || take.SelectedAt is not null
+            || take.FinalizedAt is not null
+            || take.ArchivedAt is not null
+            || !IsShotExecutionPlaceholder(take.MetadataJson))
+            return false;
+
+        return !await db.MovieTakeApprovals.AsNoTracking().AnyAsync(item => item.MovieTakeId == take.Id, cancellationToken)
+            && !await db.MovieTakeSelects.AsNoTracking().AnyAsync(item => item.MovieTakeId == take.Id, cancellationToken)
+            && !await db.MovieTakeUpscaleAudits.AsNoTracking().AnyAsync(item => item.MovieTakeId == take.Id, cancellationToken)
+            && !await db.MovieRegenerationRequests.AsNoTracking().AnyAsync(item => item.ResultingTakeId == take.Id, cancellationToken)
+            && !await db.MovieTakes.AsNoTracking().AnyAsync(item => item.RetryOfTakeId == take.Id, cancellationToken)
+            && !await db.MovieShots.AsNoTracking().AnyAsync(item => item.SelectedTakeId == take.Id || item.FinalTakeId == take.Id, cancellationToken);
+    }
+
+    private static bool IsShotExecutionPlaceholder(string? metadataJson)
+    {
+        if (string.IsNullOrWhiteSpace(metadataJson)) return false;
+        try
+        {
+            using var metadata = JsonDocument.Parse(metadataJson);
+            return metadata.RootElement.TryGetProperty("execution", out var execution)
+                && execution.ValueKind == JsonValueKind.String
+                && string.Equals(execution.GetString(), MovieShotExecutionOperations.ImageToVideo, StringComparison.Ordinal)
+                && metadata.RootElement.TryGetProperty("idempotencyKey", out var idempotencyKey)
+                && idempotencyKey.ValueKind == JsonValueKind.String
+                && !string.IsNullOrWhiteSpace(idempotencyKey.GetString());
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     // Legacy scene/shot clips persist the character-continuity snapshot in
@@ -2276,11 +2467,11 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
 
     private IQueryable<MovieProject> Query() => db.MovieProjects.AsNoTracking().AsSplitQuery()
         .Include(item => item.Guide)
-        .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus))
+        .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.ProductionComplexityAssessments)
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.ProductionVersions).ThenInclude(version => version.AssetReferences)
-        .Include(item => item.Scenes).ThenInclude(scene => scene.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus))
-        .Include(item => item.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus))
+        .Include(item => item.Scenes).ThenInclude(scene => scene.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
+        .Include(item => item.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
         .Include(item => item.Characters).ThenInclude(character => character.States).ThenInclude(state => state.ContinuityLocks)
         .Include(item => item.Characters).ThenInclude(character => character.ReferenceAssets)
         .Include(item => item.Characters).ThenInclude(character => character.Relationships).ThenInclude(relationship => relationship.RelatedCharacter)
@@ -2303,14 +2494,14 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         .Include(item => item.ProductionSheet).ThenInclude(sheet => sheet!.Versions).ThenInclude(version => version.Looks);
 
     private IQueryable<MovieScene> PlanningQuery() => db.MovieScenes.AsNoTracking()
-        .Include(item => item.Shots).ThenInclude(shot => shot.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus))
+        .Include(item => item.Shots).ThenInclude(shot => shot.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
         .Include(item => item.Shots).ThenInclude(shot => shot.ProductionComplexityAssessments)
         .Include(item => item.Shots).ThenInclude(shot => shot.ProductionVersions).ThenInclude(version => version.AssetReferences);
 
     private IQueryable<MovieShot> PlanningShotQuery() => db.MovieShots
         .Include(item => item.Scene).ThenInclude(scene => scene.MovieProject)
         .Include(item => item.Scene).ThenInclude(scene => scene.MovieProject).ThenInclude(project => project.Guide)
-        .Include(item => item.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus))
+        .Include(item => item.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
         .Include(item => item.ProductionComplexityAssessments)
         .Include(item => item.ProductionVersions).ThenInclude(version => version.AssetReferences);
 
@@ -2319,9 +2510,18 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         .Include(item => item.ProductionVersions).ThenInclude(version => version.AssetReferences)
         .Include(item => item.ProductionVersions).ThenInclude(version => version.GenerationJob).ThenInclude(job => job!.ProviderAttempts)
         .Include(item => item.ProductionVersions).ThenInclude(version => version.GenerationJob).ThenInclude(job => job!.Assets)
-        .Include(item => item.Takes).ThenInclude(take => take.Approvals)
-        .Include(item => item.Takes).ThenInclude(take => take.GenerationJob).ThenInclude(job => job!.ProviderAttempts)
-        .Include(item => item.Takes).ThenInclude(take => take.GenerationJob).ThenInclude(job => job!.Assets)
+        .Include(item => item.Takes.Where(take => take.GenerationJobId != null
+            || take.MovieClipId == null
+            || !db.MovieClips.Any(clip => clip.Id == take.MovieClipId
+                && clip.Status == SpeculativeCleanupPendingStatus))).ThenInclude(take => take.Approvals)
+        .Include(item => item.Takes.Where(take => take.GenerationJobId != null
+            || take.MovieClipId == null
+            || !db.MovieClips.Any(clip => clip.Id == take.MovieClipId
+                && clip.Status == SpeculativeCleanupPendingStatus))).ThenInclude(take => take.GenerationJob).ThenInclude(job => job!.ProviderAttempts)
+        .Include(item => item.Takes.Where(take => take.GenerationJobId != null
+            || take.MovieClipId == null
+            || !db.MovieClips.Any(clip => clip.Id == take.MovieClipId
+                && clip.Status == SpeculativeCleanupPendingStatus))).ThenInclude(take => take.GenerationJob).ThenInclude(job => job!.Assets)
         .Include(item => item.ProductionTransitions)
         .Include(item => item.RegenerationRequests).ThenInclude(request => request.GenerationJob)
         .Include(item => item.RegenerationRequests).ThenInclude(request => request.ResultingProductionVersion).ThenInclude(version => version!.AssetReferences)

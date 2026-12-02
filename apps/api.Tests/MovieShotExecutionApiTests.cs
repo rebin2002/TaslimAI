@@ -111,12 +111,13 @@ public sealed class MovieShotExecutionPersistenceGate : SaveChangesInterceptor
 public sealed class MovieShotExecutionCleanupCommitAckLossGate : DbTransactionInterceptor
 {
     private int loseNextAcknowledgement;
-    private int failNextBeforeCommit;
+    private int failBeforeCommitCount;
     private int preCommitFailures;
     private int postCommitAcknowledgementLosses;
 
     public void Arm() => Interlocked.Exchange(ref loseNextAcknowledgement, 1);
-    public void FailNextBeforeCommit() => Interlocked.Exchange(ref failNextBeforeCommit, 1);
+    public void FailNextBeforeCommit() => FailBeforeNextCommits(1);
+    public void FailBeforeNextCommits(int count) => Interlocked.Exchange(ref failBeforeCommitCount, Math.Max(0, count));
     public int PreCommitFailures => Volatile.Read(ref preCommitFailures);
     public int PostCommitAcknowledgementLosses => Volatile.Read(ref postCommitAcknowledgementLosses);
 
@@ -126,7 +127,7 @@ public sealed class MovieShotExecutionCleanupCommitAckLossGate : DbTransactionIn
         InterceptionResult result,
         CancellationToken cancellationToken = default)
     {
-        if (Interlocked.Exchange(ref failNextBeforeCommit, 0) == 1)
+        if (ConsumePreCommitFailure())
         {
             Interlocked.Increment(ref preCommitFailures);
             throw new InvalidOperationException("Synthetic cleanup failure before transaction commit.");
@@ -145,6 +146,17 @@ public sealed class MovieShotExecutionCleanupCommitAckLossGate : DbTransactionIn
             throw new InvalidOperationException("Synthetic cleanup commit acknowledgement loss after durable commit.");
         }
         return Task.CompletedTask;
+    }
+
+    private bool ConsumePreCommitFailure()
+    {
+        while (true)
+        {
+            var remaining = Volatile.Read(ref failBeforeCommitCount);
+            if (remaining <= 0) return false;
+            if (Interlocked.CompareExchange(ref failBeforeCommitCount, remaining - 1, remaining) == remaining)
+                return true;
+        }
     }
 }
 
@@ -385,6 +397,13 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
             processingPath = "native",
             takeCount = 1,
         };
+        int snapshotCountBefore;
+        using (var baseline = testFactory.Services.CreateScope())
+        {
+            var db = baseline.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            snapshotCountBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == project.Project.Id);
+        }
         var usageBefore = await CountUsageTransactions(testFactory, auth.PersonalWorkspace.Id);
         testFactory.PersistenceGate.FailMovieClipJobSave(1);
 
@@ -399,6 +418,8 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
             Assert.Empty(await db.MovieClips.AsNoTracking().Where(item => item.MovieShotId == shot.Id).ToListAsync());
             Assert.Empty(await db.GenerationJobs.AsNoTracking()
                 .Where(item => item.IdempotencyKey == $"{idempotencyKey}:1").ToListAsync());
+            Assert.Equal(snapshotCountBefore, await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                .CountAsync(item => item.MovieProjectId == project.Project.Id));
             Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         }
 
@@ -416,8 +437,114 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
             .AnyAsync(item => item.Id == winningClip.ContinuitySnapshotId && item.MovieProjectId == project.Project.Id));
         Assert.Equal(1, await verifyDb.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
         Assert.Equal(1, await verifyDb.MovieClips.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(snapshotCountBefore + 1, await verifyDb.MovieCharacterContinuitySnapshots.AsNoTracking()
+            .CountAsync(item => item.MovieProjectId == project.Project.Id));
         Assert.Equal(1, await verifyDb.GenerationJobs.CountAsync(item => item.IdempotencyKey == $"{idempotencyKey}:1"));
         Assert.Equal(usageBefore + 1, await verifyDb.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+    }
+
+    [Fact]
+    public async Task Losing_take_with_exhausted_cleanup_is_hidden_from_project_and_production_reads_before_same_key_replay()
+    {
+        using var testFactory = new MovieShotExecutionApiFactory();
+        using (var setup = testFactory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = testFactory.CreateClient();
+        var auth = await Register(client);
+        var (project, shot) = await CreateShot(client, auth.PersonalWorkspace.Id, "16:9", 5);
+        var keyframe = await CreateApprovedKeyframe(client, shot.Id);
+        const string idempotencyKey = "shot-execution-cleanup-pending-read-filter";
+        var payload = new
+        {
+            keyframeVersionId = keyframe.Id,
+            sourceResolution = "1080p",
+            masterResolution = "1080p",
+            processingPath = "native",
+            takeCount = 2,
+        };
+        int snapshotCountBefore;
+        using (var baseline = testFactory.Services.CreateScope())
+        {
+            var db = baseline.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            snapshotCountBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == project.Project.Id);
+        }
+        var usageBefore = await CountUsageTransactions(testFactory, auth.PersonalWorkspace.Id);
+        testFactory.PersistenceGate.FailMovieClipJobSave(2);
+        testFactory.PersistenceGate.BeforeMovieJobSaveFailure =
+            () => testFactory.CleanupCommitAckLossGate.FailBeforeNextCommits(6);
+
+        using (var failed = await SendWithCsrf(client, HttpMethod.Post,
+                   $"/api/movie-studio/shots/{shot.Id}/production/execute", payload, idempotencyKey))
+            Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+
+        Guid winningTakeId;
+        Guid winningClipId;
+        Guid losingTakeId;
+        Guid losingClipId;
+        using (var verification = testFactory.Services.CreateScope())
+        {
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var winner = await db.MovieTakes.AsNoTracking()
+                .SingleAsync(item => item.MovieShotId == shot.Id && item.GenerationJobId != null);
+            var loser = await db.MovieTakes.AsNoTracking()
+                .SingleAsync(item => item.MovieShotId == shot.Id && item.GenerationJobId == null);
+            var winningClip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == winner.MovieClipId);
+            var losingClip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == loser.MovieClipId);
+            winningTakeId = winner.Id;
+            winningClipId = winningClip.Id;
+            losingTakeId = loser.Id;
+            losingClipId = losingClip.Id;
+            Assert.Equal("CleanupPending", losingClip.Status);
+            Assert.Equal(winningClip.ContinuitySnapshotId, losingClip.ContinuitySnapshotId);
+            Assert.Equal(snapshotCountBefore + 1, await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                .CountAsync(item => item.MovieProjectId == project.Project.Id));
+            Assert.Equal(1, await db.GenerationJobs.CountAsync(item =>
+                item.IdempotencyKey == $"{idempotencyKey}:1" || item.IdempotencyKey == $"{idempotencyKey}:2"));
+            Assert.Equal(usageBefore + 1, await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+        }
+
+        // This ordinary project GET retries cleanup before projecting. Its cleanup
+        // transaction also fails, so the pending loser must remain out of the DTO.
+        var projectRead = await client.GetFromJsonAsync<MovieStudioProjectDto>(
+            $"/api/movie-studio/projects/{project.Project.Id}");
+        Assert.NotNull(projectRead);
+        var visibleClipIds = projectRead!.Scenes
+            .SelectMany(item => item.Shots)
+            .Where(item => item.Id == shot.Id)
+            .SelectMany(item => item.Clips)
+            .Select(item => item.Id)
+            .ToArray();
+        Assert.Equal(new[] { winningClipId }, visibleClipIds);
+
+        var productionRead = await client.GetFromJsonAsync<MovieShotProductionDto>(
+            $"/api/movie-studio/shots/{shot.Id}/production");
+        Assert.NotNull(productionRead);
+        Assert.Equal(new[] { winningTakeId }, productionRead!.Takes.Select(item => item.Id));
+        Assert.DoesNotContain(losingTakeId, productionRead.Takes.Select(item => item.Id));
+
+        // Reads happen before same-key replay so a speculative loser cannot leak
+        // while its durable deletion is still retrying.
+        using (var replay = await SendWithCsrf(client, HttpMethod.Post,
+                   $"/api/movie-studio/shots/{shot.Id}/production/execute", payload, idempotencyKey))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
+            Assert.Contains("SHOT_EXECUTION_IDEMPOTENCY_PARTIAL",
+                await replay.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        using (var finalVerification = testFactory.Services.CreateScope())
+        {
+            var db = finalVerification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.True(await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id == winningTakeId));
+            Assert.True(await db.MovieClips.AsNoTracking().AnyAsync(item => item.Id == winningClipId));
+            Assert.True(await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id == losingTakeId));
+            Assert.True(await db.MovieClips.AsNoTracking().AnyAsync(item => item.Id == losingClipId
+                && item.Status == "CleanupPending"));
+        }
+        Assert.Equal(4, testFactory.CleanupCommitAckLossGate.PreCommitFailures);
+        Assert.Equal(0, testFactory.CleanupCommitAckLossGate.PostCommitAcknowledgementLosses);
+        Assert.Equal(0, testFactory.Calls.Calls(FakeProviderKind.Movie));
+        Assert.Equal(usageBefore + 1, await CountUsageTransactions(testFactory, auth.PersonalWorkspace.Id));
     }
 
     [Theory]
@@ -441,6 +568,13 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
             processingPath = "native",
             takeCount = 2,
         };
+        int snapshotCountBefore;
+        using (var baseline = testFactory.Services.CreateScope())
+        {
+            var db = baseline.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            snapshotCountBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(
+                item => item.MovieProjectId == project.Project.Id);
+        }
         var usageBefore = await CountUsageTransactions(testFactory, auth.PersonalWorkspace.Id);
         testFactory.PersistenceGate.FailMovieClipJobSave(2);
         testFactory.PersistenceGate.PauseCandidateSave(2);
@@ -503,6 +637,8 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
             Assert.Equal(winningSnapshotId, winningClip.ContinuitySnapshotId);
             Assert.True(await db.MovieCharacterContinuitySnapshots.AsNoTracking()
                 .AnyAsync(item => item.Id == winningSnapshotId && item.MovieProjectId == project.Project.Id));
+            Assert.Equal(snapshotCountBefore + 1, await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+                .CountAsync(item => item.MovieProjectId == project.Project.Id));
             Assert.False(await db.MovieTakes.AsNoTracking().AnyAsync(item => item.Id == losingTakeId));
             Assert.False(await db.MovieClips.AsNoTracking().AnyAsync(item => item.Id == losingClipId));
             var shotTakes = await db.MovieTakes.AsNoTracking().Where(item => item.MovieShotId == shot.Id).ToListAsync();
@@ -660,6 +796,70 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
         Assert.Equal(2, await db.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
         Assert.Equal(2, await db.GenerationJobs.CountAsync(item => item.IdempotencyKey != null && item.CreatedByUserId == auth.User.Id));
         Assert.Equal(usageBeforeMismatch, await db.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+    }
+
+    [Fact]
+    public async Task Same_key_replay_uses_immutable_label_intent_after_take_display_label_edit()
+    {
+        using var testFactory = new MovieShotExecutionApiFactory();
+        using (var setup = testFactory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = testFactory.CreateClient();
+        var auth = await Register(client);
+        var (_, shot) = await CreateShot(client, auth.PersonalWorkspace.Id, "16:9", 5);
+        var keyframe = await CreateApprovedKeyframe(client, shot.Id);
+        const string idempotencyKey = "shot-execution-edited-display-label-replay";
+        var payload = new
+        {
+            keyframeVersionId = keyframe.Id,
+            sourceResolution = "1080p",
+            masterResolution = "1080p",
+            processingPath = "native",
+            takeCount = 1,
+            label = "Original",
+        };
+
+        var original = await SendWithCsrf<MovieShotExecutionResponse>(client, HttpMethod.Post,
+            $"/api/movie-studio/shots/{shot.Id}/production/execute", payload, idempotencyKey);
+        var originalCandidate = Assert.Single(original.Candidates);
+        using (var edit = testFactory.Services.CreateScope())
+        {
+            var db = edit.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var take = await db.MovieTakes.SingleAsync(item => item.Id == originalCandidate.TakeId);
+            take.Label = "Edited display label";
+            await db.SaveChangesAsync();
+        }
+
+        var replay = await SendWithCsrf<MovieShotExecutionResponse>(client, HttpMethod.Post,
+            $"/api/movie-studio/shots/{shot.Id}/production/execute", payload, idempotencyKey);
+        var replayedCandidate = Assert.Single(replay.Candidates);
+        Assert.Equal(originalCandidate.TakeId, replayedCandidate.TakeId);
+        Assert.Equal(originalCandidate.ClipId, replayedCandidate.ClipId);
+        Assert.Equal(originalCandidate.GenerationJobId, replayedCandidate.GenerationJobId);
+
+        using (var changedIntent = await SendWithCsrf(client, HttpMethod.Post,
+                   $"/api/movie-studio/shots/{shot.Id}/production/execute", new
+                   {
+                       keyframeVersionId = keyframe.Id,
+                       sourceResolution = "1080p",
+                       masterResolution = "1080p",
+                       processingPath = "native",
+                       takeCount = 1,
+                       label = "Different",
+                   }, idempotencyKey))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, changedIntent.StatusCode);
+            using var body = JsonDocument.Parse(await changedIntent.Content.ReadAsStringAsync());
+            Assert.Equal("SHOT_EXECUTION_IDEMPOTENCY_REUSED", body.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
+
+        using var verification = testFactory.Services.CreateScope();
+        var verifyDb = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(1, await verifyDb.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(1, await verifyDb.MovieClips.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(1, await verifyDb.GenerationJobs.CountAsync(item => item.IdempotencyKey == $"{idempotencyKey}:1"));
+        Assert.Equal(1, await verifyDb.UsageTransactions.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
+        Assert.Equal(0, testFactory.Calls.Calls(FakeProviderKind.Movie));
     }
 
     [Fact]
