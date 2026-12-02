@@ -63,13 +63,18 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
     {
         var pairs = new List<KeyValuePair<string, string?>>
         {
-            new("search", query.SearchTerm),
             new("per-page", Math.Min(perPage, remaining).ToString()),
             new("page", page.ToString()),
             new("select", SelectFields),
-            new("sort", "relevance_score:desc"),
         };
         var filters = new List<string>();
+        if (query.Scope == AcademicCatalogSearchScope.ExactDoi)
+            filters.Add("doi:https://doi.org/" + query.SearchTerm);
+        else
+        {
+            pairs.Add(new("search", query.SearchTerm));
+            pairs.Add(new("sort", "relevance_score:desc"));
+        }
         if (query.Scope == AcademicCatalogSearchScope.OpenAlexBooks) filters.Add("type:book");
         if (query.Scope == AcademicCatalogSearchScope.OpenAlexBookChapters) filters.Add("type:book-chapter");
         if (query.YearFrom is { } from) filters.Add($"from_publication_date:{from}-01-01");
@@ -80,6 +85,10 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         if (IsContactAddress(options.ContactMailto)) pairs.Add(new("mailto", options.ContactMailto!.Trim()));
         return pairs;
     }
+
+    private static bool IsReadableName(string? value) =>
+        value is { Length: > 0 and <= 600 } && value.Any(char.IsLetter) && !value.Any(char.IsControl) &&
+        !value.Contains("://", StringComparison.Ordinal) && !value.Contains('<') && !value.Contains('>');
 
     internal AcademicSourceRecord? MapWork(JsonElement work)
     {
@@ -94,9 +103,11 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
         {
             foreach (var authorship in authorships.EnumerateArray())
             {
-                if (authors.Count >= 50) break;
-                if (authorship.TryGetProperty("author", out var author) && ReadString(author, "display_name") is { } name && !string.IsNullOrWhiteSpace(name))
-                    authors.Add(name.Trim());
+                if (authorship.ValueKind != JsonValueKind.Object) continue;
+                // A profile name may differ from the byline printed on this particular work.
+                var raw = ReadString(authorship, "raw_author_name");
+                var name = IsReadableName(raw) ? raw : ReadNested(authorship, ["author", "display_name"]);
+                if (IsReadableName(name)) authors.Add(name!);
             }
         }
 
@@ -114,8 +125,8 @@ public sealed class OpenAlexWorksAdapter(HttpClient httpClient, IOptions<Academi
             issue = ReadNumberish(biblio, "issue");
             var first = ReadNumberish(biblio, "first_page");
             var last = ReadNumberish(biblio, "last_page");
-            if (first is not null && last is not null) pageRange = $"{first}-{last}";
-            else if (first is not null) pageRange = first;
+            if (first is not null)
+                pageRange = first == last || last is null ? first : $"{first}-{last}";
         }
 
         var access = pdfUrl is not null && AcademicSourceUrlGuard.IsProviderIssuedUrlSafe(pdfUrl)

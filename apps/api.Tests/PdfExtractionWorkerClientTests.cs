@@ -34,6 +34,7 @@ public sealed class PdfExtractionWorkerClientTests
 
         Assert.Equal(FileExtractionStatus.Ready, result.Status);
         Assert.Equal("Worker extracted text.", result.ExtractedText);
+        Assert.False(result.TrustedPdfPageLabels);
         Assert.Equal(result.ExtractedText!.Length, result.ExtractedTextLength);
         Assert.Equal("{\"kind\":\"pdf\",\"bounded\":false }", result.MetadataJson);
         Assert.Equal(1, handler.RequestCount);
@@ -48,6 +49,25 @@ public sealed class PdfExtractionWorkerClientTests
         Assert.DoesNotContain("X-User-Id", handler.RequestHeaderNames);
         Assert.DoesNotContain("X-Workspace-Id", handler.RequestHeaderNames);
         Assert.DoesNotContain("X-Presigned-Url", handler.RequestHeaderNames);
+    }
+
+    [Theory]
+    [InlineData("escaped-v1", true)]
+    [InlineData("old", false)]
+    public async Task Page_evidence_requires_explicit_worker_format(string format, bool trusted)
+    {
+        var handler = new RecordingWorkerHandler((_, _) =>
+        {
+            var response = WorkerResponse("[Page 1]\nResearch methods.");
+            response.Headers.Add("X-Taslim-Pdf-Page-Format", format);
+            return Task.FromResult(response);
+        });
+        using var services = CreateServices(enabled: true, handler);
+        var extractor = services.GetRequiredService<IFileContentExtractor>();
+        await using var source = new MemoryStream(CreateSyntheticPdf(4096), writable: false);
+        var result = await extractor.ExtractAsync(".pdf", source);
+        Assert.Equal(FileExtractionStatus.Ready, result.Status);
+        Assert.Equal(trusted, result.TrustedPdfPageLabels);
     }
 
     [Fact]

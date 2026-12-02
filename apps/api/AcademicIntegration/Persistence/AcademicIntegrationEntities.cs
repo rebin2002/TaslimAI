@@ -15,6 +15,9 @@ namespace Taslim.Api.AcademicIntegration.Persistence;
 /// </summary>
 public sealed class AcademicWorkflowProjectEntity
 {
+    // A retired intake key has no workflow snapshot and cannot accept another checkpoint.
+    internal const string DeletedState = "Deleted";
+
     public Guid ProjectId { get; set; }
     public Guid WorkspaceId { get; set; }
     public string RequestKey { get; set; } = string.Empty;
