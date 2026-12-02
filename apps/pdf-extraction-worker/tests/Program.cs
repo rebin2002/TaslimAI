@@ -26,6 +26,8 @@ internal static class Program
             await RunAsync("cgroup limit parser distinguishes finite from unlimited", TestCgroupLimitParsingAsync);
             await RunAsync("valid 1.33 MiB PDF extracts through a fresh parser process", () => TestValidPdfAsync(fixtureRoot, 1_394_606));
             await RunAsync("valid PDF near 25 MiB remains supported", () => TestValidPdfAsync(fixtureRoot, PdfWorkerOptions.ExistingUploadLimitBytes - 1_024));
+            await RunAsync("positioned PDF glyphs preserve readable word boundaries on the physical page", () => TestPositionedWordsAsync(fixtureRoot));
+            await RunAsync("source text resembling a page heading stays within its own page", () => TestPrintedPageLabelAsync(fixtureRoot));
             await RunAsync("long PDF text preserves its normalized prefix at the output limit", () => TestBoundedPdfAsync(fixtureRoot));
             await RunAsync("benign malformed synthetic PDF maps to generic extraction failure", () => TestMalformedPdfAsync(fixtureRoot));
             await RunAsync("slow staging times out and releases capacity", () => TestStagingTimeoutAsync(fixtureRoot));
@@ -73,6 +75,9 @@ internal static class Program
             request.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
             using var response = await client.PostAsync("/v1/extract", request);
             response.EnsureSuccessStatusCode();
+            Assert(response.Headers.TryGetValues("X-Taslim-Pdf-Page-Format", out var formats)
+                && formats.SequenceEqual(["escaped-v1"], StringComparer.Ordinal),
+                "The worker did not identify its page format.");
             using var result = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
             Assert(result.RootElement.GetProperty("status").GetString() == "Ready" &&
                 result.RootElement.GetProperty("extractedText").GetString()?.Contains($"{Marker} {length}", StringComparison.Ordinal) == true,
@@ -107,6 +112,30 @@ internal static class Program
         Assert(result.ExtractedTextLength == result.ExtractedText?.Length, "reported extracted-text length did not match output");
         Assert(result.MetadataJson?.Contains("\"kind\":\"pdf\"", StringComparison.Ordinal) == true, "PDF metadata kind was not preserved");
         Assert(supervisor.ActiveWorkers == 0, "capacity remained held after successful extraction");
+    }
+
+    private static async Task TestPrintedPageLabelAsync(string fixtureRoot)
+    {
+        var path = Path.Combine(fixtureRoot, "printed-page-label.pdf");
+        await SyntheticPdf.WriteAsync(path, 2_048, "[Page 2]");
+        var options = new PdfWorkerOptions { RequireFiniteContainerMemoryLimit = false, TimeoutMilliseconds = 30_000, MaxConcurrency = 1 };
+        await using var supervisor = new PdfExtractionSupervisor(options);
+        await using var input = new ForwardOnlyFileStream(path);
+        var result = await supervisor.ExtractAsync(input);
+        Assert(result.Status == PdfExtractionStatus.Ready && result.ExtractedText?.TrimEnd() == "[Page 1]\n [Page 2]",
+            "The printed page label failed to retain the physical PDF page boundary.");
+    }
+
+    private static async Task TestPositionedWordsAsync(string fixtureRoot)
+    {
+        var path = Path.Combine(fixtureRoot, "positioned-words.pdf");
+        // TJ offsets advance the cursor between words without encoding space characters.
+        var content = "BT /F1 12 Tf 20 250 Td [(Early) -300 (consultation) -300 (informed) -300 (planning.)] TJ ET\n";
+        await SyntheticPdf.WriteContentAsync(path, 2_048, content);
+        var result = PdfParser.ExtractFile(path, 1_000);
+        Assert(result.Status == PdfExtractionStatus.Ready &&
+            result.ExtractedText?.TrimEnd() == "[Page 1]\nEarly consultation informed planning.",
+            "Word offsets must yield a readable, contiguous passage within its physical page.");
     }
 
     private static async Task TestBoundedPdfAsync(string fixtureRoot)
@@ -341,9 +370,11 @@ internal static class Program
 
     private static class SyntheticPdf
     {
-        public static async Task WriteAsync(string path, long targetSizeBytes, string marker)
+        public static Task WriteAsync(string path, long targetSizeBytes, string marker) =>
+            WriteContentAsync(path, targetSizeBytes, $"BT /F1 12 Tf 20 250 Td ({marker}) Tj ET\n");
+
+        public static async Task WriteContentAsync(string path, long targetSizeBytes, string content)
         {
-            var content = $"BT /F1 12 Tf 20 250 Td ({marker}) Tj ET\n";
             var contentLength = Encoding.ASCII.GetByteCount(content);
             var objects = new[]
             {
@@ -421,8 +452,23 @@ internal static class PdfWorkerTestChild
         var leafMarker = markerPath + ".leaf";
         var leafStartInfo = CreateSelfStartInfo("--test-block-leaf", leafMarker);
         using var leaf = Process.Start(leafStartInfo) ?? throw new InvalidOperationException("Test leaf process did not start.");
-        await WaitForFileAsync(leafMarker, TimeSpan.FromSeconds(10));
-        await File.WriteAllTextAsync(markerPath, $"{Environment.ProcessId}\n{leaf.Id}");
+        try
+        {
+            await WaitForFileAsync(leafMarker, TimeSpan.FromSeconds(10));
+            // Publish both process IDs together before the waiting harness reads the marker.
+            var pendingMarkerPath = markerPath + ".pending";
+            await File.WriteAllTextAsync(pendingMarkerPath, $"{Environment.ProcessId}\n{leaf.Id}");
+            File.Move(pendingMarkerPath, markerPath);
+        }
+        catch
+        {
+            // A failed marker prevents the harness from finding this blocked leaf.
+            try { leaf.Kill(); }
+            catch (InvalidOperationException) when (leaf.HasExited) { }
+            using var reapTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await leaf.WaitForExitAsync(reapTimeout.Token);
+            throw;
+        }
         await Task.Delay(Timeout.InfiniteTimeSpan);
         return 0;
     }

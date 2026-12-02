@@ -34,8 +34,8 @@ public sealed class ResearchGenerationController(
     {
         try
         {
-            if (!options.Value.Enabled)
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "RESEARCH_STUDIO_UNAVAILABLE", "Research Studio is not available right now.");
+            if (GenerationStudioAvailability.ForResearch(options.Value) is { } unavailable)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = ResearchGenerationContractMapper.ToInput(request);
             ResearchGenerationRequestValidator.Validate(input, options.Value);
             // Fail closed at admission: the zero identifier is not a source

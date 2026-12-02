@@ -21,12 +21,15 @@ set -Eeuo pipefail
 readonly repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly gate="$repo_root/scripts/deploy-readiness-gate.sh"
 readonly temp_dir="$(mktemp -d)"
-trap 'rm -rf "$temp_dir"; stop_servers' EXIT
+trap 'stop_servers; rm -rf "$temp_dir"' EXIT
 
 pids=()
 stop_servers() {
     for pid in "${pids[@]:-}"; do
         kill "$pid" 2>/dev/null || true
+    done
+    for pid in "${pids[@]:-}"; do
+        wait "$pid" 2>/dev/null || true
     done
     pids=()
 }
@@ -35,10 +38,12 @@ free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0)
 
 # scenario server: serves a fixed response for a path
 start_server() {
-    local port="$1" scenario="$2"
-    python3 - "$port" "$scenario" > "$temp_dir/server.$port.log" 2>&1 <<'PY' &
+    local variable="$1" scenario="$2" bound_port pid
+    local port_file="$temp_dir/$1.port" log_file="$temp_dir/$1.log"
+    : > "$port_file"
+    python3 - "$scenario" > "$port_file" 2>"$log_file" <<'PY' &
 import http.server, json, sys
-port, scenario = int(sys.argv[1]), sys.argv[2]
+scenario = sys.argv[1]
 request_count = 0
 
 READY = {"status": "ready", "service": "Taslim API", "requestId": "r1",
@@ -103,8 +108,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         global request_count
-        if self.path == "/__wait__":
-            return self._send(204, "")
+        print(self.path, file=sys.stderr, flush=True)
         if scenario.startswith("slow-ready-"):
             import time
             time.sleep(float(scenario.rsplit("-", 1)[1]))
@@ -178,15 +182,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    print(server.server_port, flush=True)
+    server.serve_forever()
 PY
-    pids+=("$!")
-    for _ in $(seq 1 50); do
-        curl -s -o /dev/null --connect-timeout 1 "http://127.0.0.1:${port}/__wait__" && return 0
-        sleep 0.1
+    pid=$!
+    pids+=("$pid")
+    for _ in $(seq 1 100); do
+        if read -r bound_port < "$port_file" && [[ "$bound_port" =~ ^[1-9][0-9]*$ ]]; then
+            printf -v "$variable" '%s' "$bound_port"
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
     done
-    echo "scenario server on ${port} failed to start" >&2
-    cat "$temp_dir/server.$port.log" >&2 || true
+    echo "fixture $scenario failed to bind its own port" >&2
+    cat "$log_file" >&2 || true
     return 1
 }
 
@@ -230,9 +241,8 @@ CASE_ARGS=(); CASE_ENV=""
 api_case() { # scenario [extra_env...]
     stop_servers
     local api web scenario="$1"; shift
-    api="$(free_port)"; web="$(free_port)"
-    start_server "$api" "$scenario"
-    start_server "$web" html
+    start_server api "$scenario"
+    start_server web html
     CASE_ENV="$*"
     CASE_ARGS=("http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5)
 }
@@ -240,8 +250,7 @@ api_case() { # scenario [extra_env...]
 api_only_case() { # scenario [extra_env...]
     stop_servers
     local api scenario="$1"; shift
-    api="$(free_port)"
-    start_server "$api" "$scenario"
+    start_server api "$scenario"
     CASE_ENV="GATE_SKIP_WEB=1 $*"
     CASE_ARGS=("http://127.0.0.1:${api}" "" 5)
 }
@@ -255,6 +264,8 @@ CASE_ENV=""
 expect "missing API url is a usage error" 2 "" "" 5
 expect_out "usage guard" "API base URL is required"
 CASE_ENV="GATE_SKIP_WEB=1"
+expect "zero budget is rejected before probing" 2 "http://127.0.0.1" "" 0
+expect_out "zero budget" "positive whole number of seconds"
 expect "credential-bearing API URL is rejected" 2 "https://operator:secret-sentinel@example.test" "" 5
 expect_out "credential-bearing API URL" "credential-free"
 expect_absent "credential-bearing API URL" "secret-sentinel"
@@ -264,24 +275,21 @@ expect_absent "path and query API URL" "secret-sentinel"
 CASE_ENV=""
 
 echo "--- both services healthy"
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" ready
-start_server "$web" html
+start_server api ready
+start_server web html
 expect "green path promotes" 0 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 10
 expect_out "green path" "PASS"
 
 echo "--- advisory check must not block promotion (issue #1028 contract)"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" advisory-degraded
-start_server "$web" html
+start_server api advisory-degraded
+start_server web html
 expect "degraded advisory stays green" 0 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 10
 
 echo "--- required check red must block promotion"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" required-red
-start_server "$web" html
+start_server api required-red
+start_server web html
 expect "required check red blocks" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5
 # A self-declared "ready" that carries a red required check must still block:
 # the gate reads the checks, not only the status word.
@@ -289,9 +297,8 @@ expect_out "required check red" "required dependency"
 
 echo "--- gateway 502/504 never become dependency verdicts"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" gateway-502
-start_server "$web" html
+start_server api gateway-502
+start_server web html
 expect "gateway 502 blocks promotion" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5
 expect_out "gateway 502" "502/504 or a 503 without a valid, matching not_ready document and a red required check"
 expect_absent "gateway 502" "investigate database/storage"
@@ -306,9 +313,8 @@ expect_absent "504 app-shaped body" "investigate database/storage"
 
 echo "--- application 503 is a dependency verdict"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" app-503
-start_server "$web" html
+start_server api app-503
+start_server web html
 expect "app 503 blocks promotion" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5
 expect_out "app 503" "required dependency"
 api_case app-503-malformed
@@ -318,23 +324,21 @@ expect_absent "malformed 503" "investigate database/storage"
 
 echo "--- rate limiter verdict"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" throttled
-start_server "$web" html
+start_server api throttled
+start_server web html
 expect "429 blocks promotion" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5
 expect_out "429" "rate limiter"
 
 echo "--- web failure blocks on its own even when the API is green"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" ready
-start_server "$web" dead-web
+start_server api ready
+start_server web dead-web
 expect "web 500 blocks promotion" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5
 
 echo "--- closed port is no-upstream, not a bad-body error"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$web" html
+start_server web html
+api="$(free_port)"
 expect "closed API port blocks" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5
 expect_out "closed port" "never bound"
 
@@ -349,22 +353,24 @@ stop_servers
 
 echo "--- GATE_SKIP_WEB honours an API-only check"
 stop_servers
-api="$(free_port)"
-start_server "$api" ready
+start_server api ready
 CASE_ENV="GATE_SKIP_WEB=1"
 expect "API-only gate" 0 "http://127.0.0.1:${api}" "" 10
 expect_out "API-only gate" "PASS"
 CASE_ENV=""
 
+monotonic_ms() {
+    python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+}
+
 echo "--- API and Web share one absolute end-to-end budget"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" slow-ready-1.2
-start_server "$web" slow-html-1.2
+start_server api slow-ready-1.2
+start_server web slow-html-1.2
 CASE_ENV="GATE_REQUEST_TIMEOUT_SECONDS=5"
-budget_started_ms="$(date +%s%3N)"
+budget_started_ms="$(monotonic_ms)"
 expect "API/Web cannot each consume a fresh full budget" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 2
-budget_elapsed_ms=$(( $(date +%s%3N) - budget_started_ms ))
+budget_elapsed_ms=$(( $(monotonic_ms) - budget_started_ms ))
 expect_out "shared budget keeps the first service result" "api GREEN"
 expect_out "shared budget expires during the second service" "shared API/Web end-to-end budget expired"
 if (( budget_elapsed_ms <= 2800 )); then
@@ -373,15 +379,47 @@ else
     printf 'FAIL two-service end-to-end budget took %dms (limit 2800ms)\n' "$budget_elapsed_ms"; fail=$((fail+1))
 fi
 
+# Step only the civil clock back during the first slow response. Measuring the
+# two-service deadline against that clock would allow both 1.2s probes to pass.
+mkdir "$temp_dir/clock-step"
+cat > "$temp_dir/clock-step/date" <<'SH'
+#!/usr/bin/env bash
+now="$("$REAL_DATE" "$@")" || exit 1
+if [[ "$1" == '+%s%3N' ]]; then
+    if [[ -s "$FIRST_WALL_TIME" ]]; then
+        read -r first < "$FIRST_WALL_TIME"
+        if (( now - first >= 650 )); then now=$((now - 1200)); fi
+    else
+        printf '%s\n' "$now" > "$FIRST_WALL_TIME"
+    fi
+fi
+printf '%s\n' "$now"
+SH
+chmod +x "$temp_dir/clock-step/date"
+CASE_ENV="GATE_REQUEST_TIMEOUT_SECONDS=5 REAL_DATE=$(command -v date) FIRST_WALL_TIME=$temp_dir/wall-start PATH=$temp_dir/clock-step:$PATH"
+expect "backward wall-clock step cannot extend the shared deadline" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 2
+expect_out "clock-step control exhausts the shared deadline" "shared API/Web end-to-end budget expired"
+
+echo "--- a spent API budget cannot start a Web request"
+stop_servers
+start_server api slow-ready-3
+start_server web html
+CASE_ENV="GATE_REQUEST_TIMEOUT_SECONDS=5"
+expect "slow API consumes the whole shared deadline" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 1
+if [[ ! -s "$temp_dir/web.log" ]]; then
+    echo "ok   no Web request after the API exhausted the deadline"; pass=$((pass+1))
+else
+    echo "FAIL Web request arrived after the API exhausted the deadline"; fail=$((fail+1))
+fi
+
 echo "--- in-flight requests are capped at the remaining shared budget"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" ready
-start_server "$web" slow-html-5
+start_server api ready
+start_server web slow-html-5
 CASE_ENV="GATE_REQUEST_TIMEOUT_SECONDS=5"
-budget_started_ms="$(date +%s%3N)"
+budget_started_ms="$(monotonic_ms)"
 expect "slow Web request is interrupted at the shared deadline" 1 "http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 2
-budget_elapsed_ms=$(( $(date +%s%3N) - budget_started_ms ))
+budget_elapsed_ms=$(( $(monotonic_ms) - budget_started_ms ))
 expect_out "bounded in-flight request reports deadline expiry" "shared API/Web end-to-end budget expired"
 if (( budget_elapsed_ms <= 3500 )); then
     printf 'ok   in-flight request respected the 2s deadline (%dms)\n' "$budget_elapsed_ms"; pass=$((pass+1))
@@ -398,8 +436,8 @@ stop_servers
 # still prints the banner before it goes red.
 echo "--- default probe interval is 5s, not the 2s that shipped at c0156e2e"
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$web" html
+start_server web html
+api="$(free_port)"
 CASE_ENV="GATE_SKIP_WEB=1"
 # Invoked directly rather than through expect(), because that helper overrides
 # GATE_RETRY_SECONDS to run the suite fast; this assertion is about the default.
@@ -513,9 +551,8 @@ expect_out "revision header identity" "revision identity verified"
 # token, API in its readiness header and Web in its response header. This is a
 # loopback fixture, not evidence of a Railway staging deployment.
 stop_servers
-api="$(free_port)"; web="$(free_port)"
-start_server "$api" revision-header
-start_server "$web" revision-html
+start_server api revision-header
+start_server web revision-html
 CASE_ARGS=("http://127.0.0.1:${api}" "http://127.0.0.1:${web}" 5)
 CASE_ENV="GATE_EXPECT_REVISION=cafe1234cafe1234cafe1234cafe1234cafe1234"
 expect "isolated candidate identity is proven for both services" 0 "${CASE_ARGS[@]}"
