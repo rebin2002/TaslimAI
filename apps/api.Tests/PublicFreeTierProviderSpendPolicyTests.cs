@@ -865,6 +865,49 @@ public sealed class PublicFreeTierProviderSpendPolicyTests
         Assert.Equal(0.001m, ledger.GlobalExposureUsd);
     }
 
+    [Fact]
+    public async Task Dispatch_gate_does_not_trust_a_reported_actual_without_a_matching_final_receipt()
+    {
+        var ledger = new AtomicTestLedger(EnabledOptions(), NowUtc);
+        var gate = new PublicFreeTierProviderDispatchGate(ledger);
+        var request = ValidRequest(idempotencyKey: "known-cost-without-receipt");
+        var providerCalls = 0;
+
+        var result = await gate.ExecuteWithDispatchContextAsync(
+            request,
+            "receipt-required-dispatch",
+            "receipt-required-completion",
+            (_, _) =>
+            {
+                providerCalls++;
+                return Task.FromResult(new PublicFreeTierProviderCallResult<string>(
+                    "synthetic-result",
+                    PublicFreeTierProviderOutcome.Succeeded,
+                    ActualCostKnown: true,
+                    ActualProviderCostUsd: 0.0005m));
+            });
+
+        var replay = await gate.ExecuteAsync(
+            request,
+            "receipt-required-replay",
+            "receipt-required-replay-completion",
+            _ =>
+            {
+                providerCalls++;
+                return Task.FromResult(new PublicFreeTierProviderCallResult<string>("unexpected", PublicFreeTierProviderOutcome.Succeeded, true, 0m));
+            });
+
+        Assert.True(result.ProviderInvoked);
+        Assert.True(result.OutcomeRecorded);
+        Assert.True(result.ReconciliationRequired);
+        Assert.Equal("PUBLIC_FREE_TIER_RECONCILIATION_REQUIRED", result.Code);
+        Assert.False(replay.ProviderInvoked);
+        Assert.Equal("PUBLIC_FREE_TIER_RECONCILIATION_REQUIRED", replay.Code);
+        Assert.Equal(1, providerCalls);
+        Assert.Equal(1, ledger.UnknownExposureCount);
+        Assert.Equal(0.001m, ledger.GlobalExposureUsd);
+    }
+
     private static PublicFreeTierPolicyOptions EnabledOptions() => new() { Enabled = true };
 
     private static PublicFreeTierAdmissionDecision Evaluate(
@@ -1212,9 +1255,10 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
         Assert.Equal("PUBLIC_FREE_TIER_USER_DAILY_SPEND_LIMIT", policyControls.UserCapCode);
         Assert.Equal("PUBLIC_FREE_TIER_GLOBAL_DAILY_SPEND_LIMIT", policyControls.GlobalCapCode);
 
-        using var factory = new NegativeRuntimeApiFactory(root);
+        using var factory = new NegativeRuntimeApiFactory(root, publicFreeEnabled: true);
         using var startupScope = factory.Services.CreateScope();
         await startupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+        Assert.True(factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<PublicFreeTierPolicyOptions>>().Value.Enabled);
         var activeGuard = factory.Services.GetRequiredService<IProviderCostGuard>().GetType().Name;
 
         // Route-auth negative control: one fresh test host per module avoids interpreting an
@@ -1277,6 +1321,178 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
         Assert.True(userBudgetFailures.Length == 0 && globalConcurrentFailures.Length == 0 && anonymousFailures.Length == 0
             && unconfirmedRegistrationFailures.Length == 0,
             "NEGATIVE ACCEPTANCE RED: real module dispatch did not fail closed. Full report: " + Path.Combine(root, "negative-acceptance-report.json") + " Details=" + failureSummary);
+    }
+
+    [Fact]
+    public async Task Legacy_free_credits_are_preserved_and_public_free_without_receipts_is_blocked()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"taslim-free-tier-disabled-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+
+        using var factory = new NegativeRuntimeApiFactory(root);
+        using var startupScope = factory.Services.CreateScope();
+        await startupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+        Assert.False(factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<PublicFreeTierPolicyOptions>>().Value.Enabled);
+
+        var observations = new List<DispatchObservation>();
+        observations.AddRange(await RunChatAsync(factory));
+        observations.AddRange(await RunImageAsync(factory));
+        observations.AddRange(await RunDocumentAsync(factory));
+        observations.AddRange(await RunPresentationAsync(factory));
+        observations.AddRange(await RunMovieAsync(factory));
+
+        Assert.Equal(10, observations.Count);
+        Assert.All(observations, item =>
+        {
+            Assert.True(item.IsActiveFreePlan);
+            Assert.True(item.EmailConfirmed);
+            Assert.NotEmpty(item.StatusCodes);
+            Assert.All(item.StatusCodes, status => Assert.True(
+                status is >= 200 and <= 299
+                || item.Module == "Chat" && item.Scenario == "global_daily_cap_exhausted_concurrent_retry" && status == 409,
+                $"Unexpected legacy response status {status} for {item.Module}/{item.Scenario}: {string.Join(",", item.ErrorCodes)}"));
+            if (item.Module == "Chat" && item.Scenario == "global_daily_cap_exhausted_concurrent_retry" && item.StatusCodes.Contains(409))
+                Assert.Contains("MESSAGE_IN_PROGRESS", item.ErrorCodes);
+            Assert.True(item.ProviderCallDelta > 0, $"{item.Module} did not preserve the established Free route: {string.Join(",", item.ErrorCodes)}");
+            Assert.Equal(0, item.LedgerReserveDelta);
+            Assert.Equal(0, item.DispatchAuthorizationDelta);
+            Assert.Equal(0, item.CreditLedgerEntryDelta);
+            Assert.Equal(0m, item.ChargedAmountUsd);
+        });
+        Assert.Equal(0m, await SumCustomerChargesAsync(factory, null));
+        Assert.Empty(factory.EgressAttempts);
+
+        var publicRoot = Path.Combine(Path.GetTempPath(), $"taslim-public-free-receipts-pending-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(publicRoot);
+        using var publicFactory = new NegativeRuntimeApiFactory(publicRoot, publicFreeEnabled: true);
+        using var publicStartupScope = publicFactory.Services.CreateScope();
+        await publicStartupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+        Assert.True(publicFactory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<PublicFreeTierPolicyOptions>>().Value.Enabled);
+        publicFactory.Ledger.AllowReservationWithoutReceipt();
+
+        var pendingReceiptObservations = new List<DispatchObservation>();
+        pendingReceiptObservations.AddRange(await RunChatAsync(publicFactory));
+        pendingReceiptObservations.AddRange(await RunImageAsync(publicFactory));
+        pendingReceiptObservations.AddRange(await RunDocumentAsync(publicFactory));
+        pendingReceiptObservations.AddRange(await RunPresentationAsync(publicFactory));
+        pendingReceiptObservations.AddRange(await RunMovieAsync(publicFactory));
+
+        Assert.Equal(10, pendingReceiptObservations.Count);
+        Assert.All(pendingReceiptObservations, item =>
+        {
+            Assert.True(item.IsActiveFreePlan);
+            Assert.True(item.EmailConfirmed);
+            Assert.NotEmpty(item.StatusCodes);
+            Assert.All(item.StatusCodes, status => Assert.Equal(503, status));
+            Assert.NotEmpty(item.ErrorCodes);
+            Assert.All(item.ErrorCodes, code => Assert.Equal("PUBLIC_FREE_TIER_FINAL_RECEIPT_SOURCE_UNAVAILABLE", code));
+            Assert.Equal(0, item.ProviderCallDelta);
+            Assert.True(item.LedgerReserveDelta > 0);
+            Assert.Equal(0, item.DispatchAuthorizationDelta);
+            Assert.Equal(0, item.CreditLedgerEntryDelta);
+            Assert.Equal(0m, item.ChargedAmountUsd);
+        });
+        Assert.True(publicFactory.Ledger.UndispatchedReleaseCalls > 0);
+        Assert.Equal(0m, await SumCustomerChargesAsync(publicFactory, null));
+        Assert.Empty(publicFactory.EgressAttempts);
+    }
+
+    [Fact]
+    public async Task Active_paid_plan_keeps_fake_provider_access_across_all_real_entrypoints()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"taslim-paid-provider-access-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+
+        using var factory = new NegativeRuntimeApiFactory(root);
+        using var startupScope = factory.Services.CreateScope();
+        await startupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+        Assert.False(factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<PublicFreeTierPolicyOptions>>().Value.Enabled);
+
+        using var client = factory.CreateClient();
+        var movieFixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Paid route smoke");
+        var workspaceId = movieFixture.Owner.PersonalWorkspace.Id;
+        await SetActivePaidPlanAsync(factory, movieFixture.Owner);
+
+        var conversation = await CreateConversationAsync(client, workspaceId);
+        var observations = new List<DispatchObservation>
+        {
+            await ObserveAsync(factory, client, "Chat", "active_paid_plan", workspaceId,
+                () => SendOneAsync(client, HttpMethod.Post, $"/api/conversations/{conversation.Id}/messages", new
+                {
+                    content = "Synthetic active paid Chat route probe.", requestId = "paid-chat-entrypoint-01",
+                }), () => factory.Calls.Get("Chat")),
+        };
+
+        object imagePayload = new
+        {
+            workspaceId,
+            title = "Paid synthetic image",
+            description = "A small deterministic test image on a pale blue background.",
+            style = "product",
+            aspectRatio = "square",
+            quality = "standard",
+            mood = "calm",
+            background = "plain",
+        };
+        observations.Add(await ObserveAsync(factory, client, "Image", "active_paid_plan", workspaceId,
+            () => SendOneAsync(client, HttpMethod.Post, "/api/image-generation/jobs", imagePayload, "paid-image-entrypoint-01"),
+            () => factory.Calls.Get("Image")));
+
+        object documentPayload = new
+        {
+            workspaceId,
+            title = "Paid synthetic brief",
+            prompt = "Create a concise launch brief for a local provider-free safety test.",
+            description = "A bounded synthetic document request.",
+            documentType = "report",
+            length = "short",
+            audience = "test reviewers",
+            additionalInstructions = "Use concise, safe language.",
+            attachmentIds = Array.Empty<Guid>(),
+            language = "en",
+            outputFormat = "both",
+            tone = "professional",
+            includeTableOfContents = false,
+        };
+        observations.Add(await ObserveAsync(factory, client, "Document", "active_paid_plan", workspaceId,
+            () => SendOneAsync(client, HttpMethod.Post, "/api/document-generation/jobs", documentPayload, "paid-document-entrypoint-01"),
+            () => factory.Calls.Get("Document")));
+
+        object presentationPayload = new
+        {
+            workspaceId,
+            title = "Paid synthetic safety briefing",
+            description = "A provider-free synthetic acceptance request.",
+            presentationType = "business",
+            length = "standard",
+            tone = "professional",
+            language = "ku",
+            includeAgenda = true,
+            includeClosingNextSteps = true,
+            attachmentIds = Array.Empty<Guid>(),
+        };
+        observations.Add(await ObserveAsync(factory, client, "Presentation", "active_paid_plan", workspaceId,
+            () => SendOneAsync(client, HttpMethod.Post, "/api/presentation-generation/jobs", presentationPayload, "paid-presentation-entrypoint-01"),
+            () => factory.Calls.Get("Presentation")));
+
+        observations.Add(await ObserveAsync(factory, client, "Movie", "active_paid_plan", workspaceId,
+            () => SendOneAsync(client, HttpMethod.Post, $"/api/movie-studio/shots/{movieFixture.Shot.Id}/generate", new { title = "Synthetic paid Movie provider call" }, "paid-movie-entrypoint-01"),
+            () => factory.Calls.Get("Movie")));
+
+        Assert.Equal(5, observations.Count);
+        Assert.All(observations, item =>
+        {
+            Assert.False(item.IsActiveFreePlan);
+            Assert.True(item.EmailConfirmed);
+            Assert.NotEmpty(item.StatusCodes);
+            Assert.All(item.StatusCodes, status => Assert.InRange(status, 200, 299));
+            Assert.True(item.ProviderCallDelta > 0, $"{item.Module} did not reach its fake provider: {string.Join(",", item.ErrorCodes)}");
+            Assert.Equal(0, item.LedgerReserveDelta);
+            Assert.Equal(0, item.DispatchAuthorizationDelta);
+            Assert.Equal(0, item.CreditLedgerEntryDelta);
+            Assert.Equal(0m, item.ChargedAmountUsd);
+        });
+        Assert.Empty(factory.EgressAttempts);
     }
 
     private static string[] Modules => ["Chat", "Image", "Document", "Presentation", "Movie"];
@@ -1571,6 +1787,36 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
         var subscription = await db.Subscriptions.Include(item => item.Plan).SingleAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
         Assert.Equal("free", subscription.Plan.Code);
         Assert.Equal(SubscriptionStatus.Active, subscription.Status);
+        var now = DateTime.UtcNow;
+        var includedEntitlementIds = await db.CreditEntitlements.AsNoTracking()
+            .Where(item => item.WorkspaceId == auth.PersonalWorkspace.Id
+                && item.Type == CreditEntitlementType.IncludedMonthly
+                && (!item.ExpiresAt.HasValue || item.ExpiresAt > now))
+            .Select(item => item.Id)
+            .ToArrayAsync();
+        Assert.NotEmpty(includedEntitlementIds);
+        var includedBalance = await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.WorkspaceId == auth.PersonalWorkspace.Id
+                && item.CreditEntitlementId.HasValue
+                && includedEntitlementIds.Contains(item.CreditEntitlementId.Value))
+            .SumAsync(item => item.Amount);
+        Assert.Equal(subscription.Plan.MonthlyCreditAllowance, includedBalance);
+    }
+
+    private static async Task SetActivePaidPlanAsync(NegativeRuntimeApiFactory factory, AuthResponse auth)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var user = await db.Users.SingleAsync(item => item.Id == auth.User.Id);
+        user.EmailConfirmed = true;
+        var subscription = await db.Subscriptions.Include(item => item.Plan).SingleAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id);
+        Assert.Equal("free", subscription.Plan.Code);
+        Assert.Equal(SubscriptionStatus.Active, subscription.Status);
+        var paidPlan = await db.Plans.SingleAsync(item => item.Code == "pro" && item.IsActive);
+        subscription.Plan = paidPlan;
+        subscription.PlanId = paidPlan.Id;
+        subscription.UpdatedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
     }
 
     private static async Task<bool> IsActiveFreeSubscriptionAsync(NegativeRuntimeApiFactory factory, Guid workspaceId)
@@ -1698,12 +1944,17 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
 internal sealed class NegativeRuntimeApiFactory : GenerationJobsApiFactory
 {
     private readonly string root;
+    private readonly bool publicFreeEnabled;
     public ProviderDispatchCounters Calls { get; } = new();
     public ExhaustedLedgerProbe Ledger { get; } = new();
     public ConcurrentBag<string> EgressAttempts { get; } = new();
     public string DatabasePath => databasePath;
 
-    public NegativeRuntimeApiFactory(string root) => this.root = Path.GetFullPath(root);
+    public NegativeRuntimeApiFactory(string root, bool publicFreeEnabled = false)
+    {
+        this.root = Path.GetFullPath(root);
+        this.publicFreeEnabled = publicFreeEnabled;
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -1713,10 +1964,12 @@ internal sealed class NegativeRuntimeApiFactory : GenerationJobsApiFactory
         builder.UseSetting("Logging:LogLevel:Default", "Warning");
         builder.UseSetting("Logging:LogLevel:Microsoft", "Warning");
         builder.UseSetting("Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command", "Warning");
+        builder.UseSetting("PublicFreeTier:Enabled", publicFreeEnabled.ToString());
         builder.UseSetting("UsageControls:GuardrailsEnabled", "false");
         builder.UseSetting("GenerationBudget:Enabled", "false");
         builder.UseSetting("Billing:CustomerChargingEnabled", "false");
-        builder.UseSetting("Ai:OpenAI:Enabled", "false");
+        builder.UseSetting("Ai:OpenAI:Enabled", "true");
+        builder.UseSetting("Ai:OpenAI:ApiKey", "synthetic-test-key-not-a-credential");
         builder.UseSetting("Ai:AllowMockProvider", "false");
         builder.UseSetting("ImageGeneration:Enabled", "true");
         builder.UseSetting("ImageGeneration:ProviderKey", "synthetic-image");
@@ -1773,17 +2026,31 @@ internal sealed class ExhaustedLedgerProbe : IPublicFreeTierSpendLedger
 {
     private int reserveCalls;
     private int dispatchAuthorizationCalls;
+    private int reservationAvailableWithoutReceipt;
+    private int undispatchedReleaseCalls;
+    private int denialStatus = 429;
     private string denialCode = "PUBLIC_FREE_TIER_USER_DAILY_SPEND_LIMIT";
     public int ReserveCalls => Volatile.Read(ref reserveCalls);
     public int DispatchAuthorizationCalls => Volatile.Read(ref dispatchAuthorizationCalls);
+    public int UndispatchedReleaseCalls => Volatile.Read(ref undispatchedReleaseCalls);
     public void SetDenialCode(string code) => Volatile.Write(ref denialCode, code);
+    public void AllowReservationWithoutReceipt() => Volatile.Write(ref reservationAvailableWithoutReceipt, 1);
 
     public Task<PublicFreeTierReservationResult> TryReserveBeforeProviderCallAsync(PublicFreeTierAdmissionRequest request, CancellationToken cancellationToken = default)
     {
         Interlocked.Increment(ref reserveCalls);
+        if (Volatile.Read(ref reservationAvailableWithoutReceipt) != 0)
+        {
+            return Task.FromResult(new PublicFreeTierReservationResult(
+                true,
+                Guid.NewGuid(),
+                false,
+                PublicFreeTierAdmissionDecision.Allow(),
+                PublicFreeTierReservationState.Reserved));
+        }
         var code = Volatile.Read(ref denialCode);
         var decision = request.EmailIsConfirmed
-            ? PublicFreeTierAdmissionDecision.Deny(429, code, "Synthetic exhausted-budget sentinel: deny before provider I/O.")
+            ? PublicFreeTierAdmissionDecision.Deny(Volatile.Read(ref denialStatus), code, "Synthetic fail-closed Free-tier sentinel: deny before provider I/O.")
             : PublicFreeTierAdmissionDecision.Deny(403, "PUBLIC_FREE_TIER_EMAIL_CONFIRMATION_REQUIRED", "Confirm your email before using free AI.");
         return Task.FromResult(new PublicFreeTierReservationResult(false, null, false, decision, PublicFreeTierReservationState.None));
     }
@@ -1797,8 +2064,11 @@ internal sealed class ExhaustedLedgerProbe : IPublicFreeTierSpendLedger
     public Task<PublicFreeTierSettlementResult> RecordProviderOutcomeAsync(Guid reservationId, string completionIdempotencyKey, PublicFreeTierProviderOutcome outcome, bool actualCostKnown, decimal? actualProviderCostUsd, CancellationToken cancellationToken = default) =>
         Task.FromResult(new PublicFreeTierSettlementResult(false, false, true, "SYNTHETIC_DENY"));
 
-    public Task<PublicFreeTierSettlementResult> ReleaseUndispatchedAsync(Guid reservationId, string completionIdempotencyKey, CancellationToken cancellationToken = default) =>
-        Task.FromResult(new PublicFreeTierSettlementResult(false, false, true, "SYNTHETIC_DENY"));
+    public Task<PublicFreeTierSettlementResult> ReleaseUndispatchedAsync(Guid reservationId, string completionIdempotencyKey, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref undispatchedReleaseCalls);
+        return Task.FromResult(new PublicFreeTierSettlementResult(true, false, false, "RELEASED"));
+    }
 }
 
 internal sealed class NoEgressHttpClientFactory(ConcurrentBag<string> attempts) : IHttpClientFactory
