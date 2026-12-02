@@ -6,10 +6,12 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Npgsql;
+using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
 using Taslim.Api.Notifications;
+using Taslim.Api.Operations;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Xunit;
@@ -227,6 +229,303 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             drop.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
             await drop.ExecuteNonQueryAsync();
         }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Admin_requeue_and_attempt_start_interleave_safely_in_both_orderings()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"admin_attempt_start_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(connectionString);
+        await admin.OpenAsync();
+        await using (var create = admin.CreateCommand())
+        {
+            create.CommandText = $"CREATE SCHEMA \"{schema}\"";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var setupOptions = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(scopedConnection)
+                .Options;
+            var now = DateTime.UtcNow;
+            var workspaceId = Guid.NewGuid();
+            var userId = Guid.NewGuid();
+            var startWinsJobId = Guid.NewGuid();
+            var recoveryWinsJobId = Guid.NewGuid();
+            var startWinsToken = Guid.NewGuid();
+            var recoveryWinsToken = Guid.NewGuid();
+
+            await using (var setup = new TaslimDbContext(setupOptions))
+            {
+                await setup.Database.EnsureCreatedAsync();
+                setup.AddRange(
+                    new Workspace
+                    {
+                        Id = workspaceId,
+                        Name = "Synthetic admin attempt race",
+                        Slug = $"admin-attempt-race-{workspaceId:N}",
+                        Type = WorkspaceType.Personal,
+                        CreatedAt = now,
+                        UpdatedAt = now,
+                    },
+                    new ApplicationUser
+                    {
+                        Id = userId,
+                        UserName = $"admin-attempt-race-{userId:N}@example.test",
+                        NormalizedUserName = $"ADMIN-ATTEMPT-RACE-{userId:N}@EXAMPLE.TEST",
+                        Email = $"admin-attempt-race-{userId:N}@example.test",
+                        NormalizedEmail = $"ADMIN-ATTEMPT-RACE-{userId:N}@EXAMPLE.TEST",
+                        SecurityStamp = Guid.NewGuid().ToString("N"),
+                        ConcurrencyStamp = Guid.NewGuid().ToString("N"),
+                        DisplayName = "Synthetic race actor",
+                    },
+                    CreateExpiredMovieJob(startWinsJobId, workspaceId, userId, startWinsToken, now),
+                    CreateExpiredMovieJob(recoveryWinsJobId, workspaceId, userId, recoveryWinsToken, now));
+                await setup.SaveChangesAsync();
+            }
+
+            async Task<GenerationJob> ReadClaimAsync(DbContextOptions<TaslimDbContext> options, Guid jobId)
+            {
+                await using var db = new TaslimDbContext(options);
+                return await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+            }
+
+            async Task<GenerationProviderAttempt> BeginSyntheticAttemptAsync(DbContextOptions<TaslimDbContext> options, GenerationJob staleClaim)
+            {
+                await using var db = new TaslimDbContext(options);
+                var budget = new GenerationBudgetService(
+                    db,
+                    Options.Create(new GenerationBudgetOptions()),
+                    NullLogger<GenerationBudgetService>.Instance);
+                var estimate = new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "synthetic-race", now, "synthetic", []);
+                return await budget.BeginAttemptAsync(
+                    staleClaim,
+                    "synthetic-provider-no-dispatch",
+                    "synthetic-model",
+                    estimate,
+                    CancellationToken.None);
+            }
+
+            async Task<AdminJobRecoveryResult?> RecoverAsync(DbContextOptions<TaslimDbContext> options, Guid jobId)
+            {
+                await using var db = new TaslimDbContext(options);
+                var service = new AdminOperationsService(
+                    db,
+                    Options.Create(new BillingOptions()),
+                    Options.Create(new Taslim.Api.Files.FileOptions()),
+                    Options.Create(new GenerationJobOptions()),
+                    providerHealth: null!);
+                return await service.RecoverExpiredJobAsync(
+                    userId,
+                    jobId,
+                    "Synthetic PostgreSQL admin/start interleaving regression.",
+                    idempotencyKey: null,
+                    cancellationToken: CancellationToken.None);
+            }
+
+            // Attempt-start owns the claim-row fence first. Admin recovery is started
+            // while that transaction is held and must wait; after the Started receipt
+            // commits, the admin decision must observe it and keep the job held.
+            var startWinsProbe = new AdminAttemptStartInterleavingProbe(pauseAttemptStart: true);
+            var startWinsOptions = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(scopedConnection)
+                .AddInterceptors(startWinsProbe)
+                .Options;
+            var startWinsSnapshot = await ReadClaimAsync(startWinsOptions, startWinsJobId);
+            Task<GenerationProviderAttempt>? startWinsBeginTask = null;
+            Task<AdminJobRecoveryResult?>? startWinsRecoveryTask = null;
+            try
+            {
+                startWinsBeginTask = Task.Run(() => BeginSyntheticAttemptAsync(startWinsOptions, startWinsSnapshot));
+                await startWinsProbe.AttemptStartFenceHeld.WaitAsync(TimeSpan.FromSeconds(30));
+                startWinsRecoveryTask = Task.Run(() => RecoverAsync(startWinsOptions, startWinsJobId));
+                await startWinsProbe.AdminRecoveryFenceAttempted.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(startWinsRecoveryTask!.IsCompleted);
+
+                startWinsProbe.ReleaseAttemptStartFence();
+                var startedAttempt = await startWinsBeginTask!.WaitAsync(TimeSpan.FromSeconds(30));
+                var startWinsConflict = await Assert.ThrowsAsync<AdminOperationConflictException>(
+                    async () => await startWinsRecoveryTask!.WaitAsync(TimeSpan.FromSeconds(30)));
+                Assert.Equal("RECOVERY_PROVIDER_ATTEMPT_UNRESOLVED", startWinsConflict.Code);
+                Assert.Equal(GenerationProviderAttemptStatus.Started, startedAttempt.Status);
+                Assert.Equal(startWinsToken, startedAttempt.JobConcurrencyToken);
+                Assert.False(startedAttempt.ActualProviderCostKnown);
+                Assert.Null(startedAttempt.ActualProviderCostUsd);
+            }
+            finally
+            {
+                startWinsProbe.ReleaseAttemptStartFence();
+                startWinsProbe.ReleaseAdminRecoveryFence();
+                if (startWinsBeginTask is not null)
+                {
+                    try { await startWinsBeginTask.WaitAsync(TimeSpan.FromSeconds(30)); }
+                    catch { /* Preserve the original assertion or database failure. */ }
+                }
+                if (startWinsRecoveryTask is not null)
+                {
+                    try { await startWinsRecoveryTask.WaitAsync(TimeSpan.FromSeconds(30)); }
+                    catch { /* Preserve the original assertion or database failure. */ }
+                }
+            }
+
+            await using (var verification = new TaslimDbContext(setupOptions))
+            {
+                var heldJob = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == startWinsJobId);
+                Assert.Equal(GenerationJobStatus.Running, heldJob.Status);
+                Assert.Equal(2, heldJob.RetryCount);
+                Assert.Equal(startWinsToken, heldJob.ConcurrencyToken);
+                Assert.NotNull(heldJob.ClaimExpiresAt);
+                var heldAttempt = await verification.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == startWinsJobId);
+                Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+                Assert.False(heldAttempt.ActualProviderCostKnown);
+                Assert.Null(heldAttempt.ActualProviderCostUsd);
+                Assert.Null(heldAttempt.ProviderExecutionId);
+                Assert.Empty(await verification.AdminOperationAuditEvents.Where(item => item.TargetId == startWinsJobId).ToListAsync());
+            }
+
+            // Admin recovery owns the same row fence first. The stale worker's
+            // attempt-start statement must wait until the admin commits its requeue
+            // and token rotation, then fail before inserting any attempt receipt.
+            var recoveryWinsProbe = new AdminAttemptStartInterleavingProbe(pauseAttemptStart: false);
+            var recoveryWinsOptions = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseNpgsql(scopedConnection)
+                .AddInterceptors(recoveryWinsProbe)
+                .Options;
+            var recoveryWinsSnapshot = await ReadClaimAsync(recoveryWinsOptions, recoveryWinsJobId);
+            Task<AdminJobRecoveryResult?>? recoveryWinsTask = null;
+            Task<GenerationProviderAttempt>? recoveryWinsBeginTask = null;
+            try
+            {
+                recoveryWinsTask = Task.Run(() => RecoverAsync(recoveryWinsOptions, recoveryWinsJobId));
+                await recoveryWinsProbe.AdminRecoveryFenceHeld.WaitAsync(TimeSpan.FromSeconds(30));
+                recoveryWinsBeginTask = Task.Run(() => BeginSyntheticAttemptAsync(recoveryWinsOptions, recoveryWinsSnapshot));
+                await recoveryWinsProbe.AttemptStartFenceAttempted.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(recoveryWinsBeginTask!.IsCompleted);
+
+                recoveryWinsProbe.ReleaseAdminRecoveryFence();
+                var requeued = await recoveryWinsTask!.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.NotNull(requeued);
+                Assert.Equal(GenerationJobStatus.Queued, requeued!.Status);
+                Assert.Equal(3, requeued.RetryCount);
+                await Assert.ThrowsAsync<GenerationAttemptStartRejectedException>(
+                    async () => await recoveryWinsBeginTask!.WaitAsync(TimeSpan.FromSeconds(30)));
+            }
+            finally
+            {
+                recoveryWinsProbe.ReleaseAttemptStartFence();
+                recoveryWinsProbe.ReleaseAdminRecoveryFence();
+                if (recoveryWinsTask is not null)
+                {
+                    try { await recoveryWinsTask.WaitAsync(TimeSpan.FromSeconds(30)); }
+                    catch { /* Preserve the original assertion or database failure. */ }
+                }
+                if (recoveryWinsBeginTask is not null)
+                {
+                    try { await recoveryWinsBeginTask.WaitAsync(TimeSpan.FromSeconds(30)); }
+                    catch { /* Preserve the original assertion or database failure. */ }
+                }
+            }
+
+            await using (var verification = new TaslimDbContext(setupOptions))
+            {
+                var requeuedJob = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == recoveryWinsJobId);
+                Assert.Equal(GenerationJobStatus.Queued, requeuedJob.Status);
+                Assert.Equal(3, requeuedJob.RetryCount);
+                Assert.NotEqual(recoveryWinsToken, requeuedJob.ConcurrencyToken);
+                Assert.Null(requeuedJob.ClaimExpiresAt);
+                Assert.Empty(await verification.GenerationProviderAttempts.Where(item => item.GenerationJobId == recoveryWinsJobId).ToListAsync());
+                var audit = await verification.AdminOperationAuditEvents.SingleAsync(item => item.TargetId == recoveryWinsJobId);
+                Assert.Equal(AdminOperationOutcomes.Succeeded, audit.Outcome);
+            }
+        }
+        finally
+        {
+            await using var drop = admin.CreateCommand();
+            drop.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static GenerationJob CreateExpiredMovieJob(Guid jobId, Guid workspaceId, Guid userId, Guid claimToken, DateTime now) => new()
+    {
+        Id = jobId,
+        WorkspaceId = workspaceId,
+        CreatedByUserId = userId,
+        JobType = GenerationJobTypes.MovieClipGenerate,
+        Status = GenerationJobStatus.Running,
+        InputJson = "{}",
+        CreatedAt = now.AddMinutes(-30),
+        QueuedAt = now.AddMinutes(-25),
+        StartedAt = now.AddMinutes(-20),
+        ClaimExpiresAt = now.AddMinutes(-5),
+        RetryCount = 2,
+        ConcurrencyToken = claimToken,
+    };
+
+    private sealed class AdminAttemptStartInterleavingProbe(bool pauseAttemptStart) : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource attemptStartFenceAttempted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource attemptStartFenceHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource releaseAttemptStartFence = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource adminRecoveryFenceAttempted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource adminRecoveryFenceHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource releaseAdminRecoveryFence = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int attemptStartFenceClaimed;
+        private int adminRecoveryFenceClaimed;
+
+        public Task AttemptStartFenceAttempted => attemptStartFenceAttempted.Task;
+        public Task AttemptStartFenceHeld => attemptStartFenceHeld.Task;
+        public Task AdminRecoveryFenceAttempted => adminRecoveryFenceAttempted.Task;
+        public Task AdminRecoveryFenceHeld => adminRecoveryFenceHeld.Task;
+        public void ReleaseAttemptStartFence() => releaseAttemptStartFence.TrySetResult();
+        public void ReleaseAdminRecoveryFence() => releaseAdminRecoveryFence.TrySetResult();
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsAttemptStartFence(command)) attemptStartFenceAttempted.TrySetResult();
+            if (IsAdminRecoveryFence(command)) adminRecoveryFenceAttempted.TrySetResult();
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override async ValueTask<int> NonQueryExecutedAsync(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            int result,
+            CancellationToken cancellationToken = default)
+        {
+            var completed = await base.NonQueryExecutedAsync(command, eventData, result, cancellationToken);
+            if (IsAttemptStartFence(command) && pauseAttemptStart
+                && Interlocked.CompareExchange(ref attemptStartFenceClaimed, 1, 0) == 0)
+            {
+                attemptStartFenceHeld.TrySetResult();
+                await releaseAttemptStartFence.Task.WaitAsync(cancellationToken);
+            }
+            if (IsAdminRecoveryFence(command) && !pauseAttemptStart
+                && Interlocked.CompareExchange(ref adminRecoveryFenceClaimed, 1, 0) == 0)
+            {
+                adminRecoveryFenceHeld.TrySetResult();
+                await releaseAdminRecoveryFence.Task.WaitAsync(cancellationToken);
+            }
+            return completed;
+        }
+
+        private static bool IsAttemptStartFence(DbCommand command) =>
+            command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+            && command.CommandText.Contains("GenerationJobs", StringComparison.OrdinalIgnoreCase)
+            && command.CommandText.Contains("ConcurrencyToken", StringComparison.OrdinalIgnoreCase)
+            && !command.CommandText.Contains("ClaimExpiresAt", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsAdminRecoveryFence(DbCommand command) =>
+            command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+            && command.CommandText.Contains("GenerationJobs", StringComparison.OrdinalIgnoreCase)
+            && command.CommandText.Contains("ClaimExpiresAt", StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class AttemptRecoveryRaceProbe : DbCommandInterceptor
