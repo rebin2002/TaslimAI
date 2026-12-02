@@ -349,7 +349,7 @@ public sealed class OpenAiResearchSearchProvider(
         var usage = root.TryGetProperty("usage", out var usageElement) ? usageElement : default;
         var inputTokens = ReadInt(usage, "input_tokens");
         var outputTokens = ReadInt(usage, "output_tokens");
-        var metadata = JsonSerializer.Serialize(new { researchStage = "search", searchSourceCount = sourceByUrl.Count, providerCost = "not_returned_by_search_tool" });
+        var metadata = JsonSerializer.Serialize(new { researchStage = "search", providerCostScope = "stage", searchSourceCount = sourceByUrl.Count, providerCost = "not_returned_by_search_tool" });
         return new ResearchSearchResult(sourceByUrl.Values.ToArray(), evidence, new AiUsageMetadata("openai", model, inputTokens, null, outputTokens, null, null, (int)Math.Min(int.MaxValue, latencyMs), "completed", false, PricingVersion: options.PricingVersion, Currency: "USD", CostBasis: UsageCostBasis.Estimated, SafeMetadataJson: metadata));
     }
 
@@ -384,7 +384,7 @@ public sealed class AiResearchReportProvider(IChatCompletionService completion, 
         ResearchDraft draft;
         try { draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new ResearchOutputValidationException(); }
         catch (JsonException exception) { throw new ResearchOutputInvalidException(exception); }
-        return new ResearchReportProviderResult(draft, result.Usage with { SafeMetadataJson = JsonSerializer.Serialize(new { researchStage = "report" }) });
+        return new ResearchReportProviderResult(draft, result.Usage with { SafeMetadataJson = JsonSerializer.Serialize(new { researchStage = "report", providerCostScope = "stage" }) });
     }
 }
 
