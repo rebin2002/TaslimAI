@@ -35,6 +35,7 @@ public static class RateLimiting
         // global limiter adds a no-queue concurrency bound to the same
         // provider-neutral user/IP partitions, so slow database, storage, or
         // provider work cannot accumulate behind an otherwise valid rate.
+        // Registration uses a peer-only key in both layers so signup cannot re-key it.
         options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
         {
             var policyName = httpContext.GetEndpoint()?.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName;
@@ -55,7 +56,9 @@ public static class RateLimiting
 
             return permitLimit > 0
                 ? RateLimitPartition.GetConcurrencyLimiter(
-                    Partition($"concurrency:{policyName}", httpContext),
+                    policyName == Registration
+                        ? $"concurrency:{RegistrationPartition(httpContext)}"
+                        : Partition($"concurrency:{policyName}", httpContext),
                     _ => new ConcurrencyLimiterOptions
                     {
                         PermitLimit = permitLimit,
@@ -85,12 +88,9 @@ public static class RateLimiting
             // verified independently of local tests.
             var peerAddress = httpContext.Connection.RemoteIpAddress;
             var sameHost = peerAddress is not null && IPAddress.IsLoopback(peerAddress);
-            var partitionKey = peerAddress is null
-                ? "registration:unknown-client"
-                : Partition("registration", httpContext);
 
             return RateLimitPartition.GetFixedWindowLimiter(
-                partitionKey,
+                RegistrationPartition(httpContext),
                 _ => new FixedWindowRateLimiterOptions
                 {
                     // A missing transport peer must never receive the loopback
@@ -199,4 +199,10 @@ public static class RateLimiting
             : $"user:{userId}";
         return includePath ? $"{prefix}:{identity}:{context.Request.Path}" : $"{prefix}:{identity}";
     }
+
+    // Registration abuse accounting must stay stable across successful signup,
+    // which authenticates the response client. Only the immediate transport peer
+    // is used; forwarded client-IP headers are intentionally not consulted.
+    private static string RegistrationPartition(HttpContext context) =>
+        $"registration:{context.Connection.RemoteIpAddress?.ToString() ?? "unknown-client"}";
 }

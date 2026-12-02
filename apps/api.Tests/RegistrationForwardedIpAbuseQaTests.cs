@@ -7,9 +7,12 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Hosting;
 using Taslim.Api.Persistence;
@@ -379,5 +382,124 @@ public sealed class RegistrationForwardedIpAbuseQaTests
 
         request.Headers.Add("X-CSRF-TOKEN", token!);
         request.Headers.Add("Cookie", cookie);
+    }
+}
+
+/// <summary>
+/// Regression for the authenticated-after-signup identity re-key: repeat real successful
+/// registrations through one HTTPS client, retaining its auth cookie and transport peer.
+/// </summary>
+public sealed class RegistrationCookieRetainingPeerTests
+{
+    private const int RemotePermitLimit = 10;
+
+    [Fact]
+    public async Task Repeated_successful_registrations_keep_same_peer_budget_after_auth_cookie_is_retained()
+    {
+        using var factory = new CookieRetainingRegistrationApiFactory();
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost"),
+            HandleCookies = true,
+        });
+
+        for (var attempt = 1; attempt <= RemotePermitLimit + 1; attempt++)
+        {
+            using var csrfResponse = await client.GetAsync("/api/auth/csrf");
+            csrfResponse.EnsureSuccessStatusCode();
+            var csrfBody = await csrfResponse.Content.ReadFromJsonAsync<JsonElement>();
+            var token = csrfBody.GetProperty("token").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(token));
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/register")
+            {
+                Content = JsonContent.Create(new
+                {
+                    displayName = $"Cookie QA {attempt}",
+                    email = $"qa-cookie-{attempt}-{Guid.NewGuid():N}@example.com",
+                    password = "StrongPassword!123",
+                    preferredLanguage = "en",
+                }),
+            };
+            request.Headers.Add("X-CSRF-TOKEN", token!);
+            // Even a changing, untrusted claim must not replace the fixed socket peer.
+            request.Headers.Add("X-Forwarded-For", $"198.51.100.{attempt}");
+
+            using var response = await client.SendAsync(request);
+            if (attempt <= RemotePermitLimit)
+            {
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                if (attempt == 1)
+                {
+                    Assert.Contains(response.Headers.GetValues("Set-Cookie"), value =>
+                        value.StartsWith("taslim.auth=", StringComparison.OrdinalIgnoreCase));
+                    // Prove the client retained and replays the successful signup cookie;
+                    // the next anonymous registration request remains authenticated.
+                    using var me = await client.GetAsync("/api/auth/me");
+                    Assert.Equal(HttpStatusCode.OK, me.StatusCode);
+                }
+            }
+            else
+            {
+                Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+                Assert.Contains("RATE_LIMITED", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            }
+        }
+    }
+
+    private sealed class CookieRetainingRegistrationApiFactory : WebApplicationFactory<Program>
+    {
+        private readonly SqliteConnection connection = new("DataSource=:memory:");
+
+        public CookieRetainingRegistrationApiFactory() => connection.Open();
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment("Production");
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Database:ApplyMigrations"] = "false",
+                    ["ConnectionStrings:Postgres"] = "Host=test;Port=5432;Database=test;Username=test;Password=test",
+                    ["AllowedOrigins:0"] = "https://web.example.test",
+                    ["Files:S3Endpoint"] = "https://storage.example.test",
+                    ["Files:S3Region"] = "auto",
+                    ["Files:S3Bucket"] = "test-bucket",
+                    ["Files:S3AccessKey"] = "test-access-key",
+                    ["Files:S3SecretKey"] = "test-secret-key",
+                }));
+            builder.ConfigureServices(services =>
+            {
+                TestHostServiceOverrides.RemoveDatabaseStartupService(services);
+                services.RemoveAll<DbContextOptions<TaslimDbContext>>();
+                services.AddSingleton(connection);
+                services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection));
+                services.AddSingleton<IStartupFilter>(new RegistrationPeerStartupFilter());
+            });
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing) connection.Dispose();
+        }
+    }
+
+    private sealed class RegistrationPeerStartupFilter : IStartupFilter
+    {
+        private static readonly IPAddress Peer = IPAddress.Parse("203.0.113.90");
+
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(nextMiddleware => context =>
+            {
+                context.Connection.RemoteIpAddress = Peer;
+                return nextMiddleware(context);
+            });
+            next(app);
+        };
     }
 }

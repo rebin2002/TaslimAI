@@ -192,14 +192,22 @@ public sealed class RegistrationAbuseRateLimitTests
         var options = new RateLimiterOptions();
         RateLimiting.Configure(options);
         var limiter = options.GlobalLimiter!;
-        var context = CreateRemoteContext(RegistrationPolicy, IPAddress.Parse("203.0.113.20"));
+        var peer = IPAddress.Parse("203.0.113.20");
+        var firstContext = CreateRemoteContext(RegistrationPolicy, peer);
+        var secondContext = CreateRemoteContext(RegistrationPolicy, peer);
+        secondContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            new[] { new Claim(ClaimTypes.NameIdentifier, "newly-registered-user-1") }, "test"));
+        var thirdContext = CreateRemoteContext(RegistrationPolicy, peer);
+        thirdContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            new[] { new Claim(ClaimTypes.NameIdentifier, "newly-registered-user-2") }, "test"));
 
-        using var first = await limiter.AcquireAsync(context);
-        using var second = await limiter.AcquireAsync(context);
-        using var rejected = await limiter.AcquireAsync(context);
+        using var first = await limiter.AcquireAsync(firstContext);
+        using var second = await limiter.AcquireAsync(secondContext);
+        using var rejected = await limiter.AcquireAsync(thirdContext);
 
         // Registration provisions a workspace and billing ledger; slow downstream
-        // work must not accumulate behind an otherwise valid rate.
+        // work must not accumulate behind an otherwise valid rate. Changing from
+        // anonymous to a newly authenticated identity must not mint another peer budget.
         Assert.True(first.IsAcquired);
         Assert.True(second.IsAcquired);
         Assert.False(rejected.IsAcquired);
