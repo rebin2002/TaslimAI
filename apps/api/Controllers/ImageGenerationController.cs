@@ -68,6 +68,10 @@ public sealed class ImageGenerationController(
         {
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
         }
+        catch (UsageGuardrailRejectedException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
+        }
         catch (GenerationJobForbiddenException)
         {
             return Forbid();

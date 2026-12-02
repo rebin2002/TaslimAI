@@ -105,6 +105,10 @@ public sealed class GenerationJobsController(
             var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
             return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
         }
+        catch (UsageGuardrailRejectedException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
+        }
     }
 
     [HttpGet("api/generation/jobs/{id:guid}")]
@@ -184,6 +188,10 @@ public sealed class GenerationJobsController(
         {
             var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
             return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
+        catch (UsageGuardrailRejectedException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
         }
         catch (MovieProductionValidationException exception)
         {
