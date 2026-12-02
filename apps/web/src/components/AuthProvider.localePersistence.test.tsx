@@ -35,6 +35,7 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  usePathname: () => "/test",
 }));
 
 import { AuthProvider } from "./AuthProvider";
