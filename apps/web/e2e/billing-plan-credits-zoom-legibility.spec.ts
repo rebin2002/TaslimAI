@@ -7,9 +7,10 @@
 // billing-plan-change-disabled-actions.spec.ts) nor the 125%-zoom LTR containment
 // case (owned by issue-700-onboarding-billing-layout.spec.ts), and it never edits
 // or re-derives billing calculations: prices, allowances and balances are synthetic
-// constants checked only as literal round-trips. No real API is contacted — every
-// /api/ request is fulfilled locally, so no charging endpoint is reachable.
-import { test, expect, type Locator, type Page } from "@playwright/test";
+// constants checked only as literal round-trips. A disposable E2E session passes
+// the server gate; billing API calls are stubbed locally, with no production charge.
+import { type Locator, type Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 const zoomFactor = 2;
 // A 1280 × 900 desktop at 200% zoom has a 640 × 450 CSS viewport.
@@ -161,7 +162,7 @@ test.describe("Billing plan & credits legibility at 200% zoom in Arabic/Sorani R
     { locale: "ku", lang: "ckb", currentBadge: "ئێستا" },
   ] as const;
   for (const { locale, lang, currentBadge } of cases) {
-    test(`${lang} current-plan and credit-amount labels remain separated, visible and unclipped at 200% zoom`, async ({ page }) => {
+    test(`${lang} current-plan and credit-amount labels remain separated, visible and unclipped at 200% zoom`, async ({ authenticatedPage: page }) => {
       test.setTimeout(90_000);
       const apiCalls = await openBillingAt200Zoom(page, locale);
       await expect(page.locator("html"), `${locale}: document must render RTL`).toHaveAttribute("dir", "rtl");
