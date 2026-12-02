@@ -1840,9 +1840,14 @@ public sealed class GenerationJobWorker(
         var monitor = MonitorCancellationAndLeaseAsync(claimedJob.Id, claimedJob.ConcurrencyToken, workerId, workerIndex, cancellation, stoppingToken);
         var publications = new List<PreparedGenerationOutput>();
         var publicationCommitted = false;
+        var publicationOutcomeUnknown = false;
+        string? expectedPublicationResultJson = null;
         AiUsageMetadata? providerUsage = null;
         GenerationProviderAttempt? providerAttempt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
+        var reconcileDocumentResearchPublication =
+            string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(claimedJob.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase);
         async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
             if (providerAttempt is null) return;
@@ -1880,6 +1885,157 @@ public sealed class GenerationJobWorker(
                 ? (error as PresentationCancellationException)?.ReportedCostUsd ?? PresentationCancellationException.ReportedUsd(providerUsage)
                 : null;
             await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken, presentation ? CancellationToken.None : token, budget, attempt, reportedUsd);
+        }
+        async Task<bool?> ReadCommittedPublicationOutcomeAsync()
+        {
+            if (expectedPublicationResultJson is null || publications.Count == 0)
+                return false;
+
+            try
+            {
+                using var verificationScope = scope.ServiceProvider.GetRequiredService<IServiceScopeFactory>().CreateScope();
+                var verificationDb = verificationScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var durableJob = await verificationDb.GenerationJobs.AsNoTracking()
+                    .Where(item => item.Id == claimedJob.Id)
+                    .Select(item => new { item.Status, item.ConcurrencyToken, item.CancellationRequested, item.ResultJson })
+                    .SingleOrDefaultAsync(CancellationToken.None);
+                if (durableJob is null)
+                    return null;
+
+                var expectedOutputIds = publications.Select(item => item.Output.Id).ToHashSet();
+                var persistedOutputIds = await verificationDb.GenerationJobOutputs.AsNoTracking()
+                    .Where(item => item.GenerationJobId == claimedJob.Id)
+                    .Select(item => item.Id)
+                    .ToListAsync(CancellationToken.None);
+                var expectedAssetIds = publications.Where(item => item.Asset is not null).Select(item => item.Asset!.Id).ToHashSet();
+                var persistedAssetIds = await verificationDb.Assets.AsNoTracking()
+                    .Where(item => item.SourceGenerationJobId == claimedJob.Id)
+                    .Select(item => item.Id)
+                    .ToListAsync(CancellationToken.None);
+                var expectedProvenanceIds = publications.Where(item => item.Provenance is not null).Select(item => item.Provenance!.Id).ToHashSet();
+                var persistedProvenanceIds = await verificationDb.GeneratedMediaProvenance.AsNoTracking()
+                    .Where(item => item.GenerationJobId == claimedJob.Id)
+                    .Select(item => item.Id)
+                    .ToListAsync(CancellationToken.None);
+                var expectedFileIds = publications.Where(item => item.CreatedFile is not null).Select(item => item.CreatedFile!.Id).ToHashSet();
+                var persistedFiles = await verificationDb.StoredFiles.AsNoTracking()
+                    .Where(item => expectedFileIds.Contains(item.Id))
+                    .Select(item => new { item.Id, item.Status })
+                    .ToListAsync(CancellationToken.None);
+                var durableUsage = await verificationDb.UsageTransactions.AsNoTracking()
+                    .Where(item => item.RequestId == $"generation:{claimedJob.Id:N}")
+                    .Select(item => new { item.Status, item.ChargedAmount })
+                    .SingleOrDefaultAsync(CancellationToken.None);
+
+                var outputIdsMatch = expectedOutputIds.SetEquals(persistedOutputIds);
+                var assetIdsMatch = expectedAssetIds.SetEquals(persistedAssetIds);
+                var provenanceIdsMatch = expectedProvenanceIds.SetEquals(persistedProvenanceIds);
+                var filesRemainAvailable = expectedFileIds.SetEquals(persistedFiles.Select(item => item.Id))
+                    && persistedFiles.All(item => item.Status != StoredFileStatus.Deleted);
+                var durableSuccess = durableJob.Status == GenerationJobStatus.Succeeded
+                    && durableJob.ConcurrencyToken == claimedJob.ConcurrencyToken
+                    && string.Equals(durableJob.ResultJson, expectedPublicationResultJson, StringComparison.Ordinal)
+                    && outputIdsMatch
+                    && assetIdsMatch
+                    && provenanceIdsMatch
+                    && filesRemainAvailable
+                    && durableUsage?.Status == UsageTransactionStatus.Completed;
+                if (durableSuccess)
+                    return true;
+
+                var hasPublicationReference = string.Equals(durableJob.ResultJson, expectedPublicationResultJson, StringComparison.Ordinal)
+                    || persistedOutputIds.Any(expectedOutputIds.Contains)
+                    || persistedAssetIds.Any(expectedAssetIds.Contains)
+                    || persistedProvenanceIds.Any(expectedProvenanceIds.Contains)
+                    || durableUsage?.Status == UsageTransactionStatus.Completed;
+                if (!hasPublicationReference
+                    && durableJob.ConcurrencyToken == claimedJob.ConcurrencyToken
+                    && ((durableJob.Status == GenerationJobStatus.Running && durableUsage?.Status == UsageTransactionStatus.Pending)
+                        || (durableJob.Status == GenerationJobStatus.Cancelled
+                            && durableUsage?.Status == UsageTransactionStatus.Cancelled
+                            && durableUsage.ChargedAmount == 0m)
+                        || (durableJob.Status == GenerationJobStatus.Failed
+                            && durableUsage?.Status == UsageTransactionStatus.Failed
+                            && durableUsage.ChargedAmount == 0m)))
+                    return false;
+
+                return null;
+            }
+            catch (Exception readException)
+            {
+                logger.LogError(readException,
+                    "Generation publication outcome could not be reconciled after a commit acknowledgement error. JobId={JobId}; JobType={JobType}",
+                    claimedJob.Id, claimedJob.JobType);
+                return null;
+            }
+        }
+        async Task<bool> TryRecoverCommittedPublicationAsync(Exception exception)
+        {
+            if (!reconcileDocumentResearchPublication)
+                return false;
+
+            if (!publicationCommitted)
+            {
+                var outcome = await ReadCommittedPublicationOutcomeAsync();
+                if (outcome == false)
+                {
+                    try
+                    {
+                        var trackedUsage = db.UsageTransactions.Local.FirstOrDefault(item => item.RequestId == $"generation:{claimedJob.Id:N}");
+                        if (trackedUsage is not null)
+                            await db.Entry(trackedUsage).ReloadAsync(CancellationToken.None);
+                    }
+                    catch (Exception refreshException)
+                    {
+                        publicationOutcomeUnknown = true;
+                        logger.LogError(refreshException,
+                            "Usage state could not be refreshed after a verified publication rollback; generation finalization is deferred. JobId={JobId}",
+                            claimedJob.Id);
+                        return false;
+                    }
+                }
+                if (outcome != true)
+                {
+                    if (outcome is null)
+                    {
+                        publicationOutcomeUnknown = true;
+                        logger.LogError(exception,
+                            "Generation publication remains non-terminal because its durable outcome is unknown; prepared output is retained for recovery. JobId={JobId}; JobType={JobType}",
+                            claimedJob.Id, claimedJob.JobType);
+                    }
+                    return false;
+                }
+                publicationCommitted = true;
+            }
+
+            logger.LogWarning(exception,
+                "Recovered a committed generation publication after its commit acknowledgement was lost. JobId={JobId}; JobType={JobType}",
+                claimedJob.Id, claimedJob.JobType);
+            foreach (var publication in publications.Where(item => item.Provenance is not null))
+            {
+                try
+                {
+                    var provenance = publication.Provenance!;
+                    await retentionHook.OnStoredAsync(new GeneratedMediaRetentionContext(
+                        provenance.WorkspaceId,
+                        provenance.StoredFileId,
+                        provenance.GenerationJobId,
+                        provenance.AssetId,
+                        provenance.MovieTakeId,
+                        provenance.RetainUntil,
+                        "generation_succeeded"), CancellationToken.None);
+                }
+                catch (Exception retentionException)
+                {
+                    logger.LogWarning(retentionException,
+                        "Generated media retention registration was skipped safely after publication recovery. JobId={JobId}", claimedJob.Id);
+                }
+            }
+            if (providerAttempt is not null)
+                await CompletePublishedAttemptAsync(CancellationToken.None);
+            await TryNotifyAsync(() => notifications.CreateGenerationCompletedAsync(claimedJob.Id, CancellationToken.None),
+                claimedJob.Id, CancellationToken.None);
+            return true;
         }
 
         var executionStarted = Stopwatch.GetTimestamp();
@@ -1990,6 +2146,7 @@ public sealed class GenerationJobWorker(
             if (!publications.Any(item => item.Asset is not null))
                 throw new GenerationNoBillableAssetException(providerUsage);
             var resultJson = AddPublishedAssetReference(result.ResultJson, publications);
+            expectedPublicationResultJson = resultJson;
             if (result.Usage is not null)
             {
                 current.Provider = result.Usage.ProviderKey;
@@ -2141,6 +2298,10 @@ public sealed class GenerationJobWorker(
         }
         catch (OperationCanceledException exception) when (cancellation.IsCancellationRequested)
         {
+            if (await TryRecoverCommittedPublicationAsync(exception))
+                return;
+            if (publicationOutcomeUnknown)
+                return;
             if (!publicationCommitted)
                 foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
             if (GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType))
@@ -2162,6 +2323,10 @@ public sealed class GenerationJobWorker(
         }
         catch (Exception exception)
         {
+            if (await TryRecoverCommittedPublicationAsync(exception))
+                return;
+            if (publicationOutcomeUnknown)
+                return;
             if (!publicationCommitted)
                 foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
             var failureCode = MapFailureCode(exception, claimedJob.JobType);
