@@ -66,6 +66,7 @@ public sealed class PublicationCommitFaultProbe
         if (Volatile.Read(ref claimed) != 1
             || !command.CommandText.Contains("SELECT", StringComparison.OrdinalIgnoreCase)
             || !command.CommandText.Contains("GenerationJobs", StringComparison.OrdinalIgnoreCase)
+            || !command.CommandText.Contains("ResultJson", StringComparison.OrdinalIgnoreCase)
             || Interlocked.CompareExchange(ref failNextOutcomeRead, 0, 1) != 1)
             return false;
 
