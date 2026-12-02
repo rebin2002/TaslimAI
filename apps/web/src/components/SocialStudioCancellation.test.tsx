@@ -272,6 +272,45 @@ describe("Social Studio generation submissions", () => {
     expect(requests[2].key).not.toBe(requests[0].key);
   });
 
+  it("recovers two unresolved briefs independently after a remount and an acknowledgement", async () => {
+    const { api } = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+    harness.api.createSocialGenerationJob.mockImplementation(api.createSocialGenerationJob);
+    const requests: { prompt: string; key: string }[] = [];
+    const committed = new Map<string, GenerationJob>();
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/api/auth/csrf")) return Response.json({ token: "test-csrf" });
+      expect(url).toMatch(/\/api\/social-generation\/jobs$/);
+      const key = new Headers(init.headers).get("Idempotency-Key");
+      if (!key) throw new Error("Missing idempotency key");
+      requests.push({ prompt: JSON.parse(String(init.body)).prompt, key });
+      if (!committed.has(key)) committed.set(key, job({ id: `saved-job-${committed.size + 1}`, status: "Failed" }));
+      if (requests.length <= 2) throw new TypeError("Response lost after commit");
+      return Response.json({ job: committed.get(key) });
+    });
+
+    await mount();
+    await typePrompt("Campaign A"); await submitForm();
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await typePrompt("Campaign B"); await submitForm();
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0].key).not.toBe(requests[1].key);
+    await act(async () => { root.unmount(); });
+    const reloadedWindow = { ...window };
+    doc.defaultView = reloadedWindow;
+    vi.stubGlobal("window", reloadedWindow);
+    await mount();
+    await submitForm();
+    await vi.waitFor(() => expect(storage.get(pointerKey(wsA.id))).toBe("saved-job-2"));
+    expect(requests[2]).toEqual(requests[1]);
+    const another = findByTag(container, "BUTTON").find((button) => button.textContent?.includes("social.createAnother"));
+    await settle(() => { another!.dispatchEvent({ type: "click", bubbles: true }); });
+    await typePrompt("Campaign A"); await submitForm();
+    await vi.waitFor(() => expect(requests).toHaveLength(4));
+    expect(requests[3]).toEqual(requests[0]);
+    expect(committed.size).toBe(2);
+    expect(storage.get(pointerKey(wsA.id))).toBe("saved-job-1");
+  });
+
   it("uses a new key for an edited campaign or another account with the same workspace and brief", async () => {
     harness.api.createSocialGenerationJob.mockRejectedValue(new Error("Response lost"));
     await mount();
@@ -315,7 +354,7 @@ describe("Social Studio cancellation session semantics", () => {
     harness.api.createSocialGenerationJob.mockReturnValue(createPost.promise);
     await typePrompt("spring launch brief for the workspace pilot");
     await submitForm();
-    expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(1));
     expect(generateButtonLabel()).toContain("social.working");
 
     // The superseded cancellation settles. It must not be able to unlock the form the new session
@@ -379,7 +418,7 @@ describe("Social Studio cancellation session semantics", () => {
     harness.api.createSocialGenerationJob.mockReturnValue(newGeneration.promise);
     await typePrompt("shared team campaign created by the second account");
     await submitForm();
-    expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(1));
     expect(generateButtonLabel()).toContain("social.working");
 
     await settle(() => oldCancellation.resolve({ status: "Running" }));

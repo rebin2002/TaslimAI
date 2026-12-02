@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GenerationJob } from "./api";
-import { clearSocialActiveJobId, clearSocialDraft, displaySocialProgress, formatSocialPostForCopy, isSocialJobForWorkspace, isSocialSourceReady, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, readSocialActiveJobId, readSocialDraft, socialActiveJobStorageKey, socialDraftStorageKey, socialStudioState } from "./socialStudioState";
+import { clearSocialActiveJobId, clearSocialDraft, clearSocialSubmission, displaySocialProgress, formatSocialPostForCopy, isSocialJobForWorkspace, isSocialSourceReady, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, readSocialActiveJobId, readSocialDraft, socialActiveJobStorageKey, socialDraftStorageKey, socialStudioState, resolveSocialSubmission } from "./socialStudioState";
 
 const job = (overrides: Partial<GenerationJob> = {}): GenerationJob => ({ id: "job-1", workspaceId: "workspace-1", projectId: null, jobType: "social.generate", status: "Running", title: null, progressPercent: 100, resultJson: null, errorCode: null, errorMessage: null, cancellationRequested: false, createdAt: "2026-01-01T00:00:00Z", queuedAt: null, startedAt: null, completedAt: null, failedAt: null, cancelledAt: null, outputs: [], ...overrides });
 
@@ -50,6 +50,50 @@ describe("socialStudioState", () => {
     expect(readSocialActiveJobId("workspace-2")).toBeNull();
     clearSocialActiveJobId("workspace-1");
     expect(readSocialActiveJobId("workspace-1")).toBeNull();
+  });
+  it("retains a legacy unresolved submission while a different brief starts, and clears only acknowledged intents", async () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => values.get(k) ?? null,
+      setItem: (k: string, v: string) => values.set(k, v),
+      removeItem: (k: string) => values.delete(k),
+    };
+    const scope = "taslim:social-submission:acct:ws";
+    const first = "private original brief";
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(first));
+    const originalDigest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    values.set(scope, JSON.stringify({ digest: originalDigest, key: "legacy-unanswered" }));
+    vi.stubGlobal("window", { sessionStorage: storage });
+    const resolve = (brief: string) => resolveSocialSubmission("acct", "ws", brief, () => true);
+    const other = await resolve("private edited brief");
+    expect(values.has(scope)).toBe(true);
+    vi.stubGlobal("window", { sessionStorage: storage });
+    const recovered = await resolve(first);
+    expect(recovered.key).toBe("legacy-unanswered");
+    expect(values.has(scope)).toBe(false);
+    expect((await resolve("private edited brief")).key).toBe(other.key);
+    clearSocialSubmission("acct", "ws", other);
+    vi.stubGlobal("window", { sessionStorage: storage });
+    expect((await resolve(first)).key).toBe(recovered.key);
+    expect(JSON.stringify([...values])).not.toContain("private");
+    clearSocialSubmission("acct", "ws", recovered);
+    expect(values.size).toBe(0);
+    expect((await resolve(first)).key).not.toBe(recovered.key);
+  });
+
+  it.each(["reads", "writes"])("retains distinct unresolved briefs when storage rejects %s", async (failure) => {
+    const unavailable = () => { throw new Error("Storage unavailable"); };
+    const getItem = failure === "reads" ? unavailable : () => null;
+    vi.stubGlobal("window", { sessionStorage: { getItem, setItem: unavailable, removeItem: unavailable } });
+    const resolve = (brief: string, account = "acct", workspace = "ws") => resolveSocialSubmission(account, workspace, brief, () => true);
+    const a = await resolve("A"), b = await resolve("B");
+    expect(a.key).not.toBe(b.key);
+    expect((await resolve("A")).key).toBe(a.key);
+    expect((await resolve("A", "other")).key).not.toBe(a.key);
+    expect((await resolve("A", "acct", "other")).key).not.toBe(a.key);
+    clearSocialSubmission("acct", "ws", b);
+    expect((await resolve("B")).key).not.toBe(b.key);
+    expect((await resolve("A")).key).toBe(a.key);
   });
   it("persists drafts by workspace and bounds values restored from session storage", () => {
     const values = new Map<string, string>();
