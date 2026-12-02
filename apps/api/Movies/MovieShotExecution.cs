@@ -613,6 +613,8 @@ public sealed class MovieShotExecutionService(
             // job claimable. Detach its returned entity, then mirror those links in
             // memory for the response without issuing a post-enqueue database write.
             db.Entry(job).State = EntityState.Detached;
+            db.Entry(clip).State = EntityState.Detached;
+            db.Entry(take).State = EntityState.Detached;
             clip.GenerationJobId = job.Id;
             take.GenerationJobId = job.Id;
             take.GenerationJob = job;
@@ -647,17 +649,104 @@ public sealed class MovieShotExecutionService(
             .ToArray())
             entry.State = EntityState.Detached;
 
-        var committedJobReferencesClip = await db.GenerationJobs.AsNoTracking()
-            .AnyAsync(job => job.JobType == GenerationJobTypes.MovieClipGenerate
-                && job.InputJson.Contains(clip.Id.ToString()), CancellationToken.None);
-        if (committedJobReferencesClip) return true;
+        foreach (var entry in db.ChangeTracker.Entries<MovieTake>()
+            .Where(entry => entry.Entity.Id == take.Id)
+            .ToArray())
+            entry.State = EntityState.Detached;
+        foreach (var entry in db.ChangeTracker.Entries<MovieClip>()
+            .Where(entry => entry.Entity.Id == clip.Id)
+            .ToArray())
+            entry.State = EntityState.Detached;
 
-        if (db.Entry(take).State != EntityState.Detached)
-            db.MovieTakes.Remove(take);
-        if (db.Entry(clip).State != EntityState.Detached)
-            db.MovieClips.Remove(clip);
-        await db.SaveChangesAsync(CancellationToken.None);
-        return false;
+        Exception? lastCleanupFailure = null;
+        const int maximumCleanupAttempts = 3;
+        for (var attempt = 0; attempt < maximumCleanupAttempts; attempt++)
+        {
+            var before = await ReadSpeculativeCandidatePersistenceStateAsync(clip.Id, take.Id);
+            if (before.IsOwned) return true;
+            if (!before.ClipExists && !before.TakeExists) return false;
+
+            try
+            {
+                var clipIdText = clip.Id.ToString();
+                await using var transaction = await db.Database.BeginTransactionAsync(CancellationToken.None);
+
+                // These conditional SQL deletes operate on the durable IDs rather
+                // than EF's tracked state. The ownership/job predicates are repeated
+                // in the DELETE statements so a concurrent publisher either wins
+                // the row update first (and is preserved) or observes the row gone.
+                await db.MovieTakes
+                    .Where(item => item.Id == take.Id
+                        && item.MovieShotId == take.MovieShotId
+                        && item.MovieClipId == clip.Id
+                        && item.GenerationJobId == null
+                        && item.Status == MovieTakeStatuses.Queued
+                        && item.MetadataJson == take.MetadataJson
+                        && !db.GenerationJobs.Any(job => job.JobType == GenerationJobTypes.MovieClipGenerate
+                            && job.InputJson.Contains(clipIdText)))
+                    .ExecuteDeleteAsync(CancellationToken.None);
+
+                await db.MovieClips
+                    .Where(item => item.Id == clip.Id
+                        && item.MovieProjectId == clip.MovieProjectId
+                        && item.MovieSceneId == clip.MovieSceneId
+                        && item.MovieShotId == take.MovieShotId
+                        && item.ContinuitySnapshotId == clip.ContinuitySnapshotId
+                        && item.GenerationJobId == null
+                        && item.Status == MovieClipStatuses.Queued
+                        && !db.MovieTakes.Any(candidate => candidate.MovieClipId == clip.Id)
+                        && !db.GenerationJobs.Any(job => job.JobType == GenerationJobTypes.MovieClipGenerate
+                            && job.InputJson.Contains(clipIdText)))
+                    .ExecuteDeleteAsync(CancellationToken.None);
+
+                await transaction.CommitAsync(CancellationToken.None);
+            }
+            catch (Exception cleanupFailure)
+            {
+                // A commit acknowledgement can be lost after the transaction has
+                // committed. Read back the exact candidate before deciding whether
+                // to preserve it or retry the idempotent conditional cleanup.
+                lastCleanupFailure = cleanupFailure;
+            }
+
+            var after = await ReadSpeculativeCandidatePersistenceStateAsync(clip.Id, take.Id);
+            if (after.IsOwned) return true;
+            if (!after.ClipExists && !after.TakeExists) return false;
+
+            lastCleanupFailure ??= new InvalidOperationException(
+                "The speculative shot-execution rows changed before conditional cleanup could remove them.");
+            if (attempt + 1 < maximumCleanupAttempts)
+                await Task.Delay(TimeSpan.FromMilliseconds(20 * (attempt + 1)), CancellationToken.None);
+        }
+
+        throw new InvalidOperationException(
+            "Could not safely remove the unowned speculative shot-execution rows after bounded retries.",
+            lastCleanupFailure);
+    }
+
+    private async Task<(bool IsOwned, bool ClipExists, bool TakeExists)> ReadSpeculativeCandidatePersistenceStateAsync(
+        Guid clipId,
+        Guid takeId)
+    {
+        var clip = await db.MovieClips.AsNoTracking()
+            .Where(item => item.Id == clipId)
+            .Select(item => new { item.GenerationJobId })
+            .SingleOrDefaultAsync(CancellationToken.None);
+        var take = await db.MovieTakes.AsNoTracking()
+            .Where(item => item.Id == takeId)
+            .Select(item => new { item.GenerationJobId })
+            .SingleOrDefaultAsync(CancellationToken.None);
+        var clipIdText = clipId.ToString();
+        var possibleOwners = await db.GenerationJobs.AsNoTracking()
+            .Where(job => job.JobType == GenerationJobTypes.MovieClipGenerate
+                && job.InputJson.Contains(clipIdText))
+            .Select(job => job.InputJson)
+            .ToListAsync(CancellationToken.None);
+        var committedJobOwnsClip = possibleOwners.Any(inputJson => InputReferencesClip(inputJson, clipId));
+        var isOwned = committedJobOwnsClip
+            || clip?.GenerationJobId is not null
+            || take?.GenerationJobId is not null;
+        return (isOwned, clip is not null, take is not null);
     }
 
     private static bool InputReferencesClip(string inputJson, Guid clipId)
