@@ -257,10 +257,13 @@ public sealed class ManusMovieVideoProvider(
             ProviderModelKey: "video");
     }
 
-    public async Task CancelAsync(string providerJobId, CancellationToken cancellationToken)
+    public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) =>
+        TryCancelConfirmedAsync(providerJobId, cancellationToken);
+
+    public async Task<bool> TryCancelConfirmedAsync(string providerJobId, CancellationToken cancellationToken)
     {
         if (!IsAvailable || !IsValidTaskId(providerJobId))
-            return;
+            return false;
 
         try
         {
@@ -269,18 +272,39 @@ public sealed class ManusMovieVideoProvider(
             {
                 Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
             };
+            AddHeaders(request);
             using var response = await SendAsync(request, cancellationToken);
-            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotFound)
-                logger.LogWarning("Manus cancellation returned a non-success status. StatusCode={StatusCode}", (int)response.StatusCode);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                logger.LogWarning("Manus did not confirm task.stop. StatusCode={StatusCode}", (int)response.StatusCode);
+                return false;
+            }
+            // task.stop reports success in its JSON envelope. A proxy error page or an
+            // explicit vendor rejection must leave the stored cancellation pending.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(settings.ProviderTimeoutSeconds, 1, 120)));
+            await using var content = await response.Content.ReadAsStreamAsync(timeout.Token);
+            var acknowledgement = await JsonSerializer.DeserializeAsync<StopTaskResponse>(content, JsonOptions, timeout.Token);
+            return acknowledgement?.Ok == true;
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (exception is MovieVideoProviderTimeoutException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             logger.LogWarning("Manus cancellation timed out without exposing provider response details.");
+        }
+        catch (JsonException)
+        {
+            logger.LogWarning("Manus returned an invalid task.stop acknowledgement.");
+        }
+        catch (IOException)
+        {
+            logger.LogWarning("Manus task.stop acknowledgement could not be read.");
         }
         catch (HttpRequestException exception)
         {
             logger.LogWarning(exception, "Manus cancellation failed without exposing provider response details.");
         }
+        return false;
     }
 
     private CreateTaskRequest BuildCreateRequest(MovieVideoGenerationRequest request)
@@ -630,6 +654,7 @@ public sealed class ManusMovieVideoProvider(
         [property: JsonPropertyName("mime_type")] string? MimeType,
         [property: JsonPropertyName("visibility")] string Visibility);
     private sealed record StopTaskRequest([property: JsonPropertyName("task_id")] string TaskId);
+    private sealed record StopTaskResponse([property: JsonPropertyName("ok")] bool Ok);
 
     private sealed record CreateTaskResponse(
         [property: JsonPropertyName("ok")] bool Ok,

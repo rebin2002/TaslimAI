@@ -13,6 +13,58 @@ namespace Taslim.Api.Tests;
 
 public sealed class ManusMovieVideoProviderTests
 {
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted)]
+    [InlineData(HttpStatusCode.NoContent)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task Undocumented_or_unsuccessful_stop_responses_leave_the_original_task_unconfirmed(HttpStatusCode status)
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(status));
+        var options = EnabledOptions();
+        var provider = CreateProvider(handler, options);
+        Assert.False(await provider.TryCancelConfirmedAsync(TaskId, CancellationToken.None));
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        Assert.EndsWith("/v2/task.stop", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+        Assert.Equal(options.Manus.ApiKey, Assert.Single(request.Headers.GetValues("x-manus-api-key")));
+        using var body = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
+        Assert.Equal(TaskId, body.RootElement.GetProperty("task_id").GetString());
+    }
+
+    [Theory]
+    [InlineData("{\"ok\":true,\"request_id\":\"synthetic\"}", true)]
+    [InlineData("{\"ok\":false}", false)]
+    [InlineData("{}", false)]
+    [InlineData("null", false)]
+    [InlineData("", false)]
+    [InlineData("not JSON", false)]
+    public async Task Task_stop_requires_a_positive_acknowledgement_in_the_200_response(string body, bool confirmed)
+    {
+        var provider = CreateProvider(new RecordingHandler(_ => JsonResponse(body)), EnabledOptions());
+        Assert.Equal(confirmed, await provider.TryCancelConfirmedAsync(TaskId, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Cancellation_remains_unconfirmed_on_transport_failure_timeout_or_invalid_configuration()
+    {
+        var disconnected = new RecordingHandler(_ => throw new HttpRequestException("Synthetic transport failure"));
+        var options = EnabledOptions();
+        var provider = CreateProvider(disconnected, options);
+        Assert.False(await provider.TryCancelConfirmedAsync(TaskId, CancellationToken.None));
+        Assert.False(await provider.TryCancelConfirmedAsync("../invalid", CancellationToken.None));
+        options.Enabled = false;
+        Assert.False(await provider.TryCancelConfirmedAsync(TaskId, CancellationToken.None));
+        Assert.Single(disconnected.Requests);
+        var timeout = CreateProvider(new RecordingHandler(_ => throw new OperationCanceledException()), EnabledOptions());
+        Assert.False(await timeout.TryCancelConfirmedAsync(TaskId, CancellationToken.None));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timeout.TryCancelConfirmedAsync(TaskId, cancelled.Token));
+    }
+
     private const string TaskId = "manus_task_123";
 
 

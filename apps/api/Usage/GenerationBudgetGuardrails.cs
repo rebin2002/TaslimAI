@@ -85,6 +85,9 @@ public interface IGenerationBudgetService
     bool TracksProviderReceipts(GenerationJob job) => false;
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
     Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    Task RevalidateReservedAttemptAsync(GenerationJob job, GenerationProviderAttempt original, GenerationCostEstimate estimate,
+        CancellationToken cancellationToken = default) =>
+        throw new GenerationBudgetRejectedException("COST_ESTIMATE_UNKNOWN", "The existing provider reservation could not be revalidated.");
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
 }
 
@@ -93,6 +96,7 @@ public sealed class GenerationBudgetService(
     IOptions<GenerationBudgetOptions> options,
     ILogger<GenerationBudgetService> logger) : IGenerationBudgetService
 {
+    internal const string MovieNotSubmitted = "MovieNotSubmitted";
     private readonly GenerationBudgetOptions settings = options.Value;
     private bool HasUserCeiling => settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue;
     private bool HasSharedCeiling => settings.WorkspaceInternalSafetyCeilingUsd.HasValue || HasUserCeiling;
@@ -105,26 +109,7 @@ public sealed class GenerationBudgetService(
     {
         await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
 
-        var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
-        var projectCost = UsesProjectCap(job)
-            ? await ProjectCostAsync(db.GenerationProviderAttempts.Where(attempt =>
-                attempt.GenerationJob.WorkspaceId == job.WorkspaceId && attempt.GenerationJob.ProjectId == job.ProjectId), cancellationToken)
-            : 0m;
-        var snapshot = new GenerationBudgetSnapshot(
-            priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),
-            priorAttempts.Where(item => item.EstimatedProviderCostKnown).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
-            settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue
-                ? await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken) : 0m,
-            settings.Enabled && HasUserCeiling
-                ? await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken) : 0m,
-            projectCost);
-        var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
-        if (!decision.Allowed)
-        {
-            logger.LogWarning("Generation provider attempt rejected by budget guardrail. JobId={JobId}; Code={Code}", job.Id, decision.RejectionCode);
-            throw new GenerationBudgetRejectedException(decision.RejectionCode!, decision.RejectionMessage!);
-        }
+        var snapshot = await EvaluateAttemptAsync(job, estimate, excludedReservation: null, cancellationToken);
 
         var attempt = new GenerationProviderAttempt
         {
@@ -151,6 +136,47 @@ public sealed class GenerationBudgetService(
         if (transaction is not null)
             await transaction.CommitAsync(cancellationToken);
         return attempt;
+    }
+
+    public async Task RevalidateReservedAttemptAsync(GenerationJob job, GenerationProviderAttempt original,
+        GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
+    {
+        if (original.GenerationJobId != job.Id || original.Status != GenerationProviderAttemptStatus.Started
+            || !original.EstimatedProviderCostKnown || !estimate.IsKnown || estimate.AmountUsd != original.EstimatedProviderCostUsd)
+            throw new GenerationBudgetRejectedException("COST_ESTIMATE_UNKNOWN", "The existing provider reservation could not be revalidated.");
+        // Reuse the configured project, workspace and user admission locks. The Movie worker's
+        // outer claim transaction retains them until reattachment of the original reservation commits.
+        await using var transaction = await BeginAdmissionTransactionAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+        await EvaluateAttemptAsync(job, estimate, original.Id, cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+    }
+
+    private async Task<GenerationBudgetSnapshot> EvaluateAttemptAsync(GenerationJob job, GenerationCostEstimate estimate,
+        Guid? excludedReservation, CancellationToken cancellationToken)
+    {
+        var attempts = db.GenerationProviderAttempts.AsNoTracking();
+        if (excludedReservation.HasValue) attempts = attempts.Where(row => row.GenerationJobId != job.Id || row.Id != excludedReservation.Value);
+        var priorAttempts = await attempts.Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
+        var exposure = attempts.Where(row => row.ResultClassification != MovieNotSubmitted);
+        var projectCost = UsesProjectCap(job)
+            ? await ProjectCostAsync(exposure.Where(attempt =>
+                attempt.GenerationJob.WorkspaceId == job.WorkspaceId && attempt.GenerationJob.ProjectId == job.ProjectId), cancellationToken)
+            : 0m;
+        var snapshot = new GenerationBudgetSnapshot(
+            priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),
+            priorAttempts.Where(item => item.EstimatedProviderCostKnown && item.ResultClassification != MovieNotSubmitted).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
+            settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue
+                ? await ScopeCostAsync(exposure.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken) : 0m,
+            settings.Enabled && HasUserCeiling
+                ? await ScopeCostAsync(exposure.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken) : 0m,
+            projectCost);
+        var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
+        if (!decision.Allowed)
+        {
+            logger.LogWarning("Generation provider attempt rejected by budget guardrail. JobId={JobId}; Code={Code}", job.Id, decision.RejectionCode);
+            throw new GenerationBudgetRejectedException(decision.RejectionCode!, decision.RejectionMessage!);
+        }
+        return snapshot;
     }
 
     public async Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default)
