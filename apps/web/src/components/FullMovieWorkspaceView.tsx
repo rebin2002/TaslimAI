@@ -43,7 +43,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { api, type Asset, type CinematographyPreset, type DirectorProposal, type DirectorStoryAction, type MovieBudgetDirectorEstimate, type MovieCast, type MovieCharacter, type MovieCharacterProductionSheetInput, type MovieCharacterState, type MovieOverview, type MovieProductionCheckpoint, type MovieProductionPreflight, type MovieProductionVersion, type MovieProject, type MovieTake, type MovieProjectShell, type MovieScene, type MovieSceneShotPlan, type MovieSceneWorkspace, type MovieScenesWorkspace, type MovieScreenplayElementType, type MovieShot, type MovieShotPlanningInput, type MovieStoryboardCandidate, type MovieStoryboardProject, type MovieStoryboardScene, type MovieStoryboardShot, type MovieStory, type MovieStoryRevision, type MovieStoryRevisionInput } from "@/lib/api";
+import { api, confirmedMovieGenerationInputFromPreview, type Asset, type CinematographyPreset, type DirectorProposal, type DirectorStoryAction, type MovieBudgetDirectorEstimate, type MovieCast, type MovieCharacter, type MovieCharacterProductionSheetInput, type MovieCharacterState, type MovieOverview, type MovieProductionCheckpoint, type MovieProductionPreflight, type MovieProductionVersion, type MovieProject, type MovieTake, type MovieProjectShell, type MovieScene, type MovieSceneGenerationPreview, type MovieSceneShotPlan, type MovieSceneWorkspace, type MovieScenesWorkspace, type MovieScreenplayElementType, type MovieShot, type MovieShotPlanningInput, type MovieStoryboardCandidate, type MovieStoryboardProject, type MovieStoryboardScene, type MovieStoryboardShot, type MovieStory, type MovieStoryRevision, type MovieStoryRevisionInput } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
 import { MovieWorldWorkspace } from "@/components/MovieWorldWorkspace";
 import { ShotDesigner, type ShotDesignerDraft } from "@/components/ShotDesigner";
@@ -228,17 +228,10 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
     setStoryboard(next);
   }
 
-  async function generateScene(sceneId: string, idempotencyKey: string, expectedProviderKey: string | null, expectedProviderModelKey: string | null, expectedProviderCostUsd: number | null) {
+  async function generateScene(sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) {
     if (!project) throw new Error("The Movie project is not available.");
-    if (!expectedProviderKey?.trim() || !expectedProviderModelKey?.trim() || expectedProviderCostUsd === null) {
-      throw new Error("Preview and confirm the current provider, model and maximum USD price before generating.");
-    }
     const result = await api.generateMovieScene(project.id, sceneId, {
-      ...verifiedMovieClipProfile,
-      confirmationAccepted: true,
-      expectedProviderKey,
-      expectedProviderModelKey,
-      expectedProviderCostUsd,
+      ...confirmedMovieGenerationInputFromPreview(preview),
     }, idempotencyKey);
     setProject(result.project);
   }
@@ -895,7 +888,7 @@ function SceneProvenanceBadges({ scene, compact = false }: { scene: MovieSceneWo
   return <span className={`movie-scene-provenance-badges ${compact ? "is-compact" : ""}`}>{badges.length ? badges.map((badge) => <span key={badge.label} className={`movie-scene-provenance is-${badge.tone}`}>{badge.label}</span>) : <span className="movie-scene-provenance is-neutral">Current plan</span>}</span>;
 }
 
-function ScenesModule({ projectId, project, presets, savingShot, onAddShot, selectedSceneId, selectedShotId, onSelectScene, onSelectShot, onGenerate, onPlanChange }: { projectId: string; project: MovieProject; presets: CinematographyPreset[]; savingShot: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean>; selectedSceneId: string | null; selectedShotId: string | null; onSelectScene: (sceneId: string) => void; onSelectShot: (shotId: string | null) => void; onGenerate: (sceneId: string, idempotencyKey: string, expectedProviderKey: string | null, expectedProviderModelKey: string | null, expectedProviderCostUsd: number | null) => Promise<void>; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
+function ScenesModule({ projectId, project, presets, savingShot, onAddShot, selectedSceneId, selectedShotId, onSelectScene, onSelectShot, onGenerate, onPlanChange }: { projectId: string; project: MovieProject; presets: CinematographyPreset[]; savingShot: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean>; selectedSceneId: string | null; selectedShotId: string | null; onSelectScene: (sceneId: string) => void; onSelectShot: (shotId: string | null) => void; onGenerate: (sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) => Promise<void>; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
   const { t } = useLocale();
   const [workspace, setWorkspace] = useState<MovieScenesWorkspace | null>(null);
   const [loading, setLoading] = useState(true);
@@ -909,7 +902,7 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
   const [savingScene, setSavingScene] = useState(false);
   const [previewingSceneId, setPreviewingSceneId] = useState<string | null>(null);
   const [queueingScene, setQueueingScene] = useState(false);
-  const [generationReview, setGenerationReview] = useState<{ sceneId: string; preview: Awaited<ReturnType<typeof api.previewMovieSceneGeneration>>; idempotencyKey: string } | null>(null);
+  const [generationReview, setGenerationReview] = useState<{ sceneId: string; preview: MovieSceneGenerationPreview; idempotencyKey: string } | null>(null);
   const generationPreviewLock = useRef(false);
   const manualComposerRef = useRef<HTMLFormElement>(null);
   const selectedScene = useMemo(() => workspace?.acts.flatMap((act) => act.sequences.flatMap((sequence) => sequence.scenes)).find((scene) => scene.id === selectedSceneId) ?? workspace?.acts[0]?.sequences[0]?.scenes[0] ?? null, [workspace, selectedSceneId]);
@@ -944,9 +937,7 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
       await onGenerate(
         generationReview.sceneId,
         generationReview.idempotencyKey,
-        generationReview.preview.providerKey,
-        generationReview.preview.providerModelKey,
-        generationReview.preview.costGuardrails?.estimatedProviderCostUsd ?? null,
+        generationReview.preview,
       );
       setGenerationReview(null);
     } catch (cause) {

@@ -368,9 +368,37 @@ export type MovieProductionPreflightRecommendation = { key: string; label: strin
 export type MovieProductionAdaptiveResolution = { sourceResolution: string; targetResolution: string; processingPath: string; qualityTier: string; qualityConfidence: number; minimumQualityConfidence: number; qcEscalationRequired: boolean; escalateToSourceResolution: string | null; reasonCodes: string[] };
 export type MovieProductionPriceIntent = { expectedMaximumAmountUsd: number; currency: string; quoteFingerprint: string };
 export type MovieProductionPreflight = { schemaVersion: number; movieShotId: string; sourceProductionVersionId: string | null; isExpensiveProduction: boolean; canProceed: boolean; decision: string; summary: string; checks: MovieProductionPreflightCheck[]; recommendations: MovieProductionPreflightRecommendation[]; adaptiveResolution: MovieProductionAdaptiveResolution; costGuardrails: GenerationCostPreview; rejectionCode: string | null; rejectionMessage: string | null; priceIntent?: MovieProductionPriceIntent | null; quoteFingerprint?: string | null };
-export type MovieSceneGenerationInput = { title?: string | null; sourceResolution?: string | null; targetResolution?: string | null; qualityTier?: string | null; processingPath?: string | null; confirmationAccepted?: boolean; expectedProviderKey?: string | null; expectedProviderModelKey?: string | null; expectedProviderCostUsd?: number | null };
-export type MovieConfirmedGenerationInput = MovieSceneGenerationInput & { confirmationAccepted: true; expectedProviderKey: string; expectedProviderModelKey: string; expectedProviderCostUsd: number };
-export type MovieSceneGenerationPreview = { durationSeconds: number; sourceResolution: string; targetResolution: string; qualityTier: string; processingPath: string; executionProfileVerified: boolean; canConfirmCost: boolean; costGuardrails: GenerationCostPreview | null; rejectionCode: string | null; rejectionMessage: string | null; providerKey: string | null; providerModelKey: string | null };
+export type MovieGenerationCostIntent = { durationSeconds: number; sourceResolution: string; targetResolution: string; qualityTier: string; processingPath: string; retryAttempts: number; upscalingRequested: boolean; upscalePasses: number };
+export type MovieSceneGenerationInput = { title?: string | null; sourceResolution?: string | null; targetResolution?: string | null; qualityTier?: string | null; processingPath?: string | null; retryAttempts?: number; upscalingRequested?: boolean; upscalePasses?: number; confirmationAccepted?: boolean; expectedProviderKey?: string | null; expectedProviderModelKey?: string | null; expectedProviderCostUsd?: number | null; expectedPriceIntent?: MovieGenerationCostIntent | null; expectedQuoteFingerprint?: string | null };
+export type MovieConfirmedGenerationInput = MovieSceneGenerationInput & { confirmationAccepted: true; expectedProviderKey: string; expectedProviderModelKey: string; expectedProviderCostUsd: number; expectedPriceIntent: MovieGenerationCostIntent; expectedQuoteFingerprint: string };
+export type MovieSceneGenerationPreview = { durationSeconds: number; sourceResolution: string; targetResolution: string; qualityTier: string; processingPath: string; executionProfileVerified: boolean; canConfirmCost: boolean; costGuardrails: GenerationCostPreview | null; rejectionCode: string | null; rejectionMessage: string | null; providerKey: string | null; providerModelKey: string | null; priceIntent: MovieGenerationCostIntent | null; quoteFingerprint: string | null };
+
+export function confirmedMovieGenerationInputFromPreview(preview: MovieSceneGenerationPreview): MovieConfirmedGenerationInput {
+  const maximumAmountUsd = preview.costGuardrails?.estimatedProviderCostUsd;
+  if (!preview.canConfirmCost || !preview.priceIntent || !preview.quoteFingerprint
+    || !preview.providerKey?.trim() || !preview.providerModelKey?.trim()
+    || !preview.costGuardrails?.estimatedProviderCostKnown
+    || preview.costGuardrails.currency !== "USD"
+    || maximumAmountUsd == null || !Number.isFinite(maximumAmountUsd)) {
+    throw new Error("This preview has no valid USD quote to confirm. Review the current quote before queueing.");
+  }
+
+  return {
+    sourceResolution: preview.priceIntent.sourceResolution,
+    targetResolution: preview.priceIntent.targetResolution,
+    qualityTier: preview.priceIntent.qualityTier,
+    processingPath: preview.priceIntent.processingPath,
+    retryAttempts: preview.priceIntent.retryAttempts,
+    upscalingRequested: preview.priceIntent.upscalingRequested,
+    upscalePasses: preview.priceIntent.upscalePasses,
+    confirmationAccepted: true,
+    expectedProviderKey: preview.providerKey,
+    expectedProviderModelKey: preview.providerModelKey,
+    expectedProviderCostUsd: maximumAmountUsd,
+    expectedPriceIntent: preview.priceIntent,
+    expectedQuoteFingerprint: preview.quoteFingerprint,
+  };
+}
 export type MovieTakeApproval = { id: string; userId: string; decision: string; comment: string | null; createdAt: string };
 export type MovieTake = { id: string; movieShotId: string; versionNumber: number; label: string; status: string; qualityLevel: string; autoDirectorEnabled: boolean; movieClipId: string | null; generationJobId: string | null; assetId: string | null; notes: string | null; selectedAt: string | null; finalizedAt: string | null; createdAt: string; updatedAt: string; approvals: MovieTakeApproval[]; execution: MovieProductionExecution | null };
 export type MovieTimelineItem = { id: string; sequence: number; kind: string; sourceTakeId: string | null; sourceAssetId: string | null; timelineInMilliseconds: number; timelineOutMilliseconds: number; sourceInMilliseconds: number | null; sourceOutMilliseconds: number | null; durationMilliseconds: number; label: string | null; metadataJson: string | null; isGap: boolean };

@@ -60,6 +60,14 @@ public sealed class MovieSceneGenerationPreviewTests
         Assert.True(preview.CostGuardrails!.EstimatedProviderCostKnown);
         Assert.Equal(0.10m, preview.CostGuardrails.EstimatedProviderCostUsd);
         Assert.Equal("USD", preview.CostGuardrails.Currency);
+        Assert.NotNull(preview.PriceIntent);
+        Assert.Equal(5, preview.PriceIntent!.DurationSeconds);
+        Assert.Equal("720p", preview.PriceIntent.SourceResolution);
+        Assert.Equal("720p", preview.PriceIntent.TargetResolution);
+        Assert.Equal("standard", preview.PriceIntent.QualityTier);
+        Assert.Equal("native", preview.PriceIntent.ProcessingPath);
+        Assert.NotNull(preview.QuoteFingerprint);
+        Assert.Equal(64, preview.QuoteFingerprint!.Length);
 
         Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
@@ -151,6 +159,8 @@ public sealed class MovieSceneGenerationPreviewTests
         Assert.False(preview.CanConfirmCost);
         Assert.Equal("MOVIE_CLIP_DURATION_UNSUPPORTED", preview.RejectionCode);
         Assert.Null(preview.CostGuardrails);
+        Assert.Null(preview.PriceIntent);
+        Assert.Null(preview.QuoteFingerprint);
         Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
@@ -191,6 +201,8 @@ public sealed class MovieSceneGenerationPreviewTests
         Assert.False(preview.CanConfirmCost);
         Assert.Equal("MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED", preview.RejectionCode);
         Assert.Null(preview.CostGuardrails);
+        Assert.Null(preview.PriceIntent);
+        Assert.Null(preview.QuoteFingerprint);
         Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
@@ -226,21 +238,12 @@ public sealed class MovieSceneGenerationPreviewTests
         Assert.Equal(0.10m, preview.CostGuardrails!.EstimatedProviderCostUsd);
 
         var path = $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate";
-        var confirmedRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
-            factory, path,
-            new { sourceResolution = "720p", targetResolution = "720p", qualityTier = "Standard", processingPath = "native" });
+        var confirmedRequest = ConfirmFromPreview(preview);
 
         var exactPriceRow = await db.ProviderCapabilityPricings.SingleAsync(item => item.ModelKey == "fake-model");
         exactPriceRow.BasePriceUsdPerSecondMax = 0.03m;
         exactPriceRow.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        var estimator = scope.ServiceProvider.GetRequiredService<Taslim.Api.Usage.IMovieGenerationCostEstimator>();
-        var changedEstimate = await estimator.EstimateAsync(
-            new MovieGenerationCostRequest(5, "720p", "720p", "Standard", "native"),
-            "fake-movie",
-            selectedModelKey: "fake-model",
-            cancellationToken: CancellationToken.None);
-        Assert.Equal(0.15m, changedEstimate.MaximumAmountUsd);
         using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
             client,
             HttpMethod.Post,
@@ -291,9 +294,7 @@ public sealed class MovieSceneGenerationPreviewTests
 
         const string idempotencyKey = "exact-quoted-model-scene-queue";
         var path = $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate";
-        var request = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
-            factory, path,
-            new { sourceResolution = "720p", targetResolution = "720p", qualityTier = "Standard", processingPath = "native" });
+        var request = ConfirmFromPreview(preview);
         using var queueResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
             client,
             HttpMethod.Post,
@@ -314,14 +315,7 @@ public sealed class MovieSceneGenerationPreviewTests
             client,
             HttpMethod.Post,
             $"/api/movie-studio/projects/{fixture.Project.Project.Id}/scenes/{fixture.Scene.Id}/generate",
-            new
-            {
-                sourceResolution = "720p",
-                targetResolution = "720p",
-                qualityTier = "Standard",
-                processingPath = "native",
-                confirmationAccepted = true,
-            },
+            request,
             idempotencyKey: idempotencyKey);
         Assert.Equal(HttpStatusCode.Accepted, replayResponse.StatusCode);
         var replay = await replayResponse.Content.ReadFromJsonAsync<MovieStudioGenerationResponse>();
@@ -371,6 +365,73 @@ public sealed class MovieSceneGenerationPreviewTests
             idempotencyKey: idempotencyKey);
         Assert.Equal(HttpStatusCode.BadRequest, changedPriceReplay.StatusCode);
         Assert.Contains("IDEMPOTENCY_KEY_REUSED", await changedPriceReplay.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
+        Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
+        Assert.Equal(usageAfterQueue, await db.UsageTransactions.CountAsync());
+        Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
+    }
+
+    [Fact]
+    public async Task Confirmed_shot_queue_uses_the_exact_public_preview_quote_and_replays_with_the_same_key()
+    {
+        using var factory = new MovieClipExactProfileApiFactory();
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Exact shot quote and queue", sceneDurationSeconds: 10);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var shot = await db.MovieShots.SingleAsync(item => item.Id == fixture.Shot.Id);
+        shot.DurationSeconds = 5;
+        AddPricingRow(db, DateTime.UtcNow, "fake-model", 0.01m, 0.02m);
+        await db.SaveChangesAsync();
+        var clipsBefore = await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id);
+        var jobsBefore = await db.GenerationJobs.CountAsync();
+        var usageBefore = await db.UsageTransactions.CountAsync();
+        var profile = new { sourceResolution = "720p", targetResolution = "720p", qualityTier = "Standard", processingPath = "native" };
+
+        using var previewResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client,
+            HttpMethod.Post,
+            $"/api/movie-studio/shots/{fixture.Shot.Id}/generation-preview",
+            profile);
+        Assert.Equal(HttpStatusCode.OK, previewResponse.StatusCode);
+        var preview = await previewResponse.Content.ReadFromJsonAsync<MovieSceneGenerationPreviewDto>();
+        Assert.NotNull(preview);
+        Assert.Equal(5, preview!.DurationSeconds);
+        Assert.True(preview.CanConfirmCost);
+        Assert.Equal("fake-movie", preview.ProviderKey);
+        Assert.Equal("fake-model", preview.ProviderModelKey);
+        Assert.Equal(0.10m, preview.CostGuardrails!.EstimatedProviderCostUsd);
+        Assert.NotNull(preview.PriceIntent);
+        Assert.Equal(5, preview.PriceIntent!.DurationSeconds);
+        Assert.NotNull(preview.QuoteFingerprint);
+        Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
+        Assert.Equal(jobsBefore, await db.GenerationJobs.CountAsync());
+        Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
+
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var request = ConfirmFromPreview(preview);
+        const string idempotencyKey = "exact-quoted-model-shot-queue";
+        using var queueResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, request, idempotencyKey: idempotencyKey);
+        Assert.Equal(HttpStatusCode.Accepted, queueResponse.StatusCode);
+        var queued = await queueResponse.Content.ReadFromJsonAsync<MovieStudioGenerationResponse>();
+        Assert.NotNull(queued);
+        var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == queued!.Job.Id);
+        var input = System.Text.Json.JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson)!;
+        Assert.Equal("fake-movie", input.SelectedProviderKey);
+        Assert.Equal("fake-model", input.SelectedProviderModelKey);
+        Assert.Equal(0.10m, job.EstimatedProviderCostUsd);
+        var usageAfterQueue = await db.UsageTransactions.CountAsync();
+
+        using var replayResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, path, request, idempotencyKey: idempotencyKey);
+        Assert.Equal(HttpStatusCode.Accepted, replayResponse.StatusCode);
+        var replay = await replayResponse.Content.ReadFromJsonAsync<MovieStudioGenerationResponse>();
+        Assert.NotNull(replay);
+        Assert.Equal(queued!.Job.Id, replay!.Job.Id);
+        Assert.Equal(queued.ClipId, replay.ClipId);
         Assert.Equal(jobsBefore + 1, await db.GenerationJobs.CountAsync());
         Assert.Equal(clipsBefore + 1, await db.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.Equal(usageAfterQueue, await db.UsageTransactions.CountAsync());
@@ -463,6 +524,8 @@ public sealed class MovieSceneGenerationPreviewTests
             Assert.False(preview.CanConfirmCost);
             Assert.Equal("MOVIE_PROVIDER_MODEL_UNVERIFIED", preview.RejectionCode);
             Assert.Null(preview.ProviderModelKey);
+            Assert.Null(preview.PriceIntent);
+            Assert.Null(preview.QuoteFingerprint);
             Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
             Assert.False(await db.GenerationJobs.AnyAsync());
             Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
@@ -567,5 +630,33 @@ public sealed class MovieSceneGenerationPreviewTests
             CreatedAt = now,
             UpdatedAt = now,
         });
+    }
+
+    private static Dictionary<string, object?> ConfirmFromPreview(MovieSceneGenerationPreviewDto preview)
+    {
+        var priceIntent = preview.PriceIntent ?? throw new InvalidOperationException("The public preview did not return a canonical price intent.");
+        var quoteFingerprint = preview.QuoteFingerprint ?? throw new InvalidOperationException("The public preview did not return a quote fingerprint.");
+        var maximumAmountUsd = preview.CostGuardrails?.EstimatedProviderCostUsd
+            ?? throw new InvalidOperationException("The public preview did not return a maximum USD quote.");
+        if (!preview.CanConfirmCost || !preview.CostGuardrails!.EstimatedProviderCostKnown
+            || !string.Equals(preview.CostGuardrails.Currency, "USD", StringComparison.Ordinal))
+            throw new InvalidOperationException("The public preview does not have a confirmable USD quote.");
+
+        return new Dictionary<string, object?>
+        {
+            ["sourceResolution"] = priceIntent.SourceResolution,
+            ["targetResolution"] = priceIntent.TargetResolution,
+            ["qualityTier"] = priceIntent.QualityTier,
+            ["processingPath"] = priceIntent.ProcessingPath,
+            ["retryAttempts"] = priceIntent.RetryAttempts,
+            ["upscalingRequested"] = priceIntent.UpscalingRequested,
+            ["upscalePasses"] = priceIntent.UpscalePasses,
+            ["confirmationAccepted"] = true,
+            ["expectedProviderKey"] = preview.ProviderKey,
+            ["expectedProviderModelKey"] = preview.ProviderModelKey,
+            ["expectedProviderCostUsd"] = maximumAmountUsd,
+            ["expectedPriceIntent"] = priceIntent,
+            ["expectedQuoteFingerprint"] = quoteFingerprint,
+        };
     }
 }
