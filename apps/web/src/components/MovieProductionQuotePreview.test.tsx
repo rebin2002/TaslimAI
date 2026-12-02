@@ -53,6 +53,7 @@ afterEach(() => {
     act(() => root.unmount());
     container.remove();
   }
+  window.sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -323,6 +324,74 @@ describe("Movie production quote confirmation", () => {
       resolution: renderIntent.targetResolution,
       quality: renderIntent.qualityTier,
     }));
+    expect(queueRender).not.toHaveBeenCalled();
+    dispose(root, container);
+  });
+
+  it("replays the exact confirmed render payload and idempotency key after an ambiguous response", async () => {
+    localeHarness.packId = "en";
+    vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());
+    const getPreflight = vi.spyOn(api, "getMovieProductionPreflight").mockResolvedValue(quotePreflight());
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queueRender = vi.spyOn(api, "queueMovieProductionRender")
+      .mockRejectedValueOnce(new Error("The response was lost after submission."))
+      .mockResolvedValueOnce({} as never);
+    const project = projectWithApprovedMotion(false);
+    const onRefresh = vi.fn(async () => undefined);
+    const firstMount = mount(createElement(ProductionModule, { project, completionPercent: 0, onRefresh }));
+
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      buttonWithText(firstMount.container, "Create master pass").click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(queueRender).toHaveBeenCalledTimes(1);
+    const firstOperation = queueRender.mock.calls[0];
+    expect(firstOperation[2]).toEqual(expect.any(String));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    dispose(firstMount.root, firstMount.container);
+
+    const retryMount = mount(createElement(ProductionModule, { project, completionPercent: 0, onRefresh }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(buttonWithText(retryMount.container, "Retry master pass")).toBeDefined();
+    await act(async () => {
+      buttonWithText(retryMount.container, "Retry master pass").click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(queueRender).toHaveBeenCalledTimes(2);
+    expect(queueRender.mock.calls[1]).toEqual(firstOperation);
+    expect(getPreflight).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    dispose(retryMount.root, retryMount.container);
+  });
+
+  it.each([
+    { description: "non-USD", currency: "EUR" },
+    { description: "missing", currency: undefined },
+  ])("does not request confirmation for a $description quote currency", async ({ currency }) => {
+    localeHarness.packId = "en";
+    vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());
+    const validPreflight = quotePreflight();
+    vi.spyOn(api, "getMovieProductionPreflight").mockResolvedValue({
+      ...validPreflight,
+      priceIntent: { ...validPreflight.priceIntent!, currency: currency as string },
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({} as never);
+    const { root, container } = mount(createElement(ProductionModule, {
+      project: projectWithApprovedMotion(false),
+      completionPercent: 0,
+      onRefresh: async () => undefined,
+    }));
+
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      buttonWithText(container, "Create master pass").click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(confirm).not.toHaveBeenCalled();
     expect(queueRender).not.toHaveBeenCalled();
     dispose(root, container);
   });

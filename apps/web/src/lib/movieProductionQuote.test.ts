@@ -50,4 +50,13 @@ describe("movie production quote binding", () => {
       rejectionCode: "MOVIE_CLIP_DURATION_UNSUPPORTED",
     }))).toThrow(/ready/i);
   });
+
+  it.each(["EUR", "", undefined])("rejects a quote with currency %s before it can be confirmed", (currency) => {
+    expect(() => readMovieProductionRenderQuote(preflight({
+      costGuardrails: {
+        ...preflight().costGuardrails,
+        currency: currency as string,
+      },
+    }))).toThrow(/denominated in USD/i);
+  });
 });

@@ -24,10 +24,14 @@ export function readMovieProductionRenderQuote(preflight: MovieProductionPreflig
   if (!preflight.canProceed && preflight.rejectionCode !== "GENERATION_CONFIRMATION_REQUIRED") {
     throw new Error(preflight.rejectionMessage || preflight.summary || "Production preflight is not ready.");
   }
+  const currency = preflight.costGuardrails.currency;
+  if (typeof currency !== "string" || currency.trim().toUpperCase() !== "USD") {
+    throw new Error("The current production quote must be denominated in USD before confirmation.");
+  }
   return {
     quoteFingerprint: preflight.quoteFingerprint,
     estimatedProviderCostUsd: amount,
-    currency: preflight.costGuardrails.currency,
+    currency: "USD",
   };
 }
 
