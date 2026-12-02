@@ -1152,7 +1152,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         if (string.IsNullOrWhiteSpace(key))
             throw new MovieProductionValidationException(
                 "IDEMPOTENCY_KEY_REQUIRED",
-                "A unique Idempotency-Key header is required for approved production renders.");
+                "Update your client to send an Idempotency-Key header. Use one key per render and reuse it when retrying the same render.");
         // GenerationJobService accepts at most 80 characters. Reject before
         // continuity snapshots or speculative clip/version persistence.
         if (key.Length > 80) throw new MovieProductionValidationException("IDEMPOTENCY_KEY_INVALID", "The idempotency key is too long.");
