@@ -409,6 +409,74 @@ public sealed class AdminOperationsService(
     {
         var usage = db.UsageTransactions.AsNoTracking()
             .Where(item => item.CreatedAt >= range.FromUtc && item.CreatedAt < range.ToUtc);
+        if (db.Database.IsNpgsql())
+        {
+            // Keep numeric(18, 8) arithmetic on PostgreSQL. In particular, do not
+            // materialize the unbounded history or convert currency values to double.
+            var totals = await usage.GroupBy(_ => 1)
+                .Select(group => new
+                {
+                    RequestCount = group.Count(),
+                    CompletedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Completed),
+                    FailedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
+                    PendingRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Pending),
+                    InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
+                    CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
+                    OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
+                    ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
+                    ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
+                    ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
+                    CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
+                    OverReversedTransactionCount = group.Count(item => item.ReversedAmount > item.ChargedAmount),
+                    ExcessReversedAmountUsd = group.Sum(item => item.ReversedAmount > item.ChargedAmount
+                        ? item.ReversedAmount - item.ChargedAmount
+                        : 0m),
+                    PendingEstimatedProviderCostUsd = group.Sum(item => item.Status == UsageTransactionStatus.Pending
+                        ? item.EstimatedProviderCostUsd ?? 0m
+                        : 0m),
+                })
+                .SingleOrDefaultAsync(cancellationToken);
+            var featureTotals = await usage.GroupBy(item => item.Feature)
+                .Select(group => new
+                {
+                    Feature = group.Key,
+                    RequestCount = group.Count(),
+                    CompletedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Completed),
+                    FailedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
+                    PendingRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Pending),
+                    InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
+                    CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
+                    OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
+                    ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
+                    ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
+                    ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
+                    CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
+                })
+                .ToArrayAsync(cancellationToken);
+            return new AdminUsageOperationsDto(
+                totals?.RequestCount ?? 0,
+                totals?.CompletedRequestCount ?? 0,
+                totals?.FailedRequestCount ?? 0,
+                totals?.PendingRequestCount ?? 0,
+                totals?.InputTokens ?? 0,
+                totals?.CachedInputTokens ?? 0,
+                totals?.OutputTokens ?? 0,
+                totals?.ImageInputTokens ?? 0,
+                totals?.ImageOutputTokens ?? 0,
+                totals?.ProviderCostUsd ?? 0m,
+                totals?.CustomerChargesUsd ?? 0m,
+                totals?.OverReversedTransactionCount ?? 0,
+                totals?.ExcessReversedAmountUsd ?? 0m,
+                totals?.PendingEstimatedProviderCostUsd ?? 0m,
+                featureTotals.Select(item => new AdminUsageFeatureOperationsDto(
+                    item.Feature.ToString(), item.RequestCount, item.CompletedRequestCount, item.FailedRequestCount, item.PendingRequestCount,
+                    item.InputTokens, item.CachedInputTokens, item.OutputTokens, item.ImageInputTokens, item.ImageOutputTokens,
+                    item.ProviderCostUsd, item.CustomerChargesUsd))
+                    .OrderByDescending(item => item.RequestCount)
+                    .ThenBy(item => item.Feature)
+                    .ToArray());
+        }
+
         var summary = new UsageOperationTotals();
         var byFeature = new Dictionary<UsageFeature, UsageOperationTotals>();
         var rows = usage.Select(item => new

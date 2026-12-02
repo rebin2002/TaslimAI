@@ -21,10 +21,47 @@ public sealed class UsageController(
     {
         if (!await access.IsMemberAsync(GetUserId(), workspaceId, cancellationToken)) return Forbid();
 
-        var aggregate = new UsageSummaryAccumulator();
-        var rows = db.UsageTransactions.AsNoTracking()
-            .Where(transaction => transaction.WorkspaceId == workspaceId)
-            .Select(transaction => new
+        var usage = db.UsageTransactions.AsNoTracking()
+            .Where(transaction => transaction.WorkspaceId == workspaceId);
+        UsageSummaryDto summary;
+        if (db.Database.IsNpgsql())
+        {
+            // PostgreSQL numeric SUMs preserve the ledger's eight decimal places
+            // while keeping the workspace summary server-side and bounded.
+            var totals = await usage.GroupBy(_ => 1)
+                .Select(group => new
+                {
+                    TotalRequests = group.Count(),
+                    CompletedRequests = group.Count(item => item.Status == Domain.UsageTransactionStatus.Completed),
+                    FailedRequests = group.Count(item => item.Status == Domain.UsageTransactionStatus.Failed),
+                    CancelledRequests = group.Count(item => item.Status == Domain.UsageTransactionStatus.Cancelled),
+                    RefundedRequests = group.Count(item => item.Status == Domain.UsageTransactionStatus.Refunded),
+                    InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
+                    CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
+                    OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
+                    CustomerChargedAmount = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
+                    ReversalCreditAmount = group.Sum(item => item.ReversedAmount > item.ChargedAmount
+                        ? item.ReversedAmount - item.ChargedAmount
+                        : 0m),
+                })
+                .SingleOrDefaultAsync(cancellationToken);
+            summary = new UsageSummaryDto(
+                totals?.TotalRequests ?? 0,
+                totals?.CompletedRequests ?? 0,
+                totals?.FailedRequests ?? 0,
+                totals?.CancelledRequests ?? 0,
+                totals?.RefundedRequests ?? 0,
+                totals?.InputTokens ?? 0,
+                totals?.CachedInputTokens ?? 0,
+                totals?.OutputTokens ?? 0,
+                totals?.CustomerChargedAmount ?? 0m,
+                totals?.ReversalCreditAmount ?? 0m,
+                Domain.UsageChargeUnit.Usd.ToString());
+        }
+        else
+        {
+            var aggregate = new UsageSummaryAccumulator();
+            var rows = usage.Select(transaction => new
             {
                 transaction.Status,
                 transaction.InputTokens,
@@ -33,26 +70,26 @@ public sealed class UsageController(
                 transaction.ChargedAmount,
                 transaction.ReversedAmount,
             });
-
-        // Stream only the required columns so every provider retains exact ledger-scale decimal precision.
-        await foreach (var row in rows.AsAsyncEnumerable().WithCancellation(cancellationToken))
-        {
-            aggregate.Add(row.Status, row.InputTokens, row.CachedInputTokens, row.OutputTokens,
-                row.ChargedAmount, row.ReversedAmount);
+            // SQLite cannot SUM decimal values natively; stream only the required
+            // columns and keep the fallback's exact decimal accumulator.
+            await foreach (var row in rows.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            {
+                aggregate.Add(row.Status, row.InputTokens, row.CachedInputTokens, row.OutputTokens,
+                    row.ChargedAmount, row.ReversedAmount);
+            }
+            summary = new UsageSummaryDto(
+                aggregate.TotalRequests,
+                aggregate.CompletedRequests,
+                aggregate.FailedRequests,
+                aggregate.CancelledRequests,
+                aggregate.RefundedRequests,
+                aggregate.InputTokens,
+                aggregate.CachedInputTokens,
+                aggregate.OutputTokens,
+                aggregate.CustomerChargedAmount,
+                aggregate.ReversalCreditAmount,
+                Domain.UsageChargeUnit.Usd.ToString());
         }
-
-        var summary = new UsageSummaryDto(
-            aggregate.TotalRequests,
-            aggregate.CompletedRequests,
-            aggregate.FailedRequests,
-            aggregate.CancelledRequests,
-            aggregate.RefundedRequests,
-            aggregate.InputTokens,
-            aggregate.CachedInputTokens,
-            aggregate.OutputTokens,
-            aggregate.CustomerChargedAmount,
-            aggregate.ReversalCreditAmount,
-            Domain.UsageChargeUnit.Usd.ToString());
         return Ok(summary);
     }
 
