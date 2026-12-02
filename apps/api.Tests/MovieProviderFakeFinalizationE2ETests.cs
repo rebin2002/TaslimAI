@@ -152,10 +152,7 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
         Assert.Equal(GenerationJobStatus.Succeeded.ToString(), dialogueJob.Status);
         Assert.Single(dialogueJob.Outputs);
 
-        var dialogueClip = await MovieOperationalFixtures.GetAsync<MovieDialogueClipDto>(
-            client,
-            $"/api/movie-studio/clips/{firstVideo.ClipId}/dialogue");
-        var dialogueTake = dialogueClip.Lines.Single(item => item.Id == dialogueLine.Id).Takes.Single(item => item.Id == dialogueQueued.Take.Id);
+        var dialogueTake = await WaitForDialogueTakeAsync(client, firstVideo.ClipId, dialogueLine.Id, dialogueQueued.Take.Id);
         Assert.Equal(MovieDialogueTakeStatuses.Succeeded, dialogueTake.Status);
         Assert.Equal(dialogueJob.Id, dialogueTake.GenerationJobId);
         Assert.NotNull(dialogueTake.AssetId);
@@ -434,15 +431,23 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
                 includeApprovedSoundtrackCues = true,
             },
             idempotencyKey: "movie-fake-final-assembly-1");
-        Assert.Equal(MovieAssemblyStatuses.Queued, assembly.Status);
+        // The POST reads the committed assembly while its worker can already be rendering or finished.
+        Assert.NotNull(assembly.GenerationJobId);
+        Assert.Contains(assembly.Status,
+            new[] { MovieAssemblyStatuses.Queued, MovieAssemblyStatuses.Assembling, MovieAssemblyStatuses.Ready });
+        var expectedQc = assembly.Status == MovieAssemblyStatuses.Ready
+            ? MovieFinalAssemblyQcStatuses.Passed
+            : MovieFinalAssemblyQcStatuses.NotRun;
+        Assert.Equal(expectedQc, assembly.QcStatus);
         Assert.Equal(2, assembly.TimelineItemCount);
         Assert.Equal(2, assembly.AudioMixInputCount);
-        Assert.Equal(MovieFinalAssemblyQcStatuses.NotRun, assembly.QcStatus);
         Assert.Contains(firstVideo.Take.Id, assembly.SourceTakeIds);
         Assert.Contains(secondVideo.Take.Id, assembly.SourceTakeIds);
 
         var ready = await WaitForAssemblyAsync(client, assembly.Id);
         Assert.Equal(MovieAssemblyStatuses.Ready, ready.Status);
+        Assert.Equal(assembly.GenerationJobId, ready.GenerationJobId);
+        Assert.Equal(1, ready.AttemptCount);
         Assert.Equal(MovieFinalAssemblyQcStatuses.Passed, ready.QcStatus);
         Assert.Equal(100, ready.ProgressPercent);
         Assert.NotNull(ready.OutputAssetId);
@@ -537,6 +542,23 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
             .Where(item => item.SourceGenerationJobId == jobId)
             .Select(item => item.Id)
             .SingleAsync();
+    }
+
+    // The worker records the terminal job before publishing its dialogue take.
+    private static async Task<MovieDialogueTakeDto> WaitForDialogueTakeAsync(HttpClient client, Guid clipId, Guid lineId, Guid takeId)
+    {
+        string? lastStatus = null;
+        for (var attempt = 0; attempt < 240; attempt++)
+        {
+            var clip = await MovieOperationalFixtures.GetAsync<MovieDialogueClipDto>(
+                client, $"/api/movie-studio/clips/{clipId}/dialogue");
+            var take = clip.Lines.Single(line => line.Id == lineId).Takes.Single(item => item.Id == takeId);
+            lastStatus = take.Status;
+            if (take.Status is not (MovieDialogueTakeStatuses.Planned or MovieDialogueTakeStatuses.Queued or MovieDialogueTakeStatuses.Running))
+                return take;
+            await Task.Delay(25);
+        }
+        throw new TimeoutException($"Dialogue take {takeId} did not finish publication. Last status: {lastStatus}.");
     }
 
     private async Task<MovieClipDto> WaitForClipAsync(HttpClient client, Guid projectId, Guid clipId)
