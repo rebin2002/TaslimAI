@@ -234,17 +234,28 @@ public sealed class MovieMissingInsertDecisionService(
         if (timelineEntity is null || current is null || current.Id != decision.TimelineRevisionId || current.RevisionNumber != decision.TimelineRevisionNumber)
             throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision changed after this decision was reviewed.");
 
+        var continuityShotIds = new[] { decision.BeforeShotId, decision.AfterShotId, decision.AnchorShotId }
+            .Where(item => item.HasValue).Select(item => item!.Value).Distinct().ToArray();
+        await MovieShotPlanningWriteCoordination.LockAsync(db, continuityShotIds, cancellationToken);
+
         var package = decision.AnchorShotId is Guid anchorShotId
             ? await productionReferences.GetForShotAsync(userId, anchorShotId, cancellationToken)
             : null;
         if (package is null || !string.Equals(package.PackageHash, decision.ProductionKitHash, StringComparison.Ordinal))
             throw Conflict("MOVIE_INSERT_PRODUCTION_KIT_STALE", "The grounded Production Kit changed after this decision was reviewed.");
+        // Shot planning uses the same row locks, so the values checked here remain stable through
+        // publication; an earlier committed edit fails this equality check as stale.
         await ValidateContinuityAnchorsAsync(decision, cancellationToken);
         await LockSourceSelectAsync(decision.SelectedSelectId, cancellationToken);
         var source = await ValidateSourceAsync(decision, selectedTakeId, decision.SelectedSelectId, cancellationToken);
         var duration = source.SelectDurationMilliseconds ?? decision.DurationMilliseconds;
         if (duration != decision.DurationMilliseconds)
             throw Conflict("MOVIE_INSERT_SOURCE_RANGE_STALE", "The approved source range no longer matches the bounded proposal range.");
+        var gapDuration = (long)decision.TimelineOutMilliseconds - decision.TimelineInMilliseconds;
+        var insertEndLong = (long)decision.TimelineInMilliseconds + duration;
+        if (duration <= 0 || gapDuration <= 0 || duration > gapDuration || insertEndLong > int.MaxValue)
+            throw Conflict("MOVIE_INSERT_TIMELINE_RANGE_STALE", "The approved insert duration does not fit within the saved uncovered range.");
+        var insertEnd = (int)insertEndLong;
 
         var targetTrack = current.Tracks.SingleOrDefault(item => item.Id == decision.TrackId && item.Kind == MovieTimelineTrackKinds.Video);
         if (targetTrack is null || targetTrack.IsMuted)
@@ -282,12 +293,20 @@ public sealed class MovieMissingInsertDecisionService(
                     SourceTakeId = selectedTakeId,
                     SourceSelectId = source.SelectId,
                     TimelineInMilliseconds = decision.TimelineInMilliseconds,
-                    TimelineOutMilliseconds = decision.TimelineInMilliseconds + duration,
+                    TimelineOutMilliseconds = insertEnd,
                     SourceInMilliseconds = source.SelectId.HasValue ? null : 0,
                     SourceOutMilliseconds = source.SelectId.HasValue ? null : duration,
                     Label = "Server-approved minimal insert",
                     MetadataJson = JsonSerializer.Serialize(new { decisionId = decision.Id, contractVersion = decision.ContractVersion, providerNeutral = true }),
                 });
+                if (insertEnd < decision.TimelineOutMilliseconds)
+                    items.Add(new MovieTimelineItemRequest
+                    {
+                        Kind = MovieTimelineItemKinds.Gap,
+                        TimelineInMilliseconds = insertEnd,
+                        TimelineOutMilliseconds = decision.TimelineOutMilliseconds,
+                        Label = "Uncovered remainder of the approved insert gap",
+                    });
             }
             return new MovieTimelineTrackRequest
             {
