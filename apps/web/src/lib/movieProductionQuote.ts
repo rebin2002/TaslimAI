@@ -44,13 +44,17 @@ export function bindMovieProductionRenderQuote<T extends object>(
 }
 
 export function formatMovieProductionRenderQuote(quote: MovieProductionRenderQuote, locale: string): string {
+  return formatMovieQuoteAmount(quote.estimatedProviderCostUsd, quote.currency, locale);
+}
+
+export function formatMovieQuoteAmount(amount: number, currency: string, locale: string): string {
   try {
     return new Intl.NumberFormat(locale, {
       style: "currency",
-      currency: quote.currency,
+      currency,
       maximumFractionDigits: 8,
-    }).format(quote.estimatedProviderCostUsd);
+    }).format(amount);
   } catch {
-    return `${quote.currency} ${quote.estimatedProviderCostUsd.toFixed(8)}`;
+    return `${currency} ${amount.toFixed(8)}`;
   }
 }
