@@ -128,10 +128,74 @@ public sealed class MovieMissingInsertDecisionRequestApiTests : IClassFixture<Ge
             Id = takeId, MovieShotId = shotId, VersionNumber = 1, Label = "Selected test take",
             Status = MovieTakeStatuses.Selected, SelectedAt = now, CreatedAt = now, UpdatedAt = now,
         });
+
+        // Keep both review cases grounded on the project's single canonical timeline.
+        Guid revisionId;
+        int revisionNumber;
+        Guid trackId;
+        Guid gapItemId;
+        var timeline = await db.MovieTimelines.SingleOrDefaultAsync(item => item.MovieProjectId == movieProjectId);
+        if (timeline is null)
+        {
+            var timelineId = Guid.NewGuid();
+            revisionId = Guid.NewGuid();
+            revisionNumber = 1;
+            trackId = Guid.NewGuid();
+            gapItemId = Guid.NewGuid();
+            db.MovieTimelines.Add(new MovieTimeline
+            {
+                Id = timelineId, MovieProjectId = movieProjectId, CurrentRevisionNumber = 1, CreatedAt = now, UpdatedAt = now,
+                Revisions =
+                [
+                    new MovieTimelineRevision
+                    {
+                        Id = revisionId, MovieTimelineId = timelineId, RevisionNumber = 1, Status = MovieTimelineRevisionStatuses.Draft,
+                        DurationMilliseconds = 1_000, CreatedByUserId = ownerUserId, CreatedAt = now, UpdatedAt = now,
+                        Tracks =
+                        [
+                            new MovieTimelineTrack
+                            {
+                                Id = trackId, MovieTimelineRevisionId = revisionId, TrackNumber = 1,
+                                Kind = MovieTimelineTrackKinds.Video, CreatedAt = now, UpdatedAt = now,
+                                Items =
+                                [
+                                    new MovieTimelineItem
+                                    {
+                                        Id = gapItemId, MovieTimelineTrackId = trackId, Sequence = 1, Kind = MovieTimelineItemKinds.Gap,
+                                        TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000, DurationMilliseconds = 1_000,
+                                        CreatedAt = now, UpdatedAt = now,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            });
+            await db.SaveChangesAsync();
+            timeline = await db.MovieTimelines.SingleAsync(item => item.Id == timelineId);
+            timeline.CurrentRevisionId = revisionId;
+            await db.SaveChangesAsync();
+        }
+        else
+        {
+            revisionId = timeline.CurrentRevisionId
+                ?? throw new InvalidOperationException("The API fixture requires a canonical timeline revision.");
+            revisionNumber = timeline.CurrentRevisionNumber;
+            trackId = await db.MovieTimelineTracks
+                .Where(item => item.MovieTimelineRevisionId == revisionId && item.Kind == MovieTimelineTrackKinds.Video)
+                .Select(item => item.Id)
+                .SingleAsync();
+            gapItemId = await db.MovieTimelineItems
+                .Where(item => item.MovieTimelineTrackId == trackId && item.Kind == MovieTimelineItemKinds.Gap
+                    && item.TimelineInMilliseconds == 0 && item.TimelineOutMilliseconds == 1_000)
+                .Select(item => item.Id)
+                .SingleAsync();
+        }
+
         db.MovieMissingInsertDecisions.Add(new MovieMissingInsertDecision
         {
             Id = decisionId, MovieProjectId = movieProjectId, ProposalId = Guid.NewGuid(), GapId = Guid.NewGuid(),
-            TimelineRevisionId = Guid.NewGuid(), TimelineRevisionNumber = 1, TrackId = Guid.NewGuid(),
+            TimelineRevisionId = revisionId, TimelineRevisionNumber = revisionNumber, TrackId = trackId, AfterTimelineItemId = gapItemId,
             TimelineInMilliseconds = 0, TimelineOutMilliseconds = 1_000, SceneId = sceneId,
             AnchorShotId = shotId, AnchorTakeId = takeId, ProductionKitHash = "provider-free-test-kit",
             ContractVersion = MovieMissingInsertPlanner.ContractVersion, InsertType = MovieMissingInsertProposalTypes.Detail,
