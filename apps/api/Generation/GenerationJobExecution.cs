@@ -2825,8 +2825,8 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             : providerUsage?.ActualCost;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         // Durable cancellation has precedence. Research/Social additionally require this worker's live lease.
-        var failed = await db.GenerationJobs.Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running
-                && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested)
+        var failed = await db.GenerationJobs
+            .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested)
             .Where(item => !researchOrSocial || item.ClaimExpiresAt > now)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, GenerationJobStatus.Failed)
