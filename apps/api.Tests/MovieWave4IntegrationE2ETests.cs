@@ -248,7 +248,7 @@ public sealed class MovieWave4IntegrationE2ETests : IClassFixture<MovieWave4ApiF
     }
 
     [Fact]
-    public async Task Failed_audio_work_recovers_by_retry_without_charge_or_partial_asset()
+    public async Task Failed_audio_work_keeps_spend_pending_and_blocks_retry_without_a_receipt()
     {
         using var client = factory.CreateClient();
         factory.Scenarios[FakeProviderKind.Voice] = FakeProviderScenario.PermanentFailure;
@@ -270,19 +270,42 @@ public sealed class MovieWave4IntegrationE2ETests : IClassFixture<MovieWave4ApiF
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == failed.Id);
-            Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(usage.IsBillable);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Null(usage.CostBasis);
+            Assert.Null(usage.ActualRecordedAt);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+                .SingleAsync(item => item.GenerationJobId == failed.Id);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == failed.Id));
             Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == failed.Id));
         }
 
         factory.Scenarios[FakeProviderKind.Voice] = FakeProviderScenario.ImmediateSuccess;
-        var retry = await MovieOperationalFixtures.PostAsync<GenerationJobDto>(client, $"/api/generation/jobs/{failed.Id}/retry", null, idempotencyKey: "wave4-recovery-retry");
-        var recovered = await WaitForTerminalAsync(client, retry.Id);
-        Assert.Equal("Succeeded", recovered.Status);
-        Assert.Equal(failed.Id, recovered.RetryOfJobId);
-        Assert.NotEmpty(recovered.Outputs);
-        Assert.True(factory.Calls.Calls(FakeProviderKind.Voice) >= 2);
+        var voiceCallsBeforeRetry = factory.Calls.Calls(FakeProviderKind.Voice);
+        const string retryKey = "wave4-recovery-retry";
+        for (var replay = 0; replay < 2; replay++)
+        {
+            using var retry = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post,
+                $"/api/generation/jobs/{failed.Id}/retry", null, idempotencyKey: retryKey);
+            Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+            using var body = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
+            Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                body.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
+        Assert.Equal(voiceCallsBeforeRetry, factory.Calls.Calls(FakeProviderKind.Voice));
+        using (var verifyScope = factory.Services.CreateScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.IdempotencyKey == retryKey));
+            Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == failed.Id).ToListAsync());
+        }
     }
 
     private async Task<Guid> FindAssetIdAsync(Guid jobId)

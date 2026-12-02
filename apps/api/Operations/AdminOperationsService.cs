@@ -116,7 +116,7 @@ public sealed class AdminOperationsService(
         {
             var hasUnresolvedProviderAttempt = await db.GenerationProviderAttempts.AsNoTracking()
                 .AnyAsync(item => item.GenerationJobId == jobId
-                    && item.Status == GenerationProviderAttemptStatus.Started,
+                    && item.Status != GenerationProviderAttemptStatus.NotDispatched,
                     cancellationToken);
             if (hasUnresolvedProviderAttempt)
             {

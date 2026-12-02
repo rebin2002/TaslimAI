@@ -116,10 +116,8 @@ public sealed class VoiceGenerationTests : IClassFixture<VoiceGenerationApiFacto
         Assert.Equal(project.Id, stored.StoredFile.ProjectId);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
         Assert.Equal(UsageFeature.Voice, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0.004m, usage.ProviderCostUsd);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
 
         using var other = factory.CreateClient();
         await Register(other, "Other Voice User", "en");
@@ -234,8 +232,8 @@ public sealed class VoiceGenerationCancellationTests : IClassFixture<VoiceBlocki
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
         Assert.Equal(UsageFeature.Voice, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
     }
 

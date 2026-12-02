@@ -28,10 +28,10 @@ namespace Taslim.Api.Tests;
 /// the <c>research.generate</c> lane and touches no production file and no other test file.
 ///
 /// Proven here, deterministically and provider-free:
-/// 1. a cancellation committed before the Research publication phase finalizes the provider
-///    attempt exactly once as Cancelled (fence exit 1);
+/// 1. a cancellation committed before the Research publication phase records the provider
+///    attempt exactly once as SpendPending (fence exit 1);
 /// 2. a cancellation committed while the delayed Research PDF publish callback is in flight
-///    discards the publication, still finalizes the attempt exactly once, and never exposes a
+///    discards the publication, still records the attempt exactly once as SpendPending, and never exposes a
 ///    downloadable artifact (fence exit 2 / linked-token path);
 /// 3. a late success callback cannot reopen the terminal attempt or book provider cost;
 /// 4. a legitimate same-idempotency-key replay after the cancel returns the cancelled job,
@@ -208,7 +208,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Research_cancellation_committed_before_publication_starts_finalizes_the_provider_attempt_once_as_cancelled()
+    public async Task Research_cancellation_before_publication_keeps_spend_pending_and_unpublished()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -236,20 +236,20 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
         Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
 
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-        Assert.Equal("Cancelled", attempt.ResultClassification);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Equal("SpendPending", attempt.ResultClassification);
         Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
         Assert.Null(attempt.ActualProviderCostUsd);
         Assert.False(attempt.ActualProviderCostKnown);
         Assert.NotNull(attempt.CompletedAt);
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Research_cancellation_committed_during_the_delayed_pdf_publish_callback_finalizes_the_attempt_once_and_never_publishes()
+    public async Task Research_cancellation_during_pdf_publication_keeps_spend_pending_and_never_publishes()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -280,19 +280,19 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
 
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
         Assert.Equal(1, attempt.AttemptNumber);
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-        Assert.Equal("Cancelled", attempt.ResultClassification);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Equal("SpendPending", attempt.ResultClassification);
         Assert.Null(attempt.ActualProviderCostUsd);
         Assert.False(attempt.ActualProviderCostKnown);
         Assert.NotNull(attempt.CompletedAt);
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Late_pdf_publish_success_callback_after_a_cancelled_research_export_cannot_reopen_the_attempt_or_book_cost()
+    public async Task Late_pdf_publish_success_callback_after_cancellation_cannot_overwrite_SpendPending_or_book_cost()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -317,7 +317,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         }
 
         // The shape of a delayed PDF publish-completion callback (or a retrying resilience
@@ -337,8 +337,8 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.Equal("Cancelled", attempt.ResultClassification);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Equal("SpendPending", attempt.ResultClassification);
             Assert.Null(attempt.ActualProviderCostUsd);
             Assert.False(attempt.ActualProviderCostKnown);
             Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
@@ -346,13 +346,13 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
             Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-            Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
         }
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Same_idempotency_key_replay_after_a_cancelled_research_export_reuses_the_job_without_double_charge_or_revival()
+    public async Task Same_idempotency_key_replay_after_cancellation_reuses_the_job_without_duplicate_reservation_or_revival()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -371,7 +371,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
 
         // A legitimate retry that reuses the same idempotency key replays the cancelled job
         // instead of queueing a second execution: one job row for the key, one attempt, and
-        // exactly one cancelled reservation with zero charge.
+        // exactly one pending reservation with zero customer charge.
         var replayResponse = await SendWithCsrf(client, HttpMethod.Post, "/api/research-generation/jobs", BuildResearchPayload(auth.PersonalWorkspace.Id), idempotencyKey);
         Assert.Equal(HttpStatusCode.Accepted, replayResponse.StatusCode);
         var replayed = (await replayResponse.Content.ReadFromJsonAsync<CreateResearchGenerationResponse>())!;
@@ -389,7 +389,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
             Assert.Equal(1, attempt.AttemptNumber);
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
             Assert.Null(attempt.ActualProviderCostUsd);
             Assert.False(attempt.ActualProviderCostKnown);
 
@@ -399,7 +399,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
             var reservations = await db.UsageTransactions.AsNoTracking()
                 .Where(item => item.RequestId == $"generation:{created.Job.Id:N}").ToListAsync();
             var reservation = Assert.Single(reservations);
-            Assert.Equal(UsageTransactionStatus.Cancelled, reservation.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
             Assert.Equal(0m, reservation.ChargedAmount);
         }
 

@@ -99,7 +99,16 @@ public sealed class UsageCostControl(
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
         var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, window)
-            .Select(cost => new { Cost = cost, Unknown = false });
+            .Select(attempt => new
+            {
+                Cost = attempt.EstimatedProviderCostKnown
+                    && attempt.EstimatedProviderCostUsd.HasValue
+                    && attempt.EstimatedProviderCostUsd.Value >= 0m
+                        ? attempt.EstimatedProviderCostUsd.Value : 0m,
+                Unknown = !attempt.EstimatedProviderCostKnown
+                    || !attempt.EstimatedProviderCostUsd.HasValue
+                    || attempt.EstimatedProviderCostUsd.Value < 0m,
+            });
         var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
         return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
     }

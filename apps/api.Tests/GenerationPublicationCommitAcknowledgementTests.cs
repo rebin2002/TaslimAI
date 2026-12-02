@@ -246,7 +246,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         => AssertUnknownPublicationOutcomeRecoveryAsync(PublicationCommitFaultMode.AfterCommit, "document-committed-unreadable");
 
     [Fact(Timeout = 90_000)]
-    public async Task Document_lost_publication_commit_ack_reconciles_job_usage_output_attempt_and_late_receipt()
+    public async Task Document_lost_publication_commit_ack_reconciles_output_and_keeps_provider_spend_pending()
     {
         using var factory = new DocumentPublicationCommitAckApiFactory();
         using (var setup = factory.Services.CreateScope())
@@ -265,7 +265,6 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         gate.ReleasePublisher();
         await WaitForCommitFaultAsync(factory.CommitFault);
 
-        const decimal durableReceipt = 0.0047m;
         using (var verification = factory.CreateVerificationContext())
         {
             await AssertDurableSuccessAsync(verification, jobId);
@@ -275,24 +274,18 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             Assert.False(attempt.ActualProviderCostKnown);
             Assert.Null(attempt.ActualProviderCostUsd);
 
-            var affected = await verification.GenerationProviderAttempts
-                .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
-                .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(item => item.ActualProviderCostUsd, (decimal?)durableReceipt)
-                    .SetProperty(item => item.ActualProviderCostKnown, true));
-            Assert.Equal(1, affected);
         }
 
         factory.CommitFault.ReleaseAfterCommit();
         var terminal = await WaitForTerminalAsync(client, jobId);
         Assert.Equal(GenerationJobStatus.Succeeded.ToString(), terminal.Status);
         var finalized = await WaitForAttemptTerminalAsync(factory, jobId);
-        Assert.Equal(GenerationProviderAttemptStatus.Succeeded, finalized.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, finalized.Status);
         Assert.Equal(1, finalized.AttemptNumber);
-        Assert.Equal("Succeeded", finalized.ResultClassification);
+        Assert.Equal("SpendPending", finalized.ResultClassification);
         Assert.Null(finalized.FailureCode);
-        Assert.True(finalized.ActualProviderCostKnown);
-        Assert.Equal(durableReceipt, finalized.ActualProviderCostUsd);
+        Assert.False(finalized.ActualProviderCostKnown);
+        Assert.Null(finalized.ActualProviderCostUsd);
         Assert.NotNull(finalized.CompletedAt);
 
         using var finalVerification = factory.CreateVerificationContext();
@@ -336,9 +329,10 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         Assert.Equal(GenerationJobStatus.Succeeded.ToString(), terminal.Status);
         var finalized = await WaitForAttemptTerminalAsync(factory, jobId);
         Assert.Equal(1, finalized.AttemptNumber);
-        Assert.Equal(GenerationProviderAttemptStatus.Succeeded, finalized.Status);
-        Assert.True(finalized.ActualProviderCostKnown);
-        Assert.Equal(0.0011m, finalized.ActualProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, finalized.Status);
+        Assert.Equal("SpendPending", finalized.ResultClassification);
+        Assert.False(finalized.ActualProviderCostKnown);
+        Assert.Null(finalized.ActualProviderCostUsd);
 
         using var finalVerification = factory.CreateVerificationContext();
         await AssertDurableSuccessAsync(finalVerification, jobId);
@@ -379,12 +373,12 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
 
         var usage = Assert.Single(await verification.UsageTransactions.AsNoTracking()
             .Where(item => item.RequestId == $"generation:{jobId:N}").ToListAsync());
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.False(usage.IsBillable);
 
         var attempt = await WaitForAttemptTerminalAsync(factory, jobId);
-        Assert.Equal(GenerationProviderAttemptStatus.Failed, attempt.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         Assert.Equal(1, attempt.AttemptNumber);
         Assert.NotNull(attempt.FailureCode);
         Assert.NotNull(attempt.CompletedAt);
@@ -653,7 +647,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         Assert.True(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == jobId));
         var usage = Assert.Single(await db.UsageTransactions.AsNoTracking()
             .Where(item => item.RequestId == $"generation:{jobId:N}").ToListAsync());
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
     }
 
     private static async Task<List<StoredFile>> GetPublishedFilesAsync(TaslimDbContext db, Guid jobId)

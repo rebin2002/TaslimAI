@@ -382,6 +382,7 @@ public sealed class GenerationJobConcurrencyIdempotencyTests : IClassFixture<Gen
         Assert.Equal(1, await db.GenerationJobs.AsNoTracking().CountAsync(job => job.IdempotencyKey == key));
         Assert.Equal(1, await db.GenerationJobOutputs.AsNoTracking().CountAsync(item => item.GenerationJobId == terminal.Id));
         Assert.Equal(1, await db.Assets.AsNoTracking().CountAsync(item => item.SourceGenerationJobId == terminal.Id));
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == terminal.Id).ToListAsync());
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == terminal.Id);
         Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
@@ -404,6 +405,180 @@ public sealed class GenerationJobConcurrencyIdempotencyTests : IClassFixture<Gen
         Assert.Equal(expected.FailedAt, actual.FailedAt);
         Assert.Equal(expected.RetryOfJobId, actual.RetryOfJobId);
         Assert.Equal(expected.RetryCount, actual.RetryCount);
+    }
+
+    [Fact]
+    public async Task Lost_provider_reply_keeps_the_reservation_pending_and_blocks_a_paid_retry()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, $"provider-receipt-lost-reply-{Guid.NewGuid():N}@example.com");
+        var source = await CreateTerminalSourceWithAttemptAsync(
+            client, auth.PersonalWorkspace.Id, GenerationJobStatus.Cancelled,
+            GenerationProviderAttemptStatus.Started, null, false, "execution-lost-reply");
+
+        await AssertProviderReceiptRequiredAsync(client, source.Id);
+        using var verifyScope = factory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.Null(attempt.ActualProviderCostUsd);
+    }
+
+    [Theory]
+    [InlineData(GenerationJobStatus.Failed, GenerationProviderAttemptStatus.Failed, 0.0042, true)]
+    [InlineData(GenerationJobStatus.Cancelled, GenerationProviderAttemptStatus.Cancelled, 0.0, true)]
+    [InlineData(GenerationJobStatus.Failed, GenerationProviderAttemptStatus.Rejected, 0.0042, true)]
+    public async Task Adapter_reported_matching_cost_or_inferred_zero_is_not_a_verified_provider_receipt(
+        GenerationJobStatus jobStatus,
+        GenerationProviderAttemptStatus attemptStatus,
+        double reportedCost,
+        bool costKnown)
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, $"provider-receipt-unverified-{Guid.NewGuid():N}@example.com");
+        var source = await CreateTerminalSourceWithAttemptAsync(
+            client, auth.PersonalWorkspace.Id, jobStatus, attemptStatus,
+            (decimal)reportedCost, costKnown, "execution-reported-only");
+
+        await AssertProviderReceiptRequiredAsync(client, source.Id);
+        using var verifyScope = factory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        Assert.Equal(attemptStatus, attempt.Status);
+        Assert.True(attempt.ActualProviderCostKnown);
+        Assert.Equal((decimal)reportedCost, attempt.ActualProviderCostUsd);
+        Assert.Equal(UsageCurrencies.Usd, attempt.Currency);
+    }
+
+    [Fact]
+    public async Task Conflicting_duplicate_internal_finalizations_are_idempotent_but_do_not_release_the_hold()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, $"provider-receipt-duplicate-{Guid.NewGuid():N}@example.com");
+        var source = await CreateTerminalSourceWithAttemptAsync(
+            client, auth.PersonalWorkspace.Id, GenerationJobStatus.Failed,
+            GenerationProviderAttemptStatus.Started, null, false, "execution-duplicate-test");
+
+        using (var firstScope = factory.Services.CreateScope())
+        using (var secondScope = factory.Services.CreateScope())
+        {
+            var firstDb = firstScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var secondDb = secondScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var firstCopy = await firstDb.GenerationProviderAttempts.SingleAsync(item => item.GenerationJobId == source.Id);
+            var staleCopy = await secondDb.GenerationProviderAttempts.SingleAsync(item => item.GenerationJobId == source.Id);
+            var firstBudget = firstScope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+            var secondBudget = secondScope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+
+            await firstBudget.CompleteAttemptAsync(firstCopy, 0.0042m, true,
+                GenerationProviderAttemptStatus.Failed, "PROVIDER_TIMEOUT", CancellationToken.None);
+            await secondBudget.CompleteAttemptAsync(staleCopy, 0.0009m, true,
+                GenerationProviderAttemptStatus.Failed, "CONFLICTING_REPLAY", CancellationToken.None);
+        }
+
+        await AssertProviderReceiptRequiredAsync(client, source.Id);
+        using var verifyScope = factory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var durableAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.Failed, durableAttempt.Status);
+        Assert.Equal(0.0042m, durableAttempt.ActualProviderCostUsd);
+        Assert.True(durableAttempt.ActualProviderCostKnown);
+    }
+
+    [Fact]
+    public async Task Foreign_execution_evidence_with_the_same_provider_execution_id_cannot_clear_the_original_hold()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, $"provider-receipt-foreign-{Guid.NewGuid():N}@example.com");
+        const string sharedExecutionId = "provider-execution-id-not-unique-across-scope";
+        var source = await CreateTerminalSourceWithAttemptAsync(
+            client, auth.PersonalWorkspace.Id, GenerationJobStatus.Cancelled,
+            GenerationProviderAttemptStatus.Started, null, false, sharedExecutionId);
+        var foreign = await CreateTerminalSourceWithAttemptAsync(
+            client, auth.PersonalWorkspace.Id, GenerationJobStatus.Failed,
+            GenerationProviderAttemptStatus.Succeeded, 0.0042m, true, sharedExecutionId);
+
+        Assert.NotEqual(source.Id, foreign.Id);
+        await AssertProviderReceiptRequiredAsync(client, source.Id);
+        using var verifyScope = factory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var sourceAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        var foreignAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == foreign.Id);
+        Assert.Equal(sharedExecutionId, sourceAttempt.ProviderExecutionId);
+        Assert.Equal(sharedExecutionId, foreignAttempt.ProviderExecutionId);
+        Assert.NotEqual(sourceAttempt.GenerationJobId, foreignAttempt.GenerationJobId);
+        Assert.Equal(GenerationProviderAttemptStatus.Started, sourceAttempt.Status);
+        Assert.True(foreignAttempt.ActualProviderCostKnown);
+    }
+
+    private async Task<GenerationJobDto> CreateTerminalSourceWithAttemptAsync(
+        HttpClient client,
+        Guid workspaceId,
+        GenerationJobStatus jobStatus,
+        GenerationProviderAttemptStatus attemptStatus,
+        decimal? reportedCost,
+        bool costKnown,
+        string providerExecutionId)
+    {
+        var created = await SendCreateAsync(client, new
+        {
+            workspaceId,
+            jobType = GenerationJobTypes.SystemTest,
+            inputJson = "{\"purpose\":\"provider-receipt-hold\"}",
+        }, $"provider-receipt-source-{Guid.NewGuid():N}");
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var job = await db.GenerationJobs.SingleAsync(item => item.Id == created.Id);
+        var now = DateTime.UtcNow;
+        job.Status = jobStatus;
+        job.ClaimExpiresAt = null;
+        job.FailedAt = jobStatus == GenerationJobStatus.Failed ? now : null;
+        job.CancelledAt = jobStatus == GenerationJobStatus.Cancelled ? now : null;
+        db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = job.Id,
+            JobConcurrencyToken = job.ConcurrencyToken,
+            IdempotencyKey = $"generation:{job.Id:N}:attempt:1",
+            Capability = job.JobType,
+            AttemptNumber = 1,
+            Provider = "openai",
+            Model = "test-model",
+            ProviderExecutionId = providerExecutionId,
+            Status = attemptStatus,
+            ResultClassification = attemptStatus.ToString(),
+            EstimatedProviderCostUsd = 0.02m,
+            EstimatedProviderCostKnown = true,
+            ActualProviderCostUsd = reportedCost,
+            ActualProviderCostKnown = costKnown,
+            Currency = UsageCurrencies.Usd,
+            FinalizationKey = $"generation:{job.Id:N}:attempt:1",
+            StartedAt = now.AddMinutes(-1),
+            CompletedAt = attemptStatus == GenerationProviderAttemptStatus.Started ? null : now,
+        });
+        await db.SaveChangesAsync();
+        return created;
+    }
+
+    private async Task AssertProviderReceiptRequiredAsync(HttpClient client, Guid jobId)
+    {
+        var retryKey = $"provider-receipt-blocked-retry-{Guid.NewGuid():N}";
+        using var response = await SendWithCsrfAsync(client, HttpMethod.Post,
+            $"/api/generation/jobs/{jobId}/retry", null, retryKey);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+            body.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        using var verifyScope = factory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+        Assert.Equal(0m, reservation.ChargedAmount);
+        Assert.False(reservation.IsBillable);
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.IdempotencyKey == retryKey));
+        Assert.Equal(1, await db.GenerationJobs.AsNoTracking().CountAsync(item => item.Id == jobId));
     }
 
     private static async Task<GenerationJobDto> SendCreateAsync(HttpClient client, object payload, string idempotencyKey)
@@ -614,20 +789,10 @@ public sealed class GenerationJobClaimFencingTests
             Assert.Equal(1, expired);
 
             // This regression uses only the built-in deterministic system.test handler;
-            // it never submits work to an external provider. Resolve its synthetic
-            // attempt before simulating lease recovery so the production guard remains
-            // conservative for every genuinely ambiguous Started provider attempt.
-            var syntheticAttempt = await db.GenerationProviderAttempts
-                .SingleAsync(item => item.GenerationJobId == jobId && item.Status == GenerationProviderAttemptStatus.Started);
-            Assert.Equal(GenerationJobTypes.SystemTest, syntheticAttempt.Capability);
-            Assert.Equal("selected", syntheticAttempt.Provider);
-            await scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>().CompleteAttemptAsync(
-                syntheticAttempt,
-                actualProviderCostUsd: 0m,
-                actualCostKnown: true,
-                GenerationProviderAttemptStatus.Failed,
-                failureCode: "SYNTHETIC_PROVIDER_FREE_ATTEMPT_RESOLVED",
-                CancellationToken.None);
+            // it never submits work to an external provider and must not create a
+            // synthetic spend attempt or rely on a fabricated zero-cost settlement.
+            Assert.False(await db.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == jobId));
         }
 
         GenerationJob? recovered = null;
@@ -679,9 +844,9 @@ public sealed class GenerationJobClaimFencingTests
         Assert.Equal(1, await finalDb.StoredFiles.AsNoTracking().CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         Assert.Single(terminal.Outputs);
 
-        // The double execution really happened (two provider attempts), yet the
-        // reservation settled once and nothing was charged for the aborted claim.
-        Assert.Equal(2, await finalDb.GenerationProviderAttempts.AsNoTracking().CountAsync(item => item.GenerationJobId == jobId));
+        // The deterministic system.test handler is provider-free, so the concurrent
+        // executions must not create synthetic attempt rows or fabricated settlement proof.
+        Assert.Equal(0, await finalDb.GenerationProviderAttempts.AsNoTracking().CountAsync(item => item.GenerationJobId == jobId));
         var usage = await finalDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);

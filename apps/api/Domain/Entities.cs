@@ -142,6 +142,7 @@ public static class GenerationJobOutputTypes
 public static class GenerationJobErrorCodes
 {
     public const string TypeNotSupported = "JOB_TYPE_NOT_SUPPORTED";
+    public const string ProviderSpendReceiptRequired = "PROVIDER_SPEND_RECEIPT_REQUIRED";
     public const string Cancelled = "JOB_CANCELLED";
     public const string Poisoned = "JOB_POISONED";
     public const string RetryExhausted = Poisoned;
@@ -661,6 +662,8 @@ public enum GenerationProviderAttemptStatus
     Succeeded,
     Failed,
     Cancelled,
+    SpendPending,
+    NotDispatched,
     Rejected,
 }
 

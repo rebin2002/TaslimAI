@@ -89,7 +89,8 @@ public sealed record ProviderHealthSignal(
 public sealed record ProviderResilienceFailure(
     ProviderAttemptResultCategory Category,
     string? Code = null,
-    string? SafeMessage = null);
+    string? SafeMessage = null,
+    bool WasDispatched = true);
 
 public sealed record ProviderExecutionContext(
     Guid GenerationJobId,
@@ -123,11 +124,14 @@ public interface IResilientProvider<TInput, TOutput>
     Task<ProviderExecutionSuccess<TOutput>> ExecuteAsync(ProviderExecutionContext context, TInput input, CancellationToken cancellationToken);
 }
 
-public sealed class ProviderResilienceException(ProviderAttemptResultCategory category, string? code = null, string? safeMessage = null) : Exception(safeMessage)
+public sealed class ProviderResilienceException(ProviderAttemptResultCategory category, string? code = null, string? safeMessage = null, bool wasDispatched = true) : Exception(safeMessage)
 {
     public ProviderAttemptResultCategory Category { get; } = category;
     public string? Code { get; } = code;
     public string? SafeMessage { get; } = safeMessage;
+    // Adapters may set false only when they can prove ExecuteAsync failed before
+    // submitting any request to the provider. The conservative default is dispatched.
+    public bool WasDispatched { get; } = wasDispatched;
 }
 
 public sealed class StaleProviderWorkerException : Exception
@@ -199,7 +203,7 @@ public interface IProviderResilienceStore
     Task CompleteFinalizationAsync(Guid generationJobId, Guid jobConcurrencyToken, string idempotencyKey, ProviderAttemptResultCategory result, CancellationToken cancellationToken = default, string? errorCode = null);
     Task<ProviderAttemptHistory> ReadAttemptHistoryAsync(Guid generationJobId, string idempotencyKey, CancellationToken cancellationToken = default);
     Task<ProviderAttemptRecord> StartAttemptAsync(Guid generationJobId, Guid jobConcurrencyToken, string idempotencyKey, string capability, string providerKey, int attemptNumber, bool isRetry, bool isFallback, DateTime startedAt, CancellationToken cancellationToken = default, decimal? reservedCostUsd = null);
-    Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null);
+    Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, bool wasDispatched = true);
     Task<ProviderCircuitAdmission> TryAcquireCircuitAsync(string providerKey, string capability, DateTime now, TimeSpan probeLease, CancellationToken cancellationToken = default);
     Task RecordCircuitSuccessAsync(string providerKey, string capability, DateTime now, CancellationToken cancellationToken = default);
     Task RecordCircuitFailureAsync(string providerKey, string capability, DateTime now, int failureThreshold, TimeSpan openDuration, CancellationToken cancellationToken = default);
@@ -223,7 +227,7 @@ public static class ProviderFailureClassifier
 {
     public static ProviderResilienceFailure Classify(Exception exception) => exception switch
     {
-        ProviderResilienceException provider => new(provider.Category, provider.Code, provider.SafeMessage),
+        ProviderResilienceException provider => new(provider.Category, provider.Code, provider.SafeMessage, provider.WasDispatched),
         TimeoutException => new(ProviderAttemptResultCategory.TimedOut, "PROVIDER_TIMEOUT"),
         HttpRequestException => new(ProviderAttemptResultCategory.TransientFailure, "PROVIDER_NETWORK_FAILURE"),
         OperationCanceledException => new(ProviderAttemptResultCategory.Cancelled, "CANCELLED"),
@@ -245,20 +249,20 @@ public static class ProviderRetryPolicy
     /// <summary>
     /// Outcomes that do not prove the provider rejected the submission before taking
     /// it on. A timeout or a transport failure can happen after the provider has
-    /// already accepted the work, so a second request for the same generation is a
-    /// duplicate paid submission unless the provider de-duplicates the key.
+    /// already accepted paid work. Without a matching spend receipt, do not make
+    /// another dispatch even when the adapter claims idempotency support.
     /// </summary>
     public static bool IsResubmissionAmbiguous(ProviderAttemptResultCategory category) => category is
         ProviderAttemptResultCategory.TransientFailure or
         ProviderAttemptResultCategory.TimedOut;
 
     /// <summary>
-    /// Retry admission for one selected provider. The category alone is not enough:
-    /// when the provider has declared it cannot de-duplicate the idempotency key, an
-    /// ambiguous outcome must fail closed instead of resubmitting accepted work.
+    /// Provider-call retries are permitted only when trusted adapter code explicitly
+    /// proves the request was not dispatched. Idempotency support alone does not prove
+    /// final provider spend or explicit no-spend.
     /// </summary>
-    public static bool IsRetryable(ProviderAttemptResultCategory category, bool providerSupportsIdempotency) =>
-        IsRetryable(category) && (providerSupportsIdempotency || !IsResubmissionAmbiguous(category));
+    public static bool IsRetryable(ProviderAttemptResultCategory category, bool wasDispatched) =>
+        !wasDispatched && IsRetryable(category);
 
     public static TimeSpan GetDelay(ProviderResilienceOptions options, int retryOrdinal)
     {
@@ -373,8 +377,6 @@ public sealed class ProviderResilienceOrchestrator(
         }
 
         var boundedProviders = providers.Take(Math.Max(1, settings.MaxProviders)).ToArray();
-        string? uncertainProviderKey = null;
-        decimal? uncertainProviderCost = null;
         var attemptCount = history.LastAttemptNumber;
         var hasSelectedProvider = history.TriedProviders.Count > 0;
         ProviderAttemptResultCategory? lastCategory = history.LastCategory;
@@ -392,8 +394,7 @@ public sealed class ProviderResilienceOrchestrator(
             {
                 // An alias/duplicate route entry must not submit to the same provider again.
                 if (history.TriedProviders.Count > 0 && !requirements.AllowFallback) break;
-                if (history.TriedProviders.Contains(provider.Key.Trim())
-                    || string.Equals(uncertainProviderKey, provider.Key.Trim(), StringComparison.OrdinalIgnoreCase))
+                if (history.TriedProviders.Contains(provider.Key.Trim()))
                     continue;
 
                 if (!provider.CanHandle(requirements.Capability, input))
@@ -421,8 +422,7 @@ public sealed class ProviderResilienceOrchestrator(
                     continue;
                 }
 
-                if ((uncertainProviderKey is not null && (uncertainProviderCost is null || profile.EstimatedCostUsd is null))
-                    || (profile.EstimatedCostUsd is null && (requirements.MaxEstimatedCostUsd == 0m || settings.MaxEstimatedCostUsd == 0m)))
+                if (profile.EstimatedCostUsd is null && (requirements.MaxEstimatedCostUsd == 0m || settings.MaxEstimatedCostUsd == 0m))
                 {
                     lastCategory = ProviderAttemptResultCategory.CostGuardRejected;
                     lastCode = "COST_ESTIMATE_REQUIRED";
@@ -460,7 +460,8 @@ public sealed class ProviderResilienceOrchestrator(
                         0,
                         null,
                         timeProvider.GetUtcNow().UtcDateTime,
-                        cancellationToken);
+                        cancellationToken,
+                        wasDispatched: false);
                     lastCategory = ProviderAttemptResultCategory.CircuitOpen;
                     lastCode = "CIRCUIT_OPEN";
                     lastProvider = provider.Key;
@@ -481,7 +482,6 @@ public sealed class ProviderResilienceOrchestrator(
                     profile,
                     attempts,
                     cancellationToken);
-                var dispatched = attempts.Count > attemptCount;
                 attemptCount = attempts.Count;
                 if (providerResult.Succeeded)
                 {
@@ -501,15 +501,10 @@ public sealed class ProviderResilienceOrchestrator(
                 lastCategory = providerResult.Category;
                 lastCode = providerResult.ErrorCode;
                 lastProvider = providerResult.ProviderKey;
-                // Once acceptance is uncertain, only one additional vendor may be
-                // contacted. A candidate rejected before dispatch does not use that slot.
-                if (attempts.RejectedAfterSuccess || (uncertainProviderKey is not null && dispatched))
+                // Acceptance uncertainty is an unresolved provider-spend hold. Neither
+                // same-job resubmission nor fallback may issue another paid dispatch.
+                if (attempts.RejectedAfterSuccess || attempts.UncertainAttemptId is not null)
                     break;
-                if (attempts.UncertainAttemptId is not null)
-                {
-                    uncertainProviderKey = provider.Key.Trim();
-                    uncertainProviderCost = profile.EstimatedCostUsd;
-                }
                 if (providerResult.Category is ProviderAttemptResultCategory.InvalidUserInput
                     or ProviderAttemptResultCategory.ValidationRejected
                     or ProviderAttemptResultCategory.Cancelled)
@@ -589,13 +584,13 @@ public sealed class ProviderResilienceOrchestrator(
                 !isPrimary,
                 timeProvider.GetUtcNow().UtcDateTime,
                 cancellationToken,
-                reservedCostUsd: attempts.UncertainAttemptId is null ? profile.EstimatedCostUsd : 0m);
+                reservedCostUsd: profile.EstimatedCostUsd);
             var stopwatch = Stopwatch.StartNew();
             ProviderAttemptResultCategory category;
             string? code = null;
             TOutput? value = default;
             decimal? attemptCost = null;
-            var accepted = false;
+            var wasDispatched = true;
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -612,7 +607,6 @@ public sealed class ProviderResilienceOrchestrator(
                         profile.EstimatedCostUsd),
                     input,
                     timeout.Token);
-                accepted = true;
                 attemptCost = success.EstimatedCostUsd ?? profile.EstimatedCostUsd;
                 if (ExceedsCostLimit(cumulativeCost, attemptCost, maxCost))
                 {
@@ -637,6 +631,7 @@ public sealed class ProviderResilienceOrchestrator(
                 var failure = ProviderFailureClassifier.Classify(exception);
                 category = failure.Category;
                 code = failure.Code;
+                wasDispatched = failure.WasDispatched;
                 logger.LogWarning(
                     "Provider attempt failed with sanitized category. ProviderKey={ProviderKey}; Capability={Capability}; ExceptionType={ExceptionType}; Category={Category}",
                     provider.Key,
@@ -645,18 +640,13 @@ public sealed class ProviderResilienceOrchestrator(
                     category);
             }
             stopwatch.Stop();
-            // Retries use the same vendor key. Carry one uncertain reservation
-            // until an accepted result replaces it with the vendor's reported cost.
-            var replacedReservation = accepted ? attempts.UncertainAttemptId : null;
-            if (ProviderRetryPolicy.IsResubmissionAmbiguous(category))
+            // Unless trusted adapter code proves no request was submitted, any
+            // non-success may have followed accepted paid work. Keep the estimate
+            // reserved; adapter fields are estimates, never final billing evidence.
+            if (category != ProviderAttemptResultCategory.Success && wasDispatched)
             {
-                attemptCost = attempts.UncertainAttemptId is null ? profile.EstimatedCostUsd : 0m;
+                attemptCost ??= profile.EstimatedCostUsd;
                 attempts.UncertainAttemptId ??= attempt.Id;
-            }
-            else if (category == ProviderAttemptResultCategory.Cancelled)
-            {
-                // Cancellation may arrive after the vendor accepted the request.
-                attemptCost = attempts.UncertainAttemptId is null ? profile.EstimatedCostUsd : 0m;
             }
             await store.CompleteAttemptAsync(
                 attempt,
@@ -666,16 +656,14 @@ public sealed class ProviderResilienceOrchestrator(
                 attemptCost,
                 timeProvider.GetUtcNow().UtcDateTime,
                 cancellationToken,
-                replacedReservation);
+                wasDispatched);
             if (category == ProviderAttemptResultCategory.Success)
                 return new(category, value, null, attempts.Count, provider.Key);
 
             last = new(category, default, code, attempts.Count, provider.Key);
-            // A provider that cannot de-duplicate the key is only ever re-sent an
-            // outcome that proves it refused the request before accepting it. Anything
-            // else fails closed here rather than creating a second paid submission
-            // for the same generation job.
-            if (!ProviderRetryPolicy.IsRetryable(category, profile.SupportsIdempotency) || providerAttempt >= maxAttempts)
+            // A same-provider retry is safe only when trusted adapter code proved the
+            // prior attempt was not dispatched. Provider idempotency is not spend proof.
+            if (!ProviderRetryPolicy.IsRetryable(category, wasDispatched) || providerAttempt >= maxAttempts)
                 break;
 
             var backoff = ProviderRetryPolicy.GetDelay(settings, providerAttempt - 1);

@@ -167,7 +167,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             Assert.False(durableAttempt.ActualProviderCostKnown);
             Assert.Null(durableAttempt.ActualProviderCostUsd);
 
-            // Resolve only this synthetic provider-free attempt with known zero cost,
+            // Resolve only this synthetic provider-free attempt with explicit no-dispatch,
             // then prove recovery's opposite ordering rotates the claim before an old
             // worker can create another durable Started receipt.
             var staleClaim = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
@@ -179,10 +179,10 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                 .SingleAsync(item => item.GenerationJobId == jobId);
             await budget.CompleteAttemptAsync(
                 syntheticAttempt,
-                actualProviderCostUsd: 0m,
-                actualCostKnown: true,
-                GenerationProviderAttemptStatus.Failed,
-                failureCode: "SYNTHETIC_PROVIDER_FREE_ATTEMPT_RESOLVED",
+                actualProviderCostUsd: null,
+                actualCostKnown: false,
+                GenerationProviderAttemptStatus.NotDispatched,
+                failureCode: "SYNTHETIC_PROVIDER_NOT_DISPATCHED",
                 CancellationToken.None);
 
             var recoveryWorker = new GenerationJobWorker(
@@ -205,7 +205,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                 budget.BeginAttemptAsync(staleClaim, "synthetic", "system.test", estimate, CancellationToken.None));
             Assert.Equal(1, await verification.GenerationProviderAttempts.AsNoTracking()
                 .CountAsync(item => item.GenerationJobId == jobId));
-            Assert.Equal(GenerationProviderAttemptStatus.Failed, await verification.GenerationProviderAttempts.AsNoTracking()
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, await verification.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == jobId)
                 .Select(item => item.Status)
                 .SingleAsync());

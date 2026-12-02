@@ -31,18 +31,16 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
-    public async Task Transient_failure_is_retried_with_bounded_attempts()
+    public async Task Transient_failure_after_dispatch_is_not_retried_without_a_provider_receipt()
     {
         var store = new FakeResilienceStore();
-        var provider = new TestProvider("primary", call => call < 3
-            ? throw new ProviderResilienceException(ProviderAttemptResultCategory.TransientFailure, "TEMPORARY")
-            : Task.FromResult<string>("ok"));
+        var provider = new TestProvider("primary", _ => throw new ProviderResilienceException(ProviderAttemptResultCategory.TransientFailure, "TEMPORARY"));
         var result = await Create(store, retries: 2).ExecuteAsync(JobId, Token, "image.generate", "request-2", "input", [provider]);
 
-        Assert.True(result.Succeeded);
-        Assert.Equal(3, provider.Calls);
-        Assert.Equal(3, store.Attempts.Count);
-        Assert.Equal(2, store.Attempts.Count(item => item.IsRetry));
+        Assert.Equal(ProviderAttemptResultCategory.TransientFailure, result.Category);
+        Assert.Equal(1, provider.Calls);
+        Assert.Single(store.Attempts);
+        Assert.Empty(store.Attempts.Where(item => item.IsRetry));
     }
 
     [Fact]
@@ -58,17 +56,18 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
-    public async Task Rate_limit_and_timeout_are_retryable_but_invalid_input_and_cancellation_are_not()
+    public async Task Rate_limit_and_timeout_after_dispatch_are_not_retried_but_invalid_input_is_not_retried_either()
     {
         var store = new FakeResilienceStore();
         var rateLimited = new TestProvider("rate", _ => throw new ProviderResilienceException(ProviderAttemptResultCategory.RateLimited, "RATE_LIMITED"));
         var rateResult = await Create(store, retries: 2).ExecuteAsync(JobId, Token, "voice.generate", "request-4", "input", [rateLimited]);
-        Assert.Equal(3, rateLimited.Calls);
+        Assert.Equal(1, rateLimited.Calls);
+        Assert.Single(store.Attempts);
         Assert.Equal(ProviderAttemptResultCategory.RateLimited, rateResult.Category);
 
         var timeout = new TestProvider("timeout", _ => throw new ProviderResilienceException(ProviderAttemptResultCategory.TimedOut, "TIMEOUT"));
         var timeoutResult = await Create(store, retries: 2).ExecuteAsync(JobId, Token, "voice.generate", "request-5", "input", [timeout]);
-        Assert.Equal(3, timeout.Calls);
+        Assert.Equal(1, timeout.Calls);
         Assert.Equal(ProviderAttemptResultCategory.TimedOut, timeoutResult.Category);
 
         var invalid = new TestProvider("invalid", _ => throw new ProviderResilienceException(ProviderAttemptResultCategory.InvalidUserInput, "INVALID"));
@@ -78,17 +77,16 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
-    public async Task Network_exceptions_are_classified_as_transient_and_retried_with_the_shared_policy()
+    public async Task Network_exceptions_after_dispatch_are_classified_as_transient_without_resubmission()
     {
         var store = new FakeResilienceStore();
-        var provider = new TestProvider("network", call => call < 2
-            ? throw new HttpRequestException("private network detail")
-            : Task.FromResult("ok"));
+        var provider = new TestProvider("network", _ => throw new HttpRequestException("private network detail"));
 
         var result = await Create(store, retries: 1).ExecuteAsync(JobId, Token, "image.generate", "request-network", "input", [provider]);
 
-        Assert.True(result.Succeeded);
-        Assert.Equal(2, provider.Calls);
+        Assert.Equal(ProviderAttemptResultCategory.TransientFailure, result.Category);
+        Assert.Equal(1, provider.Calls);
+        Assert.Single(store.Attempts);
         Assert.Equal(ProviderAttemptResultCategory.TransientFailure, store.Attempts[0].Category);
         Assert.Equal("PROVIDER_NETWORK_FAILURE", store.Attempts[0].ErrorCode);
     }
@@ -311,10 +309,10 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
-    public async Task Capability_aware_fallback_succeeds_without_exposing_provider_details()
+    public async Task Proven_pre_dispatch_unavailability_allows_a_safe_second_provider_fallback()
     {
         var store = new FakeResilienceStore();
-        var primary = new TestProvider("primary", _ => throw new ProviderResilienceException(ProviderAttemptResultCategory.Unavailable, "DOWN"));
+        var primary = new TestProvider("primary", _ => throw new ProviderResilienceException(ProviderAttemptResultCategory.Unavailable, "DOWN", wasDispatched: false));
         var fallback = new TestProvider("fallback", _ => Task.FromResult<string>("fallback-result"));
         var result = await Create(store, retries: 0).ExecuteAsync(JobId, Token, "movie.generate", "fallback-1", "input", [primary, fallback]);
 
@@ -322,11 +320,30 @@ public sealed class ProviderResilienceTests
         Assert.Equal("fallback", result.ProviderKey);
         Assert.Equal(1, primary.Calls);
         Assert.Equal(1, fallback.Calls);
+        Assert.False(store.Attempts[0].WasDispatched);
         Assert.True(store.Attempts.Single(item => item.ProviderKey == "fallback").IsFallback);
     }
 
     [Fact]
-    public async Task All_providers_unavailable_returns_a_generic_internal_result()
+    public async Task Circuit_open_before_provider_call_allows_a_safe_second_provider_fallback()
+    {
+        var store = new FakeResilienceStore();
+        store.ForceCircuitOpen("offline", "movie.generate");
+        var primary = new TestProvider("offline", _ => Task.FromResult("must-not-run"));
+        var fallback = new TestProvider("fallback", _ => Task.FromResult("safe-result"));
+
+        var result = await Create(store).ExecuteAsync(JobId, Token, "movie.generate", "fallback-circuit-open", "input", [primary, fallback]);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(0, primary.Calls);
+        Assert.Equal(1, fallback.Calls);
+        Assert.Equal(ProviderAttemptResultCategory.CircuitOpen, store.Attempts[0].Category);
+        Assert.False(store.Attempts[0].WasDispatched);
+        Assert.True(store.Attempts[1].IsFallback);
+    }
+
+    [Fact]
+    public async Task Ambiguous_unavailable_response_does_not_contact_a_second_provider()
     {
         var store = new FakeResilienceStore();
         var providers = new[]
@@ -339,6 +356,8 @@ public sealed class ProviderResilienceTests
         Assert.False(result.Succeeded);
         Assert.DoesNotContain("one", result.ErrorCode ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("two", result.ErrorCode ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, providers[0].Calls);
+        Assert.Equal(0, providers[1].Calls);
     }
 
     [Fact]
@@ -348,7 +367,7 @@ public sealed class ProviderResilienceTests
         var primary = new TestProvider("primary", _ =>
         {
             store.CancellationRequested = true;
-            return Task.FromException<string>(new ProviderResilienceException(ProviderAttemptResultCategory.Unavailable));
+            return Task.FromException<string>(new OperationCanceledException());
         });
         var fallback = new TestProvider("fallback", _ => Task.FromResult<string>("must-not-run"));
         var result = await Create(store, retries: 0).ExecuteAsync(JobId, Token, "image.generate", "cancel-1", "input", [primary, fallback]);
@@ -455,7 +474,7 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
-    public async Task Definitive_rate_limit_rejection_is_still_retried_for_a_provider_without_idempotency_support()
+    public async Task Rate_limit_response_after_dispatch_is_not_retried_without_a_provider_receipt()
     {
         var store = new FakeResilienceStore();
         var provider = new TestProvider(
@@ -471,15 +490,29 @@ public sealed class ProviderResilienceTests
             "input",
             [provider]);
 
-        // A rate limit proves the provider refused the request before accepting it,
-        // so re-sending cannot duplicate work the provider has already taken on.
         Assert.Equal(ProviderAttemptResultCategory.RateLimited, result.Category);
-        Assert.Equal(3, provider.Calls);
-        Assert.Equal(3, store.Attempts.Count);
+        Assert.Equal(1, provider.Calls);
+        Assert.Single(store.Attempts);
     }
 
     [Fact]
-    public async Task Ambiguous_timeout_keeps_being_retried_when_the_provider_can_deduplicate_the_idempotency_key()
+    public async Task Proven_pre_dispatch_failure_can_be_retried_without_spend_risk()
+    {
+        var store = new FakeResilienceStore();
+        var provider = new TestProvider("primary", call => call == 1
+            ? throw new ProviderResilienceException(ProviderAttemptResultCategory.TransientFailure, "NOT_SUBMITTED", wasDispatched: false)
+            : Task.FromResult("accepted"));
+
+        var result = await Create(store, retries: 1).ExecuteAsync(JobId, Token, "movie.generate", "pre-dispatch-retry", "input", [provider]);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(2, provider.Calls);
+        Assert.Equal(2, store.Attempts.Count);
+        Assert.True(store.Attempts[1].IsRetry);
+    }
+
+    [Fact]
+    public async Task Ambiguous_timeout_is_not_retried_even_when_the_provider_claims_idempotency()
     {
         var store = new FakeResilienceStore();
         var provider = new TestProvider(
@@ -496,18 +529,18 @@ public sealed class ProviderResilienceTests
             [provider]);
 
         Assert.Equal(ProviderAttemptResultCategory.TimedOut, result.Category);
-        Assert.Equal(3, provider.Calls);
-        Assert.Equal(3, store.Attempts.Count);
+        Assert.Equal(1, provider.Calls);
+        Assert.Single(store.Attempts);
     }
 
     [Theory]
-    [InlineData(false, 2, true, true)]
-    [InlineData(false, 1, true, false)]
-    [InlineData(true, 2, true, true)]
-    [InlineData(true, 1, true, false)]
-    [InlineData(false, 2, false, false)]
-    public async Task Uncertain_primary_submission_uses_a_distinct_fallback_only_within_the_job_budget(
-        bool primaryIsIdempotent, int ceiling, bool allowFallback, bool expectFallback)
+    [InlineData(false, 2, true)]
+    [InlineData(false, 1, true)]
+    [InlineData(true, 2, true)]
+    [InlineData(true, 1, true)]
+    [InlineData(false, 2, false)]
+    public async Task Ambiguous_primary_submission_keeps_the_usage_reservation_and_never_dispatches_again(
+        bool primaryIsIdempotent, int ceiling, bool allowFallback)
     {
         using var job = new ResilienceJob();
         await job.SeedAsync();
@@ -522,44 +555,30 @@ public sealed class ProviderResilienceTests
         IResilientProvider<string, string>[] providers = [primary, alias, secondary];
         var result = await job.ExecuteAsync(providers, ceiling, allowFallback);
 
-        var expectedPrimaryCalls = primaryIsIdempotent ? 3 : 1;
-        Assert.Equal(expectedPrimaryCalls, primary.Calls);
+        Assert.Equal(ProviderAttemptResultCategory.TimedOut, result.Category);
+        Assert.Equal(1, primary.Calls);
         Assert.Equal(0, alias.Calls);
-        Assert.Equal(expectFallback ? 1 : 0, secondary.Calls);
-        Assert.Equal(expectFallback, result.Succeeded);
+        Assert.Equal(0, secondary.Calls);
         var attempts = await job.AttemptsAsync();
-        Assert.Equal(expectedPrimaryCalls + (expectFallback ? 1 : 0), attempts.Count);
-        var primaryAttempts = attempts.Where(attempt => attempt.Provider == "primary").ToArray();
-        Assert.All(primaryAttempts, attempt => Assert.Equal(ProviderAttemptResultCategory.TimedOut.ToString(), attempt.ResultClassification));
-        Assert.Equal(1m, Assert.Single(primaryAttempts, attempt => attempt.EstimatedProviderCostUsd > 0m).EstimatedProviderCostUsd);
-        Assert.Equal(expectedPrimaryCalls - 1, primaryAttempts.Count(attempt => attempt.IsRetry));
-        if (expectFallback)
-        {
-            Assert.Equal("secondary", result.ProviderKey);
-            Assert.True(attempts[^1].IsFallback);
-            Assert.Equal(1m, attempts[^1].EstimatedProviderCostUsd);
-        }
-        else
-        {
-            Assert.Equal(allowFallback ? ProviderAttemptResultCategory.CostGuardRejected : ProviderAttemptResultCategory.TimedOut, result.Category);
-        }
-
-        var usage = new AiUsageMetadata("secondary", "fixture", null, null, null, 1m, null, 1, "completed", true);
-        if (result.Succeeded) await ledger.CompleteAsync(transaction, usage);
-        else await ledger.FailAsync(transaction, result.ErrorCode!);
+        var heldAttempt = Assert.Single(attempts);
+        Assert.Equal("primary", heldAttempt.Provider);
+        Assert.Equal(ProviderAttemptResultCategory.TimedOut.ToString(), heldAttempt.ResultClassification);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, heldAttempt.Status);
+        Assert.Equal(1m, heldAttempt.EstimatedProviderCostUsd);
+        Assert.False(heldAttempt.ActualProviderCostKnown);
 
         var replay = await job.ExecuteAsync(providers, ceiling, allowFallback);
         Assert.True(replay.IsReplay);
         Assert.Equal(result.Category, replay.Category);
-        Assert.Equal(expectedPrimaryCalls, primary.Calls);
-        Assert.Equal(expectFallback ? 1 : 0, secondary.Calls);
+        Assert.Equal(1, primary.Calls);
+        Assert.Equal(0, secondary.Calls);
         var replayedTransaction = await ledger.GetOrCreatePendingAsync(job.WorkspaceId, job.UserId, null, null, job.Key, UsageFeature.Generation, generationJobId: job.Id);
         Assert.Equal(transaction.Id, replayedTransaction.Id);
-        if (replay.Succeeded) await ledger.CompleteAsync(replayedTransaction, usage);
-        Assert.Equal(expectFallback ? 1 : 0, charging.Calculations);
+        Assert.Equal(0, charging.Calculations);
         Assert.Single(await job.Db.ProviderExecutionFinalizations.AsNoTracking().Where(f => f.GenerationJobId == job.Id).ToListAsync());
         var finalTransaction = Assert.Single(await job.Db.UsageTransactions.AsNoTracking().Where(t => t.GenerationJobId == job.Id).ToListAsync());
-        Assert.Equal(expectFallback ? 0.25m : 0m, finalTransaction.ChargedAmount);
+        Assert.Equal(UsageTransactionStatus.Pending, finalTransaction.Status);
+        Assert.Equal(0m, finalTransaction.ChargedAmount);
     }
 
     [Theory]
@@ -577,14 +596,20 @@ public sealed class ProviderResilienceTests
             new ProviderRoutingProfile(EstimatedCostUsd: secondaryEstimate));
         var result = await job.ExecuteAsync([primary, secondary], ceiling);
 
-        Assert.Equal(ProviderAttemptResultCategory.CostGuardRejected, result.Category);
-        Assert.Equal("COST_ESTIMATE_REQUIRED", result.ErrorCode);
+        var expectedCategory = primaryEstimate is null && ceiling == 0
+            ? ProviderAttemptResultCategory.CostGuardRejected
+            : ProviderAttemptResultCategory.TimedOut;
+        Assert.Equal(expectedCategory, result.Category);
+        if (expectedCategory == ProviderAttemptResultCategory.CostGuardRejected)
+            Assert.Equal("COST_ESTIMATE_REQUIRED", result.ErrorCode);
+        else
+            Assert.Equal("PROVIDER_TIMEOUT", result.ErrorCode);
         Assert.Equal(primaryCalls, primary.Calls);
         Assert.Equal(0, secondary.Calls);
     }
 
     [Fact]
-    public async Task An_uncertain_primary_and_one_contacted_fallback_cannot_trigger_a_third_dispatch()
+    public async Task An_uncertain_primary_stops_before_second_or_third_provider_dispatch()
     {
         using var job = new ResilienceJob();
         await job.SeedAsync();
@@ -596,9 +621,9 @@ public sealed class ProviderResilienceTests
 
         Assert.Equal(ProviderAttemptResultCategory.TimedOut, result.Category);
         Assert.Equal(1, primary.Calls);
-        Assert.Equal(1, secondary.Calls);
+        Assert.Equal(0, secondary.Calls);
         Assert.Equal(0, third.Calls);
-        Assert.Equal(2m, (await job.AttemptsAsync()).Sum(attempt => attempt.EstimatedProviderCostUsd));
+        Assert.Equal(1m, (await job.AttemptsAsync()).Sum(attempt => attempt.EstimatedProviderCostUsd));
     }
 
     [Fact]
@@ -607,19 +632,19 @@ public sealed class ProviderResilienceTests
         using var job = new ResilienceJob();
         await job.SeedAsync();
         var profile = new ProviderRoutingProfile(EstimatedCostUsd: 1m, SupportsIdempotency: false);
-        var primary = new TestProvider("primary", _ => throw new TimeoutException(), profile);
+        var primary = new TestProvider("primary", _ => Task.FromResult("must-not-run"), canHandle: false);
         var overpriced = new TestProvider("overpriced", _ => Task.FromResult("unexpected"),
-            new ProviderRoutingProfile(EstimatedCostUsd: 2m));
+            new ProviderRoutingProfile(EstimatedCostUsd: 3m));
         var fallback = new TestProvider("fallback", _ => Task.FromResult("accepted"), profile);
 
         Assert.True((await job.ExecuteAsync([primary, overpriced, fallback], 2)).Succeeded);
-        Assert.Equal(1, primary.Calls);
+        Assert.Equal(0, primary.Calls);
         Assert.Equal(0, overpriced.Calls);
         Assert.Equal(1, fallback.Calls);
     }
 
     [Fact]
-    public async Task A_later_rejection_does_not_remove_an_earlier_uncertain_submission()
+    public async Task An_uncertain_submission_stops_before_a_later_provider_call()
     {
         using var job = new ResilienceJob();
         await job.SeedAsync();
@@ -628,14 +653,14 @@ public sealed class ProviderResilienceTests
             : throw new ProviderResilienceException(ProviderAttemptResultCategory.Unavailable), profile);
         var fallback = new TestProvider("fallback", _ => Task.FromResult("unexpected"), profile);
 
-        Assert.Equal(ProviderAttemptResultCategory.CostGuardRejected, (await job.ExecuteAsync([primary, fallback], 1)).Category);
-        Assert.Equal(2, primary.Calls);
+        Assert.Equal(ProviderAttemptResultCategory.TimedOut, (await job.ExecuteAsync([primary, fallback], 1)).Category);
+        Assert.Equal(1, primary.Calls);
         Assert.Equal(0, fallback.Calls);
         Assert.Equal(1m, (await job.AttemptsAsync()).Sum(attempt => attempt.EstimatedProviderCostUsd));
     }
 
     [Fact]
-    public async Task An_idempotent_same_vendor_success_replaces_the_uncertain_estimate_with_its_reported_cost()
+    public async Task An_idempotent_provider_timeout_keeps_its_estimate_without_trusting_reported_cost()
     {
         using var job = new ResilienceJob();
         await job.SeedAsync();
@@ -644,13 +669,15 @@ public sealed class ProviderResilienceTests
             profile, reportedCostUsd: 0.75m);
         var result = await job.ExecuteAsync([provider], 1);
 
-        Assert.True(result.Succeeded);
-        Assert.Equal(2, provider.Calls);
+        Assert.Equal(ProviderAttemptResultCategory.TimedOut, result.Category);
+        Assert.Equal(1, provider.Calls);
         var attempts = await job.AttemptsAsync();
-        Assert.Equal(0m, attempts[0].EstimatedProviderCostUsd);
-        Assert.Equal(0.75m, attempts[1].EstimatedProviderCostUsd);
+        Assert.Single(attempts);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempts[0].Status);
+        Assert.Equal(1m, attempts[0].EstimatedProviderCostUsd);
+        Assert.False(attempts[0].ActualProviderCostKnown);
         var store = job.Services.GetRequiredService<IProviderResilienceStore>();
-        Assert.Equal(0.75m, await store.GetCumulativeEstimatedCostAsync(job.Id));
+        Assert.Equal(1m, await store.GetCumulativeEstimatedCostAsync(job.Id));
     }
 
     [Fact]
@@ -677,7 +704,7 @@ public sealed class ProviderResilienceTests
         var store = job.Services.GetRequiredService<IProviderResilienceStore>();
         var now = DateTime.UtcNow;
         var skipped = await store.StartAttemptAsync(job.Id, job.Token, "old", "movie.generate", "offline", 1, false, false, now);
-        await store.CompleteAttemptAsync(skipped, ProviderAttemptResultCategory.CircuitOpen, "CIRCUIT_OPEN", 0, 100m, now);
+        await store.CompleteAttemptAsync(skipped, ProviderAttemptResultCategory.CircuitOpen, "CIRCUIT_OPEN", 0, 100m, now, wasDispatched: false);
         const decimal priorCost = 1000000000.00000001m;
         var prior = await store.StartAttemptAsync(job.Id, job.Token, "old", "movie.generate", "prior", 2, false, true, now);
         await store.CompleteAttemptAsync(prior, ProviderAttemptResultCategory.Success, null, 0, priorCost, now);
@@ -709,7 +736,7 @@ public sealed class ProviderResilienceTests
 
     [Theory]
     [InlineData(ProviderAttemptResultCategory.CircuitOpen)]
-    [InlineData(ProviderAttemptResultCategory.RateLimited)]
+    [InlineData(ProviderAttemptResultCategory.Unavailable)]
     public async Task Recovery_continues_after_a_persisted_rejection_that_proves_no_vendor_accepted(ProviderAttemptResultCategory classified)
     {
         using var job = new ResilienceJob();
@@ -718,7 +745,7 @@ public sealed class ProviderResilienceTests
         var past = DateTime.UtcNow.AddHours(-1);
         await store.TryClaimFinalizationAsync(job.Id, job.Token, job.Key, past, TimeSpan.FromMinutes(5));
         var rejected = await store.StartAttemptAsync(job.Id, job.Token, job.Key, "movie.generate", "primary", 1, false, false, past);
-        await store.CompleteAttemptAsync(rejected, classified, classified.ToString(), 0, null, past);
+        await store.CompleteAttemptAsync(rejected, classified, classified.ToString(), 0, null, past, wasDispatched: false);
         var primary = new TestProvider("Primary", _ => Task.FromResult("unexpected"));
         var next = new TestProvider("next", _ => Task.FromResult("accepted"), new ProviderRoutingProfile(EstimatedCostUsd: 1m));
 
@@ -733,6 +760,35 @@ public sealed class ProviderResilienceTests
         Assert.Equal(2, attempts.Count);
         Assert.Equal(2, attempts[1].AttemptNumber);
         Assert.True(attempts[1].IsFallback);
+    }
+
+    [Theory]
+    [InlineData(ProviderAttemptResultCategory.RateLimited)]
+    [InlineData(ProviderAttemptResultCategory.CircuitOpen)]
+    public async Task Persisted_post_dispatch_rate_limit_or_circuit_open_requires_receipt_reconciliation_before_redispatch(ProviderAttemptResultCategory category)
+    {
+        using var job = new ResilienceJob();
+        await job.SeedAsync();
+        var store = job.Services.GetRequiredService<IProviderResilienceStore>();
+        var past = DateTime.UtcNow.AddHours(-1);
+        await store.TryClaimFinalizationAsync(job.Id, job.Token, job.Key, past, TimeSpan.FromMinutes(5));
+        var ambiguousAttempt = await store.StartAttemptAsync(job.Id, job.Token, job.Key, "movie.generate", "primary", 1, false, false, past, reservedCostUsd: 1m);
+        var failureCode = category == ProviderAttemptResultCategory.RateLimited ? "RATE_LIMITED" : "CIRCUIT_OPEN";
+        await store.CompleteAttemptAsync(ambiguousAttempt, category, failureCode, 0, 1m, past, wasDispatched: true);
+        var provider = new TestProvider("primary", _ => Task.FromResult("duplicate"), new ProviderRoutingProfile(EstimatedCostUsd: 1m));
+
+        using var newWorker = job.Services.CreateScope();
+        var orchestrator = newWorker.ServiceProvider.GetRequiredService<IProviderResilienceOrchestrator>();
+        var result = await orchestrator.ExecuteAsync(job.Id, job.Token,
+            new ProviderRouteRequirements("movie.generate", MaxEstimatedCostUsd: 2m), job.Key, "synthetic", [provider]);
+
+        Assert.Equal("PROVIDER_RECONCILIATION_REQUIRED", result.ErrorCode);
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, provider.Calls);
+        var attempt = Assert.Single(await job.AttemptsAsync());
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Equal(1m, attempt.EstimatedProviderCostUsd);
+        Assert.Equal(1m, await store.GetCumulativeEstimatedCostAsync(job.Id));
     }
 
     [Fact]
@@ -862,7 +918,7 @@ public sealed class ProviderResilienceTests
         private readonly object finalizationLock = new();
         private TaskCompletionSource<bool>? duplicateClaimBarrier;
         private int duplicateClaimParticipants;
-        public List<(string ProviderKey, bool IsRetry, bool IsFallback, ProviderAttemptResultCategory Category, string? ErrorCode)> Attempts { get; } = [];
+        public List<(string ProviderKey, bool IsRetry, bool IsFallback, ProviderAttemptResultCategory Category, string? ErrorCode, bool WasDispatched)> Attempts { get; } = [];
         public ManualTimeProvider Time { get; } = new();
         public bool StaleWorker { get; set; }
         public bool CancellationRequested { get; set; }
@@ -915,9 +971,9 @@ public sealed class ProviderResilienceTests
             var attempt = new ProviderAttemptRecord(Guid.NewGuid(), generationJobId, jobConcurrencyToken, idempotencyKey, capability, providerKey, attemptNumber, isRetry, isFallback, startedAt);
             return Task.FromResult(attempt);
         }
-        public Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null)
+        public Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, bool wasDispatched = true)
         {
-            Attempts.Add((attempt.ProviderKey, attempt.IsRetry, attempt.IsFallback, result, errorCode));
+            Attempts.Add((attempt.ProviderKey, attempt.IsRetry, attempt.IsFallback, result, errorCode, wasDispatched));
             return Task.CompletedTask;
         }
         public Task<ProviderCircuitAdmission> TryAcquireCircuitAsync(string providerKey, string capability, DateTime now, TimeSpan probeLease, CancellationToken cancellationToken = default)
@@ -953,5 +1009,6 @@ public sealed class ProviderResilienceTests
         public Task<bool> IsCancellationRequestedAsync(Guid generationJobId, CancellationToken cancellationToken = default) => Task.FromResult(CancellationRequested);
         public Task<decimal> GetCumulativeEstimatedCostAsync(Guid generationJobId, CancellationToken cancellationToken = default, Guid? excludeReservationId = null) => Task.FromResult(CumulativeEstimatedCostUsd);
         public void AdvanceCircuitWindow() => Time.Advance(TimeSpan.FromMinutes(1));
+        public void ForceCircuitOpen(string providerKey, string capability) => circuits[providerKey + ":" + capability] = (ProviderCircuitState.Open, FailureThreshold, Time.GetUtcNow().Add(TimeSpan.FromMinutes(1)));
     }
 }

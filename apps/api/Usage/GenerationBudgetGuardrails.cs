@@ -112,9 +112,17 @@ public sealed class GenerationBudgetService(
         }
 
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
+        if (priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched))
+        {
+            await attemptStart.RollbackAsync(cancellationToken);
+            throw new GenerationBudgetRejectedException(
+                GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                "A matching provider receipt proving final cost or no spend is unavailable. The reservation remains held and this job cannot start another provider attempt.");
+        }
+        var nextAttemptNumber = priorAttempts.Count == 0 ? 1 : priorAttempts.Max(item => item.AttemptNumber) + 1;
         var snapshot = new GenerationBudgetSnapshot(
-            priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.Rejected),
-            priorAttempts.Where(item => item.EstimatedProviderCostKnown).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
+            priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.NotDispatched),
+            priorAttempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched && item.EstimatedProviderCostKnown).Sum(item => item.EstimatedProviderCostUsd ?? 0m),
             await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken),
             await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken));
         var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
@@ -129,9 +137,9 @@ public sealed class GenerationBudgetService(
             Id = Guid.NewGuid(),
             GenerationJobId = job.Id,
             JobConcurrencyToken = job.ConcurrencyToken,
-            IdempotencyKey = $"generation:{job.Id:N}:attempt:{snapshot.ProviderAttempts + 1}",
+            IdempotencyKey = $"generation:{job.Id:N}:attempt:{nextAttemptNumber}",
             Capability = job.JobType,
-            AttemptNumber = snapshot.ProviderAttempts + 1,
+            AttemptNumber = nextAttemptNumber,
             Provider = string.IsNullOrWhiteSpace(provider) ? "unknown" : provider.Trim(),
             Model = string.IsNullOrWhiteSpace(model) ? null : model.Trim(),
             Status = GenerationProviderAttemptStatus.Started,
@@ -141,7 +149,7 @@ public sealed class GenerationBudgetService(
             CostEstimateJson = estimate.ToJson(),
             PricingVersion = estimate.PricingVersion,
             Currency = estimate.Currency,
-            FinalizationKey = $"generation:{job.Id:N}:attempt:{snapshot.ProviderAttempts + 1}",
+            FinalizationKey = $"generation:{job.Id:N}:attempt:{nextAttemptNumber}",
             StartedAt = DateTime.UtcNow,
         };
         db.GenerationProviderAttempts.Add(attempt);
@@ -152,7 +160,9 @@ public sealed class GenerationBudgetService(
 
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
     {
-        if (attempt.Status is GenerationProviderAttemptStatus.Succeeded or GenerationProviderAttemptStatus.Failed or GenerationProviderAttemptStatus.Cancelled) return;
+        if (attempt.Status is GenerationProviderAttemptStatus.Succeeded or GenerationProviderAttemptStatus.Failed
+            or GenerationProviderAttemptStatus.Cancelled or GenerationProviderAttemptStatus.SpendPending
+            or GenerationProviderAttemptStatus.Rejected or GenerationProviderAttemptStatus.NotDispatched) return;
 
         var finalStatus = status;
         var finalActualCost = actualCostKnown ? actualProviderCostUsd : null;
@@ -180,6 +190,8 @@ public sealed class GenerationBudgetService(
             .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, finalStatus)
+                .SetProperty(item => item.EstimatedProviderCostUsd, item => finalStatus == GenerationProviderAttemptStatus.NotDispatched ? null : item.EstimatedProviderCostUsd)
+                .SetProperty(item => item.EstimatedProviderCostKnown, item => finalStatus == GenerationProviderAttemptStatus.NotDispatched ? false : item.EstimatedProviderCostKnown)
                 .SetProperty(item => item.ActualProviderCostUsd, item => preserveExistingReceiptOnUnknownCancellation ? item.ActualProviderCostUsd : finalActualCost)
                 .SetProperty(item => item.ActualProviderCostKnown, item => preserveExistingReceiptOnUnknownCancellation ? item.ActualProviderCostKnown : finalActualCostKnown)
                 .SetProperty(item => item.FailureCode, finalFailureCode)
@@ -264,6 +276,11 @@ public sealed class GenerationBudgetService(
         DateTime? completedAt)
     {
         attempt.Status = status;
+        if (status == GenerationProviderAttemptStatus.NotDispatched)
+        {
+            attempt.EstimatedProviderCostUsd = null;
+            attempt.EstimatedProviderCostKnown = false;
+        }
         attempt.ActualProviderCostUsd = actualProviderCostUsd;
         attempt.ActualProviderCostKnown = actualCostKnown;
         attempt.FailureCode = failureCode;
@@ -279,13 +296,12 @@ public sealed class GenerationBudgetService(
 
     private async Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
     {
-        var estimates = attempts.Where(attempt => attempt.EstimatedProviderCostKnown
-                && !(attempt.GenerationJob.JobType == GenerationJobTypes.PresentationGenerate
-                    && attempt.GenerationJob.Status == GenerationJobStatus.Cancelled
-                    && attempt.Status == GenerationProviderAttemptStatus.Cancelled))
-            .Select(attempt => attempt.EstimatedProviderCostUsd ?? 0m);
-        // Replace the cancelled attempt's reservation estimate with its reported actual at most once.
-        var amounts = estimates.Concat(CancelledPresentationSpend.ReportedUsd(attempts));
+        // Provider-reported actual costs are not a matching receipt. Keep every possibly-dispatched estimate held.
+        var amounts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && attempt.EstimatedProviderCostKnown
+                && attempt.EstimatedProviderCostUsd.HasValue
+                && attempt.EstimatedProviderCostUsd.Value >= 0m)
+            .Select(attempt => attempt.EstimatedProviderCostUsd!.Value);
         if (db.Database.IsNpgsql())
             return await amounts.SumAsync(cancellationToken);
 

@@ -76,9 +76,8 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
         Assert.Equal(UsageFeature.Research, usage.Feature);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Contains("search", usage.SafeMetadataJson, StringComparison.Ordinal);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, createdResponse.Job.Id);
         var asset = await db.Assets.AsNoTracking().Include(item => item.Representations).SingleAsync(item => item.SourceGenerationJobId == createdResponse.Job.Id);
         Assert.Equal(AssetTypes.Research, asset.AssetType);
         Assert.Equal(new[] { AssetRepresentationTypes.Docx, AssetRepresentationTypes.Pdf }, asset.Representations.OrderBy(item => item.RepresentationType).Select(item => item.RepresentationType));

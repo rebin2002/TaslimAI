@@ -253,8 +253,8 @@ public sealed class ProviderGenerationE2ETests : IClassFixture<ProviderGeneratio
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == response.Job.Id);
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, response.Job.Id);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == response.Job.Id));
         Assert.True(factory.Calls.Cancellations(FakeProviderKind.Voice) > 0);
     }
@@ -268,8 +268,8 @@ public sealed class ProviderGenerationE2ETests : IClassFixture<ProviderGeneratio
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
         Assert.Equal(feature, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, job.Id);
         var asset = await db.Assets.AsNoTracking().Include(item => item.StoredFile).SingleAsync(item => item.SourceGenerationJobId == job.Id);
         Assert.Equal(assetType, asset.AssetType);
         Assert.Equal(StoredFileStatus.Ready, asset.StoredFile!.Status);
@@ -284,8 +284,8 @@ public sealed class ProviderGenerationE2ETests : IClassFixture<ProviderGeneratio
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, job.Id);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == job.Id && item.WorkspaceId == workspaceId));
         Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == job.Id));
     }
@@ -328,5 +328,33 @@ public sealed class ProviderGenerationE2ETests : IClassFixture<ProviderGeneratio
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
         if (payload is not null) request.Content = JsonContent.Create(payload);
         return await client.SendAsync(request);
+    }
+}
+
+internal static class ProviderSpendPendingAssertions
+{
+    public static void AssertUsageHeld(UsageTransaction usage)
+    {
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.Null(usage.ActualRecordedAt);
+        Assert.Null(usage.CompletedAt);
+    }
+
+    public static async Task AssertSpendPendingAttempts(TaslimDbContext db, Guid generationJobId)
+    {
+        var attempts = await db.Set<GenerationProviderAttempt>().AsNoTracking()
+            .Where(item => item.GenerationJobId == generationJobId)
+            .ToArrayAsync();
+        Assert.NotEmpty(attempts);
+        Assert.All(attempts, attempt =>
+        {
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+        });
     }
 }
