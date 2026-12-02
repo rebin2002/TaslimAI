@@ -65,6 +65,37 @@ internal static class MovieVideoBudgetAttempt
         return attempt;
     }
 
+    // #1077 holds every unresolved provider attempt by default. A Movie attempt may
+    // cross that hold only when this exact expired claim still owns the single
+    // reservation and either proves no submission occurred or identifies the
+    // durable original provider operation that the next worker will reattach to.
+    internal static async Task<bool> CanHandoffExpiredClaimSafelyAsync(
+        TaslimDbContext db, GenerationJob job, Guid expiredClaimToken, CancellationToken token)
+    {
+        if (!IsVideoJob(job.JobType)) return false;
+
+        var attempts = await db.GenerationProviderAttempts
+            .Where(row => row.GenerationJobId == job.Id && row.Status != GenerationProviderAttemptStatus.Rejected)
+            .Take(2)
+            .ToListAsync(token);
+        if (attempts.Count != 1) return false;
+
+        var attempt = attempts[0];
+        if (attempt.Status != GenerationProviderAttemptStatus.Started
+            || attempt.JobConcurrencyToken != expiredClaimToken
+            || attempt.Capability != job.JobType)
+            return false;
+
+        var input = ReadInput(job);
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.GenerationJobId == job.Id, token);
+        if (await MatchesUnsubmittedReservationAsync(db, job, input, execution, attempt, token))
+            return true;
+
+        return execution is not null
+            && await MatchesSubmittedOperationAsync(db, job, input, execution, attempt, token);
+    }
+
     // Called inside the winning expired-job requeue transaction, while the original claim is known.
     // Older releases saved the remote ID on the execution but not the budget row. Bind it only
     // when the original claim, canonical clip, provider, amount and unique attempt all agree.
