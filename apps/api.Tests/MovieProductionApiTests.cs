@@ -1012,8 +1012,12 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
             });
 
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
-        Assert.Contains("IDEMPOTENCY_KEY_REQUIRED",
-            await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        using var response = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+        var error = response.RootElement.GetProperty("error");
+        Assert.Equal("IDEMPOTENCY_KEY_REQUIRED", error.GetProperty("code").GetString());
+        var message = error.GetProperty("message").GetString();
+        Assert.Contains("Update your client", message, StringComparison.Ordinal);
+        Assert.Contains("reuse it when retrying the same render", message, StringComparison.Ordinal);
         Assert.Equal(snapshotCountBefore, await db.MovieCharacterContinuitySnapshots.CountAsync(item => item.MovieProjectId == projectId));
         Assert.Equal(clipCountBefore, await db.MovieClips.CountAsync(item => item.MovieProjectId == projectId));
         Assert.Equal(versionCountBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId));
