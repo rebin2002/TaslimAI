@@ -241,6 +241,9 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         Assert.Equal(2, sources.Length);
         Assert.Equal(firstFile.Id, sources[0].StoredFileId);
         Assert.Equal(secondFile.Id, sources[1].StoredFileId);
+        var usage = await verificationDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
+        Assert.Equal(FakeResearchReportProvider.LatencyMs, usage.LatencyMs);
+        Assert.Equal(0m, usage.ChargedAmount);
     }
 
     [Fact]
@@ -430,6 +433,8 @@ public sealed class FakeResearchSearchProvider : IResearchSearchProvider
 
 public sealed class FakeResearchReportProvider : IResearchReportProvider
 {
+    public const int LatencyMs = 10;
+
     public Task<ResearchReportProviderResult> GenerateAsync(ResearchReportPrompt prompt, ResearchGenerationOptions options, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -444,7 +449,7 @@ public sealed class FakeResearchReportProvider : IResearchReportProvider
             Conclusion = "Review the source evidence before making a decision.",
             Sources = ["S1", "S2"],
         };
-        var usage = new AiUsageMetadata("test", "research-report-test", 200, null, 150, 0m, 0m, 10, "completed", true, SafeMetadataJson: "{\"researchStage\":\"report\"}");
+        var usage = new AiUsageMetadata("test", "research-report-test", 200, null, 150, 0m, 0m, LatencyMs, "completed", true, SafeMetadataJson: "{\"researchStage\":\"report\"}");
         return Task.FromResult(new ResearchReportProviderResult(draft, usage));
     }
 }
