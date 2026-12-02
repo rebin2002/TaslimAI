@@ -11,6 +11,11 @@ public sealed partial class MovieVideoExecutionStore
     // transaction. Only a recorded operation owned by that same clip, workspace and attempt
     // is eligible for remote cleanup. An unknown charge remains unknown after cancellation.
     private IQueryable<MovieVideoProviderExecution> ConfirmedCancelledOperations() =>
+        db.MovieVideoProviderExecutions.Where(row => EligibleCancellationIds().Contains(row.Id));
+
+    // Keep the navigation joins inside the ID subquery. SQLite cannot reference the
+    // UPDATE target in a JOIN condition of the generated UPDATE FROM statement.
+    private IQueryable<Guid> EligibleCancellationIds() =>
         db.MovieVideoProviderExecutions.Where(execution => execution.GenerationJob.Status == GenerationJobStatus.Cancelled
             && (execution.GenerationJob.JobType == GenerationJobTypes.MovieClipGenerate
                 || execution.GenerationJob.JobType == GenerationJobTypes.MovieQuickGenerate)
@@ -24,7 +29,8 @@ public sealed partial class MovieVideoExecutionStore
             && execution.MovieClip.MovieProject.ProjectId == execution.GenerationJob.ProjectId
             && db.GenerationProviderAttempts.Count(attempt => attempt.GenerationJobId == execution.GenerationJobId
                 && attempt.Capability == execution.GenerationJob.JobType && attempt.Provider == execution.ProviderKey
-                && attempt.ProviderExecutionId == execution.ProviderJobId && attempt.Status == GenerationProviderAttemptStatus.Cancelled) == 1);
+                && attempt.ProviderExecutionId == execution.ProviderJobId && attempt.Status == GenerationProviderAttemptStatus.Cancelled) == 1)
+            .Select(execution => execution.Id);
 
     internal Task ScheduleCancellationAsync(Guid jobId, CancellationToken token) =>
         ConfirmedCancelledOperations().Where(row => row.GenerationJobId == jobId)

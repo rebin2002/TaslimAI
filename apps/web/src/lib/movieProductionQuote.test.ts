@@ -42,6 +42,31 @@ describe("movie production quote binding", () => {
     });
   });
 
+  it.each([null, undefined, "", "   ", "IQD"])("rejects a legacy maximum with currency %s", (currency) => {
+    const preview = preflight();
+    Object.assign(preview.costGuardrails, { currency });
+    expect(() => readMovieProductionRenderQuote(preview)).toThrow(/complete current production quote/i);
+  });
+
+  it.each([null, undefined, "", "IQD"])("rejects a structured maximum with currency %s even if guardrails say USD", (currency) => {
+    const preview = preflight({
+      priceIntent: { expectedMaximumAmountUsd: 0.00001234, currency: "USD", quoteFingerprint: "structured" },
+    });
+    Object.assign(preview.priceIntent!, { currency });
+    expect(() => readMovieProductionRenderQuote(preview)).toThrow(/complete current production quote/i);
+  });
+
+  it("uses the structured USD maximum and fingerprint even if the legacy estimate differs", () => {
+    const preview = preflight({
+      priceIntent: { expectedMaximumAmountUsd: 0.00001234, currency: "usd", quoteFingerprint: "structured" },
+    });
+    preview.costGuardrails.currency = "IQD";
+
+    const quote = readMovieProductionRenderQuote(preview);
+    expect(quote).toEqual({ estimatedProviderCostUsd: 0.00001234, currency: "USD", quoteFingerprint: "structured" });
+    expect(formatMovieProductionRenderQuote(quote, "en-US")).toBe("$0.00001234");
+  });
+
   it("does not make an unavailable or unsupported preflight quote actionable", () => {
     expect(() => readMovieProductionRenderQuote(preflight({ quoteFingerprint: null })))
       .toThrow(/complete current production quote/i);
@@ -49,5 +74,14 @@ describe("movie production quote binding", () => {
       canProceed: false,
       rejectionCode: "MOVIE_CLIP_DURATION_UNSUPPORTED",
     }))).toThrow(/ready/i);
+  });
+
+  it.each(["EUR", "", undefined])("rejects a quote with currency %s before it can be confirmed", (currency) => {
+    expect(() => readMovieProductionRenderQuote(preflight({
+      costGuardrails: {
+        ...preflight().costGuardrails,
+        currency: currency as string,
+      },
+    }))).toThrow(/denominated in USD/i);
   });
 });
