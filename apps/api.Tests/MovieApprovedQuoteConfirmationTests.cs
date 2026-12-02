@@ -1,11 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
 using Taslim.Api.Tests.ProviderTesting;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -84,7 +86,7 @@ public sealed class MovieApprovedQuoteConfirmationTests
     }
 
     [Fact]
-    public async Task Fresh_clip_quote_rejects_a_different_models_pricing_route_before_any_write()
+    public async Task Stale_selected_model_quote_is_rejected_when_only_its_route_disappears_and_other_model_has_same_maximum()
     {
         // A route for the same provider but a different model must never price
         // or authorize this selected model. The worker is disabled; this test
@@ -98,13 +100,21 @@ public sealed class MovieApprovedQuoteConfirmationTests
 
         string providerKey;
         string selectedModelKey;
+        string differentModelKey;
         var generatePath = $"/api/movie-studio/shots/{movie.Shot.Id}/generate";
         const string title = "Do not queue using another model's quote";
         Guid selectedModelRouteId;
+        Guid differentModelRouteId;
+        decimal? sharedMaximumPricePerSecond;
         int snapshotsBefore;
         int clipsBefore;
+        int takesBefore;
+        int versionsBefore;
+        int transitionsBefore;
         int jobsBefore;
         int usageBefore;
+        int ledgerEntriesBefore;
+        int overrideAuditsBefore;
         int providerCallsBefore;
         using (var scope = factory.Services.CreateScope())
         {
@@ -113,32 +123,48 @@ public sealed class MovieApprovedQuoteConfirmationTests
             var provider = services.GetRequiredService<IMovieVideoProvider>();
             providerKey = provider.Key;
             selectedModelKey = Assert.IsType<string>(provider.SceneClipPricingModelKey);
-            var differentModelKey = selectedModelKey + "-unverified";
+            differentModelKey = selectedModelKey + "-unverified";
             var selectedModelRoute = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
                 db, providerKey, selectedModelKey,
                 basePriceUsdPerSecondMin: 0.001m,
                 basePriceUsdPerSecondMax: 0.002m);
             selectedModelRouteId = selectedModelRoute.Id;
-            await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            sharedMaximumPricePerSecond = selectedModelRoute.BasePriceUsdPerSecondMax;
+            var differentModelRoute = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
                 db, providerKey, differentModelKey,
-                basePriceUsdPerSecondMin: 0.01m,
-                basePriceUsdPerSecondMax: 0.02m);
+                basePriceUsdPerSecondMin: 0.001m,
+                basePriceUsdPerSecondMax: 0.002m);
+            differentModelRouteId = differentModelRoute.Id;
+            Assert.Equal(sharedMaximumPricePerSecond, differentModelRoute.BasePriceUsdPerSecondMax);
 
             snapshotsBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(
                 item => item.MovieProjectId == movie.Project.Project.Id);
             clipsBefore = await db.MovieClips.CountAsync(
                 item => item.MovieProjectId == movie.Project.Project.Id);
+            takesBefore = await db.MovieTakes.CountAsync(item => item.MovieShotId == movie.Shot.Id);
+            versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == movie.Shot.Id);
+            transitionsBefore = await db.Set<MovieProductionStageTransition>().CountAsync(item => item.MovieShotId == movie.Shot.Id);
             jobsBefore = await db.GenerationJobs.CountAsync();
             usageBefore = await db.UsageTransactions.CountAsync();
+            ledgerEntriesBefore = await db.CreditLedgerEntries.CountAsync();
+            overrideAuditsBefore = await db.MovieReferenceReadinessOverrideAudits.CountAsync();
             providerCallsBefore = services.GetRequiredService<FakeProviderCallLog>()
                 .Calls(FakeProviderKind.Movie);
         }
 
         // Obtain a real confirmation against the selected model's priced route,
-        // then remove that route while leaving the different model's higher
-        // quote in place. A quote for another model cannot authorize this one.
+        // then remove only that route while the different model's identical
+        // maximum remains available. Amount drift alone cannot make this stale.
         var confirmedRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
             factory, generatePath, new { title });
+        Assert.Equal(selectedModelKey, confirmedRequest["expectedProviderModelKey"].GetString());
+        var quotedAmount = confirmedRequest["expectedProviderCostUsd"].GetDecimal();
+        var quotedIntent = JsonSerializer.Deserialize<MovieGenerationCostRequest>(
+            confirmedRequest["expectedPriceIntent"].GetRawText(), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.True(quotedAmount > 0m);
+        Assert.Equal(
+            MovieClipPricedIntent.CreateQuoteFingerprint(providerKey, selectedModelKey, quotedIntent, quotedAmount),
+            confirmedRequest["expectedQuoteFingerprint"].GetString());
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -146,6 +172,12 @@ public sealed class MovieApprovedQuoteConfirmationTests
                 .SingleAsync(item => item.Id == selectedModelRouteId);
             db.ProviderCapabilityPricings.Remove(selectedModelRoute);
             await db.SaveChangesAsync();
+            Assert.False(await db.ProviderCapabilityPricings.AnyAsync(item =>
+                item.ProviderKey == providerKey && item.ModelKey == selectedModelKey));
+            var survivingOtherModelRoute = await db.ProviderCapabilityPricings
+                .SingleAsync(item => item.Id == differentModelRouteId);
+            Assert.Equal(differentModelKey, survivingOtherModelRoute.ModelKey);
+            Assert.Equal(sharedMaximumPricePerSecond, survivingOtherModelRoute.BasePriceUsdPerSecondMax);
         }
 
         using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
@@ -166,8 +198,13 @@ public sealed class MovieApprovedQuoteConfirmationTests
             item => item.MovieProjectId == movie.Project.Project.Id));
         Assert.Equal(clipsBefore, await verifyDb.MovieClips.CountAsync(
             item => item.MovieProjectId == movie.Project.Project.Id));
+        Assert.Equal(takesBefore, await verifyDb.MovieTakes.CountAsync(item => item.MovieShotId == movie.Shot.Id));
+        Assert.Equal(versionsBefore, await verifyDb.MovieProductionVersions.CountAsync(item => item.MovieShotId == movie.Shot.Id));
+        Assert.Equal(transitionsBefore, await verifyDb.Set<MovieProductionStageTransition>().CountAsync(item => item.MovieShotId == movie.Shot.Id));
         Assert.Equal(jobsBefore, await verifyDb.GenerationJobs.CountAsync());
         Assert.Equal(usageBefore, await verifyDb.UsageTransactions.CountAsync());
+        Assert.Equal(ledgerEntriesBefore, await verifyDb.CreditLedgerEntries.CountAsync());
+        Assert.Equal(overrideAuditsBefore, await verifyDb.MovieReferenceReadinessOverrideAudits.CountAsync());
         Assert.Equal(providerCallsBefore, verifyServices.GetRequiredService<FakeProviderCallLog>()
             .Calls(FakeProviderKind.Movie));
     }
