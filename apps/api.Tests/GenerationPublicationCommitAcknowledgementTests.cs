@@ -7,9 +7,15 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Generation;
+using Taslim.Api.Movies;
+using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -29,14 +35,17 @@ public sealed class PublicationCommitFaultProbe
 {
     private readonly TaskCompletionSource reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource releaseAfterCommit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource outcomeReadFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private DbTransaction? targetTransaction;
     private DbConnection? targetConnection;
     private int mode;
     private int claimed;
     private int observedCommands;
     private int transactionCallbacks;
+    private int failNextOutcomeRead;
 
     public Task FaultReached => reached.Task;
+    public Task OutcomeReadFailed => outcomeReadFailed.Task;
     public bool WasInjected => Volatile.Read(ref claimed) == 1;
     public string Diagnostic => $"mode={(PublicationCommitFaultMode)Volatile.Read(ref mode)}, publicationCommands={Volatile.Read(ref observedCommands)}, transactionCallbacks={Volatile.Read(ref transactionCallbacks)}, target={(Volatile.Read(ref targetTransaction) is not null || Volatile.Read(ref targetConnection) is not null)}";
 
@@ -49,6 +58,20 @@ public sealed class PublicationCommitFaultProbe
     }
 
     public void ReleaseAfterCommit() => releaseAfterCommit.TrySetResult();
+
+    public void ArmOutcomeReadFailure() => Interlocked.Exchange(ref failNextOutcomeRead, 1);
+
+    public bool TryFailOutcomeRead(DbCommand command)
+    {
+        if (Volatile.Read(ref claimed) != 1
+            || !command.CommandText.Contains("SELECT", StringComparison.OrdinalIgnoreCase)
+            || !command.CommandText.Contains("GenerationJobs", StringComparison.OrdinalIgnoreCase)
+            || Interlocked.CompareExchange(ref failNextOutcomeRead, 0, 1) != 1)
+            return false;
+
+        outcomeReadFailed.TrySetResult();
+        return true;
+    }
 
     public void ObserveCommand(DbCommand command)
     {
@@ -89,6 +112,27 @@ public sealed class PublicationCommitFaultProbe
 
 internal sealed class PublicationCommitCommandInterceptor(PublicationCommitFaultProbe probe) : DbCommandInterceptor
 {
+    public override InterceptionResult<DbDataReader> ReaderExecuting(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<DbDataReader> result)
+    {
+        if (probe.TryFailOutcomeRead(command))
+            throw new IOException("Synthetic publication outcome read failure.");
+        return base.ReaderExecuting(command, eventData, result);
+    }
+
+    public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<DbDataReader> result,
+        CancellationToken cancellationToken = default)
+    {
+        if (probe.TryFailOutcomeRead(command))
+            throw new IOException("Synthetic publication outcome read failure.");
+        return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+    }
+
     public override InterceptionResult<int> NonQueryExecuting(
         DbCommand command,
         CommandEventData eventData,
@@ -137,7 +181,7 @@ internal sealed class PublicationCommitTransactionInterceptor(PublicationCommitF
     }
 }
 
-public sealed class DocumentPublicationCommitAckApiFactory : DocumentExportCancellationAttemptApiFactory
+public class DocumentPublicationCommitAckApiFactory : DocumentExportCancellationAttemptApiFactory
 {
     public PublicationCommitFaultProbe CommitFault { get; } = new();
 
@@ -165,6 +209,11 @@ public sealed class DocumentPublicationCommitAckApiFactory : DocumentExportCance
     }
 }
 
+public sealed class UnknownPublicationRecoveryApiFactory : DocumentPublicationCommitAckApiFactory
+{
+    protected override bool WorkerEnabled => false;
+}
+
 public sealed class ResearchPublicationCommitAckApiFactory : ResearchExportCancellationAttemptBoundaryApiFactory
 {
     public PublicationCommitFaultProbe CommitFault { get; } = new();
@@ -187,6 +236,14 @@ public sealed class ResearchPublicationCommitAckApiFactory : ResearchExportCance
 
 public sealed class GenerationPublicationCommitAcknowledgementTests
 {
+    [Fact(Timeout = 90_000)]
+    public Task Document_rollback_with_unreadable_publication_outcome_is_not_redispatched()
+        => AssertUnknownPublicationOutcomeRecoveryAsync(PublicationCommitFaultMode.BeforeCommit, "document-rollback-unreadable");
+
+    [Fact(Timeout = 90_000)]
+    public Task Document_committed_but_unreadable_publication_outcome_is_not_redispatched()
+        => AssertUnknownPublicationOutcomeRecoveryAsync(PublicationCommitFaultMode.AfterCommit, "document-committed-unreadable");
+
     [Fact(Timeout = 90_000)]
     public async Task Document_lost_publication_commit_ack_reconciles_job_usage_output_attempt_and_late_receipt()
     {
@@ -333,6 +390,159 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         Assert.Contains(await verification.StoredFiles.AsNoTracking()
             .Where(item => item.WorkspaceId == auth.PersonalWorkspace.Id)
             .Select(item => item.Status).ToListAsync(), status => status == StoredFileStatus.Deleted);
+    }
+
+    private static async Task AssertUnknownPublicationOutcomeRecoveryAsync(
+        PublicationCommitFaultMode faultMode,
+        string emailPrefix)
+    {
+        using var factory = new UnknownPublicationRecoveryApiFactory();
+        using (var setup = factory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+        var gate = factory.InstallGate();
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, emailPrefix);
+        var jobId = await CreateDocumentJobAsync(client, auth.PersonalWorkspace.Id);
+
+        using var executionWorker = CreateRecoveryTestWorker(factory);
+        await executionWorker.StartAsync(CancellationToken.None);
+        await gate.ProviderStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        gate.ReleaseProvider();
+        await gate.PublisherStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        var activeWorker = await WaitForWorkerActiveAsync(factory, jobId);
+
+        factory.CommitFault.Arm(faultMode);
+        factory.CommitFault.ArmOutcomeReadFailure();
+        gate.ReleasePublisher();
+        await WaitForCommitFaultAsync(factory.CommitFault);
+        if (faultMode == PublicationCommitFaultMode.AfterCommit)
+            factory.CommitFault.ReleaseAfterCommit();
+        await factory.CommitFault.OutcomeReadFailed.WaitAsync(TimeSpan.FromSeconds(20));
+        await WaitForWorkerIdleAsync(factory, activeWorker.WorkerId, activeWorker.LastSeenAt);
+        await executionWorker.StopAsync(CancellationToken.None);
+
+        using (var verification = factory.CreateVerificationContext())
+        {
+            var attempt = Assert.Single(await verification.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == jobId).ToListAsync());
+            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+
+            var job = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+            if (faultMode == PublicationCommitFaultMode.BeforeCommit)
+            {
+                Assert.Equal(GenerationJobStatus.Running, job.Status);
+                Assert.Null(job.ResultJson);
+                Assert.False(await verification.GenerationJobOutputs.AsNoTracking()
+                    .AnyAsync(item => item.GenerationJobId == jobId));
+                var usage = Assert.Single(await verification.UsageTransactions.AsNoTracking()
+                    .Where(item => item.RequestId == $"generation:{jobId:N}").ToListAsync());
+                Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            }
+            else
+            {
+                await AssertDurableSuccessAsync(verification, jobId);
+            }
+        }
+
+        using var recoveryScope = factory.Services.CreateScope();
+        var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Guid priorClaimToken;
+        if (faultMode == PublicationCommitFaultMode.BeforeCommit)
+        {
+            var job = await recoveryDb.GenerationJobs.SingleAsync(item => item.Id == jobId);
+            priorClaimToken = job.ConcurrencyToken;
+            job.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+            await recoveryDb.SaveChangesAsync();
+        }
+        else
+        {
+            priorClaimToken = Guid.Empty;
+        }
+
+        using var recoveryWorker = CreateRecoveryTestWorker(factory);
+        await recoveryWorker.RecoverExpiredClaimsAsync(
+            recoveryDb,
+            recoveryScope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
+            recoveryScope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
+            recoveryScope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+            CancellationToken.None);
+
+        var claim = await recoveryWorker.ClaimAsync(recoveryDb, CancellationToken.None);
+        Assert.Null(claim);
+        var recoveredJob = await recoveryDb.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+        if (faultMode == PublicationCommitFaultMode.BeforeCommit)
+        {
+            Assert.Equal(GenerationJobStatus.Running, recoveredJob.Status);
+            Assert.Equal(0, recoveredJob.RetryCount);
+            Assert.Equal(priorClaimToken, recoveredJob.ConcurrencyToken);
+            Assert.True(recoveredJob.ClaimExpiresAt < DateTime.UtcNow);
+        }
+        else
+        {
+            Assert.Equal(GenerationJobStatus.Succeeded, recoveredJob.Status);
+            Assert.Null(recoveredJob.ClaimExpiresAt);
+        }
+        Assert.Equal(1, await recoveryDb.GenerationProviderAttempts.AsNoTracking()
+            .CountAsync(item => item.GenerationJobId == jobId));
+        Assert.Equal(GenerationProviderAttemptStatus.Started, await recoveryDb.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == jobId)
+            .Select(item => item.Status)
+            .SingleAsync());
+    }
+
+    private static GenerationJobWorker CreateRecoveryTestWorker(UnknownPublicationRecoveryApiFactory factory)
+        => new(
+            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new GenerationJobOptions
+            {
+                WorkerEnabled = true,
+                WorkerConcurrency = 1,
+                PollIntervalMilliseconds = 60_000,
+                CancellationPollMilliseconds = 10,
+                ClaimRecoveryIntervalMilliseconds = 600_000,
+                ClaimLeaseMinutes = 2,
+                MaxAutomaticRetries = 3,
+            }),
+            NullLogger<GenerationJobWorker>.Instance);
+
+    private static async Task<(string WorkerId, DateTime LastSeenAt)> WaitForWorkerActiveAsync(
+        UnknownPublicationRecoveryApiFactory factory,
+        Guid jobId)
+    {
+        for (var attempt = 0; attempt < 400; attempt++)
+        {
+            using var verification = factory.CreateVerificationContext();
+            var heartbeat = await verification.GenerationWorkerHeartbeats.AsNoTracking()
+                .Where(item => item.ActiveJobId == jobId)
+                .OrderByDescending(item => item.LastSeenAt)
+                .FirstOrDefaultAsync();
+            if (heartbeat is not null)
+                return (heartbeat.WorkerId, heartbeat.LastSeenAt);
+            await Task.Delay(25);
+        }
+        throw new TimeoutException($"No worker heartbeat observed active job {jobId}.");
+    }
+
+    private static async Task WaitForWorkerIdleAsync(
+        UnknownPublicationRecoveryApiFactory factory,
+        string workerId,
+        DateTime after)
+    {
+        for (var attempt = 0; attempt < 400; attempt++)
+        {
+            using var verification = factory.CreateVerificationContext();
+            var idle = await verification.GenerationWorkerHeartbeats.AsNoTracking()
+                .AnyAsync(item => item.WorkerId == workerId
+                    && item.ActiveJobId == null
+                    && item.LastCompletedAt.HasValue
+                    && item.LastCompletedAt.Value >= after);
+            if (idle) return;
+            await Task.Delay(25);
+        }
+        throw new TimeoutException($"Worker {workerId} did not leave its publication job after the outcome became unreadable.");
     }
 
     private static async Task<AuthResponse> RegisterAsync(HttpClient client, string prefix)

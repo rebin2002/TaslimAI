@@ -1621,7 +1621,7 @@ public sealed class GenerationJobWorker(
         }
     }
 
-    private async Task RecoverExpiredClaimsAsync(
+    internal async Task RecoverExpiredClaimsAsync(
         TaslimDbContext db,
         IGenerationJobUsageService usage,
         MovieVideoExecutionStore movieExecutions,
@@ -1642,6 +1642,18 @@ public sealed class GenerationJobWorker(
             if (job is null || job.Status != GenerationJobStatus.Running || job.ConcurrencyToken != expired.ConcurrencyToken
                 || job.ClaimExpiresAt is null || job.ClaimExpiresAt >= now)
                 continue;
+
+            var hasUnresolvedProviderAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == job.Id
+                    && item.Status == GenerationProviderAttemptStatus.Started,
+                    cancellationToken);
+            if (hasUnresolvedProviderAttempt)
+            {
+                logger.LogWarning(
+                    "Expired generation lease recovery was deferred because a provider attempt outcome is unresolved. JobId={JobId}; RetryCount={RetryCount}",
+                    job.Id, job.RetryCount);
+                continue;
+            }
 
             if (job.CancellationRequested)
             {

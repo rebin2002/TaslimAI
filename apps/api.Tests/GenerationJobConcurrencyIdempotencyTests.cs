@@ -721,7 +721,7 @@ public sealed class GenerationJobFinalizationSourceContractTests
         // The lease-recovery finalizations filter across wrapped lines; assert every
         // Running-status guard inside RecoverExpiredClaimsAsync is paired with the
         // expired token it is fencing against.
-        var recovery = ExtractMethod(source, "private async Task RecoverExpiredClaimsAsync(");
+        var recovery = ExtractMethod(source, "internal async Task RecoverExpiredClaimsAsync(");
         Assert.Equal(4, CountOccurrences(recovery, "Status == GenerationJobStatus.Running"));
         Assert.Equal(3, CountOccurrences(recovery, RecoveryFence));
 
