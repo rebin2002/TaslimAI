@@ -989,7 +989,9 @@ public sealed record MovieSceneGenerationPreviewDto(
     string? RejectionCode,
     string? RejectionMessage,
     string? ProviderKey = null,
-    string? ProviderModelKey = null);
+    string? ProviderModelKey = null,
+    MovieGenerationCostRequest? PriceIntent = null,
+    string? QuoteFingerprint = null);
 public sealed record MovieGuideRevisionResponse(MovieGuideRevisionDto Revision, MovieDirectorContextDto? AuthoritativeContext);
 public sealed record MovieGuideHistoryResponse(Guid MovieGuideId, int CurrentRevisionNumber, int? LockedRevisionNumber, IReadOnlyList<MovieGuideRevisionDto> Revisions);
 

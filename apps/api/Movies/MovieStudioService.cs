@@ -1515,9 +1515,18 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             return Reject("MOVIE_PROVIDER_MODEL_UNVERIFIED",
                 "The selected video adapter has not declared an exact model key for pricing this Movie clip.");
 
+        var pricedIntent = MovieClipPricedIntent.FromRequest(request, movie.QualityLevel);
+        var costIntent = new MovieGenerationCostRequest(
+            durationSeconds,
+            pricedIntent.SourceResolution,
+            pricedIntent.TargetResolution,
+            pricedIntent.QualityTier,
+            pricedIntent.ProcessingPath,
+            request.RetryAttempts,
+            pricedIntent.UpscalingRequested,
+            request.UpscalePasses);
         var estimate = await movieCostEstimator.EstimateAsync(
-            new MovieGenerationCostRequest(durationSeconds, sourceResolution, targetResolution,
-                qualityTier, processingPath, request.RetryAttempts, request.UpscalingRequested, request.UpscalePasses),
+            costIntent,
             provider.Key,
             selectedModelKey: providerModelKey,
             cancellationToken: cancellationToken);
@@ -1536,11 +1545,15 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var rejectionMessage = canConfirmCost
             ? null
             : guardrail.RejectionMessage ?? "A verified price is unavailable for this exact Movie clip profile; generation remains blocked.";
+        var priceIntent = canConfirmCost ? costIntent : null;
+        var quoteFingerprint = canConfirmCost && estimate.MaximumAmountUsd is { } maximumAmountUsd
+            ? MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key, providerModelKey, costIntent, maximumAmountUsd)
+            : null;
 
         return new MovieSceneGenerationPreviewDto(
             durationSeconds, sourceResolution, targetResolution, qualityTier, processingPath,
             true, canConfirmCost, GenerationCostPreviewMapper.ToDto(guardrail),
-            rejectionCode, rejectionMessage, provider.Key, providerModelKey);
+            rejectionCode, rejectionMessage, provider.Key, providerModelKey, priceIntent, quoteFingerprint);
     }
 
     public async Task<MovieStudioGenerationResponse?> GenerateShotAsync(Guid userId, Guid shotId, MovieStudioGenerationRequest request, CancellationToken cancellationToken, string? idempotencyKey = null)
