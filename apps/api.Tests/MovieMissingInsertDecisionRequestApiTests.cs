@@ -71,20 +71,23 @@ public sealed class MovieMissingInsertDecisionRequestApiTests : IClassFixture<Ge
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            var member = await db.MovieTeamMembers.Include(item => item.PermissionOverrides)
+            var member = await db.MovieTeamMembers
                 .SingleAsync(item => item.MovieProjectId == project.Project.Id && item.UserId == auth.User.Id);
             member.Role = MovieTeamRoles.Writer;
             member.IsProjectOwner = false;
-            member.PermissionOverrides.Clear();
-            member.PermissionOverrides.Add(new MovieTeamMemberPermission
+            member.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+
+            await db.MovieTeamMemberPermissions
+                .Where(item => item.MovieTeamMemberId == member.Id)
+                .ExecuteDeleteAsync();
+            db.MovieTeamMemberPermissions.AddRange(new MovieTeamMemberPermission
             {
                 Id = Guid.NewGuid(), MovieTeamMemberId = member.Id, Permission = MoviePermissions.Approve, Granted = true,
-            });
-            member.PermissionOverrides.Add(new MovieTeamMemberPermission
+            }, new MovieTeamMemberPermission
             {
                 Id = Guid.NewGuid(), MovieTeamMemberId = member.Id, Permission = MoviePermissions.Edit, Granted = false,
             });
-            member.UpdatedAt = DateTime.UtcNow;
             await db.SaveChangesAsync();
         }
 
