@@ -297,6 +297,25 @@ describe("Movie production quote confirmation", () => {
     }
   });
 
+  it.each(["workspace", "full"])("blocks a non-USD render price intent in the %s production interface", async (view) => {
+    const preview = quotePreflight();
+    preview.priceIntent!.currency = "IQD";
+    vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());
+    const getPreflight = vi.spyOn(api, "getMovieProductionPreflight").mockResolvedValue(preview);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({} as never);
+    const props = { project: projectWithApprovedMotion(false), completionPercent: 0, onRefresh: async () => undefined };
+    const { root, container } = mount(view === "full" ? createElement(ProductionModule, props) : createElement(MovieProductionWorkspace, props));
+
+    await act(async () => { buttonWithText(container, "Create master pass").click(); });
+    expect(getPreflight).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(queueRender).not.toHaveBeenCalled();
+    expect(container.textContent).toMatch(/complete current production quote is unavailable/i);
+    dispose(root, container);
+  });
+
   it("localizes the separate Full Movie render prompt without dropping the maximum quote", async () => {
     localeHarness.packId = "zh-CN";
     vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());

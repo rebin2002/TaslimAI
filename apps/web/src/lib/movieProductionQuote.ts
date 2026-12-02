@@ -13,9 +13,16 @@ export type MovieProductionRenderQuote = {
  * quoted amount before setting confirmationAccepted on the render request.
  */
 export function readMovieProductionRenderQuote(preflight: MovieProductionPreflight): MovieProductionRenderQuote {
-  const amount = preflight.costGuardrails.estimatedProviderCostUsd;
-  if (!preflight.quoteFingerprint
-    || !preflight.costGuardrails.estimatedProviderCostKnown
+  const { priceIntent, costGuardrails } = preflight;
+  // The structured quote binds its currency, maximum and fingerprint as one unit.
+  // Older preflights provided the corresponding USD estimate and top-level fingerprint.
+  const amount = priceIntent ? priceIntent.expectedMaximumAmountUsd : costGuardrails.estimatedProviderCostUsd;
+  const currency = priceIntent ? priceIntent.currency : costGuardrails.currency;
+  const quoteFingerprint = priceIntent ? priceIntent.quoteFingerprint : preflight.quoteFingerprint;
+  if (!quoteFingerprint
+    || (!priceIntent && !costGuardrails.estimatedProviderCostKnown)
+    || typeof currency !== "string"
+    || currency.toUpperCase() !== "USD"
     || typeof amount !== "number"
     || !Number.isFinite(amount)
     || amount < 0) {
@@ -25,9 +32,9 @@ export function readMovieProductionRenderQuote(preflight: MovieProductionPreflig
     throw new Error(preflight.rejectionMessage || preflight.summary || "Production preflight is not ready.");
   }
   return {
-    quoteFingerprint: preflight.quoteFingerprint,
+    quoteFingerprint,
     estimatedProviderCostUsd: amount,
-    currency: preflight.costGuardrails.currency,
+    currency: "USD",
   };
 }
 
