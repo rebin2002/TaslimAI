@@ -1,4 +1,5 @@
 import type { Asset, GenerationJob, SocialJobResult, SocialPost, StoredFile } from "./api";
+import { requestId } from "./api";
 
 const terminalStatuses = new Set(["Succeeded", "Failed", "Cancelled"]);
 const socialPlatforms = new Set(["instagram", "facebook", "linkedin", "x", "tiktok", "multi"]);
@@ -43,6 +44,41 @@ export function persistSocialActiveJobId(workspaceId: string, jobId: string) {
 export function clearSocialActiveJobId(workspaceId: string) {
   if (typeof window === "undefined") return;
   try { window.sessionStorage.removeItem(socialActiveJobStorageKey(workspaceId)); } catch { /* Storage may be unavailable. */ }
+}
+
+function submissionStorageKey(accountId: string, workspaceId: string) {
+  return `taslim:social-submission:${encodeURIComponent(accountId)}:${encodeURIComponent(workspaceId)}`;
+}
+
+function readSocialSubmission(storageKey: string): { digest: string; key: string } | null {
+  try {
+    const previous = JSON.parse(window.sessionStorage.getItem(storageKey) ?? "null");
+    return typeof previous?.digest === "string" && typeof previous.key === "string"
+      && previous.key.length > 0 && previous.key.length <= 80 ? previous : null;
+  } catch { return null; }
+}
+
+// The tab can recover an unanswered create after reload without storing another copy of the brief.
+export async function socialSubmissionKey(accountId: string, workspaceId: string, payload: string, isCurrent: () => boolean) {
+  const freshKey = requestId();
+  try {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+    if (!isCurrent()) return freshKey;
+    const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const storageKey = submissionStorageKey(accountId, workspaceId);
+    const previous = readSocialSubmission(storageKey);
+    if (previous?.digest === digest) return previous.key;
+    window.sessionStorage.setItem(storageKey, JSON.stringify({ digest, key: freshKey }));
+  } catch { /* The mounted form still retains its key when tab storage is unavailable. */ }
+  return freshKey;
+}
+
+export function clearSocialSubmission(accountId: string, workspaceId: string, key: string) {
+  try {
+    const storageKey = submissionStorageKey(accountId, workspaceId);
+    if (readSocialSubmission(storageKey)?.key === key)
+      window.sessionStorage.removeItem(storageKey);
+  } catch { /* Storage may be unavailable. */ }
 }
 
 export function isSocialJobForWorkspace(job: GenerationJob | null, workspaceId: string | null | undefined) {

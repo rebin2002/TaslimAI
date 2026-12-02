@@ -109,8 +109,9 @@ vi.mock("@/components/LocaleProvider", () => ({ useLocale: () => ({ locale: "en"
 const searchParams = vi.hoisted(() => new URLSearchParams());
 vi.mock("next/navigation", () => ({ useSearchParams: () => searchParams }));
 vi.mock("next/link", () => ({ default: (p: { href: string; children?: unknown }) => <a href={p.href}>{p.children as never}</a> }));
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api", async (importOriginal) => ({
   api: harness.api,
+  requestId: (await importOriginal<typeof import("@/lib/api")>()).requestId,
   ApiError: class ApiError extends Error {
     status: number | null; code: string | null;
     constructor(status: number | null, message: string, _f?: unknown, code?: string | null) {
@@ -232,6 +233,66 @@ beforeEach(() => {
   harness.auth.user = null;
 });
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals(); });
+
+describe("Social Studio generation submissions", () => {
+  it("recovers a committed POST after a lost response and reload, then starts a new job on Create another", async () => {
+    const { api } = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+    harness.api.createSocialGenerationJob.mockImplementation(api.createSocialGenerationJob);
+    const requests: { key: string; body: string }[] = [];
+    const committed = new Map<string, GenerationJob>();
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/api/auth/csrf")) return Response.json({ token: "test-csrf" });
+      expect(url).toMatch(/\/api\/social-generation\/jobs$/);
+      expect(init.method).toBe("POST");
+      const key = new Headers(init.headers).get("Idempotency-Key");
+      if (!key) throw new Error("Social create omitted its idempotency key");
+      requests.push({ key, body: String(init.body) });
+      if (!committed.has(key)) committed.set(key, job({ id: `saved-job-${committed.size + 1}`, status: "Failed" }));
+      if (requests.length === 1) throw new TypeError("Connection lost after commit");
+      return Response.json({ job: committed.get(key) });
+    });
+    await mount();
+    await typePrompt("Draft a campaign announcement");
+    await submitForm();
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    expect(storage.get(pointerKey(wsA.id))).toBeUndefined();
+    await act(async () => { root.unmount(); });
+    await mount();
+    await submitForm();
+    await vi.waitFor(() => expect(storage.get(pointerKey(wsA.id))).toBe("saved-job-1"));
+    expect(requests[1]).toEqual(requests[0]);
+    expect(committed.size).toBe(1);
+
+    const another = findByTag(container, "BUTTON").find((button) => button.textContent?.includes("social.createAnother"));
+    expect(another).toBeDefined();
+    await settle(() => { another!.dispatchEvent({ type: "click", bubbles: true }); });
+    await submitForm();
+    await vi.waitFor(() => expect(committed.size).toBe(2));
+    expect(requests[2].body).toEqual(requests[0].body);
+    expect(requests[2].key).not.toBe(requests[0].key);
+  });
+
+  it("uses a new key for an edited campaign or another account with the same workspace and brief", async () => {
+    harness.api.createSocialGenerationJob.mockRejectedValue(new Error("Response lost"));
+    await mount();
+    await typePrompt("Original brief");
+    await submitForm();
+    await vi.waitFor(() => expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(1));
+    await typePrompt("Updated brief");
+    await submitForm();
+    await vi.waitFor(() => expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(2));
+    harness.auth.user = { id: "user-b" };
+    await render();
+    await typePrompt("Updated brief");
+    await submitForm();
+    await vi.waitFor(() => expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(3));
+    const [original, updated, differentAccount] = harness.api.createSocialGenerationJob.mock.calls;
+    expect(original[0].prompt).toBe("Original brief");
+    expect(updated[0].prompt).toBe("Updated brief");
+    expect(differentAccount[0]).toEqual(updated[0]);
+    expect(new Set([original[1], updated[1], differentAccount[1]]).size).toBe(3);
+  });
+});
 
 describe("Social Studio cancellation session semantics", () => {
   it("keeps a cancellation that settles after a workspace switch from releasing the new session's work lock", async () => {
