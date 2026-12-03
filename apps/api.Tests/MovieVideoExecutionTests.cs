@@ -251,10 +251,74 @@ public sealed class MovieVideoExecutionTests
         Assert.False(provider.CancelCancellationWasRequested);
         var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
         Assert.Null(execution.ProviderJobId);
-        Assert.Equal(MovieVideoExecutionStatuses.Submitted, execution.Status);
+        Assert.Equal(MovieVideoExecutionStatuses.SubmissionInFlight, execution.Status);
         var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == job.Id);
         Assert.Equal(GenerationJobStatus.Running, persistedJob.Status);
         Assert.NotEqual(job.ConcurrencyToken, persistedJob.ConcurrencyToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Saving_other_work_preserves_the_confirmed_movie_provider_failure(bool reopenExecution)
+    {
+        var fixture = await CreateRunningMovieJobAsync("Movie provider status", "Preserve the recorded provider result.");
+        await using var connection = fixture.Connection;
+        await using var db = fixture.Db;
+        var job = fixture.Job;
+        var clipId = await db.MovieClips.Select(clip => clip.Id).SingleAsync();
+        var store = new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions()));
+        var execution = await store.GetOrCreateAsync(job, clipId, "fixture-provider", CancellationToken.None);
+        if (reopenExecution)
+        {
+            db.ChangeTracker.Clear();
+            execution = await store.GetOrCreateAsync(job, clipId, "fixture-provider", CancellationToken.None);
+        }
+
+        await store.BeginSubmissionAttemptAsync(execution, job.ConcurrencyToken, CancellationToken.None);
+        await store.PersistSubmittedAsync(execution, job.ConcurrencyToken, "offline-provider-job", CancellationToken.None);
+        await store.MarkFailedAsync(job.Id, job.ConcurrencyToken, GenerationJobErrorCodes.MovieProviderUnavailable, CancellationToken.None);
+        await db.SaveChangesAsync();
+
+        var persisted = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
+        Assert.Equal(MovieVideoExecutionStatuses.ProviderUnavailable, persisted.Status);
+        Assert.Equal("offline-provider-job", persisted.ProviderJobId);
+        Assert.Equal(1, persisted.AttemptCount);
+    }
+
+    [Fact]
+    public async Task Ambiguous_billable_submission_is_not_retried_after_acceptance_response_is_lost()
+    {
+        var fixture = await CreateRunningMovieJobAsync("Movie ambiguous submission test", "A deterministic ambiguous-submit fixture.");
+        await using var connection = fixture.Connection;
+        await using var db = fixture.Db;
+        var provider = new AmbiguousAcceptanceMovieVideoProvider();
+        var options = new MovieVideoOptions
+        {
+            Enabled = true,
+            ProviderKey = provider.Key,
+            MaxTransientRetries = 3,
+        };
+        var handler = new MovieVideoGenerationJobHandler(
+            db,
+            provider,
+            new MovieVideoExecutionStore(db, Options.Create(options)),
+            Options.Create(options),
+            NullLogger<MovieVideoGenerationJobHandler>.Instance);
+
+        var first = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => handler.ExecuteAsync(fixture.Job, new Progress<int>(), CancellationToken.None));
+        Assert.Equal(GenerationJobErrorCodes.MovieProviderUnavailable, first.Code);
+        Assert.Equal(1, provider.SubmitCalls);
+
+        var replay = await Assert.ThrowsAsync<MovieVideoProviderException>(
+            () => handler.ExecuteAsync(fixture.Job, new Progress<int>(), CancellationToken.None));
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired, replay.Code);
+        Assert.Equal(1, provider.SubmitCalls);
+        Assert.Equal(0, provider.PollCalls);
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
+        Assert.Null(execution.ProviderJobId);
+        Assert.Equal(1, execution.AttemptCount);
     }
 
     [Fact]
@@ -432,6 +496,36 @@ public sealed class MovieVideoExecutionTests
             CancelCalls++;
             return Task.CompletedTask;
         }
+    }
+
+    private sealed class AmbiguousAcceptanceMovieVideoProvider : IMovieVideoProvider
+    {
+        public string Key => "ambiguous-acceptance-test";
+        public bool IsAvailable => true;
+        public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+        public int SubmitCalls { get; private set; }
+        public int PollCalls { get; private set; }
+
+        public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
+        {
+            SubmitCalls++;
+            // Model an upstream that accepted the billable POST but lost its response.
+            return Task.FromException<MovieVideoSubmission>(new MovieVideoProviderException(
+                GenerationJobErrorCodes.MovieProviderUnavailable,
+                true,
+                "The synthetic acceptance response was lost."));
+        }
+
+        public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken)
+        {
+            PollCalls++;
+            return Task.FromException<MovieVideoProviderStatus>(new InvalidOperationException("No execution ID is available to poll."));
+        }
+
+        public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+            Task.FromException<MovieVideoProviderOutput>(new InvalidOperationException("No execution ID is available to retrieve."));
+
+        public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class StaleSubmissionMovieVideoProvider(TaslimDbContext db, Guid jobId) : IMovieVideoProvider

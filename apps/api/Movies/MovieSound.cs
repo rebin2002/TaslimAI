@@ -243,7 +243,10 @@ public interface IMovieSoundProvider
     Task<MovieSoundProviderResult> GenerateAsync(MovieSoundGenerationInput request, CancellationToken cancellationToken = default);
 }
 
-public sealed class MovieSoundProviderUnavailableException() : Exception("No movie sound provider is configured.");
+public sealed class MovieSoundProviderUnavailableException(bool wasDispatched = true) : Exception("No movie sound provider is configured.")
+{
+    public bool WasDispatched { get; } = wasDispatched;
+}
 public sealed class MovieSoundOutputInvalidException : Exception
 {
     public MovieSoundOutputInvalidException() : this(null, null) { }

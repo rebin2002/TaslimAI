@@ -17,6 +17,8 @@ public sealed class VoiceGenerationJobHandler(
     private readonly VoiceGenerationOptions settings = options.Value;
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase);
+    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => settings.Model;
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
@@ -29,6 +31,16 @@ public sealed class VoiceGenerationJobHandler(
 
         if (!settings.Enabled)
             throw new VoiceProviderUnavailableException();
+
+        // Configuration can change while a job is queued. Refuse a dispatch when the
+        // current validated quote is missing or exceeds the durable job reservation.
+        var currentQuote = VoiceGenerationCostEstimator.Estimate(request, settings);
+        if (!currentQuote.IsKnown
+            || currentQuote.AmountUsd is not { } currentAmount
+            || job.EstimatedProviderCostKnown != true
+            || job.EstimatedProviderCostUsd is not { } reservedAmount
+            || reservedAmount < currentAmount)
+            throw new VoiceProviderConfigurationException();
 
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
         if (provider is null)

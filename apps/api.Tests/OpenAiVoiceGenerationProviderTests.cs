@@ -54,6 +54,24 @@ public sealed class OpenAiVoiceGenerationProviderTests
     }
 
     [Fact]
+    public async Task Adapter_refuses_non_usd_pricing_before_calling_the_provider()
+    {
+        var handler = new StubHandler(_ => throw new InvalidOperationException("provider should not be called"));
+        using var client = new HttpClient(handler);
+        var provider = CreateProvider(client, new VoiceGenerationOptions
+        {
+            Enabled = true,
+            ProviderKey = "openai",
+            Model = "gpt-4o-mini-tts",
+            PricingUsdPerMillionCharacters = 15m,
+            Currency = "EUR",
+        });
+
+        await Assert.ThrowsAsync<VoiceProviderConfigurationException>(() => provider.GenerateAsync(Input()));
+        Assert.Null(handler.Request);
+    }
+
+    [Fact]
     public async Task Adapter_accepts_an_audio_content_type_that_matches_the_requested_format()
     {
         var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
@@ -206,11 +224,15 @@ public sealed class OpenAiVoiceGenerationProviderTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.GenerateAsync(Input(), cancellation.Token));
     }
 
-    private static OpenAiVoiceGenerationProvider CreateProvider(HttpClient client, VoiceGenerationOptions settings) =>
-        new(client,
+    private static OpenAiVoiceGenerationProvider CreateProvider(HttpClient client, VoiceGenerationOptions settings)
+    {
+        // Test-only fixture price for adapter cases that are not testing pricing configuration.
+        settings.PricingUsdPerMillionCharacters ??= 10m;
+        return new(client,
             Options.Create(new AiOptions { OpenAI = new OpenAiOptions { Enabled = true, ApiKey = "test-key", BaseUrl = "https://example.test/v1" } }),
             Options.Create(settings),
             NullLogger<OpenAiVoiceGenerationProvider>.Instance);
+    }
 
     private static ByteArrayContent Audio(byte[] payload, string mediaType)
     {

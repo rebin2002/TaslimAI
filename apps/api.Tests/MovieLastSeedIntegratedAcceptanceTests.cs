@@ -25,7 +25,9 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
@@ -384,8 +386,8 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
         Assert.Equal(jobsBeforeHandoff, await CountGenerationJobsAsync(projectId));
         Assert.Equal(assetsBeforeHandoff, await CountProjectAssetsAsync(projectId));
 
-        // A failed no-asset path in the same project is free, and retry is
-        // idempotent while retaining the original job lineage.
+        // A failed provider-backed no-asset path remains held when acceptance is
+        // ambiguous; replaying the retry key cannot create a second paid attempt.
         factory.Scenarios[FakeProviderKind.Voice] = FakeProviderScenario.PermanentFailure;
         var failedVoiceResponse = await MovieOperationalFixtures.PostAsync<CreateVoiceGenerationResponse>(client, "/api/voice-generation/jobs", new
         {
@@ -403,18 +405,40 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == failedVoice.Id);
-            Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(usage.IsBillable);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Null(usage.CostBasis);
+            Assert.Null(usage.ActualRecordedAt);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+                .SingleAsync(item => item.GenerationJobId == failedVoice.Id);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == failedVoice.Id));
         }
         factory.Scenarios[FakeProviderKind.Voice] = FakeProviderScenario.ImmediateSuccess;
-        var retryOne = await MovieOperationalFixtures.PostAsync<GenerationJobDto>(client, $"/api/generation/jobs/{failedVoice.Id}/retry", null, idempotencyKey: "last-seed-failure-retry");
-        var retryTwo = await MovieOperationalFixtures.PostAsync<GenerationJobDto>(client, $"/api/generation/jobs/{failedVoice.Id}/retry", null, idempotencyKey: "last-seed-failure-retry");
-        Assert.Equal(retryOne.Id, retryTwo.Id);
-        var recoveredVoice = await WaitForTerminalAsync(client, retryOne.Id);
-        Assert.Equal("Succeeded", recoveredVoice.Status);
-        Assert.Equal(failedVoice.Id, recoveredVoice.RetryOfJobId);
-        Assert.NotEmpty(recoveredVoice.Outputs);
+        var voiceCallsBeforeRetry = factory.Calls.Calls(FakeProviderKind.Voice);
+        const string retryKey = "last-seed-failure-retry";
+        for (var replay = 0; replay < 2; replay++)
+        {
+            using var retry = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post,
+                $"/api/generation/jobs/{failedVoice.Id}/retry", null, idempotencyKey: retryKey);
+            Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+            using var body = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
+            Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                body.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
+        Assert.Equal(voiceCallsBeforeRetry, factory.Calls.Calls(FakeProviderKind.Voice));
+        using (var retryCheckScope = factory.Services.CreateScope())
+        {
+            var db = retryCheckScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.IdempotencyKey == retryKey));
+            Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == failedVoice.Id).ToListAsync());
+        }
 
         var usageSummary = await client.GetFromJsonAsync<UsageSummaryDto>($"/api/workspaces/{fixture.Owner.PersonalWorkspace.Id}/usage/summary");
         Assert.NotNull(usageSummary);

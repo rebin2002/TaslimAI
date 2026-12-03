@@ -49,6 +49,7 @@ public sealed class ManusMovieVideoOptions
 public static class MovieVideoExecutionStatuses
 {
     public const string Submitted = "Submitted";
+    public const string SubmissionInFlight = "SubmissionInFlight";
     public const string Queued = "Queued";
     public const string Running = "Running";
     public const string Succeeded = "Succeeded";
@@ -89,7 +90,8 @@ public sealed class MovieVideoExecutionStore(TaslimDbContext db, IOptions<MovieV
 
     public async Task<MovieVideoProviderExecution> GetOrCreateAsync(GenerationJob job, Guid movieClipId, string providerKey, CancellationToken cancellationToken)
     {
-        var existing = await db.MovieVideoProviderExecutions.FirstOrDefaultAsync(item => item.GenerationJobId == job.Id, cancellationToken);
+        // Later status transitions use fenced, set-based updates. Keep their working copy untracked.
+        var existing = await db.MovieVideoProviderExecutions.AsNoTracking().FirstOrDefaultAsync(item => item.GenerationJobId == job.Id, cancellationToken);
         if (existing is not null) return existing;
 
         var now = DateTime.UtcNow;
@@ -105,6 +107,7 @@ public sealed class MovieVideoExecutionStore(TaslimDbContext db, IOptions<MovieV
         };
         db.MovieVideoProviderExecutions.Add(execution);
         await db.SaveChangesAsync(cancellationToken);
+        db.Entry(execution).State = EntityState.Detached;
         return execution;
     }
 
@@ -138,24 +141,76 @@ public sealed class MovieVideoExecutionStore(TaslimDbContext db, IOptions<MovieV
         }
     }
 
+    public async Task BeginSubmissionAttemptAsync(MovieVideoProviderExecution execution, Guid concurrencyToken, CancellationToken cancellationToken)
+    {
+        var now = DateTime.UtcNow;
+        var armed = await db.MovieVideoProviderExecutions
+            .Where(item => item.Id == execution.Id
+                && item.GenerationJobId == execution.GenerationJobId
+                && item.ProviderJobId == null
+                && item.AttemptCount == 0
+                && item.GenerationJob.Status == GenerationJobStatus.Running
+                && item.GenerationJob.ConcurrencyToken == concurrencyToken)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, MovieVideoExecutionStatuses.SubmissionInFlight)
+                .SetProperty(item => item.AttemptCount, item => item.AttemptCount + 1)
+                .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+        if (armed == 0)
+        {
+            var stillOwned = await db.MovieVideoProviderExecutions.AsNoTracking()
+                .AnyAsync(item => item.Id == execution.Id
+                    && item.GenerationJobId == execution.GenerationJobId
+                    && item.GenerationJob.Status == GenerationJobStatus.Running
+                    && item.GenerationJob.ConcurrencyToken == concurrencyToken, cancellationToken);
+            if (!stillOwned) throw new MovieVideoStaleWorkerException();
+            throw new MovieVideoProviderException(
+                GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                false,
+                "A prior movie provider submission has no durable execution ID; its outcome is unknown and it will not be submitted again.");
+        }
+
+        execution.AttemptCount++;
+        execution.Status = MovieVideoExecutionStatuses.SubmissionInFlight;
+        execution.UpdatedAt = now;
+    }
+
     public async Task PersistSubmittedAsync(MovieVideoProviderExecution execution, Guid concurrencyToken, string providerJobId, CancellationToken cancellationToken)
     {
         execution.ProviderJobId = providerJobId;
         var now = DateTime.UtcNow;
+        await using var ownedTransaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
         var persisted = await db.MovieVideoProviderExecutions
-            .Where(item => item.Id == execution.Id && item.GenerationJobId == execution.GenerationJobId && item.GenerationJob.Status == GenerationJobStatus.Running && item.GenerationJob.ConcurrencyToken == concurrencyToken)
+            .Where(item => item.Id == execution.Id && item.GenerationJobId == execution.GenerationJobId
+                && item.ProviderJobId == null && item.AttemptCount > 0
+                && item.GenerationJob.Status == GenerationJobStatus.Running && item.GenerationJob.ConcurrencyToken == concurrencyToken)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.ProviderJobId, providerJobId)
                 .SetProperty(item => item.Status, MovieVideoExecutionStatuses.Queued)
-                .SetProperty(item => item.AttemptCount, item => item.AttemptCount + 1)
                 .SetProperty(item => item.UpdatedAt, now), cancellationToken);
         if (persisted == 0) throw new MovieVideoStaleWorkerException();
+        var hasRootAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .AnyAsync(item => item.GenerationJobId == execution.GenerationJobId
+                && item.JobConcurrencyToken == concurrencyToken, cancellationToken);
+        if (hasRootAttempt)
+        {
+            var attached = await db.GenerationProviderAttempts
+                .Where(item => item.GenerationJobId == execution.GenerationJobId
+                    && item.JobConcurrencyToken == concurrencyToken
+                    && item.Status == GenerationProviderAttemptStatus.Started
+                    && (item.ProviderExecutionId == null || item.ProviderExecutionId == providerJobId))
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.ProviderExecutionId, providerJobId), cancellationToken);
+            if (attached == 0) throw new MovieVideoStaleWorkerException();
+        }
         await db.MovieClips.Where(item => item.Id == execution.MovieClipId && db.GenerationJobs.Any(job => job.Id == execution.GenerationJobId && job.Status == GenerationJobStatus.Running && job.ConcurrencyToken == concurrencyToken))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, MovieClipStatuses.Generating)
                 .SetProperty(item => item.ProviderKey, execution.ProviderKey)
                 .SetProperty(item => item.ProviderClipId, providerJobId)
                 .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+        if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
     }
 
     public async Task PersistStatusAsync(MovieVideoProviderExecution execution, Guid concurrencyToken, MovieVideoProviderStatus status, CancellationToken cancellationToken)
@@ -495,7 +550,7 @@ public sealed class MovieVideoGenerationJobHandler(
         var clip = await db.MovieClips.Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == input.MovieClipId && item.MovieProjectId == input.MovieProjectId, cancellationToken)
             ?? throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false, "The movie clip could not be found.");
         if (!provider.IsAvailable || !provider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
-            throw new MovieProviderUnavailableException();
+            throw new MovieProviderUnavailableException(wasDispatched: false);
 
         var request = new MovieVideoGenerationRequest(
             input.Operation,
@@ -533,9 +588,10 @@ public sealed class MovieVideoGenerationJobHandler(
         {
             if (string.IsNullOrWhiteSpace(execution.ProviderJobId))
             {
-                var submission = await WithTransientRetriesAsync(
-                    token => provider.SubmitAsync(request, token),
-                    cancellationToken);
+                await executions.BeginSubmissionAttemptAsync(execution, job.ConcurrencyToken, cancellationToken);
+                // Submission is a one-shot billable POST. A timeout or lost response is
+                // ambiguous; only a provider-issued execution ID can resume polling.
+                var submission = await provider.SubmitAsync(request, cancellationToken);
                 if (string.IsNullOrWhiteSpace(submission.ProviderJobId) || submission.ProviderJobId.Length > 240)
                     throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
                 providerOperationMayBeActive = true;

@@ -27,11 +27,17 @@ public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool work
         base.ConfigureWebHost(builder);
         var enabled = studiosEnabled ? "true" : "false";
         builder.UseSetting("ResearchGeneration:Enabled", enabled);
+        builder.UseSetting("ResearchGeneration:EstimatedSearchStageUsd", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedInputUsdPer1KTokens", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.000001");
         builder.UseSetting("SocialGeneration:Enabled", enabled);
         builder.UseSetting("VoiceGeneration:Enabled", enabled);
         builder.UseSetting("MusicGeneration:Enabled", enabled);
         builder.UseSetting("VoiceGeneration:ProviderKey", providerKey);
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "1000");
         builder.UseSetting("MusicGeneration:ProviderKey", providerKey);
+        if (string.Equals(providerKey, "synthetic", StringComparison.OrdinalIgnoreCase))
+            builder.UseSetting($"GenerationCostPricing:Providers:{providerKey}:MusicUsdPerSecond", "0.001");
         builder.UseSetting("Files:StorageProvider", "Local");
         builder.UseSetting("Files:LocalRootPath", Path.Combine(Path.GetTempPath(), $"taslim-studio-availability-{Guid.NewGuid():N}"));
 
@@ -624,9 +630,18 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
         foreach (var (_, id) in jobIds)
         {
             var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
-            Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(usage.IsBillable);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Null(usage.ActualRecordedAt);
+            Assert.Null(usage.CompletedAt);
             Assert.True(await verifyDb.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == id));
+            // This test uses an in-memory counting budget probe; durable attempt persistence
+            // is asserted by the GenerationBudgetService and provider-backed integration tests.
+            Assert.False(await verifyDb.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == id));
         }
     }
 

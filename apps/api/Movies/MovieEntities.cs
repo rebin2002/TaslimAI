@@ -798,9 +798,9 @@ public interface IMovieVideoProvider
     Task CancelAsync(string providerJobId, CancellationToken cancellationToken);
 }
 
-public sealed class MovieProviderUnavailableException : Exception
+public sealed class MovieProviderUnavailableException(bool wasDispatched = true) : Exception("No movie video provider is configured.")
 {
-    public MovieProviderUnavailableException() : base("No movie video provider is configured.") { }
+    public bool WasDispatched { get; } = wasDispatched;
 }
 
 public sealed class MovieVideoProviderTimeoutException() : Exception("The movie provider did not finish within the configured polling limit.");

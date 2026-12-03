@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Images;
@@ -23,6 +24,7 @@ public class ImageGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("ImageGeneration:ProviderKey", "openai");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.RemoveAll<IImageGenerationProvider>();
             services.AddSingleton<IImageGenerationProvider, DeterministicImageProvider>();
         });
@@ -102,18 +104,24 @@ public sealed class ImageGenerationTests : IClassFixture<ImageGenerationApiFacto
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, $"image-{Guid.NewGuid():N}@example.com");
-        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/image-generation/jobs", new
+        var imageRequest = new ImageGenerationRequest
         {
-            workspaceId = auth.PersonalWorkspace.Id,
-            title = "Product hero",
-            description = "A refined ceramic cup on a pale stone table for a product page.",
-            style = "product",
-            aspectRatio = "landscape",
-            quality = "high",
-            mood = "calm and premium",
-            background = "soft morning light",
-            textInImage = "Taslim",
-        });
+            WorkspaceId = auth.PersonalWorkspace.Id,
+            Title = "Product hero",
+            Description = "A refined ceramic cup on a pale stone table for a product page.",
+            Style = "product",
+            AspectRatio = "landscape",
+            Quality = "high",
+            Mood = "calm and premium",
+            Background = "soft morning light",
+            TextInImage = "Taslim",
+        };
+        var imageOptions = factory.Services.GetRequiredService<IOptions<ImageGenerationOptions>>().Value;
+        var prompt = factory.Services.GetRequiredService<IImagePromptBuilder>().Build(ImageGenerationContractMapper.ToInput(imageRequest));
+        var expectedQuote = ImageGenerationCostEstimator.Estimate(prompt, imageOptions.Pricing);
+        Assert.NotNull(expectedQuote);
+
+        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/image-generation/jobs", imageRequest);
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var responseText = await response.Content.ReadAsStringAsync();
         Assert.DoesNotContain("provider", responseText, StringComparison.OrdinalIgnoreCase);
@@ -129,26 +137,17 @@ public sealed class ImageGenerationTests : IClassFixture<ImageGenerationApiFacto
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == envelope.Job.Id);
+        Assert.Equal(expectedQuote, persistedJob.EstimatedProviderCostUsd);
+        Assert.True(persistedJob.EstimatedProviderCostKnown);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{envelope.Job.Id:N}");
         Assert.Equal(UsageFeature.Image, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0.03168m, usage.ProviderCostUsd);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal("openai", usage.Provider);
-        Assert.Equal("gpt-image-2.5-sunburst", usage.Model);
-        Assert.Equal("USD", usage.Currency);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
-        Assert.Equal(100, usage.InputTokens);
-        Assert.Equal(1056, usage.OutputTokens);
-        Assert.Null(usage.ImageInputTokens);
-        Assert.Null(usage.ImageOutputTokens);
-        Assert.Equal(12, usage.LatencyMs);
-        Assert.Equal("gpt-image-2.5-sunburst-2026-09-08", usage.PricingVersion);
-        Assert.Contains("imageOutput", usage.PricingSnapshotJson, StringComparison.Ordinal);
-
-        var changedPricing = new ImageGenerationOptions { PricingVersion = "future-pricing-schedule" }.Pricing.ToSnapshot(new ImageGenerationOptions { PricingVersion = "future-pricing-schedule" })?.ToJson();
-        Assert.DoesNotContain("future-pricing-schedule", usage.PricingSnapshotJson, StringComparison.Ordinal);
-        Assert.NotEqual(changedPricing, usage.PricingSnapshotJson);
+        Assert.Equal(expectedQuote, usage.EstimatedProviderCostUsd);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, envelope.Job.Id);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == envelope.Job.Id);
+        Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
+        Assert.True(attempt.EstimatedProviderCostKnown);
 
         var asset = await db.Assets.AsNoTracking().Include(item => item.StoredFile).SingleAsync(item => item.SourceGenerationJobId == envelope.Job.Id);
         Assert.Equal(AssetTypes.Image, asset.AssetType);
@@ -257,7 +256,9 @@ public sealed class ImageGenerationTests : IClassFixture<ImageGenerationApiFacto
         Assert.Equal(1, await db.GenerationJobOutputs.CountAsync(item => item.GenerationJobId == firstJob.Id));
         Assert.Equal(1, await db.Assets.CountAsync(item => item.SourceGenerationJobId == firstJob.Id));
         Assert.Equal(1, await db.UsageTransactions.CountAsync(item => item.RequestId == $"generation:{firstJob.Id:N}"));
-        Assert.Equal(UsageTransactionStatus.Completed, await db.UsageTransactions.Where(item => item.RequestId == $"generation:{firstJob.Id:N}").Select(item => item.Status).SingleAsync());
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{firstJob.Id:N}");
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, firstJob.Id);
     }
 
     [Fact]

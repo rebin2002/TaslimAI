@@ -48,7 +48,7 @@ public sealed class UsageControllerSummaryAggregationTests
 
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnection).Options;
             await using var db = new TaslimDbContext(options);
             Assert.Contains("Npgsql", db.Database.ProviderName, StringComparison.Ordinal);

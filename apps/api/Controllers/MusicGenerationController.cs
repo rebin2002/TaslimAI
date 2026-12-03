@@ -20,6 +20,7 @@ public sealed class MusicGenerationController(
     IGenerationJobService jobs,
     IOptions<MusicGenerationOptions> options,
     IUsageCostControl costControl,
+    IGenerationCostEstimator costEstimator,
     WorkspaceAccessService access) : ControllerBase
 {
     [HttpPost("jobs")]
@@ -36,9 +37,23 @@ public sealed class MusicGenerationController(
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = MusicGenerationContractMapper.ToInput(request);
             MusicGenerationRequestValidator.Validate(input, options.Value);
-            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, null, cancellationToken);
+            var estimate = costEstimator.Estimate(new GenerationCostEstimationRequest(
+                options.Value.ProviderKey,
+                options.Value.Model,
+                MusicDurationSeconds: input.DurationSeconds));
+            if (!estimate.IsKnown
+                || estimate.AmountUsd is not { } quotedAmount
+                || quotedAmount <= 0m
+                || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.MusicPricingUnavailable, "The configured music provider has no valid USD cost estimate.");
+
+            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, quotedAmount, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+            var reservedAmount = preflight.EstimatedProviderCostUsd is { } preflightAmount
+                ? Math.Max(quotedAmount, preflightAmount)
+                : quotedAmount;
+            var persistedQuote = estimate with { AmountUsd = reservedAmount };
             var job = await jobs.CreateAsync(GetUserId(), new CreateGenerationJobRequest
             {
                 WorkspaceId = request.WorkspaceId,
@@ -46,7 +61,9 @@ public sealed class MusicGenerationController(
                 JobType = GenerationJobTypes.MusicGenerate,
                 Title = request.Title,
                 InputJson = System.Text.Json.JsonSerializer.Serialize(input),
-                EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
+                EstimatedProviderCostUsd = reservedAmount,
+                InternalCostEstimate = persistedQuote,
+                InternalCostEstimateJson = persistedQuote.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateMusicGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }

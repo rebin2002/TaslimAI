@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Taslim.Api.Ai;
 using Taslim.Api.Controllers;
@@ -14,6 +15,7 @@ using Taslim.Api.Files;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
 using Taslim.Api.Research;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -25,6 +27,7 @@ public sealed class ResearchApiFactory : GenerationJobsApiFactory
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:Enabled", "true");
         builder.UseSetting("ResearchGeneration:MaxSourceCount", "8");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IResearchSearchProvider>();
@@ -32,6 +35,19 @@ public sealed class ResearchApiFactory : GenerationJobsApiFactory
             services.AddSingleton<IResearchSearchProvider, FakeResearchSearchProvider>();
             services.AddSingleton<IResearchReportProvider, FakeResearchReportProvider>();
         });
+    }
+}
+
+public sealed class UnknownSearchModelResearchApiFactory : GenerationJobsApiFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("ResearchGeneration:Enabled", "true");
+        builder.UseSetting("ResearchGeneration:SearchModel", "unpriced-research-search-model");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
+        builder.UseSetting("Ai:OpenAI:Enabled", "true");
+        builder.UseSetting("Ai:OpenAI:ApiKey", "provider-free-test-key");
     }
 }
 
@@ -51,7 +67,20 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
     [Fact]
     public async Task Research_job_creates_cited_report_asset_representations_sources_and_zero_charge_usage()
     {
+        var researchOptions = factory.Services.GetRequiredService<IOptions<ResearchGenerationOptions>>().Value;
+        var expectedQuote = ResearchGenerationCostEstimator.Quote(
+            researchOptions,
+            includeWebSearch: true,
+            factory.Services.GetRequiredService<IAiModelRouter>(),
+            factory.Services.GetRequiredService<AiModelCatalog>(),
+            factory.Services.GetRequiredService<IOptions<AiOptions>>().Value.OpenAI.BaseUrl).AmountUsd;
+        Assert.NotNull(expectedQuote);
+
         using var client = factory.CreateClient();
+        var searchProvider = Assert.IsType<FakeResearchSearchProvider>(factory.Services.GetRequiredService<IResearchSearchProvider>());
+        var reportProvider = Assert.IsType<FakeResearchReportProvider>(factory.Services.GetRequiredService<IResearchReportProvider>());
+        var searchCallsBefore = searchProvider.CallCount;
+        var reportCallsBefore = reportProvider.CallCount;
         var auth = await Register(client, $"research-{Guid.NewGuid():N}@example.com");
         var createdResponse = await SendWithCsrf<CreateResearchGenerationResponse>(client, HttpMethod.Post, "/api/research-generation/jobs", new
         {
@@ -65,6 +94,8 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         });
         var completed = await WaitForTerminal(client, createdResponse.Job.Id);
         Assert.True(completed.Status == "Succeeded", $"Status={completed.Status}; Code={completed.ErrorCode}; Message={completed.ErrorMessage}");
+        Assert.Equal(searchCallsBefore + 1, searchProvider.CallCount);
+        Assert.Equal(reportCallsBefore + 1, reportProvider.CallCount);
         Assert.Equal(100, completed.ProgressPercent);
         Assert.Contains("S1", completed.ResultJson, StringComparison.Ordinal);
         Assert.Equal(2, completed.Outputs.Count);
@@ -74,15 +105,61 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         Assert.Equal("S1", sourceResponse.GetProperty("sources")[0].GetProperty("citationId").GetString());
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == createdResponse.Job.Id);
+        Assert.Equal(expectedQuote, persistedJob.EstimatedProviderCostUsd);
+        Assert.True(persistedJob.EstimatedProviderCostKnown);
+        Assert.Contains("openai-gpt-5.5-standard-2026-12-03", persistedJob.CostEstimateJson!, StringComparison.Ordinal);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
         Assert.Equal(UsageFeature.Research, usage.Feature);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Contains("search", usage.SafeMetadataJson, StringComparison.Ordinal);
+        Assert.Equal(expectedQuote, usage.EstimatedProviderCostUsd);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, createdResponse.Job.Id);
+        Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
+        Assert.Null(factory.Services.GetService<IProviderAccountScopeResolver>());
+        Assert.NotNull(usage.EstimatedProviderCostUsd);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
+        Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
+        Assert.Equal(usage.EstimatedProviderCostUsd, attempt.EstimatedProviderCostUsd);
+        Assert.True(attempt.EstimatedProviderCostKnown);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        using (var spendEvidence = JsonDocument.Parse(attempt.SafeMetadataJson!))
+        {
+            var stages = spendEvidence.RootElement.GetProperty("stageCostEvidence");
+            Assert.Equal("incomplete", stages.GetProperty("total").GetProperty("status").GetString());
+            Assert.Equal("test_response", stages.GetProperty("search").GetProperty("issue").GetString());
+            Assert.Equal("test_response", stages.GetProperty("report").GetProperty("issue").GetString());
+        }
         var asset = await db.Assets.AsNoTracking().Include(item => item.Representations).SingleAsync(item => item.SourceGenerationJobId == createdResponse.Job.Id);
         Assert.Equal(AssetTypes.Research, asset.AssetType);
         Assert.Equal(new[] { AssetRepresentationTypes.Docx, AssetRepresentationTypes.Pdf }, asset.Representations.OrderBy(item => item.RepresentationType).Select(item => item.RepresentationType));
         Assert.Equal(2, await db.ResearchEvidence.CountAsync(item => item.GenerationJobId == createdResponse.Job.Id));
+    }
+
+    [Fact]
+    public async Task Unknown_search_model_fails_closed_before_job_or_usage_reservation()
+    {
+        using var unknownFactory = new UnknownSearchModelResearchApiFactory();
+        using (var setupScope = unknownFactory.Services.CreateScope())
+            setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = unknownFactory.CreateClient();
+        var auth = await Register(client, $"research-unpriced-{Guid.NewGuid():N}@example.com");
+
+        using var response = await SendWithCsrf(client, HttpMethod.Post, "/api/research-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "A valid question for an unpriced search route",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(GenerationJobErrorCodes.ResearchPricingUnavailable, error.GetProperty("error").GetProperty("code").GetString());
+        using var verificationScope = unknownFactory.Services.CreateScope();
+        var db = verificationScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.JobType == GenerationJobTypes.ResearchGenerate));
+        Assert.False(await db.UsageTransactions.AnyAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.Feature == UsageFeature.Research));
     }
 
     [Fact]
@@ -414,8 +491,12 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
 
 public sealed class FakeResearchSearchProvider : IResearchSearchProvider
 {
+    private int calls;
+    public int CallCount => Volatile.Read(ref calls);
+
     public Task<ResearchSearchResult> SearchAsync(ResearchSearchRequest request, ResearchGenerationOptions options, CancellationToken cancellationToken = default)
     {
+        Interlocked.Increment(ref calls);
         cancellationToken.ThrowIfCancellationRequested();
         var sources = new[]
         {
@@ -423,15 +504,19 @@ public sealed class FakeResearchSearchProvider : IResearchSearchProvider
             new ResearchSourceCandidate("S2", "https://example.org/market", "https://example.org/market", "Market outlook", "example.org", "Example Institute", null, DateTime.UtcNow, "web", "Independent market evidence.", "Independent market evidence.", request.Plan.SearchQueries[0], 2, true, null),
         };
         var evidence = sources.Select(source => new ResearchEvidenceCandidate(source.CitationId, "market evidence", source.ExtractedText!, null, null)).ToArray();
-        var usage = new AiUsageMetadata("test", "research-search-test", 100, null, 50, 0m, 0m, 5, "completed", true, SafeMetadataJson: "{\"researchStage\":\"search\"}");
+        var usage = new AiUsageMetadata("test", "research-search-test", 100, null, 50, 0m, 0m, 5, "completed", true, SafeMetadataJson: "{\"researchStage\":\"search\",\"providerCostScope\":\"stage\"}");
         return Task.FromResult(new ResearchSearchResult(sources, evidence, usage));
     }
 }
 
 public sealed class FakeResearchReportProvider : IResearchReportProvider
 {
+    private int calls;
+    public int CallCount => Volatile.Read(ref calls);
+
     public Task<ResearchReportProviderResult> GenerateAsync(ResearchReportPrompt prompt, ResearchGenerationOptions options, CancellationToken cancellationToken = default)
     {
+        Interlocked.Increment(ref calls);
         cancellationToken.ThrowIfCancellationRequested();
         var draft = new ResearchDraft
         {
@@ -444,7 +529,7 @@ public sealed class FakeResearchReportProvider : IResearchReportProvider
             Conclusion = "Review the source evidence before making a decision.",
             Sources = ["S1", "S2"],
         };
-        var usage = new AiUsageMetadata("test", "research-report-test", 200, null, 150, 0m, 0m, 10, "completed", true, SafeMetadataJson: "{\"researchStage\":\"report\"}");
+        var usage = new AiUsageMetadata("test", "research-report-test", 200, null, 150, 0m, 0m, 10, "completed", true, SafeMetadataJson: "{\"researchStage\":\"report\",\"providerCostScope\":\"stage\"}");
         return Task.FromResult(new ResearchReportProviderResult(draft, usage));
     }
 }

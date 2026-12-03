@@ -24,7 +24,7 @@ namespace Taslim.Api.Tests;
 // worker cancellation monitor, the production AiPresentationGenerationProvider re-assert point,
 // and the worker's CancelRunningAsync finalization - and then reading the persisted terminal
 // state directly: the job is Cancelled (never Failed, never Succeeded), no generated file was
-// published as an output or asset, and the usage ledger row is finalized as Cancelled with a
+// published as an output or asset, and the provider reservation stays Pending with a
 // zero customer charge. Synthetic and deterministic: the scripted chat service emits its
 // provider response only after the job's cancellation token has actually fired, so the
 // response is always a late completion; no live provider call, no sleep-driven race, no real
@@ -42,6 +42,7 @@ public sealed class PresentationCancellationLedgerApiFactory : GenerationJobsApi
         builder.UseSetting("PresentationGeneration:ProviderTimeoutSeconds", "30");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             // Keep the production AiPresentationGenerationProvider registered as
             // IPresentationGenerationProvider: the cancellation re-assert under test is
             // that class's post-completion ThrowIfCancellationRequested. Only the chat
@@ -204,10 +205,10 @@ public sealed class PresentationCancellationLedgerApiTests : IClassFixture<Prese
         // zero customer charge, never Completed.
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-        Assert.True(attempt.ActualProviderCostKnown);
-        Assert.Equal(0.002m, attempt.ActualProviderCostUsd);
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ProviderCostUsd);
         Assert.False(usage.IsBillable);

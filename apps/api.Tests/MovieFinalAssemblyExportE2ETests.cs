@@ -10,6 +10,7 @@ using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
 using Taslim.Api.Tests.ProviderTesting;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -28,6 +29,8 @@ public sealed class MovieFinalAssemblyApiFactory : MovieOperationalApiFactory
         builder.UseSetting("MovieFinalAssembly:Enabled", "true");
         builder.UseSetting("MovieFinalAssembly:FfmpegPath", "unused-deterministic-executor");
         builder.UseSetting("GenerationJobs:PollIntervalMilliseconds", "25");
+        builder.UseSetting("GenerationBudget:Enabled", "true");
+        builder.UseSetting("GenerationBudget:RejectUnknownEstimates", "true");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMovieFinalAssemblyExecutor>();
@@ -86,7 +89,38 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        // The fake provider is covered through the real Movie controller and quote
+        // estimator, with only this isolated test catalog row funding its attempts.
+        if (!db.ProviderCapabilityPricings.Any(item => item.PricingVersion == "pr1077-movie-e2e-v1"))
+        {
+            db.ProviderCapabilityPricings.Add(new ProviderCapabilityPricing
+            {
+                Id = Guid.NewGuid(),
+                CapabilityKey = "movie.video",
+                ProviderKey = "fake-movie",
+                ModelKey = "gen4.5",
+                SourceResolution = "1080p",
+                TargetResolution = "1080p",
+                QualityTier = MovieQualityLevels.Standard,
+                ProcessingPath = "native",
+                SupportsUpscaling = false,
+                MaxDurationSeconds = 3_600,
+                MaxRetryAttempts = 8,
+                MaxUpscalePasses = 3,
+                BasePriceUsdPerSecondMin = 0.0001m,
+                BasePriceUsdPerSecondMax = 0.0002m,
+                Currency = "USD",
+                PricingVersion = "pr1077-movie-e2e-v1",
+                EffectiveAtUtc = DateTime.UtcNow,
+                Source = "test-fixture",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow,
+            });
+            db.SaveChanges();
+        }
     }
 
     [Fact]
@@ -253,6 +287,26 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
         Assert.Equal(MovieAssemblyStatuses.Ready, completed.Status);
         Assert.NotNull(completed.OutputAssetId);
 
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var assemblyJobId = await db.MovieAssemblies.AsNoTracking()
+                .Where(item => item.Id == created.Id)
+                .Select(item => item.GenerationJobId)
+                .SingleAsync();
+            Assert.NotNull(assemblyJobId);
+            Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == assemblyJobId)
+                .ToListAsync());
+            var usage = await db.UsageTransactions.AsNoTracking()
+                .SingleAsync(item => item.GenerationJobId == assemblyJobId);
+            Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+            Assert.True(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Equal(0m, usage.EstimatedProviderCostUsd);
+            Assert.Equal(0m, usage.ChargedAmount);
+        }
+
         // Simulate a lost sidecar finalization after the canonical generation
         // job and asset publication have already committed.
         using (var scope = factory.Services.CreateScope())
@@ -284,7 +338,30 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
             new { title = $"{keyPrefix} source take" },
             idempotencyKey: $"{keyPrefix}-generate");
         var terminal = await WaitForJobAsync(client, generated.Job.Id);
-        Assert.Equal(GenerationJobStatus.Succeeded.ToString(), terminal.Status);
+        Assert.True(terminal.Status == GenerationJobStatus.Succeeded.ToString(),
+            $"Source movie job ended {terminal.Status} ({terminal.ErrorCode}): {terminal.ErrorMessage}");
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
+            Assert.Null(factory.Services.GetService<IProviderAccountScopeResolver>());
+            var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == generated.Job.Id);
+            Assert.True(job.EstimatedProviderCostKnown);
+            Assert.True(job.EstimatedProviderCostUsd > 0m);
+            Assert.NotNull(job.CostEstimateJson);
+            var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+            Assert.Equal(UsageFeature.Movie, usage.Feature);
+            Assert.Equal(job.EstimatedProviderCostUsd, usage.EstimatedProviderCostUsd);
+            Assert.NotNull(usage.CostEstimateJson);
+            ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+            await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, generated.Job.Id);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+            Assert.Equal(job.EstimatedProviderCostUsd, attempt.EstimatedProviderCostUsd);
+            Assert.True(attempt.EstimatedProviderCostKnown);
+            Assert.False(attempt.ProviderSpendReceiptVerified);
+            Assert.Null(attempt.ActualProviderCostUsd);
+        }
 
         var assetId = await WaitForClipAssetAsync(generated.ClipId);
         var take = await MovieOperationalFixtures.PostAsync<MovieV2TakeDto>(

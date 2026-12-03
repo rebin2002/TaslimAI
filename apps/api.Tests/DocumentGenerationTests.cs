@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Controllers;
 using Taslim.Api.Contracts;
@@ -27,6 +28,7 @@ public class DocumentGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("DocumentGeneration:RequestedTier", "Smart");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.RemoveAll<IDocumentGenerationProvider>();
             services.AddSingleton<IDocumentGenerationProvider, DeterministicDocumentProvider>();
         });
@@ -66,6 +68,9 @@ public sealed class DocumentGenerationTests : IClassFixture<DocumentGenerationAp
         Assert.Equal(HttpStatusCode.Created, upload.StatusCode);
         var source = (await upload.Content.ReadFromJsonAsync<StoredFileDto>())!;
         Assert.Equal("Ready", source.TextExtractionStatus);
+        var documentOptions = factory.Services.GetRequiredService<IOptions<DocumentGenerationOptions>>().Value;
+        var expectedQuote = DocumentGenerationCostEstimator.Estimate(documentOptions);
+        Assert.NotNull(expectedQuote);
 
         var response = await SendWithCsrf(client, HttpMethod.Post, "/api/document-generation/jobs", new
         {
@@ -90,6 +95,9 @@ public sealed class DocumentGenerationTests : IClassFixture<DocumentGenerationAp
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == body.Job.Id);
+        Assert.Equal(expectedQuote, persistedJob.EstimatedProviderCostUsd);
+        Assert.True(persistedJob.EstimatedProviderCostKnown);
         var asset = await db.Assets.Include(item => item.Representations).ThenInclude(item => item.StoredFile).SingleAsync(item => item.SourceGenerationJobId == body.Job.Id);
         Assert.Equal(AssetTypes.Document, asset.AssetType);
         Assert.Equal(2, asset.Representations.Count);
@@ -99,10 +107,12 @@ public sealed class DocumentGenerationTests : IClassFixture<DocumentGenerationAp
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{body.Job.Id:N}");
         Assert.Equal(UsageFeature.Document, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal("document-test", usage.Provider);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        Assert.Equal(expectedQuote, usage.EstimatedProviderCostUsd);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, body.Job.Id);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == body.Job.Id);
+        Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
+        Assert.True(attempt.EstimatedProviderCostKnown);
     }
 
     [Fact]
@@ -363,9 +373,8 @@ public sealed class DocumentGenerationFailureTests : IClassFixture<DocumentRende
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
-        Assert.True(usage.ProviderCostUsd > 0m);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
     }
 }

@@ -281,10 +281,9 @@ public sealed class AssetLibrarySearchPaginationTests
                 await create.ExecuteNonQueryAsync();
             }
 
-            var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+            var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
             if (legacyStringMode)
             {
-                scoped.Pooling = false;
                 scoped.Options = "-c standard_conforming_strings=off";
             }
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;

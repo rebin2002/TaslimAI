@@ -141,14 +141,19 @@ public sealed class VoiceSavedAudioMediaIntegrityTests
 
     private static VoiceGenerationJobHandler Handler(string format, string contentType, byte[] audio) => new(
         [new FixtureVoiceProvider(format, contentType, audio)],
-        Options.Create(new VoiceGenerationOptions { Enabled = true, ProviderKey = "fixture" }),
+        Options.Create(VoiceSettings()),
         NullLogger<VoiceGenerationJobHandler>.Instance);
 
-    private static GenerationJob Job() => new()
+    private static VoiceGenerationOptions VoiceSettings() => new()
     {
-        Id = Guid.NewGuid(),
-        JobType = GenerationJobTypes.VoiceGenerate,
-        InputJson = VoiceGenerationContractMapper.SerializeInput(new VoiceGenerationInput(
+        Enabled = true,
+        ProviderKey = "fixture",
+        PricingUsdPerMillionCharacters = 1000m,
+    };
+
+    private static GenerationJob Job()
+    {
+        var input = new VoiceGenerationInput(
             Guid.NewGuid(),
             null,
             "مرحبا بكم في تسليم",
@@ -156,8 +161,17 @@ public sealed class VoiceSavedAudioMediaIntegrityTests
             VoiceGenerationValues.Warm,
             VoiceGenerationValues.Clear,
             null,
-            null)),
-    };
+            null);
+        var quote = VoiceGenerationCostEstimator.Estimate(input, VoiceSettings());
+        return new GenerationJob
+        {
+            Id = Guid.NewGuid(),
+            JobType = GenerationJobTypes.VoiceGenerate,
+            InputJson = VoiceGenerationContractMapper.SerializeInput(input),
+            EstimatedProviderCostUsd = quote.AmountUsd,
+            EstimatedProviderCostKnown = quote.IsKnown,
+        };
+    }
 
     /// <summary>
     /// Builds bytes carrying the real magic header of the requested container so the storage

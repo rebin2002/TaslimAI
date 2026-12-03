@@ -19,6 +19,8 @@ public sealed class ResearchPreflightAuthorizationApiFactory : GenerationJobsApi
     {
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:Enabled", "true");
+        builder.UseSetting("ResearchGeneration:EstimatedSearchStageUsd", "0.01");
+        builder.UseSetting("ResearchGeneration:EstimatedInputUsdPer1KTokens", "0.01");
         builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "1");
         builder.UseSetting("UsageControls:GuardrailsEnabled", "true");
         builder.UseSetting("UsageControls:MaxEstimatedProviderCostPerGenerationUsd", "0.01");

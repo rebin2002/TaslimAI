@@ -73,7 +73,7 @@ public sealed class UnavailableMovieSoundProvider : IMovieSoundProvider
 {
     public string Key => "unconfigured";
     public Task<MovieSoundProviderResult> GenerateAsync(MovieSoundGenerationInput request, CancellationToken cancellationToken = default) =>
-        Task.FromException<MovieSoundProviderResult>(new MovieSoundProviderUnavailableException());
+        Task.FromException<MovieSoundProviderResult>(new MovieSoundProviderUnavailableException(wasDispatched: false));
 }
 
 public sealed class MovieSoundGenerationJobHandler(
@@ -84,6 +84,8 @@ public sealed class MovieSoundGenerationJobHandler(
     private readonly MovieSoundOptions settings = options.Value;
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.MovieSoundGenerate, StringComparison.OrdinalIgnoreCase);
+    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => settings.Model;
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
@@ -101,9 +103,9 @@ public sealed class MovieSoundGenerationJobHandler(
         Validate(request, settings);
         cancellationToken.ThrowIfCancellationRequested();
         progress.Report(10);
-        if (!settings.Enabled) throw new MovieSoundProviderUnavailableException();
+        if (!settings.Enabled) throw new MovieSoundProviderUnavailableException(wasDispatched: false);
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
-        if (provider is null) throw new MovieSoundProviderUnavailableException();
+        if (provider is null) throw new MovieSoundProviderUnavailableException(wasDispatched: false);
         progress.Report(25);
         var generated = await provider.GenerateAsync(request, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
