@@ -471,6 +471,12 @@ public sealed class MovieDialogueProductionService(
         var line = await db.MovieDialogueLines.Include(item => item.MovieClip).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == lineId, cancellationToken);
         if (line is null || !await authorization.CanAsync(userId, line.MovieClip.MovieProjectId, MovieOperationalActions.Generate, cancellationToken)) return null;
         if (request.Label?.Length > 160) throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TAKE_INVALID", "The take label must be 160 characters or fewer.");
+        // A worker must see the take, its job link, and the queued status in the same commit.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var locked = await db.MovieDialogueLines.Where(item => item.Id == line.Id)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.UpdatedAt, item => item.UpdatedAt), cancellationToken);
+        if (locked == 0) return null;
+        await db.Entry(line).ReloadAsync(cancellationToken);
         var normalizedIdempotencyKey = idempotencyKey?.Trim();
         if (!string.IsNullOrEmpty(normalizedIdempotencyKey))
         {
@@ -487,17 +493,19 @@ public sealed class MovieDialogueProductionService(
                 if (!string.Equals(requestedLabel, existingTake.Label, StringComparison.Ordinal))
                     throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
                 var existingLine = await QueryLine().SingleAsync(item => item.Id == line.Id, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
                 return new MovieDialogueTakeResponse(
                     ToDto(existingLine.Takes.Single(item => item.Id == existingTake.Id)),
                     GenerationJobContractMapper.ToMovieDto(existingJob));
             }
         }
         var quote = await GetTakeEstimateAsync(line.MovieClip.MovieProject.WorkspaceId, line.Text.Length, cancellationToken);
+        var nextVersion = (await db.MovieDialogueTakes.Where(item => item.MovieDialogueLineId == line.Id).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
         var take = new MovieDialogueTake
         {
             Id = Guid.NewGuid(), MovieDialogueLineId = line.Id, MovieClipId = line.MovieClipId,
-            VersionNumber = (await db.MovieDialogueTakes.Where(item => item.MovieDialogueLineId == line.Id).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1,
-            Label = string.IsNullOrWhiteSpace(request.Label) ? $"Take {((await db.MovieDialogueTakes.Where(item => item.MovieDialogueLineId == line.Id).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1)}" : request.Label.Trim(),
+            VersionNumber = nextVersion,
+            Label = string.IsNullOrWhiteSpace(request.Label) ? $"Take {nextVersion}" : request.Label.Trim(),
             Status = MovieDialogueTakeStatuses.Planned, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
         };
         db.MovieDialogueTakes.Add(take);
@@ -517,19 +525,31 @@ public sealed class MovieDialogueProductionService(
                 InternalCostEstimate = quote,
             }, cancellationToken, idempotencyKey);
         }
-        catch
+        catch (DbUpdateException exception) when (!string.IsNullOrEmpty(normalizedIdempotencyKey)
+            && IsJobKeyConflict(exception))
         {
-            db.MovieDialogueTakes.Remove(take);
-            await db.SaveChangesAsync(CancellationToken.None);
-            throw;
+            throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
         }
+        // The queue updates this row in SQL. Saving the take must not write its tracked job snapshot.
+        db.Entry(job).State = EntityState.Detached;
         take.GenerationJobId = job.Id;
         take.Status = MovieDialogueTakeStatuses.Queued;
         take.UpdatedAt = DateTime.UtcNow;
         line.Status = MovieDialogueLineStatuses.Queued;
         line.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return new MovieDialogueTakeResponse(ToDto(await QueryLine().SingleAsync(item => item.Id == line.Id, cancellationToken)).Takes.Single(item => item.Id == take.Id), GenerationJobContractMapper.ToMovieDto(job));
+    }
+
+    private static bool IsJobKeyConflict(DbUpdateException exception)
+    {
+        var cause = exception.GetBaseException();
+        if (cause is Npgsql.PostgresException postgres)
+            return postgres.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation
+                && postgres.ConstraintName == "IX_GenerationJobs_CreatedByUserId_IdempotencyKey";
+        return cause.GetType().FullName == "Microsoft.Data.Sqlite.SqliteException"
+            && cause.Message.Contains("UNIQUE constraint failed: GenerationJobs.CreatedByUserId, GenerationJobs.IdempotencyKey", StringComparison.Ordinal);
     }
 
     private async Task<GenerationCostEstimate?> GetTakeEstimateAsync(Guid workspaceId, int textCharacters, CancellationToken cancellationToken)
