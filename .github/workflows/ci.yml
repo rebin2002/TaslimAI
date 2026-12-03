@@ -419,7 +419,7 @@ jobs:
     # This gate is specific to main/next-wave integration, with this explicitly
     # opted-in issue branch added so all seven checks can bind to its pushed head.
     # Do not make the next-wave policy reject chained PRs on other dependency bases.
-    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/taslim-autopilot-next-wave' || github.ref == 'refs/heads/feat/academic-workflow-plan-slice-20261125' || github.ref == 'refs/heads/parallel/academy-plan-discover-report-1267' || (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'feature/taslim-autopilot-next-wave')) }}
+    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/taslim-autopilot-next-wave' || github.ref == 'refs/heads/feat/academic-workflow-plan-slice-20261125' || github.ref == 'refs/heads/parallel/academy-plan-discover-report-1267' || (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'feature/taslim-autopilot-next-wave' || github.base_ref == 'feature/autopilot-global-task-slot-leases-20261031')) }}
     runs-on: ubuntu-latest
     env:
       # Permit only this explicitly opted-in push branch as the expected ref;
