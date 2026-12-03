@@ -261,7 +261,7 @@ internal sealed class NoDocumentSpendReceiptVerifier : IProviderSpendReceiptVeri
         Task.FromResult<VerifiedProviderSpendReceipt?>(null);
 }
 
-internal sealed class SyntheticDocumentCancellationSpendReceiptVerifier : IProviderSpendReceiptVerifier
+internal sealed class SyntheticDocumentCancellationSpendReceiptVerifier(decimal finalCostUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd) : IProviderSpendReceiptVerifier
 {
     public const decimal FinalCostUsd = 25m;
     private int calls;
@@ -278,7 +278,7 @@ internal sealed class SyntheticDocumentCancellationSpendReceiptVerifier : IProvi
         if (string.IsNullOrWhiteSpace(request.ProviderAccountKey))
             return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
 
-        var evidence = $"synthetic-document-cancel|{request.GenerationJobId:N}|{request.ProviderAttemptId:N}|{request.JobConcurrencyToken:N}|{request.ProviderKey}|{request.ProviderAccountKey}|{FinalCostUsd:0.00000000}|{UsageCurrencies.Usd}";
+        var evidence = $"synthetic-document-cancel|{request.GenerationJobId:N}|{request.ProviderAttemptId:N}|{request.JobConcurrencyToken:N}|{request.ProviderKey}|{request.ProviderAccountKey}|{finalCostUsd:0.00000000}|{UsageCurrencies.Usd}";
         return Task.FromResult<VerifiedProviderSpendReceipt?>(new VerifiedProviderSpendReceipt(
             request.GenerationJobId,
             request.ProviderAttemptId,
@@ -289,7 +289,7 @@ internal sealed class SyntheticDocumentCancellationSpendReceiptVerifier : IProvi
             $"synthetic-document-cancel:{request.ProviderAttemptId:N}",
             UsageCurrencies.Usd,
             ProviderSpendReceiptKind.FinalCost,
-            FinalCostUsd,
+            finalCostUsd,
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence))),
             ProviderSpendReceiptSource.AuthenticatedProviderResponse));
     }

@@ -488,8 +488,13 @@ public sealed class GenerationBudgetService(
         var durable = await db.GenerationProviderAttempts.AsNoTracking()
             .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
         if (durable is null || !ProviderSpendReceiptValidation.Matches(durable, receipt)) return false;
-        if (ProviderSpendReceiptValidation.IsPersistedAndValid(durable))
-            return ProviderSpendReceiptValidation.PersistedReceiptMatches(durable, receipt);
+        var receiptAlreadyBound = ProviderSpendReceiptValidation.IsPersistedAndValid(durable);
+        if (receiptAlreadyBound)
+        {
+            if (!ProviderSpendReceiptValidation.PersistedReceiptMatches(durable, receipt)) return false;
+            if (durable.Status != GenerationProviderAttemptStatus.Started || status == GenerationProviderAttemptStatus.Started)
+                return true;
+        }
         if (durable.Status == GenerationProviderAttemptStatus.NotDispatched) return false;
 
         var receiptAlreadyUsed = await db.GenerationProviderAttempts.AsNoTracking().AnyAsync(item =>
@@ -500,10 +505,12 @@ public sealed class GenerationBudgetService(
             cancellationToken);
         if (receiptAlreadyUsed) return false;
 
-        var finalStatus = durable.Status is GenerationProviderAttemptStatus.Started or GenerationProviderAttemptStatus.SpendPending
+        var finalStatus = status != GenerationProviderAttemptStatus.Started
+            && durable.Status is (GenerationProviderAttemptStatus.Started or GenerationProviderAttemptStatus.SpendPending)
             ? status
             : durable.Status;
-        var verifiedAt = DateTime.UtcNow;
+        var now = DateTime.UtcNow;
+        var verifiedAt = receiptAlreadyBound ? durable.ProviderSpendReceiptVerifiedAt!.Value : now;
         var finalFailureCode = failureCode ?? durable.FailureCode;
         var transaction = db.Database.IsNpgsql() ? db.Database.CurrentTransaction : null;
         var savepoint = $"provider_receipt_{durable.Id:N}";
@@ -515,7 +522,7 @@ public sealed class GenerationBudgetService(
             affectedRows = await db.GenerationProviderAttempts
                 .Where(item => item.Id == durable.Id
                     && item.Status == durable.Status
-                    && !item.ProviderSpendReceiptVerified)
+                    && item.ProviderSpendReceiptVerified == receiptAlreadyBound)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(item => item.Status, finalStatus)
                     .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
@@ -530,7 +537,8 @@ public sealed class GenerationBudgetService(
                     .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
                     .SetProperty(item => item.FailureCode, finalFailureCode)
                     .SetProperty(item => item.ResultClassification, finalStatus.ToString())
-                    .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
+                    .SetProperty(item => item.CompletedAt, item => finalStatus == GenerationProviderAttemptStatus.Started
+                        ? item.CompletedAt : item.CompletedAt ?? now),
                     cancellationToken);
         }
         catch (Exception exception) when (exception is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }
@@ -554,7 +562,32 @@ public sealed class GenerationBudgetService(
         {
             var committed = await db.GenerationProviderAttempts.AsNoTracking()
                 .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
-            return committed is not null && ProviderSpendReceiptValidation.PersistedReceiptMatches(committed, receipt);
+            if (committed is null || !ProviderSpendReceiptValidation.PersistedReceiptMatches(committed, receipt))
+                return false;
+
+            // Another writer can bind the same receipt before publication closes. Preserve
+            // the original verified cost and allow exactly one terminal transition.
+            if (committed.Status == GenerationProviderAttemptStatus.Started && status != GenerationProviderAttemptStatus.Started)
+            {
+                var finished = await db.GenerationProviderAttempts
+                    .Where(row => row.Id == committed.Id && row.Status == GenerationProviderAttemptStatus.Started
+                        && row.JobConcurrencyToken == receipt.JobConcurrencyToken
+                        && row.ProviderSpendReceiptVerified && row.ProviderSpendReceiptId == receipt.ReceiptId)
+                    .ExecuteUpdateAsync(update => update
+                        .SetProperty(row => row.Status, status)
+                        .SetProperty(row => row.ResultClassification, status.ToString())
+                        .SetProperty(row => row.FailureCode, failureCode ?? committed.FailureCode)
+                        .SetProperty(row => row.CompletedAt, row => row.CompletedAt ?? now), cancellationToken);
+                if (finished == 1)
+                {
+                    attempt.Status = status;
+                    attempt.ResultClassification = status.ToString();
+                    attempt.FailureCode = failureCode ?? committed.FailureCode;
+                    attempt.CompletedAt = committed.CompletedAt ?? now;
+                }
+                if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
+            }
+            return true;
         }
 
         attempt.Status = finalStatus;
@@ -570,7 +603,7 @@ public sealed class GenerationBudgetService(
         attempt.ProviderSpendReceiptVerifiedAt = verifiedAt;
         attempt.FailureCode = finalFailureCode;
         attempt.ResultClassification = finalStatus.ToString();
-        attempt.CompletedAt ??= verifiedAt;
+        if (finalStatus != GenerationProviderAttemptStatus.Started) attempt.CompletedAt ??= now;
         await db.SaveChangesAsync(cancellationToken);
         if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
         return true;
@@ -611,7 +644,8 @@ public sealed class GenerationBudgetService(
         // The previous read-check-write guarded only on the caller's in-memory copy,
         // which let two contexts that had each observed Started last-write-win the row.
         var affectedRows = await db.GenerationProviderAttempts
-            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
+            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started
+                && !item.ProviderSpendReceiptVerified)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, finalStatus)
                 .SetProperty(item => item.EstimatedProviderCostUsd, item => finalStatus == GenerationProviderAttemptStatus.NotDispatched ? null : item.EstimatedProviderCostUsd)

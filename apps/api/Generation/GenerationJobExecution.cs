@@ -2515,10 +2515,13 @@ public sealed class GenerationJobWorker(
             await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken,
                 presentation || researchOrSocial ? CancellationToken.None : token,
                 budget, unresolvedAttempt, providerSpendReceipt, providerUsage);
-            if (researchOrSocial && unresolvedAttempt is not null && providerSpendReceipt is not null
-                && await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
-                    unresolvedAttempt, providerSpendReceipt, GenerationProviderAttemptStatus.Cancelled,
-                    CancellationCode(claimedJob), CancellationToken.None))
+            if (unresolvedAttempt is null || providerSpendReceipt is null
+                || (!researchOrSocial && !budget.TracksProviderReceipts(claimedJob))) return;
+
+            var receiptRecorded = await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                unresolvedAttempt, providerSpendReceipt, GenerationProviderAttemptStatus.Cancelled,
+                CancellationCode(claimedJob), CancellationToken.None);
+            if (researchOrSocial && receiptRecorded)
                 await ResearchSocialProviderReceipt.RecordAsync(
                     db, claimedJob, unresolvedAttempt, providerSpendReceipt, CancellationToken.None);
         }
@@ -2750,8 +2753,16 @@ public sealed class GenerationJobWorker(
             var result = await handler.ExecuteAsync(claimedJob, progress, cancellation.Token);
             providerUsage = result.Usage;
             if (providerAttempt is not null)
+            {
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
+                // An authenticated final cost consumes the shared cap as soon as it is known,
+                // even while asset publication and customer settlement are still pending.
+                if (providerSpendReceipt is not null && budget.TracksProviderReceipts(claimedJob))
+                    await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                        providerAttempt, providerSpendReceipt, GenerationProviderAttemptStatus.Started,
+                        cancellationToken: stoppingToken);
+            }
             await progress.DrainAsync();
             if ((GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType) || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 && !result.Outputs.Any(output => output.Asset is not null
@@ -2805,11 +2816,7 @@ public sealed class GenerationJobWorker(
                 throw new GenerationNoBillableAssetException(providerUsage);
             var resultJson = AddPublishedAssetReference(result.ResultJson, publications);
             expectedPublicationResultJson = resultJson;
-            if (result.Usage is not null)
-            {
-                current.Provider = result.Usage.ProviderKey;
-                current.ProviderModel = result.Usage.ModelKey;
-            }
+            // Only the winning publication may change the parent's provider fields.
             int completed;
             try
             {
