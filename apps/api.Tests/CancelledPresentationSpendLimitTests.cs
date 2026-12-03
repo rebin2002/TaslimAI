@@ -53,6 +53,9 @@ public sealed class CancelledPresentationSpendLimitTests
         // Two aliases land today although their jobs have a different canonical window/status.
         var oldJob = AddJob(db, user, workspace, today.AddMonths(-2), GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
         AddAttempt(db, oldJob, 1, null, 17m);
+        // Cancellation/reconciliation may update the canonical ledger timestamp; daily and
+        // monthly spend must remain attributed to the original provider-attempt time.
+        db.UsageTransactions.Local.Single(row => row.GenerationJobId == oldJob.Id && row.Feature == UsageFeature.Presentation).CreatedAt = today;
         // Feature participates in the unique ledger key, so this identical request ID is legal.
         db.UsageTransactions.Add(new UsageTransaction
         {
@@ -163,6 +166,13 @@ public sealed class CancelledPresentationSpendLimitTests
             await db.SaveChangesAsync();
             var refused = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(refusedCandidate, "synthetic", "model", over));
             Assert.Equal(rejection, refused.Code);
+
+            // BeginAttemptAsync is called directly here, unlike a worker that also
+            // terminalizes the rejected job and releases its undispatched reservation.
+            refusedCandidate.Status = GenerationJobStatus.Cancelled;
+            var refusedReservation = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == refusedCandidate.Id);
+            refusedReservation.Status = UsageTransactionStatus.Cancelled;
+            await db.SaveChangesAsync();
         }
     }
 

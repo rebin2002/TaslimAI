@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -33,6 +34,8 @@ public sealed class GenerationJobLeaseRecoveryStateFactory : GenerationJobsApiFa
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
+        builder.UseSetting("ResearchGeneration:Enabled", "true");
+        builder.UseSetting("SocialGeneration:Enabled", "true");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
@@ -43,10 +46,15 @@ public sealed class GenerationJobLeaseRecoveryStateFactory : GenerationJobsApiFa
 
 public sealed class BlockingGenerationJobHandler : IGenerationJobHandler
 {
+    private readonly ConcurrentDictionary<Guid, int> dispatches = new();
+
     public bool CanHandle(string jobType) => true;
+
+    public int DispatchCount(Guid jobId) => dispatches.TryGetValue(jobId, out var count) ? count : 0;
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
+        dispatches.AddOrUpdate(job.Id, 1, (_, count) => count + 1);
         await Task.Delay(Timeout.Infinite, cancellationToken);
         throw new InvalidOperationException("The blocking recovery-test handler must be cancelled before it completes.");
     }
@@ -337,9 +345,308 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         await StopWorkerAsync(worker);
     }
 
-    private GenerationJobWorker CreateWorker(int maxAutomaticRetries)
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate, false, 0)]
+    [InlineData(GenerationJobTypes.SocialGenerate, false, 0)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, true, 0)]
+    [InlineData(GenerationJobTypes.SocialGenerate, true, 0)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, false, 3)]
+    [InlineData(GenerationJobTypes.SocialGenerate, false, 3)]
+    public async Task Expired_paid_provider_attempt_with_unknown_cost_is_not_redispatched_or_manually_retried(
+        string jobType, bool cancellationRequested, int priorRetries)
+    {
+        using var client = factory.CreateClient();
+        var workspaceId = await RegisterAsync(client);
+        var stalled = await CreateJobAsync(client, workspaceId, $"unknown-cost-{jobType}", jobType);
+        var handler = factory.Services.GetServices<IGenerationJobHandler>().OfType<BlockingGenerationJobHandler>().Single();
+
+        Guid staleToken;
+        var claimStart = DateTime.UtcNow;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = await db.GenerationJobs.FirstAsync(item => item.Id == stalled.Id);
+            job.Status = GenerationJobStatus.Running;
+            job.StartedAt = claimStart.AddMinutes(-5);
+            job.ProgressPercent = 35;
+            job.CancellationRequested = cancellationRequested;
+            job.RetryCount = priorRetries;
+            job.ClaimExpiresAt = claimStart.AddMinutes(-1);
+            staleToken = job.ConcurrencyToken;
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = job.Id,
+                JobConcurrencyToken = staleToken,
+                IdempotencyKey = $"generation:{job.Id:N}:accepted-lease-test",
+                Capability = jobType,
+                AttemptNumber = 1,
+                Provider = "synthetic-provider",
+                ProviderExecutionId = "synthetic-accepted-operation",
+                Status = GenerationProviderAttemptStatus.Cancelled,
+                ResultClassification = nameof(GenerationProviderAttemptStatus.Cancelled),
+                ActualProviderCostKnown = false,
+                FinalizationKey = $"generation:{job.Id:N}:accepted-lease-test",
+                StartedAt = claimStart.AddMinutes(-4),
+                CompletedAt = claimStart.AddMinutes(-3),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var stopping = new CancellationTokenSource();
+        var worker = CreateWorker(maxAutomaticRetries: 3);
+        var workerStarted = false;
+        try
+        {
+            await StartWorkerAsync(worker, stopping.Token);
+            workerStarted = true;
+
+            // If recovery requeues this expired accepted attempt, the blocking
+            // synthetic handler records that duplicate dispatch without any provider call.
+            var recovered = await WaitForFailureOrDuplicateDispatchAsync(client, stalled.Id, handler);
+            Assert.Equal(0, handler.DispatchCount(stalled.Id));
+            Assert.Equal(cancellationRequested ? "Cancelled" : "Failed", recovered.Status);
+            Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, recovered.ErrorCode);
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var durable = await db.GenerationJobs.AsNoTracking().FirstAsync(item => item.Id == stalled.Id);
+                var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+                    .SingleAsync(item => item.GenerationJobId == stalled.Id && item.JobConcurrencyToken == staleToken);
+                var usageRows = await db.UsageTransactions.AsNoTracking()
+                    .Where(item => item.GenerationJobId == stalled.Id || item.RequestId == $"generation:{stalled.Id:N}")
+                    .ToListAsync();
+
+                Assert.Equal(cancellationRequested ? GenerationJobStatus.Cancelled : GenerationJobStatus.Failed, durable.Status);
+                Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, durable.ErrorCode);
+                Assert.Equal(cancellationRequested, durable.CancellationRequested);
+                Assert.Null(durable.ClaimExpiresAt);
+                Assert.NotEqual(staleToken, durable.ConcurrencyToken);
+                Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+                Assert.False(attempt.ActualProviderCostKnown);
+                Assert.Null(attempt.ActualProviderCostUsd);
+                Assert.False(attempt.ProviderSpendReceiptVerified);
+                Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, attempt.FailureCode);
+                Assert.NotEmpty(usageRows);
+                Assert.All(usageRows, item =>
+                {
+                    Assert.Equal(UsageTransactionStatus.Pending, item.Status);
+                    Assert.False(item.ProviderCostKnown);
+                    Assert.False(item.IsBillable);
+                    Assert.Equal(0m, item.ChargedAmount);
+                    Assert.Null(item.BillableAt);
+                });
+            }
+
+            using var retry = await SendWithCsrfAsync(client, HttpMethod.Post,
+                $"/api/generation/jobs/{stalled.Id}/retry", null,
+                $"unknown-cost-retry-{Guid.NewGuid():N}");
+            Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+            Assert.Contains(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, await retry.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            stopping.Cancel();
+            if (workerStarted) await StopWorkerAsync(worker);
+        }
+    }
+
+    [Theory]
+    [InlineData(GenerationProviderAttemptStatus.Rejected, false, true)]
+    [InlineData(GenerationProviderAttemptStatus.Cancelled, true, true)]
+    [InlineData(GenerationProviderAttemptStatus.Cancelled, false, false)]
+    public async Task Unverified_attempt_status_cost_or_previous_claim_does_not_prove_safe_recovery(
+        GenerationProviderAttemptStatus status, bool knownZero, bool sameClaim)
+    {
+        using var isolatedFactory = new GenerationJobLeaseRecoveryStateFactory();
+        using var client = isolatedFactory.CreateClient();
+        var workspaceId = await RegisterAsync(client);
+        var blocker = await CreateJobAsync(client, workspaceId, "hold-ordinary-recovery-dispatch");
+        var job = await CreateJobAsync(client, workspaceId, "unverified-research-recovery", GenerationJobTypes.ResearchGenerate);
+        Guid expiredClaimToken;
+        using (var scope = isolatedFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var tracked = await db.GenerationJobs.SingleAsync(item => item.Id == job.Id);
+            var priorClaimToken = tracked.ConcurrencyToken;
+            var now = DateTime.UtcNow;
+            tracked.Status = GenerationJobStatus.Running;
+            tracked.StartedAt = now.AddMinutes(-5);
+            tracked.ClaimExpiresAt = now.AddMinutes(-1);
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = priorClaimToken,
+                IdempotencyKey = $"generation:{job.Id:N}:control", Capability = GenerationJobTypes.ResearchGenerate,
+                Provider = "synthetic-provider", AttemptNumber = 1, Status = status, ResultClassification = status.ToString(),
+                ActualProviderCostKnown = knownZero, ActualProviderCostUsd = knownZero ? 0m : null,
+                FinalizationKey = $"generation:{job.Id:N}:control", StartedAt = now.AddMinutes(-4), CompletedAt = now.AddMinutes(-3),
+            });
+            await db.SaveChangesAsync();
+            if (sameClaim)
+            {
+                expiredClaimToken = priorClaimToken;
+            }
+            else
+            {
+                // Persist an attempt under the prior claim, then model a later current
+                // claim whose lease expires while that older provider outcome is unresolved.
+                expiredClaimToken = Guid.NewGuid();
+                tracked.ConcurrencyToken = expiredClaimToken;
+                await db.SaveChangesAsync();
+            }
+        }
+
+        var handler = isolatedFactory.Services.GetServices<IGenerationJobHandler>().OfType<BlockingGenerationJobHandler>().Single();
+        using var stopping = new CancellationTokenSource();
+        var worker = CreateWorker(3, isolatedFactory);
+        await StartWorkerAsync(worker, stopping.Token);
+        try
+        {
+            var terminal = await WaitForFailureOrDuplicateDispatchAsync(client, job.Id, handler);
+            Assert.Equal(0, handler.DispatchCount(job.Id));
+            Assert.Equal("Failed", terminal.Status);
+            Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, terminal.ErrorCode);
+            Assert.Equal("Running", (await WaitForStatusAsync(client, blocker.Id, "Running")).Status);
+
+            using (var scope = isolatedFactory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var durable = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == job.Id);
+                var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
+                var usageRows = await db.UsageTransactions.AsNoTracking()
+                    .Where(item => item.GenerationJobId == job.Id || item.RequestId == $"generation:{job.Id:N}")
+                    .ToListAsync();
+                Assert.Equal(GenerationJobStatus.Failed, durable.Status);
+                Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed, durable.ErrorCode);
+                Assert.Null(durable.ClaimExpiresAt);
+                Assert.NotEqual(expiredClaimToken, durable.ConcurrencyToken);
+                Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+                Assert.False(attempt.ActualProviderCostKnown);
+                Assert.Null(attempt.ActualProviderCostUsd);
+                Assert.False(attempt.ProviderSpendReceiptVerified);
+                Assert.NotEmpty(usageRows);
+                Assert.All(usageRows, item =>
+                {
+                    Assert.Equal(UsageTransactionStatus.Pending, item.Status);
+                    Assert.False(item.ProviderCostKnown);
+                    Assert.False(item.IsBillable);
+                    Assert.Equal(0m, item.ChargedAmount);
+                });
+            }
+
+            using var retry = await SendWithCsrfAsync(client, HttpMethod.Post,
+                $"/api/generation/jobs/{job.Id}/retry", null, $"unverified-retry-{Guid.NewGuid():N}");
+            Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+            Assert.Contains(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, await retry.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            stopping.Cancel();
+            await StopWorkerAsync(worker);
+        }
+    }
+
+    [Fact]
+    public async Task Expired_research_claim_with_a_proven_not_dispatched_attempt_requeues()
+    {
+        using var isolatedFactory = new GenerationJobLeaseRecoveryStateFactory();
+        using var client = isolatedFactory.CreateClient();
+        var workspaceId = await RegisterAsync(client);
+        var blocker = await CreateJobAsync(client, workspaceId, "hold-proven-recovery-dispatch");
+        var job = await CreateJobAsync(client, workspaceId, "proven-not-dispatched-recovery", GenerationJobTypes.ResearchGenerate);
+        Guid staleToken;
+        using (var scope = isolatedFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var tracked = await db.GenerationJobs.SingleAsync(item => item.Id == job.Id);
+            var now = DateTime.UtcNow;
+            tracked.Status = GenerationJobStatus.Running;
+            tracked.StartedAt = now.AddMinutes(-5);
+            tracked.ClaimExpiresAt = now.AddMinutes(-1);
+            staleToken = tracked.ConcurrencyToken;
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = job.Id,
+                JobConcurrencyToken = staleToken,
+                IdempotencyKey = $"generation:{job.Id:N}:not-dispatched",
+                Capability = GenerationJobTypes.ResearchGenerate,
+                AttemptNumber = 1,
+                Provider = "synthetic-provider",
+                Status = GenerationProviderAttemptStatus.NotDispatched,
+                ResultClassification = nameof(GenerationProviderAttemptStatus.NotDispatched),
+                ActualProviderCostKnown = false,
+                FinalizationKey = $"generation:{job.Id:N}:not-dispatched",
+                StartedAt = now.AddMinutes(-4),
+                CompletedAt = now.AddMinutes(-3),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var handler = isolatedFactory.Services.GetServices<IGenerationJobHandler>().OfType<BlockingGenerationJobHandler>().Single();
+        using var stopping = new CancellationTokenSource();
+        var worker = CreateWorker(3, isolatedFactory);
+        await StartWorkerAsync(worker, stopping.Token);
+        try
+        {
+            var resumed = await WaitForStatusAsync(client, job.Id, "Queued");
+            Assert.Equal(1, resumed.RetryCount);
+            Assert.Null(resumed.ErrorCode);
+            Assert.Equal(0, handler.DispatchCount(job.Id));
+            Assert.Equal("Running", (await WaitForStatusAsync(client, blocker.Id, "Running")).Status);
+
+            using var scope = isolatedFactory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var durable = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == job.Id);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
+            Assert.Equal(GenerationJobStatus.Queued, durable.Status);
+            Assert.NotEqual(staleToken, durable.ConcurrencyToken);
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+        }
+        finally
+        {
+            stopping.Cancel();
+            await StopWorkerAsync(worker);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    public async Task Provider_attempt_reservation_requires_the_original_live_claim(
+        bool expired, bool cancellationRequested, bool replaced, bool expected)
+    {
+        using var client = factory.CreateClient();
+        var workspaceId = await RegisterAsync(client);
+        var created = await CreateJobAsync(client, workspaceId, "provider reservation fence", GenerationJobTypes.ResearchGenerate);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var claimed = await db.GenerationJobs.SingleAsync(job => job.Id == created.Id);
+        claimed.Status = GenerationJobStatus.Running;
+        claimed.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(expired ? -1 : 1);
+        claimed.CancellationRequested = cancellationRequested;
+        await db.SaveChangesAsync();
+        db.Entry(claimed).State = EntityState.Detached;
+        if (replaced)
+        {
+            var nextClaim = Guid.NewGuid();
+            await db.GenerationJobs.Where(job => job.Id == claimed.Id)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(job => job.ConcurrencyToken, nextClaim));
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        Assert.Equal(expected, await GenerationProviderRecovery.LockClaimAsync(db, claimed, expired: false, CancellationToken.None));
+        await transaction.RollbackAsync();
+    }
+
+    private GenerationJobWorker CreateWorker(int maxAutomaticRetries, GenerationJobLeaseRecoveryStateFactory? testFactory = null)
         => new(
-            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            (testFactory ?? factory).Services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new GenerationJobOptions
             {
                 WorkerEnabled = true,
@@ -371,6 +678,20 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         throw new TimeoutException($"Job {jobId} never reached {status}.");
     }
 
+    private static async Task<GenerationJobDto> WaitForFailureOrDuplicateDispatchAsync(
+        HttpClient client, Guid jobId, BlockingGenerationJobHandler handler)
+    {
+        for (var attempt = 0; attempt < 240; attempt++)
+        {
+            var job = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{jobId}");
+            Assert.NotNull(job);
+            if (job.Status is "Failed" or "Cancelled" || handler.DispatchCount(jobId) > 0) return job;
+            await Task.Delay(50);
+        }
+
+        throw new TimeoutException($"Job {jobId} neither failed closed nor exposed a duplicate dispatch.");
+    }
+
     private static async Task<Guid> RegisterAsync(HttpClient client)
     {
         var response = await SendWithCsrfAsync(client, HttpMethod.Post, "/api/auth/register", new
@@ -385,12 +706,12 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         return auth.PersonalWorkspace.Id;
     }
 
-    private static async Task<GenerationJobDto> CreateJobAsync(HttpClient client, Guid workspaceId, string title)
+    private static async Task<GenerationJobDto> CreateJobAsync(HttpClient client, Guid workspaceId, string title, string jobType = GenerationJobTypes.SystemTest)
     {
         var job = await SendWithCsrfAsync<GenerationJobDto>(client, HttpMethod.Post, "/api/generation/jobs", new
         {
             workspaceId,
-            jobType = "system.test",
+            jobType,
             inputJson = "{}",
             title,
         });
@@ -404,14 +725,15 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         return (await response.Content.ReadFromJsonAsync<T>())!;
     }
 
-    private static async Task<HttpResponseMessage> SendWithCsrfAsync(HttpClient client, HttpMethod method, string path, object payload)
+    private static async Task<HttpResponseMessage> SendWithCsrfAsync(HttpClient client, HttpMethod method, string path, object? payload, string? idempotencyKey = null)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
         using var request = new HttpRequestMessage(method, path)
         {
-            Content = JsonContent.Create(payload),
+            Content = payload is null ? null : JsonContent.Create(payload),
         };
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
+        if (!string.IsNullOrWhiteSpace(idempotencyKey)) request.Headers.Add("Idempotency-Key", idempotencyKey);
         return await client.SendAsync(request);
     }
 }

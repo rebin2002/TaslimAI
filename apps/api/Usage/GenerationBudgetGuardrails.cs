@@ -156,7 +156,10 @@ public sealed class GenerationBudgetService(
         // Recovery uses this same durable row as its serialization point. Lock and validate
         // the claim before reading attempt counts, then keep the transaction open until the
         // Started receipt is durable so recovery can never observe a false empty window.
-        await using var attemptStart = await db.Database.BeginTransactionAsync(cancellationToken);
+        var ownsAttemptTransaction = db.Database.CurrentTransaction is null;
+        await using var attemptStart = ownsAttemptTransaction
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
         var activeClaim = await db.GenerationJobs
             .Where(item => item.Id == job.Id
                 && item.Status == GenerationJobStatus.Running
@@ -165,7 +168,7 @@ public sealed class GenerationBudgetService(
                 .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
         if (activeClaim == 0)
         {
-            await attemptStart.RollbackAsync(cancellationToken);
+            if (attemptStart is not null) await attemptStart.RollbackAsync(cancellationToken);
             throw new GenerationAttemptStartRejectedException(job.Id);
         }
 
@@ -223,7 +226,7 @@ public sealed class GenerationBudgetService(
         var isMusicJob = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
         if (priorAttempts.Any(item => !IsSafeForNextMusicAttempt(item, isMusicJob)))
         {
-            await attemptStart.RollbackAsync(cancellationToken);
+            if (attemptStart is not null) await attemptStart.RollbackAsync(cancellationToken);
             throw new GenerationBudgetRejectedException(
                 GenerationJobErrorCodes.ProviderSpendReceiptRequired,
                 "A matching provider receipt proving final cost or no spend is unavailable. The reservation remains held and this job cannot start another provider attempt.");
@@ -312,7 +315,7 @@ public sealed class GenerationBudgetService(
         };
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync(cancellationToken);
-        await attemptStart.CommitAsync(cancellationToken);
+        if (attemptStart is not null) await attemptStart.CommitAsync(cancellationToken);
         return attempt;
     }
 
@@ -775,21 +778,29 @@ public sealed class GenerationBudgetService(
                         && attempt.ProviderExecutionId != ""));
         var verified = verifiedAttempts
             .Select(attempt => attempt.ActualProviderCostUsd!.Value);
-        var held = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+        // Each unresolved possibly-dispatched attempt can represent a distinct provider
+        // exposure. Queued reservations are counted separately only before dispatch.
+        var unresolved = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
                 && !verifiedAttempts.Select(verifiedAttempt => verifiedAttempt.Id).Contains(attempt.Id)
                 && attempt.EstimatedProviderCostKnown
                 && attempt.EstimatedProviderCostUsd.HasValue
                 && attempt.EstimatedProviderCostUsd.Value >= 0m)
             .Select(attempt => attempt.EstimatedProviderCostUsd!.Value);
-        var amounts = verified.Concat(held);
         if (db.Database.IsNpgsql())
-            return await amounts.SumAsync(cancellationToken);
+        {
+            var verifiedTotal = await verified.SumAsync(cancellationToken);
+            var heldTotal = await unresolved.SumAsync(cancellationToken);
+            return verifiedTotal + heldTotal;
+        }
 
-        // SQLite has no exact decimal aggregate.
-        var total = 0m;
-        await foreach (var amount in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken))
-            total += amount;
-        return total;
+        // SQLite has no exact decimal aggregate translation.
+        var verifiedTotalForClient = 0m;
+        await foreach (var amount in verified.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            verifiedTotalForClient += amount;
+        var heldTotalForClient = 0m;
+        await foreach (var amount in unresolved.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            heldTotalForClient += amount;
+        return verifiedTotalForClient + heldTotalForClient;
     }
 }
 

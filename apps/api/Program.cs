@@ -281,6 +281,7 @@ builder.Services.Configure<ProviderResilienceOptions>(builder.Configuration.GetS
 builder.Services.AddScoped<IGenerationJobQueue, DatabaseGenerationJobQueue>();
 builder.Services.AddScoped<IGenerationJobUsageService, GenerationJobUsageService>();
 builder.Services.AddScoped<IGenerationJobService, GenerationJobService>();
+builder.Services.AddScoped<ResearchSocialRetryAdmissionService>();
 builder.Services.Configure<UpscalingJobOptions>(builder.Configuration.GetSection("UpscalingJobs"));
 builder.Services.AddScoped<IUpscalingJobService, UpscalingJobService>();
 builder.Services.AddSingleton<IUpscalingProvider, UnavailableUpscalingProvider>();

@@ -486,9 +486,9 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         }
         Assert.Equal(1, await recoveryDb.GenerationProviderAttempts.AsNoTracking()
             .CountAsync(item => item.GenerationJobId == jobId));
-        Assert.Equal(faultMode == PublicationCommitFaultMode.BeforeCommit
-                ? GenerationProviderAttemptStatus.Started
-                : GenerationProviderAttemptStatus.SpendPending,
+        // Recovery makes every unresolved dispatched attempt explicitly spend-pending,
+        // whether publication was rolled back or its commit outcome was unreadable.
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending,
             await recoveryDb.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == jobId)
             .Select(item => item.Status)

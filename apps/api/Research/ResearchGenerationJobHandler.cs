@@ -30,6 +30,9 @@ public sealed class ResearchGenerationJobHandler(
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
+        AiUsageMetadata MergeUsage(AiUsageMetadata search, AiUsageMetadata? report, int sourceCount, bool webSearch, bool reportAttempted = true)
+            => MergeResearchUsage(job, search, report, sourceCount, webSearch, reportAttempted);
+
         ResearchGenerationInput input;
         try
         {
@@ -71,21 +74,20 @@ public sealed class ResearchGenerationJobHandler(
                 evidenceCandidates.AddRange(searched.Evidence);
                 usage = searched.Usage;
             }
-            catch (ResearchSearchUnavailableException exception)
+            catch (Exception exception) when (exception is ResearchSearchUnavailableException or ResearchSearchFailedException or ResearchSearchTimeoutException)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", usage, exception);
-            }
-            catch (ResearchSearchFailedException exception) when (exception.Details?.FailureCategory is "configuration" or "rate_limited" or "transient")
-            {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", usage, exception);
-            }
-            catch (ResearchSearchTimeoutException exception)
-            {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research took too long to complete.", usage, exception);
-            }
-            catch (ResearchSearchFailedException exception)
-            {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research could not be completed.", usage, exception);
+                var (code, message) = exception switch
+                {
+                    ResearchSearchUnavailableException or ResearchSearchFailedException { Details.FailureCategory: "configuration" or "rate_limited" or "transient" }
+                        => (GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable."),
+                    ResearchSearchTimeoutException => (GenerationJobErrorCodes.ResearchSearchFailed, "Web research took too long to complete."),
+                    _ => (GenerationJobErrorCodes.ResearchSearchFailed, "Web research could not be completed."),
+                };
+                // Search returned no receipt. The local-source zero above cannot establish the cost of that request.
+                var unconfirmed = new AiUsageMetadata("system", "research", null, null, null, null, null, 0, "search_failed", false,
+                    CostBasis: UsageCostBasis.Unknown, SafeMetadataJson: """{"researchStage":"search","providerCostScope":"stage"}""");
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, code, message,
+                    MergeUsage(unconfirmed, null, 0, webSearch: true, reportAttempted: false), exception);
             }
         }
         progress.Report(42);
@@ -101,7 +103,7 @@ public sealed class ResearchGenerationJobHandler(
         var maxSourceCount = Math.Min(settings.MaxSourceCount, ResearchGenerationDefaults.MaxSources(input.Depth));
         sourceCandidates = ResearchSourceSelection.Bound(sourceCandidates, maxSourceCount).ToList();
         if (sourceCandidates.Count == 0)
-            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", usage);
+            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", MergeUsage(usage, null, 0, input.UseWebSources, reportAttempted: false));
         evidenceCandidates = evidenceProcessor.Normalize(sourceCandidates, evidenceCandidates, settings).ToList();
         sourceCandidates = (await contentFetcher.FetchAsync(sourceCandidates, settings, cancellationToken)).ToList();
         // The citation guard is a boundary, not an adapter convention. IResearchContentFetcher is an
@@ -112,7 +114,7 @@ public sealed class ResearchGenerationJobHandler(
         // the only identifiers the validator, the exports and the UI can describe.
         sourceCandidates = ResearchCitationUrlPolicy.FilterAdmissibleSourceLinks(sourceCandidates).ToList();
         if (sourceCandidates.Count == 0)
-            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", usage);
+            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", MergeUsage(usage, null, 0, input.UseWebSources, reportAttempted: false));
         // Evidence is normalized against the source list before this point, so it can
         // still carry citations for sources the fetch stage dropped or the guard above
         // just removed. Left unreconciled, provider evidence gathered from a removed
@@ -141,18 +143,19 @@ public sealed class ResearchGenerationJobHandler(
             }
             catch (ResearchContextLimitException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Context, GenerationJobErrorCodes.ResearchContextTooLarge, "The selected research context is too large.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Context, GenerationJobErrorCodes.ResearchContextTooLarge, "The selected research context is too large.", MergeUsage(usage, null, sourceCandidates.Count, input.UseWebSources), exception);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                var code = exception switch
+                (string code, AiUsageMetadata? reportUsage) = exception switch
                 {
-                    AiProviderUnavailableException or AiProviderTimeoutException or ResearchSearchUnavailableException => GenerationJobErrorCodes.ResearchProviderUnavailable,
-                    AiProviderException => GenerationJobErrorCodes.ResearchProviderUnavailable,
-                    ResearchOutputInvalidException => GenerationJobErrorCodes.ResearchOutputInvalid,
-                    _ => GenerationJobErrorCodes.ResearchGenerationFailed,
+                    AiProviderUnavailableException or AiProviderTimeoutException or ResearchSearchUnavailableException or AiProviderException
+                        => (GenerationJobErrorCodes.ResearchProviderUnavailable, null),
+                    ResearchOutputInvalidException invalid => (GenerationJobErrorCodes.ResearchOutputInvalid, invalid.ReportUsage),
+                    ResearchOutputValidationException invalid => (GenerationJobErrorCodes.ResearchGenerationFailed, invalid.ReportUsage),
+                    _ => (GenerationJobErrorCodes.ResearchGenerationFailed, null),
                 };
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Report, code, "The research report could not be generated.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Report, code, "The research report could not be generated.", MergeUsage(usage, reportUsage, sourceCandidates.Count, input.UseWebSources), exception);
             }
             try
             {
@@ -161,11 +164,11 @@ public sealed class ResearchGenerationJobHandler(
             }
             catch (ResearchCitationValidationException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchCitationValidationFailed, "The research report citations were invalid.", report.Usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchCitationValidationFailed, "The research report citations were invalid.", MergeUsage(usage, report.Usage, sourceCandidates.Count, input.UseWebSources), exception);
             }
             catch (ResearchOutputValidationException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchOutputInvalid, "The research report structure was invalid.", report.Usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchOutputInvalid, "The research report structure was invalid.", MergeUsage(usage, report.Usage, sourceCandidates.Count, input.UseWebSources), exception);
             }
             progress.Report(70);
 
@@ -173,9 +176,9 @@ public sealed class ResearchGenerationJobHandler(
             var documentInput = new DocumentGenerationInput(job.WorkspaceId, input.ProjectId, report.Draft.Title, input.Question, "report", input.Depth, input.Audience, input.AdditionalInstructions, input.AttachmentIds, NormalizeOutputLanguage(report.Draft.Language, input.Language), "both", "professional", true);
             var rendered = new List<RenderedDocument>();
             try { rendered.Add(documentRenderer.RenderDocx(documentDraft, documentInput, documentSettings)); }
-            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderDocx, GenerationJobErrorCodes.ResearchRenderFailed, "The research DOCX report could not be rendered.", report.Usage, exception); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderDocx, GenerationJobErrorCodes.ResearchRenderFailed, "The research DOCX report could not be rendered.", MergeUsage(usage, report.Usage, sourceCandidates.Count, input.UseWebSources), exception); }
             try { rendered.Add(documentRenderer.RenderPdf(documentDraft, documentInput, documentSettings)); }
-            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderPdf, GenerationJobErrorCodes.ResearchRenderFailed, "The research PDF report could not be rendered.", report.Usage, exception); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderPdf, GenerationJobErrorCodes.ResearchRenderFailed, "The research PDF report could not be rendered.", MergeUsage(usage, report.Usage, sourceCandidates.Count, input.UseWebSources), exception); }
 
             var metadata = JsonSerializer.Serialize(new
             {
@@ -211,7 +214,7 @@ public sealed class ResearchGenerationJobHandler(
             });
             progress.Report(100);
             preserveSources = true;
-            return new GenerationHandlerResult(result, outputs, MergeUsage(usage, report.Usage, sourceCandidates.Count));
+            return new GenerationHandlerResult(result, outputs, MergeUsage(usage, report.Usage, sourceCandidates.Count, input.UseWebSources));
         }
         finally
         {
@@ -290,31 +293,242 @@ public sealed class ResearchGenerationJobHandler(
 
     private static string NormalizeOutputLanguage(string draftLanguage, string requested) => draftLanguage is "en" or "ar" or "ku" ? draftLanguage : requested is "en" or "ar" or "ku" ? requested : "en";
 
-    private static AiUsageMetadata MergeUsage(AiUsageMetadata search, AiUsageMetadata report, int sourceCount)
+    private sealed record ResearchStageCostProof(
+        string Status,
+        string? Issue,
+        decimal? ReportedAmount,
+        string? ReportedCurrency,
+        string? ReceiptSource,
+        decimal? EstimatedCost,
+        string? CostBasis,
+        int? InputTokens,
+        int? CachedInputTokens,
+        int? OutputTokens,
+        int? ImageInputTokens,
+        int? ImageOutputTokens,
+        string? Provider,
+        string? Model)
     {
-        var inputTokens = AddNullable(search.InputTokens, report.InputTokens);
-        var outputTokens = AddNullable(search.OutputTokens, report.OutputTokens);
+        public bool HasTrustedActual { get; init; }
+        public decimal? ActualUsd { get; init; }
+    }
+
+    private static AiUsageMetadata MergeResearchUsage(
+        GenerationJob job,
+        AiUsageMetadata search,
+        AiUsageMetadata? report,
+        int sourceCount,
+        bool webSearch,
+        bool reportAttempted)
+    {
+        var searchProof = webSearch ? InspectStageCost(search, "search") : MissingStageCost("not_applicable_local_sources");
+        var reportProof = report is null
+            ? MissingStageCost(reportAttempted ? "report_receipt_missing" : "report_not_attempted")
+            : InspectStageCost(report, "report");
+        var complete = webSearch
+            ? report is null
+                ? !reportAttempted && searchProof.HasTrustedActual
+                : searchProof.HasTrustedActual && reportProof.HasTrustedActual
+            : reportProof.HasTrustedActual;
+        decimal? totalUsd = null;
+        if (complete)
+        {
+            try
+            {
+                totalUsd = webSearch && report is not null
+                    ? checked(searchProof.ActualUsd!.Value + reportProof.ActualUsd!.Value)
+                    : webSearch ? searchProof.ActualUsd : reportProof.ActualUsd;
+                if (!IsValidUsdReceipt(totalUsd))
+                {
+                    complete = false;
+                    totalUsd = null;
+                }
+            }
+            catch (OverflowException)
+            {
+                complete = false;
+                totalUsd = null;
+            }
+        }
+
+        var basis = report ?? search;
+        var totalLatency = SaturatingLatency(webSearch ? search.LatencyMs : 0, report?.LatencyMs ?? 0);
         var metadata = JsonSerializer.Serialize(new
         {
-            researchStages = new[] { "search", "report" },
-            searchProvider = search.ProviderKey,
-            searchModel = search.ModelKey,
-            reportProvider = report.ProviderKey,
-            reportModel = report.ModelKey,
+            researchStages = webSearch ? new[] { "search", "report" } : new[] { "report" },
+            searchProvider = webSearch ? search.ProviderKey : null,
+            searchModel = webSearch ? search.ModelKey : null,
+            reportProvider = report?.ProviderKey,
+            reportModel = report?.ModelKey,
             sourceCount,
-            searchCostReturned = search.ActualCost.HasValue || search.EstimatedCost.HasValue,
-            reportCostReturned = report.ActualCost.HasValue || report.EstimatedCost.HasValue,
+            searchCostReturned = webSearch && (search.ActualCost.HasValue || search.EstimatedCost.HasValue),
+            reportCostReturned = report is not null && (report.ActualCost.HasValue || report.EstimatedCost.HasValue),
+            stageCostEvidence = new
+            {
+                search = webSearch ? ToStageCostEvidence(searchProof) : null,
+                report = ToStageCostEvidence(reportProof),
+                total = new
+                {
+                    status = complete ? "complete" : "incomplete",
+                    amountUsd = totalUsd,
+                    gaps = complete ? Array.Empty<string>() : new string?[]
+                    {
+                        !webSearch || searchProof.HasTrustedActual ? null : $"search:{searchProof.Issue ?? searchProof.Status}",
+                        reportProof.HasTrustedActual || (report is null && !reportAttempted && searchProof.HasTrustedActual) ? null : $"report:{reportProof.Issue ?? reportProof.Status}",
+                        totalUsd is null && searchProof.HasTrustedActual && reportProof.HasTrustedActual ? "total:out_of_range" : null,
+                    }.Where(item => item is not null).ToArray(),
+                },
+            },
         });
-        return report with
+
+        if (complete)
         {
-            InputTokens = inputTokens,
-            OutputTokens = outputTokens,
-            LatencyMs = Math.Min(int.MaxValue, search.LatencyMs + report.LatencyMs),
+            var inputTokens = webSearch && report is not null ? AddNullable(search.InputTokens, report.InputTokens) : report?.InputTokens ?? search.InputTokens;
+            var outputTokens = webSearch && report is not null ? AddNullable(search.OutputTokens, report.OutputTokens) : report?.OutputTokens ?? search.OutputTokens;
+            var cachedInputTokens = webSearch && report is not null ? AddNullable(search.CachedInputTokens, report.CachedInputTokens) : report?.CachedInputTokens ?? search.CachedInputTokens;
+            var imageInputTokens = webSearch && report is not null ? AddNullable(search.ImageInputTokens, report.ImageInputTokens) : report?.ImageInputTokens ?? search.ImageInputTokens;
+            var imageOutputTokens = webSearch && report is not null ? AddNullable(search.ImageOutputTokens, report.ImageOutputTokens) : report?.ImageOutputTokens ?? search.ImageOutputTokens;
+            return basis with
+            {
+                InputTokens = inputTokens,
+                CachedInputTokens = cachedInputTokens,
+                OutputTokens = outputTokens,
+                ImageInputTokens = imageInputTokens,
+                ImageOutputTokens = imageOutputTokens,
+                ActualCost = totalUsd,
+                EstimatedCost = webSearch ? null : report?.EstimatedCost,
+                Currency = UsageCurrencies.Usd,
+                CostBasis = UsageCostBasis.Actual,
+                ProviderReport = (totalUsd, UsageCurrencies.Usd),
+                VerifiedWebResearchCost = webSearch && report is not null && totalUsd is decimal amount
+                    ? new VerifiedWebResearchCost(job.Id, job.ConcurrencyToken, amount)
+                    : null,
+                LatencyMs = totalLatency,
+                SafeMetadataJson = metadata,
+            };
+        }
+
+        // A partial receipt is not a job total. Clear top-level amounts and token counters so
+        // the ledger cannot relabel a report subtotal (or price mixed-provider token counts) as
+        // the complete job. Original per-stage values remain in the safe metadata above; the
+        // reservation's separate admission estimate and spending caps are left untouched.
+        return basis with
+        {
+            InputTokens = null,
+            CachedInputTokens = null,
+            OutputTokens = null,
+            ImageInputTokens = null,
+            ImageOutputTokens = null,
+            ActualCost = null,
+            EstimatedCost = null,
+            Currency = null,
+            CostBasis = UsageCostBasis.Unknown,
+            ProviderReport = null,
+            VerifiedWebResearchCost = null,
+            LatencyMs = totalLatency,
             SafeMetadataJson = metadata,
         };
     }
 
-    private static int? AddNullable(int? left, int? right) => left.HasValue || right.HasValue ? (left ?? 0) + (right ?? 0) : null;
+    private static ResearchStageCostProof InspectStageCost(AiUsageMetadata? usage, string expectedStage)
+    {
+        if (usage is null) return MissingStageCost("usage_missing");
+
+        var raw = usage.ProviderReport;
+        var reportedAmount = raw.HasValue ? raw.Value.Amount : usage.ActualCost;
+        var reportedCurrency = raw.HasValue ? raw.Value.Currency : usage.Currency;
+        var receiptSource = raw.HasValue ? "provider_report" : usage.ActualCost.HasValue ? "actual_cost" : null;
+        var issue = StageProofIssue(usage.SafeMetadataJson, expectedStage);
+        if (issue is null && usage.IsTestResponse) issue = "test_response";
+        if (issue is null && raw.HasValue && raw.Value.Amount.HasValue && usage.ActualCost.HasValue && raw.Value.Amount != usage.ActualCost)
+            issue = "conflicting_actual_amounts";
+        if (issue is null && !raw.HasValue && !string.Equals(usage.CostBasis, UsageCostBasis.Actual, StringComparison.OrdinalIgnoreCase))
+            issue = usage.CostBasis == UsageCostBasis.Estimated || usage.EstimatedCost.HasValue ? "actual_not_reported_estimate_only" : "actual_not_reported";
+        if (issue is null && !IsValidUsdReceipt(reportedAmount, reportedCurrency))
+            issue = !string.Equals(reportedCurrency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)
+                ? "invalid_or_non_usd_currency"
+                : "invalid_amount_or_precision";
+
+        return new ResearchStageCostProof(
+            issue is null ? "actual" : issue == "actual_not_reported_estimate_only" ? "estimated_only" : "unproven",
+            issue,
+            reportedAmount,
+            reportedCurrency,
+            receiptSource,
+            usage.EstimatedCost,
+            usage.CostBasis,
+            usage.InputTokens,
+            usage.CachedInputTokens,
+            usage.OutputTokens,
+            usage.ImageInputTokens,
+            usage.ImageOutputTokens,
+            usage.ProviderKey,
+            usage.ModelKey)
+        {
+            HasTrustedActual = issue is null,
+            ActualUsd = issue is null ? reportedAmount : null,
+        };
+    }
+
+    private static string? StageProofIssue(string? metadataJson, string expectedStage)
+    {
+        if (string.IsNullOrWhiteSpace(metadataJson)) return "stage_metadata_missing";
+        try
+        {
+            using var document = JsonDocument.Parse(metadataJson);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("researchStage", out var stage)
+                || stage.ValueKind != JsonValueKind.String
+                || !string.Equals(stage.GetString(), expectedStage, StringComparison.Ordinal))
+                return "stage_identity_unproven";
+            if (!root.TryGetProperty("providerCostScope", out var scope)
+                || scope.ValueKind != JsonValueKind.String
+                || !string.Equals(scope.GetString(), "stage", StringComparison.Ordinal))
+                return "stage_cost_scope_unproven";
+            return null;
+        }
+        catch (JsonException)
+        {
+            return "stage_metadata_invalid";
+        }
+    }
+
+    private static ResearchStageCostProof MissingStageCost(string issue) =>
+        new("missing", issue, null, null, null, null, null, null, null, null, null, null, null, null);
+
+    private static object ToStageCostEvidence(ResearchStageCostProof proof) => new
+    {
+        status = proof.Status,
+        issue = proof.Issue,
+        reportedAmount = proof.ReportedAmount,
+        reportedCurrency = proof.ReportedCurrency,
+        receiptSource = proof.ReceiptSource,
+        estimatedCost = proof.EstimatedCost,
+        costBasis = proof.CostBasis,
+        inputTokens = proof.InputTokens,
+        cachedInputTokens = proof.CachedInputTokens,
+        outputTokens = proof.OutputTokens,
+        imageInputTokens = proof.ImageInputTokens,
+        imageOutputTokens = proof.ImageOutputTokens,
+        provider = proof.Provider,
+        model = proof.Model,
+    };
+
+    private static bool IsValidUsdReceipt(decimal? amount, string? currency = UsageCurrencies.Usd) =>
+        amount is >= 0m and <= 9_999_999_999.99999999m
+        && string.Equals(currency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)
+        && decimal.Round(amount.Value, 8) == amount.Value;
+
+    private static int? AddNullable(int? left, int? right)
+    {
+        if (!left.HasValue && !right.HasValue) return null;
+        if (left < 0 || right < 0) return null;
+        try { return checked((left ?? 0) + (right ?? 0)); }
+        catch (OverflowException) { return null; }
+    }
+
+    private static int SaturatingLatency(int left, int right) => (int)Math.Clamp((long)left + right, 0L, int.MaxValue);
     private static string Trim(string value, int max) => value.Length <= max ? value : value[..Math.Max(1, max - 3)].TrimEnd() + "...";
 }
 

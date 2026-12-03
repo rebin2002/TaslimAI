@@ -11,7 +11,7 @@ import { useLocale } from "@/components/LocaleProvider";
 import { academicRoute } from "@/components/academic/academicRoutes";
 import { isAcademicResearchVisible } from "@/lib/academicResearchVisibility";
 import { createAcademicTranslator } from "@/components/academic/academicStrings";
-import { ApiError, api, type Asset, type GenerationJob, type Project, type ResearchJobResult, type ResearchSource, type StoredFile } from "@/lib/api";
+import { ApiError, api, type Asset, type GenerationJob, type GenerationRetryQuote, type Project, type ResearchJobResult, type ResearchSource, type StoredFile } from "@/lib/api";
 import {
   filterStudioDownloadableRepresentations,
   readStudioRepresentationDownloadability,
@@ -27,6 +27,14 @@ type Language = "auto" | "en" | "ar" | "ku";
 
 type Translate = (key: string, values?: Record<string, string>) => string;
 type ResearchDownloadOperation = { jobId: string; workspaceId: string; workspaceGeneration: number; assetId: string; representationId: string; jobSnapshot: GenerationJob };
+
+function researchRetryIdempotencyKey(jobId: string) { return `taslim-research-retry-${jobId}`; }
+
+function formatRetryProviderCost(amount: number | null, currency: string, locale: string, t: Translate) {
+  if (amount === null || !Number.isFinite(amount)) return t("research.retryCostUnknown");
+  try { return new Intl.NumberFormat(locale, { style: "currency", currency }).format(amount); }
+  catch { return `${amount.toFixed(2)} ${currency}`; }
+}
 
 export function sameResearchDownloadContext(previous: GenerationJob | null, next: GenerationJob | null) {
   const snapshot = (job: GenerationJob | null) => {
@@ -68,11 +76,16 @@ export function ResearchStudioView() {
   const [working, setWorking] = useState(false);
   const [pollRetry, setPollRetry] = useState(0);
   const [retryingCompleted, setRetryingCompleted] = useState(false);
+  const [retryQuote, setRetryQuote] = useState<GenerationRetryQuote | null>(null);
+  const [retryQuoteLoading, setRetryQuoteLoading] = useState(false);
+  const [retrySubmitting, setRetrySubmitting] = useState(false);
+  const [retryError, setRetryError] = useState("");
   const [error, setError] = useState("");
   const [downloadError, setDownloadError] = useState("");
   const [downloadingRepresentationId, setDownloadingRepresentationId] = useState<string | null>(null);
   const currentJobRef = useRef<GenerationJob | null>(null);
   const activeDownloadRef = useRef<ResearchDownloadOperation | null>(null);
+  const retryingJobIdRef = useRef<string | null>(null);
   const restoreJobId = useRef<string | null>(null);
   const observedWorkspaceId = useRef<string | null>(workspace?.id ?? null);
   const workspaceGeneration = useRef(0);
@@ -155,9 +168,14 @@ export function ResearchStudioView() {
     setUseWebSources(true);
     setPollRetry(0);
     setRetryingCompleted(false);
+    setRetryQuote(null);
+    setRetryQuoteLoading(false);
+    setRetrySubmitting(false);
+    retryingJobIdRef.current = null;
     setWorking(false);
     setLoadingSources(true);
     setError("");
+    setRetryError("");
     setDownloadError("");
   }, [searchParams, workspace?.id, invalidateActiveDownload, setCurrentJob]);
 
@@ -234,6 +252,33 @@ export function ResearchStudioView() {
     });
     return () => { active = false; };
   }, [current]);
+
+  const retryQuoteJobId = current && ["Failed", "Cancelled"].includes(current.status) ? current.id : null;
+  useEffect(() => {
+    if (!retryQuoteJobId) return;
+    const jobId = retryQuoteJobId;
+    const workspaceVersion = workspaceGeneration.current;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return null;
+      setRetryQuote(null);
+      setRetryError("");
+      setRetryQuoteLoading(true);
+      return api.getResearchGenerationRetryQuote(jobId);
+    }).then((quote) => {
+      if (!quote) return;
+      if (!active || workspaceGeneration.current !== workspaceVersion || currentJobRef.current?.id !== jobId) return;
+      if (quote.jobId !== jobId || typeof quote.confirmationRequired !== "boolean" || !quote.confirmationToken) throw new Error("Invalid retry quote");
+      setRetryQuote(quote);
+    }).catch(() => {
+      if (!active || workspaceGeneration.current !== workspaceVersion || currentJobRef.current?.id !== jobId) return;
+      setRetryQuote(null);
+      setRetryError(t("research.retryQuoteError"));
+    }).finally(() => {
+      if (active && workspaceGeneration.current === workspaceVersion && currentJobRef.current?.id === jobId) setRetryQuoteLoading(false);
+    });
+    return () => { active = false; };
+  }, [retryQuoteJobId, t]);
 
   function toggleFile(file: StoredFile) {
     if (!isResearchSourceReady(file)) return;
@@ -321,6 +366,42 @@ export function ResearchStudioView() {
       if (workspaceGeneration.current === workspaceVersion && current.id === jobId) setError(t("research.completedLoadError"));
     } finally {
       if (workspaceGeneration.current === workspaceVersion && current.id === jobId) setRetryingCompleted(false);
+    }
+  }
+
+  async function retryFailedJob() {
+    if (!current || !retryQuote || retryingJobIdRef.current === current.id || !["Failed", "Cancelled"].includes(current.status)) return;
+    const sourceJob = current;
+    const workspaceId = sourceJob.workspaceId;
+    const workspaceVersion = workspaceGeneration.current;
+    const jobId = sourceJob.id;
+    retryingJobIdRef.current = jobId;
+    setRetrySubmitting(true);
+    setRetryError("");
+    try {
+      const next = await api.retryResearchGenerationJob(jobId, { confirmationToken: retryQuote.confirmationToken, confirmed: retryQuote.confirmationRequired }, researchRetryIdempotencyKey(jobId));
+      if (workspaceGeneration.current !== workspaceVersion || currentJobRef.current?.id !== jobId) return;
+      if (!isCurrentResearchJob(next, workspaceId)) {
+        setRetryQuote(null);
+        setRetryError(t("research.retrySubmitError"));
+        return;
+      }
+      persistResearchActiveJobId(workspaceId, next.id);
+      setRetryQuote(null);
+      setRetryQuoteLoading(false);
+      setRetryError("");
+      setCurrentJob(next);
+      setPollRetry(0);
+    } catch {
+      if (workspaceGeneration.current === workspaceVersion && currentJobRef.current?.id === jobId) {
+        setRetryQuote(null);
+        setRetryError(t("research.retrySubmitError"));
+      }
+    } finally {
+      if (retryingJobIdRef.current === jobId) {
+        retryingJobIdRef.current = null;
+        if (workspaceGeneration.current === workspaceVersion) setRetrySubmitting(false);
+      }
     }
   }
 
@@ -415,6 +496,7 @@ export function ResearchStudioView() {
   }
 
   function createAnother() {
+    if (retryingJobIdRef.current) return;
     invalidateActiveDownload();
     setWorking(false);
     restoreJobId.current = null;
@@ -424,6 +506,11 @@ export function ResearchStudioView() {
     setSourcesLoadStatus("loading");
     setError("");
     setDownloadError("");
+    setRetryQuote(null);
+    setRetryQuoteLoading(false);
+    setRetrySubmitting(false);
+    retryingJobIdRef.current = null;
+    setRetryError("");
     setPollRetry(0);
   }
 
@@ -502,7 +589,11 @@ export function ResearchStudioView() {
           </aside>
         </form>
       ) : state === "failed" || state === "cancelled" ? (
-        <section className="account-card research-generation-state research-terminal-state" aria-live="polite"><XCircle size={28} /><p className="section-eyebrow">{t(`jobs.status${statusKey}`)}</p><h2>{current.errorMessage || t("research.failedSafe")}</h2><div className="research-result-actions"><button className="primary-button" onClick={createAnother}><RefreshCw size={15} /> {t("research.createAnother")}</button><Link className="secondary-button" href="/assets">{t("research.openAssets")}</Link></div></section>
+        <section className="account-card research-generation-state research-terminal-state" aria-live="polite"><XCircle size={28} /><p className="section-eyebrow">{t(`jobs.status${statusKey}`)}</p><h2>{current.errorMessage || t("research.failedSafe")}</h2>
+          {retryQuoteLoading && <p role="status">{t("research.retryQuoteLoading")}</p>}
+          {retryQuote?.confirmationRequired && <div className="form-error research-retry-cost-warning" role="alert"><strong>{t("research.retryPaidWarning")}</strong><p>{t("research.retryPriorSpend", { amount: formatRetryProviderCost(retryQuote.priorVerifiedProviderSpendUsd, retryQuote.currency, locale, t) })}</p><p>{t("research.retryNextEstimate", { amount: formatRetryProviderCost(retryQuote.estimatedNextAttemptProviderCostUsd, retryQuote.currency, locale, t) })}</p><p>{t("research.retryCostCaveat")}</p></div>}
+          {retryError && <div className="form-error" role="alert"><XCircle size={15} /> {retryError}</div>}
+          <div className="research-result-actions">{retryQuote && <button className="primary-button" type="button" onClick={() => void retryFailedJob()} disabled={retrySubmitting}>{retrySubmitting ? t("research.retryWorking") : retryQuote.confirmationRequired ? t("research.retryPaidButton") : t("research.retryButton")}</button>}<button className="primary-button" onClick={createAnother} disabled={retrySubmitting}><RefreshCw size={15} /> {t("research.createAnother")}</button><Link className="secondary-button" href="/assets">{t("research.openAssets")}</Link></div></section>
       ) : state === "succeeded" && result?.assetId ? (
         <ResearchResultView result={result} downloadability={representationDownloadability} sourcesLoadStatus={sourcesLoadStatus} onRetrySources={() => void retrySources()} working={working} downloadingRepresentationId={downloadingRepresentationId} downloadError={downloadError} onDownload={(id, name) => void downloadRepresentation(id, name)} onExport={() => void downloadSourceManifest()} onCreateAnother={createAnother} t={t} />
       ) : state === "completed-unavailable" ? (
