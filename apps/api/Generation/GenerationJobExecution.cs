@@ -2713,8 +2713,12 @@ public sealed class GenerationJobWorker(
         {
             if (!publicationCommitted)
                 foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
+            // The dispatch fence rejects both lost claims and a cancellation that arrived
+            // after claim. Only the current, unexpired owner may finalize a requested cancellation.
+            await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken,
+                CancellationToken.None, budget, unresolvedAttempt: null, requireCancellationRequest: true);
             logger.LogInformation(
-                "Generation worker stopped before provider dispatch because its claim was no longer current. JobId={JobId}; RequestId={RequestId}",
+                "Provider dispatch was stopped by the claim or cancellation check. JobId={JobId}; RequestId={RequestId}",
                 claimedJob.Id, claimedJob.RequestId);
         }
         catch (MovieVideoStaleWorkerException)
@@ -3173,13 +3177,15 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
     private static async Task CancelRunningAsync(TaslimDbContext db, IGenerationJobUsageService usage,
         GenerationJob job, Guid concurrencyToken, CancellationToken cancellationToken, IGenerationBudgetService budget,
         GenerationProviderAttempt? unresolvedAttempt, VerifiedProviderSpendReceipt? verifiedReceipt = null,
-        AiUsageMetadata? providerUsage = null)
+        AiUsageMetadata? providerUsage = null,
+        bool requireCancellationRequest = false)
     {
         var now = DateTime.UtcNow;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         var fenced = job.JobType == GenerationJobTypes.PresentationGenerate || GenerationProviderRecovery.AppliesTo(job.JobType);
         var cancelled = await db.GenerationJobs
             .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)
+            .Where(item => !requireCancellationRequest || (item.CancellationRequested && item.ClaimExpiresAt > now))
             .Where(item => !fenced || item.ClaimExpiresAt > now)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, GenerationJobStatus.Cancelled)
