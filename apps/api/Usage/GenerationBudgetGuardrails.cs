@@ -2,6 +2,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Domain;
+using Taslim.Api.Documents;
+using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Usage;
@@ -107,10 +109,14 @@ public sealed class GenerationBudgetService(
     IOptions<GenerationBudgetOptions> options,
     ILogger<GenerationBudgetService> logger,
     IEnumerable<IProviderSpendReceiptVerifier>? receiptVerifiers = null,
-    IProviderAccountScopeResolver? accountScopeResolver = null) : IGenerationBudgetService
+    IProviderAccountScopeResolver? accountScopeResolver = null,
+    IOptions<DocumentGenerationOptions>? documentOptions = null,
+    IOptions<MovieSoundOptions>? movieSoundOptions = null) : IGenerationBudgetService
 {
     private readonly GenerationBudgetOptions settings = options.Value;
     private readonly IProviderSpendReceiptVerifier[] registeredReceiptVerifiers = receiptVerifiers?.ToArray() ?? [];
+    private readonly bool documentStudioEnabled = documentOptions?.Value.Enabled ?? true;
+    private readonly bool movieSoundEnabled = movieSoundOptions?.Value.Enabled ?? true;
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
@@ -130,6 +136,56 @@ public sealed class GenerationBudgetService(
             throw new GenerationAttemptStartRejectedException(job.Id);
         }
 
+        await AcquireSpendingScopeLocksAsync(job, cancellationToken);
+        var providerFreeSystemTest = string.Equals(job.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase);
+        var disabledDocumentJob = string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            && !documentStudioEnabled;
+        var disabledMovieSoundJob = string.Equals(job.JobType, GenerationJobTypes.MovieSoundGenerate, StringComparison.OrdinalIgnoreCase)
+            && !movieSoundEnabled;
+        var providerFreePreDispatch = providerFreeSystemTest || disabledDocumentJob || disabledMovieSoundJob;
+        var reservation = providerFreePreDispatch
+            ? null
+            : await db.UsageTransactions.AsNoTracking().SingleOrDefaultAsync(item =>
+                item.GenerationJobId == job.Id
+                && item.WorkspaceId == job.WorkspaceId
+                && item.UserId == job.CreatedByUserId
+                && item.ProjectId == job.ProjectId
+                && item.RequestId == $"generation:{job.Id:N}"
+                && item.Feature == UsageFeatureForJob(job.JobType), cancellationToken);
+        if (!providerFreePreDispatch && (reservation is null
+            || reservation.Status != UsageTransactionStatus.Pending
+            || !reservation.ReservedAt.HasValue
+            || !reservation.EstimatedProviderCostUsd.HasValue
+            || reservation.EstimatedProviderCostUsd.Value < 0m
+            || reservation.Currency != UsageCurrencies.Usd
+            || reservation.ChargedUnit != UsageChargeUnit.Usd
+            || reservation.ProviderCostKnown
+            || reservation.ProviderCostUsd != 0m
+            || reservation.ChargedAmount != 0m
+            || reservation.ReversedAmount != 0m
+            || reservation.IsBillable))
+            throw MissingReservation(job.Id);
+
+        var reservedCostUsd = providerFreePreDispatch ? 0m : reservation?.EstimatedProviderCostUsd ?? 0m;
+        if (!providerFreePreDispatch && ((estimate.IsKnown
+                && (!estimate.AmountUsd.HasValue
+                    || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)))
+            || (job.EstimatedProviderCostKnown == true
+                && (!job.EstimatedProviderCostUsd.HasValue || job.EstimatedProviderCostUsd.Value > reservedCostUsd))
+            || (estimate.IsKnown && estimate.AmountUsd is { } requestedCostUsd && requestedCostUsd > reservedCostUsd))
+            || (providerFreeSystemTest && (reservedCostUsd != 0m || estimate.AmountUsd.GetValueOrDefault() != 0m)))
+            throw MissingReservation(job.Id);
+        // Budget admission and every later exposure calculation use the durable amount
+        // held for this job, not adapter-reported usage or a smaller transient estimate.
+        var reservedEstimate = providerFreePreDispatch
+            ? new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, null, null, "provider-free-pre-dispatch", [])
+            : estimate with
+            {
+                IsKnown = true,
+                AmountUsd = reservedCostUsd,
+                Currency = UsageCurrencies.Usd,
+            };
+
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
         if (priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
             && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
@@ -148,9 +204,20 @@ public sealed class GenerationBudgetService(
         var snapshot = new GenerationBudgetSnapshot(
             priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.NotDispatched),
             cumulativeProviderCost,
-            await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId), cancellationToken),
-            await ScopeCostAsync(db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId), cancellationToken));
-        var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
+            await ScopeCostWithPendingReservationsAsync(
+                db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId),
+                db.UsageTransactions.Where(item => item.WorkspaceId == job.WorkspaceId), job.Id, cancellationToken),
+            await ScopeCostWithPendingReservationsAsync(
+                db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId),
+                db.UsageTransactions.Where(item => item.UserId == job.CreatedByUserId), job.Id, cancellationToken),
+            job.ProjectId.HasValue
+                ? await ScopeCostWithPendingReservationsAsync(
+                    db.GenerationProviderAttempts.Where(item => item.GenerationJob.ProjectId == job.ProjectId.Value),
+                    db.UsageTransactions.Where(item => item.ProjectId == job.ProjectId.Value), job.Id, cancellationToken)
+                : 0m);
+        var decision = providerFreePreDispatch
+            ? GenerationBudgetDecision.Allow()
+            : GenerationBudgetGuardrail.Evaluate(reservedEstimate, snapshot, settings);
         if (!decision.Allowed)
         {
             logger.LogWarning("Generation provider attempt rejected by budget guardrail. JobId={JobId}; Code={Code}", job.Id, decision.RejectionCode);
@@ -174,8 +241,13 @@ public sealed class GenerationBudgetService(
 
         if (string.IsNullOrWhiteSpace(accountScopeKey) || accountScopeKey.Length > 180 || accountScopeKey.Any(char.IsControl))
             accountScopeKey = null;
-        if (accountScopeKey is null || verifierCount != 1)
+        var canVerifySpend = accountScopeKey is not null && verifierCount == 1;
+        var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched);
+        if (verifierCount > 1 || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt))
             throw ProviderReceiptVerifierUnavailable(normalizedProvider);
+        if (!canVerifySpend)
+            logger.LogWarning("First provider dispatch is proceeding under a durable reservation without receipt verification. Any resulting spend remains held and a second paid attempt is blocked until matching proof is available. JobId={JobId}; Provider={Provider}",
+                job.Id, normalizedProvider);
 
         var attempt = new GenerationProviderAttempt
         {
@@ -190,11 +262,11 @@ public sealed class GenerationBudgetService(
             ProviderAccountKey = accountScopeKey,
             Status = GenerationProviderAttemptStatus.Started,
             ResultClassification = "Started",
-            EstimatedProviderCostUsd = estimate.AmountUsd,
-            EstimatedProviderCostKnown = estimate.IsKnown && estimate.AmountUsd.HasValue,
-            CostEstimateJson = estimate.ToJson(),
+            EstimatedProviderCostUsd = reservedCostUsd,
+            EstimatedProviderCostKnown = true,
+            CostEstimateJson = reservation?.CostEstimateJson ?? reservedEstimate.ToJson(),
             PricingVersion = estimate.PricingVersion,
-            Currency = estimate.Currency,
+            Currency = UsageCurrencies.Usd,
             FinalizationKey = $"generation:{job.Id:N}:attempt:{nextAttemptNumber}",
             StartedAt = DateTime.UtcNow,
         };
@@ -203,6 +275,50 @@ public sealed class GenerationBudgetService(
         await attemptStart.CommitAsync(cancellationToken);
         return attempt;
     }
+
+    private async Task AcquireSpendingScopeLocksAsync(GenerationJob job, CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsNpgsql() || !settings.Enabled) return;
+
+        // A transaction-scoped lock serializes first-dispatch reservations across jobs,
+        // including jobs from different workspaces that share a user-level cap. Every
+        // admission acquires scopes in the same order to avoid lock-order cycles.
+        var scopeKeys = new List<string>
+        {
+            $"generation:user:{job.CreatedByUserId:N}",
+            $"generation:workspace:{job.WorkspaceId:N}",
+        };
+        if (job.ProjectId.HasValue) scopeKeys.Add($"generation:project:{job.ProjectId.Value:N}");
+        foreach (var scopeKey in scopeKeys)
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT pg_advisory_xact_lock(hashtextextended({scopeKey}, 0))",
+                cancellationToken);
+    }
+
+    private static UsageFeature UsageFeatureForJob(string jobType) =>
+        string.Equals(jobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
+            ? UsageFeature.Image
+            : string.Equals(jobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+                ? UsageFeature.Document
+                : string.Equals(jobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
+                    ? UsageFeature.Presentation
+                    : string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+                        ? UsageFeature.Research
+                        : string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
+                            || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(jobType)
+                                ? UsageFeature.Voice
+                                : string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
+                                    ? UsageFeature.Music
+                                    : string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+                                        ? UsageFeature.Social
+                                        : GenerationJobTypes.MovieSoundTypes.Contains(jobType)
+                                            || GenerationJobTypes.MovieTypes.Contains(jobType)
+                                                ? UsageFeature.Movie
+                                                : UsageFeature.Generation;
+
+    private static GenerationBudgetRejectedException MissingReservation(Guid jobId) => new(
+        "GENERATION_RESERVATION_REQUIRED",
+        $"Generation job '{jobId}' has no valid durable USD reservation covering its provider attempt.");
 
     public async Task<VerifiedProviderSpendReceipt?> VerifyProviderSpendReceiptAsync(
         GenerationJob job,
@@ -472,6 +588,41 @@ public sealed class GenerationBudgetService(
     private static GenerationBudgetRejectedException ProviderReceiptVerifierUnavailable(string provider) => new(
         GenerationJobErrorCodes.ProviderSpendReceiptRequired,
         $"Provider dispatch for '{provider}' is disabled until a trusted verifier can authenticate final USD cost or explicit no-spend evidence correlated to the exact job, attempt, concurrency token, provider account, and provider execution.");
+
+    private async Task<decimal> ScopeCostWithPendingReservationsAsync(
+        IQueryable<GenerationProviderAttempt> attempts,
+        IQueryable<UsageTransaction> reservations,
+        Guid currentJobId,
+        CancellationToken cancellationToken)
+    {
+        var attemptExposure = await ScopeCostAsync(attempts, cancellationToken);
+
+        // Until a possibly-dispatched attempt exists, the pending usage row is the
+        // durable exposure for that queued job. Once dispatch may have happened, the
+        // attempt carries the original held amount, so including both would double-count.
+        var queuedReservations = reservations.Where(reservation =>
+                reservation.Status == UsageTransactionStatus.Pending
+                && (reservation.GenerationJobId == null || reservation.GenerationJobId != currentJobId)
+                && reservation.EstimatedProviderCostUsd.HasValue
+                && reservation.EstimatedProviderCostUsd.Value >= 0m
+                && !db.GenerationProviderAttempts.Any(attempt =>
+                    attempt.GenerationJobId == reservation.GenerationJobId
+                    && attempt.Status != GenerationProviderAttemptStatus.NotDispatched))
+            .Select(reservation => reservation.EstimatedProviderCostUsd!.Value);
+
+        decimal queuedReservationExposure = 0m;
+        if (db.Database.IsNpgsql())
+        {
+            queuedReservationExposure = await queuedReservations.SumAsync(cancellationToken);
+        }
+        else
+        {
+            await foreach (var amount in queuedReservations.AsAsyncEnumerable().WithCancellation(cancellationToken))
+                queuedReservationExposure += amount;
+        }
+
+        return attemptExposure + queuedReservationExposure;
+    }
 
     private async Task<decimal> ScopeCostAsync(IQueryable<GenerationProviderAttempt> attempts, CancellationToken cancellationToken)
     {

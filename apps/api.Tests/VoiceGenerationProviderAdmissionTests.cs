@@ -35,6 +35,7 @@ public sealed class VoiceProviderAdmissionApiFactory : GenerationJobsApiFactory
         builder.UseSetting("VoiceGeneration:Enabled", "true");
         builder.UseSetting("VoiceGeneration:ProviderKey", RecordingVoiceProvider.ProviderKey);
         builder.UseSetting("VoiceGeneration:Model", "voice-admission-model");
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "1000");
         builder.UseSetting("VoiceGeneration:SupportedLanguages:0", VoiceGenerationValues.English);
         builder.UseSetting("VoiceGeneration:SupportedLanguages:1", VoiceGenerationValues.Arabic);
         builder.UseSetting("VoiceGeneration:MaxTextCharacters", "10000");
@@ -134,7 +135,10 @@ public sealed class VoiceGenerationProviderAdmissionTests : IClassFixture<VoiceP
         var created = (await response.Content.ReadFromJsonAsync<CreateVoiceGenerationResponse>())!;
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        Assert.True(await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.Id == created.Job.Id));
+        var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == created.Job.Id);
+        Assert.Equal(0.05m, factory.CostControl.LastEstimatedProviderCostUsd);
+        Assert.Equal(factory.CostControl.LastEstimatedProviderCostUsd, persistedJob.EstimatedProviderCostUsd);
+        Assert.True(persistedJob.EstimatedProviderCostKnown);
         Assert.True(
             factory.CostControl.CallCount > preflightChecks,
             "An admissible request must still reach the cost guard.");
@@ -228,6 +232,7 @@ public sealed class CountingVoicePreflight : IUsageCostControl
     private int callCount;
 
     public int CallCount => Volatile.Read(ref callCount);
+    public decimal? LastEstimatedProviderCostUsd { get; private set; }
 
     public Task<UsagePreflightResult> CheckPreflightAsync(
         Guid workspaceId,
@@ -235,8 +240,9 @@ public sealed class CountingVoicePreflight : IUsageCostControl
         decimal? estimatedProviderCostUsd,
         CancellationToken cancellationToken = default)
     {
+        LastEstimatedProviderCostUsd = estimatedProviderCostUsd;
         Interlocked.Increment(ref callCount);
-        return Task.FromResult(new UsagePreflightResult(true, null));
+        return Task.FromResult(new UsagePreflightResult(true, estimatedProviderCostUsd));
     }
 
     public Task MarkAnomalyAsync(UsageTransaction transaction, CancellationToken cancellationToken = default) =>

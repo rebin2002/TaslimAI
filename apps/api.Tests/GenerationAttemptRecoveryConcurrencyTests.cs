@@ -278,6 +278,9 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                     },
                     CreateExpiredMovieJob(startWinsJobId, workspaceId, userId, startWinsToken, now),
                     CreateExpiredMovieJob(recoveryWinsJobId, workspaceId, userId, recoveryWinsToken, now));
+                setup.UsageTransactions.AddRange(
+                    CreateReservation(setup.GenerationJobs.Local.Single(item => item.Id == startWinsJobId), now, 0m),
+                    CreateReservation(setup.GenerationJobs.Local.Single(item => item.Id == recoveryWinsJobId), now, 0m));
                 await setup.SaveChangesAsync();
             }
 
@@ -440,6 +443,119 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
         }
     }
 
+    [DisposablePostgresFact]
+    public async Task Concurrent_pending_reservations_respect_a_shared_user_cap_across_workspaces()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"generation_user_cap_race_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(connectionString);
+        await admin.OpenAsync();
+        await using (var create = admin.CreateCommand())
+        {
+            create.CommandText = $"CREATE SCHEMA \"{schema}\"";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnection).Options;
+            var now = DateTime.UtcNow;
+            var userId = Guid.NewGuid();
+            var firstWorkspaceId = Guid.NewGuid();
+            var secondWorkspaceId = Guid.NewGuid();
+            var firstJob = CreateCapJob(Guid.NewGuid(), firstWorkspaceId, userId, now);
+            var secondJob = CreateCapJob(Guid.NewGuid(), secondWorkspaceId, userId, now);
+            await using (var setup = new TaslimDbContext(options))
+            {
+                await setup.Database.EnsureCreatedAsync();
+                setup.AddRange(
+                    new Workspace { Id = firstWorkspaceId, Name = "Cap workspace one", Slug = $"cap-one-{firstWorkspaceId:N}", Type = WorkspaceType.Personal, CreatedAt = now, UpdatedAt = now },
+                    new Workspace { Id = secondWorkspaceId, Name = "Cap workspace two", Slug = $"cap-two-{secondWorkspaceId:N}", Type = WorkspaceType.Personal, CreatedAt = now, UpdatedAt = now },
+                    new ApplicationUser
+                    {
+                        Id = userId,
+                        UserName = $"generation-cap-{userId:N}@example.test",
+                        NormalizedUserName = $"GENERATION-CAP-{userId:N}@EXAMPLE.TEST",
+                        Email = $"generation-cap-{userId:N}@example.test",
+                        NormalizedEmail = $"GENERATION-CAP-{userId:N}@EXAMPLE.TEST",
+                        SecurityStamp = Guid.NewGuid().ToString("N"),
+                        ConcurrencyStamp = Guid.NewGuid().ToString("N"),
+                        DisplayName = "Concurrent cap actor",
+                    },
+                    firstJob,
+                    secondJob);
+                setup.UsageTransactions.AddRange(
+                    CreateReservation(firstJob, now, 6m),
+                    CreateReservation(secondJob, now, 6m));
+                await setup.SaveChangesAsync();
+            }
+
+            async Task<(GenerationProviderAttempt? Attempt, GenerationBudgetRejectedException? Rejected)> BeginAsync(Guid jobId, decimal userCap = 10m)
+            {
+                await using var db = new TaslimDbContext(options);
+                var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
+                var budget = new GenerationBudgetService(
+                    db,
+                    Options.Create(new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = userCap }),
+                    NullLogger<GenerationBudgetService>.Instance);
+                try
+                {
+                    var estimate = new GenerationCostEstimate(true, 6m, UsageCurrencies.Usd, "test", now, "synthetic", []);
+                    return (await budget.BeginAttemptAsync(job, "synthetic-unverified", "model", estimate), null);
+                }
+                catch (GenerationBudgetRejectedException exception)
+                {
+                    return (null, exception);
+                }
+            }
+
+            var outcomes = await Task.WhenAll(BeginAsync(firstJob.Id), BeginAsync(secondJob.Id));
+            Assert.All(outcomes, item => Assert.Null(item.Attempt));
+            Assert.All(outcomes, item => Assert.Equal("USER_COST_CAP_EXCEEDED", item.Rejected?.Code));
+
+            await using var verification = new TaslimDbContext(options);
+            Assert.Empty(await verification.GenerationProviderAttempts.AsNoTracking().ToListAsync());
+            var releasedReservation = await verification.UsageTransactions.SingleAsync(item => item.GenerationJobId == secondJob.Id);
+            releasedReservation.Status = UsageTransactionStatus.Failed;
+            var releasedJob = await verification.GenerationJobs.SingleAsync(item => item.Id == secondJob.Id);
+            releasedJob.Status = GenerationJobStatus.Failed;
+            await verification.SaveChangesAsync();
+
+            var admitted = await BeginAsync(firstJob.Id);
+            Assert.NotNull(admitted.Attempt);
+            Assert.Null(admitted.Rejected);
+
+            await using (var secondDb = new TaslimDbContext(options))
+            {
+                var queuedReservation = await secondDb.UsageTransactions.SingleAsync(item => item.GenerationJobId == secondJob.Id);
+                queuedReservation.Status = UsageTransactionStatus.Pending;
+                var queuedJob = await secondDb.GenerationJobs.SingleAsync(item => item.Id == secondJob.Id);
+                queuedJob.Status = GenerationJobStatus.Running;
+                await secondDb.SaveChangesAsync();
+            }
+
+            var atExactCap = await BeginAsync(secondJob.Id, userCap: 12m);
+            Assert.NotNull(atExactCap.Attempt);
+            Assert.Null(atExactCap.Rejected);
+
+            await using var finalVerification = new TaslimDbContext(options);
+            var attempts = await finalVerification.GenerationProviderAttempts.AsNoTracking().ToListAsync();
+            Assert.Equal(2, attempts.Count);
+            var held = Assert.Single(attempts, item => item.GenerationJobId == firstJob.Id);
+            Assert.Equal(6m, held.EstimatedProviderCostUsd);
+            Assert.True(held.EstimatedProviderCostKnown);
+            Assert.False(held.ProviderSpendReceiptVerified);
+            Assert.Null(held.ActualProviderCostUsd);
+        }
+        finally
+        {
+            await using var drop = admin.CreateCommand();
+            drop.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
     private static GenerationBudgetService CreateSyntheticBudget(TaslimDbContext db) => new(
         db,
         Options.Create(new GenerationBudgetOptions()),
@@ -480,6 +596,41 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
         ClaimExpiresAt = now.AddMinutes(-5),
         RetryCount = 2,
         ConcurrencyToken = claimToken,
+    };
+
+    private static GenerationJob CreateCapJob(Guid id, Guid workspaceId, Guid userId, DateTime now) => new()
+    {
+        Id = id,
+        WorkspaceId = workspaceId,
+        CreatedByUserId = userId,
+        JobType = GenerationJobTypes.PresentationGenerate,
+        Status = GenerationJobStatus.Running,
+        InputJson = "{}",
+        EstimatedProviderCostUsd = 6m,
+        EstimatedProviderCostKnown = true,
+        ConcurrencyToken = Guid.NewGuid(),
+        CreatedAt = now,
+        QueuedAt = now,
+        StartedAt = now,
+    };
+
+    private static UsageTransaction CreateReservation(GenerationJob job, DateTime now, decimal amountUsd) => new()
+    {
+        Id = Guid.NewGuid(),
+        WorkspaceId = job.WorkspaceId,
+        UserId = job.CreatedByUserId,
+        ProjectId = job.ProjectId,
+        GenerationJobId = job.Id,
+        RequestId = $"generation:{job.Id:N}",
+        Feature = GenerationJobTypes.MovieTypes.Contains(job.JobType) ? UsageFeature.Movie : UsageFeature.Presentation,
+        Provider = "pending",
+        Model = "pending",
+        Status = UsageTransactionStatus.Pending,
+        EstimatedProviderCostUsd = amountUsd,
+        Currency = UsageCurrencies.Usd,
+        ChargedUnit = UsageChargeUnit.Usd,
+        CreatedAt = now,
+        ReservedAt = now,
     };
 
     private sealed class AdminAttemptStartInterleavingProbe(bool pauseAttemptStart) : DbCommandInterceptor

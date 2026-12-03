@@ -227,12 +227,13 @@ public sealed class MovieSoundFailureSettlementTests
         var terminal = await WaitForTerminalAsync(client, jobId);
 
         Assert.Equal("Failed", terminal.Status);
-        var providerWasEnabled = receiptMode != "unconfigured";
-        var expectedFailure = providerWasEnabled
-            ? GenerationJobErrorCodes.MovieSoundOutputInvalid
-            : GenerationJobErrorCodes.ProviderSpendReceiptRequired;
+        var expectedFailure = GenerationJobErrorCodes.MovieSoundOutputInvalid;
         Assert.Equal(expectedFailure, terminal.ErrorCode);
-        Assert.Equal(providerWasEnabled ? 1 : 0, factory.Provider.CallCount);
+        Assert.Equal(1, factory.Provider.CallCount);
+        if (factory.ReceiptVerifier is null)
+            Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
+        else
+            Assert.Equal(1, factory.ReceiptVerifier.CallCount);
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var trackRecord = await db.MovieSoundTracks.AsNoTracking().SingleAsync(item => item.Id == trackId);
@@ -246,14 +247,12 @@ public sealed class MovieSoundFailureSettlementTests
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         var proofSettled = receiptMode is "authenticated" or "authenticated-no-spend";
         var receiptCost = receiptMode == "authenticated-no-spend" ? 0m : (decimal)reportedCost;
-        var expectedUsageStatus = !providerWasEnabled || proofSettled
-            ? UsageTransactionStatus.Failed
-            : UsageTransactionStatus.Pending;
+        var expectedUsageStatus = proofSettled ? UsageTransactionStatus.Failed : UsageTransactionStatus.Pending;
         Assert.Equal(expectedUsageStatus, usage.Status);
         Assert.Equal(expectedFailure, usage.FailureCode);
         Assert.Equal(proofSettled ? receiptCost : 0m, usage.ProviderCostUsd);
         Assert.Equal(proofSettled, usage.ProviderCostKnown);
-        Assert.Equal(proofSettled ? UsageCostBasis.Actual : !providerWasEnabled ? UsageCostBasis.Unknown : null, usage.CostBasis);
+        Assert.Equal(proofSettled ? UsageCostBasis.Actual : null, usage.CostBasis);
         Assert.Equal(proofSettled ? "synthetic-settlement-model" : "pending", usage.Model);
         Assert.Equal(proofSettled ? 23 : null, usage.LatencyMs);
         Assert.Equal(proofSettled, usage.ActualRecordedAt.HasValue);
@@ -263,28 +262,23 @@ public sealed class MovieSoundFailureSettlementTests
         Assert.Equal(0m, usage.ReversedAmount);
         Assert.Equal(proofSettled ? "{\"synthetic\":true}" : null, usage.SafeMetadataJson);
 
-        var attempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == jobId).ToListAsync();
-        if (!providerWasEnabled)
+        var providerAttempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == jobId).ToListAsync());
+        Assert.Equal(proofSettled ? GenerationProviderAttemptStatus.Failed : GenerationProviderAttemptStatus.SpendPending, providerAttempt.Status);
+        Assert.Equal(GenerationJobErrorCodes.MovieSoundOutputInvalid, providerAttempt.FailureCode);
+        Assert.Equal(0.05m, usage.EstimatedProviderCostUsd);
+        Assert.Equal(0.05m, providerAttempt.EstimatedProviderCostUsd);
+        Assert.Equal(proofSettled ? receiptCost : null, providerAttempt.ActualProviderCostUsd);
+        Assert.Equal(proofSettled, providerAttempt.ActualProviderCostKnown);
+        Assert.Equal(proofSettled, providerAttempt.ProviderSpendReceiptVerified);
+        if (proofSettled)
         {
-            Assert.Empty(attempts);
-        }
-        else
-        {
-            var providerAttempt = Assert.Single(attempts);
-            Assert.Equal(proofSettled ? GenerationProviderAttemptStatus.Failed : GenerationProviderAttemptStatus.SpendPending, providerAttempt.Status);
-            Assert.Equal(GenerationJobErrorCodes.MovieSoundOutputInvalid, providerAttempt.FailureCode);
-            Assert.Equal(proofSettled ? receiptCost : null, providerAttempt.ActualProviderCostUsd);
-            Assert.Equal(proofSettled, providerAttempt.ActualProviderCostKnown);
-            Assert.Equal(proofSettled, providerAttempt.ProviderSpendReceiptVerified);
-            if (proofSettled)
-            {
-                Assert.Equal("synthetic-provider-account", providerAttempt.ProviderAccountKey);
-                Assert.NotNull(providerAttempt.ProviderSpendReceiptId);
-                Assert.Equal(64, providerAttempt.ProviderSpendReceiptDigest?.Length);
-                Assert.Equal("USD", providerAttempt.ProviderSpendReceiptCurrency);
-                Assert.Equal(ProviderSpendReceiptSource.AuthenticatedProviderResponse.ToString(), providerAttempt.ProviderSpendReceiptSource);
-                Assert.Null(providerAttempt.ProviderExecutionId);
-            }
+            Assert.Equal("synthetic-provider-account", providerAttempt.ProviderAccountKey);
+            Assert.NotNull(providerAttempt.ProviderSpendReceiptId);
+            Assert.Equal(64, providerAttempt.ProviderSpendReceiptDigest?.Length);
+            Assert.Equal("USD", providerAttempt.ProviderSpendReceiptCurrency);
+            Assert.Equal(ProviderSpendReceiptSource.AuthenticatedProviderResponse.ToString(), providerAttempt.ProviderSpendReceiptSource);
+            Assert.Null(providerAttempt.ProviderExecutionId);
         }
     }
 
@@ -302,6 +296,7 @@ public sealed class MovieSoundFailureSettlementTests
         Assert.Equal("Failed", terminal.Status);
         Assert.Equal(GenerationJobErrorCodes.MovieSoundProviderUnavailable, terminal.ErrorCode);
         Assert.Equal(0, factory.Provider.CallCount);
+        Assert.Equal(0, factory.ReceiptVerifier!.CallCount);
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
@@ -326,6 +321,7 @@ public sealed class MovieSoundFailureSettlementTests
         var terminal = await WaitForTerminalAsync(client, jobId);
         Assert.Equal(GenerationJobErrorCodes.MovieSoundOutputInvalid, terminal.ErrorCode);
         Assert.Equal(1, factory.Provider.CallCount);
+        Assert.Equal(1, factory.ReceiptVerifier!.CallCount);
 
         using var retryResponse = await PostRetryAsync(client, jobId, $"retry-{Guid.NewGuid():N}");
         Assert.Equal(HttpStatusCode.BadRequest, retryResponse.StatusCode);
@@ -333,6 +329,7 @@ public sealed class MovieSoundFailureSettlementTests
         Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
             error.RootElement.GetProperty("error").GetProperty("code").GetString());
         Assert.Equal(1, factory.Provider.CallCount);
+        Assert.Equal(2, factory.ReceiptVerifier!.CallCount);
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -564,6 +561,9 @@ public sealed class MovieSoundFailureSettlementFactory(string currency, decimal 
                 services.AddSingleton<IProviderAccountScopeResolver, SyntheticProviderAccountScopeResolver>();
                 services.AddSingleton<IProviderSpendReceiptVerifier>(ReceiptVerifier!);
             }
+            services.RemoveAll<IGenerationJobQueue>();
+            services.AddScoped<IGenerationJobQueue>(provider => new SyntheticMovieSoundReservationQueue(
+                provider.GetRequiredService<TaslimDbContext>(), enabled ? 0.05m : null));
             if (string.IsNullOrWhiteSpace(postgresConnectionString)) return;
 
             using (var connection = new NpgsqlConnection(postgresConnectionString))
@@ -604,6 +604,35 @@ public sealed class MovieSoundFailureSettlementFactory(string currency, decimal 
     }
 }
 
+public sealed class SyntheticMovieSoundReservationQueue(TaslimDbContext db, decimal? reservedCostUsd) : IGenerationJobQueue
+{
+    public async Task EnqueueAsync(Guid jobId, CancellationToken cancellationToken = default)
+    {
+        if (reservedCostUsd.HasValue)
+        {
+            var job = await db.GenerationJobs.SingleAsync(item => item.Id == jobId, cancellationToken);
+            if (string.Equals(job.JobType, GenerationJobTypes.MovieSoundGenerate, StringComparison.OrdinalIgnoreCase))
+            {
+                var reservation = await db.UsageTransactions.SingleAsync(item => item.GenerationJobId == jobId, cancellationToken);
+                var estimateJson = JsonSerializer.Serialize(new
+                {
+                    source = "synthetic-test-reservation",
+                    amountUsd = reservedCostUsd.Value,
+                    currency = UsageCurrencies.Usd,
+                });
+                job.EstimatedProviderCostUsd = reservedCostUsd.Value;
+                job.EstimatedProviderCostKnown = true;
+                job.CostEstimateJson = estimateJson;
+                reservation.EstimatedProviderCostUsd = reservedCostUsd.Value;
+                reservation.CostEstimateJson = estimateJson;
+                await db.SaveChangesAsync(cancellationToken);
+            }
+        }
+
+        await new DatabaseGenerationJobQueue(db).EnqueueAsync(jobId, cancellationToken);
+    }
+}
+
 public sealed class BillableInvalidDurationMovieSoundProvider(decimal reportedCost, decimal estimatedCost, string basis) : IMovieSoundProvider
 {
     private int calls;
@@ -634,7 +663,9 @@ public sealed class SyntheticProviderAccountScopeResolver : IProviderAccountScop
 
 public sealed class SyntheticMovieSoundSpendReceiptVerifier(string providerKey, string mode) : IProviderSpendReceiptVerifier
 {
+    private int calls;
     public string Mode { get; set; } = mode;
+    public int CallCount => Volatile.Read(ref calls);
 
     public bool CanVerify(string requestedProviderKey) => string.Equals(providerKey, requestedProviderKey, StringComparison.Ordinal);
 
@@ -642,6 +673,7 @@ public sealed class SyntheticMovieSoundSpendReceiptVerifier(string providerKey, 
         ProviderSpendReceiptVerificationRequest request,
         CancellationToken cancellationToken = default)
     {
+        Interlocked.Increment(ref calls);
         if (Mode == "timeout") throw new TimeoutException("Synthetic provider readback timed out.");
         if (Mode == "missing") return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
 

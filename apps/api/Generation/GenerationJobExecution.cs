@@ -15,7 +15,6 @@ using Taslim.Api.Documents;
 using Taslim.Api.Files;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Images;
-using Taslim.Api.Infrastructure;
 using Taslim.Api.Music;
 using Taslim.Api.Movies;
 using Taslim.Api.Notifications;
@@ -2336,9 +2335,11 @@ public sealed class GenerationJobWorker(
             var estimate = claimedJob.EstimatedProviderCostKnown == true && claimedJob.EstimatedProviderCostUsd.HasValue
                 ? new GenerationCostEstimate(true, claimedJob.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
                 : GenerationCostEstimate.Unknown("job_estimate_missing");
-            // SystemTest is deterministic, provider-free work; it must retain normal
-            // zero-cost usage completion and never create a synthetic spend hold.
-            if (!string.Equals(claimedJob.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase))
+            // SystemTest and final MovieAssembly are provider-free local work. Keep their
+            // ordinary zero-cost usage completion, without creating a synthetic spend hold.
+            var providerFreeLocalJob = string.Equals(claimedJob.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase);
+            if (!providerFreeLocalJob)
                 providerAttempt = await budget.BeginAttemptAsync(
                     claimedJob,
                     handler.ProviderKeyForAttempt(claimedJob) ?? "unknown",
@@ -3070,6 +3071,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
     private static bool IsProvenPreDispatchFailure(Exception exception) =>
         exception is MovieProviderUnavailableException { WasDispatched: false }
         || exception is MovieSoundProviderUnavailableException { WasDispatched: false }
+        || exception is VoiceProviderConfigurationException
         || exception is DocumentGenerationStageException { Stage: DocumentGenerationStages.Validation };
 
     private static async Task FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job, string code, string message, AiUsageMetadata? providerUsage, Guid concurrencyToken, CancellationToken cancellationToken, IGenerationBudgetService? budget = null, GenerationProviderAttempt? unresolvedAttempt = null, bool providerWasDispatched = true, VerifiedProviderSpendReceipt? verifiedReceipt = null)

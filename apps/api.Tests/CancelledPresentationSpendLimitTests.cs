@@ -135,7 +135,7 @@ public sealed class CancelledPresentationSpendLimitTests
         })
         {
             var budget = new GenerationBudgetService(db, Options.Create(options), NullLogger<GenerationBudgetService>.Instance);
-            var acceptedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending);
+            var acceptedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0m);
             acceptedCandidate.Status = GenerationJobStatus.Running;
             acceptedCandidate.StartedAt = DateTime.UtcNow;
             acceptedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
@@ -143,7 +143,7 @@ public sealed class CancelledPresentationSpendLimitTests
             var accepted = await budget.BeginAttemptAsync(acceptedCandidate, "synthetic", "model", estimate);
             Assert.Equal(GenerationProviderAttemptStatus.Started, accepted.Status);
 
-            var refusedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending);
+            var refusedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.01m);
             refusedCandidate.Status = GenerationJobStatus.Running;
             refusedCandidate.StartedAt = DateTime.UtcNow;
             refusedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
@@ -151,6 +151,41 @@ public sealed class CancelledPresentationSpendLimitTests
             var refused = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(refusedCandidate, "synthetic", "model", over));
             Assert.Equal(rejection, refused.Code);
         }
+    }
+
+    [Fact]
+    public async Task Provider_attempt_start_refuses_a_missing_or_undersized_durable_reservation()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var user = AddUser(db);
+        var workspace = AddWorkspace(db);
+        var now = DateTime.UtcNow;
+        var missing = AddJob(db, user, workspace, now, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending);
+        var undersized = AddJob(db, user, workspace, now, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.05m);
+        foreach (var job in new[] { missing, undersized })
+        {
+            job.Status = GenerationJobStatus.Running;
+            job.EstimatedProviderCostUsd = 0.10m;
+            job.EstimatedProviderCostKnown = true;
+        }
+        await db.SaveChangesAsync();
+
+        var budget = new GenerationBudgetService(
+            db,
+            Options.Create(new GenerationBudgetOptions { Enabled = true }),
+            NullLogger<GenerationBudgetService>.Instance);
+        var estimate = new GenerationCostEstimate(true, 0.10m, UsageCurrencies.Usd, "test", now, "synthetic", []);
+
+        foreach (var job in new[] { missing, undersized })
+        {
+            var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                budget.BeginAttemptAsync(job, "synthetic", "model", estimate));
+            Assert.Equal("GENERATION_RESERVATION_REQUIRED", rejected.Code);
+        }
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().ToListAsync());
     }
 
     [DisposablePostgresFact]
@@ -191,13 +226,15 @@ public sealed class CancelledPresentationSpendLimitTests
         return id;
     }
 
-    private static GenerationJob AddJob(TaslimDbContext db, Guid user, Guid workspace, DateTime at, string type, UsageTransactionStatus status, decimal ledgerCost = 0m)
+    private static GenerationJob AddJob(TaslimDbContext db, Guid user, Guid workspace, DateTime at, string type, UsageTransactionStatus status, decimal ledgerCost = 0m, decimal? reservedProviderCostUsd = null)
     {
         var id = Guid.NewGuid();
         var job = new GenerationJob
         {
             Id = id, WorkspaceId = workspace, CreatedByUserId = user, JobType = type, CreatedAt = at,
             ConcurrencyToken = Guid.NewGuid(),
+            EstimatedProviderCostUsd = status == UsageTransactionStatus.Pending ? reservedProviderCostUsd : null,
+            EstimatedProviderCostKnown = status == UsageTransactionStatus.Pending ? reservedProviderCostUsd.HasValue : null,
             Status = status == UsageTransactionStatus.Completed ? GenerationJobStatus.Succeeded
                 : status == UsageTransactionStatus.Pending ? GenerationJobStatus.Queued : GenerationJobStatus.Cancelled,
         };
@@ -212,7 +249,11 @@ public sealed class CancelledPresentationSpendLimitTests
                 _ => UsageFeature.Generation,
             },
             Provider = "synthetic", Model = "model",
-            Status = status, ProviderCostKnown = status == UsageTransactionStatus.Completed, ProviderCostUsd = ledgerCost,
+            Status = status,
+            EstimatedProviderCostUsd = status == UsageTransactionStatus.Pending ? reservedProviderCostUsd : null,
+            ReservedAt = status == UsageTransactionStatus.Pending ? at : null,
+            ProviderCostKnown = status == UsageTransactionStatus.Completed,
+            ProviderCostUsd = ledgerCost,
         });
         return job;
     }
