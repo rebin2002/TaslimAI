@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Taslim.Api.Voice;
@@ -26,8 +27,13 @@ public sealed class VoiceGenerationApiFactory : GenerationJobsApiFactory
     }
 }
 
-public sealed class VoiceBlockingApiFactory : GenerationJobsApiFactory
+internal sealed class VoiceBlockingApiFactory(bool pauseBeforeAttempt) : GenerationJobsApiFactory
 {
+    public BlockingVoiceProvider Provider { get; } = new();
+    public TaskCompletionSource BeforeAttemptEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ResumeBeforeAttempt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource AttemptScopeFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
@@ -35,8 +41,39 @@ public sealed class VoiceBlockingApiFactory : GenerationJobsApiFactory
         builder.UseSetting("VoiceGeneration:ProviderKey", "blocking");
         builder.UseSetting("VoiceGeneration:Model", "voice-test-model");
         builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "1000");
-        builder.ConfigureServices(services => services.AddSingleton<IVoiceGenerationProvider, BlockingVoiceProvider>());
+        builder.ConfigureServices(services =>
+        {
+            services.AddSingleton<IVoiceGenerationProvider>(Provider);
+            if (!pauseBeforeAttempt) return;
+            var handler = services.Single(service => service.ServiceType == typeof(IGenerationJobHandler)
+                && service.ImplementationType == typeof(VoiceGenerationJobHandler));
+            services.Remove(handler);
+            services.AddScoped<IGenerationJobHandler>(_ => new VoiceAttemptGate(this));
+        });
     }
+}
+
+internal sealed class VoiceAttemptGate(VoiceBlockingApiFactory factory) : IGenerationJobHandler, IDisposable
+{
+    private bool observedClaim;
+
+    public bool CanHandle(string jobType) => jobType == GenerationJobTypes.VoiceGenerate;
+
+    public string ProviderKeyForAttempt(GenerationJob job)
+    {
+        observedClaim = true;
+        factory.BeforeAttemptEntered.TrySetResult();
+        factory.ResumeBeforeAttempt.Task.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
+        return "blocking";
+    }
+
+    public void Dispose()
+    {
+        if (observedClaim) factory.AttemptScopeFinished.TrySetResult();
+    }
+
+    public Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken) =>
+        throw new InvalidOperationException("A job cancelled before the attempt must never execute.");
 }
 
 public sealed class VoiceNoPricingApiFactory : GenerationJobsApiFactory
@@ -218,20 +255,23 @@ public sealed class VoiceGenerationTests : IClassFixture<VoiceGenerationApiFacto
     }
 }
 
-public sealed class VoiceGenerationCancellationTests : IClassFixture<VoiceBlockingApiFactory>
+public sealed class VoiceGenerationCancellationTests
 {
-    private readonly VoiceBlockingApiFactory factory;
-
-    public VoiceGenerationCancellationTests(VoiceBlockingApiFactory factory)
-    {
-        this.factory = factory;
-        using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
-    }
+    [Fact]
+    public Task In_flight_voice_cancellation_holds_unverified_spend_and_publishes_no_asset() =>
+        VerifyCancellationAsync(beforeAttempt: false);
 
     [Fact]
-    public async Task Running_voice_job_can_be_cancelled_without_asset_and_with_cancelled_usage()
+    public Task Cancellation_after_claim_before_provider_attempt_releases_the_hold_and_publishes_no_asset() =>
+        VerifyCancellationAsync(beforeAttempt: true);
+
+    [Fact]
+    public Task A_replaced_claim_cannot_finalize_the_new_owners_cancellation() =>
+        VerifyCancellationAsync(beforeAttempt: true, replaceClaim: true);
+
+    private static async Task VerifyCancellationAsync(bool beforeAttempt, bool replaceClaim = false)
     {
+        using var factory = new VoiceBlockingApiFactory(beforeAttempt);
         using var client = factory.CreateClient();
         var auth = await Register(client);
         var response = await SendWithCsrf(client, HttpMethod.Post, "/api/voice-generation/jobs", new
@@ -243,27 +283,60 @@ public sealed class VoiceGenerationCancellationTests : IClassFixture<VoiceBlocki
             speakingStyle = "clear",
         });
         var created = (await response.Content.ReadFromJsonAsync<CreateVoiceGenerationResponse>())!;
-        GenerationJobDto? running = null;
-        for (var attempt = 0; attempt < 100; attempt++)
+        var replacementToken = Guid.NewGuid();
+        try
         {
-            running = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{created.Job.Id}");
-            if (running?.Status == "Running") break;
-            await Task.Delay(25);
+            var reached = beforeAttempt ? factory.BeforeAttemptEntered.Task : factory.Provider.Entered.Task;
+            await reached.WaitAsync(TimeSpan.FromSeconds(30));
+            var running = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{created.Job.Id}");
+            Assert.Equal("Running", running?.Status);
+            using var cancel = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{created.Job.Id}/cancel", null);
+            Assert.Equal(HttpStatusCode.Accepted, cancel.StatusCode);
+            if (replaceClaim)
+            {
+                using var takeover = factory.Services.CreateScope();
+                var takeoverDb = takeover.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                Assert.Equal(1, await takeoverDb.GenerationJobs
+                    .Where(item => item.Id == created.Job.Id && item.Status == GenerationJobStatus.Running && item.CancellationRequested)
+                    .ExecuteUpdateAsync(update => update.SetProperty(item => item.ConcurrencyToken, replacementToken)));
+            }
         }
-        Assert.Equal("Running", running?.Status);
-
-        var cancel = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{created.Job.Id}/cancel", null);
-        Assert.Equal(HttpStatusCode.Accepted, cancel.StatusCode);
-        var terminal = await WaitForTerminal(client, created.Job.Id);
-        Assert.Equal("Cancelled", terminal.Status);
-        Assert.Empty(terminal.Outputs);
-
+        finally
+        {
+            factory.ResumeBeforeAttempt.TrySetResult();
+        }
+        if (beforeAttempt) await factory.AttemptScopeFinished.Task.WaitAsync(TimeSpan.FromSeconds(30));
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        if (replaceClaim)
+        {
+            var ownedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == created.Job.Id);
+            Assert.Equal(replacementToken, ownedJob.ConcurrencyToken);
+            Assert.True(ownedJob.CancellationRequested);
+            Assert.Equal(GenerationJobStatus.Running, ownedJob.Status);
+            Assert.Null(ownedJob.CancelledAt);
+        }
+        else
+        {
+            var terminal = await WaitForTerminal(client, created.Job.Id);
+            Assert.Equal("Cancelled", terminal.Status);
+            Assert.Empty(terminal.Outputs);
+        }
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
         Assert.Equal(UsageFeature.Voice, usage.Feature);
-        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
-        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
+        if (beforeAttempt)
+        {
+            Assert.False(factory.Provider.Entered.Task.IsCompleted);
+            Assert.Equal(replaceClaim ? UsageTransactionStatus.Pending : UsageTransactionStatus.Cancelled, usage.Status);
+            Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(usage.IsBillable);
+            Assert.False(await db.GenerationProviderAttempts.AnyAsync(item => item.GenerationJobId == created.Job.Id));
+        }
+        else
+        {
+            ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+            await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
+        }
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
     }
 
@@ -410,10 +483,12 @@ internal sealed class DeterministicVoiceProvider : IVoiceGenerationProvider
 
 internal sealed class BlockingVoiceProvider : IVoiceGenerationProvider
 {
+    public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public string Key => "blocking";
 
     public async Task<VoiceProviderResult> GenerateAsync(VoiceGenerationInput request, CancellationToken cancellationToken = default)
     {
+        Entered.TrySetResult();
         await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         throw new InvalidOperationException("Cancellation should have ended voice generation.");
     }
