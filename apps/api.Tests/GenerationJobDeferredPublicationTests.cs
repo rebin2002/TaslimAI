@@ -181,6 +181,8 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var quote = SyntheticProviderBudgetQuotes.CreateMovieVideoQuote(8m);
+            await using var transaction = await db.Database.BeginTransactionAsync();
             var project = new MovieProject
             {
                 Id = projectId,
@@ -212,16 +214,23 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
                 WorkspaceId = workspaceId,
                 CreatedByUserId = userId,
                 JobType = GenerationJobTypes.MovieClipGenerate,
-                Status = GenerationJobStatus.Queued,
+                Status = GenerationJobStatus.Pending,
                 Title = "Unmarked legacy MovieClipGenerate",
                 InputJson = JsonSerializer.Serialize(input),
-                EstimatedProviderCostUsd = 0m,
+                EstimatedProviderCostUsd = quote.AmountUsd,
                 EstimatedProviderCostKnown = true,
+                CostEstimateJson = quote.ToJson(),
                 CreatedAt = now,
-                QueuedAt = now,
             };
             db.AddRange(project, scene, shot, clip, job);
             await db.SaveChangesAsync();
+            await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>()
+                .BeginAsync(job, quote.AmountUsd);
+            await transaction.CommitAsync();
+            await db.GenerationJobs.Where(item => item.Id == jobId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, GenerationJobStatus.Queued)
+                    .SetProperty(item => item.QueuedAt, now));
         }
 
         var probe = factory.Services.GetRequiredService<DeferredMovieDispatchProbe>();

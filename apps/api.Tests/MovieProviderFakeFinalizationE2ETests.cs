@@ -36,6 +36,12 @@ public sealed class MovieProviderFakeFinalizationApiFactory : MovieOperationalAp
         builder.UseSetting("MovieFinalAssembly:Enabled", "true");
         builder.UseSetting("MovieFinalAssembly:FfmpegPath", "unused-deterministic-executor");
         builder.UseSetting("GenerationJobs:PollIntervalMilliseconds", "250");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-provider-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-music:MusicUsdPerSecond", "0.001");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-voice:VoiceUsdPerCharacter", "0.0001");
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "100");
+        builder.UseSetting("VoiceGeneration:PricingVersion", "synthetic-fake-voice-v1");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();
@@ -64,7 +70,9 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
