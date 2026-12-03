@@ -18,6 +18,7 @@ export type CreditBalanceDisplay = {
   includedAllocation: number;
   purchasedRemaining: number;
   adjustmentBalance: number;
+  historicalAdjustment: number;
 };
 
 const whole = (value: number | undefined | null): number =>
@@ -32,6 +33,7 @@ export function describeCreditBalance(credits: BillingCredits | null | undefined
     includedAllocation: nonNegative(credits?.includedRemaining),
     purchasedRemaining: nonNegative(credits?.purchasedRemaining),
     adjustmentBalance: whole(credits?.adjustmentBalance),
+    historicalAdjustment: Math.min(0, whole(credits?.historicalAdjustment)),
   };
 }
 

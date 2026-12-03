@@ -150,13 +150,13 @@ function liveRegions(): TestNode[] {
 }
 
 /* ------------------------------------------------------------ harness ---- */
-const auth = vi.hoisted(() => ({ state: { user: null as unknown, loading: true } }));
+const auth = vi.hoisted(() => ({ state: { user: null, loading: true } as { user: unknown; loading: boolean; revalidatingSession?: boolean } }));
 const nav = vi.hoisted(() => ({
   replace: vi.fn(),
   pathname: "/create/research",
 }));
 vi.mock("@/components/AuthProvider", () => ({
-  useAuth: () => ({ user: auth.state.user, loading: auth.state.loading, signOut: vi.fn(), refresh: vi.fn() }),
+  useAuth: () => ({ ...auth.state, signOut: vi.fn(), refresh: vi.fn() }),
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: nav.replace, push: vi.fn(), prefetch: vi.fn() }),
@@ -275,6 +275,20 @@ describe("protected-page bootstrap boundary, announced to assistive tech", () =>
 });
 
 describe("protected-page recovery redirect keeps the deep link the user is on", () => {
+  it("keeps a revalidating account hidden beyond the bootstrap timeout and redirects on a settled denial", async () => {
+    auth.state = { user: null, loading: true, revalidatingSession: true };
+    await mount();
+    await advance(2 * PROTECTED_PAGE_AUTH_TIMEOUT_MS);
+    expect(loginRedirects()).toHaveLength(0);
+    expect(container.textContent).not.toContain("research brief");
+
+    auth.state = { user: null, loading: false, revalidatingSession: false };
+    await act(async () => {
+      root.render(<ProtectedPage><div>research brief</div></ProtectedPage>);
+    });
+    expect(loginRedirects()).toHaveLength(1);
+  });
+
   it("fires the watchdog at the end of the bootstrap window (control, no query change)", async () => {
     await mount();
     await advance(PROTECTED_PAGE_AUTH_TIMEOUT_MS - 1);

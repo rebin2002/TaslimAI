@@ -78,38 +78,13 @@ public sealed class BillingAccountService(TaslimDbContext db, IBillingProvisioni
         var includedRemaining = balanceByEntitlement.Where(item => item.EntitlementId.HasValue && includedIds.Contains(item.EntitlementId.Value)).Sum(item => item.Amount);
         var purchasedRemaining = balanceByEntitlement.Where(item => item.EntitlementId.HasValue && purchasedIds.Contains(item.EntitlementId.Value)).Sum(item => item.Amount);
         var adjustmentBalance = balanceByEntitlement.Where(item => item.EntitlementId.HasValue && adjustmentIds.Contains(item.EntitlementId.Value)).Sum(item => item.Amount);
-        // Legacy unallocated movements are not written back or attributed to a
-        // source grant. Keep the existing display-only reconciliation for a
-        // negative aggregate (expiry then identifier), but do not let positive
-        // unidentified history inflate the amount advertised as spendable.
-        // The DTO has no explicit unallocated/review bucket, so residual display
-        // interpretation remains a finance-review item; this is not historical
-        // attribution evidence.
-        var includedDisplay = includedRemaining;
-        var purchasedDisplay = purchasedRemaining;
-        var unallocatedDisplay = unallocatedMovements;
-        if (unallocatedMovements < 0)
-        {
-            var lotExpiry = entitlements.ToDictionary(item => item.Id, item => item.ExpiresAt);
-            var outstandingSpend = -unallocatedMovements;
-            foreach (var lot in balanceByEntitlement
-                .Where(item => item.EntitlementId.HasValue && item.Amount > 0 &&
-                    (includedIds.Contains(item.EntitlementId.Value) || purchasedIds.Contains(item.EntitlementId.Value)))
-                .Select(item => new { EntitlementId = item.EntitlementId!.Value, item.Amount })
-                .OrderBy(item => lotExpiry[item.EntitlementId] ?? DateTime.MaxValue)
-                .ThenBy(item => item.EntitlementId))
-            {
-                if (outstandingSpend == 0) break;
-                var consumed = Math.Min(lot.Amount, outstandingSpend);
-                if (includedIds.Contains(lot.EntitlementId)) includedDisplay -= consumed;
-                else purchasedDisplay -= consumed;
-                outstandingSpend -= consumed;
-            }
-            unallocatedDisplay = -outstandingSpend;
-        }
-        var identifiedDisplayTotal = checked(Math.Max(0, includedDisplay) + Math.Max(0, purchasedDisplay) + adjustmentBalance);
-        var signedDisplayTotal = checked(identifiedDisplayTotal + Math.Min(0, unallocatedDisplay));
-        var totalRemaining = Math.Max(0, Math.Min(identifiedDisplayTotal, signedDisplayTotal));
+        // Preserve each identifiable credit category. Only net historical debits
+        // reduce spendable credits while the underlying ledger entries await review.
+        var historicalAdjustment = Math.Min(0L, unallocatedMovements);
+        var includedDisplay = Math.Max(0L, includedRemaining);
+        var purchasedDisplay = Math.Max(0L, purchasedRemaining);
+        var attributedTotal = checked(includedDisplay + purchasedDisplay + adjustmentBalance);
+        var totalRemaining = Math.Max(0L, checked(attributedTotal + historicalAdjustment));
         var plans = await db.Plans.AsNoTracking()
             .Where(item => item.IsActive)
             .OrderBy(item => item.SortOrder)
@@ -130,7 +105,7 @@ public sealed class BillingAccountService(TaslimDbContext db, IBillingProvisioni
             new(subscription.Plan.Code, subscription.Plan.Name, subscription.Plan.MonthlyPriceUsd, subscription.Plan.MonthlyCreditAllowance, subscription.Plan.Currency),
             new(subscription.Status.ToString(), subscription.CurrentPeriodStart, subscription.CurrentPeriodEnd, subscription.NextRenewalAt, subscription.CancelAtPeriodEnd),
             new(period.Id, period.Status.ToString(), period.StartsAt, period.EndsAt, period.IncludedCredits),
-            new(period.IncludedCredits, Math.Max(0, includedDisplay), Math.Max(0, purchasedDisplay), adjustmentBalance, totalRemaining),
+            new(period.IncludedCredits, includedDisplay, purchasedDisplay, adjustmentBalance, totalRemaining, historicalAdjustment),
             entries.Select(item => new CreditLedgerEntryDto(item.Id, item.Type.ToString(), item.Amount, item.Reason, item.CreatedAt)).ToArray(),
             plans,
             paymentStatus,

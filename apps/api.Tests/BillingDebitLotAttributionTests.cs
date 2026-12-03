@@ -507,8 +507,26 @@ public sealed class BillingDebitLotAttributionTests
 
         var account = await scenario.GetAccountAsync();
         Assert.Equal(17L, account.Credits.TotalRemaining);
-        Assert.Equal(17L, account.Credits.IncludedRemaining);
+        Assert.Equal(30L, account.Credits.IncludedRemaining);
+        Assert.Equal(-13L, account.Credits.HistoricalAdjustment);
         Assert.Equal(0, await scenario.PaymentAttemptCountAsync());
+    }
+
+    [Fact]
+    public async Task Historical_debit_reduces_available_credits_without_reclassifying_purchased_credits()
+    {
+        await using var scenario = await BillingScenario.CreateAsync(lotCredits: 0);
+        await scenario.ChargingEnabled.GrantAsync(
+            scenario.WorkspaceId, CreditEntitlementType.Purchased, 100,
+            "historical-display:grant", "Purchased credits");
+        var debit = await scenario.AddLegacyUnallocatedDebitAsync("historical-display:usage", 10);
+
+        var account = await scenario.GetAccountAsync();
+
+        Assert.Equal(100L, account.Credits.PurchasedRemaining);
+        Assert.Equal(-10L, account.Credits.HistoricalAdjustment);
+        Assert.Equal(90L, account.Credits.TotalRemaining);
+        Assert.Empty(await scenario.AllocationsForEntryAsync(debit.Id));
     }
 
     [Fact]
