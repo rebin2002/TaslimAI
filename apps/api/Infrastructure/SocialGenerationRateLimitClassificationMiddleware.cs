@@ -77,6 +77,31 @@ public sealed class SocialGenerationRateLimitClassificationMiddleware(
                 }
             }
         }
+        else if (context.User.Identity?.IsAuthenticated == true
+            && HttpMethods.IsPost(context.Request.Method)
+            && endpoint?.Metadata.GetMetadata<ControllerActionDescriptor>() is
+                { ControllerName: "SocialGeneration", ActionName: "Retry" }
+            && Guid.TryParse(context.Request.RouteValues["jobId"]?.ToString(), out var dedicatedJobId)
+            && Guid.TryParse(context.User.FindFirstValue(ClaimTypes.NameIdentifier), out var dedicatedUserId))
+        {
+            var jobs = context.RequestServices.GetRequiredService<IGenerationJobService>();
+            var stableIdempotencyKey = $"{ResearchSocialRetryAdmissionService.DedicatedRetryIdempotencyKeyPrefix}{dedicatedJobId:N}";
+            try
+            {
+                // The confirmed route ignores the request key after validating its presence;
+                // its durable child uses this source-bound stable key. Replays return that
+                // child before evaluating cost or creating work, so they belong to the
+                // ordinary request bucket rather than spending another expensive-AI permit.
+                var replay = await jobs.FindExistingSocialRetryReplayAsync(
+                    dedicatedUserId, dedicatedJobId, stableIdempotencyKey, context.RequestAborted);
+                context.SetEndpoint(WithRateLimitPolicy(endpoint, replay is null ? RateLimiting.ExpensiveAi : RateLimiting.Generation));
+            }
+            catch (GenerationJobValidationException)
+            {
+                // Invalid or ineligible retries remain governed by the endpoint's
+                // original policy; the controller returns the canonical response.
+            }
+        }
 
         await next(context);
     }

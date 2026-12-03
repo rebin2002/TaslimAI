@@ -913,14 +913,20 @@ public sealed class GenerationJobFinalizationSourceContractTests
         Assert.Equal(5, CountOccurrences(recovery, "Status == GenerationJobStatus.Running"));
         Assert.Equal(4, CountOccurrences(recovery, RecoveryFence));
 
-        // Single-line Running guards that are not token-fenced must not finalize a
-        // job. On current main exactly two exist and both are reads: the user-facing
-        // cancellation request filter and the expired-claim discovery scan feeding the
-        // recovery loop above. A new unfenced finalization fails this assertion.
-        var unfencedLines = source.Split('\n')
-            .Select(line => line.Trim())
-            .Where(line => line.Contains("Status == GenerationJobStatus.Running", StringComparison.Ordinal)
-                && !line.Contains("ConcurrencyToken", StringComparison.Ordinal))
+        // Keep the raw-line inventory stable for the two read filters and the three
+        // wrapped recovery guards; the latter are pinned above by RecoveryFence counts.
+        // FailAsync's wrapped predicate is checked as FailureCancellationFence above,
+        // so omit only that physical line from this separate inventory.
+        const string wrappedFailureFenceStart = ".Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running";
+        var sourceLines = source.Split('\n').Select(line => line.Trim()).ToArray();
+        var unfencedLines = sourceLines
+            .Select((line, index) => (Line: line, Index: index))
+            .Where(entry => entry.Line.Contains("Status == GenerationJobStatus.Running", StringComparison.Ordinal)
+                && !entry.Line.Contains("ConcurrencyToken", StringComparison.Ordinal)
+                && !(entry.Line.StartsWith(wrappedFailureFenceStart, StringComparison.Ordinal)
+                    && entry.Index + 1 < sourceLines.Length
+                    && sourceLines[entry.Index + 1].Contains("item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested", StringComparison.Ordinal)))
+            .Select(entry => entry.Line)
             .ToArray();
         // Publication acknowledgement recovery also inspects an already loaded job and usage row.
         const string pendingPublication = "&& ((durableJob.Status == GenerationJobStatus.Running && durableUsage?.Status == UsageTransactionStatus.Pending)";
@@ -955,8 +961,12 @@ public sealed class GenerationJobFinalizationSourceContractTests
 
     private static int CountOccurrences(string haystack, string needle)
     {
+        // LINQ predicates may wrap across source lines; count the same concrete fence
+        // after collapsing whitespace rather than treating formatting as a missing guard.
+        var normalizedHaystack = string.Join(" ", haystack.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        var normalizedNeedle = string.Join(" ", needle.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         var count = 0;
-        for (var index = haystack.IndexOf(needle, StringComparison.Ordinal); index >= 0; index = haystack.IndexOf(needle, index + needle.Length, StringComparison.Ordinal))
+        for (var index = normalizedHaystack.IndexOf(normalizedNeedle, StringComparison.Ordinal); index >= 0; index = normalizedHaystack.IndexOf(normalizedNeedle, index + normalizedNeedle.Length, StringComparison.Ordinal))
             count++;
         return count;
     }
