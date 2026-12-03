@@ -108,14 +108,15 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
         Assert.Null(durable.ClaimExpiresAt);
         Assert.Equal(0, durable.RetryCount);
 
-        // No attempt/dispatch evidence exists, so recovery records a confirmed zero provider cost;
-        // customer charge and reversal remain zero as on every failure.
+        // No attempt/dispatch evidence exists, so recovery cannot claim a zero cost or release the
+        // known reservation. Retry is blocked and the customer charge/reversal remain zero.
         var usage = await finalDb.UsageTransactions.AsNoTracking()
             .SingleAsync(item => item.RequestId == $"generation:{job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ProviderCostUsd);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0.06m, usage.EstimatedProviderCostUsd);
+        Assert.Null(usage.CostBasis);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
 
@@ -134,7 +135,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
     }
 
     [Fact]
-    public async Task Successful_music_records_only_provider_confirmed_cost_and_keeps_customer_charge_zero()
+    public async Task Successful_music_without_authenticated_receipt_keeps_estimated_reservation_and_customer_charge_zero()
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, $"music-cost-success-{Guid.NewGuid():N}@example.com");
@@ -170,25 +171,24 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
         using var finalScope = factory.Services.CreateScope();
         var db = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(0.004m, usage.ProviderCostUsd);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.Null(usage.CostBasis);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
 
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-        Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
-        Assert.True(attempt.ActualProviderCostKnown);
-        Assert.Equal(0.004m, attempt.ActualProviderCostUsd);
-        using var metadata = JsonDocument.Parse(attempt.SafeMetadataJson!);
-        var settlement = metadata.RootElement.GetProperty("musicProviderCostSettlement");
-        Assert.Equal("settled", settlement.GetProperty("status").GetString());
-        Assert.Equal("provider_response", settlement.GetProperty("source").GetString());
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.True(attempt.EstimatedProviderCostKnown);
+        Assert.Equal(0.06m, attempt.EstimatedProviderCostUsd);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
     }
 
     [Fact]
-    public async Task Successful_music_with_estimate_but_no_provider_actual_remains_unknown_and_manual_required()
+    public async Task Successful_music_with_provider_estimate_but_no_receipt_keeps_only_the_configured_quote()
     {
         var provider = Provider();
         provider.SetCosts(estimatedCostUsd: 0.125m, actualCostUsd: null);
@@ -228,18 +228,20 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
             using var finalScope = factory.Services.CreateScope();
             var db = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-            Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.False(usage.ProviderCostKnown);
             Assert.Equal(0m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+            Assert.Null(usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
 
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
             Assert.False(attempt.ActualProviderCostKnown);
             Assert.Null(attempt.ActualProviderCostUsd);
-            using var metadata = JsonDocument.Parse(attempt.SafeMetadataJson!);
-            Assert.Equal("manual_required", metadata.RootElement.GetProperty("musicProviderCostSettlement").GetProperty("status").GetString());
+            Assert.True(attempt.EstimatedProviderCostKnown);
+            Assert.Equal(0.06m, attempt.EstimatedProviderCostUsd);
+            Assert.False(attempt.ProviderSpendReceiptVerified);
         }
         finally
         {
@@ -252,7 +254,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
     [InlineData("EUR", "USD")]
     [InlineData("USD", "EUR")]
     [InlineData("EUR", "EUR")]
-    public async Task Manual_settlement_is_admin_policy_guarded_audited_one_time_and_never_changes_customer_money(string attemptCurrency, string ledgerCurrency)
+    public async Task Manual_cost_input_cannot_settle_music_spend_or_unlock_a_retry(string attemptCurrency, string ledgerCurrency)
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, $"music-cost-manual-{Guid.NewGuid():N}@example.com");
@@ -272,6 +274,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
         var job = (await created.Content.ReadFromJsonAsync<CreateMusicGenerationResponse>(JsonOptions))!.Job;
         var actorId = Guid.NewGuid();
         var attemptId = Guid.NewGuid();
+        const string originalAttemptMetadata = "{\"musicProviderCostSettlement\":{\"status\":\"manual_required\"}}";
 
         using (var seedScope = factory.Services.CreateScope())
         {
@@ -307,7 +310,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
                 Status = GenerationProviderAttemptStatus.Failed,
                 ResultClassification = "Failed",
                 FailureCode = GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed,
-                SafeMetadataJson = "{\"musicProviderCostSettlement\":{\"status\":\"manual_required\"}}",
+                SafeMetadataJson = originalAttemptMetadata,
                 FinalizationKey = $"music-cost-manual-final:{job.Id:N}",
                 StartedAt = DateTime.UtcNow.AddMinutes(-1),
                 CompletedAt = DateTime.UtcNow,
@@ -337,37 +340,15 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
             var pending = Assert.IsAssignableFrom<IReadOnlyList<MusicProviderCostSettlementCandidateDto>>(pendingResult.Value);
             Assert.Contains(pending, item => item.AttemptId == attemptId && !item.LedgerProviderCostKnown);
 
-            var settleAction = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.037m, "synthetic-test-receipt:manual-settlement-fixture-001"), CancellationToken.None);
-            if (attemptCurrency != UsageCurrencies.Usd || ledgerCurrency != UsageCurrencies.Usd)
-            {
-                var conflict = Assert.IsType<ConflictObjectResult>(settleAction.Result);
-                using var error = JsonDocument.Parse(JsonSerializer.Serialize(conflict.Value));
-                Assert.Equal("MUSIC_PROVIDER_COST_SETTLEMENT_CURRENCY_MISMATCH", error.RootElement.GetProperty("error").GetProperty("code").GetString());
-                using var mismatchScope = factory.Services.CreateScope();
-                var mismatchDb = mismatchScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-                var unchangedAttempt = await mismatchDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == attemptId);
-                var unchangedUsage = await mismatchDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-                Assert.Equal(attemptCurrency, unchangedAttempt.Currency);
-                Assert.Equal(ledgerCurrency, unchangedUsage.Currency);
-                Assert.False(unchangedAttempt.ActualProviderCostKnown);
-                Assert.Null(unchangedAttempt.ActualProviderCostUsd);
-                Assert.False(unchangedUsage.ProviderCostKnown);
-                Assert.Equal(0m, unchangedUsage.ProviderCostUsd);
-                Assert.Equal(0m, unchangedUsage.ChargedAmount);
-                Assert.Equal(0m, unchangedUsage.ReversedAmount);
-                Assert.DoesNotContain("manualProviderCostSettlements", unchangedAttempt.SafeMetadataJson ?? "");
-                Assert.DoesNotContain("manualProviderCostSettlements", unchangedUsage.SafeMetadataJson ?? "");
-                return;
-            }
-            var settledResult = Assert.IsType<OkObjectResult>(settleAction.Result);
-            var response = Assert.IsType<SettleMusicProviderCostResponse>(settledResult.Value);
-            Assert.Equal(0.037m, response.AttemptActualProviderCostUsd);
-            Assert.True(response.LedgerProviderCostKnown);
-            Assert.Equal(UsageCostBasis.Manual, response.CostBasis);
-            Assert.Equal(0m, response.CustomerChargedAmount);
-            Assert.Equal(0m, response.CustomerReversedAmount);
-            Assert.Equal(actorId, response.SettledByUserId);
-            Assert.Equal("synthetic-test-receipt:manual-settlement-fixture-001", response.EvidenceReference);
+            var first = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.037m, "synthetic-test-receipt:manual-settlement-fixture-001"), CancellationToken.None);
+            var firstConflict = Assert.IsType<ConflictObjectResult>(first.Result);
+            using var firstError = JsonDocument.Parse(JsonSerializer.Serialize(firstConflict.Value));
+            Assert.Equal("MUSIC_PROVIDER_COST_RECEIPT_REQUIRED", firstError.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+            var second = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.999m, "synthetic-test-receipt:overwrite-attempt"), CancellationToken.None);
+            var secondConflict = Assert.IsType<ConflictObjectResult>(second.Result);
+            using var secondError = JsonDocument.Parse(JsonSerializer.Serialize(secondConflict.Value));
+            Assert.Equal("MUSIC_PROVIDER_COST_RECEIPT_REQUIRED", secondError.RootElement.GetProperty("error").GetProperty("code").GetString());
         }
 
         using (var verifyScope = factory.Services.CreateScope())
@@ -375,40 +356,26 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
             var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == attemptId);
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-            Assert.True(attempt.ActualProviderCostKnown);
-            Assert.Equal(0.037m, attempt.ActualProviderCostUsd);
-            Assert.True(usage.ProviderCostKnown);
-            Assert.Equal(0.037m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Manual, usage.CostBasis);
+            Assert.Equal(attemptCurrency, attempt.Currency);
+            Assert.Equal(GenerationProviderAttemptStatus.Failed, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.Equal(originalAttemptMetadata, attempt.SafeMetadataJson);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
             Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+            Assert.Equal(ledgerCurrency, usage.Currency);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
             Assert.False(usage.IsBillable);
-            foreach (var json in new[] { attempt.SafeMetadataJson!, usage.SafeMetadataJson! })
-            {
-                using var metadata = JsonDocument.Parse(json);
-                var audit = metadata.RootElement.GetProperty("manualProviderCostSettlements").GetProperty(attemptId.ToString("D"));
-                Assert.Equal(0.037m, audit.GetProperty("amountUsd").GetDecimal());
-                Assert.Equal("synthetic-test-receipt:manual-settlement-fixture-001", audit.GetProperty("evidenceReference").GetString());
-                Assert.Equal(actorId.ToString("D"), audit.GetProperty("settledByUserId").GetString());
-                Assert.False(string.IsNullOrWhiteSpace(audit.GetProperty("settledAtUtc").GetString()));
-            }
-        }
+            Assert.DoesNotContain("manualProviderCostSettlements", usage.SafeMetadataJson ?? "");
 
-        using (var retryScope = factory.Services.CreateScope())
-        {
-            var controller = new MusicProviderCostSettlementController(retryScope.ServiceProvider.GetRequiredService<TaslimDbContext>())
-            {
-                ControllerContext = new ControllerContext
-                {
-                    HttpContext = new DefaultHttpContext
-                    {
-                        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, actorId.ToString("D"))], "test")),
-                    },
-                },
-            };
-            var second = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.999m, "synthetic-test-receipt:overwrite-attempt"), CancellationToken.None);
-            Assert.IsType<ConflictObjectResult>(second.Result);
+            var service = verifyScope.ServiceProvider.GetRequiredService<IGenerationJobService>();
+            var retryError = await Assert.ThrowsAsync<GenerationJobValidationException>(() =>
+                service.RetryAsync(auth.User.Id, job.Id, CancellationToken.None, $"manual-cost-retry-{Guid.NewGuid():N}"));
+            Assert.Equal(GenerationJobErrorCodes.MusicSubmissionRetryBlocked, retryError.Code);
+            Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(item => item.RetryOfJobId == job.Id));
         }
     }
 
@@ -544,6 +511,9 @@ public sealed class MusicLeaseRecoveryApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-music-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:test:MusicUsdPerSecond", "0.001");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();
@@ -721,7 +691,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             .SingleAsync(item => item.RequestId == $"generation:{job.Id:N}");
         // One reservation, cancelled: never charged a second time, and no refund is invented for a
         // generation whose provider outcome is still unknown.
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ProviderCostUsd);
         Assert.False(usage.ProviderCostKnown);
         Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
@@ -757,11 +727,10 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
     }
 
     [Fact]
-    public async Task Recovery_without_durable_acceptance_keeps_the_plain_cancellation_and_its_retry()
+    public async Task Recovery_without_durable_acceptance_keeps_possible_dispatch_held_and_not_retryable()
     {
-        // The carve-out, and the compatibility claim for every provider double that predates the sink: a
-        // cancellation with no accepted submission behind it is still evidence that nothing billable is in
-        // flight, so it keeps MUSIC_CANCELLED, the ordinary copy, and a retry that actually re-submits.
+        // No durable accepted-operation ID is not proof that no call reached the provider. This fake increments
+        // its submission counter before losing the reply, so recovery must retain the reservation and block retry.
         var provider = Provider();
         var submissionsBefore = provider.SubmittedGenerations;
         provider.Reset(AcceptedCancellationMode.HangWithoutReporting);
@@ -795,23 +764,17 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         await ((IHostedService)recoveryWorker).StartAsync(recoveryProcess.Token);
 
         var cancelled = await WaitForStatusAsync(client, job.Id, "Cancelled");
-        Assert.Equal(GenerationJobErrorCodes.MusicCancelled, cancelled.ErrorCode);
-        // The served copy is derived from the code (GenerationContracts maps ErrorCode through the
-        // message catalog), so the invariant is that this stays the ordinary cancellation copy: no
-        // mention of an accepted provider submission, and not the unconfirmed twin's copy.
-        Assert.Equal(GenerationJobErrorMessages.For(GenerationJobErrorCodes.MusicCancelled), cancelled.ErrorMessage);
-        Assert.DoesNotContain("accepted", cancelled.ErrorMessage, StringComparison.OrdinalIgnoreCase);
-        Assert.NotEqual(GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission, cancelled.ErrorCode);
-
-        var retry = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{job.Id}/retry", null, $"f361-plain-retry-{Guid.NewGuid():N}");
-        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
-        var child = (await retry.Content.ReadFromJsonAsync<GenerationJobDto>(Json))!;
-        Assert.Equal(job.Id, child.RetryOfJobId);
-        // Here a second paid submission is the correct outcome - nothing was ever accepted - so the retry
-        // really does reach the provider. The counter moving is the assertion, not a failure.
-        for (var attempt = 0; attempt < 400 && provider.SubmittedGenerations < submissionsBefore + 2; attempt++) await Task.Delay(25);
-        Assert.Equal(submissionsBefore + 2, provider.SubmittedGenerations);
-        Assert.Equal(1, await CountChildrenAsync(job.Id));
+        Assert.Equal(GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission, cancelled.ErrorCode);
+        Assert.Equal(GenerationJobErrorMessages.For(GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission), cancelled.ErrorMessage);
+        Assert.Contains("may still finish", cancelled.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        var (markers, marker, _) = await AttemptEvidenceAsync(job.Id);
+        Assert.Equal(1, markers);
+        Assert.Equal("taslim:dispatch-pending", marker);
+        await AssertRetryRefusedAsync(client, job.Id, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
+        await AssertReservationHeldAsync(job.Id);
+        await AssertUnknownProviderCostAsync(job.Id);
+        Assert.Equal(0, await CountChildrenAsync(job.Id));
+        Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
 
         lostProcess.Cancel();
         await ((IHostedService)deadWorker).StopAsync(CancellationToken.None);
@@ -869,11 +832,8 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(submissionsBefore, provider.SubmittedGenerations);
         await AssertRetryRefusedAsync(client, job.Id, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
         Assert.Equal(0, await CountChildrenAsync(job.Id));
-        using var finalScope = factory.Services.CreateScope();
-        var usage = await finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>().UsageTransactions
-            .AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        await AssertReservationHeldAsync(job.Id);
+        await AssertUnknownProviderCostAsync(job.Id);
     }
 
     [Fact]
@@ -1003,15 +963,16 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             var db = verify.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var usage = await db.UsageTransactions.AsNoTracking()
                 .SingleAsync(item => item.RequestId == $"generation:{job.Id:N}");
-            Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
-            Assert.True(usage.ProviderCostKnown);
-            Assert.Equal(0.004m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
-            Assert.True(attempt.ActualProviderCostKnown);
-            Assert.Equal(0.004m, attempt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
             Assert.Equal(0, await db.GenerationJobOutputs.AsNoTracking().CountAsync(item => item.GenerationJobId == job.Id));
         }
 
@@ -1131,6 +1092,18 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(0, markers);
         Assert.Null(marker);
 
+        using (var attemptScope = factory.Services.CreateScope())
+        {
+            var attempt = await attemptScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+                .GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempt.Status);
+            Assert.False(attempt.EstimatedProviderCostKnown);
+            Assert.Null(attempt.EstimatedProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ProviderSpendReceiptVerified);
+        }
+
         // The reservation keeps the pre-dispatch posture: released, with zero customer charge.
         using (var scope = factory.Services.CreateScope())
         {
@@ -1188,7 +1161,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(0, provider.ReconciliationCalls);
 
         await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
-        await AssertReservationCancelledAsync(lost.JobId);
+        await AssertReservationHeldAsync(lost.JobId);
         await AssertUnknownProviderCostAsync(lost.JobId);
         Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
         await lost.StopAsync();
@@ -1252,6 +1225,17 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
                 recoveryProcess.Cancel();
                 await ((IHostedService)recoveryWorker).StopAsync(CancellationToken.None);
             }
+        }
+
+        using (var recoveryEvidenceScope = factory.Services.CreateScope())
+        {
+            var recoveredAttempt = await recoveryEvidenceScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+                .GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, recoveredAttempt.Status);
+            Assert.False(recoveredAttempt.EstimatedProviderCostKnown);
+            Assert.Null(recoveredAttempt.EstimatedProviderCostUsd);
+            Assert.False(recoveredAttempt.ActualProviderCostKnown);
+            Assert.Null(recoveredAttempt.ActualProviderCostUsd);
         }
 
         // Let the abandoned process continue: its now-stale claim must reject the dispatch stamp before the
@@ -1363,21 +1347,23 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Contains("Completed", metadata!, StringComparison.Ordinal);
 
         await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicRetrievalRetryBlocked);
-        await AssertReservationCancelledAsync(lost.JobId);
+        await AssertReservationHeldAsync(lost.JobId);
         using (var costScope = factory.Services.CreateScope())
         {
             var db = costScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
-            Assert.True(usage.ProviderCostKnown);
-            Assert.Equal(0.009m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
-            Assert.True(attempt.ActualProviderCostKnown);
-            Assert.Equal(0.009m, attempt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
             using var attemptMetadata = JsonDocument.Parse(attempt.SafeMetadataJson!);
-            Assert.Equal("settled", attemptMetadata.RootElement.GetProperty("musicProviderCostSettlement").GetProperty("status").GetString());
+            Assert.Equal("manual_required", attemptMetadata.RootElement.GetProperty("musicProviderCostSettlement").GetProperty("status").GetString());
         }
         Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
         await lost.StopAsync();
@@ -1385,12 +1371,11 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
     }
 
     [Fact]
-    public async Task Reconciled_failure_with_the_vendors_no_charge_promise_releases_the_ordinary_cancellation()
+    public async Task Reconciled_failure_with_provider_no_charge_claim_stays_held_without_authenticated_receipt()
     {
-        // The only supported release path, and it is contract-driven: Stability documents "you will not be
-        // charged for failed generations", so a terminal declared failure from that vendor leaves nothing
-        // behind to double-charge and the cancellation keeps the ordinary code and its retry. The no-charge
-        // bit travels with the outcome; recovery never infers a refund from a failure alone.
+        // A provider status string or documented no-charge claim is not an authenticated spend receipt.
+        // Preserve the reservation and block another paid attempt until an exact explicit-no-spend receipt
+        // is verified; only proven NotDispatched can release without a provider receipt.
         var provider = Provider();
         var submissionsBefore = provider.SubmittedGenerations;
         provider.Reset(AcceptedCancellationMode.ReportThenHang);
@@ -1398,9 +1383,9 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         using var lost = await StartClaimThatWillBeLostAsync(provider, "f361b-nocharge");
 
         var cancelled = await TerminaliseThroughRecoveryAsync(lost.Client, lost.JobId);
-        Assert.Equal(GenerationJobErrorCodes.MusicCancelled, cancelled.ErrorCode);
-        Assert.Equal(GenerationJobErrorMessages.For(GenerationJobErrorCodes.MusicCancelled), cancelled.ErrorMessage);
-        Assert.DoesNotContain("accepted", cancelled.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission, cancelled.ErrorCode);
+        Assert.Equal(GenerationJobErrorMessages.For(GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission), cancelled.ErrorMessage);
+        Assert.Contains("may still finish", cancelled.ErrorMessage, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1, provider.ReconciliationCalls);
         var (_, _, metadata) = await AttemptEvidenceAsync(lost.JobId);
         Assert.NotNull(metadata);
@@ -1409,28 +1394,21 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         {
             var db = noChargeScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
-            Assert.True(usage.ProviderCostKnown);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            Assert.False(usage.ProviderCostKnown);
             Assert.Equal(0m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Contains("provider_declared_no_charge", attempt.SafeMetadataJson ?? string.Empty, StringComparison.Ordinal);
         }
         Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
-
-        // Recovery did not re-dispatch anything itself; the release is the customer's decision, taken with
-        // the vendor's no-charge answer in hand.
         await lost.StopAsync();
-        var retry = await SendWithCsrf(lost.Client, HttpMethod.Post, $"/api/generation/jobs/{lost.JobId}/retry", null, $"f361b-nocharge-retry-{Guid.NewGuid():N}");
-        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
-        var child = (await retry.Content.ReadFromJsonAsync<GenerationJobDto>(Json))!;
-        Assert.Equal(lost.JobId, child.RetryOfJobId);
-        var childProcess = new CancellationTokenSource();
-        var childWorker = CreateWorker(cancellationPollMilliseconds: 60_000);
-        await ((IHostedService)childWorker).StartAsync(childProcess.Token);
-        for (var attempt = 0; attempt < 400 && provider.SubmittedGenerations < submissionsBefore + 2; attempt++) await Task.Delay(25);
-        Assert.Equal(submissionsBefore + 2, provider.SubmittedGenerations);
-        childProcess.Cancel();
-        await ((IHostedService)childWorker).StopAsync(CancellationToken.None);
+        await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
+        Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
     }
 
     [Fact]
@@ -1451,7 +1429,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.NotEqual(GenerationJobErrorCodes.MusicCancelled, cancelled.ErrorCode);
         Assert.Equal(1, provider.ReconciliationCalls);
         await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
-        await AssertReservationCancelledAsync(lost.JobId);
+        await AssertReservationHeldAsync(lost.JobId);
         await AssertUnknownProviderCostAsync(lost.JobId);
         Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
         await lost.StopAsync();
@@ -1499,7 +1477,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(1, provider.ReconciliationCalls);
         Assert.Equal(AcceptedCancellationMusicProvider.AcceptedOperationId, provider.ReconciledOperationId);
         await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
-        await AssertReservationCancelledAsync(lost.JobId);
+        await AssertReservationHeldAsync(lost.JobId);
         await AssertUnknownProviderCostAsync(lost.JobId);
         var (_, marker, _) = await AttemptEvidenceAsync(lost.JobId);
         Assert.Equal(AcceptedCancellationMusicProvider.AcceptedOperationId, marker);
@@ -1525,7 +1503,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(GenerationJobErrorCodes.MusicCancelledUnconfirmedSubmission, cancelled.ErrorCode);
         Assert.Equal(1, provider.ReconciliationCalls);
         await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
-        await AssertReservationCancelledAsync(lost.JobId);
+        await AssertReservationHeldAsync(lost.JobId);
         await AssertUnknownProviderCostAsync(lost.JobId);
         Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
         await lost.StopAsync();
@@ -1677,14 +1655,14 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(HttpStatusCode.BadRequest, second.StatusCode);
     }
 
-    private async Task AssertReservationCancelledAsync(Guid jobId)
+    private async Task AssertReservationHeldAsync(Guid jobId)
     {
         using var scope = factory.Services.CreateScope();
         var usage = await scope.ServiceProvider.GetRequiredService<TaslimDbContext>().UsageTransactions
             .AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{jobId:N}");
-        // Never charged for the closed submission, and no refund invented for a generation whose provider
-        // outcome is still unknown - the reservation is cancelled, not reversed.
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        // A possibly dispatched attempt remains reserved without an authenticated receipt; no customer
+        // charge or refund is invented while the provider outcome is unresolved.
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
     }
@@ -1694,7 +1672,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ProviderCostUsd);
         Assert.False(usage.ProviderCostKnown);
         Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
@@ -1702,6 +1680,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(0m, usage.ReversedAmount);
 
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         Assert.False(attempt.ActualProviderCostKnown);
         Assert.Null(attempt.ActualProviderCostUsd);
         using var metadata = JsonDocument.Parse(attempt.SafeMetadataJson!);

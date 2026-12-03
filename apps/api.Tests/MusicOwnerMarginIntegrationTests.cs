@@ -334,7 +334,20 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
                 worker.StampAcceptedSubmissionAsync(db, boundAttempt.Id, job.ConcurrencyToken, new string('x', 241), CancellationToken.None));
             await db.Entry(boundAttempt).ReloadAsync();
             Assert.Equal("taslim:dispatch-pending", boundAttempt.ProviderExecutionId);
-            Assert.False(GenerationJobWorker.IsSafeMusicRetryEvidence(boundAttempt.ProviderExecutionId, boundAttempt.SafeMetadataJson));
+            Assert.False(GenerationJobWorker.IsSafeMusicRetryEvidence(boundAttempt));
+            var metadataOnlyNoChargeClaim = new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = job.Id,
+                JobConcurrencyToken = job.ConcurrencyToken,
+                Capability = GenerationJobTypes.MusicGenerate,
+                AttemptNumber = 2,
+                Provider = "test",
+                Status = GenerationProviderAttemptStatus.Failed,
+                ProviderExecutionId = "synthetic-operation-id",
+                SafeMetadataJson = "{\"musicDispatchProtocol\":\"durable_marker_v1\",\"musicSubmissionSafety\":{\"state\":\"provider_declared_no_charge\"}}",
+            };
+            Assert.False(GenerationJobWorker.IsSafeMusicRetryEvidence(metadataOnlyNoChargeClaim));
             var tooLong = await GenerationJobWorker.ReadMusicSubmissionEvidenceAsync(db, job, job.ConcurrencyToken, CancellationToken.None);
             Assert.True(tooLong.DispatchMarkerOnly);
             Assert.Null(tooLong.OperationId);

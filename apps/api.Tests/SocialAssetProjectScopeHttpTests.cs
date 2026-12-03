@@ -68,7 +68,7 @@ public sealed class SocialAssetProjectScopeHttpTests : IClassFixture<SocialGener
         Assert.False(string.IsNullOrWhiteSpace(terminal.ResultJson));
         Assert.DoesNotContain(extractedText, rawTerminal, StringComparison.Ordinal);
         await AssertAdmittedJobSideEffectsAsync(world.WorkspaceId, created.Job.Id,
-            GenerationJobStatus.Succeeded, UsageTransactionStatus.Completed, outputCount: 1, publishedAssetCount: 1);
+            GenerationJobStatus.Succeeded, UsageTransactionStatus.Pending, outputCount: 1, publishedAssetCount: 1);
     }
 
     [Fact]
@@ -91,7 +91,7 @@ public sealed class SocialAssetProjectScopeHttpTests : IClassFixture<SocialGener
         Assert.Null(terminal.ErrorCode);
         Assert.Single(terminal.Outputs);
         await AssertAdmittedJobSideEffectsAsync(world.WorkspaceId, created.Job.Id,
-            GenerationJobStatus.Succeeded, UsageTransactionStatus.Completed, outputCount: 1, publishedAssetCount: 1);
+            GenerationJobStatus.Succeeded, UsageTransactionStatus.Pending, outputCount: 1, publishedAssetCount: 1);
     }
 
     [Fact]
@@ -122,7 +122,7 @@ public sealed class SocialAssetProjectScopeHttpTests : IClassFixture<SocialGener
         Assert.Null(terminal.ErrorCode);
         Assert.Single(terminal.Outputs);
         await AssertAdmittedJobSideEffectsAsync(creatorAuth.PersonalWorkspace.Id, created.Job.Id,
-            GenerationJobStatus.Succeeded, UsageTransactionStatus.Completed, outputCount: 1, publishedAssetCount: 1);
+            GenerationJobStatus.Succeeded, UsageTransactionStatus.Pending, outputCount: 1, publishedAssetCount: 1);
     }
 
     [Fact]
@@ -357,9 +357,27 @@ public sealed class SocialAssetProjectScopeHttpTests : IClassFixture<SocialGener
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         Assert.Equal(UsageFeature.Social, usage.Feature);
-        Assert.Equal(expectedUsageStatus, usage.Status);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.GenerationJobId == jobId);
+        if (attempt is null)
+        {
+            Assert.Equal(expectedUsageStatus, usage.Status);
+            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+        }
+        else
+        {
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(usage.CostBasis);
+        }
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
+        Assert.False(usage.IsBillable);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Null(usage.ActualRecordedAt);
     }
 
     private static void AssertNoPrivateContent(string rawCreate, string rawTerminal, params string[] secrets)

@@ -21,9 +21,10 @@ namespace Taslim.Api.Tests;
 /// provider outage. It must not read as "please try again", because RetryAsync replays the original
 /// input as a fresh billable submission and would orphan the track that already exists. These tests
 /// pin the whole chain - distinct exception type, own public error code, copy that does not invite a
-/// retry, and a mechanical refusal at the retry endpoint - while proving that only persisted
-/// pre-dispatch or explicit provider no-charge evidence keeps a retry available.
+/// retry, and a mechanical refusal at the retry endpoint - while proving that only proven
+/// NotDispatched or authenticated explicit-no-spend evidence keeps a retry available.
 /// </summary>
+
 public sealed class MusicPostBillingRetrievalIsolationTests : IClassFixture<MusicRetrievalFailureApiFactory>
 {
     private readonly MusicRetrievalFailureApiFactory factory;
@@ -750,8 +751,9 @@ public sealed class MusicPostureApiFactory : GenerationJobsApiFactory
 /// Pins the SCOPE of the fail-closed music retry refusal. The billing-fairness policy blocks a second
 /// paid submission only while an earlier submission's outcome is unknown; it must not strand the
 /// states that prove nothing is in flight. A provider-declared no-charge prompt rejection and a
-/// cancellation before dispatch remain retryable, while an ambiguous dispatch is blocked even with a
-/// transient error code.
+/// cancellation before dispatch remain retryable only with authenticated explicit-no-spend or proven
+/// NotDispatched evidence; a metadata-only no-charge claim after dispatch stays blocked.
+/// A transient error code cannot override ambiguous dispatch evidence.
 /// </summary>
 public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPostureApiFactory>
 {
@@ -863,10 +865,11 @@ public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPosture
     }
 
     [Fact]
-    public async Task Provider_declared_rejection_is_still_retryable_after_the_unconfirmed_refusal_landed()
+    public async Task Provider_declared_rejection_without_authenticated_receipt_stays_held_and_retry_blocked()
     {
         var provider = Provider();
         provider.DeclareRejected = true;
+        var submissionsBefore = provider.Submissions;
         try
         {
             using var client = factory.CreateClient();
@@ -876,17 +879,35 @@ public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPosture
             var submitted = (await created.Content.ReadFromJsonAsync<CreateMusicGenerationResponse>(PostureJson))!.Job;
             var failed = await WaitForTerminal(client, submitted.Id);
             Assert.Equal(GenerationJobErrorCodes.MusicPromptRejected, failed.ErrorCode);
-            var before = provider.Submissions;
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == submitted.Id);
+                Assert.Equal("taslim:dispatch-pending", attempt.ProviderExecutionId);
+                Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+                Assert.True(attempt.EstimatedProviderCostKnown);
+                Assert.False(attempt.ActualProviderCostKnown);
+                Assert.Null(attempt.ActualProviderCostUsd);
+                Assert.False(attempt.ProviderSpendReceiptVerified);
+                using var metadata = JsonDocument.Parse(attempt.SafeMetadataJson!);
+                Assert.Equal("manual_required", metadata.RootElement.GetProperty("musicProviderCostSettlement").GetProperty("status").GetString());
+
+                var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{submitted.Id:N}");
+                Assert.False(usage.ProviderCostKnown);
+                Assert.Equal(0m, usage.ProviderCostUsd);
+                Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+                Assert.Equal(0m, usage.ChargedAmount);
+            }
+
             var retry = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{submitted.Id}/retry", null, $"music-rejected-retry-{Guid.NewGuid():N}");
-            Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
-            var child = (await retry.Content.ReadFromJsonAsync<GenerationJobDto>(PostureJson))!;
-            Assert.Equal(submitted.Id, child.RetryOfJobId);
-            // The retried job runs asynchronously; wait for it, then prove the provider was
-            // re-approached - which is correct here because the provider's explicit no-charge outcome
-            // proves that no paid generation is in flight.
-            var retried = await WaitForTerminal(client, child.Id);
-            Assert.Equal(GenerationJobErrorCodes.MusicPromptRejected, retried.ErrorCode);
-            Assert.Equal(before + 1, provider.Submissions);
+            Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+            using (var refusal = JsonDocument.Parse(await retry.Content.ReadAsStringAsync()))
+                Assert.Equal(GenerationJobErrorCodes.MusicSubmissionRetryBlocked, refusal.RootElement.GetProperty("error").GetProperty("code").GetString());
+            Assert.Equal(submissionsBefore + 1, provider.Submissions);
+            using var finalScope = factory.Services.CreateScope();
+            Assert.Equal(0, await finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+                .GenerationJobs.AsNoTracking().CountAsync(item => item.RetryOfJobId == submitted.Id));
         }
         finally
         {

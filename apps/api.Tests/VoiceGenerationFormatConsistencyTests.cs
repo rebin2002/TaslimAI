@@ -16,16 +16,26 @@ public sealed class VoiceGenerationFormatConsistencyTests
     public async Task Null_or_blank_provider_format_is_rejected_with_the_typed_exception(string? format)
     {
         var provider = new InvalidVoiceFormatProvider(format);
+        var settings = new VoiceGenerationOptions
+        {
+            Enabled = true,
+            ProviderKey = "invalid-format",
+            PricingUsdPerMillionCharacters = 1000m,
+        };
+        var request = new VoiceGenerationInput(
+            Guid.NewGuid(), null, "A short test narration", "en", "neutral", "clear", null, null);
+        var quote = VoiceGenerationCostEstimator.Estimate(request, settings);
         var handler = new VoiceGenerationJobHandler(
             [provider],
-            Options.Create(new VoiceGenerationOptions { Enabled = true, ProviderKey = "invalid-format" }),
+            Options.Create(settings),
             NullLogger<VoiceGenerationJobHandler>.Instance);
         var job = new GenerationJob
         {
             Id = Guid.NewGuid(),
             JobType = GenerationJobTypes.VoiceGenerate,
-            InputJson = VoiceGenerationContractMapper.SerializeInput(new VoiceGenerationInput(
-                Guid.NewGuid(), null, "A short test narration", "en", "neutral", "clear", null, null)),
+            InputJson = VoiceGenerationContractMapper.SerializeInput(request),
+            EstimatedProviderCostUsd = quote.AmountUsd,
+            EstimatedProviderCostKnown = quote.IsKnown,
         };
 
         await Assert.ThrowsAsync<VoiceOutputInvalidException>(() =>

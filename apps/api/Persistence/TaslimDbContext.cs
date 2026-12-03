@@ -1635,10 +1635,16 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(attempt => attempt.Provider).HasMaxLength(80).IsRequired();
             entity.Property(attempt => attempt.Model).HasMaxLength(160);
             entity.Property(attempt => attempt.ProviderExecutionId).HasMaxLength(240);
+            entity.Property(attempt => attempt.ProviderAccountKey).HasMaxLength(180);
             entity.Property(attempt => attempt.ResultClassification).HasMaxLength(40).IsRequired();
             entity.Property(attempt => attempt.Status).HasConversion<string>().HasMaxLength(30).IsRequired();
             entity.Property(attempt => attempt.EstimatedProviderCostUsd).HasPrecision(18, 8);
             entity.Property(attempt => attempt.ActualProviderCostUsd).HasPrecision(18, 8);
+            entity.Property(attempt => attempt.ProviderSpendReceiptId).HasMaxLength(240);
+            entity.Property(attempt => attempt.ProviderSpendReceiptDigest).HasMaxLength(64);
+            entity.Property(attempt => attempt.ProviderSpendReceiptKind).HasMaxLength(32);
+            entity.Property(attempt => attempt.ProviderSpendReceiptCurrency).HasMaxLength(3);
+            entity.Property(attempt => attempt.ProviderSpendReceiptSource).HasMaxLength(40);
             entity.Property(attempt => attempt.CostEstimateJson).HasMaxLength(8_000);
             entity.Property(attempt => attempt.FailureCode).HasMaxLength(100);
             entity.Property(attempt => attempt.PricingVersion).HasMaxLength(100);
@@ -1651,6 +1657,9 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasIndex(attempt => new { attempt.GenerationJobId, attempt.IdempotencyKey });
             entity.HasIndex(attempt => new { attempt.Provider, attempt.Capability, attempt.StartedAt });
             entity.HasIndex(attempt => attempt.FinalizationKey).IsUnique();
+            entity.HasIndex(attempt => new { attempt.Provider, attempt.ProviderAccountKey, attempt.ProviderSpendReceiptId })
+                .IsUnique()
+                .HasFilter("\"ProviderAccountKey\" IS NOT NULL AND \"ProviderSpendReceiptId\" IS NOT NULL");
             entity.HasOne(attempt => attempt.GenerationJob)
                 .WithMany(job => job.ProviderAttempts)
                 .HasForeignKey(attempt => attempt.GenerationJobId)

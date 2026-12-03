@@ -55,6 +55,39 @@ public interface IMusicGenerationProvider
         => Task.FromResult(MusicSubmissionReconciliation.Unknown);
 }
 
+public static class MusicGenerationCostEstimator
+{
+    public static GenerationCostEstimate Estimate(
+        IGenerationCostEstimator? estimator,
+        IMusicGenerationProvider? provider,
+        MusicGenerationOptions options,
+        MusicGenerationInput request)
+    {
+        if (provider is null)
+            return GenerationCostEstimate.Unknown("music_provider_unavailable");
+
+        var quote = estimator?.Estimate(new GenerationCostEstimationRequest(
+            provider.Key,
+            options.Model,
+            MusicDurationSeconds: request.DurationSeconds))
+            ?? GenerationCostEstimate.Unknown("music_cost_estimator_unavailable");
+        if (quote.IsKnown
+            && quote.AmountUsd is { } amount
+            && amount > 0m
+            && string.Equals(quote.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
+            return quote with { Currency = UsageCurrencies.Usd };
+
+        // In-process fixtures may explicitly promise that they never call a paid provider. Prefer a
+        // configured synthetic quote when one exists; otherwise a known zero is safe for that contract.
+        if (provider is INonBillableMusicGenerationProvider)
+            return new GenerationCostEstimate(
+                true, 0m, UsageCurrencies.Usd, "explicit-nonbillable-music-provider-v1", DateTime.UtcNow,
+                "explicit_nonbillable_provider_contract", []);
+
+        return GenerationCostEstimate.Unknown("music_provider_quote_unavailable");
+    }
+}
+
 /// <summary>
 /// F-36.1b: what a provider reports about an accepted submission. Unknown is deliberately distinct
 /// from "did not happen": the absence of an answer is never evidence that no credits were spent,

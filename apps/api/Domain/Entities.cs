@@ -142,6 +142,7 @@ public static class GenerationJobOutputTypes
 public static class GenerationJobErrorCodes
 {
     public const string TypeNotSupported = "JOB_TYPE_NOT_SUPPORTED";
+    public const string ProviderSpendReceiptRequired = "PROVIDER_SPEND_RECEIPT_REQUIRED";
     public const string Cancelled = "JOB_CANCELLED";
     public const string Poisoned = "JOB_POISONED";
     public const string RetryExhausted = Poisoned;
@@ -242,6 +243,7 @@ public static class GenerationJobErrorCodes
     public const string MusicVocalPreferenceUnsupported = "MUSIC_VOCAL_PREFERENCE_UNSUPPORTED";
     public const string MusicLanguageUnsupported = "MUSIC_LANGUAGE_UNSUPPORTED";
     public const string MusicProviderUnavailable = "MUSIC_PROVIDER_UNAVAILABLE";
+    public const string MusicProviderCostEstimateUnavailable = "MUSIC_PROVIDER_COST_ESTIMATE_UNAVAILABLE";
     public const string MusicProviderTimeout = "MUSIC_PROVIDER_TIMEOUT";
     public const string MusicProviderRateLimited = "MUSIC_PROVIDER_RATE_LIMITED";
     public const string MusicPromptRejected = "MUSIC_PROMPT_REJECTED";
@@ -673,6 +675,8 @@ public enum GenerationProviderAttemptStatus
     Succeeded,
     Failed,
     Cancelled,
+    SpendPending,
+    NotDispatched,
     Rejected,
 }
 
@@ -690,6 +694,7 @@ public sealed class GenerationProviderAttempt
     public string Provider { get; set; } = string.Empty;
     public string? Model { get; set; }
     public string? ProviderExecutionId { get; set; }
+    public string? ProviderAccountKey { get; set; }
     public GenerationProviderAttemptStatus Status { get; set; } = GenerationProviderAttemptStatus.Started;
     public string ResultClassification { get; set; } = "Started";
     public bool RateLimited { get; set; }
@@ -700,6 +705,13 @@ public sealed class GenerationProviderAttempt
     public bool EstimatedProviderCostKnown { get; set; }
     public decimal? ActualProviderCostUsd { get; set; }
     public bool ActualProviderCostKnown { get; set; }
+    public bool ProviderSpendReceiptVerified { get; set; }
+    public string? ProviderSpendReceiptId { get; set; }
+    public string? ProviderSpendReceiptDigest { get; set; }
+    public string? ProviderSpendReceiptKind { get; set; }
+    public string? ProviderSpendReceiptCurrency { get; set; }
+    public string? ProviderSpendReceiptSource { get; set; }
+    public DateTime? ProviderSpendReceiptVerifiedAt { get; set; }
     public string? CostEstimateJson { get; set; }
     public string? FailureCode { get; set; }
     public string? PricingVersion { get; set; }

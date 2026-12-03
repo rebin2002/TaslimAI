@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Ai;
 using Taslim.Api.Domain;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Voice;
 
@@ -68,6 +69,10 @@ public sealed class OpenAiVoiceGenerationProvider(
             throw new VoiceLanguageUnsupportedException();
         if (request.Text.Length > Math.Max(1, settings.MaxProviderTextCharacters))
             throw new VoiceProviderUnsupportedRequestException();
+
+        var costEstimate = VoiceGenerationCostEstimator.Estimate(request.Text.Length, settings);
+        if (!costEstimate.IsKnown || costEstimate.AmountUsd is not > 0m)
+            throw new VoiceProviderConfigurationException();
 
         var format = NormalizeFormat(settings.ResponseFormat);
         if (!VoiceGenerationValues.Formats.Contains(format))
@@ -137,7 +142,7 @@ public sealed class OpenAiVoiceGenerationProvider(
             var contentType = response.Content.Headers.ContentType?.MediaType;
             if (!string.IsNullOrWhiteSpace(contentType) && !ContentTypeMatches(contentType, ContentTypeFor(format)))
                 throw new VoiceOutputInvalidException();
-            var usage = BuildUsage(request, content.Length, stopwatch.ElapsedMilliseconds, format);
+            var usage = BuildUsage(request, content.Length, stopwatch.ElapsedMilliseconds, format, costEstimate);
             logger.LogInformation("OpenAI voice provider completed. ProviderKey={ProviderKey}; ModelKey={ModelKey}; Language={Language}; Format={Format}; SizeBytes={SizeBytes}; DurationMs={DurationMs}; RequestId={RequestId}",
                 Key, settings.Model, request.Language, format, content.Length, stopwatch.ElapsedMilliseconds, ReadRequestId(response));
             return new VoiceProviderResult(content, string.IsNullOrWhiteSpace(contentType) ? ContentTypeFor(format) : contentType, format, null, null, usage);
@@ -160,15 +165,16 @@ public sealed class OpenAiVoiceGenerationProvider(
         return output.ToArray();
     }
 
-    private VoiceProviderUsage BuildUsage(VoiceGenerationInput request, int outputBytes, long latencyMs, string format)
+    private VoiceProviderUsage BuildUsage(
+        VoiceGenerationInput request,
+        int outputBytes,
+        long latencyMs,
+        string format,
+        GenerationCostEstimate costEstimate)
     {
         var inputCharacters = request.Text.Length;
-        var estimatedCost = settings.PricingUsdPerMillionCharacters is { } price && price >= 0m
-            ? (decimal?)decimal.Round(inputCharacters * price / 1_000_000m, 8, MidpointRounding.AwayFromZero)
-            : null;
-        var snapshot = settings.PricingUsdPerMillionCharacters is { } configuredPrice
-            ? $"{{\"unit\":\"USD per 1M characters\",\"price\":{configuredPrice.ToString(System.Globalization.CultureInfo.InvariantCulture)}}}"
-            : null;
+        var estimatedCost = costEstimate.AmountUsd;
+        var snapshot = VoiceGenerationCostEstimator.CreatePricingSnapshotJson(settings, inputCharacters, costEstimate);
         var safeMetadata = $"{{\"inputCharacters\":{inputCharacters},\"outputBytes\":{outputBytes},\"format\":\"{format}\"}}";
         return new VoiceProviderUsage(
             settings.Model,
@@ -176,9 +182,9 @@ public sealed class OpenAiVoiceGenerationProvider(
             outputBytes,
             ActualCostUsd: null,
             Math.Max(1, (int)Math.Min(int.MaxValue, latencyMs)),
-            PricingVersion: string.IsNullOrWhiteSpace(settings.PricingVersion) ? null : settings.PricingVersion,
+            PricingVersion: costEstimate.PricingVersion,
             PricingSnapshotJson: snapshot,
-            Currency: settings.Currency,
+            Currency: costEstimate.Currency,
             CostBasis: estimatedCost.HasValue ? UsageCostBasis.Estimated : null,
             SafeMetadataJson: safeMetadata,
             EstimatedCostUsd: estimatedCost);

@@ -45,20 +45,47 @@ public sealed class MusicOwnerAccountingAuditIntegrationTests : IClassFixture<Mu
             HttpMethod.Post,
             $"/api/admin/usage/music-provider-cost-settlements/{fixture.SettledAttemptId:D}",
             new { actualProviderCostUsd = 0.037m, evidenceReference = syntheticEvidenceReference });
-        Assert.Equal(HttpStatusCode.OK, settlement.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, settlement.StatusCode);
         var settlementBody = await settlement.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal(0.037m, settlementBody.GetProperty("attemptActualProviderCostUsd").GetDecimal());
-        Assert.Equal(syntheticEvidenceReference, settlementBody.GetProperty("evidenceReference").GetString());
+        Assert.Equal("MUSIC_PROVIDER_COST_RECEIPT_REQUIRED", settlementBody.GetProperty("error").GetProperty("code").GetString());
+
+        var notDispatchedSettlement = await MusicOwnerMarginApiIntegrationTests.SendWithCsrfAsync(
+            adminClient,
+            HttpMethod.Post,
+            $"/api/admin/usage/music-provider-cost-settlements/{fixture.NotDispatchedAttemptId:D}",
+            new { actualProviderCostUsd = 0.777m, evidenceReference = "synthetic-test-not-dispatched" });
+        Assert.Equal(HttpStatusCode.Conflict, notDispatchedSettlement.StatusCode);
+        var notDispatchedSettlementBody = await notDispatchedSettlement.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(
+            "MUSIC_PROVIDER_COST_RECEIPT_REQUIRED",
+            notDispatchedSettlementBody.GetProperty("error").GetProperty("code").GetString());
+
+        var pendingSettlement = await MusicOwnerMarginApiIntegrationTests.SendWithCsrfAsync(
+            adminClient,
+            HttpMethod.Post,
+            $"/api/admin/usage/music-provider-cost-settlements/{fixture.PendingAttemptId:D}",
+            new { actualProviderCostUsd = 0.012m, evidenceReference = "synthetic-test-pending-attempt" });
+        Assert.Equal(HttpStatusCode.Conflict, pendingSettlement.StatusCode);
+        var pendingSettlementBody = await pendingSettlement.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(
+            "MUSIC_PROVIDER_COST_RECEIPT_REQUIRED",
+            pendingSettlementBody.GetProperty("error").GetProperty("code").GetString());
+
+        using var pendingCandidatesResponse = await adminClient.GetAsync("/api/admin/usage/music-provider-cost-settlements/pending");
+        Assert.Equal(HttpStatusCode.OK, pendingCandidatesResponse.StatusCode);
+        var pendingCandidates = await pendingCandidatesResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(pendingCandidates.EnumerateArray()
+            .Any(candidate => candidate.GetProperty("attemptId").GetGuid() == fixture.NotDispatchedAttemptId));
 
         var auditResponse = await ownerClient.GetAsync("/api/admin/owner/music-margin/audit?page=1&pageSize=100");
         Assert.Equal(HttpStatusCode.OK, auditResponse.StatusCode);
         var audit = await auditResponse.Content.ReadFromJsonAsync<JsonElement>();
         var summary = audit.GetProperty("summary");
-        Assert.Equal(0.037m, summary.GetProperty("recordedKnownProviderCostUsd").GetDecimal());
-        Assert.Equal(2, summary.GetProperty("unresolvedReservationCount").GetInt32());
-        Assert.Equal(0.012m, summary.GetProperty("unresolvedReservationEstimateUsd").GetDecimal());
+        Assert.Equal(0m, summary.GetProperty("recordedKnownProviderCostUsd").GetDecimal());
+        Assert.Equal(4, summary.GetProperty("unresolvedReservationCount").GetInt32());
+        Assert.Equal(0.532m, summary.GetProperty("unresolvedReservationEstimateUsd").GetDecimal());
         Assert.Equal(1, summary.GetProperty("unresolvedReservationWithoutUsdEstimateCount").GetInt32());
-        Assert.Equal(0.049m, summary.GetProperty("recordedAndEstimatedProviderExposureUsd").GetDecimal());
+        Assert.Equal(0.532m, summary.GetProperty("recordedAndEstimatedProviderExposureUsd").GetDecimal());
         Assert.False(summary.GetProperty("cumulativeMaximumProviderCostProven").GetBoolean());
         Assert.Null(summary.GetProperty("cumulativeMaximumProviderCostUsd").GetDecimalOrNull());
         Assert.False(summary.GetProperty("verifiedProviderInvoiceEvidenceAvailable").GetBoolean());
@@ -71,10 +98,41 @@ public sealed class MusicOwnerAccountingAuditIntegrationTests : IClassFixture<Mu
         Assert.False(summary.GetProperty("musicGenerationEnabled").GetBoolean());
 
         var manualAttempt = audit.GetProperty("attempts").GetProperty("items").EnumerateArray()
-            .Single(item => item.GetProperty("recordedActualProviderCostKnown").GetBoolean());
-        Assert.Equal(syntheticEvidenceReference, manualAttempt.GetProperty("evidenceReference").GetString());
-        Assert.Equal("manual_entry_unverified", manualAttempt.GetProperty("costEvidenceStatus").GetString());
+            .Single(item => item.GetProperty("attemptId").GetGuid() == fixture.SettledAttemptId);
+        Assert.False(manualAttempt.GetProperty("recordedActualProviderCostKnown").GetBoolean());
+        Assert.NotEqual("verified_receipt", manualAttempt.GetProperty("costEvidenceStatus").GetString());
         Assert.False(manualAttempt.GetProperty("providerInvoiceEvidenceVerified").GetBoolean());
+        Assert.True(manualAttempt.GetProperty("isUnresolvedReservation").GetBoolean());
+        Assert.Equal(0.020m, manualAttempt.GetProperty("unresolvedReservationEstimateUsd").GetDecimal());
+
+        var possiblySent = audit.GetProperty("attempts").GetProperty("items").EnumerateArray()
+            .Single(item => item.GetProperty("status").GetString() == nameof(GenerationProviderAttemptStatus.SpendPending));
+        Assert.Equal("estimate_only", possiblySent.GetProperty("costEvidenceStatus").GetString());
+        Assert.True(possiblySent.GetProperty("isUnresolvedReservation").GetBoolean());
+        Assert.Equal(0.012m, possiblySent.GetProperty("unresolvedReservationEstimateUsd").GetDecimal());
+        Assert.False(possiblySent.GetProperty("hasUnknownUsdExposure").GetBoolean());
+        using (var usageScope = factory.Services.CreateScope())
+        {
+            var pendingUsage = await usageScope.ServiceProvider.GetRequiredService<TaslimDbContext>().UsageTransactions
+                .AsNoTracking().SingleAsync(item => item.GenerationJobId == fixture.UnresolvedJobId);
+            Assert.Equal(UsageTransactionStatus.Pending, pendingUsage.Status);
+            Assert.False(pendingUsage.ProviderCostKnown);
+            Assert.Equal(UsageCostBasis.Unknown, pendingUsage.CostBasis);
+            Assert.Equal(0m, pendingUsage.ProviderCostUsd);
+        }
+
+        var rejected = audit.GetProperty("attempts").GetProperty("items").EnumerateArray()
+            .Single(item => item.GetProperty("status").GetString() == nameof(GenerationProviderAttemptStatus.Rejected));
+        Assert.Equal("estimate_only", rejected.GetProperty("costEvidenceStatus").GetString());
+        Assert.True(rejected.GetProperty("isUnresolvedReservation").GetBoolean());
+        Assert.Equal(0.5m, rejected.GetProperty("unresolvedReservationEstimateUsd").GetDecimal());
+
+        var notDispatched = audit.GetProperty("attempts").GetProperty("items").EnumerateArray()
+            .Single(item => item.GetProperty("status").GetString() == nameof(GenerationProviderAttemptStatus.NotDispatched));
+        Assert.Equal("not_dispatched", notDispatched.GetProperty("costEvidenceStatus").GetString());
+        Assert.False(notDispatched.GetProperty("isUnresolvedReservation").GetBoolean());
+        Assert.Null(notDispatched.GetProperty("unresolvedReservationEstimateUsd").GetDecimalOrNull());
+        Assert.False(notDispatched.GetProperty("hasUnknownUsdExposure").GetBoolean());
 
         Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.GetAsync("/api/admin/owner/music-margin/audit")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await memberClient.GetAsync("/api/admin/owner/music-margin/audit")).StatusCode);
@@ -114,7 +172,7 @@ public sealed class MusicOwnerAccountingAuditIntegrationTests : IClassFixture<Mu
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var now = DateTime.UtcNow;
-        var jobs = Enumerable.Range(0, 4).Select(index => new GenerationJob
+        var jobs = Enumerable.Range(0, 5).Select(index => new GenerationJob
         {
             Id = Guid.NewGuid(),
             WorkspaceId = member.PersonalWorkspace.Id,
@@ -135,9 +193,10 @@ public sealed class MusicOwnerAccountingAuditIntegrationTests : IClassFixture<Mu
         var attempts = new[]
         {
             MakeAttempt(jobs[0], 1, GenerationProviderAttemptStatus.Failed, estimate: 0.020m, estimateKnown: true),
-            MakeAttempt(jobs[1], 1, GenerationProviderAttemptStatus.Failed, estimate: 0.012m, estimateKnown: true),
+            MakeAttempt(jobs[1], 1, GenerationProviderAttemptStatus.SpendPending, estimate: 0.012m, estimateKnown: true),
             MakeAttempt(jobs[2], 1, GenerationProviderAttemptStatus.Cancelled),
-            MakeAttempt(jobs[3], 1, GenerationProviderAttemptStatus.Rejected, estimate: 0.5m, estimateKnown: true),
+            MakeAttempt(jobs[0], 2, GenerationProviderAttemptStatus.Rejected, estimate: 0.5m, estimateKnown: true),
+            MakeAttempt(jobs[4], 1, GenerationProviderAttemptStatus.NotDispatched, estimate: 0.777m, estimateKnown: true),
         };
         db.GenerationProviderAttempts.AddRange(attempts);
         db.UsageTransactions.AddRange(
@@ -152,12 +211,27 @@ public sealed class MusicOwnerAccountingAuditIntegrationTests : IClassFixture<Mu
             new UsageTransaction
             {
                 Id = Guid.NewGuid(), WorkspaceId = member.PersonalWorkspace.Id, UserId = member.User.Id,
+                GenerationJobId = jobs[4].Id, RequestId = $"synthetic-test-not-dispatched-ledger:{Guid.NewGuid():N}",
+                Feature = UsageFeature.Music, Provider = "synthetic-fixture", Model = "synthetic-fixture",
+                Status = UsageTransactionStatus.Failed, IsBillable = false, Currency = UsageCurrencies.Usd, CreatedAt = now,
+            },
+            new UsageTransaction
+            {
+                Id = Guid.NewGuid(), WorkspaceId = member.PersonalWorkspace.Id, UserId = member.User.Id,
+                GenerationJobId = jobs[1].Id, RequestId = $"synthetic-test-pending-music-ledger:{Guid.NewGuid():N}",
+                Feature = UsageFeature.Music, Provider = "synthetic-fixture", Model = "synthetic-fixture",
+                Status = UsageTransactionStatus.Pending, ProviderCostUsd = 0m, ProviderCostKnown = false,
+                CostBasis = UsageCostBasis.Unknown, IsBillable = true, Currency = UsageCurrencies.Usd, CreatedAt = now,
+            },
+            new UsageTransaction
+            {
+                Id = Guid.NewGuid(), WorkspaceId = member.PersonalWorkspace.Id, UserId = member.User.Id,
                 RequestId = $"synthetic-test-unlinked-music-ledger:{Guid.NewGuid():N}",
                 Feature = UsageFeature.Music, Provider = "synthetic-fixture", Model = "synthetic-fixture",
                 Status = UsageTransactionStatus.Failed, Currency = UsageCurrencies.Usd, CreatedAt = now,
             });
         await db.SaveChangesAsync();
-        return new SyntheticAccountingFixture(attempts[0].Id, jobs[1].Id);
+        return new SyntheticAccountingFixture(attempts[0].Id, attempts[4].Id, attempts[1].Id, jobs[1].Id);
     }
 
     private static GenerationProviderAttempt MakeAttempt(
@@ -185,7 +259,11 @@ public sealed class MusicOwnerAccountingAuditIntegrationTests : IClassFixture<Mu
         CompletedAt = status == GenerationProviderAttemptStatus.Started ? null : DateTime.UtcNow,
     };
 
-    private sealed record SyntheticAccountingFixture(Guid SettledAttemptId, Guid UnresolvedJobId);
+    private sealed record SyntheticAccountingFixture(
+        Guid SettledAttemptId,
+        Guid NotDispatchedAttemptId,
+        Guid PendingAttemptId,
+        Guid UnresolvedJobId);
 }
 
 internal static class AuditJsonElementExtensions

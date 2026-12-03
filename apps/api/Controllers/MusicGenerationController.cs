@@ -20,7 +20,9 @@ public sealed class MusicGenerationController(
     IGenerationJobService jobs,
     IOptions<MusicGenerationOptions> options,
     IUsageCostControl costControl,
-    WorkspaceAccessService access) : ControllerBase
+    WorkspaceAccessService access,
+    IGenerationCostEstimator costEstimator,
+    IEnumerable<IMusicGenerationProvider> providers) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -36,9 +38,22 @@ public sealed class MusicGenerationController(
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = MusicGenerationContractMapper.ToInput(request);
             MusicGenerationRequestValidator.Validate(input, options.Value);
-            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, null, cancellationToken);
+            var selectedProvider = providers.FirstOrDefault(provider =>
+                string.Equals(provider.Key, options.Value.ProviderKey, StringComparison.OrdinalIgnoreCase));
+            var estimate = MusicGenerationCostEstimator.Estimate(costEstimator, selectedProvider, options.Value, input);
+            if (!estimate.IsKnown || estimate.AmountUsd is null || estimate.AmountUsd < 0m)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable,
+                    GenerationJobErrorCodes.MusicProviderCostEstimateUnavailable,
+                    "Music generation is unavailable because a server-owned USD reservation quote is not configured.");
+
+            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, estimate.AmountUsd, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+            if (!preflight.EstimatedProviderCostUsd.HasValue)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable,
+                    GenerationJobErrorCodes.MusicProviderCostEstimateUnavailable,
+                    "Music generation is unavailable because a server-owned USD reservation quote is not configured.");
+            var persistedEstimate = estimate with { AmountUsd = preflight.EstimatedProviderCostUsd.Value };
             var job = await jobs.CreateAsync(GetUserId(), new CreateGenerationJobRequest
             {
                 WorkspaceId = request.WorkspaceId,
@@ -46,7 +61,9 @@ public sealed class MusicGenerationController(
                 JobType = GenerationJobTypes.MusicGenerate,
                 Title = request.Title,
                 InputJson = System.Text.Json.JsonSerializer.Serialize(input),
-                EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
+                EstimatedProviderCostUsd = persistedEstimate.AmountUsd,
+                InternalCostEstimate = persistedEstimate,
+                InternalCostEstimateJson = persistedEstimate.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateMusicGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }

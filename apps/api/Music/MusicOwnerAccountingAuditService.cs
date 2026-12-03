@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Music;
 
@@ -36,8 +37,18 @@ public sealed class MusicOwnerAccountingAuditService(
         var attemptsQuery = db.GenerationProviderAttempts.AsNoTracking()
             .Where(attempt => attempt.GenerationJob.JobType == GenerationJobTypes.MusicGenerate);
         var providerAttemptCount = await attemptsQuery.CountAsync(cancellationToken);
-        var knownCostAttempts = attemptsQuery.Where(attempt =>
-            attempt.Status != GenerationProviderAttemptStatus.Rejected
+        // A manually entered or adapter-reported amount is not a receipt and cannot release
+        // the reservation. Validate the small set of rows marked verified before using their IDs
+        // in aggregate queries; receipt flags are written only by the authenticated verifier.
+        var candidateReceipts = await attemptsQuery
+            .Where(attempt => attempt.ProviderSpendReceiptVerified)
+            .ToListAsync(cancellationToken);
+        var verifiedReceiptIds = candidateReceipts
+            .Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
+            .Select(attempt => attempt.Id)
+            .ToArray();
+        var knownCostAttempts = attemptsQuery.Where(attempt => verifiedReceiptIds.Contains(attempt.Id)
             && attempt.ActualProviderCostKnown
             && attempt.ActualProviderCostUsd.HasValue
             && attempt.ActualProviderCostUsd.Value >= 0m
@@ -47,8 +58,8 @@ public sealed class MusicOwnerAccountingAuditService(
             knownCostAttempts.Select(attempt => attempt.ActualProviderCostUsd!.Value), db, cancellationToken);
 
         var unresolvedQuery = attemptsQuery.Where(attempt =>
-            attempt.Status != GenerationProviderAttemptStatus.Rejected
-            && !attempt.ActualProviderCostKnown);
+            attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+            && !verifiedReceiptIds.Contains(attempt.Id));
         var unresolvedReservationCount = await unresolvedQuery.CountAsync(cancellationToken);
         var estimatedReservations = unresolvedQuery.Where(attempt =>
             attempt.EstimatedProviderCostKnown
@@ -63,7 +74,7 @@ public sealed class MusicOwnerAccountingAuditService(
                 || !attempt.EstimatedProviderCostUsd.HasValue
                 || attempt.EstimatedProviderCostUsd.Value < 0m, cancellationToken);
         var nonUsdProviderAttemptCount = await attemptsQuery
-            .CountAsync(attempt => attempt.Status != GenerationProviderAttemptStatus.Rejected
+            .CountAsync(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
                 && attempt.Currency != UsageCurrencies.Usd, cancellationToken);
 
         var ledgerQuery = db.UsageTransactions.AsNoTracking()
@@ -107,9 +118,15 @@ public sealed class MusicOwnerAccountingAuditService(
                 attempt.EstimatedProviderCostKnown,
                 attempt.ActualProviderCostUsd,
                 attempt.ActualProviderCostKnown,
+                attempt.ProviderSpendReceiptVerified,
+                attempt.ProviderSpendReceiptKind,
                 attempt.SafeMetadataJson))
             .ToListAsync(cancellationToken);
-        var attemptsPage = ToPage(attemptItems.Select(ToAttemptDto).ToArray(), page, pageSize, providerAttemptCount);
+        var attemptsPage = ToPage<MusicOwnerProviderAttemptAuditDto>(
+            attemptItems.Select(attempt => ToAttemptDto(attempt, verifiedReceiptIds.Contains(attempt.Id))).ToArray(),
+            page,
+            pageSize,
+            providerAttemptCount);
 
         var unresolvedItems = await unresolvedQuery
             .OrderByDescending(attempt => attempt.StartedAt)
@@ -132,9 +149,15 @@ public sealed class MusicOwnerAccountingAuditService(
                 attempt.EstimatedProviderCostKnown,
                 attempt.ActualProviderCostUsd,
                 attempt.ActualProviderCostKnown,
+                attempt.ProviderSpendReceiptVerified,
+                attempt.ProviderSpendReceiptKind,
                 attempt.SafeMetadataJson))
             .ToListAsync(cancellationToken);
-        var unresolvedPage = ToPage(unresolvedItems.Select(ToAttemptDto).ToArray(), page, pageSize, unresolvedReservationCount);
+        var unresolvedPage = ToPage<MusicOwnerProviderAttemptAuditDto>(
+            unresolvedItems.Select(attempt => ToAttemptDto(attempt, authenticatedReceipt: false)).ToArray(),
+            page,
+            pageSize,
+            unresolvedReservationCount);
 
         var ledgerItems = await ledgerQuery
             .OrderByDescending(transaction => transaction.CreatedAt)
@@ -155,7 +178,7 @@ public sealed class MusicOwnerAccountingAuditService(
                 transaction.ProviderCostKnown,
                 transaction.CostBasis))
             .ToListAsync(cancellationToken);
-        var ledgerPage = ToPage(ledgerItems, page, pageSize, attributableUsageTransactionCount);
+        var ledgerPage = ToPage<MusicOwnerUsageLedgerAuditDto>(ledgerItems, page, pageSize, attributableUsageTransactionCount);
 
         var minimumMarginPercent = await marginService.GetMinimumMarginPercentAsync(cancellationToken);
         var options = musicOptions.Value;
@@ -199,10 +222,10 @@ public sealed class MusicOwnerAccountingAuditService(
             _ => false,
         };
 
-    private static MusicOwnerProviderAttemptAuditDto ToAttemptDto(AttemptRow attempt)
+    private static MusicOwnerProviderAttemptAuditDto ToAttemptDto(AttemptRow attempt, bool authenticatedReceipt)
     {
-        var unresolved = attempt.Status != GenerationProviderAttemptStatus.Rejected
-            && !attempt.ActualProviderCostKnown;
+        var notDispatched = attempt.Status == GenerationProviderAttemptStatus.NotDispatched;
+        var unresolved = !notDispatched && !authenticatedReceipt;
         var reservationUsd = unresolved
             && attempt.EstimatedProviderCostKnown
             && attempt.EstimatedProviderCostUsd is >= 0m
@@ -211,13 +234,21 @@ public sealed class MusicOwnerAccountingAuditService(
                 : null;
         var hasUnknownUsdExposure = unresolved && !reservationUsd.HasValue;
         var evidenceReference = ReadManualEvidenceReference(attempt.SafeMetadataJson, attempt.Id);
-        var evidenceStatus = attempt.Status == GenerationProviderAttemptStatus.Rejected
-            ? "not_dispatched"
-            : attempt.ActualProviderCostKnown && attempt.ActualProviderCostUsd.HasValue
-                ? evidenceReference is null ? "recorded_unverified" : "manual_entry_unverified"
-                : attempt.EstimatedProviderCostKnown && attempt.EstimatedProviderCostUsd.HasValue
-                    ? "estimate_only"
-                    : "unknown";
+        string evidenceStatus;
+        if (notDispatched)
+            evidenceStatus = "not_dispatched";
+        else if (authenticatedReceipt)
+            evidenceStatus = string.Equals(attempt.ProviderSpendReceiptKind, nameof(ProviderSpendReceiptKind.ExplicitNoSpend), StringComparison.Ordinal)
+                ? "verified_no_spend"
+                : "authenticated_final_cost";
+        else if (HasProviderDeclaredNoCharge(attempt.SafeMetadataJson))
+            evidenceStatus = "provider_declared_no_charge_unverified";
+        else if (attempt.ActualProviderCostKnown && attempt.ActualProviderCostUsd.HasValue)
+            evidenceStatus = evidenceReference is null ? "recorded_unverified" : "manual_entry_unverified";
+        else if (attempt.EstimatedProviderCostKnown && attempt.EstimatedProviderCostUsd.HasValue)
+            evidenceStatus = "estimate_only";
+        else
+            evidenceStatus = "unknown";
 
         return new MusicOwnerProviderAttemptAuditDto(
             attempt.Id,
@@ -263,6 +294,26 @@ public sealed class MusicOwnerAccountingAuditService(
         }
     }
 
+    private static bool HasProviderDeclaredNoCharge(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("musicSubmissionSafety", out var safety)
+                && safety.ValueKind == JsonValueKind.Object
+                && safety.TryGetProperty("state", out var state)
+                && state.ValueKind == JsonValueKind.String
+                && string.Equals(state.GetString(), "provider_declared_no_charge", StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     private static MusicOwnerAccountingAuditPageDto<T> ToPage<T>(IReadOnlyList<T> items, int page, int pageSize, int totalCount) =>
         new(items, page, pageSize, totalCount, totalCount == 0 ? 0 : (int)Math.Ceiling(totalCount / (double)pageSize));
 
@@ -295,5 +346,7 @@ public sealed class MusicOwnerAccountingAuditService(
         bool EstimatedProviderCostKnown,
         decimal? ActualProviderCostUsd,
         bool ActualProviderCostKnown,
+        bool ProviderSpendReceiptVerified,
+        string? ProviderSpendReceiptKind,
         string? SafeMetadataJson);
 }

@@ -55,6 +55,8 @@ public class MusicProviderUnavailableException : Exception
     {
     }
 }
+public sealed class MusicDispatchMarkerWriteException() : MusicProviderUnavailableException(
+    "The durable Music dispatch marker could not be persisted, so no provider request was sent.");
 public sealed class MusicProviderAuthenticationException() : MusicProviderUnavailableException;
 public sealed class MusicProviderQuotaException() : MusicProviderUnavailableException;
 public sealed class MusicProviderTimeoutException() : Exception("The music provider timed out.");

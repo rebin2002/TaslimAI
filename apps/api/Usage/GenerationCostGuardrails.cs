@@ -197,7 +197,16 @@ public sealed class GenerationCostGuardrailService(
 
         if (includeCancelledPresentationSpend)
             amounts = amounts.Concat(CancelledPresentationSpend.ForCancelledReservations(db, reservations)
-                .Select(cost => new { Cost = cost, Unknown = false }));
+                .Select(attempt => new
+                {
+                    Cost = attempt.EstimatedProviderCostKnown
+                        && attempt.EstimatedProviderCostUsd.HasValue
+                        && attempt.EstimatedProviderCostUsd.Value >= 0m
+                            ? attempt.EstimatedProviderCostUsd.Value : 0m,
+                    Unknown = !attempt.EstimatedProviderCostKnown
+                        || !attempt.EstimatedProviderCostUsd.HasValue
+                        || attempt.EstimatedProviderCostUsd.Value < 0m,
+                }));
 
         if (db.Database.IsNpgsql())
         {
