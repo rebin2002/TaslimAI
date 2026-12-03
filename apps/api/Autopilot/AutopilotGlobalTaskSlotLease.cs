@@ -288,9 +288,12 @@ public sealed class ManusTaskListInventoryPageSource : IAutopilotGlobalTaskInven
         var chunk = new byte[8_192];
         while (true)
         {
-            var read = await stream.ReadAsync(chunk.AsMemory(), cancellationToken);
+            // At the limit, read just one byte to distinguish EOF from overflow.
+            var remaining = maximumResponseBytes - buffer.Length;
+            var length = (int)Math.Min(chunk.Length, remaining + 1);
+            var read = await stream.ReadAsync(chunk.AsMemory(0, length), cancellationToken);
             if (read == 0) break;
-            if (buffer.Length + read > maximumResponseBytes) return null;
+            if (read > remaining) return null;
             buffer.Write(chunk, 0, read);
         }
 

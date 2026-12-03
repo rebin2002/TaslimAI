@@ -4,7 +4,6 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Operations;
@@ -101,6 +100,21 @@ public sealed class AdminOperationsTests : IClassFixture<TaslimApiFactory>
                 Status = UsageTransactionStatus.Completed, LatencyMs = 120, ProviderCostUsd = 0m, ChargedAmount = 0m,
                 Currency = "USD", CostBasis = UsageCostBasis.Estimated, CreatedAt = now, CompletedAt = now,
             });
+            db.UsageTransactions.AddRange(
+                new UsageTransaction
+                {
+                    Id = Guid.NewGuid(), WorkspaceId = auth.PersonalWorkspace.Id, UserId = auth.User.Id,
+                    RequestId = $"admin-operations-over-reversed-{Guid.NewGuid():N}", Feature = UsageFeature.Image, Provider = "mock", Model = "test-image",
+                    Status = UsageTransactionStatus.Refunded, ProviderCostUsd = 0m, ChargedAmount = 1m, ReversedAmount = 2m,
+                    Currency = "USD", CostBasis = UsageCostBasis.Estimated, CreatedAt = now, RefundedAt = now,
+                },
+                new UsageTransaction
+                {
+                    Id = Guid.NewGuid(), WorkspaceId = auth.PersonalWorkspace.Id, UserId = auth.User.Id,
+                    RequestId = $"admin-operations-partial-{Guid.NewGuid():N}", Feature = UsageFeature.Image, Provider = "mock", Model = "test-image",
+                    Status = UsageTransactionStatus.Completed, ProviderCostUsd = 0m, ChargedAmount = 1m, ReversedAmount = 0.99999999m,
+                    Currency = "USD", CostBasis = UsageCostBasis.Actual, CreatedAt = now, CompletedAt = now,
+                });
             await db.SaveChangesAsync();
         }
 
@@ -120,7 +134,10 @@ public sealed class AdminOperationsTests : IClassFixture<TaslimApiFactory>
         Assert.Contains(dashboard.Generation.FailuresByCode, item => item.Key == GenerationJobErrorCodes.ImageOutputInvalid && item.Count >= 1);
         Assert.True(dashboard.Usage.RequestCount >= 1);
         Assert.True(dashboard.Usage.ProviderCostUsd >= 1.25m);
-        Assert.True(dashboard.Usage.CustomerChargesUsd >= 4.50m);
+        Assert.Equal(3.50000001m, dashboard.Usage.CustomerChargesUsd);
+        Assert.True(dashboard.Usage.OverReversedTransactionCount >= 1);
+        Assert.True(dashboard.Usage.ExcessReversedAmountUsd >= 1m);
+        Assert.Contains(dashboard.Usage.ByFeature, item => item.Feature == nameof(UsageFeature.Image) && item.CustomerChargesUsd == -0.99999999m);
         Assert.Contains(dashboard.Usage.ByFeature, item => item.Feature == "Document" && item.InputTokens >= 300 && item.OutputTokens >= 500);
         Assert.True(dashboard.AssetsAndStorage.TotalStoredFiles >= 1);
         Assert.Contains(dashboard.AssetsAndStorage.AssetsByType, item => item.Key == AssetTypes.Document && item.Count >= 1);
@@ -435,13 +452,7 @@ public sealed class AdminOperationsTests : IClassFixture<TaslimApiFactory>
     private async Task AddAdminRole(string email)
     {
         using var scope = factory.Services.CreateScope();
-        var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
-        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        if (!await roleManager.RoleExistsAsync(AdminPolicies.Role))
-            Assert.True((await roleManager.CreateAsync(new IdentityRole<Guid>(AdminPolicies.Role))).Succeeded);
-        var user = await userManager.FindByEmailAsync(email);
-        Assert.NotNull(user);
-        Assert.True((await userManager.AddToRoleAsync(user!, AdminPolicies.Role)).Succeeded);
+        await AdminTestUsers.GrantConfirmedRoleAsync(scope.ServiceProvider, email);
     }
 
     private static async Task<HttpResponseMessage> SendWithCsrf(HttpClient client, HttpMethod method, string path, object? payload, string? idempotencyKey = null)
