@@ -3,10 +3,9 @@ import type { BillingCredits } from "./api";
 /**
  * Credit figures shown in Account > Billing.
  *
- * `totalRemaining` is the API's authoritative spendable balance. The other
- * numbers are allocations/grants, NOT a decomposition of this balance: usage
- * debits and refunds are written without entitlement IDs, and an expired or
- * renewed entitlement changes which ledger entries count as spendable.
+ * The API computes the spendable total from active credit lots and any net
+ * historical debit whose source is unresolved. Included grants and remaining
+ * balances describe different amounts. Historical adjustments have their own row.
  *
  * Do not infer "credits used" from the difference between unrelated values.
  * A truthful usage figure requires a separately verified server-side ledger

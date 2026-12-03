@@ -61,7 +61,9 @@ The split-allocation integrity migration's database checks are about *recorded s
 
 ## Authorization call-graph review
 
-On this PR head, `RecordUsageDebitAsync`, `ReverseAsync`, and `RefundUndeliveredUsageAsync` have no production call sites in `apps/api`; their uses are tests. The only production call to `ICreditLedgerService.RefundAsync` is nested in `PaymentLifecycleService.RecordRefundAsync`, which currently has no production caller. `PaymentWebhookService` verifies provider signatures before its lifecycle transitions but does not invoke the refund method. There is no direct user-facing route for these credit-ledger mutations to authorize at this time. The account-read route remains protected by its existing authenticated owner/admin membership check, and `AdminUsageController` retains `[Authorize(Policy = AdminPolicies.Usage)]`. No broader caller rewrite or new authorization policy is implied; any future route/caller must establish authorization at its own boundary before invoking these internal services.
+The account balance endpoint checks workspace membership and the administrator report requires the admin policy. The customer view shows identified purchased and included credits separately from the signed historical adjustment. A customer with 100 identified purchased credits and a net historical debit of 10 sees 100 purchased, −10 historical adjustment and 90 available. Finance can review the original ledger rows in the administration report.
+
+The payment webhook service added in #881 can call `PaymentLifecycleService.RecordRefundAsync` for an existing linked payment after authenticated provider readback verifies the refund. That method calls the credit ledger. The production host registers `UnconfiguredPaymentProvider`; the Wayl adapter and paid operations remain inactive pending merchant reconciliation.
 
 ## Safe operational boundary
 
