@@ -25,7 +25,9 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]

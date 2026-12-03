@@ -36,6 +36,12 @@ public sealed class MovieWave4ApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:ProviderKey", "fake-music");
         builder.UseSetting("VoiceGeneration:Enabled", "true");
         builder.UseSetting("VoiceGeneration:ProviderKey", "fake-voice");
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "100");
+        builder.UseSetting("VoiceGeneration:PricingVersion", "synthetic-fake-voice-v1");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-provider-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-music:MusicUsdPerSecond", "0.001");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-voice:VoiceUsdPerCharacter", "0.0001");
         builder.ConfigureServices(services =>
         {
             SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
@@ -70,7 +76,9 @@ public sealed class MovieWave4IntegrationE2ETests : IClassFixture<MovieWave4ApiF
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]

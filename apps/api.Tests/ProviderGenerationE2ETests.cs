@@ -13,6 +13,7 @@ using Taslim.Api.Movies;
 using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Tests.ProviderTesting;
+using Taslim.Api.Usage;
 using Taslim.Api.Voice;
 using Xunit;
 
@@ -35,6 +36,13 @@ public sealed class ProviderGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("VoiceGeneration:Enabled", "true");
         builder.UseSetting("VoiceGeneration:ProviderKey", "fake-voice");
         builder.UseSetting("VoiceGeneration:Model", "fake-voice-model");
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "100");
+        builder.UseSetting("VoiceGeneration:PricingVersion", "synthetic-fake-voice-v1");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-provider-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-image:ImageGenerationUsdPerUnit", "0.01");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-music:MusicUsdPerSecond", "0.001");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-voice:VoiceUsdPerCharacter", "0.0001");
         builder.UseSetting("MovieVideo:MaxStatusPolls", "3");
         builder.UseSetting("MovieVideo:StatusPollIntervalSeconds", "1");
         builder.UseSetting("MovieVideo:MaxTransientRetries", "1");
@@ -67,7 +75,9 @@ public sealed class ProviderGenerationE2ETests : IClassFixture<ProviderGeneratio
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]

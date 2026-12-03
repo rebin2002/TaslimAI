@@ -574,6 +574,67 @@ public static class MovieOperationalFixtures
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 }
 
+internal static class SyntheticProviderBudgetQuotes
+{
+    public const decimal FakeMovieUsdPerSecond = 0.0001m;
+    public const string FakeMoviePricingVersion = "synthetic-fake-movie-v1";
+
+    public static GenerationCostEstimate CreateMovieVideoQuote(decimal durationSeconds)
+    {
+        var amount = decimal.Round(durationSeconds * FakeMovieUsdPerSecond, 8, MidpointRounding.AwayFromZero);
+        return new GenerationCostEstimate(
+            true,
+            amount,
+            UsageCurrencies.Usd,
+            FakeMoviePricingVersion,
+            DateTime.UtcNow,
+            "test-fixture",
+            [new GenerationCostComponent(
+                GenerationCostDimension.VideoDurationSeconds,
+                durationSeconds,
+                "seconds",
+                FakeMovieUsdPerSecond,
+                amount,
+                "videoPerSecond")]);
+    }
+
+    public static void EnsureMovieVideoQuote(TaslimDbContext db)
+    {
+        if (db.ProviderCapabilityPricings.Any(item =>
+                item.ProviderKey == "fake-movie" && item.PricingVersion == FakeMoviePricingVersion))
+            return;
+
+        var now = DateTime.UtcNow;
+        db.ProviderCapabilityPricings.Add(new ProviderCapabilityPricing
+        {
+            Id = Guid.NewGuid(),
+            CapabilityKey = "movie.video",
+            ProviderKey = "fake-movie",
+            ModelKey = "gen4.5",
+            SourceResolution = "",
+            TargetResolution = "",
+            QualityTier = "",
+            ProcessingPath = "",
+            SupportsUpscaling = true,
+            MaxDurationSeconds = 3_600,
+            MaxRetryAttempts = 8,
+            MaxUpscalePasses = 3,
+            BasePriceUsdPerSecondMin = FakeMovieUsdPerSecond,
+            BasePriceUsdPerSecondMax = FakeMovieUsdPerSecond,
+            UpscalePriceUsdPerSecondMin = FakeMovieUsdPerSecond,
+            UpscalePriceUsdPerSecondMax = FakeMovieUsdPerSecond,
+            Currency = UsageCurrencies.Usd,
+            PricingVersion = FakeMoviePricingVersion,
+            EffectiveAtUtc = now,
+            Source = "test-fixture",
+            IsActive = true,
+            CreatedAt = now,
+            UpdatedAt = now,
+        });
+        db.SaveChanges();
+    }
+}
+
 public sealed class MovieOperationalE2ETests : IClassFixture<MovieOperationalApiFactory>
 {
     private readonly MovieOperationalApiFactory factory;
@@ -584,7 +645,9 @@ public sealed class MovieOperationalE2ETests : IClassFixture<MovieOperationalApi
         this.factory = factory;
         this.output = output;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
