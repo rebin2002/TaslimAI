@@ -889,7 +889,10 @@ public sealed class GenerationJobFinalizationSourceContractTests
     // The failure finalizer's durable-cancellation fence: a recorded cancellation must not be
     // rewritten as a provider failure by a stage error that wins the race against the monitor.
     private const string FailureCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested";
-    private const string RunningCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken) .Where(item => item.ClaimExpiresAt > now";
+    private const string RunningCancellationFence =
+        "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)"
+        + " .Where(item => !requireCancellationRequest || item.CancellationRequested)"
+        + " .Where(item => item.ClaimExpiresAt > now)";
     private const string RunningFailureFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt > now";
     private const string RecoveryCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
     private const string RecoveryRedispatchFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
