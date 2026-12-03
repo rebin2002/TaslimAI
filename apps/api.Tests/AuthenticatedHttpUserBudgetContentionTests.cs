@@ -22,9 +22,9 @@ using Xunit;
 namespace Taslim.Api.Tests;
 
 /// <summary>
-/// Exercises ordinary authenticated Document Studio HTTP admission against the real API and
-/// PostgreSQL. A server-owned configured estimate supplies the quote; a provider-free worker
-/// fixture prevents any paid call. Neither request supplies a trusted cost field.
+/// Exercises ordinary authenticated generation and paid Chat HTTP admission against the real API
+/// and PostgreSQL. Server-owned quotes supply the estimates; the worker is disabled and paid Chat
+/// is routed only to a synthetic provider. Neither request supplies a trusted cost field.
 /// </summary>
 public sealed class AuthenticatedHttpUserBudgetContentionTests
 {
@@ -287,6 +287,334 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
         {
             await DropSchemaAsync(baseConnectionString, schema);
         }
+    }
+
+    [DisposablePostgresFact]
+    public Task Generation_first_blocks_fresh_paid_chat_across_workspaces() =>
+        VerifyChatAndDocumentAdmissionOrderAsync(documentFirst: true);
+
+    [DisposablePostgresFact]
+    public Task Fresh_paid_chat_first_blocks_document_job_across_workspaces() =>
+        VerifyChatAndDocumentAdmissionOrderAsync(documentFirst: false);
+
+    [DisposablePostgresFact]
+    public async Task Concurrent_fresh_paid_chat_and_document_job_share_one_postgres18_user_cap()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"http_chat_race_{Guid.NewGuid():N}";
+        await CreateSchemaAsync(baseConnectionString, schema);
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
+            await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
+
+            var gate = new TwoRequestGate();
+            using var factory = new HttpUserBudgetApiFactory(scoped, gate, gateDocumentRequests: true, gateChatRequests: true);
+            using var client = factory.CreateClient();
+            var auth = await RegisterAsync(client);
+            var otherWorkspace = await CreateSecondWorkspaceAsync(factory, auth.User.Id);
+            var conversation = await CreateConversationAsync(client, otherWorkspace);
+            await SeedLongChatContextAsync(factory, conversation.Id);
+            var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+            using var chatRequest = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "pg18-race-chat-001", stream: true);
+            using var documentRequest = CreateDocumentRequest(auth.PersonalWorkspace.Id, csrf.GetProperty("token").GetString()!);
+
+            var chatTask = client.SendAsync(chatRequest);
+            var documentTask = client.SendAsync(documentRequest);
+            await Task.WhenAll(chatTask, documentTask);
+            using var chatResponse = await chatTask;
+            using var documentResponse = await documentTask;
+            var chatAdmitted = chatResponse.StatusCode == HttpStatusCode.OK;
+            var documentAdmitted = documentResponse.StatusCode == HttpStatusCode.Accepted;
+            Assert.NotEqual(chatAdmitted, documentAdmitted);
+            var rejected = chatAdmitted ? documentResponse : chatResponse;
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+            Assert.Equal("USER_COST_CAP_EXCEEDED", await ReadErrorCodeAsync(rejected));
+            Assert.Equal(chatAdmitted ? 1 : 0, factory.PaidChatProvider.Calls);
+
+            using var verification = factory.Services.CreateScope();
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var reservations = await db.UsageTransactions.AsNoTracking().Where(row => row.UserId == auth.User.Id).ToListAsync();
+            Assert.Single(reservations);
+            Assert.True(reservations[0].EstimatedProviderCostUsd > 0m);
+            Assert.Equal(0m, reservations[0].ChargedAmount);
+            AssertSafetyFeaturesDisabled(verification.ServiceProvider);
+        }
+        finally
+        {
+            await DropSchemaAsync(baseConnectionString, schema);
+        }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Unpriced_paid_stream_refuses_with_http_status_before_reservation_or_provider_call()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"http_chat_unknown_price_{Guid.NewGuid():N}";
+        await CreateSchemaAsync(baseConnectionString, schema);
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
+            await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
+
+            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false, invalidChatPrice: true);
+            using var client = factory.CreateClient();
+            var auth = await RegisterAsync(client);
+            var conversation = await CreateConversationAsync(client, auth.PersonalWorkspace.Id);
+            var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+            using var request = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "unpriced-chat-stream-001", stream: true);
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Equal("COST_ESTIMATE_UNKNOWN", await ReadErrorCodeAsync(response));
+            Assert.Equal(0, factory.PaidChatProvider.Calls);
+
+            using var verification = factory.Services.CreateScope();
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.False(await db.UsageTransactions.AsNoTracking().AnyAsync(row => row.UserId == auth.User.Id && row.Feature == UsageFeature.Chat));
+            AssertSafetyFeaturesDisabled(verification.ServiceProvider);
+        }
+        finally
+        {
+            await DropSchemaAsync(baseConnectionString, schema);
+        }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Paid_chat_failure_without_receipt_keeps_hold_and_same_request_retry_does_not_dispatch_again()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"http_chat_uncertain_{Guid.NewGuid():N}";
+        await CreateSchemaAsync(baseConnectionString, schema);
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
+            await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
+
+            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false, failChatWithoutReceipt: true);
+            using var client = factory.CreateClient();
+            var auth = await RegisterAsync(client);
+            var conversation = await CreateConversationAsync(client, auth.PersonalWorkspace.Id);
+            var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+            using var first = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "uncertain-chat-request-001");
+            using var firstResponse = await client.SendAsync(first);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, firstResponse.StatusCode);
+            Assert.Equal(1, factory.PaidChatProvider.Calls);
+
+            using var retry = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "uncertain-chat-request-001");
+            using var retryResponse = await client.SendAsync(retry);
+            Assert.Equal(HttpStatusCode.Conflict, retryResponse.StatusCode);
+            Assert.Equal("MESSAGE_IN_PROGRESS", await ReadErrorCodeAsync(retryResponse));
+            Assert.Equal(1, factory.PaidChatProvider.Calls);
+
+            using var verification = factory.Services.CreateScope();
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.UserId == auth.User.Id && row.Feature == UsageFeature.Chat);
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.True(reservation.EstimatedProviderCostUsd > 0m);
+            Assert.Equal(0m, reservation.ChargedAmount);
+        }
+        finally
+        {
+            await DropSchemaAsync(baseConnectionString, schema);
+        }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Paid_regeneration_uses_the_same_shared_user_cap_and_refuses_before_second_provider_call()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"http_chat_regen_cap_{Guid.NewGuid():N}";
+        await CreateSchemaAsync(baseConnectionString, schema);
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
+            await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
+
+            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false, userLimitUsd: 0.80m);
+            using var client = factory.CreateClient();
+            var auth = await RegisterAsync(client);
+            var conversation = await CreateConversationAsync(client, auth.PersonalWorkspace.Id);
+            await SeedLongChatContextAsync(factory, conversation.Id);
+            var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+            var csrfToken = csrf.GetProperty("token").GetString()!;
+            using var send = CreateChatRequest(conversation.Id, csrfToken, "paid-chat-for-regen-001");
+            using var sendResponse = await client.SendAsync(send);
+            Assert.Equal(HttpStatusCode.OK, sendResponse.StatusCode);
+            var sent = (await sendResponse.Content.ReadFromJsonAsync<SendMessageResponse>())!;
+            Assert.Equal(1, factory.PaidChatProvider.Calls);
+
+            using var regenerate = new HttpRequestMessage(HttpMethod.Post,
+                $"/api/conversations/{conversation.Id}/messages/{sent.AssistantMessage.Id}/regenerate");
+            regenerate.Headers.Add("X-CSRF-TOKEN", csrfToken);
+            regenerate.Content = JsonContent.Create(new { requestId = "paid-chat-regeneration-001" });
+            using var regenerateResponse = await client.SendAsync(regenerate);
+            Assert.Equal(HttpStatusCode.BadRequest, regenerateResponse.StatusCode);
+            Assert.Equal("USER_COST_CAP_EXCEEDED", await ReadErrorCodeAsync(regenerateResponse));
+            Assert.Equal(1, factory.PaidChatProvider.Calls);
+
+            using var verification = factory.Services.CreateScope();
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.Single(await db.UsageTransactions.AsNoTracking().Where(row => row.UserId == auth.User.Id && row.Feature == UsageFeature.Chat).ToListAsync());
+            var failedRegeneration = await db.ChatMessages.AsNoTracking().SingleAsync(row => row.RequestId == "paid-chat-regeneration-001");
+            Assert.Equal(ChatMessageStatus.Failed, failedRegeneration.Status);
+        }
+        finally
+        {
+            await DropSchemaAsync(baseConnectionString, schema);
+        }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Disabled_spending_controls_preserve_paid_chat_availability_but_keep_unknown_settlement_visible()
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"http_chat_no_limits_{Guid.NewGuid():N}";
+        await CreateSchemaAsync(baseConnectionString, schema);
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
+            await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
+
+            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false,
+                invalidChatPrice: true, budgetControlsEnabled: false, userLimitUsd: 0m);
+            using var client = factory.CreateClient();
+            var auth = await RegisterAsync(client);
+            var conversation = await CreateConversationAsync(client, auth.PersonalWorkspace.Id);
+            var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+            using var request = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "no-limits-unknown-price-001");
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(1, factory.PaidChatProvider.Calls);
+
+            using var verification = factory.Services.CreateScope();
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.UserId == auth.User.Id && row.Feature == UsageFeature.Chat);
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.Null(reservation.EstimatedProviderCostUsd);
+            Assert.False(reservation.ProviderCostKnown);
+            Assert.Equal(0m, reservation.ChargedAmount);
+            Assert.False(verification.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GenerationBudgetOptions>>().Value.Enabled);
+            Assert.False(verification.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<UsageControlOptions>>().Value.GuardrailsEnabled);
+            AssertSafetyFeaturesDisabled(verification.ServiceProvider);
+        }
+        finally
+        {
+            await DropSchemaAsync(baseConnectionString, schema);
+        }
+    }
+
+    private async Task VerifyChatAndDocumentAdmissionOrderAsync(bool documentFirst)
+    {
+        var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"http_chat_order_{Guid.NewGuid():N}";
+        await CreateSchemaAsync(baseConnectionString, schema);
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(baseConnectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
+            await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
+
+            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false);
+            using var client = factory.CreateClient();
+            var auth = await RegisterAsync(client);
+            var secondWorkspace = await CreateSecondWorkspaceAsync(factory, auth.User.Id);
+            var chatWorkspace = documentFirst ? secondWorkspace : auth.PersonalWorkspace.Id;
+            var documentWorkspace = documentFirst ? auth.PersonalWorkspace.Id : secondWorkspace;
+            var conversation = await CreateConversationAsync(client, chatWorkspace);
+            await SeedLongChatContextAsync(factory, conversation.Id);
+            var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+            var csrfToken = csrf.GetProperty("token").GetString()!;
+
+            if (documentFirst)
+            {
+                using var document = await client.SendAsync(CreateDocumentRequest(documentWorkspace, csrfToken));
+                Assert.Equal(HttpStatusCode.Accepted, document.StatusCode);
+                using var chat = await client.SendAsync(CreateChatRequest(conversation.Id, csrfToken, "chat-after-document-001", stream: true));
+                Assert.Equal(HttpStatusCode.BadRequest, chat.StatusCode);
+                Assert.Equal("USER_COST_CAP_EXCEEDED", await ReadErrorCodeAsync(chat));
+                Assert.Equal(0, factory.PaidChatProvider.Calls);
+            }
+            else
+            {
+                using var chat = await client.SendAsync(CreateChatRequest(conversation.Id, csrfToken, "chat-before-document-001"));
+                Assert.Equal(HttpStatusCode.OK, chat.StatusCode);
+                Assert.Equal(1, factory.PaidChatProvider.Calls);
+                using var document = await client.SendAsync(CreateDocumentRequest(documentWorkspace, csrfToken));
+                Assert.Equal(HttpStatusCode.BadRequest, document.StatusCode);
+                Assert.Equal("USER_COST_CAP_EXCEEDED", await ReadErrorCodeAsync(document));
+            }
+
+            using var verification = factory.Services.CreateScope();
+            var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var reservations = await db.UsageTransactions.AsNoTracking().Where(row => row.UserId == auth.User.Id).ToListAsync();
+            Assert.Single(reservations);
+            Assert.True(reservations[0].EstimatedProviderCostUsd > 0m);
+            Assert.Equal(0m, reservations[0].ChargedAmount);
+            if (!documentFirst)
+            {
+                Assert.Equal(UsageFeature.Chat, reservations[0].Feature);
+                Assert.Equal(UsageTransactionStatus.Completed, reservations[0].Status);
+                Assert.True(reservations[0].ProviderCostKnown);
+                Assert.True(reservations[0].EstimatedProviderCostUsd > reservations[0].ProviderCostUsd);
+                Assert.Equal(0.44096m, reservations[0].ProviderCostUsd);
+            }
+            AssertSafetyFeaturesDisabled(verification.ServiceProvider);
+        }
+        finally
+        {
+            await DropSchemaAsync(baseConnectionString, schema);
+        }
+    }
+
+    private static async Task<ConversationDto> CreateConversationAsync(HttpClient client, Guid workspaceId)
+    {
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/workspaces/{workspaceId}/conversations");
+        request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
+        request.Content = JsonContent.Create(new { });
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<ConversationDto>())!;
+    }
+
+    private static async Task SeedLongChatContextAsync(HttpUserBudgetApiFactory factory, Guid conversationId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var conversation = await db.Conversations.SingleAsync(item => item.Id == conversationId);
+        var now = DateTime.UtcNow.AddMinutes(-1);
+        db.ChatMessages.AddRange(Enumerable.Range(1, 5).Select(sequence => new ChatMessage
+        {
+            Id = Guid.NewGuid(),
+            ConversationId = conversationId,
+            Role = sequence % 2 == 0 ? ChatMessageRole.Assistant : ChatMessageRole.User,
+            Content = new string('x', 20_000),
+            Status = ChatMessageStatus.Completed,
+            CreatedAt = now.AddTicks(sequence),
+            Sequence = sequence,
+        }));
+        conversation.NextMessageSequence = 10;
+        await db.SaveChangesAsync();
+    }
+
+    private static HttpRequestMessage CreateChatRequest(Guid conversationId, string csrfToken, string requestId, bool stream = false)
+    {
+        var suffix = stream ? "/stream" : string.Empty;
+        var request = new HttpRequestMessage(HttpMethod.Post, $"/api/conversations/{conversationId}/messages{suffix}");
+        request.Headers.Add("X-CSRF-TOKEN", csrfToken);
+        request.Content = JsonContent.Create(new { content = "A fresh paid Chat request.", requestId });
+        return request;
+    }
+
+    private static async Task<string?> ReadErrorCodeAsync(HttpResponseMessage response)
+    {
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        return body.GetProperty("error").GetProperty("code").GetString();
     }
 
     private static async Task<GenerationJob> SubmitPendingMovieAfterGateAsync(
@@ -558,9 +886,18 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
         await command.ExecuteNonQueryAsync();
     }
 
-    private sealed class HttpUserBudgetApiFactory(string connectionString, TwoRequestGate requestGate) : GenerationJobsApiFactory
+    private sealed class HttpUserBudgetApiFactory(
+        string connectionString,
+        TwoRequestGate requestGate,
+        bool gateDocumentRequests = true,
+        bool gateChatRequests = false,
+        bool invalidChatPrice = false,
+        bool failChatWithoutReceipt = false,
+        bool budgetControlsEnabled = true,
+        decimal userLimitUsd = UserLimitUsd) : GenerationJobsApiFactory
     {
         public CountingDocumentProvider DocumentProvider { get; } = new();
+        public CountingPaidChatProvider PaidChatProvider { get; } = new(failChatWithoutReceipt);
         protected override bool WorkerEnabled => false;
         protected override bool DocumentEnabled => true;
 
@@ -570,11 +907,19 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
             builder.UseSetting("Database:ApplyMigrations", "false");
             builder.UseSetting("Billing:CustomerChargingEnabled", "false");
             builder.UseSetting("PublicFreeTier:Enabled", "false");
-            builder.UseSetting("UsageControls:GuardrailsEnabled", "true");
+            builder.UseSetting("UsageControls:GuardrailsEnabled", budgetControlsEnabled.ToString());
             builder.UseSetting("UsageControls:RejectUnknownEstimates", "true");
-            builder.UseSetting("GenerationBudget:Enabled", "true");
+            builder.UseSetting("GenerationBudget:Enabled", budgetControlsEnabled.ToString());
             builder.UseSetting("GenerationBudget:RejectUnknownEstimates", "true");
-            builder.UseSetting("GenerationBudget:UserEstimatedCostCeilingUsd", UserLimitUsd.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+            builder.UseSetting("GenerationBudget:UserEstimatedCostCeilingUsd", userLimitUsd.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+            builder.UseSetting("Ai:OpenAI:Enabled", "true");
+            builder.UseSetting("Ai:OpenAI:ApiKey", "synthetic-test-only-not-a-credential");
+            builder.UseSetting("Ai:AllowMockProvider", "false");
+            builder.UseSetting("Ai:DefaultChatTier", "Advanced");
+            builder.UseSetting("Ai:ContextBudgetTokens", "30000");
+            builder.UseSetting("Ai:MaxChatOutputTokens", "2048");
+            if (invalidChatPrice)
+                builder.UseSetting("Ai:Models:gpt-5.6-sol:InputPricePerMillion", "-1");
             builder.UseSetting("DocumentGeneration:MaxOutputTokens", "4000");
             // This trusted server option yields exactly $0.60 at the configured 4,000-token bound.
             // The client cannot provide or override this estimate.
@@ -585,9 +930,41 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
                 services.AddDbContext<TaslimDbContext>(options => options.UseNpgsql(connectionString));
                 services.RemoveAll<IDocumentGenerationProvider>();
                 services.AddSingleton<IDocumentGenerationProvider>(DocumentProvider);
-                services.AddSingleton(requestGate);
-                services.AddSingleton<IStartupFilter, TwoRequestGateStartupFilter>();
+                services.RemoveAll<IAiProvider>();
+                services.AddSingleton<IAiProvider>(PaidChatProvider);
+                if (gateDocumentRequests || gateChatRequests)
+                    services.AddSingleton<IStartupFilter>(_ => new TwoRequestGateStartupFilter(requestGate, gateDocumentRequests, gateChatRequests));
             });
+        }
+    }
+
+    private sealed class CountingPaidChatProvider(bool failWithoutReceipt) : IAiProvider
+    {
+        private int calls;
+        public string Key => "openai";
+        public int Calls => Volatile.Read(ref calls);
+
+        public async IAsyncEnumerable<AiStreamEvent> StreamAsync(
+            AiChatRequest request,
+            AiProviderSelection selection,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref calls);
+            yield return new AiMessageDelta("Synthetic paid response.");
+            await Task.Yield();
+            if (failWithoutReceipt)
+                throw new InvalidOperationException("Synthetic provider disconnect after dispatch without trusted usage evidence.");
+            yield return new AiMessageCompleted(new AiUsageMetadata(
+                selection.ProviderKey,
+                selection.ModelKey,
+                InputTokens: 100_000,
+                CachedInputTokens: 0,
+                OutputTokens: 2_048,
+                EstimatedCost: null,
+                ActualCost: null,
+                LatencyMs: 1,
+                FinishReason: "completed",
+                IsTestResponse: false));
         }
     }
 
@@ -630,14 +1007,20 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
         }
     }
 
-    private sealed class TwoRequestGateStartupFilter(TwoRequestGate gate) : IStartupFilter
+    private sealed class TwoRequestGateStartupFilter(TwoRequestGate gate, bool gateDocumentRequests, bool gateChatRequests) : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
             app.Use(async (context, nextMiddleware) =>
             {
-                if (HttpMethods.IsPost(context.Request.Method)
-                    && string.Equals(context.Request.Path, "/api/document-generation/jobs", StringComparison.OrdinalIgnoreCase))
+                var path = context.Request.Path.Value ?? string.Empty;
+                var isDocumentAdmission = gateDocumentRequests
+                    && string.Equals(path, "/api/document-generation/jobs", StringComparison.OrdinalIgnoreCase);
+                var isChatAdmission = gateChatRequests
+                    && path.StartsWith("/api/conversations/", StringComparison.OrdinalIgnoreCase)
+                    && (path.EndsWith("/messages", StringComparison.OrdinalIgnoreCase)
+                        || path.EndsWith("/messages/stream", StringComparison.OrdinalIgnoreCase));
+                if (HttpMethods.IsPost(context.Request.Method) && (isDocumentAdmission || isChatAdmission))
                     await gate.WaitAsync(context.RequestAborted);
                 await nextMiddleware();
             });
