@@ -908,6 +908,144 @@ public sealed class BillingDebitLotAttributionTests
         Assert.False(await verify.CreditLedgerAllocations.AnyAsync(a => a.CreditLedgerEntryId == movement.Id));
     }
 
+    [DisposablePostgresFact]
+    public async Task Postgres_direct_entitlement_attribution_must_match_the_movement_workspace()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(30, 0, migrate: true);
+        await using var verify = new TaslimDbContext(scenario.ContextOptions());
+        var otherWorkspaceId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        verify.Workspaces.Add(new Workspace
+        {
+            Id = otherWorkspaceId, Name = "Direct-attribution test workspace", Slug = $"direct-{otherWorkspaceId:N}",
+            Type = WorkspaceType.Personal, CreatedAt = now, UpdatedAt = now,
+        });
+        var foreignEntitlement = new CreditEntitlement
+        {
+            Id = Guid.NewGuid(), WorkspaceId = otherWorkspaceId, Type = CreditEntitlementType.Purchased,
+            GrantedCredits = 7, GrantedAt = now, IdempotencyKey = $"direct-workspace:{Guid.NewGuid():N}", CreatedAt = now,
+        };
+        var foreignGrant = new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(), WorkspaceId = otherWorkspaceId, CreditEntitlementId = foreignEntitlement.Id,
+            Type = CreditLedgerEntryType.Grant, Amount = 7, IdempotencyKey = $"direct-grant:{Guid.NewGuid():N}",
+            Reason = "Synthetic foreign entitlement grant", CreatedAt = now,
+        };
+        verify.CreditEntitlements.Add(foreignEntitlement);
+        verify.CreditLedgerEntries.Add(foreignGrant);
+        await verify.SaveChangesAsync();
+        var localEntry = await verify.CreditLedgerEntries
+            .Where(entry => entry.WorkspaceId == scenario.WorkspaceId && entry.CreditEntitlementId.HasValue)
+            .Select(entry => new { entry.Id, entry.CreditEntitlementId }).FirstAsync();
+        var localEntryId = localEntry.Id;
+        var localEntitlementId = localEntry.CreditEntitlementId!.Value;
+
+        // Deferred validation must inspect the final row state, not an earlier
+        // event image from a temporary edit restored before commit.
+        await using (var restoredMovement = new TaslimDbContext(scenario.ContextOptions()))
+        await using (var transaction = await restoredMovement.Database.BeginTransactionAsync())
+        {
+            await restoredMovement.CreditLedgerEntries.Where(entry => entry.Id == localEntryId)
+                .ExecuteUpdateAsync(set => set.SetProperty(entry => entry.CreditEntitlementId, foreignEntitlement.Id));
+            await restoredMovement.CreditLedgerEntries.Where(entry => entry.Id == localEntryId)
+                .ExecuteUpdateAsync(set => set.SetProperty(entry => entry.CreditEntitlementId, localEntitlementId));
+            await transaction.CommitAsync();
+        }
+        await using (var restoredEntitlement = new TaslimDbContext(scenario.ContextOptions()))
+        await using (var transaction = await restoredEntitlement.Database.BeginTransactionAsync())
+        {
+            await restoredEntitlement.CreditEntitlements.Where(entitlement => entitlement.Id == foreignEntitlement.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(entitlement => entitlement.WorkspaceId, scenario.WorkspaceId));
+            await restoredEntitlement.CreditEntitlements.Where(entitlement => entitlement.Id == foreignEntitlement.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(entitlement => entitlement.WorkspaceId, otherWorkspaceId));
+            await transaction.CommitAsync();
+        }
+
+        async Task RejectAtCommitAsync(Func<TaslimDbContext, Task> stage)
+        {
+            await using var db = new TaslimDbContext(scenario.ContextOptions());
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await stage(db);
+            await db.SaveChangesAsync();
+            var error = await Assert.ThrowsAsync<PostgresException>(() => transaction.CommitAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+            Assert.Equal("CK_CreditLedgerEntries_EntitlementWorkspace", error.ConstraintName);
+        }
+
+        await RejectAtCommitAsync(db =>
+        {
+            db.CreditLedgerEntries.Add(new CreditLedgerEntry
+            {
+                Id = Guid.NewGuid(), WorkspaceId = scenario.WorkspaceId, CreditEntitlementId = foreignEntitlement.Id,
+                Type = CreditLedgerEntryType.Grant, Amount = 7, IdempotencyKey = $"mismatch-insert:{Guid.NewGuid():N}",
+                Reason = "Synthetic cross-workspace direct attribution", CreatedAt = now,
+            });
+            return Task.CompletedTask;
+        });
+        await RejectAtCommitAsync(db => db.CreditLedgerEntries.Where(entry => entry.Id == localEntryId)
+            .ExecuteUpdateAsync(set => set.SetProperty(entry => entry.CreditEntitlementId, foreignEntitlement.Id)));
+        await RejectAtCommitAsync(db => db.CreditEntitlements.Where(entitlement => entitlement.Id == foreignEntitlement.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(entitlement => entitlement.WorkspaceId, scenario.WorkspaceId)));
+    }
+
+    [DisposablePostgresFact]
+    public async Task Postgres_concurrent_direct_attribution_and_entitlement_move_cannot_cross_workspaces()
+    {
+        await using var scenario = await PostgresBillingScenario.CreateAsync(30, 0, migrate: true);
+        await using var setup = new TaslimDbContext(scenario.ContextOptions());
+        var otherWorkspaceId = Guid.NewGuid();
+        var raceEntitlementId = Guid.NewGuid();
+        var movementKey = $"direct-race:{Guid.NewGuid():N}";
+        setup.Workspaces.Add(new Workspace
+        {
+            Id = otherWorkspaceId, Name = "Direct concurrency workspace", Slug = $"direct-race-{otherWorkspaceId:N}",
+            Type = WorkspaceType.Personal, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        });
+        setup.CreditEntitlements.Add(new CreditEntitlement
+        {
+            Id = raceEntitlementId, WorkspaceId = scenario.WorkspaceId, Type = CreditEntitlementType.Purchased,
+            GrantedCredits = 1, GrantedAt = DateTime.UtcNow, IdempotencyKey = $"direct-race-entitlement:{Guid.NewGuid():N}",
+            CreatedAt = DateTime.UtcNow,
+        });
+        await setup.SaveChangesAsync();
+
+        await using var move = new TaslimDbContext(scenario.ContextOptions());
+        await using var attach = new TaslimDbContext(scenario.ContextOptions());
+        await using var verify = new TaslimDbContext(scenario.ContextOptions());
+        await using var moveTransaction = await move.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        await using var attachTransaction = await attach.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        await move.CreditEntitlements.Where(entitlement => entitlement.Id == raceEntitlementId)
+            .ExecuteUpdateAsync(set => set.SetProperty(entitlement => entitlement.WorkspaceId, otherWorkspaceId));
+        attach.CreditLedgerEntries.Add(new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(), WorkspaceId = scenario.WorkspaceId,
+            CreditEntitlementId = raceEntitlementId, Type = CreditLedgerEntryType.Debit,
+            Amount = -1, IdempotencyKey = movementKey,
+            Reason = "Synthetic concurrent direct attribution", CreatedAt = DateTime.UtcNow,
+        });
+        var insertion = attach.SaveChangesAsync();
+        var moverPid = ((NpgsqlConnection)move.Database.GetDbConnection()).ProcessID;
+        var writerPid = ((NpgsqlConnection)attach.Database.GetDbConnection()).ProcessID;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (!await verify.Database.SqlQuery<bool>(
+            $"SELECT {moverPid} = ANY(pg_catalog.pg_blocking_pids({writerPid})) AS \"Value\"").SingleAsync(timeout.Token))
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+
+        await moveTransaction.CommitAsync();
+        await insertion;
+        var error = await Assert.ThrowsAsync<PostgresException>(() => attachTransaction.CommitAsync());
+        Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+        Assert.Equal("CK_CreditLedgerEntries_EntitlementWorkspace", error.ConstraintName);
+
+        var entitlementWorkspace = await verify.CreditEntitlements.Where(entitlement => entitlement.Id == raceEntitlementId)
+            .Select(entitlement => entitlement.WorkspaceId).SingleAsync();
+        var attachedMovement = await verify.CreditLedgerEntries.AnyAsync(entry => entry.IdempotencyKey == movementKey);
+        Assert.Equal(otherWorkspaceId, entitlementWorkspace);
+        Assert.False(attachedMovement);
+    }
+
     private static async Task AssertConcurrentAllocationSetsAsync(
         PostgresBillingScenario scenario, IsolationLevel isolation, string expectedRejection)
     {
@@ -964,6 +1102,7 @@ public sealed class BillingDebitLotAttributionTests
         const string previousMigration = "20261127200658_RecordProviderFinalizationOutcome";
         const string allocationMigration = "20261129155309_AddCreditLedgerSplitAllocations";
         const string integrityMigration = "20261130063500_EnforceCreditAllocationIntegrity";
+        const string directWorkspaceMigration = "20261203022300_EnforceDirectCreditEntitlementWorkspaceIntegrity";
         var rawConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"billing_migration_{Guid.NewGuid():N}";
         var adminBuilder = new NpgsqlConnectionStringBuilder(rawConnectionString) { Pooling = false };
@@ -1063,6 +1202,7 @@ public sealed class BillingDebitLotAttributionTests
                 .Where(item => item.CreditLedgerEntryId == historical.Id).ToListAsync());
             Assert.Contains(allocationMigration, await db.Database.GetAppliedMigrationsAsync());
             Assert.Contains(integrityMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Contains(directWorkspaceMigration, await db.Database.GetAppliedMigrationsAsync());
 
             var expiredEntitlement = new CreditEntitlement
             {
@@ -1115,6 +1255,7 @@ public sealed class BillingDebitLotAttributionTests
             db.ChangeTracker.Clear();
             Assert.DoesNotContain(allocationMigration, await db.Database.GetAppliedMigrationsAsync());
             Assert.DoesNotContain(integrityMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.DoesNotContain(directWorkspaceMigration, await db.Database.GetAppliedMigrationsAsync());
             Assert.False(await db.Database.SqlQueryRaw<bool>(
                 "SELECT to_regclass('\"CreditLedgerAllocations\"') IS NOT NULL AS \"Value\"").SingleAsync());
             Assert.Equal(before, ToLedgerRow(await db.CreditLedgerEntries.AsNoTracking()
@@ -1129,6 +1270,7 @@ public sealed class BillingDebitLotAttributionTests
             db.ChangeTracker.Clear();
             Assert.Contains(allocationMigration, await db.Database.GetAppliedMigrationsAsync());
             Assert.Contains(integrityMigration, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Contains(directWorkspaceMigration, await db.Database.GetAppliedMigrationsAsync());
             Assert.True(await db.Database.SqlQueryRaw<bool>(
                 "SELECT to_regclass('\"CreditLedgerAllocations\"') IS NOT NULL AS \"Value\"").SingleAsync());
             Assert.Equal(0, await db.CreditLedgerAllocations.CountAsync());
