@@ -701,6 +701,7 @@ public sealed class GenerationProviderAttempt
     public string? ProviderSpendReceiptCurrency { get; set; }
     public string? ProviderSpendReceiptSource { get; set; }
     public DateTime? ProviderSpendReceiptVerifiedAt { get; set; }
+    public DateTime ProviderSpendReceiptLastCheckedAt { get; set; } = DateTime.UnixEpoch;
     public string? CostEstimateJson { get; set; }
     public string? FailureCode { get; set; }
     public string? PricingVersion { get; set; }

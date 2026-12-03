@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
@@ -67,6 +68,221 @@ public sealed class ProviderSpendPendingSettlementTests
     }
 
     [Fact]
+    public async Task Successful_job_keeps_reservation_pending_until_each_dispatched_attempt_has_its_own_receipt()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        await using var db = new TaslimDbContext(dbOptions);
+        await db.Database.EnsureCreatedAsync();
+
+        var now = DateTime.UtcNow;
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = $"multi-attempt-{Guid.NewGuid():N}", DisplayName = "Synthetic owner" };
+        var workspace = new Workspace { Id = Guid.NewGuid(), Name = "Synthetic multi-attempt settlement", Slug = Guid.NewGuid().ToString("N"), Type = WorkspaceType.Personal };
+        var job = NewJob(user.Id, workspace.Id, now, GenerationJobTypes.DocumentGenerate);
+        var firstAttempt = NewAttempt(job, now, hasAccountScope: true, attemptNumber: 1, provider: "synthetic-late-provider-a", accountKey: "synthetic-account-a");
+        var secondAttempt = NewAttempt(job, now.AddMilliseconds(1), hasAccountScope: true, attemptNumber: 2, provider: "synthetic-late-provider-b", accountKey: "synthetic-account-b");
+        db.AddRange(user, workspace, job, firstAttempt, secondAttempt);
+        await db.SaveChangesAsync();
+
+        var charging = new RecordingUsageChargingService();
+        var usage = CreateRealUsageService(db, charging);
+        var reservation = await usage.BeginAsync(job, estimatedProviderCostUsd: 1.00m);
+        var verifier = new SyntheticLateReceiptVerifier();
+        verifier.ReceiptCosts[firstAttempt.Id] = 0.21m;
+        verifier.ReceiptCosts[secondAttempt.Id] = 0.34m;
+        verifier.UnverifiableAttemptIds.Add(secondAttempt.Id);
+        var reconciler = CreateReconciler(db, verifier, usage);
+
+        var firstSweep = await reconciler.ReconcileSuccessfulPendingAsync();
+
+        Assert.Equal(0, firstSweep);
+        Assert.Equal(2, verifier.CallCount);
+        Assert.Equal(0, charging.CallCount);
+        var pendingAfterFirstSweep = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, pendingAfterFirstSweep.Status);
+        Assert.False(pendingAfterFirstSweep.ProviderCostKnown);
+        Assert.Equal(0m, pendingAfterFirstSweep.ProviderCostUsd);
+        Assert.Equal(0m, pendingAfterFirstSweep.ChargedAmount);
+        Assert.Equal(0m, pendingAfterFirstSweep.ReversedAmount);
+        Assert.False(pendingAfterFirstSweep.IsBillable);
+
+        var firstPersisted = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == firstAttempt.Id);
+        var secondPending = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == secondAttempt.Id);
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(firstPersisted));
+        Assert.Equal(0.21m, firstPersisted.ActualProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.Succeeded, firstPersisted.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, secondPending.Status);
+        Assert.False(secondPending.ProviderSpendReceiptVerified);
+        AssertRequestMatches(verifier.Requests.Single(item => item.ProviderAttemptId == firstAttempt.Id), job, firstAttempt);
+        AssertRequestMatches(verifier.Requests.Single(item => item.ProviderAttemptId == secondAttempt.Id), job, secondAttempt);
+
+        verifier.UnverifiableAttemptIds.Remove(secondAttempt.Id);
+        var secondSweep = await reconciler.ReconcileSuccessfulPendingAsync();
+
+        Assert.Equal(1, secondSweep);
+        Assert.Equal(1, verifier.Requests.Count(item => item.ProviderAttemptId == firstAttempt.Id));
+        Assert.Equal(2, verifier.Requests.Count(item => item.ProviderAttemptId == secondAttempt.Id));
+        var settledAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == job.Id)
+            .OrderBy(item => item.AttemptNumber)
+            .ToListAsync();
+        Assert.All(settledAttempts, item => Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(item)));
+        Assert.Equal(new[] { 0.21m, 0.34m }, settledAttempts.Select(item => item.ActualProviderCostUsd!.Value));
+        Assert.NotEqual(settledAttempts[0].ProviderSpendReceiptId, settledAttempts[1].ProviderSpendReceiptId);
+
+        var completed = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id);
+        Assert.Equal(UsageTransactionStatus.Completed, completed.Status);
+        Assert.True(completed.ProviderCostKnown);
+        Assert.Equal(0.55m, completed.ProviderCostUsd);
+        Assert.Equal(5.50m, completed.ChargedAmount);
+        Assert.Equal(0m, completed.ReversedAmount);
+        Assert.True(completed.IsBillable);
+        Assert.Equal(UsageCostBasis.Actual, completed.CostBasis);
+        Assert.Equal(1, charging.CallCount);
+
+        Assert.Equal(0, await reconciler.ReconcileSuccessfulPendingAsync());
+        Assert.Equal(1, charging.CallCount);
+        Assert.Equal(5.50m, (await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id)).ChargedAmount);
+    }
+
+    [Fact]
+    public async Task Unverified_attempt_from_a_prior_job_claim_blocks_total_settlement()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        await using var db = new TaslimDbContext(dbOptions);
+        await db.Database.EnsureCreatedAsync();
+
+        var now = DateTime.UtcNow;
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = $"prior-claim-{Guid.NewGuid():N}", DisplayName = "Synthetic owner" };
+        var workspace = new Workspace { Id = Guid.NewGuid(), Name = "Synthetic prior-claim settlement", Slug = Guid.NewGuid().ToString("N"), Type = WorkspaceType.Personal };
+        var job = NewJob(user.Id, workspace.Id, now, GenerationJobTypes.DocumentGenerate);
+        var priorClaimAttempt = NewAttempt(job, now, hasAccountScope: true, attemptNumber: 1, provider: "synthetic-late-provider-a", accountKey: "synthetic-prior-claim-account");
+        priorClaimAttempt.JobConcurrencyToken = Guid.NewGuid();
+        var currentClaimAttempt = NewAttempt(job, now.AddMilliseconds(1), hasAccountScope: true, attemptNumber: 2, provider: "synthetic-late-provider-b", accountKey: "synthetic-current-claim-account");
+        db.AddRange(user, workspace, job, priorClaimAttempt, currentClaimAttempt);
+        await db.SaveChangesAsync();
+
+        var charging = new RecordingUsageChargingService();
+        var usage = CreateRealUsageService(db, charging);
+        var reservation = await usage.BeginAsync(job, estimatedProviderCostUsd: 1.00m);
+        var verifier = new SyntheticLateReceiptVerifier();
+        verifier.ReceiptCosts[currentClaimAttempt.Id] = 0.21m;
+        var reconciler = CreateReconciler(db, verifier, usage);
+
+        var settled = await reconciler.ReconcileSuccessfulPendingAsync();
+
+        Assert.Equal(0, settled);
+        Assert.Equal(1, verifier.CallCount);
+        AssertRequestMatches(verifier.Requests.Single(), job, currentClaimAttempt);
+        var persistedPriorClaim = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == priorClaimAttempt.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, persistedPriorClaim.Status);
+        Assert.False(persistedPriorClaim.ProviderSpendReceiptVerified);
+        var persistedCurrentClaim = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == currentClaimAttempt.Id);
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(persistedCurrentClaim));
+        Assert.Equal(0.21m, persistedCurrentClaim.ActualProviderCostUsd);
+
+        var pending = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, pending.Status);
+        Assert.False(pending.ProviderCostKnown);
+        Assert.Equal(0m, pending.ProviderCostUsd);
+        Assert.Equal(0m, pending.ChargedAmount);
+        Assert.False(pending.IsBillable);
+        Assert.Equal(0, charging.CallCount);
+    }
+
+    [Fact]
+    public async Task Repeated_recovery_scopes_rotate_past_twenty_unverifiable_attempts()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        var now = DateTime.UtcNow;
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = $"fair-reconcile-{Guid.NewGuid():N}", DisplayName = "Synthetic owner" };
+        var workspace = new Workspace { Id = Guid.NewGuid(), Name = "Synthetic fair reconciliation", Slug = Guid.NewGuid().ToString("N"), Type = WorkspaceType.Personal };
+        var jobs = Enumerable.Range(0, 21)
+            .Select(index => NewJob(user.Id, workspace.Id, now.AddSeconds(index)))
+            .ToArray();
+        var attempts = jobs.Select((job, index) => NewAttempt(
+            job,
+            now.AddMinutes(-30).AddSeconds(index),
+            hasAccountScope: true,
+            provider: index < 20 ? "synthetic-unknown-provider" : "synthetic-late-provider",
+            accountKey: $"synthetic-fair-account-{index:D2}"))
+            .ToArray();
+
+        await using (var seedDb = new TaslimDbContext(dbOptions))
+        {
+            await seedDb.Database.EnsureCreatedAsync();
+            seedDb.AddRange(user, workspace);
+            seedDb.AddRange(jobs);
+            seedDb.AddRange(attempts);
+            await seedDb.SaveChangesAsync();
+            var seedUsage = CreateRealUsageService(seedDb, new RecordingUsageChargingService());
+            foreach (var job in jobs)
+                await seedUsage.BeginAsync(job, estimatedProviderCostUsd: 1.00m);
+        }
+
+        var charging = new RecordingUsageChargingService();
+        var verifier = new SyntheticLateReceiptVerifier();
+        verifier.ReceiptCosts[attempts[20].Id] = 0.42m;
+
+        int firstSweep;
+        await using (var firstScopeDb = new TaslimDbContext(dbOptions))
+        {
+            var firstScopeUsage = CreateRealUsageService(firstScopeDb, charging);
+            firstSweep = await CreateReconciler(firstScopeDb, verifier, firstScopeUsage).ReconcileSuccessfulPendingAsync();
+        }
+
+        Assert.Equal(0, firstSweep);
+        Assert.Equal(0, verifier.CallCount);
+        await using (var checkDb = new TaslimDbContext(dbOptions))
+        {
+            var checkedAt = await checkDb.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.Id != attempts[20].Id)
+                .Select(item => item.ProviderSpendReceiptLastCheckedAt)
+                .ToListAsync();
+            Assert.Equal(20, checkedAt.Count);
+            Assert.All(checkedAt, item => Assert.True(item > DateTime.UnixEpoch));
+        }
+
+        int secondSweep;
+        await using (var secondScopeDb = new TaslimDbContext(dbOptions))
+        {
+            var secondScopeUsage = CreateRealUsageService(secondScopeDb, charging);
+            secondSweep = await CreateReconciler(secondScopeDb, verifier, secondScopeUsage).ReconcileSuccessfulPendingAsync();
+        }
+
+        Assert.Equal(1, secondSweep);
+        Assert.Equal(1, verifier.Requests.Count(item => item.ProviderAttemptId == attempts[20].Id));
+        AssertRequestMatches(
+            verifier.Requests.Single(item => item.ProviderAttemptId == attempts[20].Id),
+            jobs[20],
+            attempts[20]);
+        Assert.Equal(1, charging.CallCount);
+
+        await using var assertionDb = new TaslimDbContext(dbOptions);
+        var stillUnknown = await assertionDb.UsageTransactions.AsNoTracking()
+            .Where(item => item.GenerationJobId != jobs[20].Id)
+            .ToListAsync();
+        Assert.Equal(20, stillUnknown.Count);
+        Assert.All(stillUnknown, item =>
+        {
+            Assert.Equal(UsageTransactionStatus.Pending, item.Status);
+            Assert.False(item.ProviderCostKnown);
+            Assert.Equal(0m, item.ChargedAmount);
+            Assert.False(item.IsBillable);
+        });
+        var recovered = await assertionDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobs[20].Id);
+        Assert.Equal(UsageTransactionStatus.Completed, recovered.Status);
+        Assert.Equal(0.42m, recovered.ProviderCostUsd);
+        Assert.Equal(4.20m, recovered.ChargedAmount);
+        Assert.True(recovered.IsBillable);
+    }
+
+    [Fact]
     public async Task Unscoped_pending_attempt_is_not_given_an_inferred_provider_account()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -110,12 +326,12 @@ public sealed class ProviderSpendPendingSettlementTests
         Assert.False(persistedUsage.ProviderCostKnown);
     }
 
-    private static GenerationJob NewJob(Guid userId, Guid workspaceId, DateTime now) => new()
+    private static GenerationJob NewJob(Guid userId, Guid workspaceId, DateTime now, string jobType = GenerationJobTypes.MusicGenerate) => new()
     {
         Id = Guid.NewGuid(),
         WorkspaceId = workspaceId,
         CreatedByUserId = userId,
-        JobType = GenerationJobTypes.MusicGenerate,
+        JobType = jobType,
         Status = GenerationJobStatus.Succeeded,
         EstimatedProviderCostUsd = 0.50m,
         EstimatedProviderCostKnown = true,
@@ -126,18 +342,24 @@ public sealed class ProviderSpendPendingSettlementTests
         CompletedAt = now,
     };
 
-    private static GenerationProviderAttempt NewAttempt(GenerationJob job, DateTime now, bool hasAccountScope) => new()
+    private static GenerationProviderAttempt NewAttempt(
+        GenerationJob job,
+        DateTime now,
+        bool hasAccountScope,
+        int attemptNumber = 1,
+        string provider = "synthetic-late-provider",
+        string? accountKey = null) => new()
     {
         Id = Guid.NewGuid(),
         GenerationJobId = job.Id,
         JobConcurrencyToken = job.ConcurrencyToken,
-        IdempotencyKey = $"generation:{job.Id:N}:attempt:1",
-        FinalizationKey = $"generation:{job.Id:N}:attempt:1",
+        IdempotencyKey = $"generation:{job.Id:N}:attempt:{attemptNumber}",
+        FinalizationKey = $"generation:{job.Id:N}:attempt:{attemptNumber}",
         Capability = job.JobType,
-        AttemptNumber = 1,
-        Provider = "synthetic-late-provider",
-        ProviderAccountKey = hasAccountScope ? "synthetic-test-account" : null,
-        ProviderExecutionId = "synthetic-execution-123",
+        AttemptNumber = attemptNumber,
+        Provider = provider,
+        ProviderAccountKey = hasAccountScope ? accountKey ?? "synthetic-test-account" : null,
+        ProviderExecutionId = $"synthetic-execution-{attemptNumber}",
         Status = GenerationProviderAttemptStatus.SpendPending,
         ResultClassification = "SpendPending",
         EstimatedProviderCostUsd = 0.50m,
@@ -172,15 +394,21 @@ public sealed class ProviderSpendPendingSettlementTests
 
     private sealed class SyntheticLateReceiptVerifier : IProviderSpendReceiptVerifier
     {
-        public int CallCount { get; private set; }
-        public ProviderSpendReceiptVerificationRequest? LastRequest { get; private set; }
-        public bool CanVerify(string providerKey) => providerKey == "synthetic-late-provider";
+        public HashSet<Guid> UnverifiableAttemptIds { get; } = [];
+        public Dictionary<Guid, decimal> ReceiptCosts { get; } = [];
+        public List<ProviderSpendReceiptVerificationRequest> Requests { get; } = [];
+        public int CallCount => Requests.Count;
+        public ProviderSpendReceiptVerificationRequest? LastRequest => Requests.LastOrDefault();
+        public bool CanVerify(string providerKey) => providerKey.StartsWith("synthetic-late-provider", StringComparison.Ordinal);
 
         public Task<VerifiedProviderSpendReceipt?> VerifyAsync(ProviderSpendReceiptVerificationRequest request, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            CallCount++;
-            LastRequest = request;
+            Requests.Add(request);
+            if (UnverifiableAttemptIds.Contains(request.ProviderAttemptId))
+                return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+            var finalCost = ReceiptCosts.GetValueOrDefault(request.ProviderAttemptId, 0.21m);
             return Task.FromResult<VerifiedProviderSpendReceipt?>(new VerifiedProviderSpendReceipt(
                 request.GenerationJobId,
                 request.ProviderAttemptId,
@@ -188,12 +416,61 @@ public sealed class ProviderSpendPendingSettlementTests
                 request.ProviderKey,
                 request.ProviderAccountKey!,
                 request.ProviderExecutionId,
-                "synthetic-late-receipt-123",
+                $"synthetic-late-receipt-{request.ProviderAttemptId:N}",
                 UsageCurrencies.Usd,
                 ProviderSpendReceiptKind.FinalCost,
-                0.21m,
-                new string('B', 64),
+                finalCost,
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(request.ProviderAttemptId.ToString("N")))),
                 ProviderSpendReceiptSource.AuthenticatedReadback));
+        }
+    }
+
+    private static IGenerationJobUsageService CreateRealUsageService(TaslimDbContext db, RecordingUsageChargingService charging)
+    {
+        var ledger = new UsageLedgerService(
+            db,
+            new AiCostCalculator(new AiModelCatalog(new ConfigurationBuilder().Build())),
+            charging,
+            new UsageCostControl(db, Options.Create(new UsageControlOptions()), NullLogger<UsageCostControl>.Instance),
+            NullLogger<UsageLedgerService>.Instance);
+        return new GenerationJobUsageService(ledger);
+    }
+
+    private static ProviderSpendPendingSettlementService CreateReconciler(
+        TaslimDbContext db,
+        SyntheticLateReceiptVerifier verifier,
+        IGenerationJobUsageService usage)
+    {
+        var budget = new GenerationBudgetService(
+            db,
+            Options.Create(new GenerationBudgetOptions()),
+            NullLogger<GenerationBudgetService>.Instance,
+            [verifier]);
+        return new ProviderSpendPendingSettlementService(db, budget, usage, NullLogger<ProviderSpendPendingSettlementService>.Instance);
+    }
+
+    private static void AssertRequestMatches(
+        ProviderSpendReceiptVerificationRequest request,
+        GenerationJob job,
+        GenerationProviderAttempt attempt)
+    {
+        Assert.Equal(job.Id, request.GenerationJobId);
+        Assert.Equal(job.ConcurrencyToken, request.JobConcurrencyToken);
+        Assert.Equal(attempt.Id, request.ProviderAttemptId);
+        Assert.Equal(attempt.Provider, request.ProviderKey);
+        Assert.Equal(attempt.ProviderAccountKey, request.ProviderAccountKey);
+        Assert.Equal(attempt.ProviderExecutionId, request.ProviderExecutionId);
+        Assert.Equal(attempt.IdempotencyKey, request.AttemptIdempotencyKey);
+    }
+
+    private sealed class RecordingUsageChargingService : IUsageChargingService
+    {
+        public int CallCount { get; private set; }
+
+        public decimal CalculateCustomerCharge(UsageTransaction transaction)
+        {
+            CallCount++;
+            return transaction.ProviderCostUsd * 10m;
         }
     }
 

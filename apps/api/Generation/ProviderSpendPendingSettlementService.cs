@@ -8,9 +8,10 @@ namespace Taslim.Api.Generation;
 
 /// <summary>
 /// Settles provider spend that was unresolved when a successful job was published.
-/// This service never infers cost or account identity: it requires the durable account
-/// scope and delegates all evidence authentication and correlation to the configured
-/// provider receipt verifier.
+/// This service never infers cost or account identity: it requires a durable per-attempt
+/// account scope and delegates evidence authentication and correlation to the configured
+/// provider receipt verifier. The reservation is completed only after every possibly
+/// dispatched attempt for the successful job has a persisted authenticated receipt.
 /// </summary>
 public sealed class ProviderSpendPendingSettlementService(
     TaslimDbContext db,
@@ -19,58 +20,84 @@ public sealed class ProviderSpendPendingSettlementService(
     ILogger<ProviderSpendPendingSettlementService> logger)
 {
     private const int BatchSize = 20;
+    private const decimal MaximumStoredUsd = 9_999_999_999.99999999m;
 
     public async Task<int> ReconcileSuccessfulPendingAsync(CancellationToken cancellationToken = default)
     {
-        var candidates = await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(attempt => attempt.Status == GenerationProviderAttemptStatus.SpendPending
+        // A durable check timestamp rotates unknown rows behind rows not yet examined. Since
+        // the reconciler is scoped and recreated for each worker recovery sweep, fairness must
+        // live on the attempt row rather than in process-local state.
+        var candidateAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
                 && attempt.ProviderAccountKey != null
-                && attempt.GenerationJob.Status == GenerationJobStatus.Succeeded
-                && attempt.GenerationJob.ConcurrencyToken == attempt.JobConcurrencyToken)
-            .OrderBy(attempt => attempt.StartedAt)
+                && (attempt.Status == GenerationProviderAttemptStatus.SpendPending
+                    || attempt.Status == GenerationProviderAttemptStatus.Started
+                    || !attempt.ProviderSpendReceiptVerified)
+                && attempt.GenerationJob.Status == GenerationJobStatus.Succeeded)
+            .OrderBy(attempt => attempt.ProviderSpendReceiptLastCheckedAt)
+            .ThenBy(attempt => attempt.StartedAt)
             .ThenBy(attempt => attempt.Id)
             .Take(BatchSize)
-            .Select(attempt => new PendingSettlementCandidate(
-                attempt.Id,
-                attempt.GenerationJobId,
-                attempt.JobConcurrencyToken))
+            .Select(attempt => new PendingSettlementCandidate(attempt.Id, attempt.GenerationJobId))
             .ToListAsync(cancellationToken);
 
         var settledCount = 0;
-        foreach (var candidate in candidates)
+        var remainingReceiptLookups = BatchSize;
+        foreach (var candidate in candidateAttempts.DistinctBy(item => item.GenerationJobId))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (remainingReceiptLookups == 0) break;
+
             try
             {
                 var job = await db.GenerationJobs.AsNoTracking()
                     .SingleOrDefaultAsync(item => item.Id == candidate.GenerationJobId
-                        && item.Status == GenerationJobStatus.Succeeded
-                        && item.ConcurrencyToken == candidate.JobConcurrencyToken,
+                        && item.Status == GenerationJobStatus.Succeeded,
                         cancellationToken);
-                var observedAttempt = await db.GenerationProviderAttempts.AsNoTracking()
-                    .SingleOrDefaultAsync(item => item.Id == candidate.AttemptId
-                        && item.GenerationJobId == candidate.GenerationJobId
-                        && item.JobConcurrencyToken == candidate.JobConcurrencyToken
-                        && item.Status == GenerationProviderAttemptStatus.SpendPending
-                        && item.ProviderAccountKey != null,
+                if (job is null) continue;
+
+                // Include every attempt for this job, not just the first pending row and not
+                // just the current worker token. An old or unscoped possibly-dispatched attempt
+                // without a matching receipt is still unknown spend and blocks settlement.
+                var observedAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+                    .Where(item => item.GenerationJobId == candidate.GenerationJobId
+                        && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+                    .OrderBy(item => item.AttemptNumber)
+                    .ThenBy(item => item.Id)
+                    .ToListAsync(cancellationToken);
+                var receiptsByAttemptId = new Dictionary<Guid, VerifiedProviderSpendReceipt>();
+                foreach (var observedAttempt in observedAttempts)
+                {
+                    if (ProviderSpendReceiptValidation.IsPersistedAndValid(observedAttempt)) continue;
+
+                    // A missing durable account scope is not inferable from provider metadata.
+                    // Rotate the row for fairness, but do not call a verifier without scope.
+                    if (string.IsNullOrWhiteSpace(observedAttempt.ProviderAccountKey))
+                    {
+                        await MarkReceiptCheckAsync(observedAttempt, cancellationToken);
+                        continue;
+                    }
+                    if (remainingReceiptLookups == 0) break;
+
+                    remainingReceiptLookups--;
+                    var receipt = await budget.VerifyProviderSpendReceiptAsync(
+                        job,
+                        observedAttempt,
+                        CreateUntrustedAdapterHint(observedAttempt),
                         cancellationToken);
-                if (job is null || observedAttempt is null) continue;
+                    await MarkReceiptCheckAsync(observedAttempt, cancellationToken);
+                    if (receipt is not null && ProviderSpendReceiptValidation.Matches(observedAttempt, receipt))
+                        receiptsByAttemptId[observedAttempt.Id] = receipt;
+                }
 
-                var receipt = await budget.VerifyProviderSpendReceiptAsync(
-                    job,
-                    observedAttempt,
-                    CreateUntrustedAdapterHint(observedAttempt),
-                    cancellationToken);
-                if (receipt is null) continue;
-
-                // Recheck and serialize on the durable parent job before receipt and usage
-                // updates. Concurrent workers may perform readback together, but only the
-                // worker that still sees a pending attempt and reservation commits settlement.
+                // Serialize attempt proof persistence and the single usage-ledger completion on
+                // the durable successful parent job. Verification happens outside the lock; all
+                // receipts are re-correlated to their fresh durable attempt before finalization.
                 await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
                 var fenced = await db.GenerationJobs
                     .Where(item => item.Id == candidate.GenerationJobId
                         && item.Status == GenerationJobStatus.Succeeded
-                        && item.ConcurrencyToken == candidate.JobConcurrencyToken)
+                        && item.ConcurrencyToken == job.ConcurrencyToken)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
                 if (fenced == 0)
@@ -79,13 +106,6 @@ public sealed class ProviderSpendPendingSettlementService(
                     continue;
                 }
 
-                var attempt = await db.GenerationProviderAttempts
-                    .SingleOrDefaultAsync(item => item.Id == candidate.AttemptId
-                        && item.GenerationJobId == candidate.GenerationJobId
-                        && item.JobConcurrencyToken == candidate.JobConcurrencyToken
-                        && item.Status == GenerationProviderAttemptStatus.SpendPending
-                        && item.ProviderAccountKey != null,
-                        cancellationToken);
                 var usageTransaction = await db.UsageTransactions
                     .SingleOrDefaultAsync(item => item.GenerationJobId == candidate.GenerationJobId
                         && item.WorkspaceId == job.WorkspaceId
@@ -104,32 +124,98 @@ public sealed class ProviderSpendPendingSettlementService(
                         && item.ReversedAmount == 0m
                         && !item.IsBillable,
                         cancellationToken);
-                if (attempt is null || usageTransaction is null)
+                if (usageTransaction is null)
                 {
                     await transaction.RollbackAsync(cancellationToken);
                     continue;
                 }
 
-                var finalized = await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
-                    attempt,
-                    receipt,
-                    GenerationProviderAttemptStatus.Succeeded,
-                    cancellationToken: cancellationToken);
-                if (!finalized)
+                var currentAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+                    .Where(item => item.GenerationJobId == candidate.GenerationJobId
+                        && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+                    .OrderBy(item => item.AttemptNumber)
+                    .ThenBy(item => item.Id)
+                    .ToListAsync(cancellationToken);
+                foreach (var attempt in currentAttempts)
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    if (ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)
+                        || !receiptsByAttemptId.TryGetValue(attempt.Id, out var receipt))
+                        continue;
+
+                    // A receipt remains attached to its original attempt. A verified receipt for
+                    // one provider/account/execution can never stand in for another attempt.
+                    await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                        attempt,
+                        receipt,
+                        GenerationProviderAttemptStatus.Succeeded,
+                        cancellationToken: cancellationToken);
+                }
+
+                var settledAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+                    .Where(item => item.GenerationJobId == candidate.GenerationJobId
+                        && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+                    .OrderBy(item => item.AttemptNumber)
+                    .ThenBy(item => item.Id)
+                    .ToListAsync(cancellationToken);
+                if (settledAttempts.Count == 0
+                    || settledAttempts.Any(item => !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
+                {
+                    // Preserve any individually verified receipts while keeping the complete
+                    // customer reservation pending until every dispatched attempt is proven.
+                    await transaction.CommitAsync(cancellationToken);
                     continue;
                 }
 
-                var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(null, attempt, receipt);
+                decimal totalFinalCostUsd = 0m;
+                var totalFitsStorage = true;
+                foreach (var attempt in settledAttempts)
+                {
+                    if (attempt.ActualProviderCostUsd is not { } attemptCostUsd)
+                    {
+                        totalFitsStorage = false;
+                        break;
+                    }
+                    try
+                    {
+                        totalFinalCostUsd = checked(totalFinalCostUsd + attemptCostUsd);
+                    }
+                    catch (OverflowException)
+                    {
+                        totalFitsStorage = false;
+                        break;
+                    }
+                    if (totalFinalCostUsd > MaximumStoredUsd)
+                    {
+                        totalFitsStorage = false;
+                        break;
+                    }
+                }
+                if (!totalFitsStorage)
+                {
+                    logger.LogWarning(
+                        "Verified provider receipts exceed the supported aggregate USD range; the customer reservation remains held. JobId={JobId}",
+                        candidate.GenerationJobId);
+                    await transaction.CommitAsync(cancellationToken);
+                    continue;
+                }
+
+                var representative = settledAttempts.FirstOrDefault(item =>
+                    item.ProviderSpendReceiptKind == ProviderSpendReceiptKind.FinalCost.ToString())
+                    ?? settledAttempts[0];
+                var representativeReceipt = CreatePersistedReceipt(representative);
+                var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(
+                    null,
+                    representative,
+                    representativeReceipt,
+                    totalFinalCostUsd);
                 await usage.CompleteAsync(usageTransaction, verifiedUsage, hasBillableAsset: true, cancellationToken: cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
                 settledCount++;
                 logger.LogInformation(
-                    "Late provider spend receipt settled for a successful generation. JobId={JobId}; AttemptId={AttemptId}; Provider={Provider}",
+                    "Late provider spend receipts settled for a successful generation. JobId={JobId}; AttemptCount={AttemptCount}; ProviderCostUsd={ProviderCostUsd}",
                     candidate.GenerationJobId,
-                    candidate.AttemptId,
-                    attempt.Provider);
+                    settledAttempts.Count,
+                    totalFinalCostUsd);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -146,6 +232,31 @@ public sealed class ProviderSpendPendingSettlementService(
 
         return settledCount;
     }
+
+    private async Task MarkReceiptCheckAsync(GenerationProviderAttempt attempt, CancellationToken cancellationToken)
+    {
+        var checkedAt = DateTime.UtcNow;
+        await db.GenerationProviderAttempts
+            .Where(item => item.Id == attempt.Id
+                && item.JobConcurrencyToken == attempt.JobConcurrencyToken
+                && item.Status == attempt.Status)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.ProviderSpendReceiptLastCheckedAt, checkedAt), cancellationToken);
+    }
+
+    private static VerifiedProviderSpendReceipt CreatePersistedReceipt(GenerationProviderAttempt attempt) => new(
+        attempt.GenerationJobId,
+        attempt.Id,
+        attempt.JobConcurrencyToken,
+        attempt.Provider,
+        attempt.ProviderAccountKey!,
+        attempt.ProviderExecutionId,
+        attempt.ProviderSpendReceiptId!,
+        attempt.ProviderSpendReceiptCurrency!,
+        Enum.Parse<ProviderSpendReceiptKind>(attempt.ProviderSpendReceiptKind!, ignoreCase: false),
+        attempt.ActualProviderCostUsd!.Value,
+        attempt.ProviderSpendReceiptDigest!,
+        Enum.Parse<ProviderSpendReceiptSource>(attempt.ProviderSpendReceiptSource!, ignoreCase: false));
 
     private static AiUsageMetadata? CreateUntrustedAdapterHint(GenerationProviderAttempt attempt)
     {
@@ -168,5 +279,5 @@ public sealed class ProviderSpendPendingSettlementService(
             SafeMetadataJson: attempt.SafeMetadataJson);
     }
 
-    private sealed record PendingSettlementCandidate(Guid AttemptId, Guid GenerationJobId, Guid JobConcurrencyToken);
+    private sealed record PendingSettlementCandidate(Guid AttemptId, Guid GenerationJobId);
 }
