@@ -7,6 +7,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Movies;
 
@@ -185,6 +186,7 @@ public sealed record MovieDialogueVoiceProviderResult(
 public interface IMovieDialogueVoiceProvider
 {
     string Key { get; }
+    GenerationCostEstimate EstimateCost(int textCharacters) => GenerationCostEstimate.Unknown("movie_dialogue_price_unavailable");
     Task<MovieDialogueVoiceProviderResult> GenerateAsync(MovieDialogueVoiceProviderRequest request, CancellationToken cancellationToken = default);
 }
 
@@ -231,6 +233,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
     ILogger<MovieDialogueVoiceGenerationJobHandler> logger) : IGenerationJobHandler
 {
     private readonly MovieDialogueVoiceOptions settings = options.Value;
+    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.MovieDialogueVoiceGenerate, StringComparison.OrdinalIgnoreCase);
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
@@ -249,6 +252,13 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
         if (!settings.Enabled) throw new MovieDialogueVoiceProviderUnavailableException();
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
         if (provider is null) throw new MovieDialogueVoiceProviderUnavailableException();
+        if (job.EstimatedProviderCostKnown == true)
+        {
+            var currentQuote = provider.EstimateCost(input.Text.Length);
+            if (currentQuote is not { IsKnown: true, Currency: UsageCurrencies.Usd, AmountUsd: > 0m }
+                || !job.EstimatedProviderCostUsd.HasValue || currentQuote.AmountUsd > job.EstimatedProviderCostUsd)
+                throw new MovieDialogueVoiceProviderUnavailableException();
+        }
         progress.Report(15);
         var started = DateTime.UtcNow;
         var generated = await provider.GenerateAsync(new MovieDialogueVoiceProviderRequest(
@@ -417,7 +427,10 @@ public interface IMovieDialogueProductionService
 public sealed class MovieDialogueProductionService(
     TaslimDbContext db,
     MovieAuthorizationService authorization,
-    IGenerationJobService jobs) : IMovieDialogueProductionService
+    IGenerationJobService jobs,
+    IOptions<MovieDialogueVoiceOptions> options,
+    IEnumerable<IMovieDialogueVoiceProvider> providers,
+    IUsageCostControl costControl) : IMovieDialogueProductionService
 {
     public async Task<MovieDialogueClipDto?> GetClipAsync(Guid userId, Guid clipId, CancellationToken cancellationToken)
     {
@@ -479,6 +492,7 @@ public sealed class MovieDialogueProductionService(
                     GenerationJobContractMapper.ToMovieDto(existingJob));
             }
         }
+        var quote = await GetTakeEstimateAsync(line.MovieClip.MovieProject.WorkspaceId, line.Text.Length, cancellationToken);
         var take = new MovieDialogueTake
         {
             Id = Guid.NewGuid(), MovieDialogueLineId = line.Id, MovieClipId = line.MovieClipId,
@@ -499,6 +513,8 @@ public sealed class MovieDialogueProductionService(
                 JobType = GenerationJobTypes.MovieDialogueVoiceGenerate,
                 Title = take.Label,
                 InputJson = JsonSerializer.Serialize(input),
+                EstimatedProviderCostUsd = quote?.AmountUsd,
+                InternalCostEstimate = quote,
             }, cancellationToken, idempotencyKey);
         }
         catch
@@ -514,6 +530,22 @@ public sealed class MovieDialogueProductionService(
         line.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
         return new MovieDialogueTakeResponse(ToDto(await QueryLine().SingleAsync(item => item.Id == line.Id, cancellationToken)).Takes.Single(item => item.Id == take.Id), GenerationJobContractMapper.ToMovieDto(job));
+    }
+
+    private async Task<GenerationCostEstimate?> GetTakeEstimateAsync(Guid workspaceId, int textCharacters, CancellationToken cancellationToken)
+    {
+        var settings = options.Value;
+        if (!settings.Enabled) return null;
+        var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
+        var quote = provider?.EstimateCost(textCharacters);
+        if (quote is not { IsKnown: true, Currency: UsageCurrencies.Usd, AmountUsd: > 0m }) return null;
+
+        var amount = quote.AmountUsd.Value;
+        var preflight = await costControl.CheckPreflightAsync(workspaceId, UsageFeature.Voice, amount, cancellationToken);
+        if (!preflight.Allowed)
+            throw new UsageGuardrailRejectedException(preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED",
+                preflight.RejectionMessage ?? "This take exceeds a configured spending limit.");
+        return quote with { AmountUsd = Math.Max(amount, preflight.EstimatedProviderCostUsd.GetValueOrDefault()) };
     }
 
     public async Task<MovieDialogueLineDto?> ApproveTakeAsync(Guid userId, Guid takeId, MovieDialogueTakeApprovalRequest request, CancellationToken cancellationToken)
