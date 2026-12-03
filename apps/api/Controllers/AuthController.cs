@@ -54,7 +54,7 @@ public sealed class AuthController(
     [HttpPost("register")]
     [AllowAnonymous]
     [ValidateAntiForgeryToken]
-    [EnableRateLimiting(RateLimiting.Authentication)]
+    [EnableRateLimiting(RateLimiting.Registration)]
     public async Task<IActionResult> Register(RegisterRequest request, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid || string.IsNullOrWhiteSpace(request.DisplayName) || !IsSupportedInterfaceLanguage(request.PreferredLanguage, allowEmpty: true))
@@ -349,6 +349,6 @@ public sealed class AuthController(
         user.IncludeSourceLinks,
         user.OnboardingCompletedAt,
         user.OnboardingIntent,
-        user.IsActive && await userManager.IsInRoleAsync(user, AdminPolicies.Role));
+        await AdminPolicies.IsAdministratorAsync(user, userManager));
     private static WorkspaceSummaryDto ToWorkspaceDto(Workspace workspace, WorkspaceRole role) => new(workspace.Id, workspace.Name, workspace.Slug, workspace.Type.ToString(), role.ToString());
 }
