@@ -18,7 +18,11 @@ public sealed class AdminUsageController(IAdminUsageService usage) : ControllerB
     private static readonly JsonSerializerOptions ExactAmountJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly IReadOnlyDictionary<string, string> ExactAmountFieldNames = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["totalProviderCostUsd"] = "totalProviderCostUsdExact",
         ["totalCustomerChargesUsd"] = "totalCustomerChargesUsdExact",
+        ["pendingEstimatedProviderCostUsd"] = "pendingEstimatedProviderCostUsdExact",
+        ["providerCostUsd"] = "providerCostUsdExact",
+        ["estimatedProviderCostUsd"] = "estimatedProviderCostUsdExact",
         ["customerChargesUsd"] = "customerChargesUsdExact",
         ["excessReversedAmountUsd"] = "excessReversedAmountUsdExact",
         ["chargedAmount"] = "chargedAmountExact",
@@ -76,11 +80,16 @@ public sealed class AdminUsageController(IAdminUsageService usage) : ControllerB
         {
             foreach (var (name, child) in jsonObject.ToArray())
             {
-                if (ExactAmountFieldNames.TryGetValue(name, out var exactName)
-                    && child is JsonValue amountValue
-                    && amountValue.TryGetValue<decimal>(out var amount))
+                if (ExactAmountFieldNames.TryGetValue(name, out var exactName))
                 {
-                    jsonObject[exactName] = amount.ToString("F8", CultureInfo.InvariantCulture);
+                    if (child is null)
+                    {
+                        jsonObject[exactName] = null;
+                    }
+                    else if (child is JsonValue amountValue && amountValue.TryGetValue<decimal>(out var amount))
+                    {
+                        jsonObject[exactName] = amount.ToString("F8", CultureInfo.InvariantCulture);
+                    }
                 }
 
                 AddExactAmountStrings(child);
@@ -94,6 +103,12 @@ public sealed class AdminUsageController(IAdminUsageService usage) : ControllerB
             }
         }
     }
+
+    [HttpGet("credit-ledger-attribution-review")]
+    public async Task<ActionResult<AdminCreditLedgerAttributionReviewReportDto>> CreditLedgerAttributionReview(
+        [FromQuery] AdminCreditLedgerAttributionReviewQuery query,
+        CancellationToken cancellationToken) =>
+        Ok(await usage.GetCreditLedgerAttributionReviewAsync(query.ToFilter(), cancellationToken));
 }
 
 public sealed class AdminUsageQuery
@@ -109,4 +124,13 @@ public sealed class AdminUsageQuery
     public int PageSize { get; set; } = 25;
 
     public AdminUsageFilter ToFilter() => new(FromUtc, ToUtc, Feature, Status, WorkspaceId, UserId, GenerationJobId, Page, PageSize);
+}
+
+public sealed class AdminCreditLedgerAttributionReviewQuery
+{
+    public Guid? WorkspaceId { get; set; }
+    public int Page { get; set; } = 1;
+    public int PageSize { get; set; } = 25;
+
+    public AdminCreditLedgerAttributionReviewFilter ToFilter() => new(WorkspaceId, Page, PageSize);
 }

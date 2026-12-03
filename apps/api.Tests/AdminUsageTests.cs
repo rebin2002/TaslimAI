@@ -65,6 +65,117 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task Credit_ledger_review_report_flags_unallocated_debits_without_mutating_ledger()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Credit Ledger Review Administrator");
+        await AddAdminRole(auth.User.Email!);
+
+        var now = DateTime.UtcNow;
+        var workspaceId = auth.PersonalWorkspace.Id;
+        var userId = auth.User.Id;
+        var reviewUsage = NewCompletedUsage(workspaceId, userId, "legacy-review:usage");
+        var allocatedUsage = NewCompletedUsage(workspaceId, userId, "legacy-review:allocated-usage");
+        var directUsage = NewCompletedUsage(workspaceId, userId, "legacy-review:direct-usage");
+        var entitlement = new CreditEntitlement
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            Type = CreditEntitlementType.IncludedMonthly,
+            GrantedCredits = 100,
+            GrantedAt = now.AddDays(-20),
+            ExpiresAt = now.AddDays(10),
+            IdempotencyKey = $"legacy-review:grant:{Guid.NewGuid():N}",
+            CreatedAt = now.AddDays(-20),
+        };
+        var ambiguous = new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            UsageTransactionId = reviewUsage.Id,
+            Type = CreditLedgerEntryType.Debit,
+            Amount = -13,
+            IdempotencyKey = $"legacy-review:debit:{Guid.NewGuid():N}",
+            Reason = "Synthetic ambiguous historical debit",
+            CreatedAt = now.AddDays(-10),
+        };
+        var allocated = new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            UsageTransactionId = allocatedUsage.Id,
+            Type = CreditLedgerEntryType.Debit,
+            Amount = -5,
+            IdempotencyKey = $"legacy-review:allocated:{Guid.NewGuid():N}",
+            Reason = "Synthetic debit with recorded allocation",
+            CreatedAt = now.AddDays(-9),
+        };
+        var directlyAttributed = new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            CreditEntitlementId = entitlement.Id,
+            UsageTransactionId = directUsage.Id,
+            Type = CreditLedgerEntryType.Debit,
+            Amount = -4,
+            IdempotencyKey = $"legacy-review:direct:{Guid.NewGuid():N}",
+            Reason = "Synthetic debit with recorded grant",
+            CreatedAt = now.AddDays(-8),
+        };
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.UsageTransactions.AddRange(reviewUsage, allocatedUsage, directUsage);
+            db.CreditEntitlements.Add(entitlement);
+            db.CreditLedgerEntries.AddRange(ambiguous, allocated, directlyAttributed);
+            db.CreditLedgerAllocations.Add(new CreditLedgerAllocation
+            {
+                Id = Guid.NewGuid(),
+                CreditLedgerEntryId = allocated.Id,
+                CreditEntitlementId = entitlement.Id,
+                Amount = -5,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var endpoint = $"/api/admin/usage/credit-ledger-attribution-review?workspaceId={workspaceId}&page=1&pageSize=20";
+        var response = await client.GetAsync(endpoint);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var report = await response.Content.ReadFromJsonAsync<AdminCreditLedgerAttributionReviewReportDto>();
+        Assert.NotNull(report);
+        var item = Assert.Single(report!.Items);
+        Assert.Equal(1, report.TotalCount);
+        Assert.Equal(ambiguous.Id, item.LedgerEntryId);
+        Assert.Equal(workspaceId, item.WorkspaceId);
+        Assert.Equal(reviewUsage.Id, item.UsageTransactionId);
+        Assert.Equal(-13L, item.RecordedAmount);
+        Assert.Equal(ambiguous.CreatedAt, item.RecordedAt);
+        Assert.Equal(CreditLedgerAttributionReviewStatuses.Unallocated, item.AttributionStatus);
+        Assert.Equal(CreditLedgerAttributionReviewStatuses.NeedsReview, item.ReviewStatus);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var entryBefore = await verifyDb.CreditLedgerEntries.AsNoTracking()
+            .SingleAsync(entry => entry.Id == ambiguous.Id);
+        var ledgerCountBeforeReplay = await verifyDb.CreditLedgerEntries.CountAsync(entry => entry.WorkspaceId == workspaceId);
+        var allocationCountBeforeReplay = await verifyDb.CreditLedgerAllocations.CountAsync(allocation =>
+            allocation.CreditLedgerEntry.WorkspaceId == workspaceId);
+
+        var replayResponse = await client.GetAsync(endpoint);
+        Assert.Equal(HttpStatusCode.OK, replayResponse.StatusCode);
+        var replayReport = await replayResponse.Content.ReadFromJsonAsync<AdminCreditLedgerAttributionReviewReportDto>();
+        Assert.NotNull(replayReport);
+        Assert.Equal(item, Assert.Single(replayReport!.Items));
+        var entryAfter = await verifyDb.CreditLedgerEntries.AsNoTracking()
+            .SingleAsync(entry => entry.Id == ambiguous.Id);
+        Assert.Equal(entryBefore.Amount, entryAfter.Amount);
+        Assert.Null(entryAfter.CreditEntitlementId);
+        Assert.Equal(ledgerCountBeforeReplay, await verifyDb.CreditLedgerEntries.CountAsync(entry => entry.WorkspaceId == workspaceId));
+        Assert.Equal(allocationCountBeforeReplay, await verifyDb.CreditLedgerAllocations.CountAsync(allocation =>
+            allocation.CreditLedgerEntry.WorkspaceId == workspaceId));
+    }
+
+    [Fact]
     public async Task Over_reversed_usage_reconciles_customer_and_admin_net_while_preserving_audit_amounts()
     {
         using var customer = factory.CreateClient();
@@ -169,9 +280,11 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         using var customer = factory.CreateClient();
         await Register(customer, "Accounting Customer Without Role");
         Assert.Equal(HttpStatusCode.Forbidden, (await customer.GetAsync("/api/admin/usage/summary")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await customer.GetAsync("/api/admin/usage/credit-ledger-attribution-review")).StatusCode);
 
         using var anonymous = factory.CreateClient();
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/admin/usage/summary")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/admin/usage/credit-ledger-attribution-review")).StatusCode);
     }
 
     [Fact]
@@ -284,6 +397,25 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         Assert.Equal(0m, saved.ProviderCostUsd);
         Assert.Equal(0m, saved.ChargedAmount);
         Assert.Equal("IMAGE_CANCELLED", saved.FailureCode);
+    }
+
+    private static UsageTransaction NewCompletedUsage(Guid workspaceId, Guid userId, string requestId)
+    {
+        var now = DateTime.UtcNow;
+        return new UsageTransaction
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            UserId = userId,
+            RequestId = requestId,
+            Feature = UsageFeature.Chat,
+            Provider = "synthetic",
+            Model = "synthetic",
+            Status = UsageTransactionStatus.Completed,
+            IsBillable = true,
+            CreatedAt = now,
+            CompletedAt = now,
+        };
     }
 
     private async Task<AuthResponse> Register(HttpClient client, string displayName)
