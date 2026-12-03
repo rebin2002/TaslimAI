@@ -335,7 +335,7 @@ public sealed class CancelledPresentationSpendLimitTests
     }
 
     [DisposablePostgresFact]
-    public async Task PostgreSql_18_non_presentation_cancelled_spend_blocks_a_second_paid_request_at_cap()
+    public async Task PostgreSql_non_presentation_cancelled_spend_blocks_a_second_paid_request_at_cap()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"cancelled_generation_spend_{Guid.NewGuid():N}";
@@ -344,8 +344,10 @@ public sealed class CancelledPresentationSpendLimitTests
         await using (var versionCommand = new NpgsqlCommand("SHOW server_version_num", admin))
         {
             var versionText = Convert.ToString(await versionCommand.ExecuteScalarAsync());
-            Assert.True(int.TryParse(versionText, out var version) && version >= 180000 && version < 190000,
-                $"The cancellation-cap qualification requires PostgreSQL 18; connected server reported '{versionText}'.");
+            var supportedVersion = int.TryParse(versionText, out var version)
+                && ((version >= 150000 && version < 160000) || (version >= 180000 && version < 190000));
+            Assert.True(supportedVersion,
+                $"The cancellation-cap qualification requires a disposable PostgreSQL 15.x or 18.x server; connected server reported '{versionText}'.");
         }
         await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", admin))
             await create.ExecuteNonQueryAsync();
@@ -367,8 +369,10 @@ public sealed class CancelledPresentationSpendLimitTests
     {
         var user = AddUser(db);
         var otherUser = AddUser(db);
+        var unknownUser = AddUser(db);
         var workspace = AddWorkspace(db);
         var lateReservationWorkspace = AddWorkspace(db);
+        var unknownWorkspace = AddWorkspace(db);
         var now = DateTime.UtcNow;
         var priorMonth = now.AddMonths(-1);
         var currentAttemptStartedAt = now.AddSeconds(-2);
@@ -377,10 +381,12 @@ public sealed class CancelledPresentationSpendLimitTests
         var projectId = Guid.NewGuid();
         var otherProjectId = Guid.NewGuid();
         var lateReservationProjectId = Guid.NewGuid();
+        var unknownProjectId = Guid.NewGuid();
         db.Projects.AddRange(
             new Project { Id = projectId, WorkspaceId = workspace, Name = "Cancellation scope", CreatedAt = now, UpdatedAt = now },
             new Project { Id = otherProjectId, WorkspaceId = workspace, Name = "Mismatched cancellation scope", CreatedAt = now, UpdatedAt = now },
-            new Project { Id = lateReservationProjectId, WorkspaceId = lateReservationWorkspace, Name = "Late reservation scope", CreatedAt = now, UpdatedAt = now });
+            new Project { Id = lateReservationProjectId, WorkspaceId = lateReservationWorkspace, Name = "Late reservation scope", CreatedAt = now, UpdatedAt = now },
+            new Project { Id = unknownProjectId, WorkspaceId = unknownWorkspace, Name = "Unknown cancellation scope", CreatedAt = now, UpdatedAt = now });
 
         void SetProject(GenerationJob job, Guid id, DateTime? reservationCreatedAt = null)
         {
@@ -439,6 +445,14 @@ public sealed class CancelledPresentationSpendLimitTests
                 Feature = UsageFeature.Generation, Status = UsageTransactionStatus.Cancelled,
             });
 
+        var currencyMismatchJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(currencyMismatchJob, projectId);
+        AddAttempt(db, currencyMismatchJob, 1, 0.15m, 0.80m);
+        var currencyMismatchAttempt = AttemptFor(currencyMismatchJob);
+        currencyMismatchAttempt.StartedAt = currentAttemptStartedAt;
+        MarkVerified(currencyMismatchAttempt, 0.80m, currentAttemptStartedAt);
+        currencyMismatchAttempt.Currency = "EUR";
+
         var estimateJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
         SetProject(estimateJob, projectId);
         AddAttempt(db, estimateJob, 1, 0.40m, 99m, costKnown: false);
@@ -495,9 +509,18 @@ public sealed class CancelledPresentationSpendLimitTests
         AttemptFor(lateReservationJob).StartedAt = priorMonthEnd;
         MarkVerified(AttemptFor(lateReservationJob), 0.05m, priorMonthEnd);
 
+        // A contradictory NotDispatched receipt marker without a matching valid receipt or
+        // durable estimate remains unknown and blocks new exposure rather than releasing it.
+        var unknownJob = AddJob(db, unknownUser, unknownWorkspace, now, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(unknownJob, unknownProjectId);
+        AddAttempt(db, unknownJob, 1, null, null);
+        AttemptFor(unknownJob).Status = GenerationProviderAttemptStatus.NotDispatched;
+        AttemptFor(unknownJob).ProviderSpendReceiptId = "unverified-contradictory-receipt-id";
+        AttemptFor(unknownJob).StartedAt = currentAttemptStartedAt;
+
         await db.SaveChangesAsync();
 
-        const decimal expectedExposure = 2.10m; // $0.50 receipt + $0.40/$0.30/$0.20 possible spend + $0.70 Pending.
+        const decimal expectedExposure = 2.25m; // $0.50 receipt + $0.15 fallback + $0.40/$0.30/$0.20 possible spend + $0.70 Pending.
         var caps = new GenerationCostGuardrailService(db, Options.Create(new GenerationBudgetOptions
         {
             Enabled = true,
@@ -531,6 +554,30 @@ public sealed class CancelledPresentationSpendLimitTests
         }), NullLogger<UsageCostControl>.Instance);
         Assert.Equal("MONTHLY_COST_CEILING_EXCEEDED",
             (await monthlyControl.CheckPreflightAsync(workspace, UsageFeature.Document, 0.00000001m)).RejectionCode);
+
+        var unknownCaps = new GenerationCostGuardrailService(db, Options.Create(new GenerationBudgetOptions
+        {
+            Enabled = true,
+            RejectUnknownEstimates = true,
+            WorkspaceInternalSafetyCeilingUsd = 1m,
+            UserEstimatedCostCeilingUsd = 1m,
+            ProjectEstimatedCostCeilingUsd = 1m,
+        }));
+        var unknownExposure = await unknownCaps.EvaluateAsync(unknownUser, unknownWorkspace, unknownProjectId,
+            new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "synthetic", now, "unknown-document-test", []), true);
+        Assert.False(unknownExposure.Allowed);
+        Assert.Equal("WORKSPACE_COST_UNKNOWN", unknownExposure.RejectionCode);
+        Assert.False(unknownExposure.WorkspaceCap!.UsageKnown);
+        Assert.False(unknownExposure.UserCap!.UsageKnown);
+        Assert.False(unknownExposure.ProjectCap!.UsageKnown);
+        var unknownWindowControl = new UsageCostControl(db, Options.Create(new UsageControlOptions
+        {
+            GuardrailsEnabled = true,
+            RejectUnknownEstimates = true,
+            DailyWorkspaceProviderCostCeilingUsd = 1m,
+        }), NullLogger<UsageCostControl>.Instance);
+        Assert.Equal("WORKSPACE_COST_UNKNOWN",
+            (await unknownWindowControl.CheckPreflightAsync(unknownWorkspace, UsageFeature.Document, 0m)).RejectionCode);
 
         var lateReservationControl = new UsageCostControl(db, Options.Create(new UsageControlOptions
         {
