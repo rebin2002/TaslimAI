@@ -66,6 +66,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         public DbSet<BillingPeriod> BillingPeriods => Set<BillingPeriod>();
         public DbSet<CreditEntitlement> CreditEntitlements => Set<CreditEntitlement>();
         public DbSet<CreditLedgerEntry> CreditLedgerEntries => Set<CreditLedgerEntry>();
+        public DbSet<CreditLedgerAllocation> CreditLedgerAllocations => Set<CreditLedgerAllocation>();
         public DbSet<ProviderCustomerReference> ProviderCustomerReferences => Set<ProviderCustomerReference>();
         public DbSet<CheckoutSession> CheckoutSessions => Set<CheckoutSession>();
         public DbSet<PaymentAttempt> PaymentAttempts => Set<PaymentAttempt>();
@@ -2248,6 +2249,22 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasOne(entry => entry.CreditEntitlement).WithMany(entitlement => entitlement.LedgerEntries).HasForeignKey(entry => entry.CreditEntitlementId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(entry => entry.UsageTransaction).WithMany().HasForeignKey(entry => entry.UsageTransactionId).OnDelete(DeleteBehavior.SetNull);
             entity.ToTable("CreditLedgerEntries", table => table.HasCheckConstraint("CK_CreditLedgerEntries_NonZeroAmount", "\"Amount\" <> 0"));
+        });
+        builder.Entity<CreditLedgerAllocation>(entity =>
+        {
+            entity.HasKey(allocation => allocation.Id);
+            entity.Property(allocation => allocation.Amount).IsRequired();
+            entity.HasIndex(allocation => new { allocation.CreditLedgerEntryId, allocation.CreditEntitlementId }).IsUnique();
+            entity.HasIndex(allocation => new { allocation.CreditEntitlementId, allocation.CreditLedgerEntryId });
+            entity.HasOne(allocation => allocation.CreditLedgerEntry)
+                .WithMany(entry => entry.Allocations)
+                .HasForeignKey(allocation => allocation.CreditLedgerEntryId)
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne(allocation => allocation.CreditEntitlement)
+                .WithMany(entitlement => entitlement.Allocations)
+                .HasForeignKey(allocation => allocation.CreditEntitlementId)
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.ToTable("CreditLedgerAllocations", table => table.HasCheckConstraint("CK_CreditLedgerAllocations_NonZeroAmount", "\"Amount\" <> 0"));
         });
         builder.Entity<AutopilotEvent>(entity =>
         {
