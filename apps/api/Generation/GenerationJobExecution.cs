@@ -1495,7 +1495,6 @@ public sealed class GenerationJobService(
                 var cancelledJob = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == job.Id, cancellationToken);
                 var provenNotDispatched = await MovieVideoBudgetAttempt.CompleteOwnedAsync(db, budget, cancelledJob,
                     CancellationCode(job), cancellationToken);
-                if (movieExecutions is not null) await movieExecutions.ScheduleCancellationAsync(job.Id, cancellationToken);
                 var unresolved = await db.GenerationProviderAttempts.AsNoTracking()
                     .Where(row => row.GenerationJobId == job.Id
                         && row.Status != GenerationProviderAttemptStatus.NotDispatched
@@ -1517,6 +1516,10 @@ public sealed class GenerationJobService(
                 {
                     await CancelUsageAsync(job, CancellationCode(job), cancellationToken);
                 }
+                // Mark the exact provider execution only after the attempt is either
+                // proven not dispatched or durably held as SpendPending in this transaction.
+                if (movieExecutions is not null)
+                    await movieExecutions.ScheduleCancellationAsync(job.Id, cancellationToken);
             }
             else
             {

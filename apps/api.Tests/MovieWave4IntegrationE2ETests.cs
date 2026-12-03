@@ -34,6 +34,7 @@ public sealed class MovieWave4ApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MovieVideo:MaxStatusPolls", "3");
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "fake-music");
+        builder.UseSetting("MusicGeneration:Model", "fake-music-model");
         builder.UseSetting("VoiceGeneration:Enabled", "true");
         builder.UseSetting("VoiceGeneration:ProviderKey", "fake-voice");
         builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "100");

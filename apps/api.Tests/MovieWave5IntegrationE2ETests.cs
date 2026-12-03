@@ -246,7 +246,8 @@ public sealed class MovieWave5IntegrationE2ETests : IClassFixture<MovieWave4ApiF
             title = "Last Seed Wave5 music",
         });
         var musicJob = await WaitForTerminalAsync(client, music.Job.Id);
-        Assert.Equal(GenerationJobStatus.Succeeded.ToString(), musicJob.Status);
+        Assert.True(musicJob.Status == GenerationJobStatus.Succeeded.ToString(),
+            $"Music job failed. Status={musicJob.Status}; Code={musicJob.ErrorCode}; Message={musicJob.ErrorMessage}");
         var musicAsset = await FindAssetIdAsync(music.Job.Id);
 
         var timelineRevision = await MovieOperationalFixtures.PostAsync<MovieTimelineRevisionDto>(client,

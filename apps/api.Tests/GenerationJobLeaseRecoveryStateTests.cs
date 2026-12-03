@@ -275,14 +275,15 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
             CancellationToken.None);
 
         var held = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
-        Assert.Equal(GenerationJobStatus.Running, held.Status);
-        Assert.Equal(0, held.RetryCount);
-        Assert.Equal(claimToken, held.ConcurrencyToken);
-        Assert.True(held.ClaimExpiresAt < DateTime.UtcNow);
-        Assert.Equal(GenerationProviderAttemptStatus.Started, await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == jobId)
-            .Select(item => item.Status)
-            .SingleAsync());
+        Assert.Equal(GenerationJobStatus.Queued, held.Status);
+        Assert.Equal(1, held.RetryCount);
+        Assert.NotEqual(claimToken, held.ConcurrencyToken);
+        Assert.Null(held.ClaimExpiresAt);
+        var heldAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(GenerationProviderAttemptStatus.Started, heldAttempt.Status);
+        Assert.Equal(held.ConcurrencyToken, heldAttempt.JobConcurrencyToken);
+        Assert.Equal(providerJobId, heldAttempt.ProviderExecutionId);
         var persistedOperation = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
         Assert.Equal(providerJobId, persistedOperation.ProviderJobId);
         Assert.Equal(1, persistedOperation.AttemptCount);

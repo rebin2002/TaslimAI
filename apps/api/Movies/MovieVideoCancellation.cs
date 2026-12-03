@@ -10,6 +10,8 @@ public sealed partial class MovieVideoExecutionStore
     // Local job, ledger and original financial attempt must already have won their terminal
     // transaction. Only a recorded operation owned by that same clip, workspace and attempt
     // is eligible for remote cleanup. An unknown charge remains unknown after cancellation.
+    // SpendPending is intentionally eligible here: it keeps the charge hold while permitting
+    // best-effort cancellation of the exact correlated provider execution ID.
     private IQueryable<MovieVideoProviderExecution> ConfirmedCancelledOperations() =>
         db.MovieVideoProviderExecutions.Where(row => EligibleCancellationIds().Contains(row.Id));
 
@@ -29,7 +31,9 @@ public sealed partial class MovieVideoExecutionStore
             && execution.MovieClip.MovieProject.ProjectId == execution.GenerationJob.ProjectId
             && db.GenerationProviderAttempts.Count(attempt => attempt.GenerationJobId == execution.GenerationJobId
                 && attempt.Capability == execution.GenerationJob.JobType && attempt.Provider == execution.ProviderKey
-                && attempt.ProviderExecutionId == execution.ProviderJobId && attempt.Status == GenerationProviderAttemptStatus.Cancelled) == 1)
+                && attempt.ProviderExecutionId == execution.ProviderJobId
+                && (attempt.Status == GenerationProviderAttemptStatus.Cancelled
+                    || attempt.Status == GenerationProviderAttemptStatus.SpendPending)) == 1)
             .Select(execution => execution.Id);
 
     internal Task ScheduleCancellationAsync(Guid jobId, CancellationToken token) =>
