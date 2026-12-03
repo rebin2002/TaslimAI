@@ -116,9 +116,11 @@ public sealed class GenerationProjectExposureWorkerTests
         await using (var seed = host.Services.CreateAsyncScope())
         {
             var db = seed.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await using var seedTransaction = await db.Database.BeginTransactionAsync();
             db.AddRange(user, firstWorkspace, secondWorkspace, interruptedJob, interruptedAttempt, blockedJob);
             await db.SaveChangesAsync();
             await seed.ServiceProvider.GetRequiredService<IGenerationJobUsageService>().BeginAsync(blockedJob, 0.30m);
+            await seedTransaction.CommitAsync();
         }
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -180,12 +182,14 @@ public sealed class GenerationProjectExposureWorkerTests
             await using (var seed = host.Services.CreateAsyncScope())
             {
                 var db = seed.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                await using var seedTransaction = await db.Database.BeginTransactionAsync();
                 db.AddRange(user, workspace, project, first, next,
                     new WorkspaceMember { Id = Guid.NewGuid(), UserId = user.Id, WorkspaceId = workspace.Id, Role = WorkspaceRole.Owner, JoinedAt = now });
                 await db.SaveChangesAsync();
                 var usageService = seed.ServiceProvider.GetRequiredService<IGenerationJobUsageService>();
                 await usageService.BeginAsync(first, 0.10m);
                 await usageService.BeginAsync(next, 0.30m);
+                await seedTransaction.CommitAsync();
             }
 
             await publisher.PublicationEntered.WaitAsync(TimeSpan.FromSeconds(20));
