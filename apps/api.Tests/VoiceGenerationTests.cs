@@ -143,6 +143,8 @@ public sealed class VoiceGenerationTests : IClassFixture<VoiceGenerationApiFacto
         Assert.Equal(expectedQuote.AmountUsd, usage.EstimatedProviderCostUsd);
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == created.Job.Id).ToArrayAsync());
+        Assert.Equal("test", attempt.Provider);
+        Assert.Equal("voice-test-model", attempt.Model);
         Assert.Equal(expectedQuote.AmountUsd, attempt.EstimatedProviderCostUsd);
         ProviderSpendPendingAssertions.AssertUsageHeld(usage);
         await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);

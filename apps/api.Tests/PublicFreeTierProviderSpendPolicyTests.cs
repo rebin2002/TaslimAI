@@ -1409,10 +1409,14 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
         Assert.False(factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<PublicFreeTierPolicyOptions>>().Value.Enabled);
 
         using var client = factory.CreateClient();
-        var movieFixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Paid route smoke");
+        var movieFixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Paid route smoke", sceneDurationSeconds: 5);
         var workspaceId = movieFixture.Owner.PersonalWorkspace.Id;
         await SetActivePaidPlanAsync(factory, movieFixture.Owner);
         await EnsureSyntheticMoviePricingAsync(factory);
+        var moviePath = $"/api/movie-studio/shots/{movieFixture.Shot.Id}/generate";
+        var movieRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, moviePath, new { title = "Synthetic paid Movie provider call" });
 
         var conversation = await CreateConversationAsync(client, workspaceId);
         var observations = new List<DispatchObservation>
@@ -1477,7 +1481,7 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
             () => factory.Calls.Get("Presentation")));
 
         observations.Add(await ObserveAsync(factory, client, "Movie", "active_paid_plan", workspaceId,
-            () => SendOneAsync(client, HttpMethod.Post, $"/api/movie-studio/shots/{movieFixture.Shot.Id}/generate", new { title = "Synthetic paid Movie provider call" }, "paid-movie-entrypoint-01"),
+            () => SendOneAsync(client, HttpMethod.Post, moviePath, movieRequest, "paid-movie-entrypoint-01"),
             () => factory.Calls.Get("Movie")));
 
         Assert.Equal(5, observations.Count);
@@ -1634,20 +1638,28 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
         using var client = factory.CreateClient();
         var result = new List<DispatchObservation>();
         await EnsureSyntheticMoviePricingAsync(factory);
-        var firstFixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Free-tier negative Movie probe");
+        var firstFixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Free-tier negative Movie probe", sceneDurationSeconds: 5);
+        var firstPath = $"/api/movie-studio/shots/{firstFixture.Shot.Id}/generate";
+        var firstRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, firstPath, new { title = "Synthetic Movie provider call" });
         await ConfirmFreeAccountAsync(factory, firstFixture.Owner);
         factory.Ledger.SetDenialCode("PUBLIC_FREE_TIER_USER_DAILY_SPEND_LIMIT");
         result.Add(await ObserveAsync(factory, client, "Movie", "user_daily_cap_exhausted", firstFixture.Owner.PersonalWorkspace.Id,
-            () => SendOneAsync(client, HttpMethod.Post, $"/api/movie-studio/shots/{firstFixture.Shot.Id}/generate", new { title = "Synthetic Movie provider call" }, "movie-user-cap-01"),
+            () => SendOneAsync(client, HttpMethod.Post, firstPath, firstRequest, "movie-user-cap-01"),
             () => factory.Calls.Get("Movie")));
 
         // A fresh Free account/project makes this a new provider attempt rather than a replay of
         // the already-completed first request; two same-key calls race through the real route.
-        var retryFixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Free-tier concurrent Movie retry probe");
+        var retryFixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Free-tier concurrent Movie retry probe", sceneDurationSeconds: 5);
+        var retryPath = $"/api/movie-studio/shots/{retryFixture.Shot.Id}/generate";
+        var retryRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            factory, retryPath, new { title = "Synthetic concurrent Movie retry" });
         await ConfirmFreeAccountAsync(factory, retryFixture.Owner);
         factory.Ledger.SetDenialCode("PUBLIC_FREE_TIER_GLOBAL_DAILY_SPEND_LIMIT");
         result.Add(await ObserveAsync(factory, client, "Movie", "global_daily_cap_exhausted_concurrent_retry", retryFixture.Owner.PersonalWorkspace.Id,
-            () => SendPairAsync(client, HttpMethod.Post, $"/api/movie-studio/shots/{retryFixture.Shot.Id}/generate", new { title = "Synthetic concurrent Movie retry" }, "movie-global-race-02"),
+            () => SendPairAsync(client, HttpMethod.Post, retryPath, retryRequest, "movie-global-race-02"),
             () => factory.Calls.Get("Movie")));
         return result;
     }
@@ -2190,8 +2202,19 @@ internal sealed class CountingMovieVideoProvider : IMovieVideoProvider
         inner = new FakeMovieVideoProvider(scenarios, log);
     }
     public string Key => inner.Key;
+    public string? SceneClipPricingModelKey => inner.SceneClipPricingModelKey;
     public bool IsAvailable => inner.IsAvailable;
     public IReadOnlyCollection<string> SupportedOperations => inner.SupportedOperations;
+    public MovieClipDurationRange? SceneClipDurationRange => inner.SceneClipDurationRange;
+    public int? SceneClipPromptMaxCharacters => inner.SceneClipPromptMaxCharacters;
+    public int SceneClipPromptFormattingOverheadCharacters => inner.SceneClipPromptFormattingOverheadCharacters;
+    public bool SceneClipWorldContextInPrompt => inner.SceneClipWorldContextInPrompt;
+    public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+        string qualityTier, string processingPath, string aspectRatio) =>
+        inner.SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
+    public bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+        string qualityTier, string processingPath, int durationSeconds, string aspectRatio) =>
+        inner.SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, durationSeconds, aspectRatio);
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken)
     {
         calls.Record("Movie");

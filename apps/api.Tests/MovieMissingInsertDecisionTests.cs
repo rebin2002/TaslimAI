@@ -1411,7 +1411,8 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
         var decisions = new MovieMissingInsertDecisionService(db, access, null!, kit, timeline);
         return new MovieStudioController(
             null!, null!, null!, null!, null!, null!, null!, null!, null!, kit, null!, timeline, null!,
-            null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, decisions)
+            null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, decisions,
+            new UnavailableMovieVideoProvider())
         {
             ControllerContext = new ControllerContext
             {
@@ -1425,7 +1426,7 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     {
         var workspaceAccess = new WorkspaceAccessService(db);
         var collaboration = new MovieCollaborationAccess(db, workspaceAccess);
-        return new MovieStudioService(db, workspaceAccess, collaboration, null!, null!, null!, null!, null!, null!, null!, null!);
+        return new MovieStudioService(db, workspaceAccess, collaboration, null!, null!, null!, null!, null!, null!, null!, null!, null!);
     }
 
     private static MovieStudioShotUpdateRequest ChangedAnchorRequest() => new()

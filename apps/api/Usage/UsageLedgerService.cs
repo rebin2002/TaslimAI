@@ -88,8 +88,9 @@ public sealed class UsageCostControl(
 
     private async Task<(decimal Cost, bool HasUnknown)> ProviderCostForWindowAsync(Guid workspaceId, DateTime start, DateTime end, CancellationToken cancellationToken)
     {
-        var window = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.CreatedAt >= start && row.CreatedAt < end);
+        var reservations = db.UsageTransactions.AsNoTracking()
+            .Where(row => row.WorkspaceId == workspaceId);
+        var window = reservations.Where(row => row.CreatedAt >= start && row.CreatedAt < end);
         var amounts = window.Select(row => new
         {
             Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed
@@ -98,24 +99,11 @@ public sealed class UsageCostControl(
             Unknown = row.Status != UsageTransactionStatus.Cancelled
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
-        // A cancelled reservation can be re-keyed or aliased later than its provider
-        // dispatch. Attribute the held exposure to the original attempt window instead.
-        var cancellationHistory = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId);
-        var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, cancellationHistory)
-            .Where(attempt => attempt.StartedAt >= start && attempt.StartedAt < end)
-            .Select(attempt => new
-            {
-                Cost = attempt.EstimatedProviderCostKnown
-                    && attempt.EstimatedProviderCostUsd.HasValue
-                    && attempt.EstimatedProviderCostUsd.Value >= 0m
-                        ? attempt.EstimatedProviderCostUsd.Value : 0m,
-                Unknown = !attempt.EstimatedProviderCostKnown
-                    || !attempt.EstimatedProviderCostUsd.HasValue
-                    || attempt.EstimatedProviderCostUsd.Value < 0m,
-            });
-        var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
-        return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
+        var rows = await amounts.ToListAsync(cancellationToken);
+        var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
+            db, reservations, start, end, cancellationToken);
+        return (rows.Sum(row => row.Cost) + cancelled.Sum(row => row.KnownCostUsd),
+            rows.Any(row => row.Unknown) || cancelled.Any(row => row.Unknown));
     }
 
     private async Task<string?> FindAnomalyCodeAsync(UsageTransaction transaction, CancellationToken cancellationToken)
@@ -162,7 +150,6 @@ public interface IUsageLedgerService
         string? costEstimateJson = null);
 
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default);
-    Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
@@ -351,62 +338,6 @@ public sealed class UsageLedgerService(
         await costControl.MarkAnomalyAsync(transaction, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
         logger.LogInformation("Usage transaction completed. TransactionId={TransactionId}; Feature={Feature}; ProviderCostUsd={ProviderCostUsd}; PricingVersion={PricingVersion}", transaction.Id, transaction.Feature, transaction.ProviderCostUsd, transaction.PricingVersion ?? "none");
-    }
-
-    /// <summary>
-    /// Retains non-financial handler telemetry on an unresolved generation reservation.
-    /// Safe stage diagnostics are retained for Research/Social, and an explicit Unknown cost basis
-    /// only for Research; neither is spend proof. This pending-only compare-and-set never changes
-    /// the held estimate, cost amount/known flag, receipt fields, or status.
-    /// </summary>
-    public async Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
-    {
-        if (usage is null || transaction.Status != UsageTransactionStatus.Pending
-            || transaction.ProviderCostKnown || transaction.ProviderCostUsd != 0m)
-            return;
-
-        var provider = string.IsNullOrWhiteSpace(usage.ProviderKey) ? transaction.Provider : usage.ProviderKey.Trim();
-        var model = string.IsNullOrWhiteSpace(usage.ModelKey) ? transaction.Model : usage.ModelKey.Trim();
-        var researchTelemetry = transaction.Feature == UsageFeature.Research;
-        var researchSocialTelemetry = transaction.Feature is UsageFeature.Research or UsageFeature.Social;
-        var safeMetadataJson = researchSocialTelemetry ? usage.SafeMetadataJson : null;
-        if (db.Entry(transaction).State == EntityState.Added)
-        {
-            transaction.Provider = provider;
-            transaction.Model = model;
-            transaction.LatencyMs = usage.LatencyMs;
-            if (researchTelemetry)
-                transaction.CostBasis = UsageCostBasis.Unknown;
-            transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
-            return;
-        }
-
-        var updated = await db.UsageTransactions
-            .Where(item => item.Id == transaction.Id
-                && item.Status == UsageTransactionStatus.Pending
-                && !item.ProviderCostKnown
-                && item.ProviderCostUsd == 0m)
-            .ExecuteUpdateAsync(update => update
-                .SetProperty(item => item.Provider, provider)
-                .SetProperty(item => item.Model, model)
-                .SetProperty(item => item.LatencyMs, usage.LatencyMs)
-                .SetProperty(item => item.CostBasis, item => researchTelemetry ? UsageCostBasis.Unknown : item.CostBasis)
-                .SetProperty(item => item.SafeMetadataJson, item => safeMetadataJson ?? item.SafeMetadataJson), cancellationToken);
-        if (updated != 1)
-        {
-            if (db.Entry(transaction).State != EntityState.Detached)
-                await db.Entry(transaction).ReloadAsync(cancellationToken);
-            return;
-        }
-
-        transaction.Provider = provider;
-        transaction.Model = model;
-        transaction.LatencyMs = usage.LatencyMs;
-        if (researchTelemetry)
-            transaction.CostBasis = UsageCostBasis.Unknown;
-        transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
-        var entry = db.Entry(transaction);
-        entry.OriginalValues.SetValues(entry.CurrentValues);
     }
 
     public async Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default)
