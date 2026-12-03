@@ -44,7 +44,7 @@ test.describe("Movie Studio V2 browser smoke", () => {
       } else {
         await expect(page.getByRole("heading", { name: "E2E Movie V2 Workspace", level: 1 })).toBeVisible({ timeout: 20_000 });
       }
-      await expect(page.locator("main.movie-workspace-main")).toBeVisible();
+      await expect(page.locator(".movie-workspace-main")).toBeVisible();
     }
 
     await page.getByRole("link", { name: "Overview", exact: true }).click();

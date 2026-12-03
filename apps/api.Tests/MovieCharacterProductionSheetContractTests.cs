@@ -64,7 +64,7 @@ public sealed class MovieCharacterProductionSheetContractTests
             productionPreflight: null!, timeline: null!, transitionEdits: null!, takeSelects: null!, shotExecution: null!,
             authorization: null!, shotImportance: null!, cinematographyPlanning: null!, productionSheets: productionSheets,
             geographySheets: null!, propBible: null!, referenceReadiness: null!, insertPlanner: null!,
-            videoProvider: new UnavailableMovieVideoProvider())
+            insertDecisions: null!, videoProvider: new UnavailableMovieVideoProvider())
         {
             ControllerContext = new ControllerContext
             {

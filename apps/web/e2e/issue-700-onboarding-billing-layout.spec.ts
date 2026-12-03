@@ -624,7 +624,7 @@ test.describe("issue #700 onboarding and billing layout", () => {
     await expect(page.locator(".billing-plan-option")).toHaveCount(2);
   });
 
-  test("checks first-login chooser presentation and modal keyboard accessibility for a mocked Free account", async ({ page }, testInfo) => {
+  test("checks first-login chooser presentation and modal keyboard accessibility for a mocked Free account", async ({ authenticatedPage: page }, testInfo) => {
     test.setTimeout(60_000);
     const traffic = await interceptLiveAppApi(page, null);
     let releaseAuth!: () => void;
@@ -632,13 +632,18 @@ test.describe("issue #700 onboarding and billing layout", () => {
     const authRequested = new Promise<void>((resolveAuth) => { markAuthRequested = resolveAuth; });
     const authGate = new Promise<void>((release) => { releaseAuth = release; });
     let didSignalAuthRequest = false;
-    let onboardingCompletedAt: string | null = null;
+    let onboardingCompletedAt: string | null = "2026-10-01T00:00:00.000Z";
+    let mockFirstLogin = false;
     let csrfMockCount = 0;
     let completionMockCount = 0;
 
-    // Hold synthetic first-login responses long enough to focus the real AppShell
-    // link which should regain focus if the modal closes.
+    // Let the initial completed-session response render the AppShell, then hold
+    // a later first-login revalidation until its focus-restoration opener is set.
     await page.route("**/api/auth/me", async (route) => {
+      if (!mockFirstLogin) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(liveAuthResponse(onboardingCompletedAt)) });
+        return;
+      }
       if (!didSignalAuthRequest) {
         didSignalAuthRequest = true;
         markAuthRequested();
@@ -663,11 +668,15 @@ test.describe("issue #700 onboarding and billing layout", () => {
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/account/billing");
-    await authRequested;
     const appShellOpener = page.getByRole("link", { name: "Create", exact: true });
     await expect(appShellOpener).toBeVisible();
     await appShellOpener.focus();
     await expect(appShellOpener).toBeFocused();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    onboardingCompletedAt = null;
+    mockFirstLogin = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await authRequested;
     releaseAuth();
 
     const dialog = page.getByRole("dialog");
@@ -727,10 +736,18 @@ test.describe("issue #700 onboarding and billing layout", () => {
     expect.soft(csrfMockCount, "GET /api/auth/csrf must be intercepted with a synthetic token").toBeGreaterThanOrEqual(1);
     await expect.soft(appShellOpener, "a[href='/create'] must regain focus after Skip closes onboarding").toBeFocused();
 
-    // Synthetic client-side /api/auth/me replies are not an authenticated
-    // server session. The SSR-gated Create route must redirect to login.
-    await appShellOpener.click();
-    await expect(page).toHaveURL(/\/login\?next=%2Fcreate$/);
+    // The signed-in fixture is needed to reach protected billing. Remove its
+    // server cookie before Create navigation so synthetic client auth alone
+    // cannot authorize the SSR-gated route.
+    const authCookies = await page.context().cookies();
+    await page.context().clearCookies();
+    try {
+      await appShellOpener.click();
+      await expect(page).toHaveURL(/\/login\?next=%2Fcreate$/);
+    } finally {
+      // Keep the fixture teardown able to revoke its disposable test session.
+      await page.context().addCookies(authCookies);
+    }
     expect.soft(traffic.externalRequests, "network requests outside the local app/test API must remain blocked").toEqual([]);
     expect.soft(traffic.unexpectedApiCalls, "only explicitly mocked synthetic API routes may be contacted").toEqual([]);
   });

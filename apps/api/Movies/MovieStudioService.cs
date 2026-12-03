@@ -69,6 +69,25 @@ public interface IMovieStudioService
     Task<MovieProviderReadinessDto> ProviderReadinessAsync();
 }
 
+internal static class MovieShotPlanningWriteCoordination
+{
+    // A decision apply and a shot-plan edit serialize on the same shot rows. The caller's
+    // transaction holds these locks through its commit, and deterministic ordering avoids
+    // deadlocks when one decision references multiple neighboring shots.
+    public static async Task LockAsync(TaslimDbContext db, IEnumerable<Guid> shotIds, CancellationToken cancellationToken)
+    {
+        if (db.Database.ProviderName != "Npgsql.EntityFrameworkCore.PostgreSQL") return;
+        var orderedIds = shotIds.Distinct().OrderBy(item => item).ToArray();
+        if (orderedIds.Length == 0) return;
+
+        var lockedShots = await db.MovieShots
+            .FromSqlInterpolated($"SELECT * FROM \"MovieShots\" WHERE \"Id\" = ANY({orderedIds}) ORDER BY \"Id\" FOR UPDATE")
+            .ToListAsync(cancellationToken);
+        foreach (var shot in lockedShots)
+            await db.Entry(shot).ReloadAsync(cancellationToken);
+    }
+}
+
 public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger) : IMovieStudioService
 {
     // Persisted only while best-effort deletion is pending; all MovieStudio read DTOs exclude it.
@@ -676,6 +695,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
 
     public async Task<MovieShotDto?> UpdateShotPlanningAsync(Guid userId, Guid shotId, MovieStudioShotUpdateRequest request, CancellationToken cancellationToken)
     {
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        await MovieShotPlanningWriteCoordination.LockAsync(db, [shotId], cancellationToken);
         var shot = await PlanningShotQuery().FirstOrDefaultAsync(item => item.Id == shotId, cancellationToken);
         if (shot is null || !await collaboration.HasPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
         if (string.IsNullOrWhiteSpace(request.Description)) throw new MovieStudioValidationException("Shot description is required.");
@@ -708,6 +730,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         shot.QualityRequirementsJson = SerializeQualityProfile(shot, QualityPlanningContext(shot.Scene.MovieProject, shot.Scene, shot), request.QualityRequirements);
         shot.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return ToDto(shot, shot.Clips.OrderBy(item => item.CreatedAt).Select(ToDto).ToArray());
     }
 

@@ -260,7 +260,7 @@ public sealed class MovieStoryRevisionAllocationConflictTests
             transitionEdits: null!, takeSelects: null!, shotExecution: null!, authorization: null!,
             shotImportance: null!, cinematographyPlanning: null!, productionSheets: null!, geographySheets: null!,
             propBible: null!, referenceReadiness: null!, insertPlanner: null!,
-            videoProvider: new UnavailableMovieVideoProvider())
+            insertDecisions: null!, videoProvider: new UnavailableMovieVideoProvider())
         {
             ControllerContext = new ControllerContext
             {

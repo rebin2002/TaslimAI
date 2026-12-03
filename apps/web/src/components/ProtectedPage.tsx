@@ -46,11 +46,14 @@ export function shouldArmBootstrapWatchdog(loading: boolean, hasHydratedSession:
   return loading && !hasHydratedSession;
 }
 
-export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode }>) {
-  const { user, loading } = useAuth();
+export function ProtectedPage({ children, sessionInvalidatedContent }: Readonly<{ children: React.ReactNode; sessionInvalidatedContent?: React.ReactNode }>) {
+  const { user, loading, revalidatingSession, sessionInvalidatedPathname } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const hasHydratedSession = protectedPageHasHydratedSession(user);
+  const showSessionInvalidatedContent = !loading && !hasHydratedSession
+    && sessionInvalidatedPathname === pathname
+    && sessionInvalidatedContent !== undefined;
 
   // The announcement starts on English so the first client render matches the
   // server-rendered shell, then takes the visitor's own language once the
@@ -68,10 +71,12 @@ export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode
     // A settled absence *or a malformed payload* is a settled absence of a
     // session: both return the visitor to /login rather than holding the
     // protected shell open.
-    if (!loading && !hasHydratedSession) router.replace(protectedPageLoginPath(pathname, window.location.search));
-  }, [hasHydratedSession, loading, pathname, router]);
+    if (!loading && !hasHydratedSession && !showSessionInvalidatedContent) router.replace(protectedPageLoginPath(pathname, window.location.search));
+  }, [hasHydratedSession, loading, pathname, router, showSessionInvalidatedContent]);
 
   useEffect(() => {
+    // A known account stays hidden with a retry option until revalidation settles.
+    if (revalidatingSession) return;
     if (!shouldArmBootstrapWatchdog(loading, hasHydratedSession)) return;
     // A stalled session bootstrap must not leave a protected page in an
     // indefinite loading state. The server-side Health gate is authoritative;
@@ -86,7 +91,7 @@ export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode
     // timer must not be re-armed by a query rewrite it is meant to observe.
     const timeout = window.setTimeout(() => router.replace(protectedPageLoginPath(pathname, window.location.search)), PROTECTED_PAGE_AUTH_TIMEOUT_MS);
     return () => window.clearTimeout(timeout);
-  }, [hasHydratedSession, loading, pathname, router]);
+  }, [hasHydratedSession, loading, pathname, revalidatingSession, router]);
 
   // The hydrated session wins over the bootstrap flag so protected content,
   // including the first-run onboarding flow, stays mounted after login even
@@ -98,6 +103,7 @@ export function ProtectedPage({ children }: Readonly<{ children: React.ReactNode
   // reader on a stalled or expiring session hears silence followed by an
   // unannounced route change; the sibling AdminPage boundary names the
   // identical class the same way.
+  if (!hasHydratedSession && showSessionInvalidatedContent) return <>{sessionInvalidatedContent}</>;
   if (!hasHydratedSession) return <div className="loading-state" role="status" aria-live="polite" aria-busy="true" aria-label={protectedPageBootstrapStatusText(bootstrapLocale)} lang={localeTag(bootstrapLocale)} dir={protectedPageBootstrapStatusDirection(bootstrapLocale)}><span className="loading-spinner" aria-hidden="true" /></div>;
   return <>{children}</>;
 }

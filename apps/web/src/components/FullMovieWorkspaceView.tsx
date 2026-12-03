@@ -132,7 +132,7 @@ export function FullMovieWorkspaceView({ projectId, module }: { projectId: strin
 
 function WorldOnlyWorkspace({ projectId }: { projectId: string }) {
   const { t } = useLocale();
-  return <div className="movie-studio-page movie-full-workspace"><header className="movie-workspace-header"><Link href={`/create/movie/${projectId}/overview`} className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link><div className="movie-workspace-heading"><div><span className="movie-workspace-kicker">{t("movieShell.worldEyebrow")}</span><h2>{t("movieShell.worldTitle")}</h2><p>{t("movieShell.worldText")}</p></div><div className="movie-workspace-meta"><span>{t("movieShell.worldMetaOne")}</span><span>{t("movieShell.worldMetaTwo")}</span></div></div></header><nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}><div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div><div className="movie-workspace-nav-links">{fullMovieModules.map((item) => <Link key={item.slug} href={`/create/movie/${projectId}/${item.slug}`} className={item.slug === "world" ? "is-active" : ""}>{t(`movieModule.${item.slug}.label`)}</Link>)}</div></nav><main className="movie-world-only-main movie-workspace-main"><MovieWorldWorkspace projectId={projectId} /></main></div>;
+  return <div className="movie-studio-page movie-full-workspace"><header className="movie-workspace-header"><Link href={`/create/movie/${projectId}/overview`} className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link><div className="movie-workspace-heading"><div><span className="movie-workspace-kicker">{t("movieShell.worldEyebrow")}</span><h2>{t("movieShell.worldTitle")}</h2><p>{t("movieShell.worldText")}</p></div><div className="movie-workspace-meta"><span>{t("movieShell.worldMetaOne")}</span><span>{t("movieShell.worldMetaTwo")}</span></div></div></header><nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}><div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div><div className="movie-workspace-nav-links">{fullMovieModules.map((item) => <Link key={item.slug} href={`/create/movie/${projectId}/${item.slug}`} className={item.slug === "world" ? "is-active" : ""}>{t(`movieModule.${item.slug}.label`)}</Link>)}</div></nav><section className="movie-world-only-main movie-workspace-main"><MovieWorldWorkspace projectId={projectId} /></section></div>;
 }
 
 function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; module: string }) {
@@ -269,7 +269,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           <div className="movie-workspace-nav-foot"><span className="movie-live-dot" /> <span>{t("movieShell.planSaved")}</span></div>
         </nav>
 
-        <main className="movie-workspace-main">
+        <section className="movie-workspace-main">
           <div className="movie-module-heading"><div><span className="movie-workspace-kicker">{copy.eyebrow}</span><h2>{copy.title}</h2><p>{copy.description}</p></div><span className="movie-module-index">{String(fullMovieModules.findIndex((item) => item.slug === activeModule) + 1).padStart(2, "0")} / {fullMovieModules.length}</span></div>
           {activeModule === "overview" && overview && <OverviewModule overview={overview} budgetEstimate={budgetEstimate} outputAssetId={outputAssetId} onRefresh={() => api.getMovieOverview(projectId).then(setOverview)} />}
           {activeModule === "production-kit" && <ProductionKitWorkspace projectId={fullProject.id} />}
@@ -286,7 +286,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {activeModule === "exports" && <MovieExportsWorkspace project={fullProject} />}
           {activeModule === "team" && <MovieTeamWorkspace project={fullProject} />}
           {error && <div className="movie-workspace-error-inline" role="alert"><AlertCircle size={15} aria-hidden="true" /><span>{error}</span><button type="button" onClick={() => void loadProject()}><RefreshCw size={12} /> Retry</button></div>}
-        </main>
+        </section>
 
         {activeModule !== "story" && (project ? <MovieDirectorPanel project={project} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} /> : <aside className="movie-director-panel"><div className="movie-director-heading"><span className="movie-workspace-kicker">Director / Inspector</span><SlidersHorizontal size={16} /></div><div className="movie-director-section"><span className="movie-inspector-label">Current module</span><strong>{copy.title}</strong><p>Load the full project room to enable grounded Director proposals.</p></div><div className="movie-director-note"><Sparkles size={14} /><p>Director actions remain scoped to persisted movie project records.</p></div></aside>)}
       </div>

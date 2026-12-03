@@ -49,6 +49,7 @@ public class GenerationJobsApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("GenerationJobs:ClaimRecoveryIntervalMilliseconds", "1000");
         builder.ConfigureServices(services =>
         {
+            services.AddSingleton<IStartupFilter, TestServerPeerStartupFilter>();
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite($"Data Source={databasePath};Cache=Shared;Default Timeout=30"));
         });
