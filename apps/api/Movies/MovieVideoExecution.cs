@@ -90,7 +90,8 @@ public sealed class MovieVideoExecutionStore(TaslimDbContext db, IOptions<MovieV
 
     public async Task<MovieVideoProviderExecution> GetOrCreateAsync(GenerationJob job, Guid movieClipId, string providerKey, CancellationToken cancellationToken)
     {
-        var existing = await db.MovieVideoProviderExecutions.FirstOrDefaultAsync(item => item.GenerationJobId == job.Id, cancellationToken);
+        // Later status transitions use fenced, set-based updates. Keep their working copy untracked.
+        var existing = await db.MovieVideoProviderExecutions.AsNoTracking().FirstOrDefaultAsync(item => item.GenerationJobId == job.Id, cancellationToken);
         if (existing is not null) return existing;
 
         var now = DateTime.UtcNow;
@@ -106,6 +107,7 @@ public sealed class MovieVideoExecutionStore(TaslimDbContext db, IOptions<MovieV
         };
         db.MovieVideoProviderExecutions.Add(execution);
         await db.SaveChangesAsync(cancellationToken);
+        db.Entry(execution).State = EntityState.Detached;
         return execution;
     }
 

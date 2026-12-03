@@ -257,6 +257,35 @@ public sealed class MovieVideoExecutionTests
         Assert.NotEqual(job.ConcurrencyToken, persistedJob.ConcurrencyToken);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Saving_other_work_preserves_the_confirmed_movie_provider_failure(bool reopenExecution)
+    {
+        var fixture = await CreateRunningMovieJobAsync("Movie provider status", "Preserve the recorded provider result.");
+        await using var connection = fixture.Connection;
+        await using var db = fixture.Db;
+        var job = fixture.Job;
+        var clipId = await db.MovieClips.Select(clip => clip.Id).SingleAsync();
+        var store = new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions()));
+        var execution = await store.GetOrCreateAsync(job, clipId, "fixture-provider", CancellationToken.None);
+        if (reopenExecution)
+        {
+            db.ChangeTracker.Clear();
+            execution = await store.GetOrCreateAsync(job, clipId, "fixture-provider", CancellationToken.None);
+        }
+
+        await store.BeginSubmissionAttemptAsync(execution, job.ConcurrencyToken, CancellationToken.None);
+        await store.PersistSubmittedAsync(execution, job.ConcurrencyToken, "offline-provider-job", CancellationToken.None);
+        await store.MarkFailedAsync(job.Id, job.ConcurrencyToken, GenerationJobErrorCodes.MovieProviderUnavailable, CancellationToken.None);
+        await db.SaveChangesAsync();
+
+        var persisted = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync();
+        Assert.Equal(MovieVideoExecutionStatuses.ProviderUnavailable, persisted.Status);
+        Assert.Equal("offline-provider-job", persisted.ProviderJobId);
+        Assert.Equal(1, persisted.AttemptCount);
+    }
+
     [Fact]
     public async Task Ambiguous_billable_submission_is_not_retried_after_acceptance_response_is_lost()
     {
