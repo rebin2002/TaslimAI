@@ -168,6 +168,72 @@ describe("sessionDraftScope legacy workspace-only drafts", () => {
     expect(readSessionDraft(store, namespace, accountA)).toEqual({ prompt: "newer synthetic" });
   });
 
+  it("preserves successive unknown versions outside the old key and never attributes them", () => {
+    const store = createMemoryStore();
+    const key = legacyKeyFor("workspace-1");
+    for (const value of ["first private bytes", "second private bytes", "first private bytes"]) {
+      store.setItem(key, value);
+      expect(retireLegacyWorkspaceDraft(store, key, namespace, accountB, true)).toBe("quarantined-retained");
+      expect(store.getItem(key)).toBeNull();
+    }
+    expect(Object.values(store.dump()).sort()).toEqual(["first private bytes", "second private bytes"]);
+    expect(scanSessionDrafts(store)).toEqual([]);
+    expect(readSessionDraft(store, namespace, accountA)).toBeNull();
+    expect(readSessionDraft(store, namespace, accountB)).toBeNull();
+  });
+
+  it("promotes a proven owner after a different account first quarantines the old envelope", () => {
+    const store = createMemoryStore();
+    const key = legacyKeyFor("workspace-1");
+    const old = JSON.stringify({ v: 1, u: accountA.userId, w: accountA.workspaceId, savedAt: 1, d: privateDraft });
+    store.setItem(key, old);
+    expect(retireLegacyWorkspaceDraft(store, key, namespace, accountB, true)).toBe("quarantined-retained");
+    expect(store.getItem(key)).toBeNull();
+    expect(readSessionDraft(store, namespace, accountB)).toBeNull();
+    expect(readSessionDraft(store, namespace, accountA)).toBeNull();
+    expect(retireLegacyWorkspaceDraft(store, key, namespace, accountA, true)).toBe("promoted");
+    expect(readSessionDraft(store, namespace, accountA)).toEqual(privateDraft);
+    // A different, newer scoped draft must not be overwritten or resurrected after discard.
+    writeSessionDraft(store, namespace, accountA, { prompt: "newer" });
+    store.setItem(key, old);
+    expect(retireLegacyWorkspaceDraft(store, key, namespace, accountA, true)).toBe("quarantined-retained");
+    expect(readSessionDraft(store, namespace, accountA)).toEqual({ prompt: "newer" });
+    clearSessionDraft(store, namespace, accountA);
+    expect(retireLegacyWorkspaceDraft(store, key, namespace, accountA, true)).toBe("absent");
+    expect(Object.values(store.dump())).toContain(old);
+    expect(readSessionDraft(store, namespace, accountA)).toBeNull();
+  });
+
+  it.each(["quota", "unverified", "read-denied", "remove-denied"] as const)(
+    "keeps old bytes when quarantine fails: %s", (failure) => {
+      const store = createMemoryStore();
+      const key = legacyKeyFor("workspace-1");
+      store.setItem(key, "private raw");
+      const guarded = {
+        ...store,
+        getItem: (k: string) => {
+          if (failure === "read-denied" && k !== key) throw new Error("denied");
+          return store.getItem(k);
+        },
+        setItem: (k: string, value: string) => {
+          if (failure === "quota") throw new Error("full");
+          if (failure !== "unverified") store.setItem(k, value);
+        },
+        removeItem: (k: string) => {
+          if (failure === "remove-denied") throw new Error("denied");
+          store.removeItem(k);
+        },
+      };
+      expect(retireLegacyWorkspaceDraft(guarded, key, namespace, accountB, true)).toBe("storage-unavailable");
+      expect(store.getItem(key)).toBe("private raw");
+      expect(readSessionDraft(store, namespace, accountB)).toBeNull();
+      // Retry after storage is available deduplicates any copy that already succeeded.
+      expect(retireLegacyWorkspaceDraft(store, key, namespace, accountB, true)).toBe("quarantined-retained");
+      expect(Object.values(store.dump())).toEqual(["private raw"]);
+      expect(store.getItem(key)).toBeNull();
+    },
+  );
+
   it("reports absent legacy entries without side effects", () => {
     const store = createMemoryStore();
     expect(retireLegacyWorkspaceDraft(store, legacyKeyFor("workspace-9"), namespace, accountA)).toBe("absent");

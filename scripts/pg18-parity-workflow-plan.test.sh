@@ -9,12 +9,13 @@ SANDBOX="$(mktemp -d)"
 trap 'rm -rf "$SANDBOX"' EXIT
 PLAN_SCRIPT="$SANDBOX/plan.sh"
 
-python3 - "$WORKFLOW" "$PLAN_SCRIPT" "$DOC" <<'PY'
+python3 - "$WORKFLOW" "$PLAN_SCRIPT" "$DOC" "$ROOT_DIR/scripts/movie-decision-migration-upgrade.sh" <<'PY'
 from pathlib import Path
 import sys
 workflow_text = Path(sys.argv[1]).read_text()
 workflow = workflow_text.splitlines()
 doc = Path(sys.argv[3]).read_text()
+migration_script = Path(sys.argv[4]).read_text()
 step = next(i for i, line in enumerate(workflow)
             if line.strip() == "- name: Decide which legs this run may execute")
 run = next(i for i in range(step + 1, len(workflow))
@@ -32,15 +33,26 @@ for contract in (
     'printf -- \'- event: `%s` / ref: `%s`\\n\' "$EVENT" "$REF_NAME"',
     'printf -- \'- reason: %s\\n\' "$REASON"',
     'git check-ref-format --branch "$candidate_branch"',
-    'guards-only | billing | autopilot | schema-diff | all',
+    'guards-only | billing | autopilot | schema-diff | movie-migration | all',
     '*"[pg18-lane=schema-diff]"*) legs="schema-diff" ;;',
+    '*"[pg18-lane=movie-migration]"*) legs="movie-migration" ;;',
 ):
     if contract not in text:
         raise SystemExit(f"missing workflow-plan safety contract: {contract}")
 if '"ci/postgres18-**"' not in workflow_text:
     raise SystemExit("push trigger is not scoped to the lane-prefixed branch namespace")
-if 'ci/postgres18-parity-harness-20261113' not in doc or '[pg18-lane=schema-diff]' not in doc:
+if ('ci/postgres18-parity-harness-20261113' not in doc
+    or '[pg18-lane=schema-diff]' not in doc
+    or '[pg18-lane=movie-migration]' not in doc):
     raise SystemExit("lane docs must disclose the current PR-head push marker opt-in path")
+if 'pg18-movie-migration:' not in workflow_text or "needs.plan.outputs.legs == 'movie-migration'" not in workflow_text:
+    raise SystemExit("the seeded Movie migration rehearsal must be a separately opt-in PG18 job")
+if 'POSTGRES_DB: taslim_pg18_movie_service' not in workflow_text or 'MOVIE_UPGRADE_DATABASE: taslim_pg18_movie_upgrade' not in workflow_text:
+    raise SystemExit("the Movie migration rehearsal must use its isolated PG18 disposable service and database")
+if 'SHOW server_version_num;' not in workflow_text or 'bash scripts/movie-decision-migration-upgrade.sh' not in workflow_text:
+    raise SystemExit("the Movie migration rehearsal must attest PG18 and reuse the seeded retention/repeat harness")
+if 'MOVIE_UPGRADE_DATABASE:-taslim_movie_upgrade' not in migration_script or 'taslim_movie_upgrade | taslim_pg18_movie_upgrade' not in migration_script:
+    raise SystemExit("the shared migration harness must retain its PG15 default and allow only named disposable PG15/PG18 targets")
 Path(sys.argv[2]).write_text(text)
 PY
 
@@ -98,7 +110,23 @@ if env EVENT=push MESSAGE='bounded opt-in [pg18-lane=schema-diff]' CHOICE= REQUE
     fail "actual PR-head marker did not select schema-diff"
   fi
 else
-  fail "schema-diff marker on the lane-prefixed PR head was refused"
+  fail "schema-diff marker on the PR-head branch was refused"
+fi
+
+: > "$SANDBOX/output"
+: > "$SANDBOX/summary"
+if env EVENT=workflow_dispatch MESSAGE= CHOICE=movie-migration REQUESTED=integration/batch3-subset-review-20261122 SHA="$sha" \
+  REF_NAME=workflow_dispatch REASON=movie-decision-migration \
+  GITHUB_OUTPUT="$SANDBOX/output" GITHUB_STEP_SUMMARY="$SANDBOX/summary" \
+  bash "$PLAN_SCRIPT"; then
+  if grep -Fxq "value=movie-migration" "$SANDBOX/output" \
+    && grep -Fxq "candidate=integration/batch3-subset-review-20261122" "$SANDBOX/output"; then
+    ok "the seeded Movie migration rehearsal runs only when explicitly selected for an exact candidate ref"
+  else
+    fail "explicit Movie migration dispatch did not retain its candidate ref"
+  fi
+else
+  fail "explicit Movie migration dispatch was refused"
 fi
 
 : > "$SANDBOX/output"

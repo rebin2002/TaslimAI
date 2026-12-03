@@ -235,6 +235,15 @@ public sealed class MovieStoryService(TaslimDbContext db, MovieCollaborationAcce
         var revision = await db.MovieStoryRevisions.Include(item => item.MovieStory).SingleOrDefaultAsync(item => item.Id == revisionId && item.MovieStory.MovieProjectId == movieProjectId, cancellationToken);
         if (revision is null || !await collaboration.HasPermissionAsync(userId, movieProjectId, MoviePermissions.View, cancellationToken)) return null;
         await collaboration.RequireAsync(userId, movieProjectId, targetStatus == MovieStoryRevisionStatuses.Approved ? MoviePermissions.Approve : MoviePermissions.Edit, cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var lockedStory = await MovieStoryWriteCoordination.LockAsync(db, movieProjectId, cancellationToken);
+        if (lockedStory is null || lockedStory.Id != revision.MovieStoryId) return null;
+
+        // The initial read above is only for existence and authorization. Another transition may
+        // have committed while this request waited on the Story row, so revalidate its status and
+        // refresh the pointer before applying any workflow change.
+        await db.Entry(revision).ReloadAsync(cancellationToken);
+        await db.Entry(revision.MovieStory).ReloadAsync(cancellationToken);
         if (revision.Status is MovieStoryRevisionStatuses.Approved or MovieStoryRevisionStatuses.Rejected or MovieStoryRevisionStatuses.Superseded)
             throw new MovieStoryWorkflowException("MOVIE_STORY_REVISION_IMMUTABLE", "This revision is immutable.");
         var now = DateTime.UtcNow;
@@ -264,6 +273,7 @@ public sealed class MovieStoryService(TaslimDbContext db, MovieCollaborationAcce
         revision.UpdatedAt = now;
         revision.MovieStory.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return await GetRevisionAsync(userId, movieProjectId, revisionId, cancellationToken);
     }
 
@@ -342,6 +352,24 @@ public sealed class MovieStoryService(TaslimDbContext db, MovieCollaborationAcce
 
     private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     private static string? Length(string? value, int min, int max) => string.IsNullOrWhiteSpace(value) || value.Trim().Length < min || value.Trim().Length > max ? value : null;
+}
+
+internal static class MovieStoryWriteCoordination
+{
+    // Cross-workflow writers that also need a timeline row acquire Story first, then Timeline.
+    // Story approval takes this same first lock before reading or mutating a revision, while
+    // missing-insert apply holds it through the timeline publication and decision commit.
+    public static Task<MovieStory?> LockAsync(TaslimDbContext db, Guid movieProjectId, CancellationToken cancellationToken)
+    {
+        if (db.Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL")
+            return db.MovieStories.FromSqlInterpolated($"SELECT * FROM \"MovieStories\" WHERE \"MovieProjectId\" = {movieProjectId} FOR UPDATE")
+                .AsNoTracking()
+                .SingleOrDefaultAsync(cancellationToken);
+
+        // Lightweight provider tests exercise workflow behavior; production/PostgreSQL tests
+        // exercise the actual transaction-scoped row lock above.
+        return db.MovieStories.AsNoTracking().SingleOrDefaultAsync(item => item.MovieProjectId == movieProjectId, cancellationToken);
+    }
 }
 
 public sealed class MovieStoryValidationException(string message) : Exception(message);
