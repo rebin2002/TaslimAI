@@ -743,7 +743,7 @@ public sealed class GenerationJobService(
         }
         catch (DbUpdateException) when (normalizedKey is not null && ownsTransaction)
         {
-            await transaction!.RollbackAsync(CancellationToken.None);
+            await transaction!.DisposeAsync();
             db.Entry(job).State = EntityState.Detached;
             if (request.InternalMovieClipPublicationTarget?.Take is { } candidateTake)
                 db.Entry(candidateTake).State = EntityState.Detached;
@@ -755,7 +755,7 @@ public sealed class GenerationJobService(
         }
         catch
         {
-            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            // The owned transaction rolls back on disposal. A commit acknowledgement can fail after the database commits.
             db.Entry(job).State = EntityState.Detached;
             if (request.InternalMovieClipPublicationTarget?.Take is { } candidateTake
                 && db.Entry(candidateTake).State != EntityState.Detached)
@@ -2126,8 +2126,7 @@ public sealed class GenerationJobService(
         }
         catch (DbUpdateException) when (normalizedKey is not null && ownsTransaction)
         {
-            try { await transaction.RollbackAsync(CancellationToken.None); }
-            catch { /* A commit may already have completed; the caller performs durable read-back. */ }
+            await transaction.DisposeAsync();
             db.Entry(job).State = EntityState.Detached;
             var collisionExisting = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(
                 item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey,
@@ -2141,11 +2140,7 @@ public sealed class GenerationJobService(
         }
         catch
         {
-            if (ownsTransaction)
-            {
-                try { await transaction.RollbackAsync(CancellationToken.None); }
-                catch { /* Preserve the persistence exception after an uncertain commit. */ }
-            }
+            // The owned transaction rolls back on disposal. A commit acknowledgement can fail after the database commits.
             db.Entry(job).State = EntityState.Detached;
             throw;
         }
@@ -3492,8 +3487,6 @@ public sealed class GenerationJobWorker(
                 }
                 return;
             }
-            if (!settled)
-                return;
             logger.LogInformation(
                 "Generation job failure finalized. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; FailureCode={FailureCode}; ProviderSpendReceiptPending={ProviderSpendReceiptPending}",
                 claimedJob.Id, claimedJob.JobType, claimedJob.RequestId, failureCode, providerAttempt is not null);
