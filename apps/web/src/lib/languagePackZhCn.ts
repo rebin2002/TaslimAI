@@ -39,6 +39,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { code: "module-untranslated", scope: "module", module: "movieQc", note: "0 of 6 keys; served by the English fallback." },
     ],
     coverage: [
+      { namespace: "chat", translated: 4, total: 80 },
       { namespace: "movie", translated: 36, total: 151 },
       { namespace: "movieDeep", translated: 10, total: 92 },
       { namespace: "account", translated: 20, total: 80 },
@@ -49,6 +50,10 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     ],
   },
   translations: {
+    "chat.spendingLimitError": "这条回复的费用将超出你的支出限额。",
+    "chat.priceUnavailableError": "Taslim 暂时无法确认这条回复的最高费用。",
+    "chat.pendingSpendError": "之前的部分费用尚未确认。费用确认后，Taslim 就能核算你的剩余预算。",
+    "chat.reservationRequiredError": "Taslim 暂时无法为这条回复预留所需预算。",
     "brand.tagline": "让更多可能成为现实",
     "navigation.home": "首页",
     "navigation.primary": "主导航",

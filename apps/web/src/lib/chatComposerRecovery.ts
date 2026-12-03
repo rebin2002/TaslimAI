@@ -59,3 +59,29 @@ export function chatComposerFailureDescriptionId(
   if (!failure.retryOffered) return undefined;
   return "chat-error-message";
 }
+
+export function chatRequestErrorKey(code: string | undefined, action: "send" | "regenerate") {
+  switch (code) {
+    case "USER_COST_CAP_EXCEEDED":
+    case "PROJECT_COST_CAP_EXCEEDED":
+    case "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED":
+    case "USER_INTERNAL_SAFETY_CEILING_EXCEEDED":
+    case "MAX_ESTIMATED_COST_PER_JOB_EXCEEDED":
+    case "COST_ESTIMATE_EXCEEDS_LIMIT":
+    case "DAILY_COST_CEILING_EXCEEDED":
+    case "MONTHLY_COST_CEILING_EXCEEDED":
+      return "chat.spendingLimitError";
+    case "COST_ESTIMATE_UNKNOWN":
+      return "chat.priceUnavailableError";
+    case "WORKSPACE_COST_UNKNOWN":
+    case "USER_COST_UNKNOWN":
+    case "PROJECT_COST_UNKNOWN":
+      return "chat.pendingSpendError";
+    case "GENERATION_RESERVATION_REQUIRED":
+      return "chat.reservationRequiredError";
+    case "CONVERSATION_ARCHIVED":
+      return "chat.archivedError";
+    default:
+      return action === "regenerate" ? "chat.regenerateError" : "chat.generationError";
+  }
+}

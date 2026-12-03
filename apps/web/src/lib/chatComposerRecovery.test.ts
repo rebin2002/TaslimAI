@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { restoreRecoveryFocus } from "@/lib/recoveryFocus";
-import { chatComposerFailureDescriptionId, resolveChatComposerFailure, type ChatComposerFailure } from "@/lib/chatComposerRecovery";
+import { chatComposerFailureDescriptionId, chatRequestErrorKey, resolveChatComposerFailure, type ChatComposerFailure } from "@/lib/chatComposerRecovery";
 import type { ChatRetryRequest } from "@/lib/chatLifecycle";
 
 /**
@@ -69,5 +69,24 @@ describe("Chat composer failure decisions", () => {
     expect(restoreFor(resolveChatComposerFailure("boom", null, true))).toBe(false);
     expect(restoreFor(resolveChatComposerFailure("boom", sendRetry, false))).toBe(false);
     expect(focus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Chat request failures", () => {
+  it.each([
+    ["USER_COST_CAP_EXCEEDED", "chat.spendingLimitError"],
+    ["DAILY_COST_CEILING_EXCEEDED", "chat.spendingLimitError"],
+    ["COST_ESTIMATE_UNKNOWN", "chat.priceUnavailableError"],
+    ["USER_COST_UNKNOWN", "chat.pendingSpendError"],
+    ["GENERATION_RESERVATION_REQUIRED", "chat.reservationRequiredError"],
+  ])("explains %s for send and regenerate", (code, key) => {
+    expect(chatRequestErrorKey(code, "send")).toBe(key);
+    expect(chatRequestErrorKey(code, "regenerate")).toBe(key);
+  });
+
+  it("preserves archive and general failure messages", () => {
+    expect(chatRequestErrorKey("CONVERSATION_ARCHIVED", "send")).toBe("chat.archivedError");
+    expect(chatRequestErrorKey(undefined, "send")).toBe("chat.generationError");
+    expect(chatRequestErrorKey("STREAM_TIMEOUT", "regenerate")).toBe("chat.regenerateError");
   });
 });
