@@ -71,6 +71,61 @@ public sealed class MovieDialogueQueueIdempotencyTests
         Assert.Equal(0, voiceCalls.Calls(FakeProviderKind.Voice));
     }
 
+    [Fact]
+    public async Task Queue_failure_after_job_write_rolls_back_the_dialogue_take_and_job_together()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        var fixture = await SeedAsync(db);
+        var job = await db.GenerationJobs.SingleAsync();
+        var jobs = new ReplayJobService(job, async () =>
+        {
+            await db.GenerationJobs.Where(item => item.Id == job.Id)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.Status, GenerationJobStatus.Queued));
+            throw new InvalidOperationException("Synthetic queue acknowledgement failure.");
+        });
+        var service = new MovieDialogueProductionService(db,
+            new MovieAuthorizationService(new MovieCollaborationAccess(db, new WorkspaceAccessService(db))),
+            jobs, Options.Create(new MovieDialogueVoiceOptions()), [], new CountingUsageCostControl());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.QueueTakeAsync(
+            fixture.UserId, fixture.LineId, new MovieDialogueTakeRequest(), "failed-ack", CancellationToken.None));
+
+        db.ChangeTracker.Clear();
+        Assert.Empty(await db.MovieDialogueTakes.ToListAsync());
+        Assert.Equal(GenerationJobStatus.Pending, (await db.GenerationJobs.SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task A_competing_job_key_conflict_rolls_back_the_new_take()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        var fixture = await SeedAsync(db);
+        var job = await db.GenerationJobs.SingleAsync();
+        var jobs = new ReplayJobService(job, async () =>
+        {
+            var competing = new GenerationJob();
+            db.Entry(competing).CurrentValues.SetValues(job);
+            competing.Id = Guid.NewGuid();
+            db.GenerationJobs.Add(competing);
+            await db.SaveChangesAsync();
+        });
+        var service = new MovieDialogueProductionService(db,
+            new MovieAuthorizationService(new MovieCollaborationAccess(db, new WorkspaceAccessService(db))),
+            jobs, Options.Create(new MovieDialogueVoiceOptions()), [], new CountingUsageCostControl());
+
+        var refusal = await Assert.ThrowsAsync<GenerationJobValidationException>(() =>
+            service.QueueTakeAsync(fixture.UserId, fixture.LineId, new MovieDialogueTakeRequest(), job.IdempotencyKey, CancellationToken.None));
+
+        Assert.Equal("IDEMPOTENCY_KEY_REUSED", refusal.Code);
+        db.ChangeTracker.Clear();
+        Assert.Empty(await db.MovieDialogueTakes.ToListAsync());
+        Assert.Single(await db.GenerationJobs.ToListAsync());
+    }
+
     private static async Task<Fixture> SeedAsync(TaslimDbContext db)
     {
         db.Database.EnsureCreated();
@@ -111,9 +166,14 @@ public sealed class MovieDialogueQueueIdempotencyTests
 
     private sealed record Fixture(Guid UserId, Guid LineId, Guid JobId);
 
-    private sealed class ReplayJobService(GenerationJob job) : IGenerationJobService
+    private sealed class ReplayJobService(GenerationJob job, Func<Task>? beforeReturn = null) : IGenerationJobService
     {
-       public Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null) => Task.FromResult(job);
+        public async Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default,
+            string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null)
+        {
+            if (beforeReturn is not null) await beforeReturn();
+            return job;
+        }
        public Task<GenerationJob?> RetryAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null) => throw new NotSupportedException();
         public Task<GenerationJob> CreatePendingMovieProductionAsync(Guid userId, CreateGenerationJobRequest request, string idempotencyKey, CancellationToken cancellationToken = default, string? requestId = null) => throw new NotSupportedException();
         public Task<GenerationJob?> PublishPendingMovieProductionAsync(Guid userId, Guid jobId, CancellationToken cancellationToken = default) => throw new NotSupportedException();

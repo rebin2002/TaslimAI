@@ -25,7 +25,8 @@ public sealed class ResearchGenerationController(
     TaslimDbContext db,
     IOptions<ResearchGenerationOptions> options,
     IUsageCostControl costControl,
-    WorkspaceAccessService access) : ControllerBase
+    WorkspaceAccessService access,
+    ResearchSocialRetryAdmissionService retryAdmission) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -79,6 +80,33 @@ public sealed class ResearchGenerationController(
         {
             return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
         }
+    }
+
+    [HttpGet("jobs/{jobId:guid}/retry-quote")]
+    public async Task<IActionResult> RetryQuote(Guid jobId, CancellationToken cancellationToken)
+    {
+        var result = await retryAdmission.GetQuoteAsync(GetUserId(), jobId, GenerationJobTypes.ResearchGenerate, cancellationToken);
+        return result.Quote is not null
+            ? Ok(result.Quote)
+            : ApiResults.Error(this, result.StatusCode, result.ErrorCode!, result.ErrorMessage!);
+    }
+
+    [HttpPost("jobs/{jobId:guid}/retry")]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.ExpensiveAi)]
+    public async Task<IActionResult> Retry(Guid jobId, [FromBody] ResearchSocialRetryConfirmationRequest request, CancellationToken cancellationToken)
+    {
+        if (!ModelState.IsValid) return ApiResults.Validation(this);
+        if (string.IsNullOrWhiteSpace(Request.Headers["Idempotency-Key"].FirstOrDefault()))
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "IDEMPOTENCY_KEY_REQUIRED", "A unique Idempotency-Key header is required for Research retries.");
+        try
+        {
+            var result = await retryAdmission.ConfirmAsync(GetUserId(), jobId, GenerationJobTypes.ResearchGenerate, request, cancellationToken);
+            return result.Job is not null
+                ? Accepted(GenerationJobContractMapper.ToDto(result.Job))
+                : ApiResults.Error(this, result.StatusCode, result.ErrorCode!, result.ErrorMessage!);
+        }
+        catch (GenerationJobForbiddenException) { return Forbid(); }
     }
 
     [HttpGet("jobs/{jobId:guid}/sources")]

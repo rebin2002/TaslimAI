@@ -127,7 +127,8 @@ public sealed class GenerationBudgetService(
         // Recovery uses this same durable row as its serialization point. Lock and validate
         // the claim before reading attempt counts, then keep the transaction open until the
         // Started receipt is durable so recovery can never observe a false empty window.
-        await using var attemptStart = db.Database.CurrentTransaction is null
+        var ownsAttemptTransaction = db.Database.CurrentTransaction is null;
+        await using var attemptStart = ownsAttemptTransaction
             ? await db.Database.BeginTransactionAsync(cancellationToken)
             : null;
         var activeClaim = await db.GenerationJobs
@@ -747,20 +748,29 @@ public sealed class GenerationBudgetService(
                 && attempt.EstimatedProviderCostUsd.Value > attempt.ActualProviderCostUsd!.Value
                     ? attempt.EstimatedProviderCostUsd.Value : attempt.ActualProviderCostUsd!.Value)
             : verifiedAttempts.Select(attempt => attempt.ActualProviderCostUsd!.Value);
-        var held = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+        // Each unresolved possibly-dispatched attempt can represent a distinct provider
+        // exposure. Queued reservations are counted separately only before dispatch.
+        var unresolved = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
                 && !verifiedAttempts.Select(verifiedAttempt => verifiedAttempt.Id).Contains(attempt.Id)
                 && attempt.EstimatedProviderCostKnown
                 && attempt.EstimatedProviderCostUsd.HasValue
                 && attempt.EstimatedProviderCostUsd.Value >= 0m)
             .Select(attempt => attempt.EstimatedProviderCostUsd!.Value);
-        var amounts = verified.Concat(held);
-        if (db.Database.IsNpgsql()) return await amounts.SumAsync(cancellationToken);
+        if (db.Database.IsNpgsql())
+        {
+            var verifiedTotal = await verified.SumAsync(cancellationToken);
+            var heldTotal = await unresolved.SumAsync(cancellationToken);
+            return verifiedTotal + heldTotal;
+        }
 
-        // SQLite has no exact decimal aggregate.
-        var total = 0m;
-        await foreach (var amount in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken))
-            total += amount;
-        return total;
+        // SQLite has no exact decimal aggregate translation.
+        var verifiedTotalForClient = 0m;
+        await foreach (var amount in verified.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            verifiedTotalForClient += amount;
+        var heldTotalForClient = 0m;
+        await foreach (var amount in unresolved.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            heldTotalForClient += amount;
+        return verifiedTotalForClient + heldTotalForClient;
     }
 
 }

@@ -117,6 +117,7 @@ public interface IGenerationJobUsageService
 {
     Task<UsageTransaction> BeginAsync(GenerationJob job, decimal? estimatedProviderCostUsd = null, CancellationToken cancellationToken = default);
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, bool hasBillableAsset = true, CancellationToken cancellationToken = default);
+    Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
@@ -161,6 +162,11 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
         hasBillableAsset
             ? ledger.CompleteAsync(transaction, usage, cancellationToken)
             : ledger.FailAsync(transaction, GenerationJobErrorCodes.NoBillableAsset, usage, cancellationToken);
+
+    public Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
+        transaction.Feature is UsageFeature.Research or UsageFeature.Social
+            ? ledger.RecordPendingTelemetryAsync(transaction, usage, cancellationToken)
+            : Task.CompletedTask;
 
     public Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default) =>
         ledger.FailAsync(transaction, failureCode, usage, cancellationToken);
@@ -388,6 +394,48 @@ public enum GenerationJobCancelResult
     Conflict,
 }
 
+internal static class GenerationProviderRecovery
+{
+    internal static bool AppliesTo(string jobType) =>
+        string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+
+    internal static async Task<bool> HasUnconfirmedAttemptsAsync(
+        TaslimDbContext db, Guid jobId, CancellationToken cancellationToken)
+    {
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => attempt.GenerationJobId == jobId)
+            .ToListAsync(cancellationToken);
+        return attempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                ? attempt.ActualProviderCostKnown || attempt.ProviderSpendReceiptVerified || attempt.ProviderSpendReceiptId is not null
+                : !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+    }
+
+    internal static async Task<bool> HasDurableProofForRetryAsync(
+        TaslimDbContext db, Guid jobId, CancellationToken cancellationToken)
+    {
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => attempt.GenerationJobId == jobId)
+            .ToListAsync(cancellationToken);
+        return attempts.Count > 0 && attempts.All(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+            ? !attempt.ActualProviderCostKnown && !attempt.ProviderSpendReceiptVerified && attempt.ProviderSpendReceiptId is null
+            : ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+    }
+
+    // The caller holds a database transaction until the attempt reservation or recovery write
+    // is durable. Both paths lock the same parent before checking the attempt ledger.
+    internal static async Task<bool> LockClaimAsync(TaslimDbContext db, GenerationJob job, bool expired, CancellationToken cancellationToken)
+    {
+        var now = DateTime.UtcNow;
+        var claim = db.GenerationJobs.Where(item => item.Id == job.Id
+            && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == job.ConcurrencyToken);
+        claim = expired ? claim.Where(item => item.ClaimExpiresAt < now)
+            : claim.Where(item => !item.CancellationRequested && item.ClaimExpiresAt > now);
+        return await claim.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken) == 1;
+    }
+}
+
 public sealed class GenerationJobService(
     TaslimDbContext db,
     WorkspaceAccessService access,
@@ -456,6 +504,11 @@ public sealed class GenerationJobService(
                 throw new GenerationJobValidationException("RETRY_SOURCE_NOT_FOUND", "The retry source is not available.");
             if (retryOf.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
                 throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
+            if (GenerationProviderRecovery.AppliesTo(retryOf.JobType)
+                && !request.InternalResearchSocialRetryProofValidated)
+                throw new GenerationJobValidationException(
+                    ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
+                    "Research and Social retries must use their dedicated quote and confirmation route.");
             if (existingJob is null)
                 await EnsureProviderSpendReceiptResolvedForRetryAsync(retryOf, cancellationToken);
         }
@@ -506,7 +559,6 @@ public sealed class GenerationJobService(
             ProgressPercent = 0,
             CreatedAt = now,
         };
-        db.GenerationJobs.Add(job);
         // Keep the job row, usage reservation, and queue transition in one
         // transaction even when the caller did not provide an idempotency key.
         // Otherwise a transient queue/database failure can strand a Pending job
@@ -518,6 +570,13 @@ public sealed class GenerationJobService(
         await using var ownedTransaction = ownsTransaction ? transaction : null;
         try
         {
+            if (retryOf is not null && GenerationProviderRecovery.AppliesTo(retryOf.JobType)
+                && (await GenerationProviderRecovery.HasUnconfirmedAttemptsAsync(db, retryOf.Id, cancellationToken)
+                    || retryOf.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed
+                        && !await GenerationProviderRecovery.HasDurableProofForRetryAsync(db, retryOf.Id, cancellationToken)))
+                throw new GenerationJobValidationException(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked,
+                    GenerationJobErrorMessages.For(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked)!);
+            db.GenerationJobs.Add(job);
             await db.SaveChangesAsync(cancellationToken);
             if (assembly is not null)
                 await LinkMovieAssemblyForPublicationAsync(assembly, job, cancellationToken);
@@ -584,6 +643,10 @@ public sealed class GenerationJobService(
             throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
         if (GenerationStudioAvailability.ForJobType(source.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
             throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
+        if (GenerationProviderRecovery.AppliesTo(source.JobType))
+            throw new GenerationJobValidationException(
+                ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
+                "Research and Social retries must use their dedicated quote and confirmation route.");
         if (string.IsNullOrWhiteSpace(idempotencyKey))
             throw new GenerationJobValidationException("RETRY_IDEMPOTENCY_REQUIRED", "A retry idempotency key is required.");
         if (string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase) && !imageOptions.Value.Enabled)
@@ -2093,10 +2156,12 @@ public sealed class GenerationJobWorker(
         MovieVideoExecutionStore movieExecutions,
         INotificationEventWriter notifications,
         IGenerationBudgetService budget,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? jobId = null)
     {
         var now = DateTime.UtcNow;
         var expiredClaims = await db.GenerationJobs.AsNoTracking()
+            .Where(job => !jobId.HasValue || job.Id == jobId)
             .Where(job => job.Status == GenerationJobStatus.Running && job.ClaimExpiresAt.HasValue && job.ClaimExpiresAt < now)
             .OrderBy(job => job.ClaimExpiresAt)
             .ThenBy(job => job.CreatedAt)
@@ -2105,15 +2170,12 @@ public sealed class GenerationJobWorker(
 
         foreach (var expired in expiredClaims)
         {
-            // Serialize this check/transition with BeginAttemptAsync on the durable job row.
-            // The first statement is a conditional write so PostgreSQL and SQLite both hold
-            // the row/database write fence until the unresolved-attempt decision is committed.
+            // Attempt admission and recovery serialize on the same durable job row. Keep
+            // this single transaction open through the unresolved-spend decision and terminal write.
             await using var recoveryFence = await db.Database.BeginTransactionAsync(cancellationToken);
             var fenced = await db.GenerationJobs
                 .Where(item => item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken
-                    && item.Id == expired.Id
-                    && item.ClaimExpiresAt.HasValue
-                    && item.ClaimExpiresAt < now)
+                    && item.Id == expired.Id && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
             if (fenced == 0)
@@ -2130,26 +2192,69 @@ public sealed class GenerationJobWorker(
                 continue;
             }
 
+            var protectedProvider = GenerationProviderRecovery.AppliesTo(job.JobType);
+            if (protectedProvider && !await GenerationProviderRecovery.LockClaimAsync(db, job, expired: true, cancellationToken))
+            {
+                await recoveryFence.RollbackAsync(cancellationToken);
+                continue;
+            }
             var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
-            var unresolvedAttempts = await db.GenerationProviderAttempts.AsNoTracking()
-                .Where(item => item.GenerationJobId == job.Id
-                    && item.Status != GenerationProviderAttemptStatus.NotDispatched
+            var allAttempts = await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == job.Id)
+                .OrderBy(item => item.AttemptNumber)
+                .ThenBy(item => item.Id)
+                .ToListAsync(cancellationToken);
+            var movieAttemptCandidates = allAttempts
+                .Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
                     && item.Status != GenerationProviderAttemptStatus.Rejected
                     && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
-                .OrderBy(item => item.AttemptNumber)
                 .Take(2)
-                .ToListAsync(cancellationToken);
-            var canRetryUnsubmittedMovie = movieVideo && unresolvedAttempts.Count == 1
+                .ToList();
+            var canRetryUnsubmittedMovie = movieVideo && movieAttemptCandidates.Count == 1
                 && await MovieVideoBudgetAttempt.CanRecoverUnsubmittedAsync(db, job, cancellationToken);
-            var canResumeSubmittedMovie = movieVideo && unresolvedAttempts.Count == 1
-                && await MovieVideoBudgetAttempt.CanResumeSubmittedAsync(db, job, unresolvedAttempts[0], cancellationToken);
-            var hasPossibleMovieDispatchWithoutAttempt = movieVideo && unresolvedAttempts.Count == 0
-                && await db.MovieVideoProviderExecutions.AsNoTracking().AnyAsync(execution =>
-                    execution.GenerationJobId == job.Id
-                    && (execution.AttemptCount > 0 || (execution.ProviderJobId != null && execution.ProviderJobId != "")),
-                    cancellationToken);
-            if ((unresolvedAttempts.Count > 0 && !canRetryUnsubmittedMovie && !canResumeSubmittedMovie)
-                || hasPossibleMovieDispatchWithoutAttempt)
+            var canResumeSubmittedMovie = movieVideo && movieAttemptCandidates.Count == 1
+                && await MovieVideoBudgetAttempt.CanResumeSubmittedAsync(db, job, movieAttemptCandidates[0], cancellationToken);
+            var safeMovieRecovery = movieVideo && (canRetryUnsubmittedMovie || canResumeSubmittedMovie);
+            var movieHasUnmatchedSubmission = movieVideo && await db.MovieVideoProviderExecutions.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == job.Id
+                    && (item.AttemptCount > 0 || (item.ProviderJobId != null && item.ProviderJobId != "")), cancellationToken);
+
+            // The job row and current expired claim are fenced above. Prior attempt evidence
+            // for this job remains relevant; only clean durable NotDispatched proves no spend.
+            bool HasNoSpendRecoveryEvidence(GenerationProviderAttempt attempt) =>
+                attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                && !attempt.ActualProviderCostKnown
+                && attempt.ActualProviderCostUsd is null
+                && !attempt.ProviderSpendReceiptVerified
+                && attempt.ProviderSpendReceiptId is null;
+            var possiblyDispatched = allAttempts.Any(item => !HasNoSpendRecoveryEvidence(item));
+            var unresolvedAttempts = allAttempts.Where(item => !HasNoSpendRecoveryEvidence(item)
+                && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)).ToList();
+            var unresolved = protectedProvider && unresolvedAttempts.Count > 0;
+
+            async Task MarkUnresolvedSpendPendingAsync(string failureCode)
+            {
+                foreach (var attempt in unresolvedAttempts)
+                {
+                    await db.GenerationProviderAttempts
+                        .Where(item => item.Id == attempt.Id && item.Status == attempt.Status)
+                        .ExecuteUpdateAsync(setters => setters
+                            .SetProperty(item => item.Status, GenerationProviderAttemptStatus.SpendPending)
+                            .SetProperty(item => item.ActualProviderCostUsd,
+                                item => item.ProviderSpendReceiptVerified ? item.ActualProviderCostUsd : (decimal?)null)
+                            .SetProperty(item => item.ActualProviderCostKnown,
+                                item => item.ProviderSpendReceiptVerified && item.ActualProviderCostKnown)
+                            .SetProperty(item => item.FailureCode, failureCode)
+                            .SetProperty(item => item.ResultClassification, GenerationProviderAttemptStatus.SpendPending.ToString())
+                            .SetProperty(item => item.CompletedAt, now), cancellationToken);
+                }
+            }
+
+            // Preserve the claim and reservation until the Movie operation can be matched.
+            // An unmatched remote operation must not be polled, cancelled, or submitted again.
+            var unboundMovieDispatch = movieVideo && !safeMovieRecovery
+                && (movieAttemptCandidates.Count > 0 || movieHasUnmatchedSubmission);
+            if (unboundMovieDispatch || (!movieVideo && !protectedProvider && possiblyDispatched))
             {
                 await recoveryFence.CommitAsync(cancellationToken);
                 logger.LogWarning(
@@ -2158,21 +2263,36 @@ public sealed class GenerationJobWorker(
                 continue;
             }
 
+            AiUsageMetadata? SettlementUsage()
+            {
+                var verified = allAttempts.Where(ProviderSpendReceiptValidation.IsPersistedAndValid).ToList();
+                if (verified.Count == 0)
+                    return protectedProvider ? NoSpendUsage(job) : null;
+                var latest = verified[^1];
+                var receipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(latest);
+                if (receipt is null) return null;
+                var total = verified.Sum(item => string.Equals(item.ProviderSpendReceiptKind,
+                        nameof(ProviderSpendReceiptKind.FinalCost), StringComparison.Ordinal)
+                    ? item.ActualProviderCostUsd.GetValueOrDefault() : 0m);
+                return ProviderSpendReceiptValidation.WithVerifiedCost(null, latest, receipt, total);
+            }
+
             if (job.CancellationRequested)
             {
+                var cancellationCode = unresolved ? GenerationJobErrorCodes.ProviderOutcomeUnconfirmed : CancellationCode(job);
+                var cancellationMessage = unresolved
+                    ? GenerationJobErrorMessages.For(cancellationCode)!
+                    : "The job was cancelled.";
                 var cancellationTerminalToken = Guid.NewGuid();
                 await movieExecutions.MarkCancelledAsync(job.Id, expired.ConcurrencyToken, cancellationToken);
                 var cancelled = await db.GenerationJobs
-                    .Where(item => item.Id == job.Id
-                        && item.Status == GenerationJobStatus.Running
-                        && item.ConcurrencyToken == expired.ConcurrencyToken
-                        && item.CancellationRequested
-                        && item.ClaimExpiresAt.HasValue
-                        && item.ClaimExpiresAt < now)
+                    .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running
+                        && item.ConcurrencyToken == expired.ConcurrencyToken && item.CancellationRequested
+                        && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(item => item.Status, GenerationJobStatus.Cancelled)
-                        .SetProperty(item => item.ErrorCode, CancellationCode(job))
-                        .SetProperty(item => item.ErrorMessage, "The job was cancelled.")
+                        .SetProperty(item => item.ErrorCode, cancellationCode)
+                        .SetProperty(item => item.ErrorMessage, cancellationMessage)
                         .SetProperty(item => item.CancelledAt, now)
                         .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
                         .SetProperty(item => item.ConcurrencyToken, cancellationTerminalToken), cancellationToken);
@@ -2182,47 +2302,48 @@ public sealed class GenerationJobWorker(
                     continue;
                 }
                 if (movieVideo && canRetryUnsubmittedMovie)
-                    await budget.CompleteAttemptAsync(unresolvedAttempts[0], null, false,
-                        GenerationProviderAttemptStatus.NotDispatched, CancellationCode(job), cancellationToken);
-                var transaction = await usage.BeginAsync(job, cancellationToken: cancellationToken);
-                if (movieVideo && canResumeSubmittedMovie)
+                    await budget.CompleteAttemptAsync(movieAttemptCandidates[0], null, false,
+                        GenerationProviderAttemptStatus.NotDispatched, cancellationCode, cancellationToken);
+                var cancellationUsage = await usage.BeginAsync(job, cancellationToken: cancellationToken);
+                if (unresolved)
                 {
-                    await budget.CompleteAttemptAsync(unresolvedAttempts[0], null, false,
-                        GenerationProviderAttemptStatus.SpendPending, CancellationCode(job), cancellationToken);
-                    transaction.FailureCode = CancellationCode(job);
+                    // Keep the attempt and reservation pending until trusted receipt evidence arrives.
+                    await MarkUnresolvedSpendPendingAsync(cancellationCode);
+                    cancellationUsage.FailureCode = cancellationCode;
+                    await db.SaveChangesAsync(cancellationToken);
+                }
+                else if (canResumeSubmittedMovie)
+                {
+                    await budget.CompleteAttemptAsync(movieAttemptCandidates[0], null, false,
+                        GenerationProviderAttemptStatus.SpendPending, cancellationCode, cancellationToken);
+                    cancellationUsage.FailureCode = cancellationCode;
                     await db.SaveChangesAsync(cancellationToken);
                 }
                 else
                 {
-                    await usage.CancelAsync(transaction, CancellationCode(job), cancellationToken);
+                    await usage.CancelAsync(cancellationUsage, cancellationCode, SettlementUsage(), cancellationToken);
                 }
-                if (movieVideo) await movieExecutions.ScheduleCancellationAsync(job.Id, cancellationToken);
+                if (movieVideo && canResumeSubmittedMovie)
+                    await movieExecutions.ScheduleCancellationAsync(job.Id, cancellationToken);
                 await recoveryFence.CommitAsync(cancellationToken);
-                if (movieVideo) await movieExecutions.TryCancelPendingAsync(job.Id, CancellationToken.None);
+                if (movieVideo && canResumeSubmittedMovie)
+                    await movieExecutions.TryCancelPendingAsync(job.Id, CancellationToken.None);
                 logger.LogInformation("Expired cancelled generation lease finalized. JobId={JobId}; RetryReason={RetryReason}", job.Id, "cancellation_requested");
                 continue;
             }
 
             var maxAutomaticRetries = Math.Max(0, settings.MaxAutomaticRetries);
-            if (job.RetryCount < maxAutomaticRetries)
+            if ((!possiblyDispatched || safeMovieRecovery) && job.RetryCount < maxAutomaticRetries)
             {
                 var recoveryToken = Guid.NewGuid();
                 var recovered = await db.GenerationJobs
-                    .Where(item => item.Id == job.Id
-                        && item.Status == GenerationJobStatus.Running
-                        && item.ConcurrencyToken == expired.ConcurrencyToken
-                        && !item.CancellationRequested
-                        && item.ClaimExpiresAt.HasValue
-                        && item.ClaimExpiresAt < now)
+                    .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running
+                        && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested
+                        && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(item => item.Status, GenerationJobStatus.Queued)
                         .SetProperty(item => item.QueuedAt, now)
                         .SetProperty(item => item.StartedAt, (DateTime?)null)
-                        // The requeued attempt executes the handler from the
-                        // beginning, so the dead attempt's progress must not
-                        // survive the transition; otherwise the status surface
-                        // keeps reporting a queued job at a stale, higher
-                        // progress until the next worker's first report.
                         .SetProperty(item => item.ProgressPercent, 0)
                         .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
                         .SetProperty(item => item.RetryCount, item => item.RetryCount + 1)
@@ -2235,25 +2356,27 @@ public sealed class GenerationJobWorker(
                 if (movieVideo)
                     await MovieVideoBudgetAttempt.BindLegacyBeforeRequeueAsync(db, job, recoveryToken, cancellationToken);
                 await recoveryFence.CommitAsync(cancellationToken);
-                logger.LogWarning("Expired generation lease recovered. JobId={JobId}; RetryReason={RetryReason}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
-                    job.Id, "lease_expired", job.RetryCount + 1, maxAutomaticRetries);
+                var retryReason = canResumeSubmittedMovie ? "matching_submitted_movie_resume" : "proven_not_submitted";
+                logger.LogWarning("Expired generation lease recovered on a durably reconciled attempt. JobId={JobId}; RetryReason={RetryReason}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
+                    job.Id, retryReason, job.RetryCount + 1, maxAutomaticRetries);
                 await TryNotifyAsync(() => notifications.CreateGenerationAttentionAsync(job.Id, cancellationToken), job.Id, cancellationToken);
                 continue;
             }
 
+            var terminalCode = unresolved ? GenerationJobErrorCodes.ProviderOutcomeUnconfirmed
+                : movieVideo && (canRetryUnsubmittedMovie || canResumeSubmittedMovie)
+                    ? GenerationJobErrorCodes.MovieGenerationFailed : GenerationJobErrorCodes.Poisoned;
+            var terminalMessage = unresolved ? GenerationJobErrorMessages.For(terminalCode)! : PoisonJobMessage;
             var poisonTerminalToken = Guid.NewGuid();
-            await movieExecutions.MarkFailedAsync(job.Id, expired.ConcurrencyToken, GenerationJobErrorCodes.Poisoned, cancellationToken);
+            await movieExecutions.MarkFailedAsync(job.Id, expired.ConcurrencyToken, terminalCode, cancellationToken);
             var poisoned = await db.GenerationJobs
-                .Where(item => item.Id == job.Id
-                    && item.Status == GenerationJobStatus.Running
-                    && item.ConcurrencyToken == expired.ConcurrencyToken
-                    && !item.CancellationRequested
-                    && item.ClaimExpiresAt.HasValue
-                    && item.ClaimExpiresAt < now)
+                .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running
+                    && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested
+                    && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(item => item.Status, GenerationJobStatus.Failed)
-                    .SetProperty(item => item.ErrorCode, GenerationJobErrorCodes.Poisoned)
-                    .SetProperty(item => item.ErrorMessage, PoisonJobMessage)
+                    .SetProperty(item => item.ErrorCode, terminalCode)
+                    .SetProperty(item => item.ErrorMessage, terminalMessage)
                     .SetProperty(item => item.FailedAt, now)
                     .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
                     .SetProperty(item => item.ConcurrencyToken, poisonTerminalToken), cancellationToken);
@@ -2263,26 +2386,38 @@ public sealed class GenerationJobWorker(
                 continue;
             }
             if (movieVideo && canRetryUnsubmittedMovie)
-                await budget.CompleteAttemptAsync(unresolvedAttempts[0], null, false,
-                    GenerationProviderAttemptStatus.NotDispatched, GenerationJobErrorCodes.Poisoned, cancellationToken);
+                await budget.CompleteAttemptAsync(movieAttemptCandidates[0], null, false,
+                    GenerationProviderAttemptStatus.NotDispatched, terminalCode, cancellationToken);
             var poisonUsage = await usage.BeginAsync(job, cancellationToken: cancellationToken);
-            if (movieVideo && canResumeSubmittedMovie)
+            if (unresolved)
             {
-                await budget.CompleteAttemptAsync(unresolvedAttempts[0], null, false,
-                    GenerationProviderAttemptStatus.SpendPending, GenerationJobErrorCodes.Poisoned, cancellationToken);
-                poisonUsage.FailureCode = GenerationJobErrorCodes.Poisoned;
+                // Keep the attempt and reservation pending until trusted receipt evidence arrives.
+                await MarkUnresolvedSpendPendingAsync(terminalCode);
+                poisonUsage.FailureCode = terminalCode;
+                await db.SaveChangesAsync(cancellationToken);
+                logger.LogWarning("Expired generation claim has an unresolved provider outcome. JobId={JobId}; JobType={JobType}", job.Id, job.JobType);
+            }
+            else if (movieVideo && canResumeSubmittedMovie)
+            {
+                await budget.CompleteAttemptAsync(movieAttemptCandidates[0], null, false,
+                    GenerationProviderAttemptStatus.SpendPending, terminalCode, cancellationToken);
+                poisonUsage.FailureCode = terminalCode;
                 await db.SaveChangesAsync(cancellationToken);
             }
             else
             {
-                await usage.FailAsync(poisonUsage, GenerationJobErrorCodes.Poisoned, cancellationToken: cancellationToken);
+                await usage.FailAsync(poisonUsage, terminalCode, SettlementUsage(), cancellationToken);
+                logger.LogError("Generation job moved to poison terminal state after bounded lease recovery. JobId={JobId}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
+                    job.Id, job.RetryCount, maxAutomaticRetries);
             }
             await recoveryFence.CommitAsync(cancellationToken);
-            logger.LogError("Generation job moved to poison terminal state after bounded lease recovery. JobId={JobId}; RetryCount={RetryCount}; MaxAutomaticRetries={MaxAutomaticRetries}",
-                job.Id, job.RetryCount, maxAutomaticRetries);
             await TryNotifyAsync(() => notifications.CreateGenerationFailedAsync(job.Id, cancellationToken), job.Id, cancellationToken);
         }
     }
+
+    private static AiUsageMetadata NoSpendUsage(GenerationJob job) =>
+        new("system", $"{job.JobType}.not-dispatched", null, null, null, 0m, 0m, 0,
+            "not_dispatched", false, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual);
 
     internal async Task<GenerationJob?> ClaimAsync(TaslimDbContext db, CancellationToken cancellationToken)
     {
@@ -2394,10 +2529,12 @@ public sealed class GenerationJobWorker(
         GenerationProviderAttempt? providerAttempt = null;
         VerifiedProviderSpendReceipt? providerSpendReceipt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
+        var researchOrSocial = GenerationProviderRecovery.AppliesTo(claimedJob.JobType);
         var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(claimedJob.JobType);
         var reconcileDocumentResearchPublication =
             string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(claimedJob.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(claimedJob.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(claimedJob.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
             if (providerAttempt is null) return;
@@ -2425,12 +2562,22 @@ public sealed class GenerationJobWorker(
             if (unresolvedAttempt is not null && providerSpendReceipt is null)
             {
                 await RefreshMovieProviderAttemptAsync(unresolvedAttempt, CancellationToken.None);
-                providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
-                    claimedJob, unresolvedAttempt, providerUsage, CancellationToken.None);
+                providerSpendReceipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(unresolvedAttempt)
+                    ?? await budget.VerifyProviderSpendReceiptAsync(
+                        claimedJob, unresolvedAttempt, providerUsage, CancellationToken.None);
             }
+            if (researchOrSocial)
+                await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, budget, CancellationToken.None, claimedJob.Id);
             await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken,
-                presentation || movieVideo ? CancellationToken.None : token, budget, movieExecutions, unresolvedAttempt, providerSpendReceipt, providerUsage,
+                presentation || researchOrSocial || movieVideo ? CancellationToken.None : token,
+                budget, movieExecutions, unresolvedAttempt, providerSpendReceipt, providerUsage,
                 providerCancelled: error is MovieVideoProviderCancelledException);
+            if (researchOrSocial && unresolvedAttempt is not null && providerSpendReceipt is not null
+                && await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                    unresolvedAttempt, providerSpendReceipt, GenerationProviderAttemptStatus.Cancelled,
+                    CancellationCode(claimedJob), CancellationToken.None))
+                await ResearchSocialProviderReceipt.RecordAsync(
+                    db, claimedJob, unresolvedAttempt, providerSpendReceipt, CancellationToken.None);
         }
         async Task<bool?> ReadCommittedPublicationOutcomeAsync()
         {
@@ -2582,8 +2729,7 @@ public sealed class GenerationJobWorker(
                 await CompletePublishedAttemptAsync(CancellationToken.None);
             await TryNotifyAsync(() => notifications.CreateGenerationCompletedAsync(claimedJob.Id, CancellationToken.None),
                 claimedJob.Id, CancellationToken.None);
-            return true;
-        }
+            return true;        }
 
         var executionStarted = Stopwatch.GetTimestamp();
         logger.LogInformation(
@@ -2645,12 +2791,29 @@ public sealed class GenerationJobWorker(
                 ? new GenerationCostEstimate(true, claimedJob.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
                 : GenerationCostEstimate.Unknown("job_estimate_missing");
             // SystemTest and MovieAssembly are provider-free local work. Movie video uses
-            // its specialized reservation/first-submission state machine; every other
-            // billable provider path uses the generic durable USD reservation gate.
+            // its specialized reservation/first-submission state machine; other billable
+            // lanes use the generic durable USD reservation gate.
             var providerFreeLocalJob = string.Equals(claimedJob.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase);
-            if (!providerFreeLocalJob)
-                providerAttempt = MovieVideoBudgetAttempt.IsVideoJob(claimedJob.JobType)
+            if (researchOrSocial)
+            {
+                // Research/Social admission owns the job-row transaction so confirmation,
+                // budget validation, and the durable Started attempt cannot race recovery.
+                await using var reservation = await db.Database.BeginTransactionAsync(stoppingToken);
+                if (!await GenerationProviderRecovery.LockClaimAsync(db, claimedJob, expired: false, stoppingToken))
+                    return;
+                if (!providerFreeLocalJob)
+                    providerAttempt = await budget.BeginAttemptAsync(
+                        claimedJob,
+                        handler.ProviderKeyForAttempt(claimedJob) ?? claimedJob.Provider ?? "unknown",
+                        handler.ProviderModelForAttempt(claimedJob) ?? claimedJob.ProviderModel,
+                        estimate,
+                        stoppingToken);
+                await reservation.CommitAsync(stoppingToken);
+            }
+            else if (!providerFreeLocalJob)
+            {
+                providerAttempt = movieVideo
                     ? await MovieVideoBudgetAttempt.BeginOrResumeAsync(db, budget, claimedJob, estimate,
                         scope.ServiceProvider.GetRequiredService<IMovieGenerationCostEstimator>(), stoppingToken)
                     : await budget.BeginAttemptAsync(
@@ -2659,6 +2822,7 @@ public sealed class GenerationJobWorker(
                         handler.ProviderModelForAttempt(claimedJob) ?? claimedJob.ProviderModel,
                         estimate,
                         stoppingToken);
+            }
             var progress = new SerializedProgress(value => UpdateProgressSafelyAsync(claimedJob.Id, claimedJob.ConcurrencyToken, value, stoppingToken));
             var result = await handler.ExecuteAsync(claimedJob, progress, cancellation.Token);
             providerUsage = result.Usage;
@@ -2735,7 +2899,7 @@ public sealed class GenerationJobWorker(
                     var completedAt = DateTime.UtcNow;
                     completed = await db.GenerationJobs
                         .Where(item => item.Id == current.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == claimedJob.ConcurrencyToken && !item.CancellationRequested)
-                        .Where(item => !movieVideo || item.ClaimExpiresAt > completedAt)
+                        .Where(item => (!(researchOrSocial || movieVideo) || item.ClaimExpiresAt > completedAt))
                         .ExecuteUpdateAsync(setters => setters
                             .SetProperty(item => item.Status, GenerationJobStatus.Succeeded)
                             .SetProperty(item => item.ProgressPercent, 100)
@@ -2802,6 +2966,7 @@ public sealed class GenerationJobWorker(
                                 await budget.CompleteAttemptAsync(providerAttempt, null, false,
                                     GenerationProviderAttemptStatus.SpendPending,
                                     cancellationToken: stoppingToken);
+                                await usage.RecordPendingTelemetryAsync(usageTransaction, result.Usage, stoppingToken);
                                 logger.LogWarning("Generation output was published with provider spend still unresolved; reservation remains held. JobId={JobId}; AttemptId={AttemptId}; Provider={Provider}",
                                     current.Id, providerAttempt.Id, providerAttempt.Provider);
                             }
@@ -2981,8 +3146,9 @@ public sealed class GenerationJobWorker(
                 && !IsProvenPreDispatchFailure(exception))
             {
                 await RefreshMovieProviderAttemptAsync(providerAttempt, CancellationToken.None);
-                providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
-                    claimedJob, providerAttempt, failureUsage, CancellationToken.None);
+                providerSpendReceipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(providerAttempt)
+                    ?? await budget.VerifyProviderSpendReceiptAsync(
+                        claimedJob, providerAttempt, failureUsage, CancellationToken.None);
             }
             if (string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase))
             {
@@ -3077,10 +3243,18 @@ public sealed class GenerationJobWorker(
                     claimedJob.Id, claimedJob.WorkspaceId, claimedJob.JobType, claimedJob.RequestId, failureCode, failureClassification.Category, failureClassification.Retryable, exception.GetType().Name,
                     (long)Stopwatch.GetElapsedTime(executionStarted).TotalMilliseconds, providerAttempt is not null);
             }
-            if (!await FailAsync(db, usage, claimedJob, failureCode, FailureMessage(failureCode), failureUsage,
-                    claimedJob.ConcurrencyToken, stoppingToken, budget, movieExecutions, providerAttempt,
-                    providerWasDispatched: !IsProvenPreDispatchFailure(exception),
-                    verifiedReceipt: providerSpendReceipt))
+            var settled = await FailAsync(db, usage, claimedJob, failureCode, FailureMessage(failureCode), failureUsage,
+                claimedJob.ConcurrencyToken, stoppingToken, budget, movieExecutions, providerAttempt,
+                providerWasDispatched: !IsProvenPreDispatchFailure(exception),
+                verifiedReceipt: providerSpendReceipt);
+            if (researchOrSocial && !settled)
+            {
+                // Only the current Research/Social claim may finalize job, usage, or attempt state.
+                providerUsage = failureUsage;
+                await CancelExecutionAsync(CancellationToken.None);
+                return;
+            }
+            if (!settled)
                 return;
             logger.LogInformation(
                 "Generation job failure finalized. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; FailureCode={FailureCode}; ProviderSpendReceiptPending={ProviderSpendReceiptPending}",
@@ -3343,10 +3517,11 @@ public sealed class GenerationJobWorker(
         var now = DateTime.UtcNow;
         var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
         var presentation = job.JobType == GenerationJobTypes.PresentationGenerate;
+        var researchOrSocial = GenerationProviderRecovery.AppliesTo(job.JobType);
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         var current = db.GenerationJobs
             .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)
-            .Where(item => (!presentation && !movieVideo) || item.ClaimExpiresAt > now)
+            .Where(item => (!(presentation || researchOrSocial || movieVideo) || item.ClaimExpiresAt > now))
             .Where(item => !movieVideo || providerCancelled || item.CancellationRequested);
         if (movieVideo)
         {
@@ -3406,13 +3581,15 @@ public sealed class GenerationJobWorker(
             {
                 await budget.CompleteAttemptAsync(unresolvedAttempt, null, false,
                     GenerationProviderAttemptStatus.SpendPending, GenerationJobErrorCodes.Cancelled, cancellationToken);
+                await usage.RecordPendingTelemetryAsync(transaction, providerUsage, cancellationToken);
                 transaction.FailureCode = CancellationCode(job);
                 await db.SaveChangesAsync(cancellationToken);
             }
         }
         else
         {
-            await usage.CancelAsync(transaction, CancellationCode(job), cancellationToken);
+            var evidence = GenerationProviderRecovery.AppliesTo(job.JobType) ? NoSpendUsage(job) : null;
+            await usage.CancelAsync(transaction, CancellationCode(job), evidence, cancellationToken);
         }
         if (movieVideo && !providerCancelled)
             await movieExecutions.ScheduleCancellationAsync(job.Id, cancellationToken);
@@ -3437,9 +3614,10 @@ public sealed class GenerationJobWorker(
     {
         var now = DateTime.UtcNow;
         var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
+        var fenced = GenerationProviderRecovery.AppliesTo(job.JobType) || movieVideo;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         var current = db.GenerationJobs.Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)
-            .Where(item => !movieVideo || (item.ClaimExpiresAt > now && !item.CancellationRequested));
+            .Where(item => !fenced || (!item.CancellationRequested && item.ClaimExpiresAt > now));
         if (movieVideo && await current.ExecuteUpdateAsync(update => update.SetProperty(row => row.ConcurrencyToken, row => row.ConcurrencyToken), cancellationToken) == 1)
             await movieExecutions.MarkFailedAsync(job.Id, concurrencyToken, code, cancellationToken);
         var failed = await current.ExecuteUpdateAsync(setters => setters
@@ -3494,17 +3672,17 @@ public sealed class GenerationJobWorker(
             {
                 await budget.CompleteAttemptAsync(unresolvedAttempt, null, false,
                     GenerationProviderAttemptStatus.SpendPending, code, cancellationToken);
+                // This API intentionally records pending telemetry only for the Research/Social ledger path.
+                await usage.RecordPendingTelemetryAsync(transaction, providerUsage, cancellationToken);
                 transaction.FailureCode = code;
                 await db.SaveChangesAsync(cancellationToken);
             }
         }
         else
         {
-            // No attempt or a durable NotDispatched result is not a license to trust
-            // provider-reported cost metadata. Only verified receipts reach settlement.
-            var providerFreeLocalJob = string.Equals(job.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(job.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase);
-            await usage.FailAsync(transaction, code, providerFreeLocalJob ? providerUsage : null, cancellationToken);
+            var evidence = GenerationProviderRecovery.AppliesTo(job.JobType) ? NoSpendUsage(job)
+                : job.JobType is GenerationJobTypes.SystemTest or GenerationJobTypes.MovieAssembly ? providerUsage : null;
+            await usage.FailAsync(transaction, code, evidence, cancellationToken);
         }
         await finalization.CommitAsync(cancellationToken);
         return true;

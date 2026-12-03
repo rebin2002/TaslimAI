@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using Taslim.Api.Ai;
 using Taslim.Api.Domain;
 using Taslim.Api.Research;
 
@@ -248,7 +249,10 @@ public sealed class ResearchRequestValidationException(string code, string messa
     public string Code { get; } = code;
 }
 
-public sealed class ResearchOutputValidationException : Exception;
+public sealed class ResearchOutputValidationException : Exception
+{
+    internal AiUsageMetadata? ReportUsage { get; init; }
+}
 public sealed class ResearchCitationValidationException : Exception;
 public sealed class ResearchContextLimitException : Exception;
 

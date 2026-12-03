@@ -16,8 +16,8 @@ namespace Taslim.Api.Tests;
 // when the job has no project. A workspace co-member must therefore not receive the record
 // through the job GET, must not see it (or have it inflate their totals) through the workspace
 // list, and must not be able to retry or cancel it without any disclosure of the result JSON.
-// The creator keeps full access, and project-scoped Social jobs keep the intentional
-// workspace sharing surface. Deterministic, in-process fake provider, no paid inference.
+// The creator retains read/list access, but a result-bearing job cannot be retried; project-scoped
+// Social jobs keep the intentional workspace sharing surface. Deterministic fake provider only.
 public sealed class SocialJobPrivacyBoundaryTests : IClassFixture<SocialGenerationApiFactory>
 {
     private const string PrivateRetryMarker = "creator-private-retry-result";
@@ -164,7 +164,15 @@ public sealed class SocialJobPrivacyBoundaryTests : IClassFixture<SocialGenerati
         using var creatorCancel = await SendWithCsrf(creator, HttpMethod.Post, $"/api/generation/jobs/{cancelJobId}/cancel", null);
         Assert.Equal(HttpStatusCode.OK, creatorCancel.StatusCode);
         using var creatorRetry = await SendWithCsrf(creator, HttpMethod.Post, $"/api/generation/jobs/{retryJobId}/retry", null);
-        Assert.Equal(HttpStatusCode.Accepted, creatorRetry.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, creatorRetry.StatusCode);
+        var creatorRetryBody = await creatorRetry.Content.ReadAsStringAsync();
+        using var retryErrorDocument = JsonDocument.Parse(creatorRetryBody);
+        Assert.Equal("RETRY_RESULT_ALREADY_AVAILABLE",
+            retryErrorDocument.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.DoesNotContain(PrivateRetryMarker, creatorRetryBody, StringComparison.Ordinal);
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await verifyDb.GenerationJobs.AsNoTracking().AnyAsync(item => item.RetryOfJobId == retryJobId));
     }
 
     private static async Task<GenerationJobDto> CreateSocialJob(HttpClient client, AuthResponse auth, Guid? projectId, string prompt)

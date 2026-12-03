@@ -349,7 +349,7 @@ public sealed class OpenAiResearchSearchProvider(
         var usage = root.TryGetProperty("usage", out var usageElement) ? usageElement : default;
         var inputTokens = ReadInt(usage, "input_tokens");
         var outputTokens = ReadInt(usage, "output_tokens");
-        var metadata = JsonSerializer.Serialize(new { researchStage = "search", searchSourceCount = sourceByUrl.Count, providerCost = "not_returned_by_search_tool" });
+        var metadata = JsonSerializer.Serialize(new { researchStage = "search", providerCostScope = "stage", searchSourceCount = sourceByUrl.Count, providerCost = "not_returned_by_search_tool" });
         return new ResearchSearchResult(sourceByUrl.Values.ToArray(), evidence, new AiUsageMetadata("openai", model, inputTokens, null, outputTokens, null, null, (int)Math.Min(int.MaxValue, latencyMs), "completed", false, PricingVersion: options.PricingVersion, Currency: "USD", CostBasis: UsageCostBasis.Estimated, SafeMetadataJson: metadata));
     }
 
@@ -381,10 +381,20 @@ public sealed class AiResearchReportProvider(IChatCompletionService completion, 
     {
         var request = new AiChatRequest([new AiChatMessage("user", promptBuilder.Build(prompt, options))], "You are Taslim Research Studio. Return only the required JSON research draft.", options.ReportTier, MaxOutputTokens: options.MaxOutputTokens, StructuredOutput: ResearchStructuredOutput.Spec);
         var result = await completion.CompleteAsync(request, cancellationToken);
-        ResearchDraft draft;
-        try { draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new ResearchOutputValidationException(); }
-        catch (JsonException exception) { throw new ResearchOutputInvalidException(exception); }
-        return new ResearchReportProviderResult(draft, result.Usage with { SafeMetadataJson = JsonSerializer.Serialize(new { researchStage = "report" }) });
+        var reportUsage = result.Usage with
+        {
+            SafeMetadataJson = JsonSerializer.Serialize(new { researchStage = "report", providerCostScope = "stage" }),
+        };
+        try
+        {
+            var draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                ?? throw new ResearchOutputValidationException { ReportUsage = reportUsage };
+            return new ResearchReportProviderResult(draft, reportUsage);
+        }
+        catch (JsonException exception)
+        {
+            throw new ResearchOutputInvalidException(exception) { ReportUsage = reportUsage };
+        }
     }
 }
 
@@ -428,4 +438,7 @@ public sealed class ResearchSearchFailedException(ResearchProviderErrorDetails? 
 }
 
 public sealed class ResearchSearchTimeoutException : Exception;
-public sealed class ResearchOutputInvalidException(Exception inner) : Exception("The research report output was invalid.", inner);
+public sealed class ResearchOutputInvalidException(Exception inner) : Exception("The research report output was invalid.", inner)
+{
+    internal AiUsageMetadata? ReportUsage { get; init; }
+}
