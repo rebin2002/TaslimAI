@@ -214,6 +214,38 @@ export type AdminUsageTransaction = {
 };
 export type AdminUsageTransactionList = { items: AdminUsageTransaction[]; page: number; pageSize: number; totalCount: number; totalPages: number };
 export type AdminUsageReport = { summary: AdminUsageSummary; breakdowns: AdminUsageBreakdowns; transactions: AdminUsageTransactionList };
+export type MusicOwnerAccountingAuditPage<T> = { items: T[]; page: number; pageSize: number; totalCount: number; totalPages: number };
+export type MusicOwnerAccountingAuditSummary = {
+  currency: string; minimumMarginPercent: number; musicGenerationEnabled: boolean; customerChargingEnabled: boolean;
+  providerCredentialsConfigured: boolean; marginEvidenceSourceConfigured: boolean; providerAttemptCount: number;
+  recordedKnownProviderCostAttemptCount: number; recordedKnownProviderCostUsd: number; unresolvedReservationCount: number;
+  unresolvedReservationEstimateUsd: number; unresolvedReservationWithoutUsdEstimateCount: number; nonUsdProviderAttemptCount: number;
+  recordedAndEstimatedProviderExposureUsd: number; cumulativeMaximumProviderCostProven: boolean; cumulativeMaximumProviderCostUsd: number | null;
+  verifiedProviderInvoiceEvidenceAvailable: boolean; verifiedProviderInvoiceCostUsd: number | null;
+  attributableUsageTransactionCount: number; grossAttributableCustomerChargesUsd: number;
+  reversedAttributableCustomerChargesUsd: number; netAttributableCustomerChargesUsd: number;
+  nonUsdAttributableUsageTransactionCount: number; unattributedMusicLedgerTransactionCount: number;
+  merchantNetRevenueAfterFeesProven: boolean; merchantNetRevenueAfterFeesUsd: number | null;
+};
+export type MusicOwnerProviderAttemptAudit = {
+  attemptId: string; generationJobId: string; attemptNumber: number; provider: string; model: string | null;
+  status: string; jobStatus: string; providerExecutionId: string | null; startedAt: string; completedAt: string | null;
+  currency: string; estimatedProviderCost: number | null; estimatedProviderCostKnown: boolean;
+  recordedActualProviderCost: number | null; recordedActualProviderCostKnown: boolean; isUnresolvedReservation: boolean;
+  unresolvedReservationEstimateUsd: number | null; hasUnknownUsdExposure: boolean; costEvidenceStatus: string;
+  evidenceReference: string | null; providerInvoiceEvidenceVerified: boolean;
+};
+export type MusicOwnerUsageLedgerAudit = {
+  transactionId: string; generationJobId: string; status: string; createdAt: string; currency: string; isBillable: boolean;
+  grossCustomerCharge: number; reversedCustomerAmount: number; netCustomerCharge: number; providerCostUsd: number;
+  providerCostKnown: boolean; costBasis: string | null;
+};
+export type MusicOwnerAccountingAuditResponse = {
+  summary: MusicOwnerAccountingAuditSummary;
+  attempts: MusicOwnerAccountingAuditPage<MusicOwnerProviderAttemptAudit>;
+  unresolvedReservations: MusicOwnerAccountingAuditPage<MusicOwnerProviderAttemptAudit>;
+  usageLedger: MusicOwnerAccountingAuditPage<MusicOwnerUsageLedgerAudit>;
+};
 export type AdminCountBreakdown = { key: string; count: number };
 export type AdminGenerationOverview = {
   totalJobsInRange: number;
@@ -1501,6 +1533,8 @@ export type MovieCollaboration = { movieProjectId: string; team: MovieTeamMember
 export const api = {
   musicMargin: (signal?: AbortSignal) => request<{ minimumMarginPercent: number }>(
     "/api/admin/owner/music-margin", { cache: "no-store", signal }),
+  musicOwnerAccountingAudit: (page = 1, pageSize = 50, signal?: AbortSignal) =>
+    request<MusicOwnerAccountingAuditResponse>(`/api/admin/owner/music-margin/audit?page=${page}&pageSize=${pageSize}`, { cache: "no-store", signal }),
   updateMusicMargin: (minimumMarginPercent: number, expectedMarginPercent: number) =>
     request<{ minimumMarginPercent: number }>("/api/admin/owner/music-margin", {
       method: "PUT", body: JSON.stringify({ minimumMarginPercent, expectedMarginPercent }),

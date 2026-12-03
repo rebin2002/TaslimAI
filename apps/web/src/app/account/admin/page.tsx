@@ -6,6 +6,7 @@ import { AdminPage } from "@/components/AdminPage";
 import { useLocale } from "@/components/LocaleProvider";
 
 import { MusicMarginSetting } from "@/components/MusicMarginSetting";
+import { MusicOwnerAccountingAudit } from "@/components/MusicOwnerAccountingAudit";
 import { useAuth } from "@/components/AuthProvider";
 
 const tools = [
@@ -38,7 +39,10 @@ export default function AdminCenterPage() {
             </div>
           ))}
         </nav>
-        {user?.isAdmin && <MusicMarginSetting key={user.id} />}
+        {user?.isAdmin && <>
+          <MusicMarginSetting key={`margin-${user.id}`} />
+          <MusicOwnerAccountingAudit key={`audit-${user.id}`} />
+        </>}
       </section>
     </AdminPage>
   );

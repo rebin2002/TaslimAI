@@ -4,6 +4,10 @@ The API exposes `GET` and `PUT /api/admin/owner/music-margin`. Both require the 
 
 The default `minimumMarginPercent` is 30. PUT accepts `minimumMarginPercent` and `expectedMarginPercent`, validates both in the inclusive 0–100 range, requires the normal antiforgery token, and updates the singleton setting with a database compare-and-swap. Successful and stale writes are recorded in the existing append-only admin operation audit table in the same transaction. A stale expected value returns 409 with the current `{ "minimumMarginPercent": number }` shape.
 
+The read-only `GET /api/admin/owner/music-margin/audit` endpoint uses the same exact-owner policy. It reports all-time recorded known USD attempt costs, unresolved reservation estimates and attempts with no USD estimate separately, along with paged attempt rows and per-job Music usage-ledger rows. “Recorded plus estimated exposure” is not a provider-cost maximum. Manual settlement references are displayed as unverified operator-entered references; they are not invoice verification. Customer ledger charges are internal accounting amounts only: the API explicitly leaves verified provider-invoice cost and merchant net revenue after payment fees unavailable/null because no evidence source proves either amount. Non-USD and unattributed records remain separately countable instead of being silently added to the USD totals.
+
+The response also reports the runtime Music kill switch, customer-charging switch, provider-credential presence (boolean only), and whether a margin evidence source is registered. These configuration flags are operational visibility, not financial approval. Leaving Music inactive is a separate decision from Finance sign-off on actual merchant records; neither the audit endpoint nor synthetic test fixtures can supply that sign-off.
+
 At both Music provider-attempt reservation and the last server-side check immediately before a real provider call, the policy compares the complete conservative maximum Music provider exposure (including pending or unknown-outcome submissions) against:
 
 `net revenue after fees * (100 - minimum margin percent) / 100`

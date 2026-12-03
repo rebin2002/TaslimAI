@@ -504,6 +504,7 @@ builder.Services.Configure<SocialGenerationOptions>(builder.Configuration.GetSec
 builder.Services.Configure<MusicGenerationOptions>(builder.Configuration.GetSection("MusicGeneration"));
 builder.Services.AddScoped<IMusicOwnerMarginEvidenceSource, UnavailableMusicOwnerMarginEvidenceSource>();
 builder.Services.AddScoped<IMusicOwnerMarginService, MusicOwnerMarginService>();
+builder.Services.AddScoped<IMusicOwnerAccountingAuditService, MusicOwnerAccountingAuditService>();
 builder.Services.Configure<MovieSoundOptions>(builder.Configuration.GetSection("MovieSoundGeneration"));
 builder.Services.Configure<VoiceGenerationOptions>(builder.Configuration.GetSection("VoiceGeneration"));
 builder.Services.AddSingleton<AiModelCatalog>();

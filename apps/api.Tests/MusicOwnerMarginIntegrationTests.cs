@@ -61,7 +61,7 @@ public sealed class MusicOwnerMarginApiIntegrationTests : IClassFixture<MusicOwn
         var owner = await RegisterAsync(ownerClient, $"music-margin-owner-{Guid.NewGuid():N}@example.com");
         var configuration = factory.Services.GetRequiredService<IConfiguration>();
         configuration["Security:PlatformOwnerSubjectId"] = owner.User.Id.ToString("D");
-        await AddAdminRoleAsync(owner.User.Id);
+        await AdminTestUsers.GrantConfirmedRoleAsync(factory.Services, owner.User.Email);
 
         var initial = await ownerClient.GetFromJsonAsync<JsonElement>("/api/admin/owner/music-margin");
         Assert.Equal(30m, initial.GetProperty("minimumMarginPercent").GetDecimal());
@@ -122,25 +122,13 @@ public sealed class MusicOwnerMarginApiIntegrationTests : IClassFixture<MusicOwn
 
         using var adminClient = factory.CreateClient();
         var generalAdmin = await RegisterAsync(adminClient, $"music-margin-admin-{Guid.NewGuid():N}@example.com");
-        await AddAdminRoleAsync(generalAdmin.User.Id);
+        await AdminTestUsers.GrantConfirmedRoleAsync(factory.Services, generalAdmin.User.Email);
         Assert.Equal(HttpStatusCode.Forbidden,
             (await adminClient.GetAsync("/api/admin/owner/music-margin")).StatusCode);
 
         using var anonymous = factory.CreateClient();
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await anonymous.GetAsync("/api/admin/owner/music-margin")).StatusCode);
-    }
-
-    private async Task AddAdminRoleAsync(Guid userId)
-    {
-        using var scope = factory.Services.CreateScope();
-        var roleManager = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.RoleManager<Microsoft.AspNetCore.Identity.IdentityRole<Guid>>>();
-        var userManager = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.UserManager<ApplicationUser>>();
-        if (!await roleManager.RoleExistsAsync(AdminPolicies.Role))
-            Assert.True((await roleManager.CreateAsync(new Microsoft.AspNetCore.Identity.IdentityRole<Guid>(AdminPolicies.Role))).Succeeded);
-        var user = await userManager.FindByIdAsync(userId.ToString("D"));
-        Assert.NotNull(user);
-        Assert.True((await userManager.AddToRoleAsync(user!, AdminPolicies.Role)).Succeeded);
     }
 
     internal static async Task<AuthResponse> RegisterAsync(HttpClient client, string email)
@@ -187,14 +175,7 @@ public sealed class MusicOwnerMarginMissingSubjectIntegrationTests : IClassFixtu
     {
         using var client = factory.CreateClient();
         var auth = await MusicOwnerMarginApiIntegrationTests.RegisterAsync(client, $"music-margin-no-subject-{Guid.NewGuid():N}@example.com");
-        using var scope = factory.Services.CreateScope();
-        var roleManager = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.RoleManager<Microsoft.AspNetCore.Identity.IdentityRole<Guid>>>();
-        var userManager = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.UserManager<ApplicationUser>>();
-        if (!await roleManager.RoleExistsAsync(AdminPolicies.Role))
-            Assert.True((await roleManager.CreateAsync(new Microsoft.AspNetCore.Identity.IdentityRole<Guid>(AdminPolicies.Role))).Succeeded);
-        var user = await userManager.FindByIdAsync(auth.User.Id.ToString("D"));
-        Assert.NotNull(user);
-        Assert.True((await userManager.AddToRoleAsync(user!, AdminPolicies.Role)).Succeeded);
+        await AdminTestUsers.GrantConfirmedRoleAsync(factory.Services, auth.User.Email);
 
         Assert.Equal(HttpStatusCode.Forbidden,
             (await client.GetAsync("/api/admin/owner/music-margin")).StatusCode);

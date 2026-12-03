@@ -11,6 +11,15 @@ it("reads the owner margin without caching the previous owner's value", async ()
   expect(fetch.mock.calls[0][1]).toMatchObject({ credentials: "include", cache: "no-store" });
 });
 
+it("reads the paged owner accounting audit without caching financial visibility data", async () => {
+  const report = { summary: { merchantNetRevenueAfterFeesUsd: null }, attempts: { items: [] }, unresolvedReservations: { items: [] }, usageLedger: { items: [] } };
+  const fetch = vi.fn().mockResolvedValue(Response.json(report));
+  vi.stubGlobal("fetch", fetch);
+  expect(await api.musicOwnerAccountingAudit(2, 25)).toEqual(report);
+  expect(fetch.mock.calls[0][0]).toMatch(/\/api\/admin\/owner\/music-margin\/audit\?page=2&pageSize=25$/);
+  expect(fetch.mock.calls[0][1]).toMatchObject({ credentials: "include", cache: "no-store" });
+});
+
 it("sends the prior value and CSRF token when changing the minimum margin", async () => {
   const fetch = vi.fn()
     .mockResolvedValueOnce(Response.json({ token: "test-token" }))

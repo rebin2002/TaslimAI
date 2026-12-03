@@ -337,7 +337,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
             var pending = Assert.IsAssignableFrom<IReadOnlyList<MusicProviderCostSettlementCandidateDto>>(pendingResult.Value);
             Assert.Contains(pending, item => item.AttemptId == attemptId && !item.LedgerProviderCostKnown);
 
-            var settleAction = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.037m, "invoice:music-2026-17"), CancellationToken.None);
+            var settleAction = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.037m, "synthetic-test-receipt:manual-settlement-fixture-001"), CancellationToken.None);
             if (attemptCurrency != UsageCurrencies.Usd || ledgerCurrency != UsageCurrencies.Usd)
             {
                 var conflict = Assert.IsType<ConflictObjectResult>(settleAction.Result);
@@ -367,7 +367,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
             Assert.Equal(0m, response.CustomerChargedAmount);
             Assert.Equal(0m, response.CustomerReversedAmount);
             Assert.Equal(actorId, response.SettledByUserId);
-            Assert.Equal("invoice:music-2026-17", response.EvidenceReference);
+            Assert.Equal("synthetic-test-receipt:manual-settlement-fixture-001", response.EvidenceReference);
         }
 
         using (var verifyScope = factory.Services.CreateScope())
@@ -389,7 +389,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
                 using var metadata = JsonDocument.Parse(json);
                 var audit = metadata.RootElement.GetProperty("manualProviderCostSettlements").GetProperty(attemptId.ToString("D"));
                 Assert.Equal(0.037m, audit.GetProperty("amountUsd").GetDecimal());
-                Assert.Equal("invoice:music-2026-17", audit.GetProperty("evidenceReference").GetString());
+                Assert.Equal("synthetic-test-receipt:manual-settlement-fixture-001", audit.GetProperty("evidenceReference").GetString());
                 Assert.Equal(actorId.ToString("D"), audit.GetProperty("settledByUserId").GetString());
                 Assert.False(string.IsNullOrWhiteSpace(audit.GetProperty("settledAtUtc").GetString()));
             }
@@ -407,7 +407,7 @@ public sealed class MusicLeaseRecoveryDuplicateSubmissionTests : IClassFixture<M
                     },
                 },
             };
-            var second = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.999m, "invoice:overwrite"), CancellationToken.None);
+            var second = await controller.Settle(attemptId, new SettleMusicProviderCostRequest(0.999m, "synthetic-test-receipt:overwrite-attempt"), CancellationToken.None);
             Assert.IsType<ConflictObjectResult>(second.Result);
         }
     }
