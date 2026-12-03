@@ -578,6 +578,7 @@ public sealed class MovieSoundFailureSettlementFactory(string currency, decimal 
             var scopedConnectionString = new NpgsqlConnectionStringBuilder(postgresConnectionString)
             {
                 SearchPath = postgresSchema,
+                Pooling = false,
             }.ConnectionString;
             // WebApplicationFactory.Services starts the host (and hosted workers), so the
             // schema must have its complete test-only model before the provider is resolved.

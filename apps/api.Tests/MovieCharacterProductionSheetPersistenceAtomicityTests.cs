@@ -587,7 +587,7 @@ public sealed class MovieCharacterProductionSheetPersistenceAtomicityTests
         private DbContextOptions<TaslimDbContext> BuildOptions(params IInterceptor[] interceptors)
         {
             var builder = new DbContextOptionsBuilder<TaslimDbContext>()
-                .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString);
+                .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString);
             if (interceptors.Length > 0) builder.AddInterceptors(interceptors);
             return builder.Options;
         }

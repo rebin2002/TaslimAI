@@ -19,6 +19,44 @@ namespace Taslim.Api.Tests;
 public sealed class MovieDialogueVoiceProviderAdapterTimingTests
 {
     [Theory]
+    [InlineData("fake", "USD", true)]
+    [InlineData("different-provider", "USD", false)]
+    [InlineData("fake", "EUR", false)]
+    public void Quotes_only_the_configured_provider_and_currency(string voiceProvider, string currency, bool expectedKnown)
+    {
+        var adapter = new MovieDialogueVoiceProviderAdapter(new FixedDurationVoiceProvider(null, null),
+            Options.Create(new MovieDialogueVoiceOptions { Enabled = true, ProviderKey = "fake", Currency = currency }),
+            Options.Create(new VoiceGenerationOptions
+            {
+                Enabled = true, ProviderKey = voiceProvider, Model = "voice-test-model",
+                PricingUsdPerMillionCharacters = 100m,
+            }));
+
+        var quote = adapter.EstimateCost(17);
+
+        Assert.Equal(expectedKnown, quote.IsKnown);
+        Assert.Equal(expectedKnown ? 0.0017m : (decimal?)null, quote.AmountUsd);
+    }
+
+    [Fact]
+    public async Task A_price_increase_after_queueing_stops_the_provider_call()
+    {
+        var adapter = new MovieDialogueVoiceProviderAdapter(new FixedDurationVoiceProvider(null, null),
+            Options.Create(new MovieDialogueVoiceOptions { Enabled = true, ProviderKey = "fake" }),
+            Options.Create(new VoiceGenerationOptions
+            {
+                Enabled = true, ProviderKey = "fake", Model = "voice-test-model",
+                PricingUsdPerMillionCharacters = 100m,
+            }));
+        var job = CreateJob(1_000, 3_000);
+        job.EstimatedProviderCostKnown = true;
+        job.EstimatedProviderCostUsd = 0.0001m;
+
+        await Assert.ThrowsAsync<MovieDialogueVoiceProviderUnavailableException>(() =>
+            CreateHandler(adapter).ExecuteAsync(job, new Progress<int>(), CancellationToken.None));
+    }
+
+    [Theory]
     [InlineData(2_001)]
     [InlineData(3_000)]
     public async Task Rejects_provider_audio_that_exceeds_the_authored_dialogue_window(int reportedDuration)

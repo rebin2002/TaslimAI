@@ -94,6 +94,83 @@ public sealed class CancelledPresentationSpendLimitTests
     }
 
     [Fact]
+    public async Task Daily_and_monthly_workspace_caps_keep_unverified_presentation_estimates_when_adapter_reports_different_costs()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        await CheckUnverifiedPresentationWindowsAsync(db);
+    }
+
+    private static async Task CheckUnverifiedPresentationWindowsAsync(TaslimDbContext db)
+    {
+        var user = AddUser(db);
+        var workspace = AddWorkspace(db);
+        var otherWorkspace = AddWorkspace(db);
+        var today = DateTime.UtcNow.Date;
+        var previousDay = today.AddDays(-1);
+
+        var job = AddJob(db, user, workspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
+        // Even a second historical reservation that points at this job cannot multiply an attempt.
+        db.UsageTransactions.Add(new UsageTransaction
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspace, UserId = user, GenerationJobId = job.Id, CreatedAt = today,
+            RequestId = $"historical:{job.Id:N}", Status = UsageTransactionStatus.Cancelled,
+        });
+        AddAttempt(db, job, 1, 0.90m, 0.30000001m);
+        AddAttempt(db, job, 2, 0.90m, 0.02m);
+        AddAttempt(db, job, 3, 0.90m, null);
+        AddAttempt(db, job, 4, 0.90m, 9m, costKnown: false);
+        AddAttempt(db, job, 5, 0.90m, 10m, currency: "EUR");
+        AddAttempt(db, AddJob(db, user, workspace, previousDay, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 0.1m, 0.1m);
+        AddAttempt(db, AddJob(db, user, workspace, today.AddMonths(-2), GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 5m);
+        AddAttempt(db, AddJob(db, user, otherWorkspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 25m);
+        AddAttempt(db, AddJob(db, user, otherWorkspace, today, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled), 1, null, 12m);
+        // This completed job already has its cost on the normal ledger. A cancelled attempt from
+        // the same job does not add that expense again.
+        var completedJob = AddJob(db, user, workspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed, 0.04m);
+        AddAttempt(db, completedJob, 1, null, 0.04m);
+        // Two aliases land today although their jobs have a different canonical window/status.
+        var oldJob = AddJob(db, user, workspace, today.AddMonths(-2), GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
+        AddAttempt(db, oldJob, 1, null, 17m);
+        // Feature participates in the unique ledger key, so this identical request ID is legal.
+        db.UsageTransactions.Add(new UsageTransaction
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspace, UserId = user, GenerationJobId = oldJob.Id, CreatedAt = today,
+            RequestId = $"generation:{oldJob.Id:N}", Feature = UsageFeature.Generation, Status = UsageTransactionStatus.Cancelled,
+        });
+        foreach (var source in new[] { oldJob, completedJob })
+            db.UsageTransactions.Add(new UsageTransaction
+            {
+                Id = Guid.NewGuid(), WorkspaceId = workspace, UserId = user, GenerationJobId = source.Id, CreatedAt = today,
+                RequestId = $"historical:{source.Id:N}", Status = UsageTransactionStatus.Cancelled,
+            });
+        await db.SaveChangesAsync();
+
+        const decimal daily = 4.54m;
+        var monthly = daily + (previousDay.Month == today.Month ? 0.1m : 0m);
+        foreach (var (settings, rejection) in new[]
+        {
+            (new UsageControlOptions { GuardrailsEnabled = true, DailyWorkspaceProviderCostCeilingUsd = daily }, "DAILY_COST_CEILING_EXCEEDED"),
+            (new UsageControlOptions { GuardrailsEnabled = true, MonthlyWorkspaceProviderCostCeilingUsd = monthly }, "MONTHLY_COST_CEILING_EXCEEDED"),
+        })
+        {
+            var control = new UsageCostControl(db, Options.Create(settings), NullLogger<UsageCostControl>.Instance);
+            Assert.True((await control.CheckPreflightAsync(workspace, UsageFeature.Presentation, 0m)).Allowed);
+            Assert.Equal(rejection, (await control.CheckPreflightAsync(workspace, UsageFeature.Presentation, 0.00000001m)).RejectionCode);
+        }
+        var reservations = await db.UsageTransactions.Where(row => row.GenerationJobId == job.Id).ToListAsync();
+        Assert.Equal(2, reservations.Count);
+        Assert.All(reservations, reservation =>
+        {
+            Assert.False(reservation.IsBillable);
+            Assert.Equal(0m, reservation.ChargedAmount);
+            Assert.Equal(0m, reservation.ProviderCostUsd);
+        });
+    }
+
+    [Fact]
     public async Task All_time_workspace_and_cross_workspace_user_caps_use_verified_receipts_or_held_estimates_once()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -146,19 +223,30 @@ public sealed class CancelledPresentationSpendLimitTests
         Assert.Equal(0m, cancelledReservation.ChargedAmount);
         Assert.Equal(0m, cancelledReservation.ProviderCostUsd);
 
-        // A recovered job's older cancelled attempt keeps its original estimate for the worker's
-        // attempt-based limit. Its foreign finalization cannot replace that estimate with an actual.
-        var recovered = AddJob(db, user, workspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed);
-        AddAttempt(db, recovered, 1, 0.25m, 9m);
-        await db.SaveChangesAsync();
-        foreach (var (options, rejection) in new[]
+        foreach (var (options, rejection, workspaceScoped) in new[]
         {
-            (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 21.00m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED"),
-            (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 41.04m }, "USER_COST_CAP_EXCEEDED"),
+            (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 21.00m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED", true),
+            (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 41.03m }, "USER_COST_CAP_EXCEEDED", false),
         })
         {
+            // Give each approved scope an independent historical exposure set. A refused
+            // candidate intentionally keeps its durable reservation pending; it must not
+            // leak into a second, otherwise unrelated cap-setting scenario.
+            var admissionUser = AddUser(db);
+            var admissionWorkspace = AddWorkspace(db);
+            var admissionOtherWorkspace = AddWorkspace(db);
+            var capWorkspace = workspaceScoped ? admissionWorkspace : admissionOtherWorkspace;
+            var capBaseline = workspaceScoped ? 20.75m : 40.78m;
+            var capSource = AddJob(db, admissionUser, capWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
+            AddAttempt(db, capSource, 1, capBaseline, 0.40m);
+            var recovered = AddJob(db, admissionUser, admissionWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed);
+            // The recovered attempt's prior estimate is still held even though its
+            // adapter-reported actual differs and no trusted receipt settled the attempt.
+            AddAttempt(db, recovered, 1, 0.25m, 9m);
+            await db.SaveChangesAsync();
+
             var budget = new GenerationBudgetService(db, Options.Create(options), NullLogger<GenerationBudgetService>.Instance);
-            var acceptedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0m);
+            var acceptedCandidate = AddJob(db, admissionUser, admissionWorkspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0m);
             acceptedCandidate.Status = GenerationJobStatus.Running;
             acceptedCandidate.StartedAt = DateTime.UtcNow;
             acceptedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
@@ -166,7 +254,7 @@ public sealed class CancelledPresentationSpendLimitTests
             var accepted = await budget.BeginAttemptAsync(acceptedCandidate, "synthetic", "model", estimate);
             Assert.Equal(GenerationProviderAttemptStatus.Started, accepted.Status);
 
-            var refusedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.01m);
+            var refusedCandidate = AddJob(db, admissionUser, admissionWorkspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.01m);
             refusedCandidate.Status = GenerationJobStatus.Running;
             refusedCandidate.StartedAt = DateTime.UtcNow;
             refusedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
@@ -222,10 +310,11 @@ public sealed class CancelledPresentationSpendLimitTests
             await create.ExecuteNonQueryAsync();
         try
         {
-            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema }.ConnectionString;
+            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema, Pooling = false }.ConnectionString;
             await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options);
             await db.Database.ExecuteSqlRawAsync(db.Database.GenerateCreateScript());
             await CheckWorkspaceWindowsAsync(db);
+            await CheckUnverifiedPresentationWindowsAsync(db);
             await CheckUserAndWorkspaceCapsAsync(db);
         }
         finally

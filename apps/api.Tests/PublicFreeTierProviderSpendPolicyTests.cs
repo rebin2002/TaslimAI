@@ -1412,6 +1412,7 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
         var movieFixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Paid route smoke");
         var workspaceId = movieFixture.Owner.PersonalWorkspace.Id;
         await SetActivePaidPlanAsync(factory, movieFixture.Owner);
+        await EnsureSyntheticMoviePricingAsync(factory);
 
         var conversation = await CreateConversationAsync(client, workspaceId);
         var observations = new List<DispatchObservation>
@@ -1632,6 +1633,7 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
     {
         using var client = factory.CreateClient();
         var result = new List<DispatchObservation>();
+        await EnsureSyntheticMoviePricingAsync(factory);
         var firstFixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Free-tier negative Movie probe");
         await ConfirmFreeAccountAsync(factory, firstFixture.Owner);
         factory.Ledger.SetDenialCode("PUBLIC_FREE_TIER_USER_DAILY_SPEND_LIMIT");
@@ -1648,6 +1650,43 @@ public sealed class PublicFreeTierRuntimeNegativeAcceptanceTests
             () => SendPairAsync(client, HttpMethod.Post, $"/api/movie-studio/shots/{retryFixture.Shot.Id}/generate", new { title = "Synthetic concurrent Movie retry" }, "movie-global-race-02"),
             () => factory.Calls.Get("Movie")));
         return result;
+    }
+
+    private static async Task EnsureSyntheticMoviePricingAsync(NegativeRuntimeApiFactory factory)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        const string pricingVersion = "pr1077-public-free-movie-fake-v1";
+        if (await db.ProviderCapabilityPricings.AnyAsync(item => item.PricingVersion == pricingVersion)) return;
+
+        // This catalog row exists only in the synthetic API test database. It funds
+        // fake-movie admission tests; it is not a production Movie quote or activation.
+        db.ProviderCapabilityPricings.Add(new ProviderCapabilityPricing
+        {
+            Id = Guid.NewGuid(),
+            CapabilityKey = "movie.video",
+            ProviderKey = "fake-movie",
+            ModelKey = "gen4.5",
+            SourceResolution = "1080p",
+            TargetResolution = "1080p",
+            QualityTier = MovieQualityLevels.Standard,
+            ProcessingPath = "native",
+            SupportsUpscaling = false,
+            MaxDurationSeconds = 3_600,
+            MaxRetryAttempts = 8,
+            MaxUpscalePasses = 3,
+            BasePriceUsdPerSecondMin = 0.0001m,
+            BasePriceUsdPerSecondMax = 0.0001m,
+            Currency = UsageCurrencies.Usd,
+            PricingVersion = pricingVersion,
+            EffectiveAtUtc = DateTime.UtcNow,
+            Source = "synthetic-test-catalog-only; not production pricing",
+            IsActive = true,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        });
+        await db.SaveChangesAsync();
     }
 
     private static async Task<DispatchObservation> RunUnauthenticatedAsync(string root, string module)

@@ -31,7 +31,10 @@ public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool work
         builder.UseSetting("VoiceGeneration:Enabled", enabled);
         builder.UseSetting("MusicGeneration:Enabled", enabled);
         builder.UseSetting("VoiceGeneration:ProviderKey", providerKey);
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "1000");
         builder.UseSetting("MusicGeneration:ProviderKey", providerKey);
+        if (string.Equals(providerKey, "synthetic", StringComparison.OrdinalIgnoreCase))
+            builder.UseSetting($"GenerationCostPricing:Providers:{providerKey}:MusicUsdPerSecond", "0.001");
         builder.UseSetting("Files:StorageProvider", "Local");
         builder.UseSetting("Files:LocalRootPath", Path.Combine(Path.GetTempPath(), $"taslim-studio-availability-{Guid.NewGuid():N}"));
 
