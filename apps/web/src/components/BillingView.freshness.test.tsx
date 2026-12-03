@@ -114,6 +114,22 @@ afterEach(() => {
 });
 
 describe("BillingView freshness and request isolation", () => {
+  it("keeps a historical adjustment separate from purchased and spendable credits", async () => {
+    const account = syntheticAccount(90, "Historical debit");
+    account.credits.purchasedRemaining = 100;
+    account.credits.includedRemaining = 0;
+    account.credits.historicalAdjustment = -10;
+    await mount();
+    await settle(() => requests[0]!.resolve(account));
+
+    const rows = Array.from(container.querySelectorAll(".billing-definition-list dt"))
+      .map(label => [label.textContent, label.nextElementSibling?.textContent]);
+    expect(rows).toContainEqual(["billing.purchasedCredits", "100"]);
+    expect(rows).toContainEqual(["billing.historicalAdjustment", "-10"]);
+    expect(rows).toContainEqual(["billing.remainingCredits", "90"]);
+    expect(displayedBalance()).toBe("90");
+  });
+
   it("recovers from a failed read, shows the last successful time while refreshing, and ignores a late stale response", async () => {
     await mount();
     expect(harness.api.getBillingAccount).toHaveBeenCalledWith("workspace-A");

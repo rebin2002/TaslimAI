@@ -72,14 +72,19 @@ public sealed class AdminUsageJsonWireContractTests
                 0,
                 0,
                 1,
-                0.01m,
+                magnitude,
                 -magnitude,
-                0m,
+                0.00000001m,
                 0,
                 1,
                 magnitude,
                 "USD"),
-            new AdminUsageBreakdownsDto([], [], [], [], []),
+            new AdminUsageBreakdownsDto(
+                [new AdminUsageFeatureBreakdownDto("Image", 1, 1, 0, 0, magnitude, -magnitude)],
+                [new AdminUsageDailyBreakdownDto(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc), 1, magnitude, -magnitude)],
+                [new AdminUsageWorkspaceBreakdownDto(workspaceId, "Wire contract workspace", 1, magnitude, -magnitude)],
+                [new AdminUsageUserBreakdownDto(userId, "wire-user@example.test", "Wire Contract User", 1, magnitude, -magnitude)],
+                [new AdminUsageStatusBreakdownDto("Refunded", 1, 0, 0, 0, magnitude, -magnitude)]),
             new AdminUsageTransactionListDto([transaction], 1, 20, 1, 1));
 
         using var factory = new AdminUsageWireApiFactory(report, transaction);
@@ -95,6 +100,9 @@ public sealed class AdminUsageJsonWireContractTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var summary = payload.RootElement.GetProperty("summary");
+        Assert.Equal(JsonValueKind.String, summary.GetProperty("totalProviderCostUsdExact").ValueKind);
+        Assert.Equal("1000000000.00000001", summary.GetProperty("totalProviderCostUsdExact").GetString());
+        Assert.Equal("0.00000001", summary.GetProperty("pendingEstimatedProviderCostUsdExact").GetString());
         Assert.Equal(JsonValueKind.String, summary.GetProperty("totalCustomerChargesUsdExact").ValueKind);
         Assert.Equal("-1000000000.00000001", summary.GetProperty("totalCustomerChargesUsdExact").GetString());
         Assert.Equal(JsonValueKind.Number, summary.GetProperty("totalCustomerChargesUsd").ValueKind);
@@ -103,7 +111,13 @@ public sealed class AdminUsageJsonWireContractTests
         Assert.Equal("1000000000.00000001", summary.GetProperty("excessReversedAmountUsdExact").GetString());
         Assert.Equal("1000000000.00000001", summary.GetProperty("excessReversedAmountUsd").GetDecimal().ToString("F8", System.Globalization.CultureInfo.InvariantCulture));
 
+        var feature = payload.RootElement.GetProperty("breakdowns").GetProperty("byFeature")[0];
+        Assert.Equal(JsonValueKind.String, feature.GetProperty("providerCostUsdExact").ValueKind);
+        Assert.Equal("1000000000.00000001", feature.GetProperty("providerCostUsdExact").GetString());
         var item = payload.RootElement.GetProperty("transactions").GetProperty("items")[0];
+        Assert.Equal(JsonValueKind.String, item.GetProperty("providerCostUsdExact").ValueKind);
+        Assert.Equal("0.01000000", item.GetProperty("providerCostUsdExact").GetString());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("estimatedProviderCostUsdExact").ValueKind);
         Assert.Equal("-1000000000.00000001", item.GetProperty("chargedAmountExact").GetString());
         Assert.Equal("2000000000.00000002", item.GetProperty("grossChargedAmountExact").GetString());
         Assert.Equal("3000000000.00000003", item.GetProperty("reversedAmountExact").GetString());
@@ -166,5 +180,10 @@ public sealed class AdminUsageJsonWireContractTests
 
         public Task<AdminUsageTransactionDto?> GetTransactionAsync(Guid id, CancellationToken cancellationToken = default)
             => Task.FromResult(id == transaction.Id ? transaction : null);
+
+        public Task<AdminCreditLedgerAttributionReviewReportDto> GetCreditLedgerAttributionReviewAsync(
+            AdminCreditLedgerAttributionReviewFilter filter, CancellationToken cancellationToken = default)
+            => Task.FromResult(new AdminCreditLedgerAttributionReviewReportDto(
+                Array.Empty<AdminCreditLedgerAttributionReviewItemDto>(), filter.Page, filter.PageSize, 0, 0));
     }
 }

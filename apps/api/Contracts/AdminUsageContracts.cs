@@ -127,3 +127,34 @@ public sealed record AdminUsageFilter(
     Guid? GenerationJobId = null,
     int Page = 1,
     int PageSize = 25);
+
+/// <summary>
+/// Read-only operator view of a usage debit with no recorded source entitlement
+/// or allocation. The amount is the exact signed ledger value; no source is inferred.
+/// </summary>
+public sealed record AdminCreditLedgerAttributionReviewItemDto(
+    Guid LedgerEntryId,
+    Guid WorkspaceId,
+    Guid? UsageTransactionId,
+    long RecordedAmount,
+    DateTime RecordedAt,
+    string AttributionStatus,
+    string ReviewStatus);
+
+public sealed record AdminCreditLedgerAttributionReviewReportDto(
+    IReadOnlyList<AdminCreditLedgerAttributionReviewItemDto> Items,
+    int Page,
+    int PageSize,
+    int TotalCount,
+    int TotalPages);
+
+public sealed record AdminCreditLedgerAttributionReviewFilter(
+    Guid? WorkspaceId = null,
+    int Page = 1,
+    int PageSize = 25);
+
+public static class CreditLedgerAttributionReviewStatuses
+{
+    public const string Unallocated = "unallocated";
+    public const string NeedsReview = "needs_review";
+}
