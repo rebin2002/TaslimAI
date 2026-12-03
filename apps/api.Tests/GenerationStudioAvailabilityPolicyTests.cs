@@ -27,6 +27,9 @@ public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool work
         base.ConfigureWebHost(builder);
         var enabled = studiosEnabled ? "true" : "false";
         builder.UseSetting("ResearchGeneration:Enabled", enabled);
+        builder.UseSetting("ResearchGeneration:EstimatedSearchStageUsd", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedInputUsdPer1KTokens", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.000001");
         builder.UseSetting("SocialGeneration:Enabled", enabled);
         builder.UseSetting("VoiceGeneration:Enabled", enabled);
         builder.UseSetting("MusicGeneration:Enabled", enabled);

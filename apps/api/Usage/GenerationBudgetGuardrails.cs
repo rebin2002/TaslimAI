@@ -134,7 +134,8 @@ public sealed class GenerationBudgetService(
         var activeClaim = await db.GenerationJobs
             .Where(item => item.Id == job.Id
                 && item.Status == GenerationJobStatus.Running
-                && item.ConcurrencyToken == job.ConcurrencyToken)
+                && item.ConcurrencyToken == job.ConcurrencyToken
+                && !item.CancellationRequested)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
         if (activeClaim == 0)

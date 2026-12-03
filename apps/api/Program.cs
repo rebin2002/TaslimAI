@@ -275,6 +275,7 @@ builder.Services.PostConfigure<GenerationJobOptions>(options =>
 builder.Services.Configure<ProviderResilienceOptions>(builder.Configuration.GetSection("ProviderResilience"));
 builder.Services.AddScoped<IGenerationJobQueue, DatabaseGenerationJobQueue>();
 builder.Services.AddScoped<IGenerationJobUsageService, GenerationJobUsageService>();
+builder.Services.AddScoped<ProviderSpendPendingSettlementService>();
 builder.Services.AddScoped<IGenerationJobService, GenerationJobService>();
 builder.Services.Configure<UpscalingJobOptions>(builder.Configuration.GetSection("UpscalingJobs"));
 builder.Services.AddScoped<IUpscalingJobService, UpscalingJobService>();

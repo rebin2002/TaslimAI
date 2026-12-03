@@ -349,7 +349,7 @@ public sealed class OpenAiResearchSearchProvider(
         var usage = root.TryGetProperty("usage", out var usageElement) ? usageElement : default;
         var inputTokens = ReadInt(usage, "input_tokens");
         var outputTokens = ReadInt(usage, "output_tokens");
-        var metadata = JsonSerializer.Serialize(new { researchStage = "search", searchSourceCount = sourceByUrl.Count, providerCost = "not_returned_by_search_tool" });
+        var metadata = JsonSerializer.Serialize(new { researchStage = "search", providerCostScope = "stage", searchSourceCount = sourceByUrl.Count, providerCost = "not_returned_by_search_tool" });
         return new ResearchSearchResult(sourceByUrl.Values.ToArray(), evidence, new AiUsageMetadata("openai", model, inputTokens, null, outputTokens, null, null, (int)Math.Min(int.MaxValue, latencyMs), "completed", false, PricingVersion: options.PricingVersion, Currency: "USD", CostBasis: UsageCostBasis.Estimated, SafeMetadataJson: metadata));
     }
 
@@ -383,8 +383,37 @@ public sealed class AiResearchReportProvider(IChatCompletionService completion, 
         var result = await completion.CompleteAsync(request, cancellationToken);
         ResearchDraft draft;
         try { draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new ResearchOutputValidationException(); }
-        catch (JsonException exception) { throw new ResearchOutputInvalidException(exception); }
-        return new ResearchReportProviderResult(draft, result.Usage with { SafeMetadataJson = JsonSerializer.Serialize(new { researchStage = "report" }) });
+        catch (Exception exception) when (exception is JsonException or ResearchOutputValidationException)
+        {
+            throw new ResearchOutputInvalidException(result.Usage with { SafeMetadataJson = ReportStageMetadata(result.Usage.SafeMetadataJson) }, exception);
+        }
+        return new ResearchReportProviderResult(draft, result.Usage with { SafeMetadataJson = ReportStageMetadata(result.Usage.SafeMetadataJson) });
+    }
+
+    private static string ReportStageMetadata(string? providerMetadata)
+    {
+        var safeProviderMetadata = BoundedJsonMetadata(providerMetadata);
+        return JsonSerializer.Serialize(new
+        {
+            researchStage = "report",
+            providerCostScope = "stage",
+            providerMetadata = safeProviderMetadata,
+            providerMetadataOmitted = providerMetadata is not null && safeProviderMetadata is null,
+        });
+    }
+
+    private static JsonElement? BoundedJsonMetadata(string? metadataJson)
+    {
+        if (string.IsNullOrWhiteSpace(metadataJson) || metadataJson.Length > 2_500) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(metadataJson);
+            return document.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 }
 
@@ -428,4 +457,7 @@ public sealed class ResearchSearchFailedException(ResearchProviderErrorDetails? 
 }
 
 public sealed class ResearchSearchTimeoutException : Exception;
-public sealed class ResearchOutputInvalidException(Exception inner) : Exception("The research report output was invalid.", inner);
+public sealed class ResearchOutputInvalidException(AiUsageMetadata reportUsage, Exception inner) : Exception("The research report output was invalid.", inner)
+{
+    public AiUsageMetadata ReportUsage { get; } = reportUsage;
+}

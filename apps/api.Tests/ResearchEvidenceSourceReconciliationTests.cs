@@ -156,6 +156,9 @@ public sealed class EvidenceReconciliationFactory : GenerationJobsApiFactory
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:Enabled", "true");
         builder.UseSetting("ResearchGeneration:MaxSourceCount", "8");
+        builder.UseSetting("ResearchGeneration:EstimatedSearchStageUsd", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedInputUsdPer1KTokens", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.000001");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IResearchSearchProvider>();

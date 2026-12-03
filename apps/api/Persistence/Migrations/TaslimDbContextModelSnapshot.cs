@@ -3067,6 +3067,11 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
 
+                    b.Property<DateTime>("ProviderSpendReceiptLastCheckedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValue(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
                     b.Property<string>("ProviderSpendReceiptSource")
                         .HasMaxLength(40)
                         .HasColumnType("character varying(40)");
@@ -3121,6 +3126,8 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("Provider", "ProviderAccountKey", "ProviderSpendReceiptId")
                         .IsUnique()
                         .HasFilter("\"ProviderAccountKey\" IS NOT NULL AND \"ProviderSpendReceiptId\" IS NOT NULL");
+
+                    b.HasIndex("Status", "ProviderSpendReceiptLastCheckedAt", "StartedAt");
 
                     b.ToTable("GenerationProviderAttempts");
                 });

@@ -48,8 +48,11 @@ public sealed class ResearchGenerationController(
             var userId = GetUserId();
             if (!await access.IsMemberAsync(userId, input.WorkspaceId, cancellationToken))
                 return Forbid();
-            var estimate = ResearchGenerationCostEstimator.Estimate(options.Value);
-            var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Research, estimate, cancellationToken);
+            var estimate = ResearchGenerationCostEstimator.Quote(options.Value, input.UseWebSources);
+            if (!estimate.IsKnown || estimate.AmountUsd is not { } quotedUsd)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.ResearchPricingUnavailable,
+                    "Research pricing is not configured for every enabled provider stage.");
+            var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Research, quotedUsd, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
             var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
@@ -60,6 +63,8 @@ public sealed class ResearchGenerationController(
                 Title = input.Title,
                 InputJson = ResearchGenerationContractMapper.SerializeInput(input),
                 EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
+                InternalCostEstimate = estimate,
+                InternalCostEstimateJson = estimate.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateResearchGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }
