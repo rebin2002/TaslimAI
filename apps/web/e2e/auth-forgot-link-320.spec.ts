@@ -158,7 +158,15 @@ for (const entryCase of cases) {
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(320);
       expect(box.y).toBeGreaterThanOrEqual(0);
-      expect(box.height).toBeGreaterThan(0);
+      expect(box.height).toBeGreaterThanOrEqual(24);
+
+      const passwordBox = await page.locator('.input-shell:has(input[autocomplete="current-password"])').boundingBox();
+      const signInBox = await page.getByRole("button", {
+        name: translateLanguagePack(entryCase.packId, "auth.signIn"), exact: true,
+      }).boundingBox();
+      if (!passwordBox || !signInBox) throw new Error("Expected a visible password field and Sign in button");
+      expect(box.y).toBeGreaterThan(passwordBox.y + passwordBox.height);
+      expect(box.y + box.height).toBeLessThan(signInBox.y);
 
       // Entry-time enumeration boundary: nothing account-dependent has fired.
       expect(record.paths.filter((path) => path === "/api/auth/password/forgot")).toHaveLength(0);
