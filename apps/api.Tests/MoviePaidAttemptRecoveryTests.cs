@@ -119,10 +119,9 @@ public class MoviePaidAttemptRecoveryTests
                 {
                     var other = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, competingMusicQuote);
                     const string musicModel = "synthetic-music-model";
-                    var otherAttempt = await budget.BeginAttemptAsync(other, provider.Key, model,
+                    var otherAttempt = await budget.BeginAttemptAsync(other, "fake-music", musicModel,
                         new GenerationCostEstimate(true, competingMusicQuote, UsageCurrencies.Usd, null, null, null, []));
-                    otherAttempt.Model = musicModel;
-                    otherAttempt.ProviderExecutionId = $"fake-music-{Guid.NewGuid():N}";
+                    otherAttempt.ProviderExecutionId = $"{otherAttempt.Provider}-{Guid.NewGuid():N}";
                     await db.SaveChangesAsync();
                     var syntheticUsage = new AiUsageMetadata(otherAttempt.Provider, otherAttempt.Model, null, null, null, null, 0.01m, 0,
                         "completed", true, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual,
@@ -293,7 +292,7 @@ public class MoviePaidAttemptRecoveryTests
                 Assert.Equal(provider.Key, attempt.Provider);
                 Assert.Equal(model, attempt.Model);
                 Assert.Equal($"synthetic-test-account:{provider.Key}:{job.WorkspaceId:N}", attempt.ProviderAccountKey);
-                var verifier = scope.ServiceProvider.GetRequiredService<SyntheticFakeMovieSpendReceiptVerifier>();
+                var verifier = scope.ServiceProvider.GetRequiredService<SyntheticFakeGenerationSpendReceiptVerifier>();
                 var matchingReceipts = verifier.VerifiedReceipts.Where(item => item.ProviderAttemptId == attempt.Id).ToArray();
                 Assert.True(matchingReceipts.Length == 1,
                     $"Expected one authenticated synthetic receipt. Attempt={attempt.Id:N}, provider={attempt.Provider}, "
@@ -387,10 +386,15 @@ public sealed class MoviePaidAttemptRecoveryFactory : MovieOperationalApiFactory
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
+        builder.UseSetting("MusicGeneration:ProviderKey", "fake-music");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicOwnerMarginService>();
             services.AddSingleton<IMusicOwnerMarginService, SyntheticTestMusicOwnerMarginService>();
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider>(serviceProvider => new FakeMusicGenerationProvider(
+                serviceProvider.GetRequiredService<FakeProviderScenarioCatalog>(),
+                serviceProvider.GetRequiredService<FakeProviderCallLog>()));
             services.RemoveAll<IProviderAccountScopeResolver>();
             services.RemoveAll<IProviderSpendReceiptVerifier>();
             services.AddSingleton<IProviderAccountScopeResolver, SyntheticFakeGenerationAccountScopeResolver>();
@@ -453,6 +457,7 @@ internal sealed class SyntheticFakeGenerationSpendReceiptVerifier : IProviderSpe
             "0.01",
             UsageCurrencies.Usd);
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence)));
+        var studioLabel = request.ProviderKey == "fake-movie" ? "movie" : "music";
         var receipt = new VerifiedProviderSpendReceipt(
             request.GenerationJobId,
             request.ProviderAttemptId,
@@ -460,7 +465,7 @@ internal sealed class SyntheticFakeGenerationSpendReceiptVerifier : IProviderSpe
             request.ProviderKey,
             request.ProviderAccountKey,
             executionId,
-            $"synthetic-{request.ProviderKey}-readback:{request.ProviderAttemptId:N}",
+            $"synthetic-{studioLabel}-readback:{request.ProviderAttemptId:N}",
             UsageCurrencies.Usd,
             ProviderSpendReceiptKind.FinalCost,
             verifiedCostUsd,

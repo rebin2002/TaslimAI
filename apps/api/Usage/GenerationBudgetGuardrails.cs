@@ -424,7 +424,7 @@ public sealed class GenerationBudgetService(
             && item.UserId == job.CreatedByUserId
             && item.ProjectId == job.ProjectId
             && item.RequestId == $"generation:{job.Id:N}"
-            && item.Feature == UsageFeatureForJob(job.JobType), cancellationToken);
+            && item.Feature == GenerationJobUsageFeatureMapper.ForJobType(job.JobType), cancellationToken);
         if (reservation is null
             || reservation.Status != UsageTransactionStatus.Pending
             || !reservation.ReservedAt.HasValue
