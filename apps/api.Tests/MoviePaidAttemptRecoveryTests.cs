@@ -61,7 +61,10 @@ public class MoviePaidAttemptRecoveryTests
         var limits = scope.ServiceProvider.GetRequiredService<IOptions<GenerationBudgetOptions>>().Value;
         limits.Enabled = true;
         limits.RejectUnknownEstimates = true;
-        limits.WorkspaceInternalSafetyCeilingUsd = quote.ExpectedMaximumAmountUsd * (extraHeadroom ? 3 : 1);
+        const decimal competingMusicQuote = 0.005m;
+        var cap = quote.ExpectedMaximumAmountUsd * (extraHeadroom ? 3 : 1)
+            + (prior == StoredSubmission.ReservationOverrun ? competingMusicQuote : 0m);
+        limits.WorkspaceInternalSafetyCeilingUsd = cap;
         limits.UserEstimatedCostCeilingUsd = limits.WorkspaceInternalSafetyCeilingUsd;
         var body = new { sourceVersionId = source.Id, targetResolution = "1080p", qualityTier = "Standard",
             confirmationAccepted = true, expectedMaximumAmountUsd = quote.ExpectedMaximumAmountUsd,
@@ -113,9 +116,9 @@ public class MoviePaidAttemptRecoveryTests
                         .ExecuteUpdateAsync(update => update.SetProperty(row => row.BasePriceUsdPerSecondMax, 2m));
                 if (prior == StoredSubmission.ReservationOverrun)
                 {
-                    var other = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, 0m);
+                    var other = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, competingMusicQuote);
                     var otherAttempt = await budget.BeginAttemptAsync(other, provider.Key, model,
-                        new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, null, null, null, []));
+                        new GenerationCostEstimate(true, competingMusicQuote, UsageCurrencies.Usd, null, null, null, []));
                     otherAttempt.ProviderExecutionId = $"fake-movie-{Guid.NewGuid():N}";
                     await db.SaveChangesAsync();
                     var syntheticUsage = new AiUsageMetadata(provider.Key, model, null, null, null, null, 0.01m, 0,
@@ -127,6 +130,7 @@ public class MoviePaidAttemptRecoveryTests
                     Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
                         otherAttempt, receipt!, GenerationProviderAttemptStatus.Succeeded));
                     Assert.True(ProviderSpendReceiptValidation.PersistedReceiptMatches(otherAttempt, receipt!));
+                    Assert.Equal(0.01m, otherAttempt.ActualProviderCostUsd);
                 }
             }
             else
@@ -213,7 +217,7 @@ public class MoviePaidAttemptRecoveryTests
                 Assert.Null(original.ProviderExecutionId);
                 Assert.False(await db.MovieVideoProviderExecutions.AnyAsync(row => row.GenerationJobId == job.Id));
 
-                var available = quote.ExpectedMaximumAmountUsd - (prior == StoredSubmission.ReservationOverrun ? 0.01m : 0m);
+                var available = cap - (prior == StoredSubmission.ReservationOverrun ? 0.01m : 0m);
                 var followup = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, available);
                 await scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>().BeginAttemptAsync(followup,
                     provider.Key, model, new GenerationCostEstimate(true, available, UsageCurrencies.Usd, null, null, null, []));
