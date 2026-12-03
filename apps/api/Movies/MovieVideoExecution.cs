@@ -629,6 +629,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 GenerationJobErrorCodes.MovieGenerationFailed, false,
                 "The video execution no longer matches its original clip. Reconcile the job before retrying.");
         var hasSubmittedProviderJob = !string.IsNullOrWhiteSpace(priorExecution?.ProviderJobId);
+        var hasPriorSubmissionMarker = priorExecution?.AttemptCount > 0;
         var executionProvider = provider;
         if (priorExecution is not null
             && !string.Equals(priorExecution.ProviderKey, executionProvider.Key, StringComparison.OrdinalIgnoreCase))
@@ -653,7 +654,7 @@ public sealed class MovieVideoGenerationJobHandler(
         // requiring trusted quote fields for fresh submissions.
         if (!executionProvider.IsAvailable
             || !executionProvider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
-            throw new MovieProviderUnavailableException();
+            throw new MovieProviderUnavailableException(wasDispatched: hasSubmittedProviderJob || hasPriorSubmissionMarker);
         // Shot-execution persists the canonical take before queueing the job.
         // Recover the narrow job-commit/link-save crash window only when that
         // take proves it was created for this exact queued input. Never submit

@@ -61,7 +61,7 @@ public sealed class MovieDurationFailureAccountingTests : IClassFixture<MissingM
     }
 
     [Fact]
-    public async Task Missing_provider_duration_fails_before_clip_publication_and_keeps_known_provider_cost_nonbillable()
+    public async Task Missing_provider_duration_fails_before_clip_publication_and_holds_provider_spend_unknown()
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
@@ -81,14 +81,10 @@ public sealed class MovieDurationFailureAccountingTests : IClassFixture<MissingM
         var usage = await db.UsageTransactions.AsNoTracking()
             .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
         Assert.Equal(1, await db.UsageTransactions.CountAsync(item => item.GenerationJobId == generated.Job.Id));
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
         Assert.Equal($"generation:{generated.Job.Id:N}", usage.RequestId);
-        Assert.Equal(0.037m, usage.ProviderCostUsd);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.False(usage.IsBillable);
-        Assert.NotNull(usage.ActualRecordedAt);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        MovieDurationTestHelpers.AssertPendingProviderSpend(usage, attempt);
 
         var clip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == generated.ClipId);
         Assert.Equal(MovieClipStatuses.Failed, clip.Status);
@@ -334,12 +330,12 @@ public sealed class MovieFailureCostProvider(string currency, decimal? actual, d
 public sealed class MovieInvalidOutputCostAccountingTests
 {
     [Theory]
-    [InlineData("EUR", 0.037, 0.05, "Actual", "Unknown", 0.0)]
-    [InlineData("USD", -0.01, 0.05, "Actual", "Estimated", 0.05)]
-    [InlineData("USD", null, 0.05, "Estimated", "Estimated", 0.05)]
-    [InlineData("USD", 0.037, 0.05, "Estimated", "Estimated", 0.05)]
-    public async Task Invalid_output_records_only_valid_usd_spend_without_customer_charge(
-        string currency, double? actual, double? estimate, string basis, string expectedBasis, double expectedCost)
+    [InlineData("EUR", 0.037, 0.05, "Actual")]
+    [InlineData("USD", -0.01, 0.05, "Actual")]
+    [InlineData("USD", null, 0.05, "Estimated")]
+    [InlineData("USD", 0.037, 0.05, "Estimated")]
+    public async Task Invalid_output_holds_usage_reservation_without_customer_charge(
+        string currency, double? actual, double? estimate, string basis)
     {
         using var factory = new MovieFailureCostFactory(currency, (decimal?)actual, (decimal?)estimate, basis);
         using (var setup = factory.Services.CreateScope())
@@ -357,12 +353,7 @@ public sealed class MovieInvalidOutputCostAccountingTests
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == generated.Job.Id);
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == generated.Job.Id);
-        Assert.Equal(expectedBasis, usage.CostBasis);
-        Assert.Equal((decimal)expectedCost, usage.ProviderCostUsd);
-        Assert.Null(attempt.ActualProviderCostUsd);
-        Assert.False(attempt.ActualProviderCostKnown);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.False(usage.IsBillable);
+        MovieDurationTestHelpers.AssertPendingProviderSpend(usage, attempt);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == generated.Job.Id));
     }
 }
@@ -414,7 +405,7 @@ public sealed class MalformedMetadataMovieTests : IClassFixture<MalformedMetadat
     }
 
     [Fact]
-    public async Task Invalid_publication_metadata_fails_without_outputs_or_customer_charge_and_retains_actual_provider_cost()
+    public async Task Invalid_publication_metadata_fails_without_outputs_or_customer_charge_and_holds_provider_spend_unknown()
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie malformed publication metadata");
@@ -430,12 +421,9 @@ public sealed class MalformedMetadataMovieTests : IClassFixture<MalformedMetadat
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking()
             .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
-        Assert.Equal(0.037m, usage.ProviderCostUsd);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.False(usage.IsBillable);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        MovieDurationTestHelpers.AssertPendingProviderSpend(usage, attempt);
         var clip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == generated.ClipId);
         Assert.Equal(MovieClipStatuses.Failed, clip.Status);
         Assert.Null(clip.AssetId);
@@ -471,7 +459,7 @@ public sealed class MovieMeasuredDurationSuccessAccountingTests : IClassFixture<
     }
 
     [Fact]
-    public async Task Ready_clip_and_single_usage_finalization_follow_the_ffprobe_measured_runtime()
+    public async Task Ready_clip_uses_ffprobe_runtime_while_provider_spend_remains_pending()
     {
         var media = await SyntheticMovieMedia.GetAsync();
         using var client = factory.CreateClient();
@@ -509,12 +497,10 @@ public sealed class MovieMeasuredDurationSuccessAccountingTests : IClassFixture<
         var usage = await db.UsageTransactions.AsNoTracking()
             .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
         Assert.Equal(1, await db.UsageTransactions.CountAsync(item => item.GenerationJobId == generated.Job.Id));
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
         Assert.Equal($"generation:{generated.Job.Id:N}", usage.RequestId);
-        Assert.Equal(0.037m, usage.ProviderCostUsd);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
-        Assert.Equal(0m, usage.ChargedAmount);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        MovieDurationTestHelpers.AssertPendingProviderSpend(usage, attempt);
         Assert.Empty(await db.CreditLedgerEntries.AsNoTracking()
             .Where(item => item.UsageTransactionId == usage.Id && item.Type == CreditLedgerEntryType.Debit).ToListAsync());
     }
@@ -580,6 +566,21 @@ public sealed class MeasuredDurationMovieProvider : IMovieVideoProvider
 
 internal static class MovieDurationTestHelpers
 {
+    public static void AssertPendingProviderSpend(UsageTransaction usage, GenerationProviderAttempt attempt)
+    {
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Null(usage.CostBasis);
+        Assert.Null(usage.ActualRecordedAt);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
+
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ActualProviderCostKnown);
+    }
+
     public static async Task<GenerationJobDto> WaitForTerminalAsync(HttpClient client, Guid jobId)
     {
         GenerationJobDto? terminal = null;

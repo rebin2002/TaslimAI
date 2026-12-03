@@ -2000,6 +2000,9 @@ internal sealed class NegativeRuntimeApiFactory : GenerationJobsApiFactory
             services.AddSingleton(Ledger);
             services.AddSingleton<IPublicFreeTierSpendLedger>(sp => sp.GetRequiredService<ExhaustedLedgerProbe>());
 
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForProviderKeys(
+                services, "unknown", "synthetic-image", "fake-movie");
+
             services.RemoveAll<IChatCompletionService>();
             services.AddSingleton<IChatCompletionService>(sp => new FreeTierCountingChatCompletionService(sp.GetRequiredService<ProviderDispatchCounters>()));
 

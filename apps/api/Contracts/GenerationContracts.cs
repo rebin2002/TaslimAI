@@ -41,9 +41,13 @@ public sealed class CreateGenerationJobRequest
     internal Guid? InternalGenerationJobId { get; set; }
     [JsonIgnore, BindNever]
     internal Guid? InternalRetryOfJobId { get; set; }
+
+    [JsonIgnore, BindNever]
+    internal MovieSoundTrackPublicationTarget? InternalMovieSoundTrackPublicationTarget { get; set; }
 }
 
 internal sealed record MovieClipPublicationTarget(Guid MovieClipId, MovieTake? Take);
+internal sealed record MovieSoundTrackPublicationTarget(Guid MovieSoundTrackId);
 
 public static class GenerationCostEstimateStatuses
 {

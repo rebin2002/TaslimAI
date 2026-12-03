@@ -200,33 +200,31 @@ public sealed class MovieSoundService(
             CreatedAt = now,
             UpdatedAt = now,
         };
-        db.MovieSoundTracks.Add(track);
-        await db.SaveChangesAsync(cancellationToken);
-
         if (request.Generate)
         {
+            // Keep the new track and its generation job in one transaction. If job
+            // creation or queueing fails, disposal rolls back both instead of leaving
+            // an unowned queued track between two saves.
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            db.MovieSoundTracks.Add(track);
+            await db.SaveChangesAsync(cancellationToken);
+
             var input = new MovieSoundGenerationInput(track.MovieProjectId, track.Id, track.MovieSceneId, track.MovieShotId, track.Kind, track.Layer, track.Description, track.EndMilliseconds - track.StartMilliseconds, Normalize(request.AdditionalInstructions, 2_000));
-            try
+            await jobs.CreateAsync(userId, new CreateGenerationJobRequest
             {
-                var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
-                {
-                    WorkspaceId = movie.WorkspaceId,
-                    ProjectId = movie.ProjectId,
-                    JobType = GenerationJobTypes.MovieSoundGenerate,
-                    Title = track.Name,
-                    InputJson = JsonSerializer.Serialize(input),
-                }, cancellationToken);
-                track.GenerationJobId = job.Id;
-                track.ProvenanceJson = MovieSoundTrackProjection.Provenance(sourceKind, null, job.Id, userId);
-                await db.SaveChangesAsync(cancellationToken);
-            }
-            catch
-            {
-                track.Status = MovieSoundStatuses.Failed;
-                track.UpdatedAt = DateTime.UtcNow;
-                await db.SaveChangesAsync(CancellationToken.None);
-                throw;
-            }
+                WorkspaceId = movie.WorkspaceId,
+                ProjectId = movie.ProjectId,
+                JobType = GenerationJobTypes.MovieSoundGenerate,
+                Title = track.Name,
+                InputJson = JsonSerializer.Serialize(input),
+                InternalMovieSoundTrackPublicationTarget = new MovieSoundTrackPublicationTarget(track.Id),
+            }, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        else
+        {
+            db.MovieSoundTracks.Add(track);
+            await db.SaveChangesAsync(cancellationToken);
         }
         return MovieSoundTrackProjection.ToDto(await QueryTracks().FirstAsync(item => item.Id == track.Id, cancellationToken));
     }

@@ -27,6 +27,7 @@ public class DocumentGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("DocumentGeneration:RequestedTier", "Smart");
         builder.ConfigureServices(services =>
         {
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.RemoveAll<IDocumentGenerationProvider>();
             services.AddSingleton<IDocumentGenerationProvider, DeterministicDocumentProvider>();
         });
@@ -99,10 +100,8 @@ public sealed class DocumentGenerationTests : IClassFixture<DocumentGenerationAp
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{body.Job.Id:N}");
         Assert.Equal(UsageFeature.Document, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal("document-test", usage.Provider);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, body.Job.Id);
     }
 
     [Fact]
@@ -363,9 +362,8 @@ public sealed class DocumentGenerationFailureTests : IClassFixture<DocumentRende
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
-        Assert.True(usage.ProviderCostUsd > 0m);
-        Assert.Equal(UsageCostBasis.Actual, usage.CostBasis);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
     }
 }

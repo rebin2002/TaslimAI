@@ -41,7 +41,7 @@ namespace Taslim.Api.Tests;
 /// <c>ConcurrencyToken</c> and <c>!CancellationRequested</c>.
 ///
 /// Asserted behaviour:
-/// 1. Cancellation wins: the attempt settles as Cancelled with the cancellation code and
+/// 1. Cancellation wins: unresolved provider spend is held as SpendPending with the cancellation code and
 ///    never transitions to a completed state - no <c>CompletedAt</c>, no <c>ResultJson</c>.
 /// 2. The finished deck never becomes downloadable: no <see cref="GenerationJobOutput"/>
 ///    row, no <see cref="Asset"/> row, the read model exposes no outputs, the prepared
@@ -163,17 +163,17 @@ public sealed class PresentationPublicationCancellationRaceTests : IClassFixture
         var downloadBody = await download.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("ASSET_NOT_FOUND", downloadBody.GetProperty("error").GetProperty("code").GetString());
 
-        // The spend reservation settles as a cancellation, never as a completed charge.
+        // The reservation stays pending until trusted provider spend evidence exists.
         var usage = await ReadUsageAsync(jobId);
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.True(attempt.ActualProviderCostKnown);
-            Assert.Equal(0.002m, attempt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
         }
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ProviderCostUsd);
         Assert.False(usage.IsBillable);
@@ -225,7 +225,7 @@ public sealed class PresentationPublicationCancellationRaceTests : IClassFixture
         var repeatedAfterSettle = await CancelAsync(client, jobId);
         Assert.Equal(HttpStatusCode.Conflict, repeatedAfterSettle.StatusCode);
 
-        // The settled terminal state is byte-for-byte unchanged by the rejected repeats.
+        // The settled cancellation state is byte-for-byte unchanged by the rejected repeats.
         var unchanged = await ReadJobAsync(jobId);
         Assert.Equal(GenerationJobStatus.Cancelled, unchanged.Status);
         Assert.Equal(GenerationJobErrorCodes.PresentationCancelled, unchanged.ErrorCode);
@@ -238,7 +238,7 @@ public sealed class PresentationPublicationCancellationRaceTests : IClassFixture
         Assert.Equal(1, factory.Publisher.DiscardCallCount);
 
         var usage = await ReadUsageAsync(jobId);
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.False(usage.IsBillable);
     }
@@ -303,10 +303,10 @@ public sealed class PresentationPublicationCancellationRaceTests : IClassFixture
         else
         {
             Assert.Equal(GenerationJobStatus.Cancelled, job.Status);
-            Assert.Equal(UsageTransactionStatus.Cancelled, reservation.Status);
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.True(attempt.ActualProviderCostKnown);
-            Assert.Equal(0.002m, attempt.ActualProviderCostUsd);
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
         }
     }
 

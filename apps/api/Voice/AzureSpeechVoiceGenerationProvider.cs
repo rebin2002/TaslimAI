@@ -8,6 +8,7 @@ using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Voice;
 
@@ -53,6 +54,10 @@ public sealed class AzureSpeechVoiceGenerationProvider(
             throw new VoiceLanguageUnsupportedException();
         if (request.Text.Length == 0 || request.Text.Length > Math.Max(1, settings.MaxProviderTextCharacters))
             throw new VoiceProviderUnsupportedRequestException();
+
+        var costEstimate = VoiceGenerationCostEstimator.Estimate(request.Text.Length, settings);
+        if (!costEstimate.IsKnown || costEstimate.AmountUsd is not > 0m)
+            throw new VoiceProviderConfigurationException();
 
         var format = NormalizeFormat(settings.ResponseFormat);
         if (!AudioFormats.TryGetValue(format, out var audioFormat))
@@ -134,7 +139,7 @@ public sealed class AzureSpeechVoiceGenerationProvider(
 
                 ValidateAudio(content, response.Content.Headers.ContentType?.MediaType, format);
                 var (sampleRateHz, durationMilliseconds) = ReadAudioMetadata(content, format, audioFormat.SampleRateHz);
-                var usage = BuildUsage(request, content.Length, stopwatch.ElapsedMilliseconds, format);
+                var usage = BuildUsage(request, content.Length, stopwatch.ElapsedMilliseconds, format, costEstimate);
                 logger.LogInformation("Azure Speech voice provider completed. ProviderKey={ProviderKey}; ModelKey={ModelKey}; Language={Language}; Format={Format}; SizeBytes={SizeBytes}; DurationMs={DurationMs}",
                     Key, azure.ModelKey, request.Language, format, content.Length, durationMilliseconds);
                 return new VoiceProviderResult(content, audioFormat.ContentType, format, durationMilliseconds, sampleRateHz, usage);
@@ -142,15 +147,16 @@ public sealed class AzureSpeechVoiceGenerationProvider(
         }
     }
 
-    private VoiceProviderUsage BuildUsage(VoiceGenerationInput request, int outputBytes, long latencyMs, string format)
+    private VoiceProviderUsage BuildUsage(
+        VoiceGenerationInput request,
+        int outputBytes,
+        long latencyMs,
+        string format,
+        GenerationCostEstimate costEstimate)
     {
         var inputCharacters = request.Text.Length;
-        var estimatedCost = settings.PricingUsdPerMillionCharacters is { } price && price >= 0m
-            ? decimal.Round(inputCharacters * price / 1_000_000m, 8, MidpointRounding.AwayFromZero)
-            : (decimal?)null;
-        var pricingSnapshot = settings.PricingUsdPerMillionCharacters is { } configuredPrice
-            ? JsonSerializer.Serialize(new { unit = "USD per 1M characters", price = configuredPrice })
-            : null;
+        var estimatedCost = costEstimate.AmountUsd;
+        var pricingSnapshot = VoiceGenerationCostEstimator.CreatePricingSnapshotJson(settings, inputCharacters, costEstimate);
         var safeMetadata = JsonSerializer.Serialize(new
         {
             inputCharacters,
@@ -164,9 +170,9 @@ public sealed class AzureSpeechVoiceGenerationProvider(
             outputBytes,
             ActualCostUsd: null,
             Math.Max(1, (int)Math.Min(int.MaxValue, latencyMs)),
-            PricingVersion: string.IsNullOrWhiteSpace(settings.PricingVersion) ? null : settings.PricingVersion,
+            PricingVersion: costEstimate.PricingVersion,
             PricingSnapshotJson: pricingSnapshot,
-            Currency: settings.Currency,
+            Currency: costEstimate.Currency,
             CostBasis: estimatedCost.HasValue ? UsageCostBasis.Estimated : null,
             SafeMetadataJson: safeMetadata,
             EstimatedCostUsd: estimatedCost);

@@ -32,6 +32,7 @@ public sealed class GenerationJobDeferredPublicationFactory : GenerationJobsApiF
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.AddSingleton<DeferredMovieDispatchProbe>();
             services.AddTransient<IGenerationJobHandler>(provider =>
             {

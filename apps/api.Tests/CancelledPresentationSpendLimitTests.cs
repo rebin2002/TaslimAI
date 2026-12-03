@@ -13,7 +13,7 @@ namespace Taslim.Api.Tests;
 public sealed class CancelledPresentationSpendLimitTests
 {
     [Fact]
-    public async Task Daily_and_monthly_workspace_caps_use_the_original_reservation_window_and_count_each_reported_attempt_once()
+    public async Task Daily_and_monthly_workspace_caps_count_held_estimates_once_despite_adapter_reported_actuals()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -42,7 +42,7 @@ public sealed class CancelledPresentationSpendLimitTests
         AddAttempt(db, job, 3, 0.90m, null);
         AddAttempt(db, job, 4, 0.90m, 9m, costKnown: false);
         AddAttempt(db, job, 5, 0.90m, 10m, currency: "EUR");
-        AddAttempt(db, AddJob(db, user, workspace, previousDay, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 0.1m);
+        AddAttempt(db, AddJob(db, user, workspace, previousDay, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 0.1m, 0.1m);
         AddAttempt(db, AddJob(db, user, workspace, today.AddMonths(-2), GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 5m);
         AddAttempt(db, AddJob(db, user, otherWorkspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 25m);
         AddAttempt(db, AddJob(db, user, workspace, today, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled), 1, null, 12m);
@@ -67,7 +67,7 @@ public sealed class CancelledPresentationSpendLimitTests
             });
         await db.SaveChangesAsync();
 
-        const decimal daily = 0.36000001m;
+        const decimal daily = 4.54m;
         var monthly = daily + (previousDay.Month == today.Month ? 0.1m : 0m);
         foreach (var (settings, rejection) in new[]
         {
@@ -90,7 +90,7 @@ public sealed class CancelledPresentationSpendLimitTests
     }
 
     [Fact]
-    public async Task All_time_workspace_and_cross_workspace_user_caps_replace_cancelled_estimates_with_reported_actuals()
+    public async Task All_time_workspace_and_cross_workspace_user_caps_keep_cancelled_estimates_when_reported_actuals_differ()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -113,13 +113,13 @@ public sealed class CancelledPresentationSpendLimitTests
         AddAttempt(db, AddJob(db, otherUser, workspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.10m);
         await db.SaveChangesAsync();
 
-        var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m, UserEstimatedCostCeilingUsd = 0.60m };
+        var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 60m, UserEstimatedCostCeilingUsd = 60m };
         var preflight = new GenerationCostGuardrailService(db, Options.Create(settings));
         var estimate = new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "test", past, "test", []);
         var atLimit = await preflight.EvaluateAsync(user, workspace, null, estimate, confirmationAccepted: true);
         Assert.True(atLimit.Allowed);
-        Assert.Equal(0.50m, atLimit.WorkspaceCap!.UsedUsd);
-        Assert.Equal(0.60m, atLimit.UserCap!.UsedUsd);
+        Assert.Equal(60m, atLimit.WorkspaceCap!.UsedUsd);
+        Assert.Equal(60m, atLimit.UserCap!.UsedUsd);
         var over = estimate with { AmountUsd = 0.01m };
         Assert.False((await preflight.EvaluateAsync(user, workspace, null, over, confirmationAccepted: true)).Allowed);
 
@@ -130,22 +130,72 @@ public sealed class CancelledPresentationSpendLimitTests
         await db.SaveChangesAsync();
         foreach (var (options, rejection) in new[]
         {
-            (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.75m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED"),
-            (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 0.85m }, "USER_COST_CAP_EXCEEDED"),
+            (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 60.25m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED"),
+            (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 60.25m }, "USER_COST_CAP_EXCEEDED"),
         })
         {
+            // Each cap decision starts from the same durable history. A refused
+            // candidate still has a pending reservation until its job is finalized;
+            // keep that reservation inside this rollback-only scenario.
+            await using var scenario = await db.Database.BeginTransactionAsync();
             var budget = new GenerationBudgetService(db, Options.Create(options), NullLogger<GenerationBudgetService>.Instance);
-            var candidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending);
+            var acceptedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0m);
+            acceptedCandidate.Status = GenerationJobStatus.Running;
+            acceptedCandidate.StartedAt = DateTime.UtcNow;
+            acceptedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
             await db.SaveChangesAsync();
-            var accepted = await budget.BeginAttemptAsync(candidate, "synthetic", "model", estimate);
+            var accepted = await budget.BeginAttemptAsync(acceptedCandidate, "synthetic", "model", estimate);
             Assert.Equal(GenerationProviderAttemptStatus.Started, accepted.Status);
-            var refused = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(candidate, "synthetic", "model", over));
+
+            var refusedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.01m);
+            refusedCandidate.Status = GenerationJobStatus.Running;
+            refusedCandidate.StartedAt = DateTime.UtcNow;
+            refusedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
+            await db.SaveChangesAsync();
+            var refused = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(refusedCandidate, "synthetic", "model", over));
             Assert.Equal(rejection, refused.Code);
+            await scenario.RollbackAsync();
+            db.ChangeTracker.Clear();
         }
     }
 
+    [Fact]
+    public async Task Provider_attempt_start_refuses_a_missing_or_undersized_durable_reservation()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var user = AddUser(db);
+        var workspace = AddWorkspace(db);
+        var now = DateTime.UtcNow;
+        var missing = AddJob(db, user, workspace, now, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending);
+        var undersized = AddJob(db, user, workspace, now, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.05m);
+        foreach (var job in new[] { missing, undersized })
+        {
+            job.Status = GenerationJobStatus.Running;
+            job.EstimatedProviderCostUsd = 0.10m;
+            job.EstimatedProviderCostKnown = true;
+        }
+        await db.SaveChangesAsync();
+
+        var budget = new GenerationBudgetService(
+            db,
+            Options.Create(new GenerationBudgetOptions { Enabled = true }),
+            NullLogger<GenerationBudgetService>.Instance);
+        var estimate = new GenerationCostEstimate(true, 0.10m, UsageCurrencies.Usd, "test", now, "synthetic", []);
+
+        foreach (var job in new[] { missing, undersized })
+        {
+            var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+                budget.BeginAttemptAsync(job, "synthetic", "model", estimate));
+            Assert.Equal("GENERATION_RESERVATION_REQUIRED", rejected.Code);
+        }
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().ToListAsync());
+    }
+
     [DisposablePostgresFact]
-    public async Task PostgreSql_admission_counts_reported_cancellation_cost_once_for_each_approved_scope()
+    public async Task PostgreSql_admission_keeps_cancelled_estimates_once_for_each_approved_scope()
     {
         var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"presentation_limits_{Guid.NewGuid():N}";
@@ -182,13 +232,15 @@ public sealed class CancelledPresentationSpendLimitTests
         return id;
     }
 
-    private static GenerationJob AddJob(TaslimDbContext db, Guid user, Guid workspace, DateTime at, string type, UsageTransactionStatus status, decimal ledgerCost = 0m)
+    private static GenerationJob AddJob(TaslimDbContext db, Guid user, Guid workspace, DateTime at, string type, UsageTransactionStatus status, decimal ledgerCost = 0m, decimal? reservedProviderCostUsd = null)
     {
         var id = Guid.NewGuid();
         var job = new GenerationJob
         {
             Id = id, WorkspaceId = workspace, CreatedByUserId = user, JobType = type, CreatedAt = at,
             ConcurrencyToken = Guid.NewGuid(),
+            EstimatedProviderCostUsd = status == UsageTransactionStatus.Pending ? reservedProviderCostUsd : null,
+            EstimatedProviderCostKnown = status == UsageTransactionStatus.Pending ? reservedProviderCostUsd.HasValue : null,
             Status = status == UsageTransactionStatus.Completed ? GenerationJobStatus.Succeeded
                 : status == UsageTransactionStatus.Pending ? GenerationJobStatus.Queued : GenerationJobStatus.Cancelled,
         };
@@ -203,7 +255,11 @@ public sealed class CancelledPresentationSpendLimitTests
                 _ => UsageFeature.Generation,
             },
             Provider = "synthetic", Model = "model",
-            Status = status, ProviderCostKnown = status == UsageTransactionStatus.Completed, ProviderCostUsd = ledgerCost,
+            Status = status,
+            EstimatedProviderCostUsd = status == UsageTransactionStatus.Pending ? reservedProviderCostUsd : null,
+            ReservedAt = status == UsageTransactionStatus.Pending ? at : null,
+            ProviderCostKnown = status == UsageTransactionStatus.Completed,
+            ProviderCostUsd = ledgerCost,
         });
         return job;
     }

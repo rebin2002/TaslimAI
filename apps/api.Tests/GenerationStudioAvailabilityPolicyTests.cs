@@ -624,9 +624,18 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
         foreach (var (_, id) in jobIds)
         {
             var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
-            Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(usage.IsBillable);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Null(usage.ActualRecordedAt);
+            Assert.Null(usage.CompletedAt);
             Assert.True(await verifyDb.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == id));
+            // This test uses an in-memory counting budget probe; durable attempt persistence
+            // is asserted by the GenerationBudgetService and provider-backed integration tests.
+            Assert.False(await verifyDb.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == id));
         }
     }
 

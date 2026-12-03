@@ -100,6 +100,46 @@ internal static class MovieVideoBudgetAttempt
         await db.SaveChangesAsync(token);
     }
 
+    internal static async Task<bool> CanRecoverUnsubmittedAsync(TaslimDbContext db, GenerationJob job,
+        CancellationToken token)
+    {
+        if (!IsVideoJob(job.JobType)) return false;
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking().Where(row => row.GenerationJobId == job.Id
+                && row.Status != GenerationProviderAttemptStatus.Rejected).ToListAsync(token);
+        var unresolved = attempts.Where(row => row.Status != GenerationProviderAttemptStatus.NotDispatched
+                && row.ResultClassification != GenerationBudgetService.MovieNotSubmitted).ToArray();
+        if (unresolved.Length != 1 || unresolved[0].Status != GenerationProviderAttemptStatus.Started) return false;
+        var input = ReadInput(job);
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.GenerationJobId == job.Id, token);
+        return await MatchesUnsubmittedReservationAsync(db, job, input, execution, unresolved[0], token);
+    }
+
+    internal static async Task<bool> CanResumeSubmittedAsync(TaslimDbContext db, GenerationJob job,
+        GenerationProviderAttempt attempt, CancellationToken token)
+    {
+        if (!IsVideoJob(job.JobType) || attempt.GenerationJobId != job.Id
+            || attempt.Status != GenerationProviderAttemptStatus.Started
+            || attempt.ResultClassification == GenerationBudgetService.MovieNotSubmitted)
+            return false;
+        var input = ReadInput(job);
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.GenerationJobId == job.Id, token);
+        return execution is not null
+            && await MatchesSubmittedOperationAsync(db, job, input, execution, attempt, token);
+    }
+
+    internal static async Task<bool> IsProvenUnsubmittedAsync(TaslimDbContext db, GenerationJob job,
+        GenerationProviderAttempt attempt, CancellationToken token)
+    {
+        if (!IsVideoJob(job.JobType) || attempt.GenerationJobId != job.Id
+            || attempt.Status != GenerationProviderAttemptStatus.Started) return false;
+        var input = ReadInput(job);
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.GenerationJobId == job.Id, token);
+        return await MatchesUnsubmittedReservationAsync(db, job, input, execution, attempt, token);
+    }
+
     private static async Task<bool> MatchesUnsubmittedReservationAsync(TaslimDbContext db, GenerationJob job, MovieGenerationInput? input,
         MovieVideoProviderExecution? execution, GenerationProviderAttempt attempt, CancellationToken token)
     {
@@ -178,44 +218,22 @@ internal static class MovieVideoBudgetAttempt
         catch (JsonException) { return null; }
     }
 
-    // The caller holds the job's terminal transaction after its compare-and-set succeeded.
-    internal static async Task CompleteOwnedAsync(TaslimDbContext db, IGenerationBudgetService budget,
-        GenerationJob job, GenerationProviderAttemptStatus status, decimal? confirmedUsd, string? failureCode, CancellationToken token)
+    // The caller holds a terminal transaction. Return true only when the durable
+    // submission-marker, reservation, attempt and canonical clip checks prove no dispatch.
+    internal static async Task<bool> CompleteOwnedAsync(TaslimDbContext db, IGenerationBudgetService budget,
+        GenerationJob job, string? failureCode, CancellationToken token)
     {
-        if (!IsVideoJob(job.JobType)) return;
+        if (!IsVideoJob(job.JobType)) return false;
         var attempts = await db.GenerationProviderAttempts.Where(row => row.GenerationJobId == job.Id
-                && row.Capability == job.JobType && row.Status == GenerationProviderAttemptStatus.Started).Take(2).ToListAsync(token);
-        if (attempts.Count != 1) return;
+                && row.Capability == job.JobType && row.Status == GenerationProviderAttemptStatus.Started)
+            .Take(2).ToListAsync(token);
+        if (attempts.Count != 1) return false;
         var attempt = attempts[0];
         await db.Entry(attempt).ReloadAsync(token);
-        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.GenerationJobId == job.Id, token);
-        var ownsReservation = attempt.JobConcurrencyToken == job.ConcurrencyToken || attempt.ResultClassification == AwaitingFirstSubmission;
-        if (!ownsReservation && attempt.ProviderExecutionId is null) return;
-        if (ownsReservation && confirmedUsd is null && status is GenerationProviderAttemptStatus.Cancelled or GenerationProviderAttemptStatus.Failed
-            && await MatchesUnsubmittedReservationAsync(db, job, ReadInput(job), execution, attempt, token))
-        {
-            // The irreversible marker was never written. Preserve the original quote and
-            // attempt identity for audit, and release only this demonstrably unused reservation.
-            attempt.JobConcurrencyToken = job.ConcurrencyToken;
-            await db.SaveChangesAsync(token);
-            await budget.CompleteAttemptAsync(attempt, 0m, true, status, failureCode, token);
-            attempt.ResultClassification = GenerationBudgetService.MovieNotSubmitted;
-            await db.SaveChangesAsync(token);
-            return;
-        }
-        if (attempt.ProviderExecutionId is not null || !string.IsNullOrWhiteSpace(execution?.ProviderJobId))
-        {
-            var input = ReadInput(job);
-            if (execution is null || !await MatchesSubmittedOperationAsync(db, job, input, execution, attempt, token)) return;
-            attempt.JobConcurrencyToken = job.ConcurrencyToken;
-            attempt.ProviderExecutionId = execution.ProviderJobId;
-            attempt.Provider = execution.ProviderKey;
-            attempt.Model ??= input?.SelectedProviderModelKey;
-            await db.SaveChangesAsync(token);
-        }
-        var receipt = attempt.ActualProviderCostKnown && attempt.Currency == UsageCurrencies.Usd && attempt.ActualProviderCostUsd is >= 0m
-            ? attempt.ActualProviderCostUsd : confirmedUsd;
-        await budget.CompleteAttemptAsync(attempt, receipt, receipt.HasValue, status, failureCode, token);
+        if (!await IsProvenUnsubmittedAsync(db, job, attempt, token)) return false;
+        await budget.CompleteAttemptAsync(attempt, null, false, GenerationProviderAttemptStatus.NotDispatched,
+            failureCode, token);
+        return true;
     }
+
 }
