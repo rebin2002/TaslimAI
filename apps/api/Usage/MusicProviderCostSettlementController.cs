@@ -26,11 +26,10 @@ public sealed class MusicProviderCostSettlementController(TaslimDbContext db) : 
             .Where(attempt => attempt.Capability == GenerationJobTypes.MusicGenerate
                 && !attempt.ActualProviderCostKnown
                 && attempt.Status != GenerationProviderAttemptStatus.Started
-                && attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && attempt.Status != GenerationProviderAttemptStatus.Rejected
                 && (attempt.GenerationJob.Status == GenerationJobStatus.Succeeded
                     || attempt.GenerationJob.Status == GenerationJobStatus.Failed
                     || attempt.GenerationJob.Status == GenerationJobStatus.Cancelled))
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
             .OrderBy(attempt => attempt.CompletedAt)
             .ThenBy(attempt => attempt.StartedAt)
             .Select(attempt => new

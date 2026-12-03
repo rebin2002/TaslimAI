@@ -887,7 +887,7 @@ public sealed class GenerationJobFinalizationSourceContractTests
     private const string WorkerTokenFence = "job.Id == jobId && job.Status == GenerationJobStatus.Running && job.ConcurrencyToken == concurrencyToken";
     private const string TerminalFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken";
     private const string RunningCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken) .Where(item => item.ClaimExpiresAt > now";
-    private const string RunningFailureFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken) .Where(item => !item.CancellationRequested && item.ClaimExpiresAt > now";
+    private const string RunningFailureFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt > now";
     private const string RecoveryCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
     private const string RecoveryRedispatchFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
     private const string RecoveryFailureFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
@@ -913,7 +913,10 @@ public sealed class GenerationJobFinalizationSourceContractTests
         var normalizedSource = NormalizeWhitespace(source);
         Assert.Equal(1, CountOccurrences(normalizedSource, CompletionFence));
         Assert.Equal(2, CountOccurrences(source, WorkerTokenFence));
-        Assert.Equal(2, CountOccurrences(source, TerminalFence));
+        Assert.Equal(2, CountOccurrences(normalizedSource, TerminalFence));
+        var attemptResolution = NormalizeWhitespace(ExtractMethod(source, "private static async Task<GenerationProviderAttempt?> FindUnresolvedProviderAttemptAsync("));
+        Assert.Contains("ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt", attemptResolution);
+        Assert.Contains(".Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)", attemptResolution);
 
         // Both stamps must still qualify their write against the current parent claim.
         Assert.Contains(LiveMusicAttemptQuery, normalizedSource);
@@ -931,14 +934,14 @@ public sealed class GenerationJobFinalizationSourceContractTests
         var cancelRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task CancelRunningAsync("));
         Assert.Contains(RunningCancellationFence, cancelRunning);
         Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Cancelled)", cancelRunning);
-        var failRunning = NormalizeWhitespace(ExtractMethod(source, " FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job, string code, string message,"));
+        var failRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task<bool> FailAsync("));
         Assert.Contains(RunningFailureFence, failRunning);
         Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Failed)", failRunning);
 
         // The lease-recovery finalizations filter across wrapped lines; assert every
         // Running-status guard inside RecoverExpiredClaimsAsync is paired with the
         // expired token it is fencing against.
-        var recovery = ExtractMethod(source, "internal async Task RecoverExpiredClaimsAsync(");
+        var recovery = ExtractMethod(source, "private async Task RecoverExpiredClaimsCoreAsync(");
         Assert.Equal(5, CountOccurrences(recovery, "Status == GenerationJobStatus.Running"));
         Assert.Equal(4, CountOccurrences(recovery, RecoveryFence));
         var normalizedRecovery = NormalizeWhitespace(recovery);

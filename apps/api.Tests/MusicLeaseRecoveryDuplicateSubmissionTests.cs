@@ -1759,6 +1759,7 @@ public sealed class AcceptedCancellationMusicApiFactory : GenerationJobsApiFacto
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        SyntheticMusicQuoteSettings.Configure(builder);
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();

@@ -241,7 +241,8 @@ public sealed class GenerationBudgetService(
         if (priorAttempts.Any(item => isMusicJob
                 ? !IsSafeForNextMusicAttempt(item, isMusic: true)
                 : !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
+                    && (item.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(item))))
         {
             if (attemptStart is not null) await attemptStart.RollbackAsync(cancellationToken);
             throw new GenerationBudgetRejectedException(
@@ -881,7 +882,8 @@ public sealed class GenerationBudgetService(
     {
         var possiblyDispatchedAttempts = attempts
             .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression);
-        var verifiedAttempts = possiblyDispatchedAttempts.Where(attempt => attempt.ProviderSpendReceiptVerified
+        var verifiedAttempts = possiblyDispatchedAttempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && attempt.ProviderSpendReceiptVerified
                 && attempt.ActualProviderCostKnown
                 && attempt.ActualProviderCostUsd.HasValue
                 && attempt.ActualProviderCostUsd.Value >= 0m

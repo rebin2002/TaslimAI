@@ -612,7 +612,7 @@ public sealed class UsageLedgerService(
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
         if (attempts.Count == 0
-            || attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+            || attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
                 && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
             return (false, null);
 
@@ -621,7 +621,7 @@ public sealed class UsageLedgerService(
                 && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
             .ToArray();
         if (receiptAttempts.Length == 0)
-            return !requireReceipt && attempts.All(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched)
+            return !requireReceipt && attempts.All(ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof)
                 ? (true, null)
                 : (false, null);
 
