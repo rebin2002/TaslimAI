@@ -64,7 +64,8 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.Equal(0m, result.Usage.ChargedAmount);
         Assert.True(result.Usage.IsBillable);
         Assert.Equal($"generation:{result.Job.Id:N}", result.Usage.RequestId);
-        Assert.True(result.Attempt.ActualProviderCostKnown);
+        Assert.True(result.Attempt.ActualProviderCostKnown,
+            $"Attempt status={result.Attempt.Status}; actualCost={result.Attempt.ActualProviderCostUsd?.ToString() ?? "<null>"}; attemptId={result.Attempt.Id}");
         Assert.Equal(0.10m, result.Attempt.ActualProviderCostUsd);
 
         var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);

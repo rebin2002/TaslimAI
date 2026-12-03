@@ -1892,41 +1892,8 @@ public sealed class GenerationJobWorker(
         GenerationProviderAttempt? providerAttempt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
         var researchOrSocial = GenerationProviderRecovery.AppliesTo(claimedJob.JobType);
-        async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
-        {
-            if (providerAttempt is null) return;
-
-            var actualCostUsd = providerUsage?.ActualCost;
-            var actualCostKnown = actualCostUsd.HasValue;
-            if (!actualCostKnown)
-            {
-                var receipt = await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(item => item.Id == providerAttempt.Id)
-                    .Select(item => new { item.ActualProviderCostUsd, item.ActualProviderCostKnown })
-                    .SingleAsync(cancellationToken);
-                if (receipt.ActualProviderCostKnown && receipt.ActualProviderCostUsd.HasValue)
-                {
-                    actualCostUsd = receipt.ActualProviderCostUsd;
-                    actualCostKnown = true;
-                }
-            }
-
-            await budget.CompleteAttemptAsync(providerAttempt, actualCostUsd, actualCostKnown,
-                GenerationProviderAttemptStatus.Succeeded, cancellationToken: cancellationToken);
-        }
         async Task CancelExecutionAsync(CancellationToken token, OperationCanceledException? error = null)
         {
-            // #1077's publication-aware attempt finalization remains authoritative for
-            // non-Research/Social lanes. Research/Social instead settle the claim first
-            // and then attach late provider evidence to that same original attempt.
-            if (!presentation && providerAttempt is not null)
-            {
-                if (publicationCommitted)
-                    await CompletePublishedAttemptAsync(CancellationToken.None);
-                else if (!researchOrSocial)
-                    await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
-                        GenerationJobErrorCodes.Cancelled, CancellationToken.None);
-            }
             var attempt = presentation || researchOrSocial ? providerAttempt : null;
             var reportedUsd = presentation
                 ? (error as PresentationCancellationException)?.ReportedCostUsd ?? PresentationCancellationException.ReportedUsd(providerUsage)
@@ -2109,6 +2076,33 @@ public sealed class GenerationJobWorker(
                             }
                         }
                         await usage.CompleteAsync(await usage.BeginAsync(current, cancellationToken: stoppingToken), result.Usage ?? new AiUsageMetadata("system", "unknown", null, null, null, 0m, 0m, 0, "completed", true), hasBillableAsset: true, cancellationToken: stoppingToken);
+                        if (researchOrSocial && providerAttempt is not null)
+                        {
+                            // Keep the original Research/Social attempt claim-bound and atomic with job/usage success.
+                            // ExecuteUpdate avoids depending on the attempt's tracking state after the job entity is detached.
+                            var actualProviderCostUsd = result.Usage?.ActualCost;
+                            var actualProviderCostKnown = actualProviderCostUsd.HasValue;
+                            var finalizedAttemptCount = await db.GenerationProviderAttempts
+                                .Where(row => row.Id == providerAttempt.Id
+                                    && row.GenerationJobId == claimedJob.Id
+                                    && row.JobConcurrencyToken == claimedJob.ConcurrencyToken
+                                    && row.Capability == claimedJob.JobType
+                                    && row.Status == GenerationProviderAttemptStatus.Started)
+                                .ExecuteUpdateAsync(setters => setters
+                                    .SetProperty(row => row.Status, GenerationProviderAttemptStatus.Succeeded)
+                                    .SetProperty(row => row.ActualProviderCostUsd, actualProviderCostKnown ? actualProviderCostUsd : (decimal?)null)
+                                    .SetProperty(row => row.ActualProviderCostKnown, actualProviderCostKnown && actualProviderCostUsd.HasValue)
+                                    .SetProperty(row => row.FailureCode, (string?)null)
+                                    .SetProperty(row => row.ResultClassification, GenerationProviderAttemptStatus.Succeeded.ToString())
+                                    .SetProperty(row => row.RateLimited, false)
+                                    .SetProperty(row => row.TimedOut, false)
+                                    .SetProperty(row => row.QualityControlRejected, false)
+                                    .SetProperty(row => row.CompletedAt, completedAt), stoppingToken);
+                            if (finalizedAttemptCount != 1)
+                                throw new InvalidOperationException("The Research/Social provider attempt could not be finalized with its successful job claim.");
+                            var trackedAttempt = db.GenerationProviderAttempts.Local.FirstOrDefault(row => row.Id == providerAttempt.Id);
+                            if (trackedAttempt is not null) await db.Entry(trackedAttempt).ReloadAsync(stoppingToken);
+                        }
                         await completionTransaction.CommitAsync(stoppingToken);
                     }
                 }
@@ -2155,14 +2149,9 @@ public sealed class GenerationJobWorker(
                     logger.LogWarning(exception, "Generated media retention registration was skipped safely. JobId={JobId}", claimedJob.Id);
                 }
             }
-            if (providerAttempt is not null)
-            {
-                if (presentation)
-                    await budget.CompleteAttemptAsync(providerAttempt, result.Usage?.ActualCost, result.Usage?.ActualCost.HasValue == true,
-                        GenerationProviderAttemptStatus.Succeeded, cancellationToken: stoppingToken);
-                else
-                    await CompletePublishedAttemptAsync(stoppingToken);
-            }
+            if (providerAttempt is not null && !researchOrSocial)
+                await budget.CompleteAttemptAsync(providerAttempt, result.Usage?.ActualCost, result.Usage?.ActualCost.HasValue == true,
+                    GenerationProviderAttemptStatus.Succeeded, cancellationToken: stoppingToken);
             logger.LogInformation(
                 "Generation job execution completed. JobId={JobId}; JobType={JobType}; RequestId={RequestId}; ProviderKey={ProviderKey}; ProviderModel={ProviderModel}; ElapsedMs={ElapsedMs}; UsageFinalized={UsageFinalized}",
                 claimedJob.Id, claimedJob.JobType, claimedJob.RequestId, result.Usage?.ProviderKey, result.Usage?.ModelKey,
@@ -2217,6 +2206,10 @@ public sealed class GenerationJobWorker(
             }
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkCancelledAsync(claimedJob.Id, CancellationToken.None);
+
+            if (!presentation && !researchOrSocial && providerAttempt is not null)
+                await budget.CompleteAttemptAsync(providerAttempt, null, false, GenerationProviderAttemptStatus.Cancelled,
+                    GenerationJobErrorCodes.Cancelled, CancellationToken.None);
 
             // The monitor also cancels a worker that lost its claim. Presentation spend,
             // the job update and the zero-charge ledger settle only for the winning owner.
