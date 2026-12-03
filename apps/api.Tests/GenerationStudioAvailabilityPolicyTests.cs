@@ -43,7 +43,7 @@ public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool work
                 services.RemoveAll<IGenerationBudgetService>();
                 services.AddSingleton<GenerationStudioDispatchProbe>();
                 services.AddSingleton<IGenerationJobHandler, GenerationStudioSyntheticHandler>();
-                services.AddSingleton<IGenerationBudgetService, GenerationStudioSyntheticBudget>();
+                services.AddScoped<IGenerationBudgetService, GenerationStudioSyntheticBudget>();
             });
         }
     }
@@ -646,6 +646,17 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.True(await verifyDb.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == id));
         }
+
+        var researchSocialIds = jobIds
+            .Where(job => job.JobType == GenerationJobTypes.ResearchGenerate || job.JobType == GenerationJobTypes.SocialGenerate)
+            .Select(job => job.Id)
+            .ToArray();
+        var attempts = await verifyDb.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => researchSocialIds.Contains(attempt.GenerationJobId))
+            .OrderBy(attempt => attempt.GenerationJobId)
+            .ToListAsync();
+        Assert.Equal(researchSocialIds.OrderBy(id => id), attempts.Select(attempt => attempt.GenerationJobId));
+        Assert.All(attempts, attempt => Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status));
     }
 
     private static async Task<GenerationJobDto> WaitForTerminal(HttpClient client, Guid id)
@@ -704,12 +715,12 @@ public sealed class GenerationStudioSyntheticHandler(GenerationStudioDispatchPro
     ];
 }
 
-public sealed class GenerationStudioSyntheticBudget(GenerationStudioDispatchProbe probe) : IGenerationBudgetService
+public sealed class GenerationStudioSyntheticBudget(TaslimDbContext db, GenerationStudioDispatchProbe probe) : IGenerationBudgetService
 {
-    public Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
+    public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
         probe.RecordBudget(job.Id);
-        return Task.FromResult(new GenerationProviderAttempt
+        var attempt = new GenerationProviderAttempt
         {
             Id = Guid.NewGuid(),
             GenerationJobId = job.Id,
@@ -718,11 +729,41 @@ public sealed class GenerationStudioSyntheticBudget(GenerationStudioDispatchProb
             Capability = job.JobType,
             AttemptNumber = 1,
             Provider = "synthetic",
+            Model = model,
             Status = GenerationProviderAttemptStatus.Started,
             ResultClassification = "Started",
+            EstimatedProviderCostUsd = estimate.AmountUsd,
+            EstimatedProviderCostKnown = estimate.IsKnown && estimate.AmountUsd.HasValue,
+            CostEstimateJson = estimate.ToJson(),
+            PricingVersion = estimate.PricingVersion,
+            Currency = estimate.Currency,
+            FinalizationKey = $"synthetic:{job.Id:N}",
             StartedAt = DateTime.UtcNow,
-        });
+        };
+        if (job.JobType == GenerationJobTypes.ResearchGenerate || job.JobType == GenerationJobTypes.SocialGenerate)
+        {
+            // #1244's Research/Social success path finalizes a durable row under the claim token.
+            db.GenerationProviderAttempts.Add(attempt);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        return attempt;
     }
 
-    public Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
+    {
+        if (attempt.Status is GenerationProviderAttemptStatus.Succeeded or GenerationProviderAttemptStatus.Failed or GenerationProviderAttemptStatus.Cancelled) return;
+        attempt.Status = status;
+        attempt.ActualProviderCostUsd = actualCostKnown ? actualProviderCostUsd : null;
+        attempt.ActualProviderCostKnown = actualCostKnown && actualProviderCostUsd.HasValue;
+        attempt.FailureCode = failureCode;
+        attempt.ResultClassification = status.ToString();
+        attempt.RateLimited = failureCode?.Contains("RATE_LIMIT", StringComparison.OrdinalIgnoreCase) == true;
+        attempt.TimedOut = failureCode?.Contains("TIMEOUT", StringComparison.OrdinalIgnoreCase) == true
+            || failureCode?.Contains("TIMED_OUT", StringComparison.OrdinalIgnoreCase) == true;
+        attempt.QualityControlRejected = failureCode?.Contains("QUALITY", StringComparison.OrdinalIgnoreCase) == true
+            || failureCode?.Contains("OUTPUT_INVALID", StringComparison.OrdinalIgnoreCase) == true
+            || failureCode?.Contains("CITATION_VALIDATION", StringComparison.OrdinalIgnoreCase) == true;
+        attempt.CompletedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(cancellationToken);
+    }
 }
