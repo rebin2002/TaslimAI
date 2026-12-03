@@ -370,8 +370,13 @@ public sealed class GenerationJobService(
     IOptions<SocialGenerationOptions> socialOptions,
     IOptions<VoiceGenerationOptions> voiceOptions,
     IOptions<MusicGenerationOptions> musicOptions,
+    IOptions<GenerationBudgetOptions> budgetOptions,
     MovieCollaborationAccess? movieCollaboration = null) : IGenerationJobService
 {
+    private readonly GenerationBudgetOptions budget = budgetOptions.Value;
+    private bool SerializesUserBudgetAdmission => budget.Enabled
+        && (budget.UserEstimatedCostCeilingUsd.HasValue || budget.UserInternalSafetyCeilingUsd.HasValue);
+
     public async Task<GenerationJob?> FindExistingSocialReplayAsync(
         Guid userId,
         CreateGenerationJobRequest request,
@@ -509,6 +514,36 @@ public sealed class GenerationJobService(
             return existingJob;
         }
 
+        // Cost preflight and its pending UsageTransaction must share a transaction with a
+        // cross-workspace user lock. Without it, two simultaneous HTTP submissions can both
+        // read the same remaining allowance and persist reservations beyond the user's cap.
+        await using var admissionTransaction = SerializesUserBudgetAdmission
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        if (admissionTransaction is not null)
+        {
+            var lockedUsers = await db.Users
+                .Where(user => user.Id == userId)
+                .ExecuteUpdateAsync(update => update.SetProperty(user => user.UpdatedAt, user => user.UpdatedAt), cancellationToken);
+            if (lockedUsers != 1)
+                throw new InvalidOperationException("The generation budget user could not be locked for admission.");
+
+            // Another request with the same key may have committed while this request waited
+            // for the user lock. Replay it before applying a fresh-work cost check.
+            if (normalizedKey is not null)
+            {
+                var lockedReplay = await db.GenerationJobs.AsNoTracking()
+                    .FirstOrDefaultAsync(item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey, cancellationToken);
+                if (lockedReplay is not null)
+                {
+                    if (!IsRequestReplay(lockedReplay, requestFingerprint, request, normalizedJobType, normalizedTitle, retryOfJobId))
+                        throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
+                    await admissionTransaction.CommitAsync(cancellationToken);
+                    return lockedReplay;
+                }
+            }
+        }
+
         var estimate = request.InternalCostEstimate
             ?? (request.EstimatedProviderCostUsd.HasValue
                 ? new GenerationCostEstimate(true, Math.Max(0m, request.EstimatedProviderCostUsd.Value), UsageCurrencies.Usd, null, null, null, [])
@@ -553,7 +588,10 @@ public sealed class GenerationJobService(
         // transaction even when the caller did not provide an idempotency key.
         // Otherwise a transient queue/database failure can strand a Pending job
         // with a live usage record that no worker will ever claim.
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await using var creationTransaction = admissionTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        var transaction = admissionTransaction ?? creationTransaction!;
         try
         {
             await db.SaveChangesAsync(cancellationToken);

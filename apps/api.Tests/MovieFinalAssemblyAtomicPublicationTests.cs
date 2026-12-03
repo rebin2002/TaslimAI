@@ -316,6 +316,7 @@ public sealed partial class MovieFinalAssemblyQueueRedrive696Tests
             Options.Create(new ImageGenerationOptions()), Options.Create(new DocumentGenerationOptions()),
             Options.Create(new ResearchGenerationOptions()), Options.Create(new SocialGenerationOptions()),
             Options.Create(new VoiceGenerationOptions()), Options.Create(new MusicGenerationOptions()),
+            Options.Create(new GenerationBudgetOptions()),
             movieCollaboration: new MovieCollaborationAccess(db, access));
     }
 
