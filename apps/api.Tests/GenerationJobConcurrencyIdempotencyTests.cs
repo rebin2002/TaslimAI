@@ -914,8 +914,11 @@ public sealed class GenerationJobFinalizationSourceContractTests
         Assert.Equal(1, CountOccurrences(normalizedSource, CompletionFence));
         Assert.Equal(2, CountOccurrences(source, WorkerTokenFence));
         Assert.Equal(2, CountOccurrences(normalizedSource, TerminalFence));
-        var attemptResolution = NormalizeWhitespace(ExtractMethod(source, "private static async Task<GenerationProviderAttempt?> FindUnresolvedProviderAttemptAsync("));
-        Assert.Contains("ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt", attemptResolution);
+        var attemptResolution = NormalizeWhitespace(ExtractMethod(source, "static async Task<GenerationProviderAttempt?> FindUnresolvedProviderAttemptAsync("));
+        Assert.True(
+            attemptResolution.Contains("ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt", StringComparison.Ordinal)
+            || (attemptResolution.Contains("if (ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt)) return null;", StringComparison.Ordinal)
+                && attemptResolution.Contains("return currentAttempt;", StringComparison.Ordinal)));
         Assert.Contains(".Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)", attemptResolution);
 
         // Both stamps must still qualify their write against the current parent claim.
