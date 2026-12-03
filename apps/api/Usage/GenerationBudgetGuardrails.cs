@@ -638,6 +638,7 @@ public sealed class GenerationBudgetService(
                 && attempt.ProviderSpendReceiptDigest != null
                 && attempt.ProviderSpendReceiptDigest.Length == 64
                 && attempt.ProviderSpendReceiptCurrency == UsageCurrencies.Usd
+                && attempt.ProviderSpendReceiptVerifiedAt.HasValue
                 && (attempt.ProviderSpendReceiptKind == nameof(ProviderSpendReceiptKind.FinalCost)
                     || attempt.ProviderSpendReceiptKind == nameof(ProviderSpendReceiptKind.ExplicitNoSpend)
                         && attempt.ActualProviderCostUsd.Value == 0m)

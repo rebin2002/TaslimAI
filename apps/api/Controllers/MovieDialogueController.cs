@@ -6,6 +6,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Controllers;
 
@@ -56,6 +57,10 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
         catch (GenerationJobValidationException exception)
         {
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
+        }
+        catch (UsageGuardrailRejectedException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
         }
         catch (GenerationJobForbiddenException)
         {

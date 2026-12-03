@@ -1,11 +1,16 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Taslim.Api.Tests.ProviderTesting;
+using Taslim.Api.Usage;
+using Taslim.Api.Voice;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -23,7 +28,7 @@ public sealed class MovieDialogueQueueIdempotencyTests
         var service = new MovieDialogueProductionService(
             db,
             new MovieAuthorizationService(new MovieCollaborationAccess(db, new WorkspaceAccessService(db))),
-            new ReplayJobService(job));
+            new ReplayJobService(job), Options.Create(new MovieDialogueVoiceOptions()), [], new CountingUsageCostControl());
 
         var first = await service.QueueTakeAsync(fixture.UserId, fixture.LineId, new MovieDialogueTakeRequest { Label = "Retry-safe take" }, "dialogue-retry-key", CancellationToken.None);
         var replay = await service.QueueTakeAsync(fixture.UserId, fixture.LineId, new MovieDialogueTakeRequest { Label = "Retry-safe take" }, "dialogue-retry-key", CancellationToken.None);
@@ -34,6 +39,36 @@ public sealed class MovieDialogueQueueIdempotencyTests
         Assert.Equal(first.Job.Id, replay.Job.Id);
         Assert.Single(await db.MovieDialogueTakes.Where(item => item.MovieDialogueLineId == fixture.LineId).ToListAsync());
         Assert.Equal(1, await db.MovieDialogueTakes.CountAsync(item => item.GenerationJobId == fixture.JobId));
+    }
+
+    [Fact]
+    public async Task A_voice_quote_over_the_limit_is_refused_before_the_take_is_saved()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        var fixture = await SeedAsync(db);
+        var voiceCalls = new FakeProviderCallLog();
+        var voice = new FakeVoiceGenerationProvider(new FakeProviderScenarioCatalog(), voiceCalls);
+        var movieSettings = Options.Create(new MovieDialogueVoiceOptions { Enabled = true, ProviderKey = voice.Key });
+        var adapter = new MovieDialogueVoiceProviderAdapter(voice, movieSettings, Options.Create(new VoiceGenerationOptions
+        {
+            Enabled = true, ProviderKey = voice.Key, Model = "test", PricingUsdPerMillionCharacters = 100m,
+        }));
+        var control = new UsageCostControl(db, Options.Create(new UsageControlOptions
+        {
+            GuardrailsEnabled = true, MaxEstimatedProviderCostPerGenerationUsd = 0.0001m,
+        }), NullLogger<UsageCostControl>.Instance);
+        var service = new MovieDialogueProductionService(db,
+            new MovieAuthorizationService(new MovieCollaborationAccess(db, new WorkspaceAccessService(db))),
+            new ReplayJobService(await db.GenerationJobs.SingleAsync()), movieSettings, [adapter], control);
+
+        var refusal = await Assert.ThrowsAsync<UsageGuardrailRejectedException>(() => service.QueueTakeAsync(
+            fixture.UserId, fixture.LineId, new MovieDialogueTakeRequest(), "limited", CancellationToken.None));
+
+        Assert.Equal("COST_ESTIMATE_EXCEEDS_LIMIT", refusal.Code);
+        Assert.Empty(await db.MovieDialogueTakes.ToListAsync());
+        Assert.Equal(0, voiceCalls.Calls(FakeProviderKind.Voice));
     }
 
     private static async Task<Fixture> SeedAsync(TaslimDbContext db)

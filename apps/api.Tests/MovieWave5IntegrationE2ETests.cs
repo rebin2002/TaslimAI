@@ -22,7 +22,9 @@ public sealed class MovieWave5IntegrationE2ETests : IClassFixture<MovieWave4ApiF
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
@@ -381,11 +383,12 @@ public sealed class MovieWave5SafetyE2ETests : IClassFixture<MovieWave5SafetyApi
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == response.Job.Id);
         Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
-        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
-            .SingleAsync(item => item.GenerationJobId == response.Job.Id);
-        Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempt.Status);
-        Assert.Null(attempt.ActualProviderCostUsd);
-        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.False(usage.IsBillable);
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == response.Job.Id)
+            .ToListAsync());
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == response.Job.Id));
         Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == response.Job.Id));
         Assert.Equal(0m, (await client.GetFromJsonAsync<UsageSummaryDto>($"/api/workspaces/{fixture.Owner.PersonalWorkspace.Id}/usage/summary"))!.CustomerChargedAmount);

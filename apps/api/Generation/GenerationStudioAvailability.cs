@@ -1,5 +1,6 @@
 using Taslim.Api.Domain;
 using Taslim.Api.Music;
+using Taslim.Api.Movies;
 using Taslim.Api.Research;
 using Taslim.Api.Social;
 using Taslim.Api.Voice;
@@ -54,6 +55,17 @@ public static class GenerationStudioAvailability
         settings.Enabled && HasConfiguredProviderKey(settings.ProviderKey)
             ? null
             : new(GenerationJobErrorCodes.MusicStudioUnavailable, "Music generation is not available right now.");
+
+    public static GenerationStudioUnavailable? ForMovieVideo(IMovieVideoProvider provider) =>
+        provider.IsAvailable
+            ? null
+            : new(GenerationJobErrorCodes.MovieProviderUnavailable, "Movie generation is not available right now.");
+
+    public static GenerationStudioUnavailable? ForMovieDialogueVoice(MovieDialogueVoiceOptions settings) =>
+        settings.Enabled && HasConfiguredProviderKey(settings.ProviderKey)
+            && !string.Equals(settings.ProviderKey, "disabled", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : new(GenerationJobErrorCodes.MovieDialogueVoiceProviderUnavailable, "Movie dialogue voice is not available right now.");
 
     private static bool HasConfiguredProviderKey(string? providerKey) =>
         !string.IsNullOrWhiteSpace(providerKey)

@@ -38,7 +38,9 @@ public sealed class MovieDurationFailureAccountingTests : IClassFixture<MissingM
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
@@ -165,7 +167,11 @@ public sealed class MovieInvalidOutputCostAccountingTests
     {
         using var factory = new MovieFailureCostFactory(currency, (decimal?)actual, (decimal?)estimate, basis);
         using (var setup = factory.Services.CreateScope())
-            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        {
+            var setupDb = setup.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            setupDb.Database.EnsureCreated();
+            SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(setupDb);
+        }
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie failure cost fixture");
         var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
@@ -227,7 +233,9 @@ public sealed class MalformedMetadataMovieTests : IClassFixture<MalformedMetadat
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
@@ -281,7 +289,9 @@ public sealed class MovieMeasuredDurationSuccessAccountingTests : IClassFixture<
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
