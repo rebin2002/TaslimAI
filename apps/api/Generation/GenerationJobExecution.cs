@@ -123,6 +123,13 @@ public interface IGenerationJobUsageService
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, bool hasBillableAsset = true, CancellationToken cancellationToken = default);
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
+    Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Verified terminal provider-spend reconciliation is not supported by this usage service.");
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
         CancelAsync(transaction, cancellationCode, cancellationToken);
 }
@@ -155,6 +162,14 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
 
     public Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
         ledger.CancelAsync(transaction, cancellationCode, usage, cancellationToken);
+
+    public Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        ledger.ReconcileVerifiedTerminalSpendAsync(transaction, terminalJobStatus, failureCode, verifiedUsage, cancellationToken);
 }
 
 public interface IGenerationJobService
@@ -764,10 +779,12 @@ public sealed class GenerationJobService(
                 var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(
                     null, representative, receipt, totalFinalCost);
                 var transaction = await usage.BeginAsync(current, cancellationToken: cancellationToken);
-                if (current.Status == GenerationJobStatus.Cancelled)
-                    await usage.CancelAsync(transaction, current.ErrorCode ?? "GENERATION_CANCELLED", verifiedUsage, cancellationToken);
-                else
-                    await usage.FailAsync(transaction, current.ErrorCode ?? "GENERATION_FAILED", verifiedUsage, cancellationToken);
+                await usage.ReconcileVerifiedTerminalSpendAsync(
+                    transaction,
+                    current.Status,
+                    current.ErrorCode ?? (current.Status == GenerationJobStatus.Cancelled ? "GENERATION_CANCELLED" : "GENERATION_FAILED"),
+                    verifiedUsage,
+                    cancellationToken);
             }
 
             if (current.RetryOfJobId is not Guid parentId)
@@ -2339,6 +2356,12 @@ public sealed class GenerationJobWorker(
             if (providerAttempt is not null)
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
+            if (providerAttempt is not null
+                && budget.RequiresVerifiedProviderSpendReceipt(claimedJob)
+                && providerSpendReceipt is null)
+                throw new GenerationBudgetRejectedException(
+                    GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                    "This paid route cannot publish provider output without authenticated final-cost or explicit no-spend evidence.");
             await progress.DrainAsync();
             if ((GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType) || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 && !result.Outputs.Any(output => output.Asset is not null

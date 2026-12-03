@@ -3,6 +3,13 @@ using Taslim.Api.Domain;
 
 namespace Taslim.Api.Usage;
 
+public static class ProviderSpendReceiptRoutePolicy
+{
+    public static bool IsResearchOrSocialPaidRoute(string? jobType) =>
+        string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+}
+
 /// <summary>
 /// The kind of final provider evidence returned by a provider-specific authenticated verifier.
 /// A zero-valued final cost is not interchangeable with explicit proof that no spend occurred.

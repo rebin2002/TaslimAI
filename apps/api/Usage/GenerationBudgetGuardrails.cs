@@ -23,6 +23,7 @@ public sealed class GenerationBudgetOptions
     public bool RequireConfirmationForExpensiveGeneration { get; set; } = true;
     public bool RequireConfirmationForUnknownEstimates { get; set; } = true;
     public bool RejectUnknownEstimates { get; set; } = true;
+    public bool RequireVerifiedProviderCostForResearchAndSocial { get; set; }
 }
 
 public sealed record GenerationBudgetSnapshot(
@@ -90,6 +91,8 @@ public interface IGenerationBudgetService
         CancellationToken cancellationToken = default) =>
         Task.FromResult<VerifiedProviderSpendReceipt?>(null);
 
+    bool RequiresVerifiedProviderSpendReceipt(GenerationJob job) => false;
+
     Task<bool> FinalizeWithVerifiedProviderSpendReceiptAsync(
         GenerationProviderAttempt attempt,
         VerifiedProviderSpendReceipt receipt,
@@ -118,6 +121,10 @@ public sealed class GenerationBudgetService(
     private readonly IProviderSpendReceiptVerifier[] registeredReceiptVerifiers = receiptVerifiers?.ToArray() ?? [];
     private readonly bool documentStudioEnabled = documentOptions?.Value.Enabled ?? true;
     private readonly bool movieSoundEnabled = movieSoundOptions?.Value.Enabled ?? true;
+
+    public bool RequiresVerifiedProviderSpendReceipt(GenerationJob job) =>
+        settings.RequireVerifiedProviderCostForResearchAndSocial
+        && ProviderSpendReceiptRoutePolicy.IsResearchOrSocialPaidRoute(job.JobType);
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
@@ -255,7 +262,9 @@ public sealed class GenerationBudgetService(
             accountScopeKey = null;
         var canVerifySpend = accountScopeKey is not null && verifierCount == 1;
         var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched);
-        if (verifierCount > 1 || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt))
+        if (verifierCount > 1
+            || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt)
+            || (RequiresVerifiedProviderSpendReceipt(job) && !canVerifySpend))
             throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (!canVerifySpend)
             logger.LogWarning("First provider dispatch is proceeding under a durable reservation without receipt verification. Any resulting spend remains held and a second paid attempt is blocked until matching proof is available. JobId={JobId}; Provider={Provider}",
@@ -317,8 +326,9 @@ public sealed class GenerationBudgetService(
         AiUsageMetadata? adapterUsage,
         CancellationToken cancellationToken = default)
     {
+        var terminalRecovery = job.Status is GenerationJobStatus.Failed or GenerationJobStatus.Cancelled;
         if (job.Id != attempt.GenerationJobId
-            || job.ConcurrencyToken != attempt.JobConcurrencyToken
+            || (job.ConcurrencyToken != attempt.JobConcurrencyToken && !terminalRecovery)
             || ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)
             || string.IsNullOrWhiteSpace(attempt.ProviderAccountKey))
             return null;
@@ -330,7 +340,7 @@ public sealed class GenerationBudgetService(
 
             var verified = await verifiers[0].VerifyAsync(new ProviderSpendReceiptVerificationRequest(
                 job.Id,
-                job.ConcurrencyToken,
+                attempt.JobConcurrencyToken,
                 attempt.Id,
                 attempt.Provider,
                 attempt.ProviderAccountKey,
