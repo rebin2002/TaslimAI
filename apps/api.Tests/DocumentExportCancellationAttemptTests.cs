@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using System.Data.Common;
@@ -134,6 +136,21 @@ internal sealed class PublicationFenceInterruptionBudgetService(
             gate.SignalSuccessfulAttemptReconciled(actualProviderCostUsd, actualCostKnown);
     }
 
+    public Task<VerifiedProviderSpendReceipt?> VerifyProviderSpendReceiptAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        AiUsageMetadata? adapterUsage,
+        CancellationToken cancellationToken = default) =>
+        inner.VerifyProviderSpendReceiptAsync(job, attempt, adapterUsage, cancellationToken);
+
+    public Task<bool> FinalizeWithVerifiedProviderSpendReceiptAsync(
+        GenerationProviderAttempt attempt,
+        VerifiedProviderSpendReceipt receipt,
+        GenerationProviderAttemptStatus status,
+        string? failureCode = null,
+        CancellationToken cancellationToken = default) =>
+        inner.FinalizeWithVerifiedProviderSpendReceiptAsync(attempt, receipt, status, failureCode, cancellationToken);
+
     private static void ResetTrackedAttemptToStarted(GenerationProviderAttempt attempt)
     {
         attempt.Status = GenerationProviderAttemptStatus.Started;
@@ -182,6 +199,12 @@ internal sealed class SyntheticDocumentAccountScopeResolver : IProviderAccountSc
             : null;
 }
 
+internal sealed class SyntheticDocumentCancellationAccountScopeResolver : IProviderAccountScopeResolver
+{
+    public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) =>
+        string.IsNullOrWhiteSpace(providerKey) ? null : $"synthetic-document-account:{providerKey}:{workspaceId:N}";
+}
+
 internal sealed class NoDocumentSpendReceiptVerifier : IProviderSpendReceiptVerifier
 {
     public bool CanVerify(string providerKey) => string.Equals(providerKey, "unknown", StringComparison.Ordinal);
@@ -190,6 +213,40 @@ internal sealed class NoDocumentSpendReceiptVerifier : IProviderSpendReceiptVeri
         ProviderSpendReceiptVerificationRequest request,
         CancellationToken cancellationToken = default) =>
         Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+}
+
+internal sealed class SyntheticDocumentCancellationSpendReceiptVerifier : IProviderSpendReceiptVerifier
+{
+    public const decimal FinalCostUsd = 25m;
+    private int calls;
+
+    public int CallCount => Volatile.Read(ref calls);
+
+    public bool CanVerify(string providerKey) => !string.IsNullOrWhiteSpace(providerKey);
+
+    public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+        ProviderSpendReceiptVerificationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref calls);
+        if (string.IsNullOrWhiteSpace(request.ProviderAccountKey))
+            return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+        var evidence = $"synthetic-document-cancel|{request.GenerationJobId:N}|{request.ProviderAttemptId:N}|{request.JobConcurrencyToken:N}|{request.ProviderKey}|{request.ProviderAccountKey}|{FinalCostUsd:0.00000000}|{UsageCurrencies.Usd}";
+        return Task.FromResult<VerifiedProviderSpendReceipt?>(new VerifiedProviderSpendReceipt(
+            request.GenerationJobId,
+            request.ProviderAttemptId,
+            request.JobConcurrencyToken,
+            request.ProviderKey,
+            request.ProviderAccountKey,
+            request.ProviderExecutionId,
+            $"synthetic-document-cancel:{request.ProviderAttemptId:N}",
+            UsageCurrencies.Usd,
+            ProviderSpendReceiptKind.FinalCost,
+            FinalCostUsd,
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence))),
+            ProviderSpendReceiptSource.AuthenticatedProviderResponse));
+    }
 }
 
 /// <summary>
@@ -266,6 +323,30 @@ public class DocumentExportCancellationAttemptApiFactory : GenerationJobsApiFact
     }
 }
 
+internal sealed class VerifiedDocumentCancellationApiFactory : DocumentExportCancellationAttemptApiFactory
+{
+    public SyntheticDocumentCancellationSpendReceiptVerifier ReceiptVerifier { get; } = new();
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IProviderAccountScopeResolver>();
+            services.AddSingleton<IProviderAccountScopeResolver, SyntheticDocumentCancellationAccountScopeResolver>();
+            services.RemoveAll<IProviderSpendReceiptVerifier>();
+            services.AddSingleton<IProviderSpendReceiptVerifier>(ReceiptVerifier);
+            services.PostConfigure<UsageControlOptions>(options =>
+            {
+                options.GuardrailsEnabled = true;
+                options.RejectUnknownEstimates = true;
+                options.DailyWorkspaceProviderCostCeilingUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd;
+                options.MonthlyWorkspaceProviderCostCeilingUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd;
+            });
+        });
+    }
+}
+
 public sealed class DocumentExportCancellationAttemptTests : IClassFixture<DocumentExportCancellationAttemptApiFactory>
 {
     private readonly DocumentExportCancellationAttemptApiFactory factory;
@@ -275,6 +356,111 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact(Timeout = 90_000)]
+    public async Task Verified_document_cancellation_counts_in_all_scopes_and_blocks_second_paid_request_at_cap()
+    {
+        using var isolatedFactory = new VerifiedDocumentCancellationApiFactory();
+        using (var setupScope = isolatedFactory.Services.CreateScope())
+            setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+        var gate = isolatedFactory.InstallGate();
+        using var client = isolatedFactory.CreateClient();
+        var auth = await Register(client);
+        var workspaceId = auth.PersonalWorkspace.Id;
+        var projectId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        using (var setupScope = isolatedFactory.Services.CreateScope())
+        {
+            var setupDb = setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            setupDb.Projects.Add(new Project
+            {
+                Id = projectId,
+                WorkspaceId = workspaceId,
+                Name = "Verified cancellation cap",
+                CreatedAt = now,
+                UpdatedAt = now,
+            });
+            await setupDb.SaveChangesAsync();
+        }
+
+        var created = await CreateDocumentJob(client, workspaceId, projectId);
+        await gate.ProviderStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        using (var cancel = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{created.Job.Id}/cancel", null))
+            Assert.Equal(HttpStatusCode.Accepted, cancel.StatusCode);
+        await WaitForCancellationVisible(client, created.Job.Id);
+        gate.ReleaseProvider();
+
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal(GenerationJobStatus.Cancelled.ToString(), terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.DocumentCancelled, terminal.ErrorCode);
+
+        using var verifyScope = isolatedFactory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == created.Job.Id);
+        var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+        Assert.True(isolatedFactory.ReceiptVerifier.CallCount == 1,
+            $"Provider={attempt.Provider}; Account={attempt.ProviderAccountKey}; Status={attempt.Status}; ActualKnown={attempt.ActualProviderCostKnown}");
+        var reservation = await db.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
+
+        Assert.Equal(GenerationJobTypes.DocumentGenerate, job.JobType);
+        Assert.Equal(projectId, job.ProjectId);
+        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, attempt.ActualProviderCostUsd);
+        Assert.True(attempt.ActualProviderCostKnown);
+        Assert.Equal(UsageFeature.Document, reservation.Feature);
+        Assert.Equal($"generation:{job.Id:N}", reservation.RequestId);
+        Assert.Equal(job.WorkspaceId, reservation.WorkspaceId);
+        Assert.Equal(job.CreatedByUserId, reservation.UserId);
+        Assert.Equal(job.ProjectId, reservation.ProjectId);
+        Assert.Equal(UsageTransactionStatus.Cancelled, reservation.Status);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, reservation.ProviderCostUsd);
+        Assert.True(reservation.ProviderCostKnown);
+        Assert.False(reservation.IsBillable);
+        Assert.Equal(0m, reservation.ChargedAmount);
+
+        var capService = new GenerationCostGuardrailService(db, Options.Create(new GenerationBudgetOptions
+        {
+            Enabled = true,
+            WorkspaceInternalSafetyCeilingUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd,
+            UserEstimatedCostCeilingUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd,
+            ProjectEstimatedCostCeilingUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd,
+        }));
+        var atCap = await capService.EvaluateAsync(auth.User.Id, workspaceId, projectId,
+            new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "synthetic-test", now, "synthetic-document-test", []), true);
+        Assert.True(atCap.Allowed);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, atCap.WorkspaceCap!.UsedUsd);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, atCap.UserCap!.UsedUsd);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, atCap.ProjectCap!.UsedUsd);
+
+        var oneMore = await capService.EvaluateAsync(auth.User.Id, workspaceId, projectId,
+            new GenerationCostEstimate(true, 0.00000001m, UsageCurrencies.Usd, "synthetic-test", now, "synthetic-document-test", []), true);
+        Assert.False(oneMore.Allowed);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, oneMore.WorkspaceCap!.UsedUsd);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, oneMore.UserCap!.UsedUsd);
+        Assert.Equal(SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd, oneMore.ProjectCap!.UsedUsd);
+
+        var windowCheck = await verifyScope.ServiceProvider.GetRequiredService<IUsageCostControl>()
+            .CheckPreflightAsync(workspaceId, UsageFeature.Document, 0.00000001m);
+        Assert.Equal("DAILY_COST_CEILING_EXCEEDED", windowCheck.RejectionCode);
+        var monthlyControl = new UsageCostControl(db, Options.Create(new UsageControlOptions
+        {
+            GuardrailsEnabled = true,
+            MonthlyWorkspaceProviderCostCeilingUsd = SyntheticDocumentCancellationSpendReceiptVerifier.FinalCostUsd,
+        }), NullLogger<UsageCostControl>.Instance);
+        var monthlyWindowCheck = await monthlyControl.CheckPreflightAsync(
+            workspaceId, UsageFeature.Document, 0.00000001m);
+        Assert.Equal("MONTHLY_COST_CEILING_EXCEEDED", monthlyWindowCheck.RejectionCode);
+        using var secondRequest = await SubmitDocumentJob(client, workspaceId, projectId);
+        Assert.Equal(HttpStatusCode.TooManyRequests, secondRequest.StatusCode);
+        using var responseBody = JsonDocument.Parse(await secondRequest.Content.ReadAsStringAsync());
+        Assert.Equal("DAILY_COST_CEILING_EXCEEDED", responseBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal(1, await db.GenerationJobs.AsNoTracking().CountAsync(item => item.CreatedByUserId == auth.User.Id));
+        Assert.Equal(1, await db.GenerationProviderAttempts.AsNoTracking().CountAsync(item => item.GenerationJobId == job.Id));
     }
 
     [Fact(Timeout = 90_000)]
@@ -927,11 +1113,18 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             && command.CommandText.Contains("GenerationProviderAttempts", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<CreateDocumentGenerationResponse> CreateDocumentJob(HttpClient client, Guid workspaceId)
+    private async Task<CreateDocumentGenerationResponse> CreateDocumentJob(HttpClient client, Guid workspaceId, Guid? projectId = null)
     {
-        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/document-generation/jobs", new
+        using var response = await SubmitDocumentJob(client, workspaceId, projectId);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<CreateDocumentGenerationResponse>())!;
+    }
+
+    private Task<HttpResponseMessage> SubmitDocumentJob(HttpClient client, Guid workspaceId, Guid? projectId = null) =>
+        SendWithCsrf(client, HttpMethod.Post, "/api/document-generation/jobs", new
         {
             workspaceId,
+            projectId,
             title = "Cancellation gate brief",
             description = "Create a concise professional brief that reaches the publication boundary.",
             documentType = "report",
@@ -941,9 +1134,6 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             outputFormat = "both",
             attachmentIds = Array.Empty<Guid>(),
         });
-        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        return (await response.Content.ReadFromJsonAsync<CreateDocumentGenerationResponse>())!;
-    }
 
     private static async Task AssertCommittedSuccessfulPublicationAsync(TaslimDbContext db, Guid jobId)
     {

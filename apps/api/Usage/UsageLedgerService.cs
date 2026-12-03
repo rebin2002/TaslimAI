@@ -88,8 +88,9 @@ public sealed class UsageCostControl(
 
     private async Task<(decimal Cost, bool HasUnknown)> ProviderCostForWindowAsync(Guid workspaceId, DateTime start, DateTime end, CancellationToken cancellationToken)
     {
-        var window = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.CreatedAt >= start && row.CreatedAt < end);
+        var reservations = db.UsageTransactions.AsNoTracking()
+            .Where(row => row.WorkspaceId == workspaceId);
+        var window = reservations.Where(row => row.CreatedAt >= start && row.CreatedAt < end);
         var amounts = window.Select(row => new
         {
             Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed
@@ -98,24 +99,11 @@ public sealed class UsageCostControl(
             Unknown = row.Status != UsageTransactionStatus.Cancelled
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
-        // A cancelled reservation can be re-keyed or aliased later than its provider
-        // dispatch. Attribute the held exposure to the original attempt window instead.
-        var cancellationHistory = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId);
-        var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, cancellationHistory)
-            .Where(attempt => attempt.StartedAt >= start && attempt.StartedAt < end)
-            .Select(attempt => new
-            {
-                Cost = attempt.EstimatedProviderCostKnown
-                    && attempt.EstimatedProviderCostUsd.HasValue
-                    && attempt.EstimatedProviderCostUsd.Value >= 0m
-                        ? attempt.EstimatedProviderCostUsd.Value : 0m,
-                Unknown = !attempt.EstimatedProviderCostKnown
-                    || !attempt.EstimatedProviderCostUsd.HasValue
-                    || attempt.EstimatedProviderCostUsd.Value < 0m,
-            });
-        var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
-        return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
+        var rows = await amounts.ToListAsync(cancellationToken);
+        var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
+            db, reservations, start, end, cancellationToken);
+        return (rows.Sum(row => row.Cost) + cancelled.Sum(row => row.KnownCostUsd),
+            rows.Any(row => row.Unknown) || cancelled.Any(row => row.Unknown));
     }
 
     private async Task<string?> FindAnomalyCodeAsync(UsageTransaction transaction, CancellationToken cancellationToken)

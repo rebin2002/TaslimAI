@@ -85,6 +85,10 @@ public interface IGenerationJobHandler
     bool CanHandle(string jobType);
     string? ProviderKeyForAttempt(GenerationJob job) => job.Provider;
     string? ProviderModelForAttempt(GenerationJob job) => job.ProviderModel;
+    GenerationCostEstimate EstimateProviderCostForAttempt(GenerationJob job) =>
+        job.EstimatedProviderCostKnown == true && job.EstimatedProviderCostUsd.HasValue
+            ? new GenerationCostEstimate(true, job.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
+            : GenerationCostEstimate.Unknown("job_estimate_missing");
     Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken);
 }
 
@@ -133,26 +137,7 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
             job.ProjectId,
             null,
             $"generation:{job.Id:N}",
-            string.Equals(job.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
-                ? UsageFeature.Image
-                : string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-                    ? UsageFeature.Document
-                    : string.Equals(job.JobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
-                        ? UsageFeature.Presentation
-                        : string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-                            ? UsageFeature.Research
-                            : (string.Equals(job.JobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
-                                || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(job.JobType))
-                                    ? UsageFeature.Voice
-                                    : string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-                                    ? UsageFeature.Music
-                                    : string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
-                                        ? UsageFeature.Social
-                                        : GenerationJobTypes.MovieSoundTypes.Contains(job.JobType)
-                                            ? UsageFeature.Movie
-                                        : GenerationJobTypes.MovieTypes.Contains(job.JobType)
-                                            ? UsageFeature.Movie
-                                            : UsageFeature.Generation,
+            GenerationJobUsageFeatureMapper.ForJobType(job.JobType),
             cancellationToken,
             job.Id,
             estimatedProviderCostUsd,
@@ -2251,10 +2236,6 @@ public sealed class GenerationJobWorker(
         VerifiedProviderSpendReceipt? providerSpendReceipt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
         var researchOrSocial = GenerationProviderRecovery.AppliesTo(claimedJob.JobType);
-        var reconcileDocumentResearchPublication =
-            string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(claimedJob.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(claimedJob.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
             if (providerAttempt is null) return;
@@ -2374,9 +2355,6 @@ public sealed class GenerationJobWorker(
         }
         async Task<bool> TryRecoverCommittedPublicationAsync(Exception exception)
         {
-            if (!reconcileDocumentResearchPublication)
-                return false;
-
             if (!publicationCommitted)
             {
                 var outcome = await ReadCommittedPublicationOutcomeAsync();
@@ -2496,9 +2474,9 @@ public sealed class GenerationJobWorker(
                 await movieExecutions.MarkRunningAsync(claimedJob.Id, claimedJob.ConcurrencyToken, stoppingToken);
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkRunningAsync(claimedJob.Id, claimedJob.ConcurrencyToken, stoppingToken);
-            var estimate = claimedJob.EstimatedProviderCostKnown == true && claimedJob.EstimatedProviderCostUsd.HasValue
-                ? new GenerationCostEstimate(true, claimedJob.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
-                : GenerationCostEstimate.Unknown("job_estimate_missing");
+            var estimate = handler.EstimateProviderCostForAttempt(claimedJob);
+            // SystemTest and final MovieAssembly are provider-free local work. Keep their
+            // ordinary zero-cost usage completion, without creating a synthetic spend hold.
             var providerFreeLocalJob = string.Equals(claimedJob.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase);
             await using (var reservation = researchOrSocial

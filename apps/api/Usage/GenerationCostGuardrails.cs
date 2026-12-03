@@ -67,16 +67,16 @@ public sealed class GenerationCostGuardrailService(
         var workspaceExposure = await ExposureForAsync(
             settings.WorkspaceInternalSafetyCeilingUsd,
             row => row.WorkspaceId == workspaceId,
-            includeCancelledPresentationSpend: true, cancellationToken);
+            includeCancelledGenerationSpend: true, cancellationToken);
         var userExposure = await ExposureForAsync(
             userLimit,
             row => row.UserId == userId,
-            includeCancelledPresentationSpend: true, cancellationToken);
+            includeCancelledGenerationSpend: true, cancellationToken);
         var projectExposure = projectId.HasValue
             ? await ExposureForAsync(
                 settings.ProjectEstimatedCostCeilingUsd,
                 row => row.WorkspaceId == workspaceId && row.ProjectId == projectId,
-                includeCancelledPresentationSpend: false, cancellationToken)
+                includeCancelledGenerationSpend: true, cancellationToken)
             : Exposure.Empty;
 
         var workspaceCap = CreateCap("workspace", settings.WorkspaceInternalSafetyCeilingUsd, workspaceExposure, normalizedEstimate);
@@ -178,7 +178,7 @@ public sealed class GenerationCostGuardrailService(
     private async Task<Exposure> ExposureForAsync(
         decimal? limit,
         System.Linq.Expressions.Expression<Func<UsageTransaction, bool>> predicate,
-        bool includeCancelledPresentationSpend,
+        bool includeCancelledGenerationSpend,
         CancellationToken cancellationToken)
     {
         if (!limit.HasValue) return Exposure.Empty;
@@ -195,25 +195,18 @@ public sealed class GenerationCostGuardrailService(
                 : (row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Refunded) && !row.ProviderCostKnown,
         });
 
-        if (includeCancelledPresentationSpend)
-            amounts = amounts.Concat(CancelledPresentationSpend.ForCancelledReservations(db, reservations)
-                .Select(attempt => new
-                {
-                    Cost = attempt.EstimatedProviderCostKnown
-                        && attempt.EstimatedProviderCostUsd.HasValue
-                        && attempt.EstimatedProviderCostUsd.Value >= 0m
-                            ? attempt.EstimatedProviderCostUsd.Value : 0m,
-                    Unknown = !attempt.EstimatedProviderCostKnown
-                        || !attempt.EstimatedProviderCostUsd.HasValue
-                        || attempt.EstimatedProviderCostUsd.Value < 0m,
-                }));
-
         if (db.Database.IsNpgsql())
         {
             var total = await amounts.GroupBy(row => 1)
                 .Select(group => new { Cost = group.Sum(row => row.Cost), Unknown = group.Count(row => row.Unknown) })
                 .SingleOrDefaultAsync(cancellationToken);
-            return total is null ? Exposure.Empty : new Exposure(total.Cost, total.Unknown);
+            var exposure = total is null ? Exposure.Empty : new Exposure(total.Cost, total.Unknown);
+            if (!includeCancelledGenerationSpend) return exposure;
+            var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
+                db, reservations, cancellationToken: cancellationToken);
+            return new Exposure(
+                exposure.KnownCostUsd + cancelled.Sum(item => item.KnownCostUsd),
+                exposure.UnknownCount + cancelled.Count(item => item.Unknown));
         }
 
         // SQLite has no exact decimal SUM. Stream its rows to keep the ledger precision
@@ -224,6 +217,16 @@ public sealed class GenerationCostGuardrailService(
         {
             cost += row.Cost;
             if (row.Unknown) unknown++;
+        }
+        if (includeCancelledGenerationSpend)
+        {
+            var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
+                db, reservations, cancellationToken: cancellationToken);
+            foreach (var item in cancelled)
+            {
+                cost += item.KnownCostUsd;
+                if (item.Unknown) unknown++;
+            }
         }
         return new Exposure(cost, unknown);
     }

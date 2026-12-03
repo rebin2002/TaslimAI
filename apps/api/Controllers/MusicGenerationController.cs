@@ -45,7 +45,7 @@ public sealed class MusicGenerationController(
                 || estimate.AmountUsd is not { } quotedAmount
                 || quotedAmount <= 0m
                 || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "MUSIC_PRICING_UNAVAILABLE", "The configured music provider has no valid USD cost estimate.");
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.MusicPricingUnavailable, "The configured music provider has no valid USD cost estimate.");
 
             var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, quotedAmount, cancellationToken);
             if (!preflight.Allowed)
