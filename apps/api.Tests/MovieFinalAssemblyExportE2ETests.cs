@@ -90,6 +90,8 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+        var modelKey = Assert.IsType<string>(provider.SceneClipPricingModelKey);
         db.Database.EnsureCreated();
         // The fake provider is covered through the real Movie controller and quote
         // estimator, with only this isolated test catalog row funding its attempts.
@@ -100,7 +102,7 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
                 Id = Guid.NewGuid(),
                 CapabilityKey = "movie.video",
                 ProviderKey = "fake-movie",
-                ModelKey = "gen4.5",
+                ModelKey = modelKey,
                 SourceResolution = "1080p",
                 TargetResolution = "1080p",
                 QualityTier = MovieQualityLevels.Standard,
@@ -332,8 +334,8 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
 
     private async Task<Guid> CreateFinalizedTakeAsync(HttpClient client, Guid projectId, Guid shotId, string keyPrefix)
     {
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client,
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory, client,
             $"/api/movie-studio/shots/{shotId}/generate",
             new { title = $"{keyPrefix} source take" },
             idempotencyKey: $"{keyPrefix}-generate");

@@ -14,6 +14,25 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
+internal static class SyntheticMovieDurationCapability
+{
+    // Deliberate test-only model boundary: these provider-free accounting fixtures need to
+    // admit their 24-second movie shots, while retaining a finite declared capability.
+    public const int MaximumSupportedSeconds = 60;
+    public static bool Supports(int durationSeconds) => durationSeconds is > 0 and <= MaximumSupportedSeconds;
+}
+
+public sealed class SyntheticMovieDurationCapabilityTests
+{
+    [Theory]
+    [InlineData(24, true)]
+    [InlineData(60, true)]
+    [InlineData(61, false)]
+    public void Synthetic_accounting_model_has_an_explicit_test_only_duration_boundary(
+        int durationSeconds, bool supported) =>
+        Assert.Equal(supported, SyntheticMovieDurationCapability.Supports(durationSeconds));
+}
+
 // End-to-end, provider-free regression for failed measured-duration publication.
 // Real FFmpeg-created media is returned by a deterministic adapter; the real worker,
 // private-file publisher, SQLite store, and usage ledger execute normally.
@@ -49,7 +68,8 @@ public sealed class MovieDurationFailureAccountingTests : IClassFixture<MissingM
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
             client, title: "Movie measured duration failure fixture");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory,
             client,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic FFmpeg output without provider duration" },
@@ -86,6 +106,28 @@ public sealed class MissingMeasuredDurationMovieProvider : IMovieVideoProvider
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public MovieClipDurationRange? SceneClipDurationRange =>
+        new(1, SyntheticMovieDurationCapability.MaximumSupportedSeconds);
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
@@ -118,6 +160,151 @@ public sealed class MissingMeasuredDurationMovieProvider : IMovieVideoProvider
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
+public sealed class MovieProviderUnavailableAfterSubmitFactory : MovieOperationalApiFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMovieVideoProvider>();
+            services.AddSingleton<IMovieVideoProvider, MovieProviderUnavailableAfterSubmit>();
+        });
+    }
+}
+
+public sealed class MovieWorkerProviderFailureAccountingTests : IClassFixture<MovieProviderUnavailableAfterSubmitFactory>
+{
+    private readonly MovieProviderUnavailableAfterSubmitFactory factory;
+
+    public MovieWorkerProviderFailureAccountingTests(MovieProviderUnavailableAfterSubmitFactory factory)
+    {
+        this.factory = factory;
+        using var scope = factory.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Provider_status_failure_after_quoted_admission_keeps_spend_held_without_asset_or_customer_charge()
+    {
+        using var client = factory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Movie provider failure after admission");
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory,
+            client,
+            $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+            new { title = "Provider becomes unavailable after admission" },
+            idempotencyKey: $"provider-worker-failure-{Guid.NewGuid():N}");
+        var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id, maxAttempts: 600);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Empty(terminal.Outputs);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await db.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
+        Assert.Null(usage.ActualRecordedAt);
+        Assert.Empty(await db.CreditLedgerEntries.AsNoTracking()
+            .Where(item => item.UsageTransactionId == usage.Id && item.Type == CreditLedgerEntryType.Debit)
+            .ToListAsync());
+
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        var job = await db.GenerationJobs.AsNoTracking()
+            .SingleAsync(item => item.Id == generated.Job.Id);
+        Assert.Equal(GenerationJobStatus.Failed, job.Status);
+        Assert.True(job.EstimatedProviderCostKnown);
+        var heldEstimate = Assert.IsType<decimal>(job.EstimatedProviderCostUsd);
+        Assert.True(heldEstimate >= 0m);
+        Assert.True(attempt.EstimatedProviderCostKnown);
+        Assert.Equal(heldEstimate, attempt.EstimatedProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Equal("provider-unavailable-after-submit", attempt.ProviderExecutionId);
+        Assert.Null(attempt.ProviderAccountKey);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ActualProviderCostKnown);
+
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        Assert.Equal(attempt.ProviderExecutionId, execution.ProviderJobId);
+        Assert.Equal(1, execution.AttemptCount);
+        Assert.Equal(0, execution.PollCount);
+        Assert.Equal(MovieVideoExecutionStatuses.ProviderUnavailable, execution.Status);
+        var provider = Assert.IsType<MovieProviderUnavailableAfterSubmit>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        Assert.Equal(1, provider.SubmitCalls);
+
+        var clip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == generated.ClipId);
+        Assert.Equal(MovieClipStatuses.Failed, clip.Status);
+        Assert.Null(clip.AssetId);
+        Assert.False(await db.Assets.AsNoTracking()
+            .AnyAsync(item => item.SourceGenerationJobId == generated.Job.Id));
+        Assert.False(await db.GenerationJobOutputs.AsNoTracking()
+            .AnyAsync(item => item.GenerationJobId == generated.Job.Id));
+        var summary = await client.GetFromJsonAsync<UsageSummaryDto>(
+            $"/api/workspaces/{fixture.Owner.PersonalWorkspace.Id}/usage/summary");
+        Assert.Equal(0m, summary!.CustomerChargedAmount);
+    }
+}
+
+public sealed class MovieProviderUnavailableAfterSubmit : IMovieVideoProvider
+{
+    private int submitCalls;
+    public string Key => "fake-movie";
+    public int SubmitCalls => Volatile.Read(ref submitCalls);
+    public bool IsAvailable => true;
+    public IReadOnlyCollection<string> SupportedOperations { get; } =
+        [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public MovieClipDurationRange? SceneClipDurationRange =>
+        new(1, SyntheticMovieDurationCapability.MaximumSupportedSeconds);
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
+
+    public Task<MovieVideoSubmission> SubmitAsync(
+        MovieVideoGenerationRequest request, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref submitCalls);
+        return Task.FromResult(new MovieVideoSubmission("provider-unavailable-after-submit"));
+    }
+
+    public Task<MovieVideoProviderStatus> GetStatusAsync(
+        string providerJobId, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoProviderStatus>(
+            new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnavailable, false));
+
+    public Task<MovieVideoProviderOutput> RetrieveAsync(
+        string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoProviderOutput>(
+            new InvalidOperationException("Retrieve must not run after provider failure."));
+
+    public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
 public sealed class MovieFailureCostFactory(string currency, decimal? actual, decimal? estimate, string basis)
     : MovieOperationalApiFactory
 {
@@ -140,6 +327,28 @@ public sealed class MovieFailureCostProvider(string currency, decimal? actual, d
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public MovieClipDurationRange? SceneClipDurationRange =>
+        new(1, SyntheticMovieDurationCapability.MaximumSupportedSeconds);
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
         Task.FromResult(new MovieVideoSubmission("failure-cost-synthetic"));
@@ -174,8 +383,8 @@ public sealed class MovieInvalidOutputCostAccountingTests
         }
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie failure cost fixture");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory, client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic invalid duration" }, idempotencyKey: $"invalid-cost-{Guid.NewGuid():N}");
         var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
         Assert.Equal("Failed", terminal.Status);
@@ -243,8 +452,8 @@ public sealed class MalformedMetadataMovieTests : IClassFixture<MalformedMetadat
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie malformed publication metadata");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory, client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic output with invalid metadata" },
             idempotencyKey: $"invalid-metadata-{Guid.NewGuid():N}");
         var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
@@ -301,7 +510,8 @@ public sealed class MovieMeasuredDurationSuccessAccountingTests : IClassFixture<
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
             client, title: "Movie measured duration success fixture");
-        var generated = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
+        var generated = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            factory,
             client,
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Synthetic FFmpeg output with measured duration" },
@@ -347,6 +557,28 @@ public sealed class MeasuredDurationMovieProvider : IMovieVideoProvider
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
+    public MovieClipDurationRange? SceneClipDurationRange =>
+        new(1, SyntheticMovieDurationCapability.MaximumSupportedSeconds);
+    public string? SceneClipPricingModelKey => "fake-model";
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        string aspectRatio) =>
+        string.Equals(sourceResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution, "1080p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier, "standard", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(processingPath, "native", StringComparison.OrdinalIgnoreCase);
+
+    public bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => SyntheticMovieDurationCapability.Supports(durationSeconds)
+        && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(
         MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
@@ -394,10 +626,10 @@ internal static class MovieDurationTestHelpers
         Assert.False(attempt.ActualProviderCostKnown);
     }
 
-    public static async Task<GenerationJobDto> WaitForTerminalAsync(HttpClient client, Guid jobId)
+    public static async Task<GenerationJobDto> WaitForTerminalAsync(HttpClient client, Guid jobId, int maxAttempts = 120)
     {
         GenerationJobDto? terminal = null;
-        for (var attempt = 0; attempt < 120; attempt++)
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             terminal = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{jobId}");
             Assert.NotNull(terminal);

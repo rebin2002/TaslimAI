@@ -16,12 +16,9 @@ using Xunit;
 namespace Taslim.Api.Tests;
 
 /// <summary>
-/// Provider-free rendezvous at the real job-creation seam. Both requests must first
-/// persist their own speculative MovieClip, because the legacy clip queue writes the clip
-/// row before it claims the idempotency key. Parking the first arrival inside job creation
-/// until the second arrival happens, and then releasing the second only after the first job
-/// committed, turns the lookup-to-create race into a fixed interleaving instead of a
-/// timing-sensitive one.
+/// Provider-free rendezvous at the real job-creation seam. It exercises identical requests
+/// resuming one durable clip claim while the first job is in flight; tests may also release
+/// the canonical request explicitly when a conflicting request correctly rejects earlier.
 /// </summary>
 public sealed class MovieClipIdempotencyCollisionGate
 {
@@ -29,6 +26,18 @@ public sealed class MovieClipIdempotencyCollisionGate
 
     public void Register(string targetKey) =>
         rendezvousByKey[targetKey] = new CollisionRendezvous();
+
+    public Task WaitForFirstArrivalAsync(string targetKey) =>
+        rendezvousByKey.TryGetValue(targetKey, out var rendezvous)
+            ? rendezvous.WaitForFirstArrivalAsync()
+            : throw new InvalidOperationException("No collision rendezvous is registered for this test key.");
+
+    public void ReleaseFirstArrival(string targetKey)
+    {
+        if (!rendezvousByKey.TryGetValue(targetKey, out var rendezvous))
+            throw new InvalidOperationException("No collision rendezvous is registered for this test key.");
+        rendezvous.ReleaseFirstArrival();
+    }
 
     public Task<GenerationJob> RunAsync(
         string? key, Func<Task<GenerationJob>> create, CancellationToken cancellationToken) =>
@@ -42,6 +51,9 @@ public sealed class MovieClipIdempotencyCollisionGate
         private readonly TaskCompletionSource<bool> secondArrived = NewSignal();
         private readonly TaskCompletionSource<bool> firstCommitted = NewSignal();
         private int arrivals;
+
+        public Task WaitForFirstArrivalAsync() => firstArrived.Task;
+        public void ReleaseFirstArrival() => secondArrived.TrySetResult(true);
 
         public async Task<GenerationJob> RunAsync(
             Func<Task<GenerationJob>> create, CancellationToken cancellationToken)
@@ -174,8 +186,8 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         var clipsBefore = await ClipCountAsync(fixture.Project.Project.Id);
 
         var responses = await Task.WhenAll(
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload, null, key),
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload, null, key));
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, payload, idempotencyKey: key),
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, payload, idempotencyKey: key));
 
         var bodies = await Task.WhenAll(responses.Select(ReadGenerationAsync));
         Assert.All(responses, response => Assert.Equal(HttpStatusCode.Accepted, response.StatusCode));
@@ -204,9 +216,17 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         factory.Gate.Register(key);
         var clipsBefore = await ClipCountAsync(fixture.Project.Project.Id);
 
+        var canonicalTask = MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, client, HttpMethod.Post, path,
+            new { title = "Canonical race clip" }, idempotencyKey: key);
+        await factory.Gate.WaitForFirstArrivalAsync(key).WaitAsync(TimeSpan.FromSeconds(40));
+        var conflictingTask = MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, client, HttpMethod.Post, path,
+            new { title = "Different title on the same key" }, idempotencyKey: key);
+        factory.Gate.ReleaseFirstArrival(key);
         var responses = await Task.WhenAll(
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Canonical race clip" }, null, key),
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Different title on the same key" }, null, key));
+            canonicalTask,
+            conflictingTask);
         var bodies = await Task.WhenAll(responses.Select(response => response.Content.ReadAsStringAsync()));
 
         // Either request can win the claim, so the outcome is asserted by role rather than
@@ -222,9 +242,8 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         using var rejection = JsonDocument.Parse(bodies[rejectedPositions[0]]);
         Assert.Equal("IDEMPOTENCY_KEY_REUSED", rejection.RootElement.GetProperty("error").GetProperty("code").GetString());
 
-        // The rejected request had already persisted its own speculative clip before it
-        // learned the key was claimed. That row must be gone, and the canonical clip, its
-        // job and its single cost reservation must be exactly as the winner wrote them.
+        // The rejected request must not create a second speculative clip or snapshot;
+        // the canonical clip, job and reservation remain exactly as accepted.
         Assert.Equal(clipsBefore + 1, await ClipCountAsync(fixture.Project.Project.Id));
         var canonical = await SingleClipAsync(fixture.Project.Project.Id);
         Assert.Equal(accepted.ClipId, canonical.Id);
@@ -245,8 +264,8 @@ public sealed class MovieStudioClipIdempotencyCollisionTests : IClassFixture<Mov
         var clipsBefore = await ClipCountAsync(fixture.Project.Project.Id);
 
         var responses = await Task.WhenAll(
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "First separate take" }, null, firstKey),
-            MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Second separate take" }, null, secondKey));
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "First separate take" }, idempotencyKey: firstKey),
+            MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "Second separate take" }, idempotencyKey: secondKey));
         Assert.All(responses, response => Assert.Equal(HttpStatusCode.Accepted, response.StatusCode));
         var bodies = await Task.WhenAll(responses.Select(ReadGenerationAsync));
 
