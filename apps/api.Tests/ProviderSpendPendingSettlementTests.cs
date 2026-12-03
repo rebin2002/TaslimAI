@@ -194,6 +194,110 @@ public sealed class ProviderSpendPendingSettlementTests
     }
 
     [Fact]
+    public async Task Verified_attempt_does_not_settle_while_contradictory_not_dispatched_attempt_has_unknown_spend()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        await using var db = new TaslimDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+
+        var now = DateTime.UtcNow;
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = $"contradictory-attempt-{Guid.NewGuid():N}", DisplayName = "Synthetic owner" };
+        var workspace = new Workspace { Id = Guid.NewGuid(), Name = "Synthetic contradictory settlement", Slug = Guid.NewGuid().ToString("N"), Type = WorkspaceType.Personal };
+        var job = NewJob(user.Id, workspace.Id, now, GenerationJobTypes.DocumentGenerate);
+        var verifiedAttempt = NewAttempt(job, now, hasAccountScope: true, attemptNumber: 1);
+        var contradictoryAttempt = NewAttempt(job, now.AddMilliseconds(1), hasAccountScope: true, attemptNumber: 2);
+        contradictoryAttempt.Status = GenerationProviderAttemptStatus.NotDispatched;
+        contradictoryAttempt.ResultClassification = GenerationProviderAttemptStatus.NotDispatched.ToString();
+        contradictoryAttempt.ProviderExecutionId = "synthetic-durable-provider-execution";
+        contradictoryAttempt.ActualProviderCostKnown = false;
+        contradictoryAttempt.ActualProviderCostUsd = null;
+        db.AddRange(user, workspace, job, verifiedAttempt, contradictoryAttempt);
+        await db.SaveChangesAsync();
+
+        var charging = new RecordingUsageChargingService();
+        var usage = CreateRealUsageService(db, charging);
+        var reservation = await usage.BeginAsync(job, estimatedProviderCostUsd: 1.00m);
+        var verifier = new SyntheticLateReceiptVerifier();
+        verifier.ReceiptCosts[verifiedAttempt.Id] = 0.21m;
+        var reconciler = CreateReconciler(db, verifier, usage);
+
+        var settled = await reconciler.ReconcileSuccessfulPendingAsync();
+
+        Assert.Equal(0, settled);
+        Assert.Equal(1, verifier.CallCount);
+        AssertRequestMatches(verifier.Requests.Single(), job, verifiedAttempt);
+        var persistedVerified = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == verifiedAttempt.Id);
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(persistedVerified));
+        Assert.Equal(0.21m, persistedVerified.ActualProviderCostUsd);
+        var persistedContradictory = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == contradictoryAttempt.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, persistedContradictory.Status);
+        Assert.Equal("synthetic-durable-provider-execution", persistedContradictory.ProviderExecutionId);
+        Assert.False(persistedContradictory.ActualProviderCostKnown);
+        Assert.Null(persistedContradictory.ActualProviderCostUsd);
+        Assert.False(ProviderSpendReceiptValidation.IsPersistedAndValid(persistedContradictory));
+
+        var pending = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, pending.Status);
+        Assert.False(pending.ProviderCostKnown);
+        Assert.Equal(0m, pending.ProviderCostUsd);
+        Assert.Equal(0m, pending.ChargedAmount);
+        Assert.Equal(0m, pending.ReversedAmount);
+        Assert.False(pending.IsBillable);
+        Assert.Equal(0, charging.CallCount);
+    }
+
+    [Fact]
+    public async Task Clean_not_dispatched_attempt_does_not_block_verified_late_settlement()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        await using var db = new TaslimDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+
+        var now = DateTime.UtcNow;
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = $"clean-nondispatch-{Guid.NewGuid():N}", DisplayName = "Synthetic owner" };
+        var workspace = new Workspace { Id = Guid.NewGuid(), Name = "Synthetic clean settlement", Slug = Guid.NewGuid().ToString("N"), Type = WorkspaceType.Personal };
+        var job = NewJob(user.Id, workspace.Id, now, GenerationJobTypes.DocumentGenerate);
+        var verifiedAttempt = NewAttempt(job, now, hasAccountScope: true, attemptNumber: 1);
+        var cleanNotDispatchedAttempt = NewAttempt(job, now.AddMilliseconds(1), hasAccountScope: true, attemptNumber: 2);
+        cleanNotDispatchedAttempt.Status = GenerationProviderAttemptStatus.NotDispatched;
+        cleanNotDispatchedAttempt.ResultClassification = GenerationProviderAttemptStatus.NotDispatched.ToString();
+        cleanNotDispatchedAttempt.ProviderExecutionId = null;
+        cleanNotDispatchedAttempt.ActualProviderCostKnown = false;
+        cleanNotDispatchedAttempt.ActualProviderCostUsd = null;
+        db.AddRange(user, workspace, job, verifiedAttempt, cleanNotDispatchedAttempt);
+        await db.SaveChangesAsync();
+
+        var charging = new RecordingUsageChargingService();
+        var usage = CreateRealUsageService(db, charging);
+        var reservation = await usage.BeginAsync(job, estimatedProviderCostUsd: 1.00m);
+        var verifier = new SyntheticLateReceiptVerifier();
+        verifier.ReceiptCosts[verifiedAttempt.Id] = 0.21m;
+        var reconciler = CreateReconciler(db, verifier, usage);
+
+        var settled = await reconciler.ReconcileSuccessfulPendingAsync();
+
+        Assert.Equal(1, settled);
+        Assert.Equal(1, verifier.CallCount);
+        var persistedClean = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == cleanNotDispatchedAttempt.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, persistedClean.Status);
+        Assert.Null(persistedClean.ProviderExecutionId);
+        Assert.False(persistedClean.ActualProviderCostKnown);
+        Assert.Null(persistedClean.ActualProviderCostUsd);
+        var completed = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id);
+        Assert.Equal(UsageTransactionStatus.Completed, completed.Status);
+        Assert.True(completed.ProviderCostKnown);
+        Assert.Equal(0.21m, completed.ProviderCostUsd);
+        Assert.Equal(2.10m, completed.ChargedAmount);
+        Assert.Equal(0m, completed.ReversedAmount);
+        Assert.True(completed.IsBillable);
+        Assert.Equal(1, charging.CallCount);
+    }
+
+    [Fact]
     public async Task Repeated_recovery_scopes_rotate_past_twenty_unverifiable_attempts()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
