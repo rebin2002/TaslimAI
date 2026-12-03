@@ -432,7 +432,6 @@ jobs:
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin "refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}"
@@ -441,7 +440,7 @@ jobs:
           PR_BASE_SHA="$(git rev-parse "refs/remotes/origin/${PR_BASE_REF}")"
           export PR_BASE_SHA
           echo "Migration rehearsal inputs: ${PR_BASE_REF}@${PR_BASE_SHA}, PR head ${PR_HEAD_SHA}"
-          bash scripts/movie-decision-migration-upgrade.sh
+          bash scripts/movie-decision-migration-upgrade.sh --isolated-pg18
 
   academy-staging:
     if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'parallel/academy-plan-discover-report-1267' || startsWith(github.head_ref, 'academy/')) && github.event.pull_request.head.repo.full_name == github.repository }}

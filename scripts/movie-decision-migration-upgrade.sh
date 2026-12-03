@@ -22,7 +22,22 @@ case "$db" in
   taslim_movie_upgrade | taslim_pg18_movie_upgrade) ;;
   *) echo "Refusing a non-disposable Movie migration rehearsal database name." >&2; exit 1 ;;
 esac
-connection="Host=127.0.0.1;Port=5432;Database=$db;Username=taslim;Password=change-me"
+pg_port=5432
+if [[ ${1:-} == --isolated-pg18 ]]; then
+  # The existing Autopilot gate runs on PG15. This rehearsal needs its own PG18 instance.
+  POSTGRES_SERVICE_ID=$(docker run --detach --rm --publish 127.0.0.1::5432 \
+    --env POSTGRES_USER=taslim --env POSTGRES_PASSWORD=change-me \
+    postgres:18@sha256:c7fedce47eff6a78cb35dad6b627f0d684107f75ab15c0870e40c093766ba452)
+  cleanup_pg18() { docker rm -f "$POSTGRES_SERVICE_ID" >/dev/null; }
+  trap cleanup_pg18 EXIT
+  pg_port=$(docker inspect --format '{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}' "$POSTGRES_SERVICE_ID")
+  for ((i=0; i<60; i++)); do
+    if docker exec "$POSTGRES_SERVICE_ID" pg_isready -h 127.0.0.1 -U taslim >/dev/null; then break; fi
+    sleep 1
+  done
+  docker exec "$POSTGRES_SERVICE_ID" pg_isready -h 127.0.0.1 -U taslim
+fi
+connection="Host=127.0.0.1;Port=$pg_port;Database=$db;Username=taslim;Password=change-me"
 export ConnectionStrings__Postgres="$connection" Database__ApplyMigrations=false
 psql_in() {
   if [[ -n ${POSTGRES_SERVICE_ID:-} ]]; then
@@ -44,6 +59,7 @@ work=$(mktemp -d)
 cleanup() {
   git worktree remove --force "$work/base" 2>/dev/null || true
   git worktree remove --force "$work/candidate" 2>/dev/null || true
+  if declare -F cleanup_pg18 >/dev/null; then cleanup_pg18; fi
   rmdir "$work"
 }
 trap cleanup EXIT
