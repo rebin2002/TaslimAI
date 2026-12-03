@@ -415,6 +415,10 @@ public sealed class GenerationBudgetService(
             : durable.Status;
         var verifiedAt = DateTime.UtcNow;
         var finalFailureCode = failureCode ?? durable.FailureCode;
+        var transaction = db.Database.IsNpgsql() ? db.Database.CurrentTransaction : null;
+        var savepoint = $"provider_receipt_{durable.Id:N}";
+        if (transaction is not null)
+            await transaction.CreateSavepointAsync(savepoint, cancellationToken);
         int affectedRows;
         try
         {
@@ -439,20 +443,22 @@ public sealed class GenerationBudgetService(
                     .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
                     cancellationToken);
         }
-        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        catch (Exception exception) when (exception is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }
+            or DbUpdateException { InnerException: PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } })
         {
-            // The preflight reuse check is advisory under concurrency; the durable unique index
-            // is authoritative. A losing race must fail closed without settling the held attempt.
+            // PostgreSQL aborts the statement's transaction on a duplicate. Restore the
+            // caller's transaction so the worker can still persist its pending spend.
+            if (transaction is not null)
+            {
+                await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+                await transaction.ReleaseSavepointAsync(savepoint, CancellationToken.None);
+            }
             logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
                 durable.Id, durable.Provider);
             return false;
         }
-        catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-        {
-            logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
-                durable.Id, durable.Provider);
-            return false;
-        }
+        if (transaction is not null)
+            await transaction.ReleaseSavepointAsync(savepoint, cancellationToken);
 
         if (affectedRows == 0)
         {

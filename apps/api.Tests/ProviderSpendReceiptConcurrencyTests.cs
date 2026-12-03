@@ -14,7 +14,14 @@ namespace Taslim.Api.Tests;
 public sealed class ProviderSpendReceiptConcurrencyTests
 {
     [DisposablePostgresFact]
-    public async Task Concurrent_finalization_with_reused_receipt_id_settles_at_most_one_attempt_and_blocks_the_other_retry()
+    public Task Concurrent_finalization_with_reused_receipt_id_settles_at_most_one_attempt_and_blocks_the_other_retry() =>
+        VerifyConcurrentFinalizationAsync(inWorkerTransaction: false);
+
+    [DisposablePostgresFact]
+    public Task Receipt_collision_keeps_the_worker_transaction_usable_and_the_losing_reservation_held() =>
+        VerifyConcurrentFinalizationAsync(inWorkerTransaction: true);
+
+    private static async Task VerifyConcurrentFinalizationAsync(bool inWorkerTransaction)
     {
         var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"receipt_race_{Guid.NewGuid():N}";
@@ -27,7 +34,6 @@ public sealed class ProviderSpendReceiptConcurrencyTests
         {
             var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var plainOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
-            Guid heldJobId;
             Guid firstAttemptId;
             Guid secondAttemptId;
             VerifiedProviderSpendReceipt firstReceipt;
@@ -47,7 +53,6 @@ public sealed class ProviderSpendReceiptConcurrencyTests
                     NewReservation(user.Id, workspace.Id, secondJob.Id, now));
                 await setup.SaveChangesAsync();
 
-                heldJobId = secondJob.Id;
                 firstAttemptId = firstAttempt.Id;
                 secondAttemptId = secondAttempt.Id;
                 firstReceipt = NewReceipt(firstJob, firstAttempt);
@@ -60,8 +65,8 @@ public sealed class ProviderSpendReceiptConcurrencyTests
                 .AddInterceptors(barrier)
                 .Options;
             var outcomes = await Task.WhenAll(
-                FinalizeAsync(concurrentOptions, firstAttemptId, firstReceipt),
-                FinalizeAsync(concurrentOptions, secondAttemptId, secondReceipt));
+                FinalizeAsync(concurrentOptions, firstAttemptId, firstReceipt, inWorkerTransaction),
+                FinalizeAsync(concurrentOptions, secondAttemptId, secondReceipt, inWorkerTransaction));
 
             Assert.Equal(2, barrier.Arrived);
             Assert.Equal(1, outcomes.Count(item => item.Result == true));
@@ -74,7 +79,7 @@ public sealed class ProviderSpendReceiptConcurrencyTests
             var held = Assert.Single(attempts, item => !item.ProviderSpendReceiptVerified);
             Assert.Equal(GenerationProviderAttemptStatus.Started, held.Status);
 
-            var heldJob = await verification.GenerationJobs.SingleAsync(item => item.Id == heldJobId);
+            var heldJob = await verification.GenerationJobs.SingleAsync(item => item.Id == held.GenerationJobId);
             var budget = new GenerationBudgetService(
                 verification,
                 Options.Create(new GenerationBudgetOptions { Enabled = true }),
@@ -167,7 +172,8 @@ public sealed class ProviderSpendReceiptConcurrencyTests
     private static async Task<(bool? Result, Exception? Error)> FinalizeAsync(
         DbContextOptions<TaslimDbContext> options,
         Guid attemptId,
-        VerifiedProviderSpendReceipt receipt)
+        VerifiedProviderSpendReceipt receipt,
+        bool inWorkerTransaction)
     {
         await using var db = new TaslimDbContext(options);
         var attempt = await db.GenerationProviderAttempts.SingleAsync(item => item.Id == attemptId);
@@ -177,8 +183,15 @@ public sealed class ProviderSpendReceiptConcurrencyTests
             NullLogger<GenerationBudgetService>.Instance);
         try
         {
-            return (await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
-                attempt, receipt, GenerationProviderAttemptStatus.Succeeded), null);
+            await using var transaction = inWorkerTransaction ? await db.Database.BeginTransactionAsync() : null;
+            var settled = await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                attempt, receipt, GenerationProviderAttemptStatus.Succeeded);
+            if (transaction is not null)
+            {
+                Assert.True(await db.GenerationProviderAttempts.AnyAsync(item => item.Id == attemptId));
+                await transaction.CommitAsync();
+            }
+            return (settled, null);
         }
         catch (Exception exception)
         {
