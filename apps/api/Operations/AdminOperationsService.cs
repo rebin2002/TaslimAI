@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
@@ -408,57 +409,183 @@ public sealed class AdminOperationsService(
     {
         var usage = db.UsageTransactions.AsNoTracking()
             .Where(item => item.CreatedAt >= range.FromUtc && item.CreatedAt < range.ToUtc);
-        var summary = await usage.GroupBy(_ => 1).Select(group => new
+        if (db.Database.IsNpgsql())
         {
-            RequestCount = group.Count(),
-            CompletedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Completed),
-            FailedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
-            PendingRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Pending),
-            InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
-            CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
-            OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
-            ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
-            ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
-            ProviderCostUsd = group.Sum(item => (double)item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => (double)(item.ChargedAmount - item.ReversedAmount)),
-            PendingEstimatedProviderCostUsd = group.Sum(item => item.Status == UsageTransactionStatus.Pending ? (double)(item.EstimatedProviderCostUsd ?? 0m) : 0d),
-        }).SingleOrDefaultAsync(cancellationToken);
-        var features = await usage.GroupBy(item => item.Feature).Select(group => new
+            // Keep numeric(18, 8) arithmetic on PostgreSQL. In particular, do not
+            // materialize the unbounded history or convert currency values to double.
+            var totals = await usage.GroupBy(_ => 1)
+                .Select(group => new
+                {
+                    RequestCount = group.Count(),
+                    CompletedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Completed),
+                    FailedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
+                    PendingRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Pending),
+                    InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
+                    CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
+                    OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
+                    ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
+                    ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
+                    ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
+                    CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
+                    OverReversedTransactionCount = group.Count(item => item.ReversedAmount > item.ChargedAmount),
+                    ExcessReversedAmountUsd = group.Sum(item => item.ReversedAmount > item.ChargedAmount
+                        ? item.ReversedAmount - item.ChargedAmount
+                        : 0m),
+                    PendingEstimatedProviderCostUsd = group.Sum(item => item.Status == UsageTransactionStatus.Pending
+                        ? item.EstimatedProviderCostUsd ?? 0m
+                        : 0m),
+                })
+                .SingleOrDefaultAsync(cancellationToken);
+            var featureTotals = await usage.GroupBy(item => item.Feature)
+                .Select(group => new
+                {
+                    Feature = group.Key,
+                    RequestCount = group.Count(),
+                    CompletedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Completed),
+                    FailedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
+                    PendingRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Pending),
+                    InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
+                    CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
+                    OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
+                    ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
+                    ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
+                    ProviderCostUsd = group.Sum(item => item.ProviderCostUsd),
+                    CustomerChargesUsd = group.Sum(item => item.ChargedAmount - item.ReversedAmount),
+                })
+                .ToArrayAsync(cancellationToken);
+            return new AdminUsageOperationsDto(
+                totals?.RequestCount ?? 0,
+                totals?.CompletedRequestCount ?? 0,
+                totals?.FailedRequestCount ?? 0,
+                totals?.PendingRequestCount ?? 0,
+                totals?.InputTokens ?? 0,
+                totals?.CachedInputTokens ?? 0,
+                totals?.OutputTokens ?? 0,
+                totals?.ImageInputTokens ?? 0,
+                totals?.ImageOutputTokens ?? 0,
+                totals?.ProviderCostUsd ?? 0m,
+                totals?.CustomerChargesUsd ?? 0m,
+                totals?.OverReversedTransactionCount ?? 0,
+                totals?.ExcessReversedAmountUsd ?? 0m,
+                totals?.PendingEstimatedProviderCostUsd ?? 0m,
+                featureTotals.Select(item => new AdminUsageFeatureOperationsDto(
+                    item.Feature.ToString(), item.RequestCount, item.CompletedRequestCount, item.FailedRequestCount, item.PendingRequestCount,
+                    item.InputTokens, item.CachedInputTokens, item.OutputTokens, item.ImageInputTokens, item.ImageOutputTokens,
+                    item.ProviderCostUsd, item.CustomerChargesUsd))
+                    .OrderByDescending(item => item.RequestCount)
+                    .ThenBy(item => item.Feature)
+                    .ToArray());
+        }
+
+        var summary = new UsageOperationTotals();
+        var byFeature = new Dictionary<UsageFeature, UsageOperationTotals>();
+        var rows = usage.Select(item => new
         {
-            Feature = group.Key,
-            RequestCount = group.Count(),
-            CompletedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Completed),
-            FailedRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Failed),
-            PendingRequestCount = group.Count(item => item.Status == UsageTransactionStatus.Pending),
-            InputTokens = group.Sum(item => (long)(item.InputTokens ?? 0)),
-            CachedInputTokens = group.Sum(item => (long)(item.CachedInputTokens ?? 0)),
-            OutputTokens = group.Sum(item => (long)(item.OutputTokens ?? 0)),
-            ImageInputTokens = group.Sum(item => (long)(item.ImageInputTokens ?? 0)),
-            ImageOutputTokens = group.Sum(item => (long)(item.ImageOutputTokens ?? 0)),
-            ProviderCostUsd = group.Sum(item => (double)item.ProviderCostUsd),
-            CustomerChargesUsd = group.Sum(item => (double)(item.ChargedAmount - item.ReversedAmount)),
-        }).ToArrayAsync(cancellationToken);
+            item.Feature,
+            item.Status,
+            item.InputTokens,
+            item.CachedInputTokens,
+            item.OutputTokens,
+            item.ImageInputTokens,
+            item.ImageOutputTokens,
+            item.ProviderCostUsd,
+            item.ChargedAmount,
+            item.ReversedAmount,
+            item.EstimatedProviderCostUsd,
+        });
+
+        // Stream source-scale decimal values. The money columns are numeric(18, 8);
+        // converting them to double before aggregation can discard ledger units for
+        // large totals. The accumulator retains only the summary and finite feature set.
+        await foreach (var row in rows.AsAsyncEnumerable().WithCancellation(cancellationToken))
+        {
+            summary.Add(row.Status, row.InputTokens, row.CachedInputTokens, row.OutputTokens,
+                row.ImageInputTokens, row.ImageOutputTokens, row.ProviderCostUsd, row.ChargedAmount,
+                row.ReversedAmount, row.EstimatedProviderCostUsd);
+            if (!byFeature.TryGetValue(row.Feature, out var featureTotals))
+            {
+                featureTotals = new UsageOperationTotals();
+                byFeature.Add(row.Feature, featureTotals);
+            }
+            featureTotals.Add(row.Status, row.InputTokens, row.CachedInputTokens, row.OutputTokens,
+                row.ImageInputTokens, row.ImageOutputTokens, row.ProviderCostUsd, row.ChargedAmount,
+                row.ReversedAmount, row.EstimatedProviderCostUsd);
+        }
 
         return new AdminUsageOperationsDto(
-            summary?.RequestCount ?? 0,
-            summary?.CompletedRequestCount ?? 0,
-            summary?.FailedRequestCount ?? 0,
-            summary?.PendingRequestCount ?? 0,
-            summary?.InputTokens ?? 0,
-            summary?.CachedInputTokens ?? 0,
-            summary?.OutputTokens ?? 0,
-            summary?.ImageInputTokens ?? 0,
-            summary?.ImageOutputTokens ?? 0,
-            (decimal)(summary?.ProviderCostUsd ?? 0d),
-            (decimal)(summary?.CustomerChargesUsd ?? 0d),
-            (decimal)(summary?.PendingEstimatedProviderCostUsd ?? 0d),
-            features.Select(item => new AdminUsageFeatureOperationsDto(
-                item.Feature.ToString(), item.RequestCount, item.CompletedRequestCount, item.FailedRequestCount, item.PendingRequestCount,
-                item.InputTokens, item.CachedInputTokens, item.OutputTokens, item.ImageInputTokens, item.ImageOutputTokens,
-                (decimal)item.ProviderCostUsd, (decimal)item.CustomerChargesUsd))
+            summary.RequestCount,
+            summary.CompletedRequestCount,
+            summary.FailedRequestCount,
+            summary.PendingRequestCount,
+            summary.InputTokens,
+            summary.CachedInputTokens,
+            summary.OutputTokens,
+            summary.ImageInputTokens,
+            summary.ImageOutputTokens,
+            summary.ProviderCostUsd,
+            summary.CustomerChargesUsd,
+            summary.OverReversedTransactionCount,
+            summary.ExcessReversedAmountUsd,
+            summary.PendingEstimatedProviderCostUsd,
+            byFeature.Select(pair => new AdminUsageFeatureOperationsDto(
+                pair.Key.ToString(), pair.Value.RequestCount, pair.Value.CompletedRequestCount, pair.Value.FailedRequestCount, pair.Value.PendingRequestCount,
+                pair.Value.InputTokens, pair.Value.CachedInputTokens, pair.Value.OutputTokens, pair.Value.ImageInputTokens, pair.Value.ImageOutputTokens,
+                pair.Value.ProviderCostUsd, pair.Value.CustomerChargesUsd))
                 .OrderByDescending(item => item.RequestCount)
                 .ThenBy(item => item.Feature)
                 .ToArray());
+    }
+
+    private sealed class UsageOperationTotals
+    {
+        internal int RequestCount { get; private set; }
+        internal int CompletedRequestCount { get; private set; }
+        internal int FailedRequestCount { get; private set; }
+        internal int PendingRequestCount { get; private set; }
+        internal long InputTokens { get; private set; }
+        internal long CachedInputTokens { get; private set; }
+        internal long OutputTokens { get; private set; }
+        internal long ImageInputTokens { get; private set; }
+        internal long ImageOutputTokens { get; private set; }
+        internal decimal ProviderCostUsd { get; private set; }
+        internal decimal CustomerChargesUsd { get; private set; }
+        internal int OverReversedTransactionCount { get; private set; }
+        internal decimal ExcessReversedAmountUsd { get; private set; }
+        internal decimal PendingEstimatedProviderCostUsd { get; private set; }
+
+        internal void Add(
+            UsageTransactionStatus status,
+            int? inputTokens,
+            int? cachedInputTokens,
+            int? outputTokens,
+            int? imageInputTokens,
+            int? imageOutputTokens,
+            decimal providerCostUsd,
+            decimal chargedAmount,
+            decimal reversedAmount,
+            decimal? estimatedProviderCostUsd)
+        {
+            RequestCount++;
+            if (status == UsageTransactionStatus.Completed) CompletedRequestCount++;
+            if (status == UsageTransactionStatus.Failed) FailedRequestCount++;
+            if (status == UsageTransactionStatus.Pending)
+            {
+                PendingRequestCount++;
+                PendingEstimatedProviderCostUsd += estimatedProviderCostUsd ?? 0m;
+            }
+            InputTokens += inputTokens ?? 0;
+            CachedInputTokens += cachedInputTokens ?? 0;
+            OutputTokens += outputTokens ?? 0;
+            ImageInputTokens += imageInputTokens ?? 0;
+            ImageOutputTokens += imageOutputTokens ?? 0;
+            ProviderCostUsd += providerCostUsd;
+            CustomerChargesUsd += chargedAmount - reversedAmount;
+            if (reversedAmount > chargedAmount)
+            {
+                OverReversedTransactionCount++;
+                ExcessReversedAmountUsd += reversedAmount - chargedAmount;
+            }
+        }
     }
 
     private async Task<AdminUsersAndWorkspacesDto> BuildUsersAndWorkspacesAsync(CancellationToken cancellationToken)

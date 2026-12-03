@@ -3,7 +3,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -63,6 +65,86 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task Over_reversed_usage_reconciles_customer_and_admin_net_while_preserving_audit_amounts()
+    {
+        using var customer = factory.CreateClient();
+        var auth = await Register(customer, "Refunded Usage Customer");
+        var workspaceId = auth.PersonalWorkspace.Id;
+        var transactionId = Guid.NewGuid();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.UsageTransactions.Add(new UsageTransaction
+        {
+            Id = transactionId,
+            WorkspaceId = workspaceId,
+            UserId = auth.User.Id,
+            RequestId = $"audit-{transactionId:N}",
+            Feature = UsageFeature.Image,
+            Status = UsageTransactionStatus.Refunded,
+            ChargedAmount = 1m,
+            ReversedAmount = 2m,
+            CreatedAt = DateTime.UtcNow,
+        });
+        db.CreditLedgerEntries.Add(new CreditLedgerEntry
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            Type = CreditLedgerEntryType.Grant,
+            Amount = 17,
+            IdempotencyKey = $"test-grant-{transactionId:N}",
+            Reason = "Synthetic test grant",
+            CreatedAt = DateTime.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        var credits = db.CreditLedgerEntries.AsNoTracking().Where(entry => entry.WorkspaceId == workspaceId)
+            .OrderBy(entry => entry.Id).Select(entry => new { entry.Id, entry.Type, entry.Amount });
+        var originalCredits = await credits.ToArrayAsync();
+
+        var customerRoute = $"/api/workspaces/{workspaceId}/usage";
+        var history = await customer.GetFromJsonAsync<JsonElement>(customerRoute);
+        var row = Assert.Single(history.GetProperty("items").EnumerateArray());
+        Assert.Equal("Refunded", row.GetProperty("status").GetString());
+        Assert.Equal(-1m, row.GetProperty("chargedAmount").GetDecimal());
+        Assert.Equal(1m, row.GetProperty("reversalCreditAmount").GetDecimal());
+        Assert.False(row.TryGetProperty("grossChargedAmount", out _));
+        Assert.False(row.TryGetProperty("reversedAmount", out _));
+        var customerSummary = await customer.GetFromJsonAsync<UsageSummaryDto>($"{customerRoute}/summary");
+        Assert.Equal(-1m, customerSummary!.CustomerChargedAmount);
+        Assert.Equal(1m, customerSummary.ReversalCreditAmount);
+
+        var detailRoute = $"/api/admin/usage/transactions/{transactionId}";
+        Assert.Equal(HttpStatusCode.Forbidden, (await customer.GetAsync(detailRoute)).StatusCode);
+        using var admin = factory.CreateClient();
+        var adminAuth = await Register(admin, "Refund Audit Admin");
+        await AddAdminRole(adminAuth.User.Email!);
+        var detail = await admin.GetFromJsonAsync<AdminUsageTransactionDto>(detailRoute);
+        Assert.NotNull(detail);
+        Assert.Equal(-1m, detail.ChargedAmount);
+        Assert.Equal(1m, detail.GrossChargedAmount);
+        Assert.Equal(2m, detail.ReversedAmount);
+        Assert.True(detail.IsOverReversed);
+        Assert.Equal(1m, detail.ExcessReversedAmount);
+        Assert.False(detail.IsAnomalous);
+        Assert.Null(detail.AnomalyCode);
+        var report = await admin.GetFromJsonAsync<AdminUsageReportDto>($"/api/admin/usage/report?workspaceId={workspaceId}");
+        Assert.NotNull(report);
+        Assert.Equal(-1m, report.Summary.TotalCustomerChargesUsd);
+        Assert.Equal(1, report.Summary.OverReversedTransactionCount);
+        Assert.Equal(1m, report.Summary.ExcessReversedAmountUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByFeature).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByDay).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByWorkspace).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByUser).CustomerChargesUsd);
+        Assert.Equal(-1m, Assert.Single(report.Breakdowns.ByStatus).CustomerChargesUsd);
+        Assert.Equal(detail, Assert.Single(report.Transactions.Items));
+
+        Assert.Equal(originalCredits, await credits.ToArrayAsync());
+        var stored = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == transactionId);
+        Assert.Equal(1m, stored.ChargedAmount);
+        Assert.Equal(2m, stored.ReversedAmount);
+    }
+
+    [Fact]
     public async Task Normal_usage_response_does_not_expose_provider_cost()
     {
         using var client = factory.CreateClient();
@@ -90,6 +172,81 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
 
         using var anonymous = factory.CreateClient();
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/admin/usage/summary")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Unconfirmed_configured_bootstrap_email_does_not_grant_admin_access()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Unconfirmed Bootstrap Candidate");
+        var email = auth.User.Email!;
+
+        using var scope = factory.Services.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await userManager.FindByEmailAsync(email);
+        Assert.NotNull(user);
+        Assert.False(user!.EmailConfirmed);
+
+        try
+        {
+            await BootstrapAsync(scope.ServiceProvider, email);
+            using var response = await client.GetAsync("/api/admin/usage/summary");
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.False(await userManager.IsInRoleAsync(user, AdminPolicies.Role));
+        }
+        finally
+        {
+            if (await userManager.IsInRoleAsync(user, AdminPolicies.Role))
+                await userManager.RemoveFromRoleAsync(user, AdminPolicies.Role);
+        }
+    }
+
+    [Fact]
+    public async Task Existing_unconfirmed_role_member_keeps_ordinary_access_and_has_no_admin_capability()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Legacy Administrator");
+        using var scope = factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
+        var user = await users.FindByIdAsync(auth.User.Id.ToString());
+        Assert.NotNull(user);
+        Assert.False(user.EmailConfirmed);
+        if (!await roles.RoleExistsAsync(AdminPolicies.Role))
+            Assert.True((await roles.CreateAsync(new IdentityRole<Guid>(AdminPolicies.Role))).Succeeded);
+        Assert.True((await users.AddToRoleAsync(user, AdminPolicies.Role)).Succeeded);
+
+        await BootstrapAsync(scope.ServiceProvider, auth.User.Email!);
+
+        Assert.True(await users.IsInRoleAsync(user, AdminPolicies.Role));
+        var current = await client.GetFromJsonAsync<AuthResponse>("/api/auth/me");
+        Assert.NotNull(current);
+        Assert.False(current.User.IsAdmin);
+        using var report = await client.GetAsync("/api/admin/usage/summary");
+        Assert.Equal(HttpStatusCode.Forbidden, report.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Confirmed_account_receives_admin_access_only_when_designated(bool designated)
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Verified Bootstrap Candidate");
+        using var scope = factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await users.FindByIdAsync(auth.User.Id.ToString());
+        Assert.NotNull(user);
+        await AdminTestUsers.ConfirmEmailAsync(users, user);
+
+        await BootstrapAsync(scope.ServiceProvider, designated ? auth.User.Email! : "other@example.invalid");
+
+        Assert.Equal(designated, await users.IsInRoleAsync(user, AdminPolicies.Role));
+        var current = await client.GetFromJsonAsync<AuthResponse>("/api/auth/me");
+        Assert.NotNull(current);
+        Assert.Equal(designated, current.User.IsAdmin);
+        using var report = await client.GetAsync("/api/admin/usage/summary");
+        Assert.Equal(designated ? HttpStatusCode.OK : HttpStatusCode.Forbidden, report.StatusCode);
     }
 
     [Fact]
@@ -142,16 +299,19 @@ public sealed class AdminUsageTests : IClassFixture<TaslimApiFactory>
         return (await response.Content.ReadFromJsonAsync<AuthResponse>())!;
     }
 
+    private static Task BootstrapAsync(IServiceProvider services, string email)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Admin:BootstrapEmails:0"] = email })
+            .Build();
+        var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(AdminRoleBootstrapper));
+        return AdminRoleBootstrapper.EnsureConfiguredAdministratorsAsync(services, configuration, logger);
+    }
+
     private async Task AddAdminRole(string email)
     {
         using var scope = factory.Services.CreateScope();
-        var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
-        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        if (!await roleManager.RoleExistsAsync(AdminPolicies.Role))
-            Assert.True((await roleManager.CreateAsync(new IdentityRole<Guid>(AdminPolicies.Role))).Succeeded);
-        var user = await userManager.FindByEmailAsync(email);
-        Assert.NotNull(user);
-        Assert.True((await userManager.AddToRoleAsync(user!, AdminPolicies.Role)).Succeeded);
+        await AdminTestUsers.GrantConfirmedRoleAsync(scope.ServiceProvider, email);
     }
 
     private static async Task Logout(HttpClient client)
