@@ -348,7 +348,14 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
     }
 
     [DisposablePostgresFact]
-    public async Task Unpriced_paid_stream_refuses_with_http_status_before_reservation_or_provider_call()
+    public Task Unpriced_paid_stream_refuses_with_http_status_before_reservation_or_provider_call() =>
+        VerifyUnpricedPaidStreamRefusalAsync(budgetControlsEnabled: true);
+
+    [DisposablePostgresFact]
+    public Task Unpriced_paid_stream_refuses_before_dispatch_even_without_a_configured_limit() =>
+        VerifyUnpricedPaidStreamRefusalAsync(budgetControlsEnabled: false);
+
+    private async Task VerifyUnpricedPaidStreamRefusalAsync(bool budgetControlsEnabled)
     {
         var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"http_chat_unknown_price_{Guid.NewGuid():N}";
@@ -359,7 +366,8 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
             var dbOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options;
             await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
 
-            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false, invalidChatPrice: true);
+            using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false,
+                invalidChatPrice: true, budgetControlsEnabled: budgetControlsEnabled);
             using var client = factory.CreateClient();
             var auth = await RegisterAsync(client);
             var conversation = await CreateConversationAsync(client, auth.PersonalWorkspace.Id);
@@ -469,7 +477,7 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
     }
 
     [DisposablePostgresFact]
-    public async Task Disabled_spending_controls_preserve_paid_chat_availability_but_keep_unknown_settlement_visible()
+    public async Task Disabled_spending_controls_preserve_priced_chat_availability_and_record_the_estimate()
     {
         var baseConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"http_chat_no_limits_{Guid.NewGuid():N}";
@@ -481,12 +489,12 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
             await using (var initialize = new TaslimDbContext(dbOptions)) await initialize.Database.EnsureCreatedAsync();
 
             using var factory = new HttpUserBudgetApiFactory(scoped, new TwoRequestGate(), gateDocumentRequests: false,
-                invalidChatPrice: true, budgetControlsEnabled: false, userLimitUsd: 0m);
+                budgetControlsEnabled: false, userLimitUsd: 0m);
             using var client = factory.CreateClient();
             var auth = await RegisterAsync(client);
             var conversation = await CreateConversationAsync(client, auth.PersonalWorkspace.Id);
             var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
-            using var request = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "no-limits-unknown-price-001");
+            using var request = CreateChatRequest(conversation.Id, csrf.GetProperty("token").GetString()!, "no-limits-priced-request-001");
             using var response = await client.SendAsync(request);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(1, factory.PaidChatProvider.Calls);
@@ -494,9 +502,9 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
             using var verification = factory.Services.CreateScope();
             var db = verification.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.UserId == auth.User.Id && row.Feature == UsageFeature.Chat);
-            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
-            Assert.Null(reservation.EstimatedProviderCostUsd);
-            Assert.False(reservation.ProviderCostKnown);
+            Assert.Equal(UsageTransactionStatus.Completed, reservation.Status);
+            Assert.True(reservation.EstimatedProviderCostUsd > 0m);
+            Assert.True(reservation.ProviderCostKnown);
             Assert.Equal(0m, reservation.ChargedAmount);
             Assert.False(verification.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GenerationBudgetOptions>>().Value.Enabled);
             Assert.False(verification.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<UsageControlOptions>>().Value.GuardrailsEnabled);

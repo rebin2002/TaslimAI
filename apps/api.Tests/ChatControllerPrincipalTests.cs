@@ -171,8 +171,7 @@ public sealed class ChatControllerPrincipalTests
             new AiChatCostEstimator(
                 Router,
                 Catalog,
-                CostCalculator,
-                Options.Create(new AiOptions())),
+                CostCalculator),
             Usage,
             null!,
             null!,
