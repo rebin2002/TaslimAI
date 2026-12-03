@@ -6,6 +6,7 @@ using Taslim.Api.Domain;
 using Taslim.Api.Documents;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Npgsql;
 
 namespace Taslim.Api.Usage;
 
@@ -164,7 +165,7 @@ public sealed class GenerationBudgetService(
                 && item.UserId == job.CreatedByUserId
                 && item.ProjectId == job.ProjectId
                 && item.RequestId == $"generation:{job.Id:N}"
-                && item.Feature == UsageFeatureForJob(job.JobType), cancellationToken);
+                && item.Feature == GenerationJobUsageFeatureMapper.ForJobType(job.JobType), cancellationToken);
         if (!providerFreePreDispatch && (reservation is null
             || reservation.Status != UsageTransactionStatus.Pending
             || !reservation.ReservedAt.HasValue
@@ -180,6 +181,16 @@ public sealed class GenerationBudgetService(
             throw MissingReservation(job.Id);
 
         var reservedCostUsd = providerFreePreDispatch ? 0m : reservation?.EstimatedProviderCostUsd ?? 0m;
+        if (!providerFreePreDispatch
+            && string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
+            && (!estimate.IsKnown
+                || estimate.AmountUsd is not { } musicQuoteUsd
+                || musicQuoteUsd <= 0m
+                || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)))
+            throw new GenerationBudgetRejectedException(
+                GenerationJobErrorCodes.MusicPricingUnavailable,
+                "The configured music provider has no valid USD cost estimate.");
+
         if (!providerFreePreDispatch && ((estimate.IsKnown
                 && (!estimate.AmountUsd.HasValue
                     || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)))
@@ -399,27 +410,6 @@ public sealed class GenerationBudgetService(
         }
     }
 
-    private static UsageFeature UsageFeatureForJob(string jobType) =>
-        string.Equals(jobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
-            ? UsageFeature.Image
-            : string.Equals(jobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-                ? UsageFeature.Document
-                : string.Equals(jobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
-                    ? UsageFeature.Presentation
-                    : string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-                        ? UsageFeature.Research
-                        : string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
-                            || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(jobType)
-                                ? UsageFeature.Voice
-                                : string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-                                    ? UsageFeature.Music
-                                    : string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
-                                        ? UsageFeature.Social
-                                        : GenerationJobTypes.MovieSoundTypes.Contains(jobType)
-                                            || GenerationJobTypes.MovieTypes.Contains(jobType)
-                                                ? UsageFeature.Movie
-                                                : UsageFeature.Generation;
-
     private static GenerationBudgetRejectedException MissingReservation(Guid jobId) => new(
         "GENERATION_RESERVATION_REQUIRED",
         $"Generation job '{jobId}' has no valid durable USD reservation covering its provider attempt.");
@@ -515,26 +505,50 @@ public sealed class GenerationBudgetService(
             : durable.Status;
         var verifiedAt = DateTime.UtcNow;
         var finalFailureCode = failureCode ?? durable.FailureCode;
-        var affectedRows = await db.GenerationProviderAttempts
-            .Where(item => item.Id == durable.Id
-                && item.Status == durable.Status
-                && !item.ProviderSpendReceiptVerified)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(item => item.Status, finalStatus)
-                .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
-                .SetProperty(item => item.ActualProviderCostKnown, true)
-                .SetProperty(item => item.Currency, UsageCurrencies.Usd)
-                .SetProperty(item => item.ProviderSpendReceiptVerified, true)
-                .SetProperty(item => item.ProviderSpendReceiptId, receipt.ReceiptId)
-                .SetProperty(item => item.ProviderSpendReceiptDigest, receipt.EvidenceDigest.ToUpperInvariant())
-                .SetProperty(item => item.ProviderSpendReceiptKind, receipt.Kind.ToString())
-                .SetProperty(item => item.ProviderSpendReceiptCurrency, receipt.Currency)
-                .SetProperty(item => item.ProviderSpendReceiptSource, receipt.Source.ToString())
-                .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
-                .SetProperty(item => item.FailureCode, finalFailureCode)
-                .SetProperty(item => item.ResultClassification, finalStatus.ToString())
-                .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
-                cancellationToken);
+        var transaction = db.Database.IsNpgsql() ? db.Database.CurrentTransaction : null;
+        var savepoint = $"provider_receipt_{durable.Id:N}";
+        if (transaction is not null)
+            await transaction.CreateSavepointAsync(savepoint, cancellationToken);
+        int affectedRows;
+        try
+        {
+            affectedRows = await db.GenerationProviderAttempts
+                .Where(item => item.Id == durable.Id
+                    && item.Status == durable.Status
+                    && !item.ProviderSpendReceiptVerified)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, finalStatus)
+                    .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
+                    .SetProperty(item => item.ActualProviderCostKnown, true)
+                    .SetProperty(item => item.Currency, UsageCurrencies.Usd)
+                    .SetProperty(item => item.ProviderSpendReceiptVerified, true)
+                    .SetProperty(item => item.ProviderSpendReceiptId, receipt.ReceiptId)
+                    .SetProperty(item => item.ProviderSpendReceiptDigest, receipt.EvidenceDigest.ToUpperInvariant())
+                    .SetProperty(item => item.ProviderSpendReceiptKind, receipt.Kind.ToString())
+                    .SetProperty(item => item.ProviderSpendReceiptCurrency, receipt.Currency)
+                    .SetProperty(item => item.ProviderSpendReceiptSource, receipt.Source.ToString())
+                    .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
+                    .SetProperty(item => item.FailureCode, finalFailureCode)
+                    .SetProperty(item => item.ResultClassification, finalStatus.ToString())
+                    .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
+                    cancellationToken);
+        }
+        catch (Exception exception) when (exception is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }
+            or DbUpdateException { InnerException: PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } })
+        {
+            // PostgreSQL aborts the statement's transaction on a duplicate. Restore the
+            // caller's transaction so the worker can still persist its pending spend.
+            if (transaction is not null)
+            {
+                await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+                await transaction.ReleaseSavepointAsync(savepoint, CancellationToken.None);
+            }
+            logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
+                durable.Id, durable.Provider);
+            return false;
+        }
+        if (transaction is not null)
+            await transaction.ReleaseSavepointAsync(savepoint, cancellationToken);
 
         if (affectedRows == 0)
         {

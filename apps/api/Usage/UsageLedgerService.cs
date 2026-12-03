@@ -117,8 +117,9 @@ public sealed class UsageCostControl(
 
     private async Task<(decimal Cost, bool HasUnknown)> ProviderCostForWindowAsync(Guid workspaceId, DateTime start, DateTime end, CancellationToken cancellationToken)
     {
-        var window = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.CreatedAt >= start && row.CreatedAt < end);
+        var reservations = db.UsageTransactions.AsNoTracking()
+            .Where(row => row.WorkspaceId == workspaceId);
+        var window = reservations.Where(row => row.CreatedAt >= start && row.CreatedAt < end);
         var amounts = window.Select(row => new
         {
             // A refund reverses customer billing, not provider spend.
@@ -129,16 +130,9 @@ public sealed class UsageCostControl(
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
         var rows = await amounts.ToListAsync(cancellationToken);
-        // A cancelled reservation can be re-keyed or aliased later than its provider
-        // dispatch. Attribute held exposure to the original attempt window instead.
-        var cancellationHistory = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId);
-        var cancelledAttempts = await CancelledGenerationSpend.ForCancelledReservations(db, cancellationHistory)
-            .Where(attempt => attempt.StartedAt >= start && attempt.StartedAt < end)
-            .ToListAsync(cancellationToken);
-        var cancelled = cancelledAttempts.Select(CancelledGenerationSpend.Exposure).ToArray();
-        return (
-            rows.Sum(row => row.Cost) + cancelled.Sum(item => item.CostUsd),
+        var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
+            db, reservations, start, end, cancellationToken);
+        return (rows.Sum(row => row.Cost) + cancelled.Sum(row => row.KnownCostUsd),
             rows.Any(row => row.Unknown) || cancelled.Any(item => item.Unknown));
     }
 
