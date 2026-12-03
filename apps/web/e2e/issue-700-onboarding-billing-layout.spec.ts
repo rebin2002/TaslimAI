@@ -4,6 +4,7 @@ import { expect, test } from "./fixtures";
 import { resolve } from "node:path";
 import { translate } from "../src/lib/i18n";
 import { studioRoutes } from "../src/lib/navigation";
+import type { BillingAccount } from "../src/lib/api";
 
 const onboardingStyles = resolve(__dirname, "../src/app/onboarding-first-login.css");
 const billingStyles = resolve(__dirname, "../src/app/account/billing/billing-layout.css");
@@ -160,7 +161,7 @@ function liveAuthResponse(onboardingCompletedAt: string | null) {
   };
 }
 
-function liveBillingAccount() {
+function liveBillingAccount(): BillingAccount {
   return {
     currentPlan: { code: "free", name: "Free", monthlyPriceUsd: 0, monthlyCreditAllowance: 1_000, currency: "USD" },
     subscription: { status: "Current", currentPeriodStart: "2026-10-01T00:00:00.000Z", currentPeriodEnd: "2026-10-31T23:59:59.000Z", nextRenewalAt: "2026-10-31T23:59:59.000Z", cancelAtPeriodEnd: false },
@@ -178,6 +179,8 @@ function liveBillingAccount() {
 
 type LiveApiTraffic = { apiCalls: Array<{ method: string; path: string }>; unexpectedApiCalls: string[]; externalRequests: string[] };
 
+// Browser route interception cannot satisfy requireAuthenticatedPage's real server-side session check.
+// Protected-route tests must establish a signed-in session with authenticatedPage before installing it.
 async function interceptLiveAppApi(page: Page, onboardingCompletedAt: string | null): Promise<LiveApiTraffic> {
   const apiCalls: LiveApiTraffic["apiCalls"] = [];
   const unexpectedApiCalls: string[] = [];
@@ -488,10 +491,11 @@ test.describe("issue #700 onboarding and billing layout", () => {
     }
   });
 
-  test("mounts real first-login onboarding with intercepted read-only traffic without asserting module availability", async ({ page }) => {
+  test("mounts real first-login onboarding with intercepted read-only traffic without asserting module availability", async ({ authenticatedPage: page }) => {
     const traffic = await interceptLiveAppApi(page, null);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/account/billing");
+    await expect(page).toHaveURL(/\/account\/billing\/?$/);
 
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
@@ -544,10 +548,11 @@ test.describe("issue #700 onboarding and billing layout", () => {
     expectIsolatedReadOnlyTraffic(traffic, ["/api/auth/me", "/api/notifications/unread-count", `/api/workspaces/${liveWorkspace.id}/billing`]);
   });
 
-  test("mounts the real Account → Plan & credits route with intercepted billing data and disabled actions", async ({ page }) => {
+  test("mounts the real Account → Plan & credits route with intercepted billing data and disabled actions", async ({ authenticatedPage: page }) => {
     const traffic = await interceptLiveAppApi(page, "2026-10-01T00:00:00.000Z");
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/account/billing");
+    await expect(page).toHaveURL(/\/account\/billing\/?$/);
     await expect(page.locator(".billing-page h1")).toHaveText("Plan & credits");
     await expect(page.locator(".billing-plan-card > strong")).toHaveText("Free");
     await expect(page.locator(".billing-plan-card > span")).toHaveText("No charge");
@@ -558,9 +563,20 @@ test.describe("issue #700 onboarding and billing layout", () => {
     await expect(paidPlan.locator(":scope > span")).toContainText("10,000");
     await expect(page.locator(".billing-payment-status strong")).toBeVisible();
     await expect(page.locator(".billing-payment-status small")).toHaveText("Customer charging is disabled on this account.");
-    await expect(page.locator(".billing-page button")).toHaveCount(5);
-    for (const button of await page.locator(".billing-page button").all()) await expect(button).toBeDisabled();
-    const actionGap = await page.locator(".billing-page .button-row").evaluate((element) => getComputedStyle(element).columnGap);
+    const refreshButton = page.locator(".billing-refresh-controls button");
+    const mutationButtons = page.locator(".billing-plans button, .billing-change-actions button, .billing-cancel-actions button");
+    await expect(page.locator(".billing-page button")).toHaveCount(6);
+    await expect(refreshButton).toBeEnabled();
+    await expect(mutationButtons).toHaveCount(5);
+    for (const button of await mutationButtons.all()) await expect(button).toBeDisabled();
+    const billingPath = `/api/workspaces/${liveWorkspace.id}/billing`;
+    const billingReadsBeforeRefresh = traffic.apiCalls.filter(({ path }) => path === billingPath).length;
+    await refreshButton.click();
+    await expect.poll(() => traffic.apiCalls.filter(({ path }) => path === billingPath).length).toBe(billingReadsBeforeRefresh + 1);
+    const billingReadsAfterRefresh = traffic.apiCalls.filter(({ path }) => path === billingPath);
+    expect(billingReadsAfterRefresh[billingReadsAfterRefresh.length - 1]).toEqual({ method: "GET", path: billingPath });
+    await expect(refreshButton).toBeEnabled();
+    const actionGap = await page.locator(".billing-change-actions .button-row").evaluate((element) => getComputedStyle(element).columnGap);
     expect(parseFloat(actionGap)).toBeGreaterThanOrEqual(8);
     await assertNoSeriousOrCriticalAxeViolations(page, ".billing-page");
     for (const locale of ["ar", "ku"]) {
