@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MovieProject } from "@/lib/api";
+import type { MovieTimeline } from "@/lib/api";
 import { buildMovieSubclips, buildSalvageRecommendations, buildSalvageTimelineRevision, formatSalvageTime } from "@/lib/movieSalvage";
 
 function projectWithTake(): MovieProject {
@@ -93,7 +94,39 @@ describe("movie salvage model", () => {
     expect(revision.tracks).toHaveLength(1);
     expect(revision.tracks?.[0].kind).toBe("Video");
     expect(revision.tracks?.[0].items[0]).toMatchObject({ kind: "VisualTake", sourceTakeId: "take-1", timelineOutMilliseconds: 6600 });
+    expect(revision.tracks?.[0].items[0].sourceSelectId).toBeNull();
     expect(revision.tracks?.[0].items[0].metadataJson).toContain("salvage-director");
+  });
+
+  it("round-trips the current base timestamp and existing Select source in a full snapshot", () => {
+    const [recommendation] = buildSalvageRecommendations(projectWithTake());
+    const timeline = {
+      currentRevision: {
+        id: "revision-7",
+        updatedAt: "2026-12-01T16:00:00.123456Z",
+        tracks: [{
+          id: "track-1", trackNumber: 1, kind: "Video", name: "Picture", isMuted: false,
+          items: [{
+            id: "item-1", sequence: 1, kind: "VisualTake", sourceTakeId: "take-1", sourceSelectId: "select-1",
+            sourceAssetId: "asset-1", timelineInMilliseconds: 0, timelineOutMilliseconds: 1000,
+            sourceInMilliseconds: 0, sourceOutMilliseconds: 1000, durationMilliseconds: 1000,
+            label: "Existing select", metadataJson: null, isGap: false,
+          }],
+        }],
+      },
+    } as unknown as MovieTimeline;
+    const revision = buildSalvageTimelineRevision(timeline, {
+      recommendationId: recommendation.id,
+      takeId: recommendation.subclip.takeId,
+      sourceInMilliseconds: 1800,
+      sourceOutMilliseconds: 8400,
+      timelineInMilliseconds: 1000,
+      label: "Salvage insert · Take 1",
+    }, recommendation, "select-2");
+
+    expect(revision.baseRevisionId).toBe("revision-7");
+    expect(revision.expectedBaseRevisionUpdatedAt).toBe("2026-12-01T16:00:00.123456Z");
+    expect(revision.tracks?.[0].items[0].sourceSelectId).toBe("select-1");
   });
 
   it("does not widen an explicitly invalid usable range to the full take", () => {
