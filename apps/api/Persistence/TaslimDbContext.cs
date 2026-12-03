@@ -49,6 +49,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<ProviderBenchmarkEvidence> ProviderBenchmarkEvidence => Set<ProviderBenchmarkEvidence>();
     public DbSet<GenerationWorkerHeartbeat> GenerationWorkerHeartbeats => Set<GenerationWorkerHeartbeat>();
     public DbSet<AdminOperationAuditEvent> AdminOperationAuditEvents => Set<AdminOperationAuditEvent>();
+    public DbSet<MusicOwnerMarginSetting> MusicOwnerMarginSettings => Set<MusicOwnerMarginSetting>();
     public DbSet<AutopilotEvent> AutopilotEvents => Set<AutopilotEvent>();
     public DbSet<AutopilotRun> AutopilotRuns => Set<AutopilotRun>();
     public DbSet<AutopilotWaveTask> AutopilotWaveTasks => Set<AutopilotWaveTask>();
@@ -300,6 +301,24 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasIndex(item => new { item.CreatedAt, item.Action });
             entity.HasIndex(item => new { item.TargetType, item.TargetId, item.CreatedAt });
             entity.HasOne<ApplicationUser>().WithMany().HasForeignKey(item => item.ActorUserId).OnDelete(DeleteBehavior.Restrict);
+        });
+        builder.Entity<MusicOwnerMarginSetting>(entity =>
+        {
+            entity.ToTable("MusicOwnerMarginSettings", table =>
+            {
+                table.HasCheckConstraint("CK_MusicOwnerMarginSettings_Singleton", "\"Id\" = 1");
+                table.HasCheckConstraint("CK_MusicOwnerMarginSettings_MinimumMarginPercent", "\"MinimumMarginPercent\" >= 0 AND \"MinimumMarginPercent\" <= 100");
+            });
+            entity.HasKey(item => item.Id);
+            entity.Property(item => item.MinimumMarginPercent)
+                .HasColumnType("numeric")
+                .HasDefaultValue(MusicOwnerMarginDefaults.MinimumMarginPercent)
+                .IsRequired();
+            entity.HasData(new MusicOwnerMarginSetting
+            {
+                Id = MusicOwnerMarginDefaults.SingletonId,
+                MinimumMarginPercent = MusicOwnerMarginDefaults.MinimumMarginPercent,
+            });
         });
         builder.Entity<MovieProductionKit>(entity =>
         {

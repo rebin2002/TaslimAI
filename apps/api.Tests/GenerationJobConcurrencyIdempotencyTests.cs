@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -511,6 +512,54 @@ public sealed class GenerationJobConcurrencyIdempotencyTests : IClassFixture<Gen
         Assert.True(foreignAttempt.ActualProviderCostKnown);
     }
 
+    [Fact]
+    public async Task Retry_keeps_the_total_unknown_when_only_one_of_two_attempts_has_a_verified_receipt()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, $"partial-provider-receipt-{Guid.NewGuid():N}@example.com");
+        var source = await CreateTerminalSourceWithAttemptAsync(client, auth.PersonalWorkspace.Id,
+            GenerationJobStatus.Failed, GenerationProviderAttemptStatus.Started, null, false, "unresolved-execution");
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var unresolved = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        var key = $"generation:{source.Id:N}:attempt:2";
+        var verified = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = source.Id,
+            JobConcurrencyToken = unresolved.JobConcurrencyToken,
+            IdempotencyKey = key,
+            FinalizationKey = key,
+            AttemptNumber = 2,
+            Capability = unresolved.Capability,
+            Provider = unresolved.Provider,
+            Model = unresolved.Model,
+            Status = GenerationProviderAttemptStatus.Failed,
+            Currency = UsageCurrencies.Usd,
+            ProviderAccountKey = "synthetic-account",
+            ProviderSpendReceiptId = $"verified-{source.Id:N}",
+            ProviderSpendReceiptVerified = true,
+            ProviderSpendReceiptVerifiedAt = DateTime.UtcNow,
+            ProviderSpendReceiptKind = nameof(ProviderSpendReceiptKind.FinalCost),
+            ProviderSpendReceiptCurrency = UsageCurrencies.Usd,
+            ProviderSpendReceiptSource = nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse),
+            ProviderSpendReceiptDigest = new string('A', 64),
+            ActualProviderCostUsd = 0.21m,
+            ActualProviderCostKnown = true,
+            StartedAt = DateTime.UtcNow.AddMinutes(-1),
+            CompletedAt = DateTime.UtcNow,
+        };
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(verified));
+        db.GenerationProviderAttempts.Add(verified);
+        await db.SaveChangesAsync();
+
+        await AssertProviderReceiptRequiredAsync(client, source.Id);
+        var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        Assert.False(reservation.ProviderCostKnown);
+        Assert.Equal(0m, reservation.ProviderCostUsd);
+    }
+
     private async Task<GenerationJobDto> CreateTerminalSourceWithAttemptAsync(
         HttpClient client,
         Guid workspaceId,
@@ -881,10 +930,26 @@ public sealed class GenerationJobFinalizationSourceContractTests
     // that must carry each. Counting occurrences turns silent removal of the
     // claim-token guard from any single finalization into a deterministic failure.
     private const string CompletionFence =
-        "item.Id == current.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == claimedJob.ConcurrencyToken && !item.CancellationRequested";
+        "item.Id == current.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == claimedJob.ConcurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt > completedAt";
     private const string RecoveryFence = "&& item.ConcurrencyToken == expired.ConcurrencyToken";
     private const string WorkerTokenFence = "job.Id == jobId && job.Status == GenerationJobStatus.Running && job.ConcurrencyToken == concurrencyToken";
     private const string TerminalFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken";
+    private const string RunningCancellationFence =
+        "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)"
+        + " .Where(item => !requireCancellationRequest || item.CancellationRequested)"
+        + " .Where(item => item.ClaimExpiresAt > now)";
+    private const string RunningFailureFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt > now";
+    private const string RecoveryCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
+    private const string RecoveryRedispatchFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
+    private const string RecoveryFailureFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == expired.ConcurrencyToken && !item.CancellationRequested && item.ClaimExpiresAt.HasValue && item.ClaimExpiresAt < now";
+    private const string RecoveryRedispatchUpdate = ".Where(item => " + RecoveryRedispatchFence + ") .ExecuteUpdateAsync(setters => setters .SetProperty(item => item.Status, GenerationJobStatus.Queued)";
+    private const string RecoveryFailureUpdate = ".Where(item => " + RecoveryFailureFence + ") .ExecuteUpdateAsync(setters => setters .SetProperty(item => item.Status, GenerationJobStatus.Failed)";
+    private const string LiveMusicAttemptCall = "LiveMusicAttempt(db, attemptId, jobConcurrencyToken)";
+    private const string LiveMusicAttemptQuery =
+        "db.GenerationProviderAttempts.Where(attempt => attempt.Id == attemptId && attempt.JobConcurrencyToken == claimToken"
+        + " && attempt.Status == GenerationProviderAttemptStatus.Started && db.GenerationJobs.Any(job =>"
+        + " job.Id == attempt.GenerationJobId && job.Status == GenerationJobStatus.Running && job.ConcurrencyToken == claimToken"
+        + " && !job.CancellationRequested && job.ClaimExpiresAt > DateTime.UtcNow));";
 
     [Fact]
     public void Every_terminal_finalization_of_a_running_job_is_fenced_by_the_claim_token()
@@ -896,22 +961,54 @@ public sealed class GenerationJobFinalizationSourceContractTests
         // execution duplicate generation side effects; this contract pins all of them.
         var source = ReadSharedLifecycleSource();
 
-        Assert.Equal(1, CountOccurrences(source, CompletionFence));
+        var normalizedSource = NormalizeWhitespace(source);
+        Assert.Equal(1, CountOccurrences(normalizedSource, CompletionFence));
         Assert.Equal(2, CountOccurrences(source, WorkerTokenFence));
-        Assert.Equal(2, CountOccurrences(source, TerminalFence));
+        Assert.Equal(2, CountOccurrences(normalizedSource, TerminalFence));
+        var attemptResolution = NormalizeWhitespace(ExtractMethod(source, "private static async Task<GenerationProviderAttempt?> FindUnresolvedProviderAttemptAsync("));
+        Assert.Contains("ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt", attemptResolution);
+        Assert.Contains(".Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)", attemptResolution);
 
-        // The lease-recovery synchronization and finalizations filter across wrapped
-        // lines; assert every Running-status guard inside RecoverExpiredClaimsAsync is
-        // paired with the expired token it is fencing against.
-        var recovery = ExtractMethod(source, "internal async Task RecoverExpiredClaimsAsync(");
+        // Both stamps must still qualify their write against the current parent claim.
+        Assert.Contains(LiveMusicAttemptQuery, normalizedSource);
+        var dispatch = NormalizeWhitespace(ExtractMethod(source, "private async Task StampDispatchingSubmissionAsync("));
+        Assert.Contains(LiveMusicAttemptCall + " .Where(item => item.ProviderExecutionId == null || item.ProviderExecutionId == \"\") .ExecuteUpdateAsync", dispatch);
+        Assert.Contains(".SetProperty(item => item.ProviderExecutionId, MusicDispatchMarker)", dispatch);
+        var acceptance = NormalizeWhitespace(ExtractMethod(source, "internal async Task StampAcceptedSubmissionAsync("));
+        Assert.Contains(LiveMusicAttemptCall + " .Where(item => item.ProviderExecutionId == MusicDispatchMarker || item.ProviderExecutionId == operationId) .ExecuteUpdateAsync", acceptance);
+        Assert.Contains(".SetProperty(item => item.ProviderExecutionId, operationId)", acceptance);
+
+        // Pin each of the five Running -> terminal writes to its complete applicable
+        // token and lease guard. Cancellation finalization is intentionally distinct:
+        // the recovery path requires CancellationRequested, while an active worker
+        // cancellation is fenced by the live claim and lease.
+        var cancelRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task CancelRunningAsync("));
+        Assert.Contains(RunningCancellationFence, cancelRunning);
+        Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Cancelled)", cancelRunning);
+        var failRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task<bool> FailAsync("));
+        Assert.Contains(RunningFailureFence, failRunning);
+        Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Failed)", failRunning);
+
+        // The lease-recovery finalizations filter across wrapped lines; assert every
+        // Running-status guard inside RecoverExpiredClaimsAsync is paired with the
+        // expired token it is fencing against.
+        var recovery = ExtractMethod(source, "private async Task RecoverExpiredClaimsCoreAsync(");
         Assert.Equal(5, CountOccurrences(recovery, "Status == GenerationJobStatus.Running"));
         Assert.Equal(4, CountOccurrences(recovery, RecoveryFence));
+        var normalizedRecovery = NormalizeWhitespace(recovery);
+        Assert.Equal(1, CountOccurrences(normalizedRecovery, RecoveryCancellationFence));
+        Assert.Equal(2, CountOccurrences(normalizedRecovery, RecoveryRedispatchFence));
+        Assert.Equal(1, CountOccurrences(normalizedRecovery, RecoveryRedispatchUpdate));
+        Assert.Equal(1, CountOccurrences(normalizedRecovery, RecoveryFailureUpdate));
+        Assert.Contains("job.Status == GenerationJobStatus.Running && job.ClaimExpiresAt.HasValue && job.ClaimExpiresAt < now", normalizedRecovery);
+        Assert.Contains("job.Status != GenerationJobStatus.Running || job.ConcurrencyToken != expired.ConcurrencyToken || job.ClaimExpiresAt is null || job.ClaimExpiresAt >= now", normalizedRecovery);
 
-        // Single-line Running guards that are not token-fenced must not finalize a
-        // job. On current main exactly two exist and both are reads: the user-facing
-        // cancellation request filter and the expired-claim discovery scan feeding the
-        // recovery loop above. A new unfenced finalization fails this assertion.
-        var unfencedLines = source.Split('\n')
+        // Bring a wrapped status-and-token pair onto one line before inspecting the
+        // remaining guards. The only query filters without a token are the cancellation
+        // request and the scan that discovers expired claims.
+        var joinedGuards = Regex.Replace(source,
+            @"(Status == GenerationJobStatus\.Running)\s+&&\s+(\w+\.ConcurrencyToken ==)", "$1 && $2");
+        var unfencedLines = joinedGuards.Split('\n')
             .Select(line => line.Trim())
             .Where(line => line.Contains("Status == GenerationJobStatus.Running", StringComparison.Ordinal)
                 && !line.Contains("ConcurrencyToken", StringComparison.Ordinal))
@@ -919,7 +1016,7 @@ public sealed class GenerationJobFinalizationSourceContractTests
         // Publication acknowledgement recovery also inspects an already loaded job and usage row.
         const string pendingPublication = "&& ((durableJob.Status == GenerationJobStatus.Running && durableUsage?.Status == UsageTransactionStatus.Pending)";
         Assert.Single(unfencedLines, line => line == pendingPublication);
-        Assert.Equal(5, unfencedLines.Count(line => line != pendingPublication));
+        Assert.Equal(2, unfencedLines.Count(line => line != pendingPublication));
         Assert.DoesNotContain(unfencedLines, line => line.Contains("ExecuteUpdateAsync", StringComparison.Ordinal));
         Assert.Contains(unfencedLines, line => line.Contains("item.Id == jobId", StringComparison.Ordinal));
         Assert.Contains(unfencedLines, line => line.Contains("ClaimExpiresAt.HasValue", StringComparison.Ordinal));
@@ -954,6 +1051,9 @@ public sealed class GenerationJobFinalizationSourceContractTests
             count++;
         return count;
     }
+
+    private static string NormalizeWhitespace(string source) =>
+        string.Join(' ', source.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private static string ReadSharedLifecycleSource()
     {

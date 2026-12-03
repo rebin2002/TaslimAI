@@ -156,7 +156,7 @@ public sealed class ProviderSpendTerminalRecoveryTests
             db,
             Options.Create(new GenerationBudgetOptions()),
             NullLogger<GenerationBudgetService>.Instance,
-            [verifier]);
+            receiptVerifiers: [verifier]);
         var charging = new CountingUsageChargingService();
         var ledger = new UsageLedgerService(
             db,

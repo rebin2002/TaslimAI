@@ -37,7 +37,7 @@ public sealed class ProviderSpendPendingSettlementTests
             db,
             Options.Create(new GenerationBudgetOptions()),
             NullLogger<GenerationBudgetService>.Instance,
-            [verifier]);
+            receiptVerifiers: [verifier]);
         var usage = new SyntheticLateSettlementUsageService(db);
         var reconciler = new ProviderSpendPendingSettlementService(
             db,
@@ -409,7 +409,7 @@ public sealed class ProviderSpendPendingSettlementTests
             db,
             Options.Create(new GenerationBudgetOptions()),
             NullLogger<GenerationBudgetService>.Instance,
-            [verifier]);
+            receiptVerifiers: [verifier]);
         var usage = new SyntheticLateSettlementUsageService(db);
         var reconciler = new ProviderSpendPendingSettlementService(
             db,
@@ -585,7 +585,7 @@ public sealed class ProviderSpendPendingSettlementTests
             charging,
             new UsageCostControl(db, Options.Create(new UsageControlOptions()), NullLogger<UsageCostControl>.Instance),
             NullLogger<UsageLedgerService>.Instance);
-        return new GenerationJobUsageService(ledger);
+        return new GenerationJobUsageService(ledger, db);
     }
 
     private static ProviderSpendPendingSettlementService CreateReconciler(
@@ -597,7 +597,7 @@ public sealed class ProviderSpendPendingSettlementTests
             db,
             Options.Create(new GenerationBudgetOptions()),
             NullLogger<GenerationBudgetService>.Instance,
-            [verifier]);
+            receiptVerifiers: [verifier]);
         return new ProviderSpendPendingSettlementService(db, budget, usage, NullLogger<ProviderSpendPendingSettlementService>.Instance);
     }
 

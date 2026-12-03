@@ -39,6 +39,12 @@ public sealed class MusicQuoteAdmissionApiFactory(
         builder.UseSetting("GenerationCostPricing:Source", "synthetic-test-fixture-only");
         if (configureRate)
             builder.UseSetting($"GenerationCostPricing:Providers:{ProviderKey}:MusicUsdPerSecond", rate);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider>(new QuoteAdmissionMusicProvider("test-music"));
+            services.AddSingleton<IMusicGenerationProvider>(new QuoteAdmissionMusicProvider("unpriced-test-music"));
+        });
     }
 }
 
@@ -60,6 +66,8 @@ public sealed class MusicDispatchPricingApiFactory : GenerationJobsApiFactory
         builder.UseSetting("GenerationCostPricing:Providers:test-music:MusicUsdPerSecond", "0.002");
         builder.ConfigureServices(services =>
         {
+            services.RemoveAll<IMusicOwnerMarginService>();
+            services.AddSingleton<IMusicOwnerMarginService, SyntheticTestMusicOwnerMarginService>();
             services.RemoveAll<IMusicGenerationProvider>();
             services.AddSingleton<IMusicGenerationProvider>(Provider);
         });
@@ -289,4 +297,14 @@ public sealed class MusicGenerationQuoteAdmissionTests
         });
         return await client.SendAsync(request);
     }
+}
+
+internal sealed class QuoteAdmissionMusicProvider(string key) : IMusicGenerationProvider
+{
+    public string Key { get; } = key;
+
+    public Task<MusicProviderResult> GenerateAsync(
+        MusicGenerationInput request,
+        CancellationToken cancellationToken = default)
+        => throw new InvalidOperationException("The quote-admission test provider must never be invoked.");
 }

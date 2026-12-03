@@ -12,6 +12,7 @@ using Taslim.Api.Assets;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Xunit;
@@ -60,7 +61,18 @@ public sealed class DisabledGenerationStudioNoWorkerFactory() : ConfiguredGenera
     // Document is an enabled positive control alongside the four disabled studios.
     protected override bool DocumentEnabled => true;
 }
-public sealed class EnabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, false) { }
+public sealed class EnabledGenerationStudioNoWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, false)
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider>(new QuoteAdmissionMusicProvider("synthetic"));
+        });
+    }
+}
 public sealed class DisabledGenerationStudioWorkerFactory() : ConfiguredGenerationStudioApiFactory(false, true) { }
 public sealed class EnabledGenerationStudioWorkerFactory() : ConfiguredGenerationStudioApiFactory(true, true) { }
 public sealed class EnabledVoiceMusicUnconfiguredFactory() : ConfiguredGenerationStudioApiFactory(true, false, "unconfigured") { }
@@ -245,10 +257,49 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
         var sourceId = Guid.NewGuid();
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        db.GenerationJobs.Add(NewFailedJob(sourceId, auth.User.Id, auth.PersonalWorkspace.Id, jobType));
+        var source = NewFailedJob(sourceId, auth.User.Id, auth.PersonalWorkspace.Id, jobType);
+        if (string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
+        {
+            source.InputJson = MusicInputJson();
+            var estimate = new GenerationCostEstimate(true, 0.06m, UsageCurrencies.Usd,
+                "studio-availability-synthetic-v1", DateTime.UtcNow, "synthetic-test-fixture-only", []);
+            source.EstimatedProviderCostUsd = estimate.AmountUsd;
+            source.EstimatedProviderCostKnown = true;
+            source.CostEstimateJson = estimate.ToJson();
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = source.Id,
+                JobConcurrencyToken = source.ConcurrencyToken,
+                AttemptNumber = 1,
+                Capability = GenerationJobTypes.MusicGenerate,
+                Provider = "synthetic",
+                IdempotencyKey = $"synthetic:{source.Id:N}",
+                FinalizationKey = $"synthetic-final:{source.Id:N}",
+                Status = GenerationProviderAttemptStatus.NotDispatched,
+                ResultClassification = "NotDispatched",
+                FailureCode = "MUSIC_PROVIDER_NOT_DISPATCHED",
+                SafeMetadataJson = "{\"musicDispatchProtocol\":\"durable_marker_v1\"}",
+                StartedAt = source.CreatedAt.AddSeconds(-1),
+                CompletedAt = source.FailedAt,
+            });
+        }
+        db.GenerationJobs.Add(source);
         await db.SaveChangesAsync();
         return sourceId;
     }
+
+    internal static string MusicInputJson() => JsonSerializer.Serialize(new MusicGenerationInput(
+        "A synthetic ambient track for an availability test.",
+        "Generation Studio availability control",
+        "ambient",
+        "calm",
+        60,
+        "instrumental",
+        "auto",
+        null,
+        null,
+        null));
 
     internal static GenerationJob NewFailedJob(Guid id, Guid userId, Guid workspaceId, string jobType) => new()
     {
@@ -307,7 +358,9 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = "{}",
+            inputJson = jobType == GenerationJobTypes.MusicGenerate
+                ? GenerationStudioDisabledAdmissionTests.MusicInputJson()
+                : "{}",
         }, createKey);
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
         var queued = (await create.Content.ReadFromJsonAsync<GenerationJobDto>())!;
@@ -331,6 +384,13 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
             .ToListAsync();
         Assert.Equal(2, usageTransactions.Count);
         Assert.All(usageTransactions, transaction => Assert.Equal(0m, transaction.ChargedAmount));
+        if (jobType == GenerationJobTypes.MusicGenerate)
+        {
+            Assert.All(usageTransactions, transaction => Assert.Equal(0.06m, transaction.EstimatedProviderCostUsd));
+            var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == sourceId);
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempt.Status);
+            Assert.True(GenerationJobWorker.IsSafeMusicRetryEvidence(attempt));
+        }
     }
 
     [Theory]
@@ -492,6 +552,7 @@ public sealed class GenerationStudioDisabledWorkerTests : IClassFixture<Disabled
         using var client = factory.CreateClient();
         var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-disabled-worker-{Guid.NewGuid():N}@example.com");
         var jobIds = new List<(string JobType, Guid Id)>();
+        var uncertainMusicWithoutAttempt = new HashSet<Guid>();
         var now = DateTime.UtcNow;
         using (var scope = factory.Services.CreateScope())
         {
@@ -500,8 +561,27 @@ public sealed class GenerationStudioDisabledWorkerTests : IClassFixture<Disabled
             {
                 var queuedId = Guid.NewGuid();
                 var expiredId = Guid.NewGuid();
-                db.GenerationJobs.Add(NewQueuedJob(queuedId, auth, jobType, now));
-                db.GenerationJobs.Add(NewExpiredRunningJob(expiredId, auth, jobType, now.AddMilliseconds(1)));
+                var queuedJob = NewQueuedJob(queuedId, auth, jobType, now);
+                var expiredJob = NewExpiredRunningJob(expiredId, auth, jobType, now.AddMilliseconds(1));
+                if (jobType == GenerationJobTypes.MusicGenerate)
+                {
+                    // No attempt after a lost Music lease is uncertainty, not proof of no dispatch.
+                    // Seed the same durable reservation normal admission creates, then ensure both
+                    // the queued and recovered disabled jobs retain it without attempt evidence.
+                    var estimate = new GenerationCostEstimate(true, 0.06m, UsageCurrencies.Usd,
+                        "studio-availability-synthetic-v1", now, "synthetic-test-fixture-only", []);
+                    queuedJob.EstimatedProviderCostUsd = estimate.AmountUsd;
+                    queuedJob.EstimatedProviderCostKnown = true;
+                    queuedJob.CostEstimateJson = estimate.ToJson();
+                    expiredJob.EstimatedProviderCostUsd = 0.06m;
+                    expiredJob.EstimatedProviderCostKnown = true;
+                    expiredJob.CostEstimateJson = estimate.ToJson();
+                    db.UsageTransactions.Add(NewPendingMusicReservation(queuedJob, auth, estimate));
+                    db.UsageTransactions.Add(NewPendingMusicReservation(expiredJob, auth, estimate));
+                    uncertainMusicWithoutAttempt.Add(expiredId);
+                }
+                db.GenerationJobs.Add(queuedJob);
+                db.GenerationJobs.Add(expiredJob);
                 jobIds.Add((jobType, queuedId));
                 jobIds.Add((jobType, expiredId));
             }
@@ -512,20 +592,74 @@ public sealed class GenerationStudioDisabledWorkerTests : IClassFixture<Disabled
         {
             var terminal = await WaitForTerminal(client, id);
             Assert.Equal("Failed", terminal.Status);
-            Assert.Equal(ExpectedUnavailableCode(jobType), terminal.ErrorCode);
+            var expectedCode = uncertainMusicWithoutAttempt.Contains(id)
+                ? GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed
+                : ExpectedUnavailableCode(jobType);
+            Assert.Equal(expectedCode, terminal.ErrorCode);
         }
 
         var probe = factory.Services.GetRequiredService<GenerationStudioDispatchProbe>();
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        foreach (var (_, id) in jobIds)
+        foreach (var (jobType, id) in jobIds)
         {
             Assert.Equal(new StudioDispatchCounts(0, 0, 0), probe.Snapshot(id));
             var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
-            Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+            Assert.Equal(jobType == GenerationJobTypes.MusicGenerate ? UsageTransactionStatus.Pending : UsageTransactionStatus.Failed, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
+            if (jobType == GenerationJobTypes.MusicGenerate)
+            {
+                Assert.Equal(0.06m, usage.EstimatedProviderCostUsd);
+                Assert.False(usage.ProviderCostKnown);
+                Assert.Equal(0m, usage.ProviderCostUsd);
+                var expectedHoldCode = uncertainMusicWithoutAttempt.Contains(id)
+                    ? GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed
+                    : GenerationJobErrorCodes.ProviderSpendReceiptRequired;
+                Assert.Equal(expectedHoldCode, usage.FailureCode);
+            }
             Assert.False(await verifyDb.GenerationProviderAttempts.AsNoTracking().AnyAsync(attempt => attempt.GenerationJobId == id));
         }
+    }
+
+    [Theory]
+    [InlineData("taslim:dispatch-pending")]
+    [InlineData(null)]
+    public async Task Disabled_music_recovery_preserves_uncertain_provider_submission(string? providerExecutionId)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"music-disabled-recovery-{Guid.NewGuid():N}@example.com");
+        var job = NewExpiredRunningJob(Guid.NewGuid(), auth, GenerationJobTypes.MusicGenerate, DateTime.UtcNow);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.GenerationJobs.Add(job);
+            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = job.Id,
+                JobConcurrencyToken = job.ConcurrencyToken,
+                AttemptNumber = 1,
+                Capability = GenerationJobTypes.MusicGenerate,
+                Provider = "synthetic",
+                ProviderExecutionId = providerExecutionId,
+                IdempotencyKey = $"music:{job.Id:N}",
+                FinalizationKey = $"music-final:{job.Id:N}",
+                Status = GenerationProviderAttemptStatus.Started,
+                StartedAt = DateTime.UtcNow.AddMinutes(-1),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var terminal = await WaitForTerminal(client, job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.MusicProviderSubmissionUnconfirmed, terminal.ErrorCode);
+        Assert.Equal(new StudioDispatchCounts(0, 0, 0), factory.Services.GetRequiredService<GenerationStudioDispatchProbe>().Snapshot(job.Id));
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ChargedAmount);
     }
 
     private static IEnumerable<string> ModuleTypes() =>
@@ -535,6 +669,33 @@ public sealed class GenerationStudioDisabledWorkerTests : IClassFixture<Disabled
         GenerationJobTypes.VoiceGenerate,
         GenerationJobTypes.MusicGenerate,
     ];
+
+    private static UsageTransaction NewPendingMusicReservation(
+        GenerationJob job,
+        AuthResponse auth,
+        GenerationCostEstimate estimate) => new()
+    {
+        Id = Guid.NewGuid(),
+        WorkspaceId = job.WorkspaceId,
+        UserId = auth.User.Id,
+        ProjectId = job.ProjectId,
+        GenerationJobId = job.Id,
+        RequestId = $"generation:{job.Id:N}",
+        Feature = UsageFeature.Music,
+        Provider = "pending",
+        Model = "pending",
+        Status = UsageTransactionStatus.Pending,
+        EstimatedProviderCostUsd = estimate.AmountUsd,
+        CostEstimateJson = estimate.ToJson(),
+        ProviderCostUsd = 0m,
+        ProviderCostKnown = false,
+        ChargedAmount = 0m,
+        ReversedAmount = 0m,
+        IsBillable = false,
+        Currency = UsageCurrencies.Usd,
+        CreatedAt = job.CreatedAt,
+        ReservedAt = job.CreatedAt,
+    };
 
     internal static GenerationJob NewQueuedJob(Guid id, AuthResponse auth, string jobType, DateTime queuedAt) => new()
     {
@@ -606,7 +767,9 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            foreach (var jobType in new[] { GenerationJobTypes.ResearchGenerate, GenerationJobTypes.SocialGenerate, GenerationJobTypes.VoiceGenerate, GenerationJobTypes.MusicGenerate })
+            // Music uses its bound provider and durable submission-evidence tests, not this
+            // generic synthetic handler, which cannot prove a paid submission was marked.
+            foreach (var jobType in new[] { GenerationJobTypes.ResearchGenerate, GenerationJobTypes.SocialGenerate, GenerationJobTypes.VoiceGenerate })
             {
                 var id = Guid.NewGuid();
                 db.GenerationJobs.Add(GenerationStudioDisabledWorkerTests.NewQueuedJob(id, auth, jobType, DateTime.UtcNow));
@@ -697,7 +860,6 @@ public sealed class GenerationStudioSyntheticHandler(GenerationStudioDispatchPro
         GenerationJobTypes.ResearchGenerate,
         GenerationJobTypes.SocialGenerate,
         GenerationJobTypes.VoiceGenerate,
-        GenerationJobTypes.MusicGenerate,
     ];
 }
 

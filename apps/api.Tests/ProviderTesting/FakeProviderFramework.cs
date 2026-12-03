@@ -200,7 +200,7 @@ public sealed class FakeVoiceGenerationProvider(
 
 public sealed class FakeMusicGenerationProvider(
     FakeProviderScenarioCatalog scenarios,
-    FakeProviderCallLog calls) : FakeProviderBase(FakeProviderKind.Music, scenarios, calls), IMusicGenerationProvider
+    FakeProviderCallLog calls) : FakeProviderBase(FakeProviderKind.Music, scenarios, calls), IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     private static readonly byte[] Mp3 = [0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x90, 0x64];
     public string Key => "fake-music";

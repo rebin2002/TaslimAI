@@ -150,9 +150,12 @@ internal static class MovieVideoBudgetAttempt
             || !attempt.EstimatedProviderCostKnown || attempt.EstimatedProviderCostUsd != job.EstimatedProviderCostUsd
             || attempt.Currency != UsageCurrencies.Usd || attempt.ProviderExecutionId is not null
             || attempt.ActualProviderCostKnown || attempt.ActualProviderCostUsd is not null
-            || attempt.ProviderSpendReceiptVerified || attempt.ProviderSpendReceiptId is not null
-            || attempt.ProviderSpendReceiptDigest is not null || attempt.ProviderSpendReceiptKind is not null
-            || attempt.ProviderSpendReceiptCurrency is not null || attempt.ProviderSpendReceiptSource is not null
+            || attempt.ProviderSpendReceiptVerified
+            || attempt.ProviderSpendReceiptId is not null
+            || attempt.ProviderSpendReceiptDigest is not null
+            || attempt.ProviderSpendReceiptKind is not null
+            || attempt.ProviderSpendReceiptCurrency is not null
+            || attempt.ProviderSpendReceiptSource is not null
             || attempt.ProviderSpendReceiptVerifiedAt.HasValue
             || (attempt.Provider != "selected" && !SameKey(attempt.Provider, input.SelectedProviderKey!))
             || (attempt.Model is not null && !SameKey(attempt.Model, input.SelectedProviderModelKey!))
