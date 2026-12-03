@@ -13,6 +13,7 @@ namespace Taslim.Api.Usage;
 public sealed class GenerationBudgetOptions
 {
     public bool Enabled { get; set; }
+    public bool RequireVerifiedProviderCostForPublication { get; set; }
     public decimal? MaxEstimatedCostPerJobUsd { get; set; }
     public int? MaxProviderAttemptsPerJob { get; set; }
     public decimal? MaxCumulativeEstimatedCostPerJobUsd { get; set; }
@@ -84,6 +85,7 @@ public interface IGenerationBudgetService
     // Existing optional implementations remain source-compatible; the production service
     // opts into the configured shared-cap receipt contract.
     bool TracksProviderReceipts(GenerationJob job) => false;
+    bool RequiresVerifiedProviderCostForPublication => false;
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
     Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default);
@@ -128,6 +130,7 @@ public sealed class GenerationBudgetService(
     private bool HasSharedCeiling => settings.WorkspaceInternalSafetyCeilingUsd.HasValue || HasUserCeiling;
     private bool UsesProjectCap(GenerationJob job) => settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue;
     public bool TracksProviderReceipts(GenerationJob job) => UsesProjectCap(job) || (settings.Enabled && HasSharedCeiling);
+    public bool RequiresVerifiedProviderCostForPublication => settings.RequireVerifiedProviderCostForPublication;
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
@@ -272,6 +275,8 @@ public sealed class GenerationBudgetService(
         var canVerifySpend = accountScopeKey is not null && verifierCount == 1;
         var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item =>
             !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
+        if (settings.RequireVerifiedProviderCostForPublication && !canVerifySpend)
+            throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (verifierCount > 1 || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt))
             throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (!canVerifySpend)

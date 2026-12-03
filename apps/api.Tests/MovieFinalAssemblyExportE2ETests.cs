@@ -345,7 +345,7 @@ public sealed class MovieFinalAssemblyExportE2ETests : IClassFixture<MovieFinalA
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
-            Assert.Null(factory.Services.GetService<IProviderAccountScopeResolver>());
+            Assert.IsType<ConfiguredProviderAccountScopeResolver>(factory.Services.GetService<IProviderAccountScopeResolver>());
             var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == generated.Job.Id);
             Assert.True(job.EstimatedProviderCostKnown);
             Assert.True(job.EstimatedProviderCostUsd > 0m);

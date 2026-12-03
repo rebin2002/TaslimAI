@@ -182,6 +182,14 @@ public sealed class UsageControlConcurrentHoldPostgresTests
     }
 
     [DisposablePostgresFact]
+    public Task Actual_cost_settlement_serializes_with_daily_workspace_cap_admission() =>
+        AssertSettlementAdmissionSerializationAsync(monthly: false);
+
+    [DisposablePostgresFact]
+    public Task Actual_cost_settlement_serializes_with_monthly_workspace_cap_admission() =>
+        AssertSettlementAdmissionSerializationAsync(monthly: true);
+
+    [DisposablePostgresFact]
     public async Task Explicitly_disabled_usage_controls_do_not_block_existing_reservations()
     {
         var (schema, options) = await CreateDisposableSchemaAsync();
@@ -291,6 +299,104 @@ public sealed class UsageControlConcurrentHoldPostgresTests
         }
     }
 
+    private static async Task AssertSettlementAdmissionSerializationAsync(bool monthly)
+    {
+        const decimal pendingEstimateUsd = 0.60m;
+        const decimal settledActualUsd = 0.80m;
+        const decimal competingHoldUsd = 0.30m;
+        var (schema, options) = await CreateDisposableSchemaAsync();
+        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var settings = monthly
+            ? new UsageControlOptions { GuardrailsEnabled = true, MonthlyWorkspaceProviderCostCeilingUsd = WorkspaceCapUsd }
+            : new UsageControlOptions { GuardrailsEnabled = true, DailyWorkspaceProviderCostCeilingUsd = WorkspaceCapUsd };
+        var settlementReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var continueSettlement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admissionLockRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var (workspaceId, userId) = await SeedOwnerAsync(options);
+            var settlingJobId = await SeedGenerationJobAsync(options, workspaceId, userId, "job:settle-race");
+            var competingJobId = await SeedGenerationJobAsync(options, workspaceId, userId, "job:admit-race");
+            Guid reservationId;
+            await using (var db = new TaslimDbContext(options))
+            {
+                var reservation = await CreateLedger(db, CreateControl(db, settings)).GetOrCreatePendingAsync(
+                    workspaceId, userId, null, null, "hold:settle-race", UsageFeature.Image,
+                    generationJobId: settlingJobId, estimatedProviderCostUsd: pendingEstimateUsd);
+                reservationId = reservation.Id;
+            }
+
+            await using var settlementDb = new TaslimDbContext(options);
+            var settlementControl = new SettlementPauseUsageCostControl(
+                CreateControl(settlementDb, settings), settlementReached, continueSettlement);
+            var transaction = await settlementDb.UsageTransactions.SingleAsync(row => row.Id == reservationId);
+            var settlement = CreateLedger(settlementDb, settlementControl).CompleteAsync(transaction,
+                new AiUsageMetadata("synthetic-provider", "synthetic-model", null, null, null, null,
+                    settledActualUsd, 1, "completed", false));
+            await settlementReached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            await using var admissionDb = new TaslimDbContext(options);
+            await admissionDb.Database.OpenConnectionAsync();
+            var connection = (NpgsqlConnection)admissionDb.Database.GetDbConnection();
+            await using var pidCommand = connection.CreateCommand();
+            pidCommand.CommandText = "SELECT pg_backend_pid()";
+            var admissionPid = (int)(await pidCommand.ExecuteScalarAsync())!;
+            var admissionControl = new AdmissionSignalUsageCostControl(
+                CreateControl(admissionDb, settings), admissionLockRequested);
+            var admission = CreateLedger(admissionDb, admissionControl).GetOrCreatePendingAsync(
+                workspaceId, userId, null, null, "hold:admit-race", UsageFeature.Image,
+                generationJobId: competingJobId, estimatedProviderCostUsd: competingHoldUsd);
+            await admissionLockRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            try
+            {
+                await WaitForPostgresBlockerAsync(connectionString, admissionPid, admission);
+            }
+            finally
+            {
+                continueSettlement.TrySetResult();
+            }
+
+            await settlement.WaitAsync(TimeSpan.FromSeconds(10));
+            var rejection = await Assert.ThrowsAsync<UsageGuardrailRejectedException>(() => admission);
+            Assert.Equal(monthly ? "MONTHLY_COST_CEILING_EXCEEDED" : "DAILY_COST_CEILING_EXCEEDED", rejection.Code);
+
+            await using var verify = new TaslimDbContext(options);
+            var rows = await verify.UsageTransactions.AsNoTracking().Where(row => row.WorkspaceId == workspaceId).ToListAsync();
+            var settled = Assert.Single(rows);
+            Assert.Equal(UsageTransactionStatus.Completed, settled.Status);
+            Assert.True(settled.ProviderCostKnown);
+            Assert.Equal(settledActualUsd, settled.ProviderCostUsd);
+            Assert.Equal(0m, settled.ChargedAmount);
+        }
+        finally
+        {
+            continueSettlement.TrySetResult();
+            await DropSchemaAsync(schema);
+        }
+    }
+
+    private static async Task WaitForPostgresBlockerAsync(string connectionString, int blockedPid, Task pendingOperation)
+    {
+        await using var observer = new NpgsqlConnection(connectionString);
+        await observer.OpenAsync();
+        await using var command = observer.CreateCommand();
+        command.CommandText = "SELECT cardinality(pg_blocking_pids(@pid)) > 0";
+        command.Parameters.AddWithValue("pid", blockedPid);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (pendingOperation.IsCompleted)
+            {
+                await pendingOperation;
+                throw new InvalidOperationException("Workspace admission completed while actual-cost settlement still held its barrier.");
+            }
+            if ((bool)(await command.ExecuteScalarAsync())!) return;
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("The competing workspace admission did not block behind actual-cost settlement.");
+    }
+
     private static async Task<(Guid WorkspaceId, Guid UserId)> SeedOwnerAsync(DbContextOptions<TaslimDbContext> options)
     {
         await using var db = new TaslimDbContext(options);
@@ -388,6 +494,44 @@ public sealed class UsageControlConcurrentHoldPostgresTests
 
     private static IUsageCostControl CreateControl(TaslimDbContext db, UsageControlOptions settings) =>
         new UsageCostControl(db, Options.Create(settings), NullLogger<UsageCostControl>.Instance);
+
+    private sealed class SettlementPauseUsageCostControl(
+        IUsageCostControl inner,
+        TaskCompletionSource settlementReached,
+        TaskCompletionSource continueSettlement) : IUsageCostControl
+    {
+        public bool GuardrailsEnabled => inner.GuardrailsEnabled;
+        public bool HasWorkspaceSpendCeilings => inner.HasWorkspaceSpendCeilings;
+        public Task LockWorkspaceForAdmissionAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            inner.LockWorkspaceForAdmissionAsync(workspaceId, cancellationToken);
+        public Task<UsagePreflightResult> CheckPreflightAsync(Guid workspaceId, UsageFeature feature, decimal? estimatedProviderCostUsd,
+            CancellationToken cancellationToken = default) =>
+            inner.CheckPreflightAsync(workspaceId, feature, estimatedProviderCostUsd, cancellationToken);
+        public async Task MarkAnomalyAsync(UsageTransaction transaction, CancellationToken cancellationToken = default)
+        {
+            settlementReached.TrySetResult();
+            await continueSettlement.Task.WaitAsync(cancellationToken);
+            await inner.MarkAnomalyAsync(transaction, cancellationToken);
+        }
+    }
+
+    private sealed class AdmissionSignalUsageCostControl(
+        IUsageCostControl inner,
+        TaskCompletionSource lockRequested) : IUsageCostControl
+    {
+        public bool GuardrailsEnabled => inner.GuardrailsEnabled;
+        public bool HasWorkspaceSpendCeilings => inner.HasWorkspaceSpendCeilings;
+        public async Task LockWorkspaceForAdmissionAsync(Guid workspaceId, CancellationToken cancellationToken = default)
+        {
+            lockRequested.TrySetResult();
+            await inner.LockWorkspaceForAdmissionAsync(workspaceId, cancellationToken);
+        }
+        public Task<UsagePreflightResult> CheckPreflightAsync(Guid workspaceId, UsageFeature feature, decimal? estimatedProviderCostUsd,
+            CancellationToken cancellationToken = default) =>
+            inner.CheckPreflightAsync(workspaceId, feature, estimatedProviderCostUsd, cancellationToken);
+        public Task MarkAnomalyAsync(UsageTransaction transaction, CancellationToken cancellationToken = default) =>
+            inner.MarkAnomalyAsync(transaction, cancellationToken);
+    }
 
     private static UsageLedgerService CreateLedger(TaslimDbContext db, IUsageCostControl control) => new(
         db,

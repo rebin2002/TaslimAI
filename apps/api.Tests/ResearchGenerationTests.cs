@@ -20,7 +20,7 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
-public sealed class ResearchApiFactory : GenerationJobsApiFactory
+public class ResearchApiFactory : GenerationJobsApiFactory
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -34,6 +34,25 @@ public sealed class ResearchApiFactory : GenerationJobsApiFactory
             services.AddSingleton<IResearchSearchProvider, FakeResearchSearchProvider>();
             services.AddSingleton<IResearchReportProvider, FakeResearchReportProvider>();
         });
+    }
+}
+
+public sealed class StrictResearchReceiptApiFactory : ResearchApiFactory
+{
+    private readonly bool addNullReceiptVerifier;
+
+    public StrictResearchReceiptApiFactory(bool addNullReceiptVerifier)
+    {
+        this.addNullReceiptVerifier = addNullReceiptVerifier;
+    }
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("GenerationBudget:RequireVerifiedProviderCostForPublication", "true");
+        if (addNullReceiptVerifier)
+            builder.ConfigureServices(services =>
+                SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services));
     }
 }
 
@@ -95,7 +114,7 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         ProviderSpendPendingAssertions.AssertUsageHeld(usage);
         await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, createdResponse.Job.Id);
         Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
-        Assert.Null(factory.Services.GetService<IProviderAccountScopeResolver>());
+        Assert.IsType<ConfiguredProviderAccountScopeResolver>(factory.Services.GetService<IProviderAccountScopeResolver>());
         Assert.NotNull(usage.EstimatedProviderCostUsd);
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
         Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
@@ -107,6 +126,80 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         Assert.Equal(AssetTypes.Research, asset.AssetType);
         Assert.Equal(new[] { AssetRepresentationTypes.Docx, AssetRepresentationTypes.Pdf }, asset.Representations.OrderBy(item => item.RepresentationType).Select(item => item.RepresentationType));
         Assert.Equal(2, await db.ResearchEvidence.CountAsync(item => item.GenerationJobId == createdResponse.Job.Id));
+    }
+
+    [Fact]
+    public async Task Required_receipt_verification_blocks_provider_dispatch_when_account_scope_or_verifier_is_missing()
+    {
+        using var strictFactory = new StrictResearchReceiptApiFactory(addNullReceiptVerifier: false);
+        using (var scope = strictFactory.Services.CreateScope())
+            scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var searchProvider = Assert.IsType<FakeResearchSearchProvider>(strictFactory.Services.GetRequiredService<IResearchSearchProvider>());
+        var reportProvider = Assert.IsType<FakeResearchReportProvider>(strictFactory.Services.GetRequiredService<IResearchReportProvider>());
+        using var client = strictFactory.CreateClient();
+        var auth = await Register(client, $"research-receipt-gate-{Guid.NewGuid():N}@example.com");
+        var created = await SendWithCsrf<CreateResearchGenerationResponse>(client, HttpMethod.Post, "/api/research-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "Test missing provider receipt configuration.",
+            depth = "standard",
+            reportType = "research_report",
+            language = "en",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired, terminal.ErrorCode);
+        Assert.Empty(terminal.Outputs);
+        Assert.Equal(0, searchProvider.CallCount);
+        Assert.Equal(0, reportProvider.CallCount);
+        using var verifyScope = strictFactory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Required_receipt_verification_blocks_publication_when_the_configured_verifier_cannot_authenticate_cost()
+    {
+        using var strictFactory = new StrictResearchReceiptApiFactory(addNullReceiptVerifier: true);
+        using (var scope = strictFactory.Services.CreateScope())
+            scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var searchProvider = Assert.IsType<FakeResearchSearchProvider>(strictFactory.Services.GetRequiredService<IResearchSearchProvider>());
+        var reportProvider = Assert.IsType<FakeResearchReportProvider>(strictFactory.Services.GetRequiredService<IResearchReportProvider>());
+        using var client = strictFactory.CreateClient();
+        var auth = await Register(client, $"research-receipt-null-{Guid.NewGuid():N}@example.com");
+        var created = await SendWithCsrf<CreateResearchGenerationResponse>(client, HttpMethod.Post, "/api/research-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "Test a missing authenticated provider receipt.",
+            depth = "standard",
+            reportType = "research_report",
+            language = "en",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired, terminal.ErrorCode);
+        Assert.Empty(terminal.Outputs);
+        Assert.Equal(1, searchProvider.CallCount);
+        Assert.Equal(1, reportProvider.CallCount);
+        using var verifyScope = strictFactory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
     }
 
     [Fact]

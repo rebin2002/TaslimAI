@@ -2758,10 +2758,21 @@ public sealed class GenerationJobWorker(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
                 // An authenticated final cost consumes the shared cap as soon as it is known,
                 // even while asset publication and customer settlement are still pending.
-                if (providerSpendReceipt is not null && budget.TracksProviderReceipts(claimedJob))
-                    await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                if (providerSpendReceipt is not null
+                    && (budget.TracksProviderReceipts(claimedJob) || budget.RequiresVerifiedProviderCostForPublication))
+                {
+                    var receiptPersisted = await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
                         providerAttempt, providerSpendReceipt, GenerationProviderAttemptStatus.Started,
                         cancellationToken: stoppingToken);
+                    if (budget.RequiresVerifiedProviderCostForPublication && !receiptPersisted)
+                        throw new GenerationBudgetRejectedException(
+                            GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                            "The provider's authenticated final-cost receipt could not be durably bound to this attempt.");
+                }
+                if (budget.RequiresVerifiedProviderCostForPublication && providerSpendReceipt is null)
+                    throw new GenerationBudgetRejectedException(
+                        GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                        "The provider's actual cost could not be authenticated; the output was not published and the reservation remains held.");
             }
             await progress.DrainAsync();
             if ((GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType) || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))

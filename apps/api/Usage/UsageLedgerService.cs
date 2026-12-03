@@ -402,41 +402,77 @@ public sealed class UsageLedgerService(
 
     public async Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default)
     {
-        if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled) return;
-        var now = DateTime.UtcNow;
-        var providerCost = costCalculator.Calculate(usage);
-        var snapshot = string.IsNullOrWhiteSpace(usage.PricingSnapshotJson) ? costCalculator.GetPricingSnapshot(usage)?.ToJson() : usage.PricingSnapshotJson;
-        transaction.Provider = usage.ProviderKey;
-        transaction.Model = usage.ModelKey;
-        transaction.Status = UsageTransactionStatus.Completed;
-        transaction.InputTokens = usage.InputTokens;
-        transaction.CachedInputTokens = usage.CachedInputTokens;
-        transaction.OutputTokens = usage.OutputTokens;
-        transaction.ImageInputTokens = usage.ImageInputTokens;
-        transaction.ImageOutputTokens = usage.ImageOutputTokens;
-        transaction.LatencyMs = usage.LatencyMs;
-        transaction.ProviderCostUsd = providerCost ?? 0m;
-        transaction.ProviderCostKnown = providerCost.HasValue;
-        transaction.ChargedAmount = chargingService.CalculateCustomerCharge(transaction);
-        transaction.ReversedAmount = 0m;
-        transaction.IsBillable = true;
-        transaction.Currency = string.IsNullOrWhiteSpace(usage.Currency) ? transaction.Currency : usage.Currency.Trim().ToUpperInvariant();
-        transaction.CostBasis = string.IsNullOrWhiteSpace(usage.CostBasis)
-            ? usage.ActualCost.HasValue ? UsageCostBasis.Actual : providerCost.HasValue ? UsageCostBasis.Estimated : UsageCostBasis.Unknown
-            : usage.CostBasis;
-        transaction.PricingVersion = string.IsNullOrWhiteSpace(usage.PricingVersion) ? costCalculator.GetPricingSnapshot(usage)?.Version : usage.PricingVersion;
-        transaction.PricingSnapshotJson = snapshot;
-        transaction.CostEstimateJson = usage.EstimatedCost.HasValue && string.IsNullOrWhiteSpace(transaction.CostEstimateJson)
-            ? JsonSerializer.Serialize(new { amountUsd = usage.EstimatedCost, pricingVersion = usage.PricingVersion })
-            : transaction.CostEstimateJson;
-        transaction.SafeMetadataJson = usage.SafeMetadataJson;
-        transaction.ActualRecordedAt = now;
-        transaction.BillableAt = now;
-        transaction.CompletedAt = now;
-        transaction.FailureCode = null;
-        await costControl.MarkAnomalyAsync(transaction, cancellationToken);
-        await db.SaveChangesAsync(cancellationToken);
-        logger.LogInformation("Usage transaction completed. TransactionId={TransactionId}; Feature={Feature}; ProviderCostUsd={ProviderCostUsd}; PricingVersion={PricingVersion}", transaction.Id, transaction.Feature, transaction.ProviderCostUsd, transaction.PricingVersion ?? "none");
+        IDbContextTransaction? settlementTransaction = null;
+        try
+        {
+            if (costControl.HasWorkspaceSpendCeilings)
+            {
+                if (db.Database.CurrentTransaction is null)
+                    settlementTransaction = await db.Database.BeginTransactionAsync(cancellationToken);
+                await costControl.LockWorkspaceForAdmissionAsync(transaction.WorkspaceId, cancellationToken);
+
+                // A worker can carry a pending copy across the provider call while another
+                // finalizer has already settled this reservation. Refresh only after acquiring
+                // the same workspace lock used by admission so this settlement cannot race a
+                // preflight that still counts the old estimate.
+                var entry = db.Entry(transaction);
+                if (entry.State != EntityState.Added)
+                {
+                    await entry.ReloadAsync(cancellationToken);
+                    if (entry.State == EntityState.Detached)
+                        return;
+                }
+            }
+
+            if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled)
+            {
+                if (settlementTransaction is not null)
+                    await settlementTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            var providerCost = costCalculator.Calculate(usage);
+            var snapshot = string.IsNullOrWhiteSpace(usage.PricingSnapshotJson) ? costCalculator.GetPricingSnapshot(usage)?.ToJson() : usage.PricingSnapshotJson;
+            transaction.Provider = usage.ProviderKey;
+            transaction.Model = usage.ModelKey;
+            transaction.Status = UsageTransactionStatus.Completed;
+            transaction.InputTokens = usage.InputTokens;
+            transaction.CachedInputTokens = usage.CachedInputTokens;
+            transaction.OutputTokens = usage.OutputTokens;
+            transaction.ImageInputTokens = usage.ImageInputTokens;
+            transaction.ImageOutputTokens = usage.ImageOutputTokens;
+            transaction.LatencyMs = usage.LatencyMs;
+            transaction.ProviderCostUsd = providerCost ?? 0m;
+            transaction.ProviderCostKnown = providerCost.HasValue;
+            transaction.ChargedAmount = chargingService.CalculateCustomerCharge(transaction);
+            transaction.ReversedAmount = 0m;
+            transaction.IsBillable = true;
+            transaction.Currency = string.IsNullOrWhiteSpace(usage.Currency) ? transaction.Currency : usage.Currency.Trim().ToUpperInvariant();
+            transaction.CostBasis = string.IsNullOrWhiteSpace(usage.CostBasis)
+                ? usage.ActualCost.HasValue ? UsageCostBasis.Actual : providerCost.HasValue ? UsageCostBasis.Estimated : UsageCostBasis.Unknown
+                : usage.CostBasis;
+            transaction.PricingVersion = string.IsNullOrWhiteSpace(usage.PricingVersion) ? costCalculator.GetPricingSnapshot(usage)?.Version : usage.PricingVersion;
+            transaction.PricingSnapshotJson = snapshot;
+            transaction.CostEstimateJson = usage.EstimatedCost.HasValue && string.IsNullOrWhiteSpace(transaction.CostEstimateJson)
+                ? JsonSerializer.Serialize(new { amountUsd = usage.EstimatedCost, pricingVersion = usage.PricingVersion })
+                : transaction.CostEstimateJson;
+            transaction.SafeMetadataJson = usage.SafeMetadataJson;
+            transaction.ActualRecordedAt = now;
+            transaction.BillableAt = now;
+            transaction.CompletedAt = now;
+            transaction.FailureCode = null;
+            await costControl.MarkAnomalyAsync(transaction, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+            if (settlementTransaction is not null)
+                await settlementTransaction.CommitAsync(cancellationToken);
+            logger.LogInformation("Usage transaction completed. TransactionId={TransactionId}; Feature={Feature}; ProviderCostUsd={ProviderCostUsd}; PricingVersion={PricingVersion}", transaction.Id, transaction.Feature, transaction.ProviderCostUsd, transaction.PricingVersion ?? "none");
+        }
+        finally
+        {
+            if (settlementTransaction is not null)
+                await settlementTransaction.DisposeAsync();
+        }
     }
 
     /// <summary>
