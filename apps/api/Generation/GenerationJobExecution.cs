@@ -2857,8 +2857,12 @@ public sealed class GenerationJobWorker(
         {
             if (!publicationCommitted)
                 foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
+            // The dispatch fence rejects both lost claims and a cancellation that arrived
+            // after claim. Only the current, unexpired owner may finalize a requested cancellation.
+            await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken,
+                CancellationToken.None, budget, movieExecutions, unresolvedAttempt: null, requireCancellationRequest: true);
             logger.LogInformation(
-                "Generation worker stopped before provider dispatch because its claim was no longer current. JobId={JobId}; RequestId={RequestId}",
+                "Provider dispatch was stopped by the claim or cancellation check. JobId={JobId}; RequestId={RequestId}",
                 claimedJob.Id, claimedJob.RequestId);
         }
         catch (MovieVideoStaleWorkerException)
@@ -3302,14 +3306,18 @@ public sealed class GenerationJobWorker(
         CancellationToken cancellationToken)
     {
         if (currentAttempt is not null)
-            return currentAttempt.Status is GenerationProviderAttemptStatus.NotDispatched or GenerationProviderAttemptStatus.Rejected
-                || currentAttempt.ResultClassification == GenerationBudgetService.MovieNotSubmitted
-                ? null : currentAttempt;
+        {
+            if (currentAttempt.Status == GenerationProviderAttemptStatus.NotDispatched)
+                return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt;
+            return currentAttempt.Status == GenerationProviderAttemptStatus.Rejected
+                || currentAttempt.ResultClassification == GenerationBudgetService.MovieNotSubmitted ? null : currentAttempt;
+        }
         return await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == jobId
-                && item.Status != GenerationProviderAttemptStatus.NotDispatched
-                && item.Status != GenerationProviderAttemptStatus.Rejected
-                && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+            .Where(item => item.GenerationJobId == jobId)
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+            .Where(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
+                || (item.Status != GenerationProviderAttemptStatus.Rejected
+                    && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted))
             .OrderByDescending(item => item.AttemptNumber)
             .FirstOrDefaultAsync(cancellationToken);
     }
@@ -3318,7 +3326,8 @@ public sealed class GenerationJobWorker(
         GenerationJob job, Guid concurrencyToken, CancellationToken cancellationToken, IGenerationBudgetService budget,
         MovieVideoExecutionStore movieExecutions, GenerationProviderAttempt? unresolvedAttempt,
         VerifiedProviderSpendReceipt? verifiedReceipt = null, AiUsageMetadata? providerUsage = null,
-        bool providerCancelled = false)
+        bool providerCancelled = false,
+        bool requireCancellationRequest = false)
     {
         var now = DateTime.UtcNow;
         var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
@@ -3326,6 +3335,7 @@ public sealed class GenerationJobWorker(
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         var current = db.GenerationJobs
             .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)
+            .Where(item => !requireCancellationRequest || (item.CancellationRequested && item.ClaimExpiresAt > now))
             .Where(item => (!presentation && !movieVideo) || item.ClaimExpiresAt > now)
             .Where(item => !movieVideo || providerCancelled || item.CancellationRequested);
         if (movieVideo)
