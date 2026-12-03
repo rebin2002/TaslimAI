@@ -1,3 +1,4 @@
+using Taslim.Api.Ai;
 using System.Globalization;
 using System.Security.Claims;
 using System.Text;
@@ -24,6 +25,9 @@ public sealed class ResearchGenerationController(
     IGenerationJobService jobs,
     TaslimDbContext db,
     IOptions<ResearchGenerationOptions> options,
+    IOptions<AiOptions> aiOptions,
+    AiModelCatalog modelCatalog,
+    IAiModelRouter modelRouter,
     IUsageCostControl costControl,
     WorkspaceAccessService access) : ControllerBase
 {
@@ -48,7 +52,8 @@ public sealed class ResearchGenerationController(
             var userId = GetUserId();
             if (!await access.IsMemberAsync(userId, input.WorkspaceId, cancellationToken))
                 return Forbid();
-            var estimate = ResearchGenerationCostEstimator.Quote(options.Value, input.UseWebSources);
+            var estimate = ResearchGenerationCostEstimator.Quote(
+                options.Value, input.UseWebSources, modelRouter, modelCatalog, aiOptions.Value.OpenAI.BaseUrl);
             if (!estimate.IsKnown || estimate.AmountUsd is not { } quotedUsd)
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.ResearchPricingUnavailable,
                     "Research pricing is not configured for every enabled provider stage.");
