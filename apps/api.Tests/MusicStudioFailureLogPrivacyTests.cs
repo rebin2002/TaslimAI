@@ -36,6 +36,7 @@ public sealed class MusicStudioFailureLogPrivacyFactory : GenerationJobsApiFacto
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        builder.UseSetting("GenerationCostPricing:Providers:test:MusicUsdPerSecond", "0.001");
         builder.ConfigureServices(services =>
         {
             services.AddSingleton<ILoggerProvider>(Logs);
