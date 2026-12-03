@@ -123,6 +123,13 @@ public interface IGenerationJobUsageService
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, bool hasBillableAsset = true, CancellationToken cancellationToken = default);
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
+    Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Verified terminal provider-spend reconciliation is not supported by this usage service.");
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
         CancelAsync(transaction, cancellationCode, cancellationToken);
 }
@@ -274,6 +281,14 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger, Taslim
         if (db is not null)
             await db.SaveChangesAsync(cancellationToken);
     }
+
+    public Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        ledger.ReconcileVerifiedTerminalSpendAsync(transaction, terminalJobStatus, failureCode, verifiedUsage, cancellationToken);
 }
 
 public interface IGenerationJobService
@@ -952,9 +967,10 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            if (attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            var hasUnsettledSpend = attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
                     && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
+            if (hasUnsettledSpend)
                 unresolved = true;
             if (isMusic && attempts.Any(attempt => !GenerationJobWorker.IsSafeMusicRetryEvidence(attempt)))
                 unresolved = true;
@@ -962,7 +978,7 @@ public sealed class GenerationJobService(
             var settledAttempts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
                     && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
                 .ToArray();
-            if (settledAttempts.Length > 0)
+            if (!hasUnsettledSpend && settledAttempts.Length > 0)
             {
                 var representative = settledAttempts[^1];
                 var receipt = ReceiptFromPersistedAttempt(representative);
@@ -970,10 +986,12 @@ public sealed class GenerationJobService(
                 var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(
                     null, representative, receipt, totalFinalCost);
                 var transaction = await usage.BeginAsync(current, cancellationToken: cancellationToken);
-                if (current.Status == GenerationJobStatus.Cancelled)
-                    await usage.CancelAsync(transaction, current.ErrorCode ?? "GENERATION_CANCELLED", verifiedUsage, cancellationToken);
-                else
-                    await usage.FailAsync(transaction, current.ErrorCode ?? "GENERATION_FAILED", verifiedUsage, cancellationToken);
+                await usage.ReconcileVerifiedTerminalSpendAsync(
+                    transaction,
+                    current.Status,
+                    current.ErrorCode ?? (current.Status == GenerationJobStatus.Cancelled ? "GENERATION_CANCELLED" : "GENERATION_FAILED"),
+                    verifiedUsage,
+                    cancellationToken);
             }
 
             if (unresolved)

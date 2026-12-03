@@ -512,6 +512,54 @@ public sealed class GenerationJobConcurrencyIdempotencyTests : IClassFixture<Gen
         Assert.True(foreignAttempt.ActualProviderCostKnown);
     }
 
+    [Fact]
+    public async Task Retry_keeps_the_total_unknown_when_only_one_of_two_attempts_has_a_verified_receipt()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, $"partial-provider-receipt-{Guid.NewGuid():N}@example.com");
+        var source = await CreateTerminalSourceWithAttemptAsync(client, auth.PersonalWorkspace.Id,
+            GenerationJobStatus.Failed, GenerationProviderAttemptStatus.Started, null, false, "unresolved-execution");
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var unresolved = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        var key = $"generation:{source.Id:N}:attempt:2";
+        var verified = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = source.Id,
+            JobConcurrencyToken = unresolved.JobConcurrencyToken,
+            IdempotencyKey = key,
+            FinalizationKey = key,
+            AttemptNumber = 2,
+            Capability = unresolved.Capability,
+            Provider = unresolved.Provider,
+            Model = unresolved.Model,
+            Status = GenerationProviderAttemptStatus.Failed,
+            Currency = UsageCurrencies.Usd,
+            ProviderAccountKey = "synthetic-account",
+            ProviderSpendReceiptId = $"verified-{source.Id:N}",
+            ProviderSpendReceiptVerified = true,
+            ProviderSpendReceiptVerifiedAt = DateTime.UtcNow,
+            ProviderSpendReceiptKind = nameof(ProviderSpendReceiptKind.FinalCost),
+            ProviderSpendReceiptCurrency = UsageCurrencies.Usd,
+            ProviderSpendReceiptSource = nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse),
+            ProviderSpendReceiptDigest = new string('A', 64),
+            ActualProviderCostUsd = 0.21m,
+            ActualProviderCostKnown = true,
+            StartedAt = DateTime.UtcNow.AddMinutes(-1),
+            CompletedAt = DateTime.UtcNow,
+        };
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(verified));
+        db.GenerationProviderAttempts.Add(verified);
+        await db.SaveChangesAsync();
+
+        await AssertProviderReceiptRequiredAsync(client, source.Id);
+        var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == source.Id);
+        Assert.False(reservation.ProviderCostKnown);
+        Assert.Equal(0m, reservation.ProviderCostUsd);
+    }
+
     private async Task<GenerationJobDto> CreateTerminalSourceWithAttemptAsync(
         HttpClient client,
         Guid workspaceId,

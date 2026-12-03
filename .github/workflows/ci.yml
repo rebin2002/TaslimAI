@@ -115,7 +115,21 @@ jobs:
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
       - name: Install multilingual PDF fonts and extraction tools
-        run: sudo apt-get install -y --no-install-recommends poppler-utils fonts-noto-cjk
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(poppler-utils fonts-noto-cjk)
+          download=(sudo apt-get --download-only --assume-yes --no-install-recommends install)
+          if ! timeout --kill-after=10s 3m "${download[@]}" "${packages[@]}"; then
+            # The hosted runner's Azure mirror can stall during the large font download.
+            # APT verifies the same packages against its signed indexes on the Ubuntu archive.
+            mirrors=/etc/apt/apt-mirrors.txt
+            if [[ -f "$mirrors" ]]; then
+              printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee "$mirrors" >/dev/null
+            fi
+            timeout --kill-after=10s 5m "${download[@]}" "${packages[@]}"
+          fi
+          sudo apt-get --no-download --assume-yes --no-install-recommends install "${packages[@]}"
       - name: Audit production NuGet dependencies
         shell: bash
         run: |
