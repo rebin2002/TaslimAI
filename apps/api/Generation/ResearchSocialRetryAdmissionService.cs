@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
@@ -25,6 +26,9 @@ public sealed class ResearchSocialRetryAdmissionService(
     IUsageCostControl usageCostControl,
     IGenerationCostGuardrailService costGuardrails,
     IOptions<ResearchGenerationOptions> researchOptions,
+    IOptions<AiOptions> aiOptions,
+    AiModelCatalog modelCatalog,
+    IAiModelRouter modelRouter,
     IOptions<SocialGenerationOptions> socialOptions,
     IDataProtectionProvider protectionProvider,
     TimeProvider timeProvider)
@@ -299,7 +303,9 @@ public sealed class ResearchSocialRetryAdmissionService(
             || usageRow.ProviderCostUsd != priorVerifiedSpend)
             return ProviderProofRequired();
 
-        var estimate = EstimateFor(expectedJobType);
+        var estimate = EstimateFor(source, out var estimateError);
+        if (estimateError is not null)
+            return CurrentRetryEvaluation.Reject(estimateError.StatusCode, estimateError.Code, estimateError.Message);
         var usagePreflight = await usageCostControl.CheckPreflightAsync(source.WorkspaceId, feature, estimate.AmountUsd, cancellationToken);
         if (!usagePreflight.Allowed)
             return CurrentRetryEvaluation.Reject(StatusCodes.Status429TooManyRequests,
@@ -346,15 +352,58 @@ public sealed class ResearchSocialRetryAdmissionService(
         GenerationJobErrorCodes.ProviderOutcomeRetryBlocked,
         "Prior provider exposure is unresolved. Every possibly dispatched attempt needs a unique matching persisted verified receipt, or durable proof that it was not dispatched; the reservation remains held.");
 
-    private GenerationCostEstimate EstimateFor(string jobType)
+    private GenerationCostEstimate EstimateFor(GenerationJob source, out RetryEstimateError? error)
     {
-        if (string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase))
+        error = null;
+        if (string.Equals(source.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase))
         {
             var options = researchOptions.Value;
-            var amount = ResearchGenerationCostEstimator.Estimate(options);
-            return amount.HasValue
-                ? new GenerationCostEstimate(true, amount, UsageCurrencies.Usd, options.PricingVersion, null, options.PricingSource, [])
-                : GenerationCostEstimate.Unknown("research_rate_missing");
+            if (!ResearchGenerationContractMapper.TryDeserializeInput(source.InputJson, out var input)
+                || input is null
+                || input.Question is null
+                || input.Title is null
+                || input.Depth is null
+                || input.ReportType is null
+                || input.Language is null
+                || input.PreferredDomains is null
+                || input.ExcludedDomains is null
+                || input.AttachmentIds is null)
+            {
+                error = new RetryEstimateError(StatusCodes.Status400BadRequest,
+                    GenerationJobErrorCodes.ResearchRequestInvalid, "The research request is invalid.");
+                return GenerationCostEstimate.Unknown("research_request_invalid");
+            }
+
+            try
+            {
+                ResearchGenerationRequestValidator.Validate(input, options);
+            }
+            catch (ResearchRequestValidationException exception)
+            {
+                error = new RetryEstimateError(StatusCodes.Status400BadRequest, exception.Code, exception.Message);
+                return GenerationCostEstimate.Unknown("research_request_invalid");
+            }
+
+            if (input.WorkspaceId != source.WorkspaceId || input.ProjectId != source.ProjectId)
+            {
+                error = new RetryEstimateError(StatusCodes.Status400BadRequest,
+                    GenerationJobErrorCodes.ResearchRequestInvalid, "The research request scope does not match its source job.");
+                return GenerationCostEstimate.Unknown("research_request_scope_mismatch");
+            }
+            if (input.AttachmentIds.Any(id => id == Guid.Empty))
+            {
+                error = new RetryEstimateError(StatusCodes.Status400BadRequest,
+                    GenerationJobErrorCodes.ResearchSourceUnavailable, "One or more selected source files are unavailable.");
+                return GenerationCostEstimate.Unknown("research_source_unavailable");
+            }
+
+            var quote = ResearchGenerationCostEstimator.Quote(
+                options, input.UseWebSources, modelRouter, modelCatalog, aiOptions.Value.OpenAI.BaseUrl);
+            if (!quote.IsKnown || quote.AmountUsd is null)
+                error = new RetryEstimateError(StatusCodes.Status503ServiceUnavailable,
+                    ResearchGenerationErrorCodes.PricingUnavailable,
+                    "Research pricing is not configured for every enabled provider stage.");
+            return quote;
         }
 
         var socialOptionsValue = socialOptions.Value;
@@ -363,6 +412,8 @@ public sealed class ResearchSocialRetryAdmissionService(
             ? new GenerationCostEstimate(true, socialAmount, UsageCurrencies.Usd, null, null, null, [])
             : GenerationCostEstimate.Unknown("social_rate_missing");
     }
+
+    private sealed record RetryEstimateError(int StatusCode, string Code, string Message);
 
     private static UsageFeature FeatureFor(string jobType) =>
         string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)

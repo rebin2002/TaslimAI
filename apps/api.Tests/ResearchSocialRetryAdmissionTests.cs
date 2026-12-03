@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -21,6 +22,25 @@ namespace Taslim.Api.Tests;
 public class ResearchSocialRetryAdmissionFactory : GenerationJobsApiFactory
 {
     protected override bool WorkerEnabled => false;
+
+    internal static string ValidResearchInputJson(Guid workspaceId) => ResearchGenerationContractMapper.SerializeInput(
+        ResearchGenerationContractMapper.ToInput(new ResearchGenerationRequest
+        {
+            WorkspaceId = workspaceId,
+            Question = "Synthetic retry quote question",
+            UseWebSources = true,
+        }));
+
+    internal static GenerationCostEstimate RouteAwareResearchQuote(IServiceProvider services, bool useWebSources)
+    {
+        var options = services.GetRequiredService<IOptions<ResearchGenerationOptions>>().Value;
+        return ResearchGenerationCostEstimator.Quote(
+            options,
+            useWebSources,
+            services.GetRequiredService<IAiModelRouter>(),
+            services.GetRequiredService<AiModelCatalog>(),
+            services.GetRequiredService<IOptions<AiOptions>>().Value.OpenAI.BaseUrl);
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -51,7 +71,28 @@ public sealed class ResearchSocialRetryCapFactory : ResearchSocialRetryAdmission
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
         builder.UseSetting("UsageControls:GuardrailsEnabled", "true");
-        builder.UseSetting("UsageControls:DailyWorkspaceProviderCostCeilingUsd", "0.50");
+        builder.UseSetting("UsageControls:DailyWorkspaceProviderCostCeilingUsd", "1.25");
+    }
+}
+
+public sealed class ResearchSocialRetryTightCapFactory : ResearchSocialRetryAdmissionFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
+        builder.UseSetting("UsageControls:GuardrailsEnabled", "true");
+        builder.UseSetting("UsageControls:DailyWorkspaceProviderCostCeilingUsd", "0.5");
+    }
+}
+
+public sealed class ResearchSocialRetryUnknownPricingFactory : ResearchSocialRetryAdmissionFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("ResearchGeneration:SearchModel", "unpriced-research-search-model");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
     }
 }
 
@@ -398,7 +439,9 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
         Assert.NotNull(quote);
         Assert.Equal(0.40m, quote.PriorVerifiedProviderSpendUsd);
         Assert.True(quote.ConfirmationRequired);
-        Assert.Equal(0.06m, quote.EstimatedNextAttemptProviderCostUsd);
+        var expectedQuote = ResearchSocialRetryAdmissionFactory.RouteAwareResearchQuote(factory.Services, useWebSources: true);
+        Assert.True(expectedQuote.IsKnown);
+        Assert.Equal(expectedQuote.AmountUsd, quote.EstimatedNextAttemptProviderCostUsd);
 
         using var unconfirmed = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry", quote.ConfirmationToken,
             confirmed: false, "verified-retry-unconfirmed");
@@ -659,7 +702,7 @@ public sealed class ResearchSocialRetryExplicitConfirmationTests(ResearchSocialR
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType = GenerationJobTypes.ResearchGenerate,
-            inputJson = "{}",
+            inputJson = ResearchSocialRetryAdmissionFactory.ValidResearchInputJson(auth.PersonalWorkspace.Id),
             title = "Synthetic non-dispatch confirmation source",
         });
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
@@ -741,7 +784,7 @@ public sealed class ResearchSocialRetryExplicitConfirmationTests(ResearchSocialR
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType = GenerationJobTypes.ResearchGenerate,
-            inputJson = "{}",
+            inputJson = ResearchSocialRetryAdmissionFactory.ValidResearchInputJson(auth.PersonalWorkspace.Id),
             title = "Synthetic retry source",
         });
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
@@ -769,7 +812,9 @@ public sealed class ResearchSocialRetryExplicitConfirmationTests(ResearchSocialR
         var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
         Assert.NotNull(quote);
         Assert.True(quote.ConfirmationRequired);
-        Assert.Equal(0.06m, quote.EstimatedNextAttemptProviderCostUsd);
+        var expectedQuote = ResearchSocialRetryAdmissionFactory.RouteAwareResearchQuote(factory.Services, useWebSources: true);
+        Assert.True(expectedQuote.IsKnown);
+        Assert.Equal(expectedQuote.AmountUsd, quote.EstimatedNextAttemptProviderCostUsd);
 
         using var unconfirmed = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry", quote.ConfirmationToken, confirmed: false, "retry-not-confirmed");
         Assert.Equal(HttpStatusCode.BadRequest, unconfirmed.StatusCode);
@@ -787,9 +832,9 @@ public sealed class ResearchSocialRetryExplicitConfirmationTests(ResearchSocialR
         var resultDb = resultScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Equal(1, await resultDb.GenerationJobs.CountAsync(job => job.RetryOfJobId == sourceId));
         var retry = await resultDb.GenerationJobs.SingleAsync(job => job.RetryOfJobId == sourceId);
-        Assert.Equal(0.06m, retry.EstimatedProviderCostUsd);
+        Assert.Equal(expectedQuote.AmountUsd, retry.EstimatedProviderCostUsd);
         var retryUsage = await resultDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == retry.Id);
-        Assert.Equal(0.06m, retryUsage.EstimatedProviderCostUsd);
+        Assert.Equal(expectedQuote.AmountUsd, retryUsage.EstimatedProviderCostUsd);
     }
 
     private static async Task<AuthResponse> RegisterAsync(HttpClient client)
@@ -856,7 +901,9 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
         Assert.NotNull(quote);
         Assert.True(quote.ConfirmationRequired);
         Assert.Equal(0.05m, quote.PriorVerifiedProviderSpendUsd);
-        Assert.Equal(0.06m, quote.EstimatedNextAttemptProviderCostUsd);
+        var expectedQuote = ResearchSocialRetryAdmissionFactory.RouteAwareResearchQuote(factory.Services, useWebSources: true);
+        Assert.True(expectedQuote.IsKnown);
+        Assert.Equal(expectedQuote.AmountUsd, quote.EstimatedNextAttemptProviderCostUsd);
 
         using (var scope = factory.Services.CreateScope())
         {
@@ -871,7 +918,7 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
                 Provider = "synthetic",
                 Model = "synthetic",
                 Status = UsageTransactionStatus.Completed,
-                ProviderCostUsd = 0.45m,
+                ProviderCostUsd = 1.20m,
                 ProviderCostKnown = true,
                 Currency = UsageCurrencies.Usd,
                 CostBasis = UsageCostBasis.Actual,
@@ -891,7 +938,70 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
         Assert.Equal(2, await verifyDb.UsageTransactions.CountAsync(row => row.WorkspaceId == auth.PersonalWorkspace.Id));
     }
 
-    private static async Task<AuthResponse> RegisterAsync(HttpClient client)
+    [Fact]
+    public async Task Confirmed_paid_retry_with_room_under_cap_reserves_the_current_whole_request_quote()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        using var create = await PostAsync(client, "/api/research-generation/jobs", $"research-funded-source-{Guid.NewGuid():N}", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "A funded whole-quote retry question",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+        Assert.Equal(HttpStatusCode.Accepted, create.StatusCode);
+        var created = await create.Content.ReadFromJsonAsync<CreateResearchGenerationResponse>();
+        Assert.NotNull(created);
+        var sourceId = created.Job.Id;
+        var expectedQuote = ResearchSocialRetryAdmissionFactory.RouteAwareResearchQuote(factory.Services, useWebSources: true);
+        var outputOnlyEstimate = ResearchGenerationCostEstimator.Estimate(
+            factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<ResearchGenerationOptions>>().Value);
+        Assert.True(expectedQuote.IsKnown);
+        Assert.NotNull(expectedQuote.AmountUsd);
+        Assert.NotEqual(outputOnlyEstimate, expectedQuote.AmountUsd);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
+            Assert.Equal(expectedQuote.AmountUsd, source.EstimatedProviderCostUsd);
+            source.Status = GenerationJobStatus.Failed;
+            source.ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed;
+            source.FailedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+        }
+        await AddVerifiedAttemptAsync(factory, sourceId, 0.05m);
+
+        using var quoteResponse = await client.GetAsync($"/api/research-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
+        Assert.NotNull(quote);
+        Assert.True(quote.ConfirmationRequired);
+        Assert.Equal(0.05m, quote.PriorVerifiedProviderSpendUsd);
+        Assert.Equal(expectedQuote.AmountUsd, quote.EstimatedNextAttemptProviderCostUsd);
+
+        using var confirmed = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry",
+            quote.ConfirmationToken, confirmed: true, "funded-whole-quote-retry");
+        Assert.Equal(HttpStatusCode.Accepted, confirmed.StatusCode);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var child = await verifyDb.GenerationJobs.SingleAsync(job => job.RetryOfJobId == sourceId);
+        Assert.Equal(expectedQuote.AmountUsd, child.EstimatedProviderCostUsd);
+        var childUsage = await verifyDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == child.Id);
+        Assert.Equal(expectedQuote.AmountUsd, childUsage.EstimatedProviderCostUsd);
+        var originalUsage = await verifyDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == sourceId);
+        Assert.Equal(UsageTransactionStatus.Failed, originalUsage.Status);
+        Assert.True(originalUsage.ProviderCostKnown);
+        Assert.Equal(0.05m, originalUsage.ProviderCostUsd);
+        Assert.Equal(UsageCostBasis.Actual, originalUsage.CostBasis);
+        var originalAttempt = await verifyDb.GenerationProviderAttempts.SingleAsync(row => row.GenerationJobId == sourceId);
+        Assert.True(originalAttempt.ProviderSpendReceiptVerified);
+        Assert.NotNull(originalAttempt.ProviderSpendReceiptId);
+    }
+
+    internal static async Task<AuthResponse> RegisterAsync(HttpClient client)
     {
         using var response = await PostAsync(client, "/api/auth/register", "register", new
         {
@@ -904,7 +1014,7 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
         return (await response.Content.ReadFromJsonAsync<AuthResponse>())!;
     }
 
-    private static async Task<HttpResponseMessage> PostAsync(HttpClient client, string path, string idempotencyKey, object? payload = null)
+    internal static async Task<HttpResponseMessage> PostAsync(HttpClient client, string path, string idempotencyKey, object? payload = null)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
         using var request = new HttpRequestMessage(HttpMethod.Post, path);
@@ -914,10 +1024,10 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
         return await client.SendAsync(request);
     }
 
-    private static async Task<HttpResponseMessage> PostRetryAsync(HttpClient client, string path, string token, bool confirmed, string idempotencyKey) =>
+    internal static async Task<HttpResponseMessage> PostRetryAsync(HttpClient client, string path, string token, bool confirmed, string idempotencyKey) =>
         await PostAsync(client, path, idempotencyKey, new { confirmationToken = token, confirmed });
 
-    private static async Task AddVerifiedAttemptAsync(ResearchSocialRetryCapFactory factory, Guid sourceId, decimal amountUsd)
+    internal static async Task AddVerifiedAttemptAsync(ResearchSocialRetryAdmissionFactory factory, Guid sourceId, decimal amountUsd)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -930,7 +1040,8 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
             Provider = "synthetic-cap-provider", Model = "synthetic-model",
             ProviderAccountKey = $"synthetic-cap-account:{source.WorkspaceId:N}",
             Status = GenerationProviderAttemptStatus.SpendPending, ResultClassification = "SpendPending",
-            Currency = UsageCurrencies.Usd, EstimatedProviderCostUsd = 0.06m, EstimatedProviderCostKnown = true,
+            Currency = UsageCurrencies.Usd, EstimatedProviderCostUsd = source.EstimatedProviderCostUsd,
+            EstimatedProviderCostKnown = source.EstimatedProviderCostKnown.GetValueOrDefault(),
             StartedAt = DateTime.UtcNow.AddMinutes(-1),
         };
         db.GenerationProviderAttempts.Add(attempt);
@@ -943,5 +1054,156 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
         var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
         Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(attempt, receipt,
             GenerationProviderAttemptStatus.Failed, source.ErrorCode, CancellationToken.None));
+    }
+}
+
+public sealed class ResearchSocialRetryTightCapTests(ResearchSocialRetryTightCapFactory factory)
+    : IClassFixture<ResearchSocialRetryTightCapFactory>
+{
+    [Fact]
+    public async Task Whole_request_quote_rejects_a_retry_when_the_cap_fits_only_the_legacy_output_estimate()
+    {
+        using var client = factory.CreateClient();
+        var auth = await ResearchSocialRetryCurrentCapTests.RegisterAsync(client);
+        var options = factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<ResearchGenerationOptions>>().Value;
+        var legacyOutputOnlyUsd = ResearchGenerationCostEstimator.Estimate(options);
+        var fullQuote = ResearchSocialRetryAdmissionFactory.RouteAwareResearchQuote(factory.Services, useWebSources: true);
+        Assert.True(fullQuote.IsKnown);
+        Assert.NotNull(legacyOutputOnlyUsd);
+        Assert.NotNull(fullQuote.AmountUsd);
+        Assert.True(legacyOutputOnlyUsd.Value < 0.5m);
+        Assert.True(0.5m < fullQuote.AmountUsd.Value);
+        Assert.True(0.05m + legacyOutputOnlyUsd.Value <= 0.5m);
+        Assert.True(0.05m + fullQuote.AmountUsd.Value > 0.5m);
+
+        var sourceId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        var inputJson = ResearchSocialRetryAdmissionFactory.ValidResearchInputJson(auth.PersonalWorkspace.Id);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            db.GenerationJobs.Add(new GenerationJob
+            {
+                Id = sourceId,
+                WorkspaceId = auth.PersonalWorkspace.Id,
+                CreatedByUserId = auth.User.Id,
+                JobType = GenerationJobTypes.ResearchGenerate,
+                Status = GenerationJobStatus.Failed,
+                Title = "Synthetic tight-cap Research retry source",
+                InputJson = inputJson,
+                EstimatedProviderCostUsd = fullQuote.AmountUsd,
+                EstimatedProviderCostKnown = true,
+                CostEstimateJson = fullQuote.ToJson(),
+                ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed,
+                CreatedAt = now.AddMinutes(-2),
+                FailedAt = now,
+                ConcurrencyToken = Guid.NewGuid(),
+            });
+            db.UsageTransactions.Add(new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = auth.PersonalWorkspace.Id,
+                UserId = auth.User.Id,
+                GenerationJobId = sourceId,
+                RequestId = $"generation:{sourceId:N}",
+                Feature = UsageFeature.Research,
+                Provider = "synthetic",
+                Model = "synthetic-research",
+                Status = UsageTransactionStatus.Failed,
+                EstimatedProviderCostUsd = fullQuote.AmountUsd,
+                CostEstimateJson = fullQuote.ToJson(),
+                ProviderCostUsd = 0.05m,
+                ProviderCostKnown = true,
+                Currency = UsageCurrencies.Usd,
+                CostBasis = UsageCostBasis.Actual,
+                IsBillable = false,
+                ChargedAmount = 0m,
+                ReversedAmount = 0m,
+                CreatedAt = now.AddMinutes(-1),
+            });
+            await db.SaveChangesAsync();
+        }
+        await ResearchSocialRetryCurrentCapTests.AddVerifiedAttemptAsync(factory, sourceId, 0.05m);
+
+        using var quoteResponse = await client.GetAsync($"/api/research-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.TooManyRequests, quoteResponse.StatusCode);
+        var quoteError = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal("DAILY_COST_CEILING_EXCEEDED", quoteError?.Error.Code);
+
+        using var genericRetry = await ResearchSocialRetryCurrentCapTests.PostAsync(
+            client, $"/api/generation/jobs/{sourceId}/retry", "generic-tight-cap-retry");
+        Assert.Equal(HttpStatusCode.TooManyRequests, genericRetry.StatusCode);
+        var genericError = await genericRetry.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal("DAILY_COST_CEILING_EXCEEDED", genericError?.Error.Code);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(1, await verifyDb.GenerationJobs.CountAsync(job => job.WorkspaceId == auth.PersonalWorkspace.Id));
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+        Assert.Equal(1, await verifyDb.UsageTransactions.CountAsync(row => row.WorkspaceId == auth.PersonalWorkspace.Id));
+        var originalUsage = await verifyDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == sourceId);
+        Assert.Equal(UsageTransactionStatus.Failed, originalUsage.Status);
+        Assert.True(originalUsage.ProviderCostKnown);
+        Assert.Equal(0.05m, originalUsage.ProviderCostUsd);
+    }
+}
+
+public sealed class ResearchSocialRetryUnknownPricingTests(ResearchSocialRetryUnknownPricingFactory factory)
+    : IClassFixture<ResearchSocialRetryUnknownPricingFactory>
+{
+    [Fact]
+    public async Task Unknown_whole_request_pricing_matches_first_admission_and_never_creates_a_retry_hold()
+    {
+        using var client = factory.CreateClient();
+        var auth = await ResearchSocialRetryCurrentCapTests.RegisterAsync(client);
+        using var create = await ResearchSocialRetryCurrentCapTests.PostAsync(client, "/api/generation/jobs", $"research-unknown-price-source-{Guid.NewGuid():N}", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            jobType = GenerationJobTypes.ResearchGenerate,
+            inputJson = ResearchSocialRetryAdmissionFactory.ValidResearchInputJson(auth.PersonalWorkspace.Id),
+            title = "Synthetic unknown-price Research retry source",
+        });
+        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+        var sourceJob = await create.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(sourceJob);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceJob.Id);
+            source.Status = GenerationJobStatus.Failed;
+            source.ErrorCode = GenerationJobErrorCodes.Poisoned;
+            source.FailedAt = DateTime.UtcNow;
+            source.ClaimExpiresAt = null;
+            var usage = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == source.Id);
+            usage.Status = UsageTransactionStatus.Failed;
+            usage.ProviderCostKnown = true;
+            usage.ProviderCostUsd = 0m;
+            usage.Currency = UsageCurrencies.Usd;
+            usage.CostBasis = UsageCostBasis.Actual;
+            usage.IsBillable = false;
+            usage.ChargedAmount = 0m;
+            usage.ReversedAmount = 0m;
+            usage.BillableAt = null;
+            await db.SaveChangesAsync();
+        }
+
+        using var quoteResponse = await client.GetAsync($"/api/research-generation/jobs/{sourceJob.Id}/retry-quote");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, quoteResponse.StatusCode);
+        var quoteError = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(ResearchGenerationErrorCodes.PricingUnavailable, quoteError?.Error.Code);
+
+        using var genericRetry = await ResearchSocialRetryCurrentCapTests.PostAsync(
+            client, $"/api/generation/jobs/{sourceJob.Id}/retry", "generic-unknown-price-retry");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, genericRetry.StatusCode);
+        var genericError = await genericRetry.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(ResearchGenerationErrorCodes.PricingUnavailable, genericError?.Error.Code);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(1, await verifyDb.GenerationJobs.CountAsync(job => job.WorkspaceId == auth.PersonalWorkspace.Id));
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceJob.Id));
+        Assert.Equal(1, await verifyDb.UsageTransactions.CountAsync(row => row.WorkspaceId == auth.PersonalWorkspace.Id));
     }
 }

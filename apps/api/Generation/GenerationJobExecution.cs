@@ -1868,6 +1868,8 @@ public sealed class GenerationJobWorker(
                 if (schedule.RecoveryDue(now))
                 {
                     await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, stoppingToken);
+                    await scope.ServiceProvider.GetRequiredService<ProviderSpendPendingSettlementService>()
+                        .ReconcileSuccessfulPendingAsync(stoppingToken);
                     schedule.ScheduleNextRecovery(now);
                 }
                 var job = await ClaimAsync(db, stoppingToken);
@@ -2496,6 +2498,7 @@ public sealed class GenerationJobWorker(
             var progress = new SerializedProgress(value => UpdateProgressSafelyAsync(claimedJob.Id, claimedJob.ConcurrencyToken, value, stoppingToken));
             var result = await handler.ExecuteAsync(claimedJob, progress, cancellation.Token);
             providerUsage = result.Usage;
+            CaptureAdapterUsageHint(providerAttempt, providerUsage);
             if (providerAttempt is not null)
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
@@ -2809,9 +2812,12 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             if (providerAttempt is not null
                 && providerSpendReceipt is null
                 && !IsProvenPreDispatchFailure(exception))
+            {
+                CaptureAdapterUsageHint(providerAttempt, failureUsage);
                 providerSpendReceipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(providerAttempt)
                     ?? await budget.VerifyProviderSpendReceiptAsync(
                         claimedJob, providerAttempt, failureUsage, CancellationToken.None);
+            }
             if (string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase))
             {
                 var stage = (exception as DocumentGenerationStageException)?.Stage ?? DocumentGenerationStages.Execution;
@@ -3234,6 +3240,17 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         || exception is MovieDialogueVoiceProviderUnavailableException
         || exception is VoiceProviderConfigurationException
         || exception is DocumentGenerationStageException { Stage: DocumentGenerationStages.Validation };
+
+    private static void CaptureAdapterUsageHint(GenerationProviderAttempt? attempt, AiUsageMetadata? usage)
+    {
+        if (attempt is null || usage is null) return;
+        // This bounded field is only an untrusted verifier hint, never a receipt or a
+        // source of actual cost. It preserves stage evidence for late authenticated
+        // readback without allowing arbitrary provider metadata to exceed the column.
+        if (attempt.SafeMetadataJson is null && usage.SafeMetadataJson is { Length: <= 8_000 } metadata)
+            attempt.SafeMetadataJson = metadata;
+        attempt.LatencyMs = usage.LatencyMs;
+    }
 
     private static async Task<bool> FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job, string code, string message, AiUsageMetadata? providerUsage, Guid concurrencyToken, CancellationToken cancellationToken, IGenerationBudgetService? budget = null, GenerationProviderAttempt? unresolvedAttempt = null, bool providerWasDispatched = true, VerifiedProviderSpendReceipt? verifiedReceipt = null)
     {

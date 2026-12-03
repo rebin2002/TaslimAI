@@ -512,6 +512,13 @@ internal sealed class OpenAiSearchResponseHandler(ResearchMultiStageUsageAccount
         Interlocked.Increment(ref requestCount);
         Assert.Equal("https://unit.test/v1/responses", request.RequestUri?.ToString());
         Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+        using (var payload = JsonDocument.Parse(request.Content!.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult()))
+        {
+            Assert.Equal(1, payload.RootElement.GetProperty("max_tool_calls").GetInt32());
+            Assert.Equal(6_000, payload.RootElement.GetProperty("max_output_tokens").GetInt32());
+            Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
+            Assert.Equal("default", payload.RootElement.GetProperty("tools")[0].GetProperty("return_token_budget").GetString());
+        }
         switch (scenario)
         {
             case ResearchMultiStageUsageAccountingTests.ResearchSearchScenario.SearchTimedOut:
