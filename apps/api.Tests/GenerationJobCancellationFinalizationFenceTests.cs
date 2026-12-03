@@ -97,9 +97,9 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
     }
 
     [Theory]
-    [InlineData("USD", true)]
-    [InlineData("EUR", false)]
-    public async Task Late_failure_uses_the_reported_USD_receipt_only_on_the_cancelled_presentation_attempt(string currency, bool known)
+    [InlineData("USD")]
+    [InlineData("EUR")]
+    public async Task Adapter_only_cost_telemetry_keeps_cancelled_attempt_and_customer_charge_pending(string currency)
     {
         var token = Guid.NewGuid();
         var job = TrackedJob(SeedRunningJob(cancellationRequested: true, concurrencyToken: token));
@@ -107,19 +107,81 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         {
             Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = token, AttemptNumber = 1,
             IdempotencyKey = $"attempt:{job.Id:N}", FinalizationKey = $"final:{job.Id:N}",
+            Provider = MatchingPresentationSpendReceiptVerifier.ProviderKey,
+            ProviderAccountKey = "synthetic-presentation-account",
             Status = GenerationProviderAttemptStatus.Started, StartedAt = DateTime.UtcNow,
         };
         db.GenerationProviderAttempts.Add(attempt);
         await db.SaveChangesAsync();
         var usage = new RecordingUsageService();
+        var adapterTelemetry = ProviderUsage with { Currency = currency };
         await GenerationJobWorker.FailAsync(db, usage, job, GenerationJobErrorCodes.PresentationRenderFailed, "failed",
-            ProviderUsage with { Currency = currency }, token, CancellationToken.None, Budget, attempt);
+            adapterTelemetry, token, CancellationToken.None, Budget, attempt);
+
+        var settled = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, settled.Status);
+        Assert.Equal(nameof(GenerationProviderAttemptStatus.SpendPending), settled.ResultClassification);
+        Assert.Equal(GenerationJobErrorCodes.Cancelled, settled.FailureCode);
+        Assert.False(settled.ActualProviderCostKnown);
+        Assert.Null(settled.ActualProviderCostUsd);
+        Assert.False(settled.ProviderSpendReceiptVerified);
+        Assert.Null(settled.ProviderSpendReceiptId);
+        Assert.NotNull(settled.CompletedAt);
+
+        Assert.Equal(new[] { "begin", "pending-telemetry" }, usage.Calls);
+        Assert.Equal(currency, usage.PendingTelemetry!.Currency);
+        Assert.Equal(ProviderUsage.ActualCost, usage.PendingTelemetry.ActualCost);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.LastTransaction!.Status);
+        Assert.Equal(0m, usage.LastTransaction.ChargedAmount);
+        Assert.False(usage.LastTransaction.IsBillable);
+    }
+
+    [Fact]
+    public async Task Matching_authenticated_receipt_settles_receipt_cost_instead_of_adapter_telemetry()
+    {
+        const decimal adapterReportedCost = 0.025m;
+        const decimal authenticatedReceiptCost = 0.0031m;
+        var token = Guid.NewGuid();
+        var job = TrackedJob(SeedRunningJob(cancellationRequested: true, concurrencyToken: token));
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = token, AttemptNumber = 1,
+            IdempotencyKey = $"attempt:{job.Id:N}", FinalizationKey = $"final:{job.Id:N}",
+            Provider = MatchingPresentationSpendReceiptVerifier.ProviderKey,
+            ProviderAccountKey = "synthetic-presentation-account",
+            Status = GenerationProviderAttemptStatus.Started, StartedAt = DateTime.UtcNow,
+        };
+        db.GenerationProviderAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+        var adapterTelemetry = ProviderUsage with { ActualCost = adapterReportedCost, Currency = "EUR" };
+        var budget = new GenerationBudgetService(db, Options.Create(new GenerationBudgetOptions()),
+            NullLogger<GenerationBudgetService>.Instance,
+            new IProviderSpendReceiptVerifier[] { new MatchingPresentationSpendReceiptVerifier(authenticatedReceiptCost) });
+        var receipt = await budget.VerifyProviderSpendReceiptAsync(job, attempt, adapterTelemetry);
+        Assert.NotNull(receipt);
+        Assert.Equal(ProviderSpendReceiptSource.AuthenticatedProviderResponse, receipt!.Source);
+        Assert.Equal(authenticatedReceiptCost, receipt.FinalCostUsd);
+
+        var usage = new RecordingUsageService();
+        await GenerationJobWorker.FailAsync(db, usage, job, GenerationJobErrorCodes.PresentationRenderFailed, "failed",
+            adapterTelemetry, token, CancellationToken.None, budget, attempt, verifiedReceipt: receipt);
 
         var settled = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
         Assert.Equal(GenerationProviderAttemptStatus.Cancelled, settled.Status);
-        Assert.Equal(known, settled.ActualProviderCostKnown);
-        Assert.Equal(known ? ProviderUsage.ActualCost : null, settled.ActualProviderCostUsd);
+        Assert.Equal(nameof(GenerationProviderAttemptStatus.Cancelled), settled.ResultClassification);
+        Assert.True(settled.ActualProviderCostKnown);
+        Assert.Equal(authenticatedReceiptCost, settled.ActualProviderCostUsd);
+        Assert.Equal(UsageCurrencies.Usd, settled.Currency);
+        Assert.True(settled.ProviderSpendReceiptVerified);
+        Assert.Equal(receipt.ReceiptId, settled.ProviderSpendReceiptId);
+        Assert.Equal(nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse), settled.ProviderSpendReceiptSource);
         Assert.Equal(new[] { "begin", $"cancel:{GenerationJobErrorCodes.PresentationCancelled}" }, usage.Calls);
+        Assert.Equal(authenticatedReceiptCost, usage.CancellationUsage!.ActualCost);
+        Assert.Equal(UsageCurrencies.Usd, usage.CancellationUsage.Currency);
+        Assert.Equal(UsageTransactionStatus.Cancelled, usage.LastTransaction!.Status);
+        Assert.Equal(0m, usage.LastTransaction.ChargedAmount);
+        Assert.False(usage.LastTransaction.IsBillable);
+        Assert.Null(usage.PendingTelemetry);
     }
 
     [Fact]
@@ -228,18 +290,25 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
     private sealed class RecordingUsageService : IGenerationJobUsageService
     {
         public List<string> Calls { get; } = [];
+        public UsageTransaction? LastTransaction { get; private set; }
+        public AiUsageMetadata? PendingTelemetry { get; private set; }
+        public AiUsageMetadata? CancellationUsage { get; private set; }
 
         public Task<UsageTransaction> BeginAsync(GenerationJob job, decimal? estimatedProviderCostUsd = null, CancellationToken cancellationToken = default)
         {
             Calls.Add("begin");
-            return Task.FromResult(new UsageTransaction
+            LastTransaction = new UsageTransaction
             {
                 Id = Guid.NewGuid(),
                 WorkspaceId = job.WorkspaceId,
                 UserId = job.CreatedByUserId,
                 GenerationJobId = job.Id,
                 RequestId = $"generation:{job.Id:N}",
-            });
+                Status = UsageTransactionStatus.Pending,
+                ChargedAmount = 0m,
+                IsBillable = false,
+            };
+            return Task.FromResult(LastTransaction);
         }
 
         public Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, bool hasBillableAsset = true, CancellationToken cancellationToken = default)
@@ -254,10 +323,53 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
             return Task.CompletedTask;
         }
 
-        public Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default)
+        public Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
+        {
+            Calls.Add("pending-telemetry");
+            PendingTelemetry = usage;
+            return Task.CompletedTask;
+        }
+
+        public Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default) =>
+            CancelAsync(transaction, cancellationCode, null, cancellationToken);
+
+        public Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
         {
             Calls.Add($"cancel:{cancellationCode}");
+            CancellationUsage = usage;
+            transaction.Status = UsageTransactionStatus.Cancelled;
+            transaction.ChargedAmount = 0m;
+            transaction.IsBillable = false;
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class MatchingPresentationSpendReceiptVerifier(decimal finalCostUsd) : IProviderSpendReceiptVerifier
+    {
+        public const string ProviderKey = "synthetic-presentation-provider";
+
+        public bool CanVerify(string providerKey) => string.Equals(providerKey, ProviderKey, StringComparison.Ordinal);
+
+        public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+            ProviderSpendReceiptVerificationRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(request.ProviderAccountKey))
+                return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+            return Task.FromResult<VerifiedProviderSpendReceipt?>(new VerifiedProviderSpendReceipt(
+                request.GenerationJobId,
+                request.ProviderAttemptId,
+                request.JobConcurrencyToken,
+                request.ProviderKey,
+                request.ProviderAccountKey,
+                request.ProviderExecutionId,
+                $"synthetic-presentation-receipt:{request.ProviderAttemptId:N}",
+                UsageCurrencies.Usd,
+                ProviderSpendReceiptKind.FinalCost,
+                finalCostUsd,
+                new string('B', 64),
+                ProviderSpendReceiptSource.AuthenticatedProviderResponse));
         }
     }
 }
