@@ -54,6 +54,7 @@ builder.Services.AddControllersWithViews(options =>
         // every double-submit rejection returns the same CSRF_VALIDATION_FAILED envelope.
         options.Filters.AddService<AntiforgeryFailureEnvelopeFilter>(
             AntiforgeryFailureEnvelopeFilter.EnvelopeOrder);
+        options.Filters.AddService<PublicFreeTierRuntimeAdmissionFilter>();
     })
     .ConfigureApiBehaviorOptions(options =>
     {
@@ -281,7 +282,14 @@ builder.Services.AddSingleton<IUpscalingProvider, UnavailableUpscalingProvider>(
 builder.Services.AddScoped<IProviderResilienceStore, EfProviderResilienceStore>();
 builder.Services.AddScoped<IProviderResilienceOrchestrator, ProviderResilienceOrchestrator>();
 builder.Services.AddScoped<IProviderBenchmarkService, ProviderBenchmarkService>();
-builder.Services.AddSingleton<IProviderCostGuard, AllowAllProviderCostGuard>();
+builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
+builder.Services.AddScoped(sp => sp.GetRequiredService<IOptions<PublicFreeTierPolicyOptions>>().Value);
+builder.Services.AddScoped<NpgsqlPublicFreeTierSpendLedger>();
+builder.Services.AddScoped<IPublicFreeTierSpendLedger>(sp =>
+    sp.GetRequiredService<NpgsqlPublicFreeTierSpendLedger>().BindToPrincipal(
+        sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.User ?? new ClaimsPrincipal()));
+builder.Services.AddScoped<PublicFreeTierRuntimeAdmissionFilter>();
+builder.Services.AddSingleton<IProviderCostGuard, ConfiguredProviderCostGuard>();
 builder.Services.AddSingleton(TimeProvider.System);
 // Academic Research Studio integration lane: Phase B evidence services + persistence and
 // the Phase C workflow engine over the shared context. The deterministic Plan handler is
@@ -307,6 +315,43 @@ builder.Services.AddScoped<IWaveLaunchProvider>(services =>
     string.IsNullOrWhiteSpace(services.GetRequiredService<AutopilotOptions>().BridgeBaseUrl)
         ? new NullWaveLaunchProvider()
         : services.GetRequiredService<ManusBridgeWaveLaunchProvider>());
+// Optional authenticated-user-wide Manus inventory. Disabled by default and
+// deliberately separate from the Autopilot master launch switch. A configured
+// identity must match the Bridge's actual user.me identity on every response;
+// a missing bearer credential or incomplete inventory fails closed before any
+// external Manus task can be launched.
+if (builder.Configuration.GetValue<bool>("Autopilot:GlobalInventory:Enabled", false))
+{
+    var bridgeTasksUrl = builder.Configuration["Autopilot:GlobalInventory:BridgeTasksUrl"];
+    var expectedManusUserId = builder.Configuration["Autopilot:GlobalInventory:ExpectedManusUserId"];
+    if (!Uri.TryCreate(bridgeTasksUrl, UriKind.Absolute, out var bridgeTasksUri)
+        || !string.Equals(bridgeTasksUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+        || !string.Equals(bridgeTasksUri.AbsolutePath, "/v1/tasks", StringComparison.Ordinal)
+        || !string.IsNullOrEmpty(bridgeTasksUri.Query)
+        || !string.IsNullOrEmpty(bridgeTasksUri.Fragment)
+        || !string.IsNullOrEmpty(bridgeTasksUri.UserInfo)
+        || string.IsNullOrWhiteSpace(expectedManusUserId)
+        || expectedManusUserId.Length > 256
+        || expectedManusUserId.Any(char.IsWhiteSpace)
+        || expectedManusUserId.Any(char.IsControl))
+        throw new InvalidOperationException("Autopilot global inventory requires a validated HTTPS BridgeTasksUrl and verified ExpectedManusUserId.");
+
+    builder.Services.AddScoped<IAutopilotGlobalTaskInventoryPageSource>(_ =>
+        new ManusBridgeUserWideTaskInventoryPageSource(
+            () => Environment.GetEnvironmentVariable("TASLIM_BRIDGE_TOKEN"),
+            bridgeTasksUri,
+            expectedManusUserId));
+    builder.Services.AddScoped(services =>
+        new AutopilotGlobalTaskInventoryReader(
+            services.GetRequiredService<IAutopilotGlobalTaskInventoryPageSource>(),
+            AutopilotGlobalTaskInventoryScopeIds.ManusBridgeAuthenticatedUserWide));
+    builder.Services.AddScoped(services =>
+        new AutopilotGlobalTaskSlotAllocator(
+            services.GetRequiredService<TaslimDbContext>(),
+            AutopilotGlobalTaskInventoryScopeIds.ManusBridgeAuthenticatedUserWide,
+            services.GetRequiredService<TimeProvider>(),
+            Math.Clamp(services.GetRequiredService<AutopilotOptions>().MaxConcurrency, 1, AutopilotGlobalTaskSlotAllocator.HardMaximum)));
+}
 builder.Services.AddScoped<IAutopilotNextWaveService, AutopilotNextWaveService>();
 if (builder.Configuration.GetValue("Autopilot:WatchdogEnabled", !builder.Environment.IsEnvironment("Testing")))
 {

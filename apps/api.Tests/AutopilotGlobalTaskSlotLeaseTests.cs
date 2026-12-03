@@ -99,6 +99,13 @@ public sealed class AutopilotGlobalTaskSlotLeaseTests : IAsyncLifetime
             Assert.All(results, item => Assert.True(item.ActiveSlotsObserved <= AutopilotGlobalTaskSlotAllocator.HardMaximum));
             Assert.DoesNotContain(results.Where(item => item.Outcome != AutopilotGlobalTaskSlotOutcomes.Reserved), item => item.MayCallProvider);
 
+            // Task.WhenAll preserves input order; pair each claim with its input ID.
+            var acceptedReservation = taskIds
+                .Zip(results, (taskId, result) => (TaskId: taskId, Result: result))
+                .First(item => item.Result.Outcome == AutopilotGlobalTaskSlotOutcomes.Reserved);
+            Assert.True(acceptedReservation.Result.SlotHeld);
+            Assert.True(acceptedReservation.Result.MayCallProvider);
+
             await using (var verify = new TaslimDbContext(pgOptions))
                 Assert.Equal(20, await verify.AutopilotWaveLaunchTasks.CountAsync(item =>
                     item.Status == AutopilotWaveLaunchStatuses.Launching || item.Status == AutopilotWaveLaunchStatuses.Launched));
@@ -107,17 +114,19 @@ public sealed class AutopilotGlobalTaskSlotLeaseTests : IAsyncLifetime
             string completionKey;
             await using (var db = new TaslimDbContext(pgOptions))
             {
-                var task = await db.AutopilotWaveLaunchTasks.SingleAsync(item => item.Id == taskIds[0]);
+                var task = await db.AutopilotWaveLaunchTasks.SingleAsync(item => item.Id == acceptedReservation.TaskId);
+                Assert.Equal(AutopilotWaveLaunchStatuses.Launching, task.Status);
+                Assert.Equal(1, task.LaunchAttempt);
                 completionKey = AutopilotGlobalTaskSlotIdentity.CreateIdempotencyKey(task.WaveKey, task.TaskKey);
-                var accepted = await CreateAllocator(db).RecordAcceptedAsync(taskIds[0], completionKey, externalId);
+                var accepted = await CreateAllocator(db).RecordAcceptedAsync(acceptedReservation.TaskId, completionKey, externalId);
                 Assert.True(accepted.SlotHeld);
             }
 
-            var completionEventId = await SeedCompletionEventAsync(taskIds[0], contextOptions: pgOptions);
+            var completionEventId = await SeedCompletionEventAsync(acceptedReservation.TaskId, contextOptions: pgOptions);
             var completions = await Task.WhenAll(Enumerable.Range(0, 2).Select(async _ =>
             {
                 await using var db = new TaslimDbContext(pgOptions);
-                return await CreateAllocator(db).CompleteVerifiedAsync(taskIds[0], completionKey, externalId, completionEventId);
+                return await CreateAllocator(db).CompleteVerifiedAsync(acceptedReservation.TaskId, completionKey, externalId, completionEventId);
             }));
             Assert.Single(completions, item => item.Outcome == AutopilotGlobalTaskSlotOutcomes.Completed);
             Assert.Single(completions, item => item.Outcome == AutopilotGlobalTaskSlotOutcomes.DuplicateCompletion);
