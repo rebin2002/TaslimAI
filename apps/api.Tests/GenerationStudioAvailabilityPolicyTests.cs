@@ -319,6 +319,8 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var source = NewFailedJob(sourceId, auth.User.Id, auth.PersonalWorkspace.Id, jobType);
+        if (string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase))
+            source.InputJson = ResearchSocialRetryAdmissionFactory.ValidResearchInputJson(auth.PersonalWorkspace.Id);
         db.GenerationJobs.Add(source);
         await db.SaveChangesAsync();
 
