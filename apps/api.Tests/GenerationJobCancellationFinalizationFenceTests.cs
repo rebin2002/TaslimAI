@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Movies;
 using Microsoft.Extensions.Logging.Abstractions;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
@@ -83,7 +84,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             db, usage, TrackedJob(jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, token, CancellationToken.None, Budget);
+            ProviderUsage, token, CancellationToken.None, Budget, new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())));
 
         var settled = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Cancelled, settled.Status);
@@ -113,7 +114,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await db.SaveChangesAsync();
         var usage = new RecordingUsageService();
         await GenerationJobWorker.FailAsync(db, usage, job, GenerationJobErrorCodes.PresentationRenderFailed, "failed",
-            ProviderUsage with { Currency = currency }, token, CancellationToken.None, Budget, attempt);
+            ProviderUsage with { Currency = currency }, token, CancellationToken.None, Budget, new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())), attempt);
 
         var settled = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
         Assert.Equal(GenerationProviderAttemptStatus.Cancelled, settled.Status);
@@ -133,7 +134,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             db, usage, TrackedJob(jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, token, CancellationToken.None, Budget);
+            ProviderUsage, token, CancellationToken.None, Budget, new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())));
 
         var settled = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Failed, settled.Status);
@@ -174,7 +175,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             racing, usage, await racing.GenerationJobs.SingleAsync(item => item.Id == jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, token, CancellationToken.None, Budget);
+            ProviderUsage, token, CancellationToken.None, Budget, new MovieVideoExecutionStore(racing, Options.Create(new MovieVideoOptions())));
         var settled = await racing.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Cancelled, settled.Status);
         Assert.Equal(GenerationJobErrorCodes.PresentationCancelled, settled.ErrorCode);
@@ -191,7 +192,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         await GenerationJobWorker.FailAsync(
             db, usage, TrackedJob(jobId),
             GenerationJobErrorCodes.PresentationRenderFailed, "The presentation could not be rendered.",
-            ProviderUsage, Guid.NewGuid(), CancellationToken.None, Budget);
+            ProviderUsage, Guid.NewGuid(), CancellationToken.None, Budget, new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())));
 
         var settled = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
         Assert.Equal(GenerationJobStatus.Running, settled.Status);

@@ -318,6 +318,7 @@ public sealed partial class MovieFinalAssemblyQueueRedrive696Tests
             Options.Create(new ResearchGenerationOptions()), Options.Create(new SocialGenerationOptions()),
             Options.Create(new VoiceGenerationOptions()), Options.Create(new MusicGenerationOptions()),
             Options.Create(new GenerationBudgetOptions()),
+            new GenerationBudgetService(db, Options.Create(new GenerationBudgetOptions()), NullLogger<GenerationBudgetService>.Instance),
             movieCollaboration: new MovieCollaborationAccess(db, access));
     }
 

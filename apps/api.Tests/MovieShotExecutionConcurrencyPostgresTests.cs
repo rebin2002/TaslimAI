@@ -6,6 +6,8 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
@@ -569,7 +571,8 @@ public sealed class MovieShotExecutionConcurrencyPostgresTests
             {
                 var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;
                 await using var db = new TaslimDbContext(options);
-                await db.Database.EnsureCreatedAsync();
+                // The schema is new even when other test schemas already have tables in this database.
+                await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
                 return new DisposableSchema(connectionString, schema, scoped.ConnectionString, maxPoolSize.HasValue);
             }
             catch

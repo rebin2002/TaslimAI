@@ -197,6 +197,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.NotEmpty(body);
+        using var preflight = System.Text.Json.JsonDocument.Parse(body);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, preflight.RootElement.GetProperty("quoteFingerprint").ValueKind);
         Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
         Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == fixture.Owner.PersonalWorkspace.Id));
         Assert.Equal(usageBefore, await db.UsageTransactions.CountAsync());
@@ -309,6 +311,18 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
         using var client = guardrailFactory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
             client, title: "Whole film with an over-cap clip");
+
+        // Establish a valid short-clip quote, then constrain the selected fake
+        // adapter to the provider ceiling before changing the stored shot timing.
+        using (var scope = guardrailFactory.Services.CreateScope())
+        {
+            var provider = Assert.IsType<FakeMovieVideoProvider>(
+                scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+            provider.SceneClipDurationRange = new MovieClipDurationRange(1, ShortClipProviderCeilingSeconds);
+        }
+        var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
+        var confirmedRequest = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
+            guardrailFactory, path, new { title = "Two-hour film, twenty-minute clip" });
         await SetProjectRuntimeAsync(guardrailFactory, fixture.Project.Project.Id, ApprovedWholeFilmSeconds);
 
         // The generation-ready shot re-planned inside the repo's renderable-unit ceiling but
@@ -321,12 +335,11 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
         var usageBefore = await CountAsync(guardrailFactory, db => db.UsageTransactions.LongCountAsync());
 
         using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
-            client, HttpMethod.Post, $"/api/movie-studio/shots/{clipSizedShotId}/generate",
-            new { title = "Two-hour film, twenty-minute clip" },
+            client, HttpMethod.Post, path, confirmedRequest,
             idempotencyKey: "685-whole-film-over-cap-clip");
 
-        Assert.Equal(HttpStatusCode.PaymentRequired, rejected.StatusCode);
-        Assert.Contains("COST_ESTIMATE_UNKNOWN", await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        Assert.Contains("MOVIE_CLIP_DURATION_UNSUPPORTED", await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         Assert.Equal(clipsBefore, await CountAsync(guardrailFactory, db => db.MovieClips.LongCountAsync()));
         Assert.Equal(jobsBefore, await CountAsync(guardrailFactory, db => db.GenerationJobs.LongCountAsync()));
         Assert.Equal(usageBefore, await CountAsync(guardrailFactory, db => db.UsageTransactions.LongCountAsync()));
@@ -336,8 +349,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
         // Discrimination, so the refusal above is proven duration-driven rather than a blanket
         // admission failure: the same project admits a clip inside the provider's cap.
         await SetShotDurationAsync(guardrailFactory, clipSizedShotId, 10);
-        var admitted = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{clipSizedShotId}/generate",
+        var admitted = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            guardrailFactory, client, $"/api/movie-studio/shots/{clipSizedShotId}/generate",
             new { title = "Ten-second clip inside the provider cap" },
             idempotencyKey: "685-whole-film-compliant-clip");
         Assert.Equal(GenerationJobStatus.Queued.ToString(), admitted.Job.Status);
@@ -415,8 +428,8 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
             client, title: "Edited shot duration replay");
         await SetShotDurationAsync(renderableCapFactory, fixture.Shot.Id, 10);
 
-        var original = await MovieOperationalFixtures.PostAsync<MovieStudioGenerationResponse>(
-            client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
+        var original = await MovieOperationalFixtures.PostWithConfirmedMovieQuoteAsync<MovieStudioGenerationResponse>(
+            renderableCapFactory, client, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Same request, initially ten seconds" },
             idempotencyKey: key);
         Assert.Equal(GenerationJobStatus.Queued.ToString(), original.Job.Status);
@@ -434,7 +447,7 @@ public sealed class MovieWholeFilmClipAdmissionBoundaryTests : IDisposable
             idempotencyKey: key);
 
         Assert.Equal(HttpStatusCode.BadRequest, editedRetry.StatusCode);
-        Assert.Contains(MovieDurationBudgetPolicy.SingleClipDurationUnsupportedCode,
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
             await editedRetry.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         Assert.Equal(jobsBeforeEdit, await CountAsync(renderableCapFactory,
             db => db.GenerationJobs.LongCountAsync(item => item.IdempotencyKey == key)));

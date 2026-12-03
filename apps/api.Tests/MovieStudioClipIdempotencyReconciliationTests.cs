@@ -40,7 +40,7 @@ public sealed class MovieStudioClipIdempotencyReconciliationTests : IClassFixtur
         var payload = new { title = "Canonical link window clip" };
         var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
 
-        var first = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload, null, key);
+        var first = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, payload, idempotencyKey: key);
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var accepted = await ReadGenerationAsync(first);
         var claimedClip = await SingleClipAsync(fixture.Project.Project.Id);
@@ -81,7 +81,7 @@ public sealed class MovieStudioClipIdempotencyReconciliationTests : IClassFixtur
         var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
         var payload = new { title = "Repeated replay clip" };
 
-        var first = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, payload, null, key);
+        var first = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, payload, idempotencyKey: key);
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var accepted = await ReadGenerationAsync(first);
         for (var attempt = 0; attempt < 3; attempt++)
@@ -107,7 +107,7 @@ public sealed class MovieStudioClipIdempotencyReconciliationTests : IClassFixtur
         var key = $"movie-different-request-{Guid.NewGuid():N}";
         var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
 
-        var first = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Canonical title" }, null, key);
+        var first = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "Canonical title" }, idempotencyKey: key);
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var accepted = await ReadGenerationAsync(first);
 
@@ -129,8 +129,8 @@ public sealed class MovieStudioClipIdempotencyReconciliationTests : IClassFixtur
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(client, title: "Movie cross target key");
         var key = $"movie-cross-target-{Guid.NewGuid():N}";
 
-        var first = await MovieOperationalFixtures.SendWithCsrfAsync(
-            client, HttpMethod.Post, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate", new { title = "Shot scoped clip" }, null, key);
+        var first = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, client, HttpMethod.Post, $"/api/movie-studio/shots/{fixture.Shot.Id}/generate", new { title = "Shot scoped clip" }, idempotencyKey: key);
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
 
         // The scene route queues a shot-less clip. It is a different generation target, so
@@ -173,7 +173,7 @@ public sealed class MovieStudioClipIdempotencyReconciliationTests : IClassFixtur
         var key = $"movie-missing-target-{Guid.NewGuid():N}";
         var path = $"/api/movie-studio/shots/{fixture.Shot.Id}/generate";
 
-        var first = await MovieOperationalFixtures.SendWithCsrfAsync(client, HttpMethod.Post, path, new { title = "Canonical removed clip" }, null, key);
+        var first = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(factory, client, HttpMethod.Post, path, new { title = "Canonical removed clip" }, idempotencyKey: key);
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var accepted = await ReadGenerationAsync(first);
         using (var scope = factory.Services.CreateScope())
@@ -199,15 +199,15 @@ public sealed class MovieStudioClipIdempotencyReconciliationTests : IClassFixtur
         var otherFixture = await MovieOperationalFixtures.CreateFullMovieAsync(other, title: "Movie other clip key");
         var sharedKey = $"movie-shared-text-{Guid.NewGuid():N}";
 
-        var first = await MovieOperationalFixtures.SendWithCsrfAsync(
-            owner, HttpMethod.Post, $"/api/movie-studio/shots/{ownerFixture.Shot.Id}/generate", new { title = "Owner clip" }, null, sharedKey);
+        var first = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, owner, HttpMethod.Post, $"/api/movie-studio/shots/{ownerFixture.Shot.Id}/generate", new { title = "Owner clip" }, idempotencyKey: sharedKey);
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var accepted = await ReadGenerationAsync(first);
 
         // Idempotency keys are claimed per user. Another user must not receive the first
         // user's clip, and must not be refused a clip of their own.
-        var second = await MovieOperationalFixtures.SendWithCsrfAsync(
-            other, HttpMethod.Post, $"/api/movie-studio/shots/{otherFixture.Shot.Id}/generate", new { title = "Owner clip" }, null, sharedKey);
+        var second = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, other, HttpMethod.Post, $"/api/movie-studio/shots/{otherFixture.Shot.Id}/generate", new { title = "Owner clip" }, idempotencyKey: sharedKey);
         Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
         var theirs = await ReadGenerationAsync(second);
 

@@ -123,6 +123,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                     new UnusedGenerationJobUsageService(),
                     new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())),
                     new NoopNotificationEventWriter(),
+                    CreateSyntheticBudget(db),
                     CancellationToken.None);
             }
 
@@ -188,6 +189,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                 new UnusedGenerationJobUsageService(),
                 new MovieVideoExecutionStore(verification, Options.Create(new MovieVideoOptions())),
                 new NoopNotificationEventWriter(),
+                budget,
                 CancellationToken.None);
 
             var requeued = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
