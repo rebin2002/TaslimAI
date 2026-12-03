@@ -7,6 +7,7 @@ public sealed class ResearchGenerationOptions
     public bool UserProvidedSourcesEnabled { get; set; } = true;
     public string SearchModel { get; set; } = "gpt-5.5";
     public string ReportTier { get; set; } = "Smart";
+    public int MaxSearchToolCalls { get; set; } = 1;
     public int MaxQuestionCharacters { get; set; } = 8_000;
     public int MaxAttachments { get; set; } = 5;
     public int MaxSourceCount { get; set; } = 16;
@@ -25,6 +26,18 @@ public sealed class ResearchGenerationOptions
     public int MaxReportBlockCharacters { get; set; } = 8_000;
     public int MaxHeadingCharacters { get; set; } = 240;
     public int ProviderTimeoutSeconds { get; set; } = 240;
+    private decimal? estimatedSearchStageUsd;
+    public decimal? EstimatedSearchStageUsd
+    {
+        get => estimatedSearchStageUsd;
+        set => estimatedSearchStageUsd = EnsureNonNegative(value, nameof(EstimatedSearchStageUsd));
+    }
+    private decimal? estimatedInputUsdPer1KTokens;
+    public decimal? EstimatedInputUsdPer1KTokens
+    {
+        get => estimatedInputUsdPer1KTokens;
+        set => estimatedInputUsdPer1KTokens = EnsureNonNegative(value, nameof(EstimatedInputUsdPer1KTokens));
+    }
     private decimal? estimatedOutputUsdPer1KTokens;
     public decimal? EstimatedOutputUsdPer1KTokens
     {
@@ -39,7 +52,7 @@ public sealed class ResearchGenerationOptions
     private static decimal? EnsureNonNegative(decimal? value, string parameterName)
     {
         if (value < 0m)
-            throw new ArgumentOutOfRangeException(parameterName, value, "Research estimated output pricing cannot be negative.");
+            throw new ArgumentOutOfRangeException(parameterName, value, "Research estimated pricing cannot be negative.");
         return value;
     }
 }

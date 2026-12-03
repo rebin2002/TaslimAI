@@ -63,7 +63,8 @@ public sealed class MovieVideoMakeoverSourceController(
         while (true)
         {
             var clips = await db.MovieClips.AsNoTracking()
-                .Where(clip => clip.MovieProjectId == projectId)
+                .Where(clip => clip.MovieProjectId == projectId
+                    && clip.Status != MovieStudioService.SpeculativeCleanupPendingStatus)
                 .OrderBy(clip => clip.CreatedAt)
                 .ThenBy(clip => clip.Id)
                 .Skip(offset)
@@ -114,7 +115,9 @@ public sealed class MovieVideoMakeoverSourceController(
         var (requesterUserId, workspaceId) = access.Value;
         var clip = await db.MovieClips.AsNoTracking()
             .FirstOrDefaultAsync(item => item.Id == clipId && item.MovieProjectId == projectId, cancellationToken);
-        if (clip is null) return SourceNotFound();
+        if (clip is null || string.Equals(
+            clip.Status, MovieStudioService.SpeculativeCleanupPendingStatus, StringComparison.Ordinal))
+            return SourceNotFound();
 
         var (assetsByClip, filesByClip) = await LoadEvidenceAsync([clip], cancellationToken);
         var asset = assetsByClip.GetValueOrDefault(clip.Id);

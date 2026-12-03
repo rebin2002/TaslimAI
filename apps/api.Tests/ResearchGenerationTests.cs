@@ -20,13 +20,14 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
-public sealed class ResearchApiFactory : GenerationJobsApiFactory
+public class ResearchApiFactory : GenerationJobsApiFactory
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:Enabled", "true");
         builder.UseSetting("ResearchGeneration:MaxSourceCount", "8");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IResearchSearchProvider>();
@@ -34,6 +35,38 @@ public sealed class ResearchApiFactory : GenerationJobsApiFactory
             services.AddSingleton<IResearchSearchProvider, FakeResearchSearchProvider>();
             services.AddSingleton<IResearchReportProvider, FakeResearchReportProvider>();
         });
+    }
+}
+
+public sealed class UnknownSearchModelResearchApiFactory : GenerationJobsApiFactory
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("ResearchGeneration:Enabled", "true");
+        builder.UseSetting("ResearchGeneration:SearchModel", "unpriced-research-search-model");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
+        builder.UseSetting("Ai:OpenAI:Enabled", "true");
+        builder.UseSetting("Ai:OpenAI:ApiKey", "provider-free-test-key");
+    }
+}
+
+public sealed class StrictResearchReceiptApiFactory : ResearchApiFactory
+{
+    private readonly bool addNullReceiptVerifier;
+
+    public StrictResearchReceiptApiFactory(bool addNullReceiptVerifier)
+    {
+        this.addNullReceiptVerifier = addNullReceiptVerifier;
+    }
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("GenerationBudget:RequireVerifiedProviderCostForPublication", "true");
+        if (addNullReceiptVerifier)
+            builder.ConfigureServices(services =>
+                SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services));
     }
 }
 
@@ -54,7 +87,12 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
     public async Task Research_job_creates_cited_report_asset_representations_sources_and_zero_charge_usage()
     {
         var researchOptions = factory.Services.GetRequiredService<IOptions<ResearchGenerationOptions>>().Value;
-        var expectedQuote = ResearchGenerationCostEstimator.Estimate(researchOptions);
+        var expectedQuote = ResearchGenerationCostEstimator.Quote(
+            researchOptions,
+            includeWebSearch: true,
+            factory.Services.GetRequiredService<IAiModelRouter>(),
+            factory.Services.GetRequiredService<AiModelCatalog>(),
+            factory.Services.GetRequiredService<IOptions<AiOptions>>().Value.OpenAI.BaseUrl).AmountUsd;
         Assert.NotNull(expectedQuote);
 
         using var client = factory.CreateClient();
@@ -89,13 +127,18 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == createdResponse.Job.Id);
         Assert.Equal(expectedQuote, persistedJob.EstimatedProviderCostUsd);
         Assert.True(persistedJob.EstimatedProviderCostKnown);
+        Assert.Contains("openai-gpt-5.5-standard-2026-12-03", persistedJob.CostEstimateJson!, StringComparison.Ordinal);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
         Assert.Equal(UsageFeature.Research, usage.Feature);
         Assert.Equal(expectedQuote, usage.EstimatedProviderCostUsd);
         ProviderSpendPendingAssertions.AssertUsageHeld(usage);
         await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, createdResponse.Job.Id);
+        var productionDefaults = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "appsettings.Production.json"));
+        using var productionConfig = JsonDocument.Parse(productionDefaults);
+        Assert.False(productionConfig.RootElement.GetProperty("GenerationBudget")
+            .GetProperty("RequireVerifiedProviderCostForPublication").GetBoolean());
         Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
-        Assert.Null(factory.Services.GetService<IProviderAccountScopeResolver>());
+        Assert.IsType<ConfiguredProviderAccountScopeResolver>(factory.Services.GetService<IProviderAccountScopeResolver>());
         Assert.NotNull(usage.EstimatedProviderCostUsd);
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
         Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
@@ -103,10 +146,117 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         Assert.True(attempt.EstimatedProviderCostKnown);
         Assert.False(attempt.ProviderSpendReceiptVerified);
         Assert.Null(attempt.ActualProviderCostUsd);
+        using (var spendEvidence = JsonDocument.Parse(usage.SafeMetadataJson!))
+        {
+            var stages = spendEvidence.RootElement.GetProperty("stageCostEvidence");
+            Assert.Equal("incomplete", stages.GetProperty("total").GetProperty("status").GetString());
+            Assert.Equal("test_response", stages.GetProperty("search").GetProperty("issue").GetString());
+            Assert.Equal("test_response", stages.GetProperty("report").GetProperty("issue").GetString());
+        }
         var asset = await db.Assets.AsNoTracking().Include(item => item.Representations).SingleAsync(item => item.SourceGenerationJobId == createdResponse.Job.Id);
         Assert.Equal(AssetTypes.Research, asset.AssetType);
         Assert.Equal(new[] { AssetRepresentationTypes.Docx, AssetRepresentationTypes.Pdf }, asset.Representations.OrderBy(item => item.RepresentationType).Select(item => item.RepresentationType));
         Assert.Equal(2, await db.ResearchEvidence.CountAsync(item => item.GenerationJobId == createdResponse.Job.Id));
+    }
+
+    [Fact]
+    public async Task Unknown_search_model_fails_closed_before_job_or_usage_reservation()
+    {
+        using var unknownFactory = new UnknownSearchModelResearchApiFactory();
+        using (var setupScope = unknownFactory.Services.CreateScope())
+            setupScope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = unknownFactory.CreateClient();
+        var auth = await Register(client, $"research-unpriced-{Guid.NewGuid():N}@example.com");
+
+        using var response = await SendWithCsrf(client, HttpMethod.Post, "/api/research-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "A valid question for an unpriced search route",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(ResearchGenerationErrorCodes.PricingUnavailable, error.GetProperty("error").GetProperty("code").GetString());
+        using var verificationScope = unknownFactory.Services.CreateScope();
+        var db = verificationScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AnyAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.JobType == GenerationJobTypes.ResearchGenerate));
+        Assert.False(await db.UsageTransactions.AnyAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id && item.Feature == UsageFeature.Research));
+    }
+
+    [Fact]
+    public async Task Required_receipt_verification_blocks_provider_dispatch_when_account_scope_or_verifier_is_missing()
+    {
+        using var strictFactory = new StrictResearchReceiptApiFactory(addNullReceiptVerifier: false);
+        using (var scope = strictFactory.Services.CreateScope())
+            scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var searchProvider = Assert.IsType<FakeResearchSearchProvider>(strictFactory.Services.GetRequiredService<IResearchSearchProvider>());
+        var reportProvider = Assert.IsType<FakeResearchReportProvider>(strictFactory.Services.GetRequiredService<IResearchReportProvider>());
+        using var client = strictFactory.CreateClient();
+        var auth = await Register(client, $"research-receipt-gate-{Guid.NewGuid():N}@example.com");
+        var created = await SendWithCsrf<CreateResearchGenerationResponse>(client, HttpMethod.Post, "/api/research-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "Test missing provider receipt configuration.",
+            depth = "standard",
+            reportType = "research_report",
+            language = "en",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired, terminal.ErrorCode);
+        Assert.Empty(terminal.Outputs);
+        Assert.Equal(0, searchProvider.CallCount);
+        Assert.Equal(0, reportProvider.CallCount);
+        using var verifyScope = strictFactory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Required_receipt_verification_blocks_publication_when_the_configured_verifier_cannot_authenticate_cost()
+    {
+        using var strictFactory = new StrictResearchReceiptApiFactory(addNullReceiptVerifier: true);
+        using (var scope = strictFactory.Services.CreateScope())
+            scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var searchProvider = Assert.IsType<FakeResearchSearchProvider>(strictFactory.Services.GetRequiredService<IResearchSearchProvider>());
+        var reportProvider = Assert.IsType<FakeResearchReportProvider>(strictFactory.Services.GetRequiredService<IResearchReportProvider>());
+        using var client = strictFactory.CreateClient();
+        var auth = await Register(client, $"research-receipt-null-{Guid.NewGuid():N}@example.com");
+        var created = await SendWithCsrf<CreateResearchGenerationResponse>(client, HttpMethod.Post, "/api/research-generation/jobs", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            question = "Test a missing authenticated provider receipt.",
+            depth = "standard",
+            reportType = "research_report",
+            language = "en",
+            useWebSources = true,
+            attachmentIds = Array.Empty<Guid>(),
+        });
+
+        var terminal = await WaitForTerminal(client, created.Job.Id);
+        Assert.Equal("Failed", terminal.Status);
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired, terminal.ErrorCode);
+        Assert.Empty(terminal.Outputs);
+        Assert.Equal(1, searchProvider.CallCount);
+        Assert.Equal(1, reportProvider.CallCount);
+        using var verifyScope = strictFactory.Services.CreateScope();
+        var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.False(usage.IsBillable);
     }
 
     [Fact]
@@ -268,6 +418,9 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         var usage = await verificationDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
         Assert.Equal(FakeResearchReportProvider.LatencyMs, usage.LatencyMs);
         Assert.Equal(0m, usage.ChargedAmount);
+        Assert.True(usage.EstimatedProviderCostUsd > 0m);
+        var job = await verificationDb.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == created.Job.Id);
+        Assert.True(job.EstimatedProviderCostKnown);
     }
 
     [Fact]
@@ -454,7 +607,7 @@ public sealed class FakeResearchSearchProvider : IResearchSearchProvider
             new ResearchSourceCandidate("S2", "https://example.org/market", "https://example.org/market", "Market outlook", "example.org", "Example Institute", null, DateTime.UtcNow, "web", "Independent market evidence.", "Independent market evidence.", request.Plan.SearchQueries[0], 2, true, null),
         };
         var evidence = sources.Select(source => new ResearchEvidenceCandidate(source.CitationId, "market evidence", source.ExtractedText!, null, null)).ToArray();
-        var usage = new AiUsageMetadata("test", "research-search-test", 100, null, 50, 0m, 0m, 5, "completed", true, SafeMetadataJson: "{\"researchStage\":\"search\"}");
+        var usage = new AiUsageMetadata("test", "research-search-test", 100, null, 50, 0m, 0m, 5, "completed", true, SafeMetadataJson: "{\"researchStage\":\"search\",\"providerCostScope\":\"stage\"}");
         return Task.FromResult(new ResearchSearchResult(sources, evidence, usage));
     }
 }
@@ -480,7 +633,7 @@ public sealed class FakeResearchReportProvider : IResearchReportProvider
             Conclusion = "Review the source evidence before making a decision.",
             Sources = ["S1", "S2"],
         };
-        var usage = new AiUsageMetadata("test", "research-report-test", 200, null, 150, 0m, 0m, LatencyMs, "completed", true, SafeMetadataJson: "{\"researchStage\":\"report\"}");
+        var usage = new AiUsageMetadata("test", "research-report-test", 200, null, 150, 0m, 0m, LatencyMs, "completed", true, SafeMetadataJson: "{\"researchStage\":\"report\",\"providerCostScope\":\"stage\"}");
         return Task.FromResult(new ResearchReportProviderResult(draft, usage));
     }
 }

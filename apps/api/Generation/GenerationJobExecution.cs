@@ -2520,8 +2520,10 @@ public sealed class GenerationJobWorker(
                 await TouchWorkerHeartbeatSafelyAsync(db, workerId, workerIndex, null, null, consecutiveFailures, now, stoppingToken);
                 if (schedule.RecoveryDue(now))
                 {
-await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
+                    await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
                     await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope.ServiceProvider, stoppingToken);
+                    await scope.ServiceProvider.GetRequiredService<ProviderSpendPendingSettlementService>()
+                        .ReconcileSuccessfulPendingAsync(stoppingToken);
                     schedule.ScheduleNextRecovery(now);
                 }
                 var job = await ClaimAsync(db, stoppingToken);
@@ -3576,14 +3578,26 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
             if (providerAttempt is not null)
             {
                 await RefreshMovieProviderAttemptAsync(providerAttempt, stoppingToken);
+                CaptureAdapterUsageHint(providerAttempt, providerUsage);
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
                 // An authenticated final cost consumes the shared cap as soon as it is known,
                 // even while asset publication and customer settlement are still pending.
-                if (providerSpendReceipt is not null && budget.TracksProviderReceipts(claimedJob))
-                    await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                if (providerSpendReceipt is not null
+                    && (budget.TracksProviderReceipts(claimedJob) || budget.RequiresVerifiedProviderCostForPublication))
+                {
+                    var receiptPersisted = await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
                         providerAttempt, providerSpendReceipt, GenerationProviderAttemptStatus.Started,
                         cancellationToken: stoppingToken);
+                    if (budget.RequiresVerifiedProviderCostForPublication && !receiptPersisted)
+                        throw new GenerationBudgetRejectedException(
+                            GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                            "The provider's authenticated final-cost receipt could not be durably bound to this attempt.");
+                }
+                if (budget.RequiresVerifiedProviderCostForPublication && providerSpendReceipt is null)
+                    throw new GenerationBudgetRejectedException(
+                        GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                        "The provider's actual cost could not be authenticated; the output was not published and the reservation remains held.");
             }
             await progress.DrainAsync();
             if ((GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType) || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
@@ -3915,6 +3929,7 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
                 && !IsProvenPreDispatchFailure(exception))
             {
                 await RefreshMovieProviderAttemptAsync(providerAttempt, CancellationToken.None);
+                CaptureAdapterUsageHint(providerAttempt, failureUsage);
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, failureUsage, CancellationToken.None);
             }
@@ -4406,6 +4421,17 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
         || exception is MovieDialogueVoiceProviderUnavailableException
         || exception is VoiceProviderConfigurationException
         || exception is DocumentGenerationStageException { Stage: DocumentGenerationStages.Validation };
+
+    private static void CaptureAdapterUsageHint(GenerationProviderAttempt? attempt, AiUsageMetadata? usage)
+    {
+        if (attempt is null || usage is null) return;
+        // This bounded field is only an untrusted verifier hint, never a receipt or a
+        // source of actual cost. It preserves stage evidence for late authenticated
+        // readback without allowing arbitrary provider metadata to exceed the column.
+        if (attempt.SafeMetadataJson is null && usage.SafeMetadataJson is { Length: <= 8_000 } metadata)
+            attempt.SafeMetadataJson = metadata;
+        attempt.LatencyMs = usage.LatencyMs;
+    }
 
     internal static async Task<bool> FailAsync(TaslimDbContext db, IGenerationJobUsageService usage,
         GenerationJob job, string code, string message, AiUsageMetadata? providerUsage, Guid concurrencyToken,

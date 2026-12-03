@@ -267,6 +267,8 @@ builder.Services.Configure<MovieGenerationCostEstimatorOptions>(builder.Configur
 builder.Services.AddScoped<IMovieGenerationCostEstimator, MovieGenerationCostEstimator>();
 builder.Services.AddScoped<IMovieBudgetDirectorService, MovieBudgetDirectorService>();
 builder.Services.Configure<GenerationBudgetOptions>(builder.Configuration.GetSection("GenerationBudget"));
+builder.Services.Configure<ProviderAccountScopeOptions>(builder.Configuration.GetSection("ProviderSpendReceipts"));
+builder.Services.AddSingleton<IProviderAccountScopeResolver, ConfiguredProviderAccountScopeResolver>();
 builder.Services.AddScoped<IGenerationBudgetService, GenerationBudgetService>();
 builder.Services.AddScoped<IGenerationCostGuardrailService, GenerationCostGuardrailService>();
 builder.Services.AddScoped<IAdminUsageService, AdminUsageService>();
@@ -286,6 +288,7 @@ builder.Services.PostConfigure<GenerationJobOptions>(options =>
 builder.Services.Configure<ProviderResilienceOptions>(builder.Configuration.GetSection("ProviderResilience"));
 builder.Services.AddScoped<IGenerationJobQueue, DatabaseGenerationJobQueue>();
 builder.Services.AddScoped<IGenerationJobUsageService, GenerationJobUsageService>();
+builder.Services.AddScoped<ProviderSpendPendingSettlementService>();
 builder.Services.AddScoped<IGenerationJobService, GenerationJobService>();
 builder.Services.AddScoped<ResearchSocialRetryAdmissionService>();
 builder.Services.Configure<UpscalingJobOptions>(builder.Configuration.GetSection("UpscalingJobs"));

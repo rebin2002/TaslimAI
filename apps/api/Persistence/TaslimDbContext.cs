@@ -1650,6 +1650,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(attempt => attempt.ProviderSpendReceiptKind).HasMaxLength(32);
             entity.Property(attempt => attempt.ProviderSpendReceiptCurrency).HasMaxLength(3);
             entity.Property(attempt => attempt.ProviderSpendReceiptSource).HasMaxLength(40);
+            entity.Property(attempt => attempt.ProviderSpendReceiptLastCheckedAt).HasDefaultValue(DateTime.UnixEpoch).IsRequired();
             entity.Property(attempt => attempt.CostEstimateJson).HasMaxLength(8_000);
             entity.Property(attempt => attempt.FailureCode).HasMaxLength(100);
             entity.Property(attempt => attempt.PricingVersion).HasMaxLength(100);
@@ -1660,6 +1661,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(attempt => attempt.StartedAt).IsRequired();
             entity.HasIndex(attempt => new { attempt.GenerationJobId, attempt.AttemptNumber }).IsUnique();
             entity.HasIndex(attempt => new { attempt.GenerationJobId, attempt.IdempotencyKey });
+            entity.HasIndex(attempt => new { attempt.Status, attempt.ProviderSpendReceiptLastCheckedAt, attempt.StartedAt });
             entity.HasIndex(attempt => new { attempt.Provider, attempt.Capability, attempt.StartedAt });
             entity.HasIndex(attempt => attempt.FinalizationKey).IsUnique();
             entity.HasIndex(attempt => new { attempt.Provider, attempt.ProviderAccountKey, attempt.ProviderSpendReceiptId })

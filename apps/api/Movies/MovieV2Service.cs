@@ -184,6 +184,12 @@ public sealed class MovieV2Service(TaslimDbContext db, WorkspaceAccessService ac
             if (jobClip is null) throw new MovieV2ValidationException("The selected generation job is not the render for this shot.");
             clip ??= jobClip;
         }
+        if (clip is not null && string.Equals(
+            clip.Status, MovieStudioService.SpeculativeCleanupPendingStatus, StringComparison.OrdinalIgnoreCase))
+            throw new MovieV2ValidationException("The selected clip is pending cleanup and cannot be attached to a take.");
+        if (request.MovieClipId.HasValue && !string.Equals(
+            clip!.Status, MovieClipStatuses.Ready, StringComparison.OrdinalIgnoreCase))
+            throw new MovieV2ValidationException("The selected clip is not ready.");
         if (request.AssetId.HasValue)
         {
             var asset = await db.Assets.AsNoTracking().Include(item => item.StoredFile).FirstOrDefaultAsync(item => item.Id == request.AssetId && item.WorkspaceId == shot.Scene.MovieProject.WorkspaceId, cancellationToken);
