@@ -125,6 +125,7 @@ public interface IGenerationJobUsageService
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
         CancelAsync(transaction, cancellationCode, cancellationToken);
+    Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 public sealed class GenerationJobUsageService(IUsageLedgerService ledger, TaslimDbContext? db = null) : IGenerationJobUsageService
@@ -165,6 +166,11 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger, Taslim
         else
             await ledger.FailAsync(transaction, GenerationJobErrorCodes.NoBillableAsset, usage, cancellationToken);
     }
+
+    public Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
+        transaction.Feature is UsageFeature.Research or UsageFeature.Social
+            ? ledger.RecordPendingTelemetryAsync(transaction, usage, cancellationToken)
+            : Task.CompletedTask;
 
     public async Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default)
     {
@@ -488,6 +494,49 @@ public enum GenerationJobCancelResult
     NotFound,
     Forbidden,
     Conflict,
+}
+
+internal static class GenerationProviderRecovery
+{
+    internal static bool AppliesTo(string jobType) =>
+        string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+
+    internal static async Task<bool> HasUnconfirmedAttemptsAsync(
+        TaslimDbContext db, Guid jobId, CancellationToken cancellationToken)
+    {
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => attempt.GenerationJobId == jobId)
+            .ToListAsync(cancellationToken);
+        return attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
+    }
+
+    internal static async Task<bool> HasDurableProofForRetryAsync(
+        TaslimDbContext db, Guid jobId, CancellationToken cancellationToken)
+    {
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => attempt.GenerationJobId == jobId)
+            .ToListAsync(cancellationToken);
+        return attempts.Count > 0 && attempts.All(attempt =>
+            ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            || (attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
+    }
+
+    // The caller holds a database transaction until the attempt reservation or recovery write
+    // is durable. Both paths lock the same parent before checking the attempt ledger.
+    internal static async Task<bool> LockClaimAsync(TaslimDbContext db, GenerationJob job, bool expired, CancellationToken cancellationToken)
+    {
+        var now = DateTime.UtcNow;
+        var claim = db.GenerationJobs.Where(item => item.Id == job.Id
+            && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == job.ConcurrencyToken);
+        claim = expired ? claim.Where(item => item.ClaimExpiresAt < now)
+            : claim.Where(item => !item.CancellationRequested && item.ClaimExpiresAt > now);
+        return await claim.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken) == 1;
+    }
 }
 
 public sealed class GenerationJobService(

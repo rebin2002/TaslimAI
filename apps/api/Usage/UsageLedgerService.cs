@@ -150,6 +150,7 @@ public interface IUsageLedgerService
         string? costEstimateJson = null);
 
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default);
+    Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
@@ -338,6 +339,62 @@ public sealed class UsageLedgerService(
         await costControl.MarkAnomalyAsync(transaction, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
         logger.LogInformation("Usage transaction completed. TransactionId={TransactionId}; Feature={Feature}; ProviderCostUsd={ProviderCostUsd}; PricingVersion={PricingVersion}", transaction.Id, transaction.Feature, transaction.ProviderCostUsd, transaction.PricingVersion ?? "none");
+    }
+
+    /// <summary>
+    /// Retains non-financial handler telemetry on an unresolved generation reservation.
+    /// Safe stage diagnostics are retained for Research/Social, and an explicit Unknown cost basis
+    /// only for Research; neither is spend proof. This pending-only compare-and-set never changes
+    /// the held estimate, cost amount/known flag, receipt fields, or status.
+    /// </summary>
+    public async Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
+    {
+        if (usage is null || transaction.Status != UsageTransactionStatus.Pending
+            || transaction.ProviderCostKnown || transaction.ProviderCostUsd != 0m)
+            return;
+
+        var provider = string.IsNullOrWhiteSpace(usage.ProviderKey) ? transaction.Provider : usage.ProviderKey.Trim();
+        var model = string.IsNullOrWhiteSpace(usage.ModelKey) ? transaction.Model : usage.ModelKey.Trim();
+        var researchTelemetry = transaction.Feature == UsageFeature.Research;
+        var researchSocialTelemetry = transaction.Feature is UsageFeature.Research or UsageFeature.Social;
+        var safeMetadataJson = researchSocialTelemetry ? usage.SafeMetadataJson : null;
+        if (db.Entry(transaction).State == EntityState.Added)
+        {
+            transaction.Provider = provider;
+            transaction.Model = model;
+            transaction.LatencyMs = usage.LatencyMs;
+            if (researchTelemetry)
+                transaction.CostBasis = UsageCostBasis.Unknown;
+            transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
+            return;
+        }
+
+        var updated = await db.UsageTransactions
+            .Where(item => item.Id == transaction.Id
+                && item.Status == UsageTransactionStatus.Pending
+                && !item.ProviderCostKnown
+                && item.ProviderCostUsd == 0m)
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(item => item.Provider, provider)
+                .SetProperty(item => item.Model, model)
+                .SetProperty(item => item.LatencyMs, usage.LatencyMs)
+                .SetProperty(item => item.CostBasis, item => researchTelemetry ? UsageCostBasis.Unknown : item.CostBasis)
+                .SetProperty(item => item.SafeMetadataJson, item => safeMetadataJson ?? item.SafeMetadataJson), cancellationToken);
+        if (updated != 1)
+        {
+            if (db.Entry(transaction).State != EntityState.Detached)
+                await db.Entry(transaction).ReloadAsync(cancellationToken);
+            return;
+        }
+
+        transaction.Provider = provider;
+        transaction.Model = model;
+        transaction.LatencyMs = usage.LatencyMs;
+        if (researchTelemetry)
+            transaction.CostBasis = UsageCostBasis.Unknown;
+        transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
+        var entry = db.Entry(transaction);
+        entry.OriginalValues.SetValues(entry.CurrentValues);
     }
 
     public async Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default)
