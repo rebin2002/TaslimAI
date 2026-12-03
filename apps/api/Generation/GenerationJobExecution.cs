@@ -3443,6 +3443,9 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             ?? (effectiveCode == CancellationCode(job)
                 ? "The job was cancelled."
                 : GenerationJobErrorMessages.For(effectiveCode) ?? "The job was cancelled.");
+        var attemptFailureCode = string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            ? GenerationJobErrorCodes.Cancelled
+            : effectiveCode;
         var now = DateTime.UtcNow;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         var cancelled = await db.GenerationJobs
@@ -3475,7 +3478,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             var receiptSettled = verifiedReceipt is not null
                 && await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
                     unresolvedAttempt, verifiedReceipt, GenerationProviderAttemptStatus.Cancelled,
-                    effectiveCode, cancellationToken);
+                    attemptFailureCode, cancellationToken);
             if (receiptSettled)
             {
                 var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(
@@ -3487,7 +3490,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                 if (string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
                     MarkMusicCostSettlement(unresolvedAttempt, null, "cancelled_without_authenticated_receipt");
                 await budget.CompleteAttemptAsync(unresolvedAttempt, null, false,
-                    GenerationProviderAttemptStatus.SpendPending, effectiveCode, cancellationToken);
+                    GenerationProviderAttemptStatus.SpendPending, attemptFailureCode, cancellationToken);
                 transaction.FailureCode = effectiveCode;
                 await db.SaveChangesAsync(cancellationToken);
             }
