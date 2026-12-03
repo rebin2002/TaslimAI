@@ -16,6 +16,8 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieFinalMasteringTests
 {
+    private const string ActiveMasterIndexMigration = "20261130081500_EnforceMovieFinalMasterActiveRequest";
+
     private const string FutureIndexSql = """
         CREATE UNIQUE INDEX IF NOT EXISTS "UX_MovieFinalMasters_ActiveTakeProfile" ON "MovieFinalMasters" ("SourceTakeId", "TargetProfile")
         WHERE "SupersededByMasterId" IS NULL
@@ -217,7 +219,7 @@ public sealed class MovieFinalMasteringTests
             await db.MovieFinalMasters.Where(item => item.Id == first.Id)
                 .ExecuteUpdateAsync(update => update.SetProperty(item => item.SupersededByMasterId, (Guid?)null));
 
-            const string indexMigration = "20261130081500_EnforceMovieFinalMasterActiveRequest";
+            const string indexMigration = ActiveMasterIndexMigration;
             var migrator = db.GetService<IMigrator>();
             var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(indexMigration));
             Assert.Equal(PostgresErrorCodes.UniqueViolation, failure.SqlState);
@@ -253,10 +255,17 @@ public sealed class MovieFinalMasteringTests
                 .UseNpgsql(connection.ConnectionString, provider => provider.MigrationsHistoryTable("__EFMigrationsHistory", schema))
                 .Options;
             await using var db = new TaslimDbContext(options);
-            // Keep these compatibility tests on the deployed predecessor schema
-            // after the separately reviewed index migration is eventually added.
-            await db.GetService<IMigrator>().MigrateAsync("20261127200658_RecordProviderFinalizationOutcome");
+            // Rehearse the current migration chain first so the EF model and schema
+            // include unrelated later additions such as MovieClips.IdempotencyKey.
+            // Then remove only the active-master index and its history row, keeping
+            // the pre-index state these compatibility tests exercise.
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("DROP INDEX IF EXISTS \"UX_MovieFinalMasters_ActiveTakeProfile\"");
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM \"__EFMigrationsHistory\" WHERE \"MigrationId\" = {ActiveMasterIndexMigration}");
             Assert.False(db.Database.HasPendingModelChanges());
+            Assert.Contains("20261202222038_AddMovieClipIdempotencyClaim", await db.Database.GetAppliedMigrationsAsync());
+            Assert.DoesNotContain(ActiveMasterIndexMigration, await db.Database.GetAppliedMigrationsAsync());
             await verify(options);
         }
         finally

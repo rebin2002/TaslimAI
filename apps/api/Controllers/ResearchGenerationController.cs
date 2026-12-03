@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -24,6 +25,9 @@ public sealed class ResearchGenerationController(
     IGenerationJobService jobs,
     TaslimDbContext db,
     IOptions<ResearchGenerationOptions> options,
+    IOptions<AiOptions> aiOptions,
+    AiModelCatalog modelCatalog,
+    IAiModelRouter modelRouter,
     IUsageCostControl costControl,
     WorkspaceAccessService access,
     ResearchSocialRetryAdmissionService retryAdmission) : ControllerBase
@@ -49,8 +53,12 @@ public sealed class ResearchGenerationController(
             var userId = GetUserId();
             if (!await access.IsMemberAsync(userId, input.WorkspaceId, cancellationToken))
                 return Forbid();
-            var estimate = ResearchGenerationCostEstimator.Estimate(options.Value);
-            var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Research, estimate, cancellationToken);
+            var estimate = ResearchGenerationCostEstimator.Quote(
+                options.Value, input.UseWebSources, modelRouter, modelCatalog, aiOptions.Value.OpenAI.BaseUrl);
+            if (!estimate.IsKnown || estimate.AmountUsd is not { } quotedUsd)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, ResearchGenerationErrorCodes.PricingUnavailable,
+                    "Research pricing is not configured for every enabled provider stage.");
+            var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Research, quotedUsd, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
             var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
@@ -61,6 +69,8 @@ public sealed class ResearchGenerationController(
                 Title = input.Title,
                 InputJson = ResearchGenerationContractMapper.SerializeInput(input),
                 EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
+                InternalCostEstimate = estimate,
+                InternalCostEstimateJson = estimate.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateResearchGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }

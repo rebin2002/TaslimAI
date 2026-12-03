@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -760,6 +762,23 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
     {
         var now = DateTime.UtcNow;
         var clip = await db.MovieClips.SingleAsync(item => item.Id == movie.ClipId);
+        var snapshotJson = JsonSerializer.Serialize(new { movie.MovieProjectId, movie.SceneId, movie.ShotId });
+        var snapshot = new MovieCharacterContinuitySnapshot
+        {
+            Id = Guid.NewGuid(),
+            MovieProjectId = movie.MovieProjectId,
+            MovieSceneId = movie.SceneId,
+            MovieShotId = movie.ShotId,
+            Version = 1,
+            SnapshotJson = snapshotJson,
+            SnapshotHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(snapshotJson))).ToLowerInvariant(),
+            CreatedAt = now,
+        };
+        db.MovieCharacterContinuitySnapshots.Add(snapshot);
+        clip.ContinuitySnapshotId = snapshot.Id;
+        clip.ContinuitySnapshotVersion = snapshot.Version;
+        clip.ContinuitySnapshotHash = snapshot.SnapshotHash;
+        clip.ContinuitySnapshotJson = snapshot.SnapshotJson;
         clip.GenerationJobId = jobId;
         clip.Status = MovieClipStatuses.Queued;
         clip.UpdatedAt = now;
@@ -767,6 +786,9 @@ public sealed class AuthenticatedHttpUserBudgetContentionTests
         {
             Id = Guid.NewGuid(),
             MovieShotId = movie.ShotId,
+            ContinuitySnapshotId = snapshot.Id,
+            ContinuitySnapshotVersion = snapshot.Version,
+            ContinuitySnapshotHash = snapshot.SnapshotHash,
             VersionNumber = 2,
             Stage = MovieProductionStages.ProductionRender,
             Status = MovieProductionVersionStatuses.PendingApproval,

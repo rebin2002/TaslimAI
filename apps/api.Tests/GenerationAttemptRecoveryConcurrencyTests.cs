@@ -123,6 +123,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                     new UnusedGenerationJobUsageService(),
                     new MovieVideoExecutionStore(db, Options.Create(new MovieVideoOptions())),
                     new NoopNotificationEventWriter(),
+                    CreateSyntheticBudget(db),
                     CancellationToken.None);
             }
 
@@ -188,6 +189,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                 new UnusedGenerationJobUsageService(),
                 new MovieVideoExecutionStore(verification, Options.Create(new MovieVideoOptions())),
                 new NoopNotificationEventWriter(),
+                budget,
                 CancellationToken.None);
 
             var requeued = await verification.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == jobId);
@@ -557,7 +559,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
     }
 
     [DisposablePostgresFact]
-    public async Task Scope_cost_keeps_estimated_reservation_when_verified_receipt_timestamp_is_missing()
+    public async Task Scope_cost_keeps_estimated_reservation_for_dirty_not_dispatched_row_with_incomplete_receipt()
     {
         var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"generation_scope_receipt_timestamp_{Guid.NewGuid():N}";
@@ -591,10 +593,11 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
                 Provider = "synthetic",
                 Model = "test-model",
                 ProviderAccountKey = "synthetic-account",
-                Status = GenerationProviderAttemptStatus.SpendPending,
-                ResultClassification = "SpendPending",
+                Status = GenerationProviderAttemptStatus.NotDispatched,
+                ResultClassification = "MovieNotSubmitted",
                 EstimatedProviderCostUsd = 0.6m,
                 EstimatedProviderCostKnown = true,
+                ProviderExecutionId = "contradictory-provider-execution-id",
                 ActualProviderCostUsd = 0.1m,
                 ActualProviderCostKnown = true,
                 ProviderSpendReceiptVerified = true,
@@ -681,8 +684,8 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
         db,
         Options.Create(new GenerationBudgetOptions()),
         NullLogger<GenerationBudgetService>.Instance,
-        [new NoSyntheticReceiptVerifier()],
-        new SyntheticRecoveryAccountScopeResolver());
+        receiptVerifiers: [new NoSyntheticReceiptVerifier()],
+        accountScopeResolver: new SyntheticRecoveryAccountScopeResolver());
 
     private sealed class SyntheticRecoveryAccountScopeResolver : IProviderAccountScopeResolver
     {

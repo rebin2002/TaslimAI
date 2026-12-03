@@ -1,6 +1,8 @@
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
@@ -25,7 +27,14 @@ namespace Taslim.Api.Tests;
 public sealed class ResearchSocialRetryAdmissionConcurrencyPostgresTests
 {
     [DisposablePostgresFact]
-    public async Task Two_workspace_members_confirming_the_same_source_create_one_child_and_one_reservation()
+    public Task Two_workspace_members_confirming_the_same_source_create_one_child_and_one_reservation() =>
+        VerifyConcurrentConfirmationsAsync(previousCost: 0m);
+
+    [DisposablePostgresFact]
+    public Task Two_members_confirming_a_verified_paid_failure_preserve_the_original_charge_and_reserve_one_retry() =>
+        VerifyConcurrentConfirmationsAsync(previousCost: 0.40m);
+
+    private static async Task VerifyConcurrentConfirmationsAsync(decimal previousCost)
     {
         await using var schema = await DisposableSchema.CreateAsync();
         var barrier = new RetrySourceLockBarrier();
@@ -82,8 +91,9 @@ public sealed class ResearchSocialRetryAdmissionConcurrencyPostgresTests
         Assert.NotNull(createdSource);
         var sourceId = createdSource.Id;
 
-        using (var scope = factory.Services.CreateScope())
+        if (previousCost == 0m)
         {
+            using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
             source.Status = GenerationJobStatus.Failed;
@@ -99,22 +109,35 @@ public sealed class ResearchSocialRetryAdmissionConcurrencyPostgresTests
             await db.SaveChangesAsync();
         }
 
+        if (previousCost > 0m)
+            await AddVerifiedAttemptAsync(factory, sourceId, previousCost);
+
         using var ownerQuoteResponse = await ownerClient.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
         using var memberQuoteResponse = await memberClient.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
-        Assert.Equal(HttpStatusCode.OK, ownerQuoteResponse.StatusCode);
+        Assert.True(ownerQuoteResponse.StatusCode == HttpStatusCode.OK, ownerQuoteResponse.IsSuccessStatusCode ? null : await ownerQuoteResponse.Content.ReadAsStringAsync());
         Assert.Equal(HttpStatusCode.OK, memberQuoteResponse.StatusCode);
         var ownerQuote = await ownerQuoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
         var memberQuote = await memberQuoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
         Assert.NotNull(ownerQuote);
         Assert.NotNull(memberQuote);
 
+        Assert.Equal(previousCost, ownerQuote.PriorVerifiedProviderSpendUsd);
+        Assert.Equal(previousCost, memberQuote.PriorVerifiedProviderSpendUsd);
+        if (previousCost > 0m)
+        {
+            using var declined = await PostRetryAsync(ownerClient, sourceId, ownerQuote.ConfirmationToken, "no-confirmation-click", false);
+            Assert.Equal(HttpStatusCode.BadRequest, declined.StatusCode);
+            var declineBody = await declined.Content.ReadFromJsonAsync<ErrorEnvelope>();
+            Assert.Equal("RESEARCH_SOCIAL_RETRY_CONFIRMATION_REQUIRED", declineBody?.Error.Code);
+        }
+
         barrier.Arm();
         Task<HttpResponseMessage>? ownerConfirmation = null;
         Task<HttpResponseMessage>? memberConfirmation = null;
         try
         {
-            ownerConfirmation = PostRetryAsync(ownerClient, sourceId, ownerQuote.ConfirmationToken, "owner-retry-click");
-            memberConfirmation = PostRetryAsync(memberClient, sourceId, memberQuote.ConfirmationToken, "member-retry-click");
+            ownerConfirmation = PostRetryAsync(ownerClient, sourceId, ownerQuote.ConfirmationToken, "owner-retry-click", previousCost > 0m);
+            memberConfirmation = PostRetryAsync(memberClient, sourceId, memberQuote.ConfirmationToken, "member-retry-click", previousCost > 0m);
             await barrier.WaitForBothLockAttemptsAsync(TimeSpan.FromSeconds(30));
         }
         finally
@@ -141,9 +164,58 @@ public sealed class ResearchSocialRetryAdmissionConcurrencyPostgresTests
         Assert.Single(await verifyDb.UsageTransactions.AsNoTracking()
             .Where(row => row.GenerationJobId == child.Id)
             .ToListAsync());
-        Assert.Single(await verifyDb.UsageTransactions.AsNoTracking()
+        var originalDebit = Assert.Single(await verifyDb.UsageTransactions.AsNoTracking()
             .Where(row => row.GenerationJobId == sourceId)
             .ToListAsync());
+        Assert.True(originalDebit.ProviderCostKnown);
+        Assert.Equal(previousCost, originalDebit.ProviderCostUsd);
+    }
+
+    private static async Task AddVerifiedAttemptAsync(
+        PostgresRetryAdmissionApiFactory factory,
+        Guid sourceId,
+        decimal amountUsd)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
+        source.Status = GenerationJobStatus.Failed;
+        source.ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed;
+        source.FailedAt = DateTime.UtcNow;
+        source.ClaimExpiresAt = null;
+        const string provider = "synthetic-retry-provider";
+        var key = $"generation:{source.Id:N}:attempt:1";
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = source.Id,
+            JobConcurrencyToken = source.ConcurrencyToken,
+            IdempotencyKey = key,
+            FinalizationKey = key,
+            Capability = source.JobType,
+            AttemptNumber = 1,
+            Provider = provider,
+            Model = "synthetic-model",
+            ProviderAccountKey = $"synthetic-account:{source.WorkspaceId:N}:{provider}",
+            Status = GenerationProviderAttemptStatus.SpendPending,
+            ResultClassification = GenerationProviderAttemptStatus.SpendPending.ToString(),
+            Currency = UsageCurrencies.Usd,
+            EstimatedProviderCostUsd = source.EstimatedProviderCostUsd,
+            EstimatedProviderCostKnown = source.EstimatedProviderCostKnown.GetValueOrDefault(),
+            StartedAt = DateTime.UtcNow.AddMinutes(-2),
+        };
+        db.GenerationProviderAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+        var receipt = new VerifiedProviderSpendReceipt(
+            source.Id, attempt.Id, attempt.JobConcurrencyToken, attempt.Provider, attempt.ProviderAccountKey!,
+            attempt.ProviderExecutionId, $"synthetic-receipt:{attempt.Id:N}", UsageCurrencies.Usd,
+            ProviderSpendReceiptKind.FinalCost, amountUsd,
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                $"synthetic-retry-proof|{source.Id:N}|{attempt.Id:N}|{amountUsd.ToString(System.Globalization.CultureInfo.InvariantCulture)}"))),
+            ProviderSpendReceiptSource.AuthenticatedProviderResponse);
+        var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+        Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+            attempt, receipt, GenerationProviderAttemptStatus.Failed, source.ErrorCode, CancellationToken.None));
     }
 
     private static async Task<AuthResponse> RegisterAsync(HttpClient client, string displayName)
@@ -160,9 +232,9 @@ public sealed class ResearchSocialRetryAdmissionConcurrencyPostgresTests
     }
 
     private static async Task<HttpResponseMessage> PostRetryAsync(
-        HttpClient client, Guid sourceId, string token, string idempotencyKey) =>
+        HttpClient client, Guid sourceId, string token, string idempotencyKey, bool confirmed) =>
         await PostAsync(client, $"/api/social-generation/jobs/{sourceId}/retry", idempotencyKey,
-            new { confirmationToken = token, confirmed = false });
+            new { confirmationToken = token, confirmed });
 
     private static async Task<HttpResponseMessage> PostAsync(
         HttpClient client, string path, string idempotencyKey, object? payload = null)

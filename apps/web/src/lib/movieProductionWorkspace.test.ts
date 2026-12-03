@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MovieProductionExecution, MovieProductionVersion, MovieProject, MovieShot } from "@/lib/api";
+import { productionIntentForTier } from "@/lib/movieProductionResolution";
 import { buildMovieProductionWorkspaceModel, createFakeMovieProductionWorkspaceAdapter, matchesProductionFilter, movieProductionExecutionState, movieProductionProgressPercent } from "@/lib/movieProductionWorkspace";
 
 function projectWith(overrides: Partial<MovieProject> = {}): MovieProject {
@@ -157,7 +158,12 @@ describe("movie production workspace model", () => {
   it("uses a deterministic internal fake adapter without contacting a service", async () => {
     const adapter = createFakeMovieProductionWorkspaceAdapter();
     await adapter.reviewVersion("version-1", { approve: true, reason: "Looks good." });
-    await adapter.queueRender("shot-1", "motion-1", true);
+    const renderQuote = { quoteFingerprint: "test-fingerprint", estimatedProviderCostUsd: 0.1, currency: "USD" };
+    await adapter.queueRender("shot-1", "motion-1", true, productionIntentForTier("Master"), {
+      expectedMaximumAmountUsd: renderQuote.estimatedProviderCostUsd,
+      currency: renderQuote.currency,
+      quoteFingerprint: renderQuote.quoteFingerprint,
+    }, "test-render-idempotency");
     await adapter.requestMaster("take-1");
     expect(adapter.calls).toEqual(["review:version-1", "retry:shot-1", "master:take-1"]);
   });

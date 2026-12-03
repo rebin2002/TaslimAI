@@ -49,6 +49,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<ProviderBenchmarkEvidence> ProviderBenchmarkEvidence => Set<ProviderBenchmarkEvidence>();
     public DbSet<GenerationWorkerHeartbeat> GenerationWorkerHeartbeats => Set<GenerationWorkerHeartbeat>();
     public DbSet<AdminOperationAuditEvent> AdminOperationAuditEvents => Set<AdminOperationAuditEvent>();
+    public DbSet<MusicOwnerMarginSetting> MusicOwnerMarginSettings => Set<MusicOwnerMarginSetting>();
     public DbSet<AutopilotEvent> AutopilotEvents => Set<AutopilotEvent>();
     public DbSet<AutopilotRun> AutopilotRuns => Set<AutopilotRun>();
     public DbSet<AutopilotWaveTask> AutopilotWaveTasks => Set<AutopilotWaveTask>();
@@ -300,6 +301,24 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasIndex(item => new { item.CreatedAt, item.Action });
             entity.HasIndex(item => new { item.TargetType, item.TargetId, item.CreatedAt });
             entity.HasOne<ApplicationUser>().WithMany().HasForeignKey(item => item.ActorUserId).OnDelete(DeleteBehavior.Restrict);
+        });
+        builder.Entity<MusicOwnerMarginSetting>(entity =>
+        {
+            entity.ToTable("MusicOwnerMarginSettings", table =>
+            {
+                table.HasCheckConstraint("CK_MusicOwnerMarginSettings_Singleton", "\"Id\" = 1");
+                table.HasCheckConstraint("CK_MusicOwnerMarginSettings_MinimumMarginPercent", "\"MinimumMarginPercent\" >= 0 AND \"MinimumMarginPercent\" <= 100");
+            });
+            entity.HasKey(item => item.Id);
+            entity.Property(item => item.MinimumMarginPercent)
+                .HasColumnType("numeric")
+                .HasDefaultValue(MusicOwnerMarginDefaults.MinimumMarginPercent)
+                .IsRequired();
+            entity.HasData(new MusicOwnerMarginSetting
+            {
+                Id = MusicOwnerMarginDefaults.SingletonId,
+                MinimumMarginPercent = MusicOwnerMarginDefaults.MinimumMarginPercent,
+            });
         });
         builder.Entity<MovieProductionKit>(entity =>
         {
@@ -1124,12 +1143,17 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         {
             entity.HasKey(item => item.Id);
             entity.Property(item => item.Status).HasMaxLength(30).IsRequired();
+            entity.Property(item => item.IdempotencyKey).HasMaxLength(80);
+            entity.Property(item => item.PendingGenerationJobJson).HasColumnType("text");
             entity.Property(item => item.ProviderKey).HasMaxLength(80);
             entity.Property(item => item.ProviderClipId).HasMaxLength(240);
             entity.Property(item => item.MetadataJson).HasMaxLength(20_000);
             entity.Property(item => item.ContinuitySnapshotJson).HasMaxLength(100_000);
             entity.HasIndex(item => new { item.MovieProjectId, item.Status });
             entity.HasIndex(item => item.GenerationJobId);
+            entity.HasIndex(item => new { item.IdempotencyUserId, item.IdempotencyKey })
+                .IsUnique()
+                .HasFilter("\"IdempotencyKey\" IS NOT NULL");
             entity.HasOne(item => item.MovieProject).WithMany(item => item.Clips).HasForeignKey(item => item.MovieProjectId).OnDelete(DeleteBehavior.Cascade);
             entity.HasOne(item => item.MovieScene).WithMany(item => item.Clips).HasForeignKey(item => item.MovieSceneId).OnDelete(DeleteBehavior.SetNull);
             entity.HasOne(item => item.MovieShot).WithMany(item => item.Clips).HasForeignKey(item => item.MovieShotId).OnDelete(DeleteBehavior.SetNull);
@@ -1626,6 +1650,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(attempt => attempt.ProviderSpendReceiptKind).HasMaxLength(32);
             entity.Property(attempt => attempt.ProviderSpendReceiptCurrency).HasMaxLength(3);
             entity.Property(attempt => attempt.ProviderSpendReceiptSource).HasMaxLength(40);
+            entity.Property(attempt => attempt.ProviderSpendReceiptLastCheckedAt).HasDefaultValue(DateTime.UnixEpoch).IsRequired();
             entity.Property(attempt => attempt.CostEstimateJson).HasMaxLength(8_000);
             entity.Property(attempt => attempt.FailureCode).HasMaxLength(100);
             entity.Property(attempt => attempt.PricingVersion).HasMaxLength(100);
@@ -1636,6 +1661,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(attempt => attempt.StartedAt).IsRequired();
             entity.HasIndex(attempt => new { attempt.GenerationJobId, attempt.AttemptNumber }).IsUnique();
             entity.HasIndex(attempt => new { attempt.GenerationJobId, attempt.IdempotencyKey });
+            entity.HasIndex(attempt => new { attempt.Status, attempt.ProviderSpendReceiptLastCheckedAt, attempt.StartedAt });
             entity.HasIndex(attempt => new { attempt.Provider, attempt.Capability, attempt.StartedAt });
             entity.HasIndex(attempt => attempt.FinalizationKey).IsUnique();
             entity.HasIndex(attempt => new { attempt.Provider, attempt.ProviderAccountKey, attempt.ProviderSpendReceiptId })

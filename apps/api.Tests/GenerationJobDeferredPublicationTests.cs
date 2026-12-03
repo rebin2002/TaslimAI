@@ -3,6 +3,8 @@ using System.Net.Http.Json;
 using System.Data.Common;
 using System.Collections.Concurrent;
 using System.Data;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
@@ -1116,10 +1118,37 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
     private static async Task LinkDurableProductionRows(TaslimDbContext db, ApprovedMovieFixture movie, Guid jobId, Guid userId)
     {
         var now = DateTime.UtcNow;
+        var snapshotJson = JsonSerializer.Serialize(new
+        {
+            fixture = "deferred-publication",
+            movieProjectId = movie.MovieProjectId,
+            movieSceneId = movie.SceneId,
+            movieShotId = movie.ShotId,
+        });
+        var snapshotHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(snapshotJson))).ToLowerInvariant();
+        var snapshot = new MovieCharacterContinuitySnapshot
+        {
+            Id = Guid.NewGuid(),
+            MovieProjectId = movie.MovieProjectId,
+            MovieSceneId = movie.SceneId,
+            MovieShotId = movie.ShotId,
+            Version = (await db.MovieCharacterContinuitySnapshots
+                .Where(item => item.MovieProjectId == movie.MovieProjectId
+                    && item.MovieSceneId == movie.SceneId && item.MovieShotId == movie.ShotId)
+                .MaxAsync(item => (int?)item.Version) ?? 0) + 1,
+            SnapshotJson = snapshotJson,
+            SnapshotHash = snapshotHash,
+            CreatedAt = now,
+        };
         var clip = await db.MovieClips.SingleAsync(item => item.Id == movie.FirstClipId);
         clip.GenerationJobId = jobId;
         clip.Status = MovieClipStatuses.Queued;
+        clip.ContinuitySnapshotId = snapshot.Id;
+        clip.ContinuitySnapshotVersion = snapshot.Version;
+        clip.ContinuitySnapshotHash = snapshot.SnapshotHash;
+        clip.ContinuitySnapshotJson = snapshot.SnapshotJson;
         clip.UpdatedAt = now;
+        db.MovieCharacterContinuitySnapshots.Add(snapshot);
         var version = new MovieProductionVersion
         {
             Id = Guid.NewGuid(),
@@ -1128,6 +1157,9 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
             Stage = MovieProductionStages.ProductionRender,
             Status = MovieProductionVersionStatuses.PendingApproval,
             CompositionJson = "{}",
+            ContinuitySnapshotId = snapshot.Id,
+            ContinuitySnapshotVersion = snapshot.Version,
+            ContinuitySnapshotHash = snapshot.SnapshotHash,
             SourceVersionId = movie.SourceVersionId,
             GenerationJobId = jobId,
             CreatedByUserId = userId,
@@ -1185,10 +1217,19 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
         var shotId = Guid.NewGuid();
         var sourceVersionId = Guid.NewGuid();
         var clipId = Guid.NewGuid();
+        var snapshotId = Guid.NewGuid();
         var versionId = Guid.NewGuid();
         var jobId = Guid.NewGuid();
         var token = Guid.NewGuid();
         var now = DateTime.UtcNow.AddMinutes(-1);
+        var snapshotJson = JsonSerializer.Serialize(new
+        {
+            fixture = "synthetic-postgres-claim",
+            movieProjectId = projectId,
+            movieSceneId = sceneId,
+            movieShotId = shotId,
+        });
+        var snapshotHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(snapshotJson))).ToLowerInvariant();
         const string marker = "approved-movie-production/v1";
         var inputJson = JsonSerializer.Serialize(new
         {
@@ -1266,8 +1307,23 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
             GenerationJobId = jobId,
             Status = MovieClipStatuses.Queued,
             DurationSeconds = 8,
+            ContinuitySnapshotId = snapshotId,
+            ContinuitySnapshotVersion = 1,
+            ContinuitySnapshotHash = snapshotHash,
+            ContinuitySnapshotJson = snapshotJson,
             CreatedAt = now,
             UpdatedAt = now,
+        };
+        var continuitySnapshot = new MovieCharacterContinuitySnapshot
+        {
+            Id = snapshotId,
+            MovieProjectId = projectId,
+            MovieSceneId = sceneId,
+            MovieShotId = shotId,
+            Version = 1,
+            SnapshotJson = snapshotJson,
+            SnapshotHash = snapshotHash,
+            CreatedAt = now,
         };
         var job = new GenerationJob
         {
@@ -1290,6 +1346,9 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
             Stage = MovieProductionStages.ProductionRender,
             Status = MovieProductionVersionStatuses.PendingApproval,
             CompositionJson = "{}",
+            ContinuitySnapshotId = snapshotId,
+            ContinuitySnapshotVersion = 1,
+            ContinuitySnapshotHash = snapshotHash,
             SourceVersionId = sourceVersionId,
             GenerationJobId = jobId,
             CreatedByUserId = userId,
@@ -1320,7 +1379,7 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
             UpdatedAt = now,
         };
 
-        db.AddRange(user, workspace, movieProject, scene, shot, source, clip, job, version, createdTransition, execution);
+        db.AddRange(user, workspace, movieProject, scene, shot, source, continuitySnapshot, clip, job, version, createdTransition, execution);
         await db.SaveChangesAsync();
         return (jobId, token, now);
     }

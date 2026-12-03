@@ -3067,6 +3067,11 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
 
+                    b.Property<DateTime>("ProviderSpendReceiptLastCheckedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValue(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
                     b.Property<string>("ProviderSpendReceiptSource")
                         .HasMaxLength(40)
                         .HasColumnType("character varying(40)");
@@ -3122,7 +3127,39 @@ namespace Taslim.Api.Persistence.Migrations
                         .IsUnique()
                         .HasFilter("\"ProviderAccountKey\" IS NOT NULL AND \"ProviderSpendReceiptId\" IS NOT NULL");
 
+                    b.HasIndex("Status", "ProviderSpendReceiptLastCheckedAt", "StartedAt");
+
                     b.ToTable("GenerationProviderAttempts");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Domain.MusicOwnerMarginSetting", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<decimal>("MinimumMarginPercent")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("numeric")
+                        .HasDefaultValue(30m);
+
+                    b.HasKey("Id");
+
+                    b.ToTable("MusicOwnerMarginSettings", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_MusicOwnerMarginSettings_MinimumMarginPercent", "\"MinimumMarginPercent\" >= 0 AND \"MinimumMarginPercent\" <= 100");
+
+                            t.HasCheckConstraint("CK_MusicOwnerMarginSettings_Singleton", "\"Id\" = 1");
+                        });
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            MinimumMarginPercent = 30m
+                        });
                 });
 
             modelBuilder.Entity("Taslim.Api.Domain.PasswordResetEmailOutboxEntry", b =>
@@ -5702,6 +5739,13 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Property<Guid?>("GenerationJobId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("IdempotencyKey")
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<Guid?>("IdempotencyUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("MetadataJson")
                         .HasMaxLength(20000)
                         .HasColumnType("character varying(20000)");
@@ -5714,6 +5758,9 @@ namespace Taslim.Api.Persistence.Migrations
 
                     b.Property<Guid?>("MovieShotId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("PendingGenerationJobJson")
+                        .HasColumnType("text");
 
                     b.Property<string>("ProviderClipId")
                         .HasMaxLength(240)
@@ -5745,6 +5792,10 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("MovieShotId");
 
                     b.HasIndex("StoredFileId");
+
+                    b.HasIndex("IdempotencyUserId", "IdempotencyKey")
+                        .IsUnique()
+                        .HasFilter("\"IdempotencyKey\" IS NOT NULL");
 
                     b.HasIndex("MovieProjectId", "Status");
 

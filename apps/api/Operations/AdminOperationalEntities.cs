@@ -69,6 +69,7 @@ public sealed class AdminOperationAuditEvent
 public static class AdminOperationActions
 {
     public const string RecoverExpiredGenerationJob = "recover_expired_generation_job";
+    public const string UpdateMusicOwnerMargin = "update_music_owner_margin";
 }
 
 public static class AdminOperationOutcomes

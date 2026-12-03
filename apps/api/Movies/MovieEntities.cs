@@ -662,6 +662,9 @@ public sealed class MovieClip
     public Guid? MovieSceneId { get; set; }
     public Guid? MovieShotId { get; set; }
     public Guid? GenerationJobId { get; set; }
+    public Guid? IdempotencyUserId { get; set; }
+    public string? IdempotencyKey { get; set; }
+    public string? PendingGenerationJobJson { get; set; }
     public Guid? AssetId { get; set; }
     public Guid? StoredFileId { get; set; }
     public string Status { get; set; } = MovieClipStatuses.Planned;
@@ -755,7 +758,17 @@ public sealed record MovieVideoGenerationRequest(
     bool UpscalingRequested = false,
     string? FirstFrameImageUri = null,
     string? LastFrameImageUri = null,
-    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null);
+    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null,
+    // Preserve the priced request intent at the provider-neutral boundary.
+    // Adapters must still validate supported resolutions and quality levels.
+    string? TargetResolution = null,
+    string? QualityTier = null,
+    // A separate character snapshot avoids replacing the movie's visual guide.
+    string? CharacterContinuityJson = null,
+    string? SelectedProviderKey = null,
+    string? SelectedProviderModelKey = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? QuoteFingerprint = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -787,15 +800,64 @@ public sealed record MovieVideoProviderOutput(
     string? SafeMetadataJson,
     string? ProviderModelKey = null);
 
+/// <summary>Conservative single-job duration capability advertised by a video adapter.</summary>
+public sealed record MovieClipDurationRange(int MinimumSeconds, int MaximumSeconds)
+{
+    public bool Supports(int seconds) => MinimumSeconds > 0 && MaximumSeconds >= MinimumSeconds
+        && seconds >= MinimumSeconds && seconds <= MaximumSeconds;
+}
+
 public interface IMovieVideoProvider
 {
     string Key { get; }
+    // Exact adapter model used for priced SceneClip requests. Unknown providers
+    // remain unpriceable by default; callers must not fan out across model rows.
+    string? SceneClipPricingModelKey => null;
     bool IsAvailable { get; }
     IReadOnlyCollection<string> SupportedOperations { get; }
+    // Unknown adapters fail closed at legacy scene/shot admission. Implementations
+    // must declare only durations their own submission contract can accept.
+    MovieClipDurationRange? SceneClipDurationRange => null;
+    // A description longer than the entire provider prompt limit can never
+    // be submitted faithfully. Null means no safe early length assertion.
+    // Providers still validate the assembled prompt before outbound submission.
+    int? SceneClipPromptMaxCharacters => null;
+    // Account for adapter-inserted section labels and newlines before queueing
+    // potentially billable work. Unknown adapters default to zero overhead.
+    int SceneClipPromptFormattingOverheadCharacters => 0;
+    // Some adapters include the full world-continuity snapshot in the paid
+    // prompt. Opt in only when the adapter actually sends that field so
+    // admission and worker checks use the same conservative prompt budget.
+    bool SceneClipWorldContextInPrompt => false;
+    // A provider may opt in only after mapping these distinct frame/reference
+    // fields to its verified submission payload. Unknown adapters fail closed.
+    bool SupportsSceneClipFrameReferences => false;
+    // Declared only when an adapter can honor the same priced output profile.
+    // Unknown providers fail closed before usage reservation or paid submission.
+    bool SupportsSceneClipCostIntent(string sourceResolution, string targetResolution,
+        string qualityTier, string processingPath, string aspectRatio) => false;
+    bool SupportsSceneClipCostIntent(
+        string sourceResolution,
+        string targetResolution,
+        string qualityTier,
+        string processingPath,
+        int durationSeconds,
+        string aspectRatio) => false;
+    // SourceImageUri can select a distinct image-to-video execution mode.
+    // It is not covered by the base scene-clip quote unless explicitly priced.
+    bool SupportsSceneClipSourceImageCostIntent => false;
+    // Reference packages are a distinct Movie input mode. Unknown adapters must
+    // not queue them as if the base generation quote covered them.
+    bool SupportsReferencePackageCostIntent => false;
     Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken);
     Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken);
     Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken);
     Task CancelAsync(string providerJobId, CancellationToken cancellationToken);
+    async Task<bool> TryCancelConfirmedAsync(string providerJobId, CancellationToken cancellationToken)
+    {
+        await CancelAsync(providerJobId, cancellationToken);
+        return true;
+    }
 }
 
 public sealed class MovieProviderUnavailableException(bool wasDispatched = true) : Exception("No movie video provider is configured.")
@@ -816,6 +878,7 @@ public sealed class UnavailableMovieVideoProvider : IMovieVideoProvider
     public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) => Task.FromException<MovieVideoProviderStatus>(new MovieProviderUnavailableException());
     public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) => Task.FromException<MovieVideoProviderOutput>(new MovieProviderUnavailableException());
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task<bool> TryCancelConfirmedAsync(string providerJobId, CancellationToken cancellationToken) => Task.FromResult(false);
 }
 
 public sealed class MovieVideoProviderException(string code, bool transient, string message = "Movie provider request failed.") : Exception(message)
@@ -872,7 +935,20 @@ public sealed record MovieGenerationInput(
     int? TakeCount = null,
     string? FirstFrameImageUri = null,
     string? LastFrameImageUri = null,
-    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null);
+    IReadOnlyList<MovieVideoReferenceImage>? ReferenceImages = null,
+    // Bind new priced jobs to the adapter selected at admission. Older serialized
+    // jobs without this optional field retain their historical execution path.
+    string? SelectedProviderKey = null,
+    // Production renders persist the exact character context they send to video.
+    string? CharacterContinuityJson = null,
+    // New priced scene jobs pin the adapter model selected during admission.
+    // Older serialized jobs retain their historical execution path.
+    string? SelectedProviderModelKey = null,
+    // Approved production jobs pin the opaque quote fingerprint displayed at confirmation.
+    string? SelectedProviderQuoteFingerprint = null,
+    // Scene clips retain the exact priced intent and quote that admitted the job.
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? QuoteFingerprint = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -910,6 +986,21 @@ public sealed record MovieStudioProjectDto(Guid Id, Guid WorkspaceId, Guid? Proj
 public sealed record MovieStudioProjectResponse(MovieStudioProjectDto Project, GenerationJobDto? Job);
 public sealed record MovieStudioProviderResponse(MovieProviderReadinessDto Provider);
 public sealed record MovieStudioGenerationResponse(MovieStudioProjectDto Project, GenerationJobDto Job, Guid ClipId);
+public sealed record MovieSceneGenerationPreviewDto(
+    int DurationSeconds,
+    string SourceResolution,
+    string TargetResolution,
+    string QualityTier,
+    string ProcessingPath,
+    bool ExecutionProfileVerified,
+    bool CanConfirmCost,
+    GenerationCostPreviewDto? CostGuardrails,
+    string? RejectionCode,
+    string? RejectionMessage,
+    string? ProviderKey = null,
+    string? ProviderModelKey = null,
+    MovieGenerationCostRequest? PriceIntent = null,
+    string? QuoteFingerprint = null);
 public sealed record MovieGuideRevisionResponse(MovieGuideRevisionDto Revision, MovieDirectorContextDto? AuthoritativeContext);
 public sealed record MovieGuideHistoryResponse(Guid MovieGuideId, int CurrentRevisionNumber, int? LockedRevisionNumber, IReadOnlyList<MovieGuideRevisionDto> Revisions);
 
@@ -1013,7 +1104,15 @@ public sealed record MovieStudioGenerationRequest(
     // Movie generation is a paid operation. The server evaluates the same cost
     // guardrail as the production orchestrator and refuses to queue when the
     // estimate is unavailable or an expensive estimate was not confirmed.
-    bool ConfirmationAccepted = false);
+    bool ConfirmationAccepted = false,
+    // Nullable for request compatibility; fresh scene/shot queue admission requires
+    // all quote fields after canonical idempotent replays have been resolved.
+    // Server-side provider selection and price estimation remain authoritative.
+    string? ExpectedProviderKey = null,
+    string? ExpectedProviderModelKey = null,
+    decimal? ExpectedProviderCostUsd = null,
+    MovieGenerationCostRequest? ExpectedPriceIntent = null,
+    string? ExpectedQuoteFingerprint = null);
 
 
 public static class MovieStudioValidation

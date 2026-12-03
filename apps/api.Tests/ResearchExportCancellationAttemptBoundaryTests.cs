@@ -182,6 +182,9 @@ public class ResearchExportCancellationAttemptBoundaryApiFactory : GenerationJob
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:Enabled", "true");
         builder.UseSetting("ResearchGeneration:MaxSourceCount", "8");
+        builder.UseSetting("ResearchGeneration:EstimatedSearchStageUsd", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedInputUsdPer1KTokens", "0.000001");
+        builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.000001");
         builder.ConfigureServices(services =>
         {
             SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
@@ -246,6 +249,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
         Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(GenerationJobErrorCodes.ResearchCancelled, usage.FailureCode);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
@@ -283,12 +287,14 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
         Assert.Equal(1, attempt.AttemptNumber);
         Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         Assert.Equal("SpendPending", attempt.ResultClassification);
+        Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
         Assert.Null(attempt.ActualProviderCostUsd);
         Assert.False(attempt.ActualProviderCostKnown);
         Assert.NotNull(attempt.CompletedAt);
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
         Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(GenerationJobErrorCodes.ResearchCancelled, usage.FailureCode);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
@@ -348,6 +354,7 @@ public sealed class ResearchExportCancellationAttemptBoundaryTests : IClassFixtu
             Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
             Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            Assert.Equal(GenerationJobErrorCodes.ResearchCancelled, usage.FailureCode);
             Assert.Equal(0m, usage.ChargedAmount);
         }
     }

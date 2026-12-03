@@ -9,6 +9,7 @@ using Taslim.Api.Documents;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
+using Taslim.Api.Movies;
 using Taslim.Api.Social;
 using Taslim.Api.Usage;
 
@@ -22,7 +23,8 @@ public sealed class GenerationJobsController(
     IOptions<DocumentGenerationOptions> documentOptions,
     IOptions<SocialGenerationOptions> socialOptions,
     WorkspaceAccessService access,
-    IUsageCostControl costControl) : ControllerBase
+    IUsageCostControl costControl,
+    IMovieProductionGenerationOrchestrator? productionOrchestrator = null) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -163,33 +165,12 @@ public sealed class GenerationJobsController(
         try
         {
             var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
-            if (source is not null && string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
-            {
-                var replay = await jobs.FindExistingSocialRetryReplayAsync(userId, id, idempotencyKey, cancellationToken);
-                if (replay is not null)
-                    return Accepted(GenerationJobContractMapper.ToDto(replay));
-
-                var preflight = await costControl.CheckPreflightAsync(
-                    source.WorkspaceId,
-                    UsageFeature.Social,
-                    SocialGenerationCostEstimator.Estimate(socialOptions.Value),
-                    cancellationToken);
-                if (!preflight.Allowed)
-                    return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
-
-                var socialJob = await jobs.RetrySocialAsync(
-                    userId,
-                    id,
-                    preflight.EstimatedProviderCostUsd,
-                    cancellationToken,
-                    idempotencyKey,
-                    HttpContext.TraceIdentifier);
-                return socialJob is null
-                    ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
-                    : Accepted(GenerationJobContractMapper.ToDto(socialJob));
-            }
-
-            var job = await jobs.RetryAsync(userId, id, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
+            var job = productionOrchestrator is not null
+                && source is not null
+                && string.Equals(source.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase)
+                && GenerationJobPublicationContract.ReadMarker(source.InputJson).HasMarker
+                    ? await productionOrchestrator.RetryAsync(GetUserId(), id, idempotencyKey ?? string.Empty, cancellationToken)
+                    : await jobs.RetryAsync(GetUserId(), id, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return job is null
                 ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
                 : Accepted(GenerationJobContractMapper.ToDto(job));
@@ -203,6 +184,10 @@ public sealed class GenerationJobsController(
         catch (UsageGuardrailRejectedException exception)
         {
             return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
+        }
+        catch (MovieProductionValidationException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
         }
     }
 

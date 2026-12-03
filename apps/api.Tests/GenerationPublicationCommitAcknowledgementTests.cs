@@ -534,6 +534,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             recoveryScope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>(),
             recoveryScope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>(),
             recoveryScope.ServiceProvider.GetRequiredService<INotificationEventWriter>(),
+            recoveryScope.ServiceProvider.GetRequiredService<IGenerationBudgetService>(),
             CancellationToken.None);
 
         var claim = await recoveryWorker.ClaimAsync(recoveryDb, CancellationToken.None);

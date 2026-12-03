@@ -20,8 +20,9 @@ public sealed class MusicGenerationController(
     IGenerationJobService jobs,
     IOptions<MusicGenerationOptions> options,
     IUsageCostControl costControl,
+    WorkspaceAccessService access,
     IGenerationCostEstimator costEstimator,
-    WorkspaceAccessService access) : ControllerBase
+    IEnumerable<IMusicGenerationProvider> providers) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -37,13 +38,23 @@ public sealed class MusicGenerationController(
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = MusicGenerationContractMapper.ToInput(request);
             MusicGenerationRequestValidator.Validate(input, options.Value);
+            var selectedProvider = providers.FirstOrDefault(provider =>
+                string.Equals(provider.Key, options.Value.ProviderKey, StringComparison.OrdinalIgnoreCase));
             var estimate = costEstimator.Estimate(new GenerationCostEstimationRequest(
                 options.Value.ProviderKey,
                 options.Value.Model,
                 MusicDurationSeconds: input.DurationSeconds));
+            var explicitNonBillableZeroQuote = !estimate.IsKnown
+                && string.Equals(estimate.UnknownReason, "pricing_rule_missing", StringComparison.Ordinal)
+                && selectedProvider is INonBillableMusicGenerationProvider;
+            if (explicitNonBillableZeroQuote)
+                estimate = new GenerationCostEstimate(
+                    true, 0m, UsageCurrencies.Usd, "explicit-nonbillable-music-provider-v1", DateTime.UtcNow,
+                    "explicit_nonbillable_provider_contract", []);
             if (!estimate.IsKnown
                 || estimate.AmountUsd is not { } quotedAmount
-                || quotedAmount <= 0m
+                || quotedAmount < 0m
+                || (quotedAmount == 0m && !explicitNonBillableZeroQuote)
                 || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.MusicPricingUnavailable, "The configured music provider has no valid USD cost estimate.");
 
@@ -53,7 +64,7 @@ public sealed class MusicGenerationController(
             var reservedAmount = preflight.EstimatedProviderCostUsd is { } preflightAmount
                 ? Math.Max(quotedAmount, preflightAmount)
                 : quotedAmount;
-            var persistedQuote = estimate with { AmountUsd = reservedAmount };
+            var persistedEstimate = estimate with { AmountUsd = reservedAmount };
             var job = await jobs.CreateAsync(GetUserId(), new CreateGenerationJobRequest
             {
                 WorkspaceId = request.WorkspaceId,
@@ -62,8 +73,8 @@ public sealed class MusicGenerationController(
                 Title = request.Title,
                 InputJson = System.Text.Json.JsonSerializer.Serialize(input),
                 EstimatedProviderCostUsd = reservedAmount,
-                InternalCostEstimate = persistedQuote,
-                InternalCostEstimateJson = persistedQuote.ToJson(),
+                InternalCostEstimate = persistedEstimate,
+                InternalCostEstimateJson = persistedEstimate.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateMusicGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }

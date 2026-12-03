@@ -8,6 +8,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Taslim.Api.Tests.ProviderTesting;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -392,8 +393,75 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         var approvedMotion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post,
             $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
 
+        var fakeProvider = (FakeMovieVideoProvider)renderFactory.Services.GetRequiredService<IMovieVideoProvider>();
+        using (var pricingScope = renderFactory.Services.CreateScope())
+        {
+            var pricingDb = pricingScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+                pricingDb, fakeProvider.Key, Assert.IsType<string>(fakeProvider.SceneClipPricingModelKey));
+        }
+        var unavailableQuote = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=2160p&qualityTier=Studio&confirmationAccepted=true");
+        var unavailablePriceIntent = Assert.IsType<MovieProductionPriceIntentDto>(unavailableQuote?.PriceIntent);
+        renderFactory.Scenarios[Taslim.Api.Tests.ProviderTesting.FakeProviderKind.Movie] = FakeProviderScenario.AllProvidersUnavailable;
+        int jobsBeforeUnsupported;
+        int clipsBeforeUnsupported;
+        int usageBeforeUnsupported;
+        int ledgerBeforeUnsupported;
+        int versionsBeforeUnsupported;
+        int transitionsBeforeUnsupported;
+        using (var beforeScope = renderFactory.Services.CreateScope())
+        {
+            var beforeDb = beforeScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            jobsBeforeUnsupported = await beforeDb.GenerationJobs.AsNoTracking().CountAsync();
+            clipsBeforeUnsupported = await beforeDb.MovieClips.AsNoTracking().CountAsync();
+            usageBeforeUnsupported = await beforeDb.UsageTransactions.AsNoTracking().CountAsync();
+            ledgerBeforeUnsupported = await beforeDb.CreditLedgerEntries.AsNoTracking().CountAsync();
+            versionsBeforeUnsupported = await beforeDb.MovieProductionVersions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id);
+            transitionsBeforeUnsupported = await beforeDb.MovieProductionStageTransitions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id);
+        }
+        using (var unsupportedResponse = await SendWithCsrf(client, HttpMethod.Post,
+            $"/api/movie-studio/shots/{shot.Id}/production/render",
+            new
+            {
+                sourceVersionId = approvedMotion.Id,
+                targetResolution = "2160p",
+                qualityTier = "Studio",
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = unavailablePriceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = unavailablePriceIntent.QuoteFingerprint,
+            }, idempotencyKey: "production-provider-disabled"))
+        {
+            var body = await unsupportedResponse.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.BadRequest, unsupportedResponse.StatusCode);
+            Assert.Contains("MOVIE_PROVIDER_UNAVAILABLE", body, StringComparison.Ordinal);
+        }
+        Assert.Equal(0, fakeProvider.SubmitCalls);
+        using (var afterScope = renderFactory.Services.CreateScope())
+        {
+            var afterDb = afterScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            Assert.Equal(jobsBeforeUnsupported, await afterDb.GenerationJobs.AsNoTracking().CountAsync());
+            Assert.Equal(clipsBeforeUnsupported, await afterDb.MovieClips.AsNoTracking().CountAsync());
+            Assert.Equal(usageBeforeUnsupported, await afterDb.UsageTransactions.AsNoTracking().CountAsync());
+            Assert.Equal(ledgerBeforeUnsupported, await afterDb.CreditLedgerEntries.AsNoTracking().CountAsync());
+            Assert.Equal(versionsBeforeUnsupported, await afterDb.MovieProductionVersions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id));
+            Assert.Equal(transitionsBeforeUnsupported, await afterDb.MovieProductionStageTransitions.AsNoTracking().CountAsync(item => item.MovieShotId == shot.Id));
+        }
+        renderFactory.Scenarios[Taslim.Api.Tests.ProviderTesting.FakeProviderKind.Movie] = FakeProviderScenario.ImmediateSuccess;
+        var renderPreflight = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard");
+        var renderPriceIntent = Assert.IsType<MovieProductionPriceIntentDto>(renderPreflight?.PriceIntent);
+        Assert.False(string.IsNullOrWhiteSpace(renderPriceIntent.QuoteFingerprint));
+
         var render = await SendWithCsrf<MovieProductionRenderResponse>(client, HttpMethod.Post,
-            $"/api/movie-studio/shots/{shot.Id}/production/render", new { sourceVersionId = approvedMotion.Id, label = "Explicit render" });
+            $"/api/movie-studio/shots/{shot.Id}/production/render", new
+            {
+                sourceVersionId = approvedMotion.Id,
+                label = "Explicit render",
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = renderPriceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = renderPriceIntent.QuoteFingerprint,
+            }, idempotencyKey: "production-render-first-admission");
         Assert.Equal(render.Job.Id, render.Version.GenerationJobId);
         Assert.NotEqual(Guid.Empty, render.ClipId);
         var production = await client.GetFromJsonAsync<MovieShotProductionDto>($"/api/movie-studio/shots/{shot.Id}/production");
@@ -402,6 +470,10 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Empty(production.Takes);
         using var scope = renderFactory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var queuedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == render.Job.Id);
+        var queuedInput = JsonSerializer.Deserialize<MovieGenerationInput>(queuedJob.InputJson)!;
+        Assert.Equal("fake-movie", queuedInput.SelectedProviderKey);
+        Assert.Equal("fake-model", queuedInput.SelectedProviderModelKey);
         Assert.Equal(0, await db.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
 
         // A generic retry cannot recreate the production version and stage transition
@@ -447,30 +519,523 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         var shot = await SendWithCsrf<MovieShotDto>(client, HttpMethod.Post, $"/api/movie-studio/scenes/{scene.Id}/shots", new { description = "A locked-off street wide shot." });
         var candidate = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.StoryboardCandidate, compositionJson = "{\"frame\":\"wide\"}" });
         var approvedStoryboard = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{candidate.Id}/review", new { approve = true });
-        var keyframe = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.ProductionKeyframe, sourceVersionId = approvedStoryboard.Id, compositionJson = "{\"frame\":\"keyframe\"}" });
+        var keyframeAssetId = await SeedKeyframeAssetAsync(renderFactory, auth.PersonalWorkspace.Id, auth.User.Id);
+        var keyframe = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.ProductionKeyframe, sourceVersionId = approvedStoryboard.Id, compositionJson = "{\"frame\":\"keyframe\"}", assetId = keyframeAssetId });
         var approvedKeyframe = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{keyframe.Id}/review", new { approve = true });
         var motion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/motion-preview", new { sourceVersionId = approvedKeyframe.Id });
         var approvedMotion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
 
-        using var renderResponse = await SendWithCsrf(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/render", new { sourceVersionId = approvedMotion.Id, label = "Explicit render" });
+        using var scope = renderFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        var quote = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard");
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote?.PriceIntent);
+
+        const string replayKey = "approved-production-creative-intent";
+        var renderPath = $"/api/movie-studio/shots/{shot.Id}/production/render";
+        var renderPayload = new
+        {
+            sourceVersionId = approvedMotion.Id,
+            label = "Explicit render",
+            targetResolution = "1080p",
+            qualityTier = DirectorQualityLevels.Standard,
+            confirmationAccepted = true,
+            expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+            expectedQuoteFingerprint = priceIntent.QuoteFingerprint,
+        };
+        using var firstResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.True(firstResponse.IsSuccessStatusCode, await firstResponse.Content.ReadAsStringAsync());
+        var render = await firstResponse.Content.ReadFromJsonAsync<MovieProductionRenderResponse>();
+        Assert.NotNull(render);
+        Assert.Equal(render!.Job.Id, render.Version.GenerationJobId);
+        Assert.NotEqual(Guid.Empty, render.ClipId);
+        var approvedKeyframeRow = await db.MovieProductionVersions.SingleAsync(item => item.Id == approvedKeyframe.Id);
+        approvedKeyframeRow.AssetId = null;
+        await db.SaveChangesAsync();
+        using var renderResponse = await SendWithCsrf(client, HttpMethod.Post,
+            $"/api/movie-studio/shots/{shot.Id}/production/render",
+            new { sourceVersionId = approvedMotion.Id, label = "Explicit render",
+                targetResolution = "1080p", qualityTier = DirectorQualityLevels.Standard,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: "production-render-missing-keyframe-asset");
         Assert.Equal(HttpStatusCode.BadRequest, renderResponse.StatusCode);
         using var renderError = JsonDocument.Parse(await renderResponse.Content.ReadAsStringAsync());
         Assert.Equal("PRODUCTION_PREFLIGHT_REQUIRED", renderError.RootElement.GetProperty("error").GetProperty("code").GetString());
 
         var production = await client.GetFromJsonAsync<MovieShotProductionDto>($"/api/movie-studio/shots/{shot.Id}/production");
         Assert.NotNull(production);
-        Assert.DoesNotContain(production!.Versions, item => item.Stage == MovieProductionStages.ProductionRender);
+        var retainedRender = Assert.Single(production!.Versions,
+            item => item.Stage == MovieProductionStages.ProductionRender);
+        Assert.Equal(render.Version.Id, retainedRender.Id);
         Assert.Empty(production.Takes);
-        using var scope = renderFactory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Equal(0, await db.MovieTakes.CountAsync(item => item.MovieShotId == shot.Id));
+
+        // An approved production render must durably bind its queued job to
+        // the provider selected at admission. If runtime routing changes
+        // before the worker starts, that job must not be sent elsewhere.
+        var queuedJob = await db.GenerationJobs.AsNoTracking()
+            .SingleAsync(item => item.Id == render.Job.Id);
+        var queuedInput = JsonSerializer.Deserialize<MovieGenerationInput>(queuedJob.InputJson);
+        Assert.NotNull(queuedInput);
+        Assert.Equal(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>().Key,
+            queuedInput.SelectedProviderKey);
+        Assert.Equal(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>().SceneClipPricingModelKey,
+            queuedInput.SelectedProviderModelKey);
+        Assert.Equal(priceIntent.QuoteFingerprint, queuedInput.SelectedProviderQuoteFingerprint);
+        Assert.Equal(priceIntent.ExpectedMaximumAmountUsd, queuedJob.EstimatedProviderCostUsd);
+        // The previously captured character bible must travel with the job,
+        // not merely live on the clip record where the provider cannot see it.
+        var queuedClip = await db.MovieClips.AsNoTracking()
+            .SingleAsync(item => item.Id == render.ClipId);
+        Assert.False(string.IsNullOrWhiteSpace(queuedInput.CharacterContinuityJson));
+        Assert.Equal(queuedClip.ContinuitySnapshotJson, queuedInput.CharacterContinuityJson);
+
+        // Regression for structured prompt-budget refactors: validating the
+        // combined creative text must never drop the exact guide, scene and shot
+        // payloads subsequently handed to the video execution worker.
+        using var guidePayload = JsonDocument.Parse(Assert.IsType<string>(queuedInput.ContinuityGuideJson));
+        Assert.True(guidePayload.RootElement.TryGetProperty("VisualLanguage", out _));
+        using var scenePayload = JsonDocument.Parse(Assert.IsType<string>(queuedInput.SceneJson));
+        Assert.Equal("Dawn", scenePayload.RootElement.GetProperty("Title").GetString());
+        Assert.Equal("A quiet opening beat.", scenePayload.RootElement.GetProperty("Summary").GetString());
+        using var shotPayload = JsonDocument.Parse(Assert.IsType<string>(queuedInput.ShotJson));
+        Assert.Equal("A locked-off street wide shot.", shotPayload.RootElement.GetProperty("Description").GetString());
+
+        var versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id);
+        var clipsBefore = await db.MovieClips.CountAsync(item => item.MovieShotId == shot.Id);
+        var ledgerBefore = await db.UsageTransactions.CountAsync();
+        using var replayResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.True(replayResponse.IsSuccessStatusCode, await replayResponse.Content.ReadAsStringAsync());
+        var replay = await replayResponse.Content.ReadFromJsonAsync<MovieProductionRenderResponse>();
+        Assert.NotNull(replay);
+        Assert.Equal(render.Job.Id, replay!.Job.Id);
+        Assert.Equal(render.ClipId, replay.ClipId);
+
+        // The same replay key cannot silently adopt a differently priced
+        // output profile or a different creative title. All these negative
+        // cases run against the already queued canonical job; no provider is invoked.
+        using var changedResolution = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath,
+            new { sourceVersionId = approvedMotion.Id, label = "Explicit render",
+                targetResolution = "720p", qualityTier = DirectorQualityLevels.Standard,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedResolution.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedResolution.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using var changedQuality = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath,
+            new { sourceVersionId = approvedMotion.Id, label = "Explicit render",
+                targetResolution = "1080p", qualityTier = DirectorQualityLevels.Cinematic,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedQuality.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedQuality.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using var changedCreativeTitle = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath,
+            new { sourceVersionId = approvedMotion.Id, label = "Explicit render",
+                title = "Different creative request", targetResolution = "1080p",
+                qualityTier = DirectorQualityLevels.Standard, confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedCreativeTitle.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedCreativeTitle.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        // A changed label, shot direction or duration cannot reuse an already
+        // priced canonical job, even if the approved source and key stay equal.
+        using var changedLabel = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath,
+            new { sourceVersionId = approvedMotion.Id, label = "Different render",
+                targetResolution = "1080p", qualityTier = DirectorQualityLevels.Standard,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedLabel.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedLabel.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        var shotRow = await db.MovieShots.SingleAsync(item => item.Id == shot.Id);
+        var originalDescription = shotRow.Description;
+        var originalDuration = shotRow.DurationSeconds;
+        shotRow.Description = "Different shot direction after the canonical render was queued.";
+        await db.SaveChangesAsync();
+        using var changedDirection = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedDirection.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedDirection.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        shotRow.Description = originalDescription;
+        shotRow.DurationSeconds = 25;
+        await db.SaveChangesAsync();
+        using var changedDuration = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedDuration.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedDuration.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        // Restore the test shot after checking duration-sensitive replay.
+        shotRow.DurationSeconds = originalDuration;
+        await db.SaveChangesAsync();
+
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(1, await db.GenerationJobs.CountAsync(item => item.IdempotencyKey == replayKey));
+        Assert.Equal(ledgerBefore, await db.UsageTransactions.CountAsync());
     }
+    [Fact]
+    public async Task Approved_production_render_replay_rejects_provider_and_character_continuity_drift()
+    {
+        // Keep this independent of the other replay matrix so HTTP rate
+        // limits cannot turn an expected idempotency 400 into a 429.
+        using var fakeFactory = new MovieOperationalNoWorkerFactory();
+        using (var init = fakeFactory.Services.CreateScope())
+            init.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = fakeFactory.CreateClient();
+        var auth = await Register(client);
+        var project = await SendWithCsrf<MovieStudioProjectResponse>(client, HttpMethod.Post, "/api/movie-studio/projects", new
+        {
+            workspaceId = auth.PersonalWorkspace.Id,
+            mode = MovieProjectModes.Quick,
+            title = "Explicit production",
+            description = "A render should require a deliberate action.",
+            durationSeconds = 24,
+            aspectRatio = "16:9",
+            style = "cinematic",
+            language = "en",
+        });
+        var scene = await SendWithCsrf<MovieSceneDto>(client, HttpMethod.Post, $"/api/movie-studio/projects/{project.Project.Id}/scenes", new { title = "Dawn", summary = "A quiet opening beat." });
+        var shot = await SendWithCsrf<MovieShotDto>(client, HttpMethod.Post, $"/api/movie-studio/scenes/{scene.Id}/shots", new { description = "A locked-off street wide shot." });
+        var candidate = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.StoryboardCandidate, compositionJson = "{\"frame\":\"wide\"}" });
+        var approvedStoryboard = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{candidate.Id}/review", new { approve = true });
+        var keyframeAssetId = await SeedKeyframeAssetAsync(fakeFactory, auth.PersonalWorkspace.Id, auth.User.Id);
+        var keyframe = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.ProductionKeyframe, sourceVersionId = approvedStoryboard.Id, compositionJson = "{\"frame\":\"keyframe\"}", assetId = keyframeAssetId });
+        var approvedKeyframe = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{keyframe.Id}/review", new { approve = true });
+        var motion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/motion-preview", new { sourceVersionId = approvedKeyframe.Id });
+        var approvedMotion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
+
+        using var scope = fakeFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        var quote = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard");
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote?.PriceIntent);
+
+        const string replayKey = "approved-production-provider-continuity";
+        var renderPath = $"/api/movie-studio/shots/{shot.Id}/production/render";
+        var renderPayload = new
+        {
+            sourceVersionId = approvedMotion.Id,
+            label = "Explicit render",
+            targetResolution = "1080p",
+            qualityTier = DirectorQualityLevels.Standard,
+            confirmationAccepted = true,
+            expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+            expectedQuoteFingerprint = priceIntent.QuoteFingerprint,
+        };
+        using var firstResponse = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.True(firstResponse.IsSuccessStatusCode, await firstResponse.Content.ReadAsStringAsync());
+        var render = await firstResponse.Content.ReadFromJsonAsync<MovieProductionRenderResponse>();
+        Assert.NotNull(render);
+        var queuedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == render!.Job.Id);
+        var queuedInput = JsonSerializer.Deserialize<MovieGenerationInput>(queuedJob.InputJson);
+        Assert.NotNull(queuedInput);
+        Assert.Equal(priceIntent.QuoteFingerprint, queuedInput!.SelectedProviderQuoteFingerprint);
+        var versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id);
+        var clipsBefore = await db.MovieClips.CountAsync(item => item.MovieShotId == shot.Id);
+        var ledgerBefore = await db.UsageTransactions.CountAsync();
+
+        // A restored/reconfigured provider or model route cannot silently replay
+        // a canonical production job priced for another execution identity.
+        // Exercise both identity mismatches without outbound video requests.
+        var providerBoundJob = await db.GenerationJobs.SingleAsync(item => item.Id == render.Job.Id);
+        var originalInputJson = providerBoundJob.InputJson;
+        providerBoundJob.InputJson = JsonSerializer.Serialize(queuedInput with
+        {
+            SelectedProviderModelKey = "other-video-model",
+        });
+        await db.SaveChangesAsync();
+        using var changedModel = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedModel.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedModel.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(ledgerBefore, await db.UsageTransactions.CountAsync());
+
+        providerBoundJob.InputJson = JsonSerializer.Serialize(queuedInput with
+        {
+            SelectedProviderKey = "other-video-adapter",
+        });
+        await db.SaveChangesAsync();
+        using var changedProvider = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedProvider.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedProvider.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(ledgerBefore, await db.UsageTransactions.CountAsync());
+
+        // Older jobs without adapter identity continue to replay their
+        // original canonical clip/job; this is a compatibility-only exception.
+        providerBoundJob.InputJson = JsonSerializer.Serialize(queuedInput with
+        {
+            SelectedProviderKey = null,
+            SelectedProviderModelKey = null,
+        });
+        await db.SaveChangesAsync();
+        using var legacyReplay = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.True(legacyReplay.IsSuccessStatusCode,
+            await legacyReplay.Content.ReadAsStringAsync());
+        var legacyResult = await legacyReplay.Content.ReadFromJsonAsync<MovieProductionRenderResponse>();
+        Assert.NotNull(legacyResult);
+        Assert.Equal(render.Job.Id, legacyResult!.Job.Id);
+        Assert.Equal(render.ClipId, legacyResult.ClipId);
+        providerBoundJob.InputJson = originalInputJson;
+        await db.SaveChangesAsync();
+
+        var continuity = scope.ServiceProvider.GetRequiredService<IMovieCharacterContinuityService>();
+        var originalContinuity = await continuity.BuildSnapshotForTargetAsync(
+            project.Project.Id, scene.Id, shot.Id, persist: false);
+        Assert.Equal(queuedInput.CharacterContinuityJson, originalContinuity.SnapshotJson);
+
+        // The name is present in the scene's original shot direction, so the
+        // new character card becomes relevant to the immutable render prompt.
+        db.MovieCharacters.Add(new MovieCharacter
+        {
+            Id = Guid.NewGuid(),
+            MovieProjectId = project.Project.Id,
+            Name = "Street",
+            Description = "A new character's persistent wardrobe and features.",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        var revisedContinuity = await continuity.BuildSnapshotForTargetAsync(
+            project.Project.Id, scene.Id, shot.Id, persist: false);
+        Assert.NotEqual(queuedInput.CharacterContinuityJson, revisedContinuity.SnapshotJson);
+
+        using var changedCharacter = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, renderPath, renderPayload, idempotencyKey: replayKey);
+        Assert.Equal(HttpStatusCode.BadRequest, changedCharacter.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REUSED",
+            await changedCharacter.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(clipsBefore, await db.MovieClips.CountAsync(item => item.MovieShotId == shot.Id));
+        Assert.Equal(1, await db.GenerationJobs.CountAsync(item => item.IdempotencyKey == replayKey));
+        Assert.Equal(ledgerBefore, await db.UsageTransactions.CountAsync());
+    }
+
+    [Fact]
+    public async Task Approved_production_render_rejects_unsupported_clip_duration_without_creating_billable_work()
+    {
+        // Run the real HTTP queue path against a bounded in-memory provider.
+        // This must be rejected before continuity snapshots, clips, jobs, or usage reservations.
+        using var boundedFactory = new MovieClipDurationApiFactory();
+        using (var setup = boundedFactory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = boundedFactory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Approved production duration admission", sceneDurationSeconds: 11);
+        var shotId = fixture.Shot.Id;
+
+        var storyboard = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/shots/{shotId}/production/versions",
+            new { stage = MovieProductionStages.StoryboardCandidate, compositionJson = "{\"frame\":\"wide\"}" });
+        var approvedStoryboard = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/production/versions/{storyboard.Id}/review", new { approve = true });
+        var keyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/shots/{shotId}/production/versions",
+            new { stage = MovieProductionStages.ProductionKeyframe,
+                sourceVersionId = approvedStoryboard.Id, compositionJson = "{\"frame\":\"approved\"}" });
+        var approvedKeyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/production/versions/{keyframe.Id}/review", new { approve = true });
+        var motion = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/shots/{shotId}/production/motion-preview",
+            new { sourceVersionId = approvedKeyframe.Id });
+        var approvedMotion = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
+
+        using var scope = boundedFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        var sceneRow = await db.MovieScenes.SingleAsync(item => item.Id == fixture.Scene.Id);
+        var shotRow = await db.MovieShots.SingleAsync(item => item.Id == shotId);
+        var originalShotDuration = shotRow.DurationSeconds;
+        sceneRow.DurationSeconds = 10;
+        shotRow.DurationSeconds = 10;
+        await db.SaveChangesAsync();
+        var quote = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shotId}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard&confirmationAccepted=true");
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote?.PriceIntent);
+        sceneRow.DurationSeconds = 11;
+        shotRow.DurationSeconds = originalShotDuration;
+        await db.SaveChangesAsync();
+        var versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId);
+        var transactionsBefore = await db.UsageTransactions.CountAsync();
+        using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, $"/api/movie-studio/shots/{shotId}/production/render",
+            new { sourceVersionId = approvedMotion.Id, label = "Unsupported production clip",
+                targetResolution = "1080p", qualityTier = DirectorQualityLevels.Standard,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint }, idempotencyKey: "production-duration-11");
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        Assert.Contains("MOVIE_CLIP_DURATION_UNSUPPORTED",
+            await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId));
+        Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
+        Assert.False(await db.GenerationJobs.AnyAsync(item => item.IdempotencyKey == "production-duration-11"));
+        Assert.Equal(transactionsBefore, await db.UsageTransactions.CountAsync());
+    }
+
+    [Fact]
+    public async Task Approved_production_render_rejects_unexecutable_priced_profile_without_billable_work()
+    {
+        // Use the real approved-render HTTP flow with an adapter that explicitly
+        // refuses the requested priced execution profile. No provider is invoked.
+        using var denyingFactory = new MovieClipIntentDeniedApiFactory();
+        using (var setup = denyingFactory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = denyingFactory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Approved render priced profile admission", sceneDurationSeconds: 5);
+        var shotId = fixture.Shot.Id;
+
+        var storyboard = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/shots/{shotId}/production/versions",
+            new { stage = MovieProductionStages.StoryboardCandidate, compositionJson = "{\"frame\":\"wide\"}" });
+        var approvedStoryboard = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/production/versions/{storyboard.Id}/review", new { approve = true });
+        var keyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/shots/{shotId}/production/versions",
+            new { stage = MovieProductionStages.ProductionKeyframe,
+                sourceVersionId = approvedStoryboard.Id, compositionJson = "{\"frame\":\"approved\"}" });
+        var approvedKeyframe = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/production/versions/{keyframe.Id}/review", new { approve = true });
+        var motion = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/shots/{shotId}/production/motion-preview",
+            new { sourceVersionId = approvedKeyframe.Id });
+        var approvedMotion = await MovieOperationalFixtures.PostAsync<MovieProductionVersionDto>(
+            client, $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
+
+        using var scope = denyingFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var provider = Assert.IsType<FakeMovieVideoProvider>(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+            db, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        provider.SceneClipCostIntentSupported = true;
+        var quote = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shotId}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Cinematic&confirmationAccepted=true");
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote?.PriceIntent);
+        provider.SceneClipCostIntentSupported = false;
+        var versionsBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId);
+        var transactionsBefore = await db.UsageTransactions.CountAsync();
+
+        using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client, HttpMethod.Post, $"/api/movie-studio/shots/{shotId}/production/render",
+            new { sourceVersionId = approvedMotion.Id, targetResolution = "1080p",
+                qualityTier = DirectorQualityLevels.Cinematic, confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: "production-priced-intent-rejected");
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        Assert.Contains("MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
+            await rejected.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Equal(versionsBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId));
+        Assert.False(await db.MovieClips.AnyAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
+        Assert.False(await db.GenerationJobs.AnyAsync(item => item.IdempotencyKey == "production-priced-intent-rejected"));
+        Assert.Equal(transactionsBefore, await db.UsageTransactions.CountAsync());
+    }
+
+    [Fact]
+    public async Task Approved_production_render_rejects_missing_idempotency_key_without_generation_writes()
+    {
+        using var fakeFactory = new MovieOperationalNoWorkerFactory();
+        using (var init = fakeFactory.Services.CreateScope())
+            init.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = fakeFactory.CreateClient();
+        var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
+            client, title: "Approved production missing idempotency key");
+
+        using var scope = fakeFactory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var projectId = fixture.Project.Project.Id;
+        var shotId = fixture.Shot.Id;
+        var snapshotCountBefore = await db.MovieCharacterContinuitySnapshots.CountAsync(item => item.MovieProjectId == projectId);
+        var clipCountBefore = await db.MovieClips.CountAsync(item => item.MovieProjectId == projectId);
+        var versionCountBefore = await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId);
+        var transitionCountBefore = await db.Set<MovieProductionStageTransition>().CountAsync();
+        var jobCountBefore = await db.GenerationJobs.CountAsync();
+        var usageCountBefore = await db.UsageTransactions.CountAsync();
+        var providerCallsBefore = fakeFactory.Calls.Calls(Taslim.Api.Tests.ProviderTesting.FakeProviderKind.Movie);
+
+        using var rejected = await MovieOperationalFixtures.SendWithCsrfAsync(
+            client,
+            HttpMethod.Post,
+            $"/api/movie-studio/shots/{shotId}/production/render",
+            new
+            {
+                sourceVersionId = Guid.NewGuid(),
+                label = "Missing key",
+                targetResolution = "1080p",
+                qualityTier = DirectorQualityLevels.Standard,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = 0m,
+                expectedQuoteFingerprint = "unused-without-key",
+            });
+
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        using var response = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+        var error = response.RootElement.GetProperty("error");
+        Assert.Equal("IDEMPOTENCY_KEY_REQUIRED", error.GetProperty("code").GetString());
+        var message = error.GetProperty("message").GetString();
+        Assert.Contains("Update your client", message, StringComparison.Ordinal);
+        Assert.Contains("reuse it when retrying the same render", message, StringComparison.Ordinal);
+        Assert.Equal(snapshotCountBefore, await db.MovieCharacterContinuitySnapshots.CountAsync(item => item.MovieProjectId == projectId));
+        Assert.Equal(clipCountBefore, await db.MovieClips.CountAsync(item => item.MovieProjectId == projectId));
+        Assert.Equal(versionCountBefore, await db.MovieProductionVersions.CountAsync(item => item.MovieShotId == shotId));
+        Assert.Equal(transitionCountBefore, await db.Set<MovieProductionStageTransition>().CountAsync());
+        Assert.Equal(jobCountBefore, await db.GenerationJobs.CountAsync());
+        Assert.Equal(usageCountBefore, await db.UsageTransactions.CountAsync());
+        Assert.Equal(providerCallsBefore, fakeFactory.Calls.Calls(Taslim.Api.Tests.ProviderTesting.FakeProviderKind.Movie));
+    }
+
     [Fact]
     public async Task Production_render_without_enabled_video_route_creates_no_job_clip_or_usage()
     {
-        // This host has no configured video adapter: preflight must fail closed
-        // without ever creating billable work, even with all reference approvals.
-        using var client = factory.CreateClient();
+        // Obtain a current quote from the deterministic adapter, then disable its route
+        // before admission so the HTTP path reaches the intended unavailable-route decision.
+        using var renderFactory = new MovieOperationalNoWorkerFactory();
+        using (var init = renderFactory.Services.CreateScope())
+            init.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = renderFactory.CreateClient();
         var auth = await Register(client);
         var project = await SendWithCsrf<MovieStudioProjectResponse>(client, HttpMethod.Post, "/api/movie-studio/projects", new
         {
@@ -495,7 +1060,7 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         // keyframe-integrity guard rejects the render before the provider-route gate is reached.
         var referenceFileId = Guid.NewGuid();
         var keyframeAssetId = Guid.NewGuid();
-        using (var seedScope = factory.Services.CreateScope())
+        using (var seedScope = renderFactory.Services.CreateScope())
         {
             var seedDb = seedScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var now = DateTime.UtcNow;
@@ -541,8 +1106,20 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         var approvedMotion = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post,
             $"/api/movie-studio/production/versions/{motion.Id}/review", new { approve = true });
 
+        using (var pricingScope = renderFactory.Services.CreateScope())
+        {
+            var pricingDb = pricingScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var provider = pricingScope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+            await MovieOperationalFixtures.AddMoviePricingRouteAsync(
+                pricingDb, provider.Key, Assert.IsType<string>(provider.SceneClipPricingModelKey));
+        }
+        var quote = await client.GetFromJsonAsync<MovieProductionPreflightDto>(
+            $"/api/movie-studio/shots/{shot.Id}/production/preflight?sourceVersionId={approvedMotion.Id}&targetResolution=1080p&qualityTier=Standard&confirmationAccepted=true");
+        var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote?.PriceIntent);
+        renderFactory.Scenarios[FakeProviderKind.Movie] = FakeProviderScenario.AllProvidersUnavailable;
+
         int clipsBefore, jobsBefore, usageBefore, versionsBefore;
-        using (var beforeScope = factory.Services.CreateScope())
+        using (var beforeScope = renderFactory.Services.CreateScope())
         {
             var db = beforeScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             clipsBefore = await db.MovieClips.CountAsync(item => item.MovieProjectId == project.Project.Id);
@@ -553,13 +1130,18 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
 
         using var rejected = await SendWithCsrf(client, HttpMethod.Post,
             $"/api/movie-studio/shots/{shot.Id}/production/render",
-            new { sourceVersionId = approvedMotion.Id, label = "Must not queue" });
+            new { sourceVersionId = approvedMotion.Id, label = "Must not queue",
+                targetResolution = "1080p", qualityTier = DirectorQualityLevels.Standard,
+                confirmationAccepted = true,
+                expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+            idempotencyKey: "production-no-enabled-video-route");
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
         using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
         Assert.Equal("MOVIE_PROVIDER_UNAVAILABLE",
             error.RootElement.GetProperty("error").GetProperty("code").GetString());
 
-        using var verifyScope = factory.Services.CreateScope();
+        using var verifyScope = renderFactory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Equal(clipsBefore, await verifyDb.MovieClips.CountAsync(item => item.MovieProjectId == project.Project.Id));
         Assert.Equal(jobsBefore, await verifyDb.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
@@ -572,7 +1154,12 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
     [Fact]
     public async Task Selective_regeneration_requires_confirmation_preserves_history_and_invalidates_downstream()
     {
-        using var client = factory.CreateClient();
+        // The positive execution path needs an explicitly capable synthetic adapter.
+        // Real Runway/Manus are not asserted to honor 1080p regeneration intent.
+        using var fakeFactory = new MovieOperationalNoWorkerFactory();
+        using (var init = fakeFactory.Services.CreateScope())
+            init.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        using var client = fakeFactory.CreateClient();
         var auth = await Register(client);
         var project = await SendWithCsrf<MovieStudioProjectResponse>(client, HttpMethod.Post, "/api/movie-studio/projects", new
         {
@@ -585,7 +1172,7 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         var downstream = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.ProductionKeyframe, sourceVersionId = storyboard.Id, compositionJson = "{\"frame\":\"approved\"}" });
         downstream = await SendWithCsrf<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/production/versions/{downstream.Id}/review", new { approve = true, reason = "Approved keyframe." });
 
-        using (var beforeConfirmation = factory.Services.CreateScope())
+        using (var beforeConfirmation = fakeFactory.Services.CreateScope())
         {
             var db = beforeConfirmation.ServiceProvider.GetRequiredService<TaslimDbContext>();
             Assert.Equal(0, await db.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
@@ -607,7 +1194,7 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Equal(preview.Request.Id, replay.Request.Id);
         using var mismatch = await SendWithCsrf(client, HttpMethod.Post, previewPath, payload with { reason = "Different intent" }, previewKey);
         Assert.Equal(HttpStatusCode.Conflict, mismatch.StatusCode);
-        using (var afterPreview = factory.Services.CreateScope())
+        using (var afterPreview = fakeFactory.Services.CreateScope())
         {
             var db = afterPreview.ServiceProvider.GetRequiredService<TaslimDbContext>();
             Assert.Equal(1, await db.MovieRegenerationRequests.CountAsync(item => item.MovieShotId == shot.Id));
@@ -637,7 +1224,7 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Equal(GenerationJobStatus.Queued.ToString(), confirmed.Job!.Status);
         Assert.Equal(MovieTakeStatuses.Generating, confirmed.Take!.Status);
 
-        using var scope = factory.Services.CreateScope();
+        using var scope = fakeFactory.Services.CreateScope();
         var dbAfter = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Equal(1, await dbAfter.GenerationJobs.CountAsync(item => item.WorkspaceId == auth.PersonalWorkspace.Id));
         Assert.Equal(3, await dbAfter.MovieProductionVersions.CountAsync(item => item.MovieShotId == shot.Id));
@@ -647,6 +1234,10 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         using var input = JsonDocument.Parse(job.InputJson);
         Assert.Equal(preview.Request.Id.ToString(), input.RootElement.GetProperty("SelectiveRegenerationId").GetString());
         Assert.Contains("characterContinuity", input.RootElement.GetProperty("ChangedInputsJson").GetString());
+        Assert.Equal("1080p", input.RootElement.GetProperty("SourceResolution").GetString());
+        Assert.Equal("1080p", input.RootElement.GetProperty("TargetResolution").GetString());
+        Assert.Equal("native", input.RootElement.GetProperty("ProcessingPath").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(input.RootElement.GetProperty("QualityTier").GetString()));
         Assert.Equal(0, await dbAfter.MovieVideoProviderExecutions.CountAsync(item => item.GenerationJobId == confirmed.Job.Id));
     }
     [Fact]
@@ -668,6 +1259,47 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         using var scope = factory.Services.CreateScope();
         Assert.False(await scope.ServiceProvider.GetRequiredService<TaslimDbContext>().MovieRegenerationRequests.AnyAsync(item => item.MovieShotId == shot.Id));
+    }
+
+    private static async Task<Guid> SeedKeyframeAssetAsync(GenerationJobsApiFactory factory, Guid workspaceId, Guid userId)
+    {
+        var fileId = Guid.NewGuid();
+        var assetId = Guid.NewGuid();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var now = DateTime.UtcNow;
+        db.StoredFiles.Add(new StoredFile
+        {
+            Id = fileId,
+            WorkspaceId = workspaceId,
+            UserId = userId,
+            OriginalFileName = "keyframe-reference.png",
+            StoredFileName = "keyframe-reference.png",
+            ContentType = "image/png",
+            Extension = ".png",
+            SizeBytes = 128,
+            StorageProvider = FileStorageProviders.Local,
+            StorageKey = $"test/{fileId:N}",
+            Status = StoredFileStatus.Ready,
+            CreatedAt = now,
+            ProcessedAt = now,
+            TextExtractionStatus = FileExtractionStatus.NotApplicable,
+        });
+        db.Assets.Add(new Asset
+        {
+            Id = assetId,
+            WorkspaceId = workspaceId,
+            CreatedByUserId = userId,
+            StoredFileId = fileId,
+            Name = "Keyframe reference",
+            AssetType = AssetTypes.Image,
+            MimeType = "image/png",
+            Status = AssetStatus.Active,
+            CreatedAt = now,
+            UpdatedAt = now,
+        });
+        await db.SaveChangesAsync();
+        return assetId;
     }
 
     private static async Task<AuthResponse> Register(HttpClient client)
