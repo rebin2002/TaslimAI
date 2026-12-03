@@ -203,6 +203,7 @@ export function buildSalvageTimelineRevision(
     items: track.items.map((item) => ({
       kind: item.kind,
       sourceTakeId: item.sourceTakeId,
+      sourceSelectId: item.sourceSelectId ?? null,
       sourceAssetId: item.sourceAssetId,
       timelineInMilliseconds: item.timelineInMilliseconds,
       timelineOutMilliseconds: item.timelineOutMilliseconds,
@@ -220,6 +221,7 @@ export function buildSalvageTimelineRevision(
   videoTrack.items.push({
     kind: "VisualTake",
     sourceTakeId: proposal.takeId,
+    sourceSelectId: null,
     sourceAssetId: null,
     timelineInMilliseconds: proposal.timelineInMilliseconds,
     timelineOutMilliseconds: proposal.timelineInMilliseconds + (proposal.sourceOutMilliseconds - proposal.sourceInMilliseconds),
@@ -235,6 +237,7 @@ export function buildSalvageTimelineRevision(
   });
   return {
     baseRevisionId: current?.id ?? null,
+    expectedBaseRevisionUpdatedAt: current?.updatedAt ?? null,
     label: "Selects salvage insert",
     changeSummary: `Accepted ${recommendation.title} as a minimal timeline insert.`,
     tracks,

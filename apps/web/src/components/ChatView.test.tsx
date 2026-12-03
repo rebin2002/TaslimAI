@@ -62,8 +62,16 @@ describe("Chat attachment conversation binding", () => {
     expect(newChatBranch).toContain("setSessionConversationId(null)");
   });
 
+  it("waits for a signed-in workspace before reading a route conversation", () => {
+    expect(chatSource).toContain("const workspaceId = userId ? workspace?.id : undefined");
+    const guard = routeEffectSource.indexOf("if (conversationId && workspaceId) {");
+    expect(guard).toBeGreaterThanOrEqual(0);
+    expect(routeEffectSource.indexOf("api.getConversation(conversationId, controller.signal)")).toBeGreaterThan(guard);
+    expect(routeEffectSource.indexOf("api.getMessages(conversationId, controller.signal)")).toBeGreaterThan(guard);
+  });
+
   it("keeps the route conversation authoritative over the session binding", () => {
-    const routeBranch = routeEffectSource.slice(routeEffectSource.indexOf("if (conversationId) {"), routeEffectSource.indexOf("} else {"));
+    const routeBranch = routeEffectSource.slice(routeEffectSource.indexOf("if (conversationId && workspaceId) {"), routeEffectSource.indexOf("} else {"));
     expect(routeBranch).toContain("setSessionConversationId(conversation.id)");
   });
 });

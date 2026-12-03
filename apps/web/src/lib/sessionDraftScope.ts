@@ -311,25 +311,85 @@ function safeDecode(value: string | undefined): string | null {
   }
 }
 
-export type LegacyDraftDisposition = "promoted" | "superseded-removed" | "quarantined-removed" | "absent" | "storage-unavailable";
+export type LegacyDraftDisposition = "promoted" | "superseded-removed" | "quarantined-removed" | "quarantined-retained" | "absent" | "storage-unavailable";
+
+/**
+ * Storage is synchronous within this tab. Only retire the source after reading
+ * back the exact bytes at the destination and rechecking the source. Keep every
+ * different value; quota denial or a failed read leaves the original intact.
+ */
+function preserveLegacyEntry(store: SessionDraftStore, key: string, namespace: string, principal: DraftPrincipal | null | undefined): LegacyDraftDisposition {
+  const owner = resolveDraftPrincipal(principal);
+  const scoped = sessionDraftStorageKey(namespace, principal);
+  if (!owner || !scoped) return "storage-unavailable";
+  try {
+    const root = `taslim:legacy-quarantine:v1:${encodeURIComponent(key)}:`;
+    const pendingKey = (userId: string) => `${root}bound:${identitySegment(userId)}`;
+    const move = (from: string, to: string, raw: string) => {
+      const existing = store.getItem(to);
+      if (existing !== null && existing !== raw) return false;
+      if (existing === null) store.setItem(to, raw);
+      if (store.getItem(to) !== raw || store.getItem(from) !== raw) throw new Error("Storage changed");
+      store.removeItem(from);
+      if (store.getItem(from) !== null) throw new Error("Source was not retired");
+      return true;
+    };
+    const archive = (from: string, raw: string) => {
+      // A stale client can write a second version; never replace the first one.
+      // On saturation leave the source intact for a later recovery attempt.
+      for (let slot = 0; slot < 32; slot++) {
+        if (move(from, `${root}saved:${slot}`, raw)) return;
+      }
+      throw new Error("Quarantine full");
+    };
+    let disposition: LegacyDraftDisposition = "absent";
+    const raw = store.getItem(key);
+    if (raw !== null) {
+      const envelope = parseEnvelope(raw);
+      if (envelope && envelope.w === owner.workspaceId && envelope.u === owner.userId && move(key, scoped, raw)) {
+        disposition = "promoted";
+      } else if (envelope && envelope.w === owner.workspaceId && envelope.u !== owner.userId && move(key, pendingKey(envelope.u), raw)) {
+        // Do not adopt another user's attributed legacy draft on their behalf.
+        disposition = "quarantined-retained";
+      } else {
+        archive(key, raw);
+        disposition = "quarantined-retained";
+      }
+    }
+    // Only a matching envelope can leave the attributed holding area. Unknown
+    // values never have a recovery path into the ordinary signed-in interface.
+    const pending = pendingKey(owner.userId);
+    const saved = store.getItem(pending);
+    if (saved !== null) {
+      const envelope = parseEnvelope(saved);
+      if (envelope?.u === owner.userId && envelope.w === owner.workspaceId && move(pending, scoped, saved)) return "promoted";
+      archive(pending, saved); // Retain older bytes if a scoped value already won.
+      if (disposition === "absent") disposition = "quarantined-retained";
+    }
+    return disposition;
+  } catch {
+    return "storage-unavailable";
+  }
+}
 
 /**
  * Workspace-only legacy draft handling. The pre-#688 key format stored drafts with NO
  * owner attribution, so ownership cannot be proven for the current identity:
- * - unattributed payloads are quarantined: the legacy entry is removed and its
- *   content is NEVER returned or copied to any identity-scoped key. This guarantees a
- *   workspace-only legacy draft can never migrate across identities;
+ * - unattributed payloads are quarantined: their content is never returned or copied
+ *   to an identity-scoped key. The default removes the legacy entry. Callers can
+ *   explicitly retain its bytes in a separate quarantine address;
  * - a legacy value that already carries a valid owner envelope is promoted only when
  *   the envelope owner exactly matches the caller, or superseded (legacy removed, the
  *   newer scoped entry kept) when the scoped key already exists;
  * - any other owner, or an anonymous/invalid caller, results in quarantine.
  * The return value is a disposition only; draft content is never exposed.
  */
-export function retireLegacyWorkspaceDraft(store: SessionDraftStore | null | undefined, legacyKey: string, namespace: string, principal: DraftPrincipal | null | undefined): LegacyDraftDisposition {
+export function retireLegacyWorkspaceDraft(store: SessionDraftStore | null | undefined, legacyKey: string, namespace: string, principal: DraftPrincipal | null | undefined, preserveUnattributed = false): LegacyDraftDisposition {
   const resolvedStore = safeStorage(store);
   if (!resolvedStore) return "storage-unavailable";
   const key = typeof legacyKey === "string" ? legacyKey : "";
   if (!key) return "absent";
+  if (preserveUnattributed) return preserveLegacyEntry(resolvedStore, key, namespace, principal);
   const raw = readItem(resolvedStore, key);
   if (raw === null) return "absent";
   const scopedKey = sessionDraftStorageKey(namespace, principal);
@@ -346,7 +406,7 @@ export function retireLegacyWorkspaceDraft(store: SessionDraftStore | null | und
     }
     return "storage-unavailable";
   }
-  // Unattributed or foreign: quarantine. The payload is dropped, never surfaced.
+  // Unattributed or foreign data cannot be safely assigned to the arriving account.
   removeItem(resolvedStore, key);
   return "quarantined-removed";
 }
