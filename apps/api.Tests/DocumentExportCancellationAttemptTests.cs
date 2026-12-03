@@ -770,7 +770,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
         Assert.Equal(GenerationProviderAttemptStatus.SpendPending, finalizedAttempt.Status);
         Assert.Equal("SpendPending", finalizedAttempt.ResultClassification);
-        Assert.Equal(GenerationJobErrorCodes.DocumentCancelled, finalizedAttempt.FailureCode);
+        Assert.Equal(GenerationJobErrorCodes.Cancelled, finalizedAttempt.FailureCode);
         Assert.Null(finalizedAttempt.ActualProviderCostUsd);
         Assert.False(finalizedAttempt.ActualProviderCostKnown);
         Assert.Equal(UsageCurrencies.Usd, finalizedAttempt.Currency);
@@ -894,6 +894,8 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var terminal = await WaitForTerminal(client, created.Job.Id);
         Assert.Equal(GenerationJobStatus.Cancelled.ToString(), terminal.Status);
 
+        Assert.Equal(GenerationJobErrorCodes.DocumentCancelled, terminal.ErrorCode);
+
         // The first fence exit records the unresolved provider spend separately from
         // the job cancellation; a late callback cannot overwrite that terminal hold.
         using (var scope = factory.Services.CreateScope())
@@ -923,7 +925,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             Assert.Equal("SpendPending", attempt.ResultClassification);
             Assert.Null(attempt.ActualProviderCostUsd);
             Assert.False(attempt.ActualProviderCostKnown);
-            Assert.Equal(GenerationJobErrorCodes.DocumentCancelled, attempt.FailureCode);
+            Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
 
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
