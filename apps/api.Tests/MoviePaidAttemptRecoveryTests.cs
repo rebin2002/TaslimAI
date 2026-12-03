@@ -1,7 +1,13 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
@@ -32,7 +38,7 @@ public class MoviePaidAttemptRecoveryTests
     [InlineData(false, StoredSubmission.MissingOperation, true)]
     public async Task Approved_render_dispatch_observes_shared_exposure_after_confirmation(bool otherJobReserves, StoredSubmission prior, bool extraHeadroom)
     {
-        using var factory = new MovieOperationalNoWorkerFactory();
+        using var factory = new MoviePaidAttemptRecoveryFactory();
         using var client = factory.CreateClient();
         var movie = await MovieOperationalFixtures.CreateFullMovieAsync(client, sceneDurationSeconds: 5);
         var source = await MovieOperationalFixtures.CreateApprovedMotionPreviewAsync(client, movie.Shot.Id);
@@ -40,6 +46,11 @@ public class MoviePaidAttemptRecoveryTests
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var provider = Assert.IsType<FakeMovieVideoProvider>(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
         var model = Assert.IsType<string>(provider.SceneClipPricingModelKey);
+        var accountScope = scope.ServiceProvider.GetRequiredService<IProviderAccountScopeResolver>();
+        Assert.Equal($"synthetic-test-account:{provider.Key}:{movie.Owner.PersonalWorkspace.Id:N}",
+            accountScope.ResolveAccountScopeKey(provider.Key, movie.Owner.PersonalWorkspace.Id));
+        Assert.IsType<SyntheticFakeMovieSpendReceiptVerifier>(Assert.Single(
+            scope.ServiceProvider.GetServices<IProviderSpendReceiptVerifier>().Where(item => item.CanVerify(provider.Key))));
         await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id);
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, model);
         var path = $"/api/movie-studio/shots/{movie.Shot.Id}/production";
@@ -77,14 +88,7 @@ public class MoviePaidAttemptRecoveryTests
 
         if (otherJobReserves)
         {
-            var other = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId,
-                ProjectId = job.ProjectId, CreatedByUserId = job.CreatedByUserId,
-                JobType = GenerationJobTypes.DocumentGenerate, Status = GenerationJobStatus.Pending, CreatedAt = DateTime.UtcNow };
-            db.Add(other);
-            await db.SaveChangesAsync();
-            var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
-            await budget.BeginAttemptAsync(other, "fixture", "document",
-                new GenerationCostEstimate(true, 0.01m, UsageCurrencies.Usd, null, null, null, []));
+            await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, 0.01m);
         }
         var unsubmitted = prior is StoredSubmission.ReservedOnly or StoredSubmission.EmptyExecution
             or StoredSubmission.RepricedReservation or StoredSubmission.ReservationOverrun;
@@ -96,7 +100,7 @@ public class MoviePaidAttemptRecoveryTests
                 .SetProperty(row => row.StartedAt, DateTime.UtcNow.AddMinutes(-2))
                 .SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(1)));
             var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
-            var originalAttempt = await budget.BeginAttemptAsync(job, "selected", null,
+            var originalAttempt = await budget.BeginAttemptAsync(job, provider.Key, model,
                 new GenerationCostEstimate(true, quote.ExpectedMaximumAmountUsd, UsageCurrencies.Usd, null, null, null, []));
             originalAttemptId = originalAttempt.Id;
             var store = scope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>();
@@ -109,14 +113,20 @@ public class MoviePaidAttemptRecoveryTests
                         .ExecuteUpdateAsync(update => update.SetProperty(row => row.BasePriceUsdPerSecondMax, 2m));
                 if (prior == StoredSubmission.ReservationOverrun)
                 {
-                    var other = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
-                        CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.DocumentGenerate,
-                        Status = GenerationJobStatus.Pending, CreatedAt = DateTime.UtcNow };
-                    db.Add(other);
-                    await db.SaveChangesAsync();
-                    var otherAttempt = await budget.BeginAttemptAsync(other, "fixture", "document",
+                    var other = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, 0m);
+                    var otherAttempt = await budget.BeginAttemptAsync(other, provider.Key, model,
                         new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, null, null, null, []));
-                    await budget.CompleteAttemptAsync(otherAttempt, 0.01m, true, GenerationProviderAttemptStatus.Succeeded);
+                    otherAttempt.ProviderExecutionId = $"fake-movie-{Guid.NewGuid():N}";
+                    await db.SaveChangesAsync();
+                    var syntheticUsage = new AiUsageMetadata(provider.Key, model, null, null, null, null, 0.01m, 0,
+                        "completed", true, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual,
+                        SafeMetadataJson: "{\"deterministic\":true}");
+                    var receipt = await budget.VerifyProviderSpendReceiptAsync(other, otherAttempt, syntheticUsage);
+                    Assert.NotNull(receipt);
+                    Assert.True(ProviderSpendReceiptValidation.Matches(otherAttempt, receipt!));
+                    Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+                        otherAttempt, receipt!, GenerationProviderAttemptStatus.Succeeded));
+                    Assert.True(ProviderSpendReceiptValidation.PersistedReceiptMatches(otherAttempt, receipt!));
                 }
             }
             else
@@ -158,12 +168,25 @@ public class MoviePaidAttemptRecoveryTests
         await worker.StartAsync(deadline.Token);
         try
         {
-            GenerationJobDto current;
-            do
+            var unreconciledDispatch = prior is StoredSubmission.ForeignOperation
+                or StoredSubmission.MissingAttempt or StoredSubmission.MissingOperation;
+            var current = await MovieOperationalFixtures.GetAsync<GenerationJobDto>(client, $"/api/generation/jobs/{job.Id}");
+            if (unreconciledDispatch)
             {
-                await Task.Delay(35, deadline.Token);
-                current = await MovieOperationalFixtures.GetAsync<GenerationJobDto>(client, $"/api/generation/jobs/{job.Id}");
-            } while (current.Status is not ("Succeeded" or "Failed" or "Cancelled"));
+                for (var observation = 0; observation < 40; observation++)
+                {
+                    await Task.Delay(50, deadline.Token);
+                    current = await MovieOperationalFixtures.GetAsync<GenerationJobDto>(client, $"/api/generation/jobs/{job.Id}");
+                }
+            }
+            else
+            {
+                while (current.Status is not ("Succeeded" or "Failed" or "Cancelled"))
+                {
+                    await Task.Delay(35, deadline.Token);
+                    current = await MovieOperationalFixtures.GetAsync<GenerationJobDto>(client, $"/api/generation/jobs/{job.Id}");
+                }
+            }
             var attempts = await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(row => row.GenerationJobId == job.Id).ToListAsync();
             if (otherJobReserves)
@@ -180,34 +203,73 @@ public class MoviePaidAttemptRecoveryTests
                     : "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED", current.ErrorCode);
                 var original = Assert.Single(attempts);
                 Assert.Equal(originalAttemptId, original.Id);
-                Assert.Equal(quote.ExpectedMaximumAmountUsd, original.EstimatedProviderCostUsd);
-                Assert.Equal(0m, original.ActualProviderCostUsd);
-                Assert.True(original.ActualProviderCostKnown);
-                Assert.Equal(GenerationProviderAttemptStatus.Failed, original.Status);
-                Assert.Equal("MovieNotSubmitted", original.ResultClassification);
+                Assert.Null(original.EstimatedProviderCostUsd);
+                Assert.False(original.EstimatedProviderCostKnown);
+                Assert.Null(original.ActualProviderCostUsd);
+                Assert.False(original.ActualProviderCostKnown);
+                Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, original.Status);
+                Assert.Equal(GenerationProviderAttemptStatus.NotDispatched.ToString(), original.ResultClassification);
                 Assert.Equal(0, provider.SubmitCalls);
                 Assert.Null(original.ProviderExecutionId);
                 Assert.False(await db.MovieVideoProviderExecutions.AnyAsync(row => row.GenerationJobId == job.Id));
 
-                var followup = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
-                    CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.DocumentGenerate,
-                    Status = GenerationJobStatus.Pending, CreatedAt = DateTime.UtcNow };
-                db.Add(followup);
-                await db.SaveChangesAsync();
                 var available = quote.ExpectedMaximumAmountUsd - (prior == StoredSubmission.ReservationOverrun ? 0.01m : 0m);
-                await scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>().BeginAttemptAsync(followup, "fixture", "document",
-                    new GenerationCostEstimate(true, available, UsageCurrencies.Usd, null, null, null, []));
+                var followup = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, available);
+                await scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>().BeginAttemptAsync(followup,
+                    provider.Key, model, new GenerationCostEstimate(true, available, UsageCurrencies.Usd, null, null, null, []));
             }
-            else if (prior is StoredSubmission.ForeignOperation or StoredSubmission.ForeignClaim
-                    or StoredSubmission.MissingAttempt or StoredSubmission.MissingOperation)
+            else if (unreconciledDispatch)
+            {
+                // A mismatched or missing attempt/operation link is not proof of no spend.
+                // Keep the expired job and reservation recoverable for reconciliation;
+                // neither poll a foreign operation nor submit again.
+                Assert.Equal("Running", current.Status);
+                Assert.Equal(1, provider.SubmitCalls);
+                var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
+                Assert.Equal(0, execution.PollCount);
+                Assert.Equal(1, execution.AttemptCount);
+                if (prior == StoredSubmission.MissingOperation)
+                    Assert.Null(execution.ProviderJobId);
+                else
+                    Assert.False(string.IsNullOrWhiteSpace(execution.ProviderJobId));
+                if (prior == StoredSubmission.MissingAttempt)
+                    Assert.Empty(attempts);
+                else
+                {
+                    var unresolved = Assert.Single(attempts);
+                    Assert.Equal(originalAttemptId, unresolved.Id);
+                    Assert.Equal(GenerationProviderAttemptStatus.Started, unresolved.Status);
+                    Assert.Equal(quote.ExpectedMaximumAmountUsd, unresolved.EstimatedProviderCostUsd);
+                    Assert.False(unresolved.ProviderSpendReceiptVerified);
+                }
+                var heldUsage = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
+                Assert.Equal(UsageTransactionStatus.Pending, heldUsage.Status);
+                Assert.Equal(quote.ExpectedMaximumAmountUsd, heldUsage.EstimatedProviderCostUsd);
+                Assert.Equal(0m, heldUsage.ProviderCostUsd);
+                Assert.False(heldUsage.ProviderCostKnown);
+                Assert.Equal(0m, heldUsage.ChargedAmount);
+                Assert.False(heldUsage.IsBillable);
+                Assert.Empty(await db.GenerationJobOutputs.AsNoTracking().Where(row => row.GenerationJobId == job.Id).ToListAsync());
+                Assert.False(await db.Assets.AsNoTracking().AnyAsync(row => row.SourceGenerationJobId == job.Id));
+            }
+            else if (prior == StoredSubmission.ForeignClaim)
             {
                 Assert.Equal("Failed", current.Status);
                 Assert.Equal(GenerationJobErrorCodes.MovieGenerationFailed, current.ErrorCode);
                 Assert.Equal(1, provider.SubmitCalls);
                 var execution = await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
                 Assert.Equal(0, execution.PollCount);
-                Assert.Equal(prior == StoredSubmission.MissingAttempt ? 0 : 1, attempts.Count);
-                Assert.All(attempts, row => Assert.Equal(GenerationProviderAttemptStatus.Started, row.Status));
+                var unresolved = Assert.Single(attempts);
+                Assert.Equal(GenerationProviderAttemptStatus.SpendPending, unresolved.Status);
+                Assert.Null(unresolved.ProviderExecutionId);
+                Assert.False(unresolved.ProviderSpendReceiptVerified);
+                Assert.Null(unresolved.ActualProviderCostUsd);
+                Assert.False(unresolved.ActualProviderCostKnown);
+                var heldUsage = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
+                Assert.Equal(UsageTransactionStatus.Pending, heldUsage.Status);
+                Assert.Equal(quote.ExpectedMaximumAmountUsd, heldUsage.EstimatedProviderCostUsd);
+                Assert.Equal(0m, heldUsage.ChargedAmount);
+                Assert.False(heldUsage.IsBillable);
             }
             else
             {
@@ -220,9 +282,37 @@ public class MoviePaidAttemptRecoveryTests
                 if (originalAttemptId.HasValue) Assert.Equal(originalAttemptId.Value, attempt.Id);
                 Assert.Equal(1, attempt.AttemptNumber);
                 Assert.Equal(stored!.ProviderJobId, attempt.ProviderExecutionId);
+                Assert.Equal(job.Id, attempt.GenerationJobId);
+                Assert.Equal(provider.Key, attempt.Provider);
+                Assert.Equal(model, attempt.Model);
+                Assert.Equal($"synthetic-test-account:{provider.Key}:{job.WorkspaceId:N}", attempt.ProviderAccountKey);
+                var verifier = scope.ServiceProvider.GetRequiredService<SyntheticFakeMovieSpendReceiptVerifier>();
+                var matchingReceipts = verifier.VerifiedReceipts.Where(item => item.ProviderAttemptId == attempt.Id).ToArray();
+                Assert.True(matchingReceipts.Length == 1,
+                    $"Expected one authenticated synthetic receipt. Attempt={attempt.Id:N}, provider={attempt.Provider}, "
+                    + $"account={attempt.ProviderAccountKey}, execution={attempt.ProviderExecutionId}, token={attempt.JobConcurrencyToken:N}, "
+                    + $"verified={attempt.ProviderSpendReceiptVerified}; requests={string.Join(" || ", verifier.VerificationRequests.Select(item =>
+                        $"provider={item.ProviderKey},account={item.ProviderAccountKey},execution={item.ProviderExecutionId},token={item.JobConcurrencyToken:N},safe={item.AdapterUsage?.SafeMetadataJson}"))}");
+                var receipt = matchingReceipts[0];
+                Assert.Equal(job.Id, receipt.GenerationJobId);
+                Assert.Equal(attempt.GenerationJobId, receipt.GenerationJobId);
+                Assert.Equal(attempt.Id, receipt.ProviderAttemptId);
+                Assert.Equal(attempt.JobConcurrencyToken, receipt.JobConcurrencyToken);
+                Assert.Equal(attempt.Provider, receipt.ProviderKey);
+                Assert.Equal(attempt.ProviderAccountKey, receipt.ProviderAccountKey);
+                Assert.Equal(attempt.ProviderExecutionId, receipt.ProviderExecutionId);
+                Assert.True(ProviderSpendReceiptValidation.PersistedReceiptMatches(attempt, receipt));
                 Assert.Equal(0.01m, attempt.ActualProviderCostUsd);
                 Assert.Equal(quote.ExpectedMaximumAmountUsd, attempt.EstimatedProviderCostUsd);
                 Assert.True(attempt.EstimatedProviderCostKnown);
+                Assert.True(attempt.ProviderSpendReceiptVerified);
+                Assert.Equal(ProviderSpendReceiptSource.AuthenticatedReadback.ToString(), attempt.ProviderSpendReceiptSource);
+                Assert.NotNull(attempt.ProviderSpendReceiptId);
+                Assert.Equal($"synthetic-movie-readback:{attempt.Id:N}", attempt.ProviderSpendReceiptId);
+                Assert.Equal(ProviderSpendReceiptKind.FinalCost.ToString(), attempt.ProviderSpendReceiptKind);
+                Assert.Equal(UsageCurrencies.Usd, attempt.ProviderSpendReceiptCurrency);
+                Assert.Matches("^[A-Fa-f0-9]{64}$", attempt.ProviderSpendReceiptDigest!);
+                Assert.NotNull(attempt.ProviderSpendReceiptVerifiedAt);
                 Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
                 var submitted = Assert.Single(provider.CapturedRequests);
                 Assert.Equal(job.Id, submitted.GenerationJobId);
@@ -241,5 +331,131 @@ public class MoviePaidAttemptRecoveryTests
         {
             await worker.StopAsync(CancellationToken.None);
         }
+    }
+
+    private static async Task<GenerationJob> CreatePendingMusicReservationAsync(
+        TaslimDbContext db, IServiceProvider services, GenerationJob parent, decimal estimatedCostUsd)
+    {
+        var now = DateTime.UtcNow;
+        var reservation = new GenerationJob
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = parent.WorkspaceId,
+            ProjectId = parent.ProjectId,
+            CreatedByUserId = parent.CreatedByUserId,
+            JobType = GenerationJobTypes.MusicGenerate,
+            Status = GenerationJobStatus.Running,
+            EstimatedProviderCostKnown = true,
+            EstimatedProviderCostUsd = estimatedCostUsd,
+            StartedAt = now,
+            ClaimExpiresAt = now.AddMinutes(2),
+            CreatedAt = now,
+        };
+        db.Add(reservation);
+        await db.SaveChangesAsync();
+        await services.GetRequiredService<IUsageLedgerService>().GetOrCreatePendingAsync(
+            reservation.WorkspaceId,
+            reservation.CreatedByUserId,
+            reservation.ProjectId,
+            null,
+            $"generation:{reservation.Id:N}",
+            UsageFeature.Music,
+            generationJobId: reservation.Id,
+            estimatedProviderCostUsd: estimatedCostUsd,
+            costEstimateJson: JsonSerializer.Serialize(new
+            {
+                amountUsd = estimatedCostUsd,
+                currency = UsageCurrencies.Usd,
+                source = "synthetic-movie-recovery-test",
+            }));
+        return reservation;
+    }
+}
+
+
+public sealed class MoviePaidAttemptRecoveryFactory : MovieOperationalApiFactory
+{
+    protected override bool WorkerEnabled => false;
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IProviderAccountScopeResolver>();
+            services.RemoveAll<IProviderSpendReceiptVerifier>();
+            services.AddSingleton<IProviderAccountScopeResolver, SyntheticFakeMovieAccountScopeResolver>();
+            services.AddSingleton<SyntheticFakeMovieSpendReceiptVerifier>();
+            services.AddSingleton<IProviderSpendReceiptVerifier>(serviceProvider =>
+                serviceProvider.GetRequiredService<SyntheticFakeMovieSpendReceiptVerifier>());
+        });
+    }
+}
+
+internal sealed class SyntheticFakeMovieAccountScopeResolver : IProviderAccountScopeResolver
+{
+    public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) =>
+        string.Equals(providerKey, "fake-movie", StringComparison.Ordinal)
+            ? $"synthetic-test-account:{providerKey}:{workspaceId:N}"
+            : null;
+}
+
+internal sealed class SyntheticFakeMovieSpendReceiptVerifier : IProviderSpendReceiptVerifier
+{
+    private readonly ConcurrentQueue<VerifiedProviderSpendReceipt> receipts = new();
+    private readonly ConcurrentQueue<ProviderSpendReceiptVerificationRequest> verificationRequests = new();
+
+    public IReadOnlyList<VerifiedProviderSpendReceipt> VerifiedReceipts => receipts.ToArray();
+    public IReadOnlyList<ProviderSpendReceiptVerificationRequest> VerificationRequests => verificationRequests.ToArray();
+
+    public bool CanVerify(string providerKey) =>
+        string.Equals(providerKey, "fake-movie", StringComparison.Ordinal);
+
+    public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+        ProviderSpendReceiptVerificationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        verificationRequests.Enqueue(request);
+        const string executionPrefix = "fake-movie-";
+        var executionId = request.ProviderExecutionId;
+        if (!CanVerify(request.ProviderKey)
+            || string.IsNullOrWhiteSpace(request.ProviderAccountKey)
+            || !request.ProviderAccountKey.StartsWith("synthetic-test-account:fake-movie:", StringComparison.Ordinal)
+            || executionId is null
+            || !executionId.StartsWith(executionPrefix, StringComparison.Ordinal)
+            || !Guid.TryParseExact(executionId[executionPrefix.Length..], "N", out _)
+            || !string.Equals(request.AdapterUsage?.SafeMetadataJson, "{\"deterministic\":true}", StringComparison.Ordinal))
+            return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+        // This test-only verifier models a successful authenticated provider readback.
+        // It ignores adapter-reported cost and settles only the fixed synthetic amount.
+        const decimal verifiedCostUsd = 0.01m;
+        var evidence = string.Join('|',
+            request.GenerationJobId.ToString("N"),
+            request.ProviderAttemptId.ToString("N"),
+            request.JobConcurrencyToken.ToString("N"),
+            request.ProviderKey,
+            request.ProviderAccountKey,
+            executionId,
+            request.AttemptIdempotencyKey,
+            "0.01",
+            UsageCurrencies.Usd);
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence)));
+        var receipt = new VerifiedProviderSpendReceipt(
+            request.GenerationJobId,
+            request.ProviderAttemptId,
+            request.JobConcurrencyToken,
+            request.ProviderKey,
+            request.ProviderAccountKey,
+            executionId,
+            $"synthetic-movie-readback:{request.ProviderAttemptId:N}",
+            UsageCurrencies.Usd,
+            ProviderSpendReceiptKind.FinalCost,
+            verifiedCostUsd,
+            digest,
+            ProviderSpendReceiptSource.AuthenticatedReadback);
+        receipts.Enqueue(receipt);
+        return Task.FromResult<VerifiedProviderSpendReceipt?>(receipt);
     }
 }

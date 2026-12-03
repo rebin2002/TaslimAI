@@ -522,9 +522,14 @@ public sealed class MovieSelectiveRegenerationAdmissionTests
         limits.WorkspaceInternalSafetyCeilingUsd = amount;
         var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
         var estimate = new GenerationCostEstimate(true, amount, UsageCurrencies.Usd, null, null, null, []);
-        var original = await budget.BeginAttemptAsync(job, provider.Key, provider.SceneClipPricingModelKey, estimate);
+        var claimStartedAt = DateTime.UtcNow;
         await db.GenerationJobs.Where(row => row.Id == job.Id).ExecuteUpdateAsync(update => update
             .SetProperty(row => row.Status, GenerationJobStatus.Running)
+            .SetProperty(row => row.StartedAt, claimStartedAt)
+            .SetProperty(row => row.ClaimExpiresAt, claimStartedAt.AddMinutes(1)));
+        var claimedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == job.Id);
+        var original = await budget.BeginAttemptAsync(claimedJob, provider.Key, provider.SceneClipPricingModelKey, estimate);
+        await db.GenerationJobs.Where(row => row.Id == job.Id).ExecuteUpdateAsync(update => update
             .SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
 
         using var worker = ActivatorUtilities.CreateInstance<GenerationJobWorker>(factory.Services);
@@ -537,19 +542,39 @@ public sealed class MovieSelectiveRegenerationAdmissionTests
                 await Task.Delay(35, deadline.Token);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
             Assert.Equal(original.Id, attempt.Id);
-            Assert.Equal(amount, attempt.EstimatedProviderCostUsd);
-            Assert.True(attempt.ActualProviderCostKnown);
-            Assert.Equal(0m, attempt.ActualProviderCostUsd);
-            Assert.Equal(GenerationProviderAttemptStatus.Failed, attempt.Status);
-            Assert.Equal("MovieNotSubmitted", attempt.ResultClassification);
+            Assert.Null(attempt.EstimatedProviderCostUsd);
+            Assert.False(attempt.EstimatedProviderCostKnown);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched.ToString(), attempt.ResultClassification);
             Assert.Null(attempt.ProviderExecutionId);
             Assert.Equal(0, provider.SubmitCalls);
             Assert.False(await db.MovieVideoProviderExecutions.AnyAsync(row => row.GenerationJobId == job.Id));
+            var nextClaimStartedAt = DateTime.UtcNow;
             var next = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
-                CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.DocumentGenerate, CreatedAt = DateTime.UtcNow };
+                CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.MusicGenerate,
+                Status = GenerationJobStatus.Running, EstimatedProviderCostKnown = true,
+                EstimatedProviderCostUsd = amount, StartedAt = nextClaimStartedAt,
+                ClaimExpiresAt = nextClaimStartedAt.AddMinutes(2), CreatedAt = nextClaimStartedAt };
             db.Add(next);
             await db.SaveChangesAsync();
-            await budget.BeginAttemptAsync(next, "fixture", "document", estimate);
+            await scope.ServiceProvider.GetRequiredService<IUsageLedgerService>().GetOrCreatePendingAsync(
+                next.WorkspaceId,
+                next.CreatedByUserId,
+                next.ProjectId,
+                null,
+                $"generation:{next.Id:N}",
+                UsageFeature.Music,
+                generationJobId: next.Id,
+                estimatedProviderCostUsd: amount,
+                costEstimateJson: JsonSerializer.Serialize(new
+                {
+                    amountUsd = amount,
+                    currency = UsageCurrencies.Usd,
+                    source = "synthetic-selective-regeneration-test",
+                }));
+            await budget.BeginAttemptAsync(next, provider.Key, provider.SceneClipPricingModelKey, estimate);
         }
         finally
         {

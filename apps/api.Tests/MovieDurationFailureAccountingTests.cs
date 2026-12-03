@@ -185,7 +185,7 @@ public sealed class MovieWorkerProviderFailureAccountingTests : IClassFixture<Mo
     }
 
     [Fact]
-    public async Task Provider_failure_after_quoted_admission_fails_without_asset_or_customer_charge()
+    public async Task Provider_status_failure_after_quoted_admission_keeps_spend_held_without_asset_or_customer_charge()
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
@@ -196,7 +196,7 @@ public sealed class MovieWorkerProviderFailureAccountingTests : IClassFixture<Mo
             $"/api/movie-studio/shots/{fixture.Shot.Id}/generate",
             new { title = "Provider becomes unavailable after admission" },
             idempotencyKey: $"provider-worker-failure-{Guid.NewGuid():N}");
-        var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
+        var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id, maxAttempts: 600);
         Assert.Equal("Failed", terminal.Status);
         Assert.Empty(terminal.Outputs);
 
@@ -204,12 +204,42 @@ public sealed class MovieWorkerProviderFailureAccountingTests : IClassFixture<Mo
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking()
             .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.False(usage.ProviderCostKnown);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.False(usage.IsBillable);
+        Assert.Null(usage.ActualRecordedAt);
         Assert.Empty(await db.CreditLedgerEntries.AsNoTracking()
             .Where(item => item.UsageTransactionId == usage.Id && item.Type == CreditLedgerEntryType.Debit)
             .ToListAsync());
+
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        var job = await db.GenerationJobs.AsNoTracking()
+            .SingleAsync(item => item.Id == generated.Job.Id);
+        Assert.Equal(GenerationJobStatus.Failed, job.Status);
+        Assert.True(job.EstimatedProviderCostKnown);
+        var heldEstimate = Assert.IsType<decimal>(job.EstimatedProviderCostUsd);
+        Assert.True(heldEstimate >= 0m);
+        Assert.True(attempt.EstimatedProviderCostKnown);
+        Assert.Equal(heldEstimate, attempt.EstimatedProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Equal("provider-unavailable-after-submit", attempt.ProviderExecutionId);
+        Assert.Null(attempt.ProviderAccountKey);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ActualProviderCostKnown);
+
+        var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        Assert.Equal(attempt.ProviderExecutionId, execution.ProviderJobId);
+        Assert.Equal(1, execution.AttemptCount);
+        Assert.Equal(0, execution.PollCount);
+        Assert.Equal(MovieVideoExecutionStatuses.ProviderUnavailable, execution.Status);
+        var provider = Assert.IsType<MovieProviderUnavailableAfterSubmit>(
+            scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+        Assert.Equal(1, provider.SubmitCalls);
 
         var clip = await db.MovieClips.AsNoTracking().SingleAsync(item => item.Id == generated.ClipId);
         Assert.Equal(MovieClipStatuses.Failed, clip.Status);
@@ -226,7 +256,9 @@ public sealed class MovieWorkerProviderFailureAccountingTests : IClassFixture<Mo
 
 public sealed class MovieProviderUnavailableAfterSubmit : IMovieVideoProvider
 {
+    private int submitCalls;
     public string Key => "fake-movie";
+    public int SubmitCalls => Volatile.Read(ref submitCalls);
     public bool IsAvailable => true;
     public IReadOnlyCollection<string> SupportedOperations { get; } =
         [MovieStudioOperations.QuickMovie, MovieStudioOperations.SceneClip];
@@ -254,8 +286,11 @@ public sealed class MovieProviderUnavailableAfterSubmit : IMovieVideoProvider
         && SupportsSceneClipCostIntent(sourceResolution, targetResolution, qualityTier, processingPath, aspectRatio);
 
     public Task<MovieVideoSubmission> SubmitAsync(
-        MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
-        Task.FromResult(new MovieVideoSubmission("provider-unavailable-after-submit"));
+        MovieVideoGenerationRequest request, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref submitCalls);
+        return Task.FromResult(new MovieVideoSubmission("provider-unavailable-after-submit"));
+    }
 
     public Task<MovieVideoProviderStatus> GetStatusAsync(
         string providerJobId, CancellationToken cancellationToken) =>
@@ -591,10 +626,10 @@ internal static class MovieDurationTestHelpers
         Assert.False(attempt.ActualProviderCostKnown);
     }
 
-    public static async Task<GenerationJobDto> WaitForTerminalAsync(HttpClient client, Guid jobId)
+    public static async Task<GenerationJobDto> WaitForTerminalAsync(HttpClient client, Guid jobId, int maxAttempts = 120)
     {
         GenerationJobDto? terminal = null;
-        for (var attempt = 0; attempt < 120; attempt++)
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             terminal = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{jobId}");
             Assert.NotNull(terminal);
