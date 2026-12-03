@@ -497,7 +497,6 @@ public sealed class PaymentLifecycleService(TaslimDbContext db, ICreditLedgerSer
         }
         await db.SaveChangesAsync(cancellationToken);
     }
-
     private async Task<PaymentAttempt> GetAttemptAsync(Guid workspaceId, Guid id, CancellationToken cancellationToken) =>
         await db.PaymentAttempts.SingleOrDefaultAsync(item => item.Id == id && item.WorkspaceId == workspaceId, cancellationToken)
         ?? throw new InvalidOperationException("The payment attempt was not found.");

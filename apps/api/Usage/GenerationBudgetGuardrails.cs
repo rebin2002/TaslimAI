@@ -133,7 +133,8 @@ public sealed class GenerationBudgetService(
         // Recovery uses this same durable row as its serialization point. Lock and validate
         // the claim before reading attempt counts, then keep the transaction open until the
         // Started receipt is durable so recovery can never observe a false empty window.
-        await using var attemptStart = db.Database.CurrentTransaction is null
+        var ownsAttemptTransaction = db.Database.CurrentTransaction is null;
+        await using var attemptStart = ownsAttemptTransaction
             ? await db.Database.BeginTransactionAsync(cancellationToken)
             : null;
         var activeClaim = await db.GenerationJobs
@@ -771,14 +772,20 @@ public sealed class GenerationBudgetService(
         CancellationToken cancellationToken)
     {
         var rows = await attempts.AsNoTracking().ToListAsync(cancellationToken);
-        var total = 0m;
-        foreach (var attempt in rows)
+        var distinctAttempts = rows
+            .GroupBy(attempt => attempt.Id)
+            .Select(group => group.First())
+            .ToArray();
+        var verifiedReceipts = new Dictionary<Guid, decimal>();
+        var heldEstimates = new Dictionary<Guid, decimal>();
+        foreach (var attempt in distinctAttempts)
         {
             if (attempt.Status == GenerationProviderAttemptStatus.NotDispatched) continue;
 
-            if (attempt.Currency == UsageCurrencies.Usd && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
+            if (attempt.Currency == UsageCurrencies.Usd
+                && ProviderSpendReceiptValidation.TryGetPersistedReceipt(attempt) is not null)
             {
-                total += attempt.ActualProviderCostUsd!.Value;
+                verifiedReceipts[attempt.Id] = attempt.ActualProviderCostUsd!.Value;
                 continue;
             }
 
@@ -786,13 +793,48 @@ public sealed class GenerationBudgetService(
                 && attempt.EstimatedProviderCostUsd.HasValue
                 && attempt.EstimatedProviderCostUsd.Value >= 0m)
             {
-                total += attempt.EstimatedProviderCostUsd.Value;
+                heldEstimates[attempt.Id] = attempt.EstimatedProviderCostUsd.Value;
                 continue;
             }
 
             if (failOnUnknownExposure) throw UnknownExposure();
         }
-        return total;
+
+        var verifiedSnapshotTotal = verifiedReceipts.Values.Sum();
+        var heldSnapshotTotal = heldEstimates.Values.Sum();
+        if (!db.Database.IsNpgsql())
+        {
+            // SQLite cannot translate exact decimal MAX/SUM. Attempts are materialized
+            // and grouped by durable attempt identity before client-side decimal addition.
+            return verifiedSnapshotTotal + heldSnapshotTotal;
+        }
+
+        // On PostgreSQL, validate receipt snapshots canonically first, then aggregate
+        // distinct attempts using numeric SQL sums. Queued reservations are handled by
+        // the caller and never overlap these possibly-dispatched attempts.
+        var verifiedIds = verifiedReceipts.Keys.ToArray();
+        var estimateIds = heldEstimates.Keys.ToArray();
+        var verifiedTotal = verifiedIds.Length == 0
+            ? 0m
+            : await attempts.AsNoTracking()
+                .Where(attempt => verifiedIds.Contains(attempt.Id))
+                .GroupBy(attempt => attempt.Id)
+                .Select(group => group.Max(attempt => attempt.ActualProviderCostUsd ?? 0m))
+                .SumAsync(cancellationToken);
+        var heldTotal = estimateIds.Length == 0
+            ? 0m
+            : await attempts.AsNoTracking()
+                .Where(attempt => estimateIds.Contains(attempt.Id)
+                    && attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                    && attempt.EstimatedProviderCostKnown
+                    && attempt.EstimatedProviderCostUsd.HasValue
+                    && attempt.EstimatedProviderCostUsd.Value >= 0m)
+                .GroupBy(attempt => attempt.Id)
+                .Select(group => group.Max(attempt => attempt.EstimatedProviderCostUsd ?? 0m))
+                .SumAsync(cancellationToken);
+        if (verifiedTotal != verifiedSnapshotTotal || heldTotal != heldSnapshotTotal)
+            throw UnknownExposure();
+        return verifiedTotal + heldTotal;
     }
 
     private static GenerationBudgetRejectedException UnknownExposure() => new(

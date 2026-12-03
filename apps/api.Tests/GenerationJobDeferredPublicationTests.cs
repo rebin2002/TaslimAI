@@ -254,7 +254,7 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
                 Provider = "synthetic",
                 Model = "synthetic",
                 Status = UsageTransactionStatus.Pending,
-                EstimatedProviderCostUsd = 0m,
+                EstimatedProviderCostUsd = quote.AmountUsd,
                 ProviderCostUsd = 0m,
                 ProviderCostKnown = false,
                 ChargedAmount = 0m,
@@ -293,7 +293,8 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
         Assert.NotNull(final);
         Assert.Equal(GenerationJobStatus.Failed, final!.Status);
         Assert.NotEqual("MOVIE_PRODUCTION_LINK_INCOMPLETE", final.ErrorCode);
-        Assert.Equal(callsBefore + 1, probe.Calls);
+        Assert.True(probe.Calls == callsBefore + 1,
+            $"Terminal worker result: status={final.Status}, code={final.ErrorCode}, message={final.ErrorMessage}");
         Assert.Equal(handlerResolutionsBefore + 1, probe.HandlerResolutions);
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();

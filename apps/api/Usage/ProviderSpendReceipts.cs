@@ -104,6 +104,29 @@ public static class ProviderSpendReceiptValidation
         && (source != ProviderSpendReceiptSource.AuthenticatedReadback || IsConcreteProviderExecutionId(attempt.ProviderExecutionId))
         && attempt.ProviderSpendReceiptVerifiedAt.HasValue;
 
+    public static VerifiedProviderSpendReceipt? TryGetPersistedReceipt(GenerationProviderAttempt attempt)
+    {
+        if (!IsPersistedAndValid(attempt)
+            || !Enum.TryParse<ProviderSpendReceiptKind>(attempt.ProviderSpendReceiptKind, out var kind)
+            || !Enum.TryParse<ProviderSpendReceiptSource>(attempt.ProviderSpendReceiptSource, out var source))
+            return null;
+
+        var receipt = new VerifiedProviderSpendReceipt(
+            attempt.GenerationJobId,
+            attempt.Id,
+            attempt.JobConcurrencyToken,
+            attempt.Provider,
+            attempt.ProviderAccountKey!,
+            attempt.ProviderExecutionId,
+            attempt.ProviderSpendReceiptId!,
+            attempt.ProviderSpendReceiptCurrency!,
+            kind,
+            attempt.ActualProviderCostUsd!.Value,
+            attempt.ProviderSpendReceiptDigest!,
+            source);
+        return PersistedReceiptMatches(attempt, receipt) ? receipt : null;
+    }
+
     public static bool PersistedReceiptMatches(GenerationProviderAttempt attempt, VerifiedProviderSpendReceipt receipt) =>
         IsPersistedAndValid(attempt)
         && Matches(attempt, receipt)

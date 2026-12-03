@@ -370,10 +370,7 @@ public sealed class GenerationBudgetProjectCapTests
             cancelledReservation.Status = UsageTransactionStatus.Cancelled;
             var now = DateTime.UtcNow;
             var attempt = CreateAttempt(presentation, 1, 0.10m, GenerationProviderAttemptStatus.Started, DateTime.UtcNow);
-            var probeJob = CreateSiblingJob(otherJob, now);
             receiptDb.GenerationProviderAttempts.Add(attempt);
-            receiptDb.GenerationJobs.Add(probeJob);
-            receiptDb.UsageTransactions.Add(CreateReservation(probeJob, 0.36m, now));
             await receiptDb.SaveChangesAsync(token);
             var settings = new GenerationBudgetOptions { Enabled = true, UserInternalSafetyCeilingUsd = 1m };
             var admission = CreateService(admissionDb, settings);
@@ -384,6 +381,10 @@ public sealed class GenerationBudgetProjectCapTests
             await WaitForBudgetLockAsync(observer, receiptDb, admissionDb, pending, token);
             await transaction.CommitAsync(token);
             await pending;
+            var probeJob = CreateSiblingJob(otherJob, now);
+            admissionDb.GenerationJobs.Add(probeJob);
+            admissionDb.UsageTransactions.Add(CreateReservation(probeJob, 0.36m, now));
+            await admissionDb.SaveChangesAsync(token);
             var receipt = await admissionDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == attempt.Id, token);
             Assert.Equal(0.35m, receipt.ActualProviderCostUsd);
             Assert.Equal(GenerationProviderAttemptStatus.Cancelled, receipt.Status);
@@ -420,7 +421,14 @@ public sealed class GenerationBudgetProjectCapTests
 
             var handler = new VoiceGenerationJobHandler(
                 [new CostedVoiceProvider(1m)],
-                Options.Create(new VoiceGenerationOptions { Enabled = true, ProviderKey = "voice-fixture" }),
+                Options.Create(new VoiceGenerationOptions
+                {
+                    Enabled = true,
+                    ProviderKey = "voice-fixture",
+                    Model = "voice-fixture-model",
+                    PricingUsdPerMillionCharacters = 15m,
+                    PricingVersion = "voice-fixture-pricing-v1",
+                }),
                 NullLogger<VoiceGenerationJobHandler>.Instance);
             var handlerResult = await handler.ExecuteAsync(voiceJob, new Progress<int>(), token);
             Assert.NotNull(handlerResult.Usage);
@@ -454,14 +462,6 @@ public sealed class GenerationBudgetProjectCapTests
             var (firstJob, secondJob) = await SeedDifferentProjectsAsync(firstDb, shareWorkspace, shareUser, token);
             var now = DateTime.UtcNow;
             var secondService = CreateService(secondDb, settings);
-            GenerationJob? probeJob = null;
-            if (rejectionCode is not null)
-            {
-                probeJob = CreateSiblingJob(secondJob, now);
-                secondDb.GenerationJobs.Add(probeJob);
-                secondDb.UsageTransactions.Add(CreateReservation(probeJob, 0.01m, now));
-                await secondDb.SaveChangesAsync(token);
-            }
             await using var transaction = await firstDb.Database.BeginTransactionAsync(token);
             await CreateService(firstDb, settings).BeginAttemptAsync(firstJob, "synthetic", null, Estimate(0.20m, now), token);
             var pending = secondService.BeginAttemptAsync(secondJob, "synthetic", null, Estimate(0.30m, now), token);
@@ -476,8 +476,12 @@ public sealed class GenerationBudgetProjectCapTests
             Assert.Equal(rollBack ? 0.30m : 0.50m, stored.Sum(row => row.EstimatedProviderCostUsd));
             if (rejectionCode is not null)
             {
+                var probeJob = CreateSiblingJob(secondJob, now);
+                secondDb.GenerationJobs.Add(probeJob);
+                secondDb.UsageTransactions.Add(CreateReservation(probeJob, 0.01m, now));
+                await secondDb.SaveChangesAsync(token);
                 var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
-                    secondService.BeginAttemptAsync(probeJob!, "synthetic", null, Estimate(0.01m, now), token));
+                    secondService.BeginAttemptAsync(probeJob, "synthetic", null, Estimate(0.01m, now), token));
                 Assert.Equal(rejectionCode, rejection.Code);
                 Assert.Equal(2, await secondDb.GenerationProviderAttempts.CountAsync(token));
             }

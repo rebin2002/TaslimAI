@@ -6,7 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Check, CheckCircle2, Copy, FileText, Image as ImageIcon, LoaderCircle, RefreshCw, Share2, ShieldCheck, Sparkles, WandSparkles, XCircle } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
-import { ApiError, api, type Asset, type GenerationJob, type Project, type SocialJobResult, type SocialPost, type StoredFile } from "@/lib/api";
+import { ApiError, api, type Asset, type GenerationJob, type GenerationRetryQuote, type Project, type SocialJobResult, type SocialPost, type StoredFile } from "@/lib/api";
 import { canCancelSocialJob, clearSocialActiveJobId, clearSocialDraft, clearSocialSubmission, displaySocialProgress, formatSocialPostForCopy, isSocialAssetSelectable, isSocialDraftScopeActive, isSocialJobForWorkspace, isSocialSourceReady, nextSocialPollDelay, nextSocialRestoreDelay, normalizeSocialPreviewPlatform, parseSocialJobResult, persistSocialActiveJobId, persistSocialDraft, purgeSocialDraftsOnAccountBoundary, readSocialActiveJobId, readSocialDraft, resolveSocialSubmission, retireLegacySocialActiveJob, retireLegacySocialDraft, shouldPollSocialJob, socialDraftScopeToken, socialStudioState, type SocialPreviewPlatform } from "@/lib/socialStudioState";
 
 const extensions = [".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"];
@@ -14,6 +14,14 @@ type Language = "auto" | "en" | "ar" | "ku";
 type Platform = SocialPreviewPlatform;
 type SocialType = "auto" | "announcement" | "product_launch" | "promotion" | "educational" | "thought_leadership" | "company_update" | "event" | "community" | "general";
 type Tone = "professional" | "friendly" | "persuasive" | "educational" | "playful" | "concise" | "thoughtful";
+
+function socialRetryIdempotencyKey(jobId: string) { return `taslim-social-retry-${jobId}`; }
+
+function formatRetryProviderCost(amount: number | null, currency: string, locale: string, t: (key: string) => string) {
+  if (amount === null || !Number.isFinite(amount)) return t("social.retryCostUnknown");
+  try { return new Intl.NumberFormat(locale, { style: "currency", currency }).format(amount); }
+  catch { return `${amount.toFixed(2)} ${currency}`; }
+}
 
 type SocialCopy = {
   draftOnly: string;
@@ -122,6 +130,10 @@ export function SocialStudioView() {
   const [hydratedDraftScope, setHydratedDraftScope] = useState<string | null>(null);
   const [loadingInputs, setLoadingInputs] = useState(true);
   const [working, setWorking] = useState(false);
+  const [retryQuote, setRetryQuote] = useState<GenerationRetryQuote | null>(null);
+  const [retryQuoteLoading, setRetryQuoteLoading] = useState(false);
+  const [retrySubmitting, setRetrySubmitting] = useState(false);
+  const [retryError, setRetryError] = useState("");
   const [pollRetry, setPollRetry] = useState(0);
   const [error, setError] = useState("");
   const [inputsError, setInputsError] = useState(false);
@@ -129,6 +141,7 @@ export function SocialStudioView() {
   const [restoreError, setRestoreError] = useState("");
   const [copyState, setCopyState] = useState("");
   const restoreJobId = useRef<string | null>(null);
+  const retryInFlightJobId = useRef<string | null>(null);
   const workspaceIdRef = useRef<string | null>(workspaceId);
   const accountIdRef = useRef<string | null>(accountId);
   // Counts session replacements. A workspace id cannot identify a session: leaving a workspace and
@@ -223,6 +236,11 @@ export function SocialStudioView() {
     setGenerateVariants(true);
     setPollRetry(0);
     setWorking(false);
+    setRetryQuote(null);
+    setRetryQuoteLoading(false);
+    setRetrySubmitting(false);
+    retryInFlightJobId.current = null;
+    setRetryError("");
     setError("");
     setRestoreError("");
     setRestoreRetry(0);
@@ -344,6 +362,37 @@ export function SocialStudioView() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [current, currentScopeToken, pollRetry, t, workspaceId, accountId, activeDraftScopeToken]);
 
+  const retryQuoteJobId = isSocialDraftScopeActive(currentScopeToken, activeDraftScopeToken)
+    && current && ["Failed", "Cancelled"].includes(current.status) && isSocialJobForWorkspace(current, workspaceId) ? current.id : null;
+  const retryQuoteWorkspaceId = retryQuoteJobId ? current?.workspaceId ?? null : null;
+  useEffect(() => {
+    if (!retryQuoteJobId || !retryQuoteWorkspaceId) return;
+    const jobId = retryQuoteJobId;
+    const requestWorkspaceId = retryQuoteWorkspaceId;
+    const requestSession = sessionGeneration.current;
+    const requestScopeToken = activeDraftScopeToken;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return null;
+      setRetryQuote(null);
+      setRetryError("");
+      setRetryQuoteLoading(true);
+      return api.getSocialGenerationRetryQuote(jobId);
+    }).then((quote) => {
+      if (!quote) return;
+      if (!active || workspaceIdRef.current !== requestWorkspaceId || sessionGeneration.current !== requestSession || activeDraftScopeRef.current !== requestScopeToken) return;
+      if (quote.jobId !== jobId || typeof quote.confirmationRequired !== "boolean" || !quote.confirmationToken) throw new Error("Invalid retry quote");
+      setRetryQuote(quote);
+    }).catch(() => {
+      if (!active || workspaceIdRef.current !== requestWorkspaceId || sessionGeneration.current !== requestSession || activeDraftScopeRef.current !== requestScopeToken) return;
+      setRetryQuote(null);
+      setRetryError(t("social.retryQuoteError"));
+    }).finally(() => {
+      if (active && workspaceIdRef.current === requestWorkspaceId && sessionGeneration.current === requestSession && activeDraftScopeRef.current === requestScopeToken) setRetryQuoteLoading(false);
+    });
+    return () => { active = false; };
+  }, [retryQuoteJobId, retryQuoteWorkspaceId, activeDraftScopeToken, t]);
+
   function toggleFile(file: StoredFile) {
     if (!isSocialSourceReady(file)) return;
     setSelectedFiles((value) => {
@@ -441,18 +490,60 @@ export function SocialStudioView() {
       setCurrent(next);
     } catch { if (settledInIssuingSession()) setError(t("social.cancelError")); } finally { if (settledInIssuingSession()) setWorking(false); }
   }
+  async function retryFailedJob() {
+    const sourceJob = current;
+    const requestScopeToken = activeDraftScopeToken;
+    const requestAccountId = accountId;
+    if (!sourceJob || !retryQuote || !requestScopeToken || !requestAccountId || !isSocialDraftScopeActive(currentScopeToken, requestScopeToken) || retryInFlightJobId.current === sourceJob.id || !["Failed", "Cancelled"].includes(sourceJob.status) || !isSocialJobForWorkspace(sourceJob, workspaceId)) return;
+    const jobId = sourceJob.id;
+    const requestWorkspaceId = sourceJob.workspaceId;
+    const requestSession = sessionGeneration.current;
+    const belongsToIssuingSession = () => workspaceIdRef.current === requestWorkspaceId
+      && accountIdRef.current === requestAccountId
+      && activeDraftScopeRef.current === requestScopeToken
+      && sessionGeneration.current === requestSession;
+    retryInFlightJobId.current = jobId;
+    setRetrySubmitting(true);
+    setRetryError("");
+    try {
+      const next = await api.retrySocialGenerationJob(jobId, { confirmationToken: retryQuote.confirmationToken, confirmed: retryQuote.confirmationRequired }, socialRetryIdempotencyKey(jobId));
+      if (!belongsToIssuingSession() || retryInFlightJobId.current !== jobId) return;
+      if (!isSocialJobForWorkspace(next, requestWorkspaceId)) {
+        setRetryQuote(null);
+        setRetryError(t("social.retrySubmitError"));
+        return;
+      }
+      persistSocialActiveJobId({ userId: requestAccountId, workspaceId: requestWorkspaceId }, next.id);
+      setRetryQuote(null);
+      setCurrent(next);
+      setCurrentScopeToken(requestScopeToken);
+      setPollRetry(0);
+    } catch {
+      if (belongsToIssuingSession() && retryInFlightJobId.current === jobId) {
+        setRetryQuote(null);
+        setRetryError(t("social.retrySubmitError"));
+      }
+    } finally {
+      if (retryInFlightJobId.current === jobId) {
+        retryInFlightJobId.current = null;
+        if (belongsToIssuingSession()) setRetrySubmitting(false);
+      }
+    }
+  }
   async function copyPost(post: SocialPost) {
     try { await navigator.clipboard.writeText(formatSocialPostForCopy(post)); setCopyState(String(post.order)); window.setTimeout(() => setCopyState(""), 1800); }
     catch { setError(t("social.copyError")); }
   }
   function createAnother() {
+    if (retryInFlightJobId.current) return;
     restoreJobId.current = null;
+    retryInFlightJobId.current = null;
     if (workspaceIdRef.current) {
       const principal = { userId: accountIdRef.current, workspaceId: workspaceIdRef.current };
       clearSocialActiveJobId(principal);
       clearSocialDraft(principal);
     }
-    setCurrent(null); setCurrentScopeToken(null); setError(""); setRestoreError(""); setRestoreRetry(0); setCopyState(""); setPollRetry(0);
+    setCurrent(null); setCurrentScopeToken(null); setRetryQuote(null); setRetryQuoteLoading(false); setRetrySubmitting(false); setRetryError(""); setError(""); setRestoreError(""); setRestoreRetry(0); setCopyState(""); setPollRetry(0);
   }
 
   const visibleCurrent = isSocialDraftScopeActive(currentScopeToken, activeDraftScopeToken)
@@ -499,7 +590,12 @@ export function SocialStudioView() {
         {restoreError && <div className="form-error" role="alert"><XCircle size={15} /><span>{restoreError}</span><button className="secondary-button" type="button" onClick={() => { setRestoreRetry(0); setRestoreError(""); }}><RefreshCw size={14} /> {t("social.retry")}</button></div>}{inputsError && <div className="form-error" role="alert"><XCircle size={15} /><span>{t("social.createError")}</span><button className="secondary-button" type="button" onClick={() => void loadInputs()} disabled={loadingInputs}><RefreshCw size={14} /> {t("social.retry")}</button></div>}{error && <div className="form-error" role="alert"><XCircle size={15} /> {error}</div>}<button className="primary-button social-generate-button" type="submit" disabled={working || prompt.trim().length < 3}><Sparkles size={16} /> {working ? t("social.working") : t("social.generate")}<span>{generateVariants ? "· 3" : "· 1"}</span></button>
       </section>
       <aside className="social-compose-rail"><div className="social-guardrail-card"><div className="social-guardrail-icon"><ShieldCheck size={18} /></div><p className="section-eyebrow">{copy.preview}</p><h2>{copy.startHint}</h2><div className="social-guardrail-list"><span><CheckCircle2 size={14} /> {copy.noPublish}</span><span><CheckCircle2 size={14} /> {copy.noSchedule}</span><span><CheckCircle2 size={14} /> {copy.noCredentials}</span></div></div><div className="social-empty-preview"><div className="social-empty-preview-top"><span>{copy.preview}</span><span>{t("social.platform.multi")}</span></div><div className="social-empty-art"><WandSparkles size={22} /></div><div className="social-empty-lines"><i /><i /><i /></div><p>{copy.reviewHint}</p></div><Link className="secondary-button social-asset-link" href="/assets"><ImageIcon size={14} /> {t("social.openAssets")}</Link></aside>
-    </form> : state === "failed" || state === "cancelled" ? <section className="account-card social-generation-state social-terminal-state" aria-live="polite"><XCircle size={28} /><p className="section-eyebrow">{t(`jobs.status${statusKey}`)}</p><h2>{visibleCurrent?.errorMessage || t("social.failedSafe")}</h2><div className="social-result-actions"><button className="primary-button" onClick={createAnother}><RefreshCw size={15} /> {t("social.createAnother")}</button><Link className="secondary-button" href="/assets">{t("social.openAssets")}</Link></div></section> : state === "succeeded" && result ? <SocialResult result={result} copy={copy} copyState={copyState} onCopy={(post) => void copyPost(post)} onCreateAnother={createAnother} t={t} /> : state === "completed-unavailable" ? <section className="account-card social-generation-state social-terminal-state"><RefreshCw size={28} /><p className="section-eyebrow">{t("jobs.statusSucceeded")}</p><h2>{t("social.completedLoadError")}</h2><p>{t("social.completedLoadHint")}</p><div className="social-result-actions"><button className="primary-button" onClick={createAnother}><RefreshCw size={15} /> {t("social.createAnother")}</button><Link className="secondary-button" href="/assets">{t("social.openAssets")}</Link></div></section> : <section className="account-card social-generation-state" aria-busy={shouldPollSocialJob(visibleCurrent)}><div className="image-progress-icon"><LoaderCircle size={26} /></div><p className="section-eyebrow">{t("social.progressEyebrow")}</p><h2>{t(`jobs.status${statusKey}`)}</h2><p className="image-progress-copy">{t("social.progressText")}</p><div className="generation-progress-label"><span>{t("jobs.progress")}</span><strong>{progress}%</strong></div><div className="generation-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress} aria-label={t("jobs.progress")}><span style={{ width: `${progress}%` }} /></div>{error && <div className="form-error" role="alert"><XCircle size={15} /> {error}</div>}{canCancelSocialJob(visibleCurrent) && <button className="secondary-button generation-cancel-button" onClick={() => void cancel()} disabled={working}><XCircle size={15} /> {t("social.cancel")}</button>}</section>}
+    </form> : state === "failed" || state === "cancelled" ? <section className="account-card social-generation-state social-terminal-state" aria-live="polite"><XCircle size={28} /><p className="section-eyebrow">{t(`jobs.status${statusKey}`)}</p><h2>{visibleCurrent?.errorMessage || t("social.failedSafe")}</h2>
+      {retryQuoteLoading && <p role="status">{t("social.retryQuoteLoading")}</p>}
+      {retryQuote?.confirmationRequired && <div className="form-error social-retry-cost-warning" role="alert"><strong>{t("social.retryPaidWarning")}</strong><p>{t("social.retryPriorSpend", { amount: formatRetryProviderCost(retryQuote.priorVerifiedProviderSpendUsd, retryQuote.currency, locale, t) })}</p><p>{t("social.retryNextEstimate", { amount: formatRetryProviderCost(retryQuote.estimatedNextAttemptProviderCostUsd, retryQuote.currency, locale, t) })}</p><p>{t("social.retryCostCaveat")}</p></div>}
+      {retryError && <div className="form-error" role="alert"><XCircle size={15} /> {retryError}</div>}
+      <div className="social-result-actions">{retryQuote && <button className="primary-button" type="button" onClick={() => void retryFailedJob()} disabled={retrySubmitting}>{retrySubmitting ? t("social.retryWorking") : retryQuote.confirmationRequired ? t("social.retryPaidButton") : t("social.retryButton")}</button>}<button className="primary-button" onClick={createAnother} disabled={retrySubmitting}><RefreshCw size={15} /> {t("social.createAnother")}</button><Link className="secondary-button" href="/assets">{t("social.openAssets")}</Link></div>
+    </section> : state === "succeeded" && result ? <SocialResult result={result} copy={copy} copyState={copyState} onCopy={(post) => void copyPost(post)} onCreateAnother={createAnother} t={t} /> : state === "completed-unavailable" ? <section className="account-card social-generation-state social-terminal-state"><RefreshCw size={28} /><p className="section-eyebrow">{t("jobs.statusSucceeded")}</p><h2>{t("social.completedLoadError")}</h2><p>{t("social.completedLoadHint")}</p><div className="social-result-actions"><button className="primary-button" onClick={createAnother}><RefreshCw size={15} /> {t("social.createAnother")}</button><Link className="secondary-button" href="/assets">{t("social.openAssets")}</Link></div></section> : <section className="account-card social-generation-state" aria-busy={shouldPollSocialJob(visibleCurrent)}><div className="image-progress-icon"><LoaderCircle size={26} /></div><p className="section-eyebrow">{t("social.progressEyebrow")}</p><h2>{t(`jobs.status${statusKey}`)}</h2><p className="image-progress-copy">{t("social.progressText")}</p><div className="generation-progress-label"><span>{t("jobs.progress")}</span><strong>{progress}%</strong></div><div className="generation-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress} aria-label={t("jobs.progress")}><span style={{ width: `${progress}%` }} /></div>{error && <div className="form-error" role="alert"><XCircle size={15} /> {error}</div>}{canCancelSocialJob(visibleCurrent) && <button className="secondary-button generation-cancel-button" onClick={() => void cancel()} disabled={working}><XCircle size={15} /> {t("social.cancel")}</button>}</section>}
     <p className="social-studio-footnote"><ShieldCheck size={13} /> {t("social.safetyNote")} · {copy.noSchedule} · {copy.noCredentials}</p>
   </div>;
 }
