@@ -376,9 +376,9 @@ internal static class GenerationProviderRecovery
         var attempts = await db.GenerationProviderAttempts.AsNoTracking()
             .Where(attempt => attempt.GenerationJobId == jobId)
             .ToListAsync(cancellationToken);
-        return attempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-                ? attempt.ActualProviderCostKnown || attempt.ProviderSpendReceiptVerified || attempt.ProviderSpendReceiptId is not null
-                : !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        return attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
     }
 
     internal static async Task<bool> HasDurableProofForRetryAsync(
@@ -387,9 +387,10 @@ internal static class GenerationProviderRecovery
         var attempts = await db.GenerationProviderAttempts.AsNoTracking()
             .Where(attempt => attempt.GenerationJobId == jobId)
             .ToListAsync(cancellationToken);
-        return attempts.Count > 0 && attempts.All(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-            ? !attempt.ActualProviderCostKnown && !attempt.ProviderSpendReceiptVerified && attempt.ProviderSpendReceiptId is null
-            : ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        return attempts.Count > 0 && attempts.All(attempt =>
+            ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            || (attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
     }
 
     // The caller holds a database transaction until the attempt reservation or recovery write
@@ -794,8 +795,10 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            var unresolved = false;
-            foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched))
+            var unresolved = attempts.Any(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
+                && !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
+            foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
+                    && !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)))
             {
                 if (ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)) continue;
                 if (receiptBudget is null)
@@ -824,8 +827,9 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            if (attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            if (attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                    && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
                 unresolved = true;
 
             if (unresolved)
@@ -833,7 +837,9 @@ public sealed class GenerationJobService(
                     GenerationJobErrorCodes.ProviderSpendReceiptRequired,
                     "A matching provider receipt proving final cost or no spend is unavailable. The reservation remains held and this job cannot be retried.");
 
-            var settledAttempts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched).ToArray();
+            var settledAttempts = attempts.Where(attempt =>
+                !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                && attempt.Status != GenerationProviderAttemptStatus.NotDispatched).ToArray();
             if (settledAttempts.Length > 0)
             {
                 var representative = settledAttempts[^1];
@@ -1959,9 +1965,12 @@ public sealed class GenerationJobWorker(
                 .OrderBy(item => item.AttemptNumber)
                 .ThenBy(item => item.Id)
                 .ToListAsync(cancellationToken);
-            var possiblyDispatched = attempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched);
-            var unresolvedAttempts = attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-                && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)).ToList();
+            var possiblyDispatched = attempts.Any(item =>
+                !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
+            var unresolvedAttempts = attempts.Where(item =>
+                !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)
+                && (item.Status == GenerationProviderAttemptStatus.NotDispatched
+                    || !ProviderSpendReceiptValidation.IsPersistedAndValid(item))).ToList();
             var unresolved = protectedProvider && unresolvedAttempts.Count > 0;
 
             // Preserve generic-lane recovery semantics: a possibly-dispatched attempt is deferred
@@ -1996,7 +2005,8 @@ public sealed class GenerationJobWorker(
 
             AiUsageMetadata SettlementUsage()
             {
-                var verified = attempts.Where(ProviderSpendReceiptValidation.IsPersistedAndValid).ToList();
+                var verified = attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
+                    && ProviderSpendReceiptValidation.IsPersistedAndValid(item)).ToList();
                 if (verified.Count == 0) return NoSpendUsage(job);
                 var latest = verified[^1];
                 var receipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(latest);
@@ -3168,10 +3178,10 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         CancellationToken cancellationToken)
     {
         if (currentAttempt is not null)
-            return currentAttempt.Status == GenerationProviderAttemptStatus.NotDispatched ? null : currentAttempt;
+            return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt;
         return await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == jobId
-                && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+            .Where(item => item.GenerationJobId == jobId)
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
             .OrderByDescending(item => item.AttemptNumber)
             .FirstOrDefaultAsync(cancellationToken);
     }
