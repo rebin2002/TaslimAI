@@ -11,6 +11,13 @@ namespace Taslim.Api.Tests;
 
 public sealed class VoiceGenerationUnitTests
 {
+    public static TheoryData<decimal?> MissingOrNonpositiveVoiceRates => new()
+    {
+        null,
+        0m,
+        -1m,
+    };
+
     [Fact]
     public void Validator_accepts_supported_languages_and_rejects_unsupported_values()
     {
@@ -20,6 +27,67 @@ public sealed class VoiceGenerationUnitTests
         var invalid = Input(language: "fr");
         var exception = Assert.Throws<VoiceRequestValidationException>(() => VoiceGenerationRequestValidator.Validate(invalid, new VoiceGenerationOptions()));
         Assert.Equal(GenerationJobErrorCodes.VoiceRequestInvalid, exception.Code);
+    }
+
+    [Fact]
+    public void Voice_quote_rounds_up_to_the_eight_decimal_reservation_precision()
+    {
+        var quote = VoiceGenerationCostEstimator.Estimate(
+            1,
+            new VoiceGenerationOptions { PricingUsdPerMillionCharacters = 0.0000001m });
+
+        Assert.True(quote.IsKnown);
+        Assert.Equal(0.00000001m, quote.AmountUsd);
+        Assert.Equal("USD", quote.Currency);
+        Assert.Equal("VoiceGeneration:PricingUsdPerMillionCharacters", quote.PricingSource);
+    }
+
+    [Theory]
+    [MemberData(nameof(MissingOrNonpositiveVoiceRates))]
+    public void Missing_or_nonpositive_voice_price_is_not_a_known_quote(decimal? rate)
+    {
+        var quote = VoiceGenerationCostEstimator.Estimate(
+            10,
+            new VoiceGenerationOptions { PricingUsdPerMillionCharacters = rate });
+
+        Assert.False(quote.IsKnown);
+        Assert.Null(quote.AmountUsd);
+    }
+
+    [Fact]
+    public void Non_usd_voice_price_is_not_a_known_quote()
+    {
+        var quote = VoiceGenerationCostEstimator.Estimate(
+            10,
+            new VoiceGenerationOptions { Currency = "EUR", PricingUsdPerMillionCharacters = 1000m });
+
+        Assert.False(quote.IsKnown);
+        Assert.Equal("EUR", quote.Currency);
+        Assert.Equal("voice_currency_not_usd", quote.UnknownReason);
+    }
+
+    [Fact]
+    public void Overflowing_voice_price_is_not_a_known_quote()
+    {
+        var quote = VoiceGenerationCostEstimator.Estimate(
+            2,
+            new VoiceGenerationOptions { PricingUsdPerMillionCharacters = decimal.MaxValue });
+
+        Assert.False(quote.IsKnown);
+        Assert.Equal("voice_cost_overflow", quote.UnknownReason);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(8001)]
+    public void Empty_or_provider_oversized_voice_input_has_no_quote(int inputCharacters)
+    {
+        var quote = VoiceGenerationCostEstimator.Estimate(
+            inputCharacters,
+            new VoiceGenerationOptions { PricingUsdPerMillionCharacters = 1000m });
+
+        Assert.False(quote.IsKnown);
+        Assert.Null(quote.AmountUsd);
     }
 
     [Fact]
@@ -97,15 +165,25 @@ public sealed class VoiceGenerationUnitTests
     [Fact]
     public async Task Handler_returns_private_audio_artifact_and_user_safe_result_metadata()
     {
+        var settings = new VoiceGenerationOptions
+        {
+            Enabled = true,
+            ProviderKey = "fake",
+            PricingUsdPerMillionCharacters = 1000m,
+        };
+        var request = Input();
+        var quote = VoiceGenerationCostEstimator.Estimate(request, settings);
         var handler = new VoiceGenerationJobHandler(
             [new FakeVoiceProvider()],
-            Options.Create(new VoiceGenerationOptions { Enabled = true, ProviderKey = "fake" }),
+            Options.Create(settings),
             NullLogger<VoiceGenerationJobHandler>.Instance);
         var job = new GenerationJob
         {
             Id = Guid.NewGuid(),
             JobType = GenerationJobTypes.VoiceGenerate,
-            InputJson = VoiceGenerationContractMapper.SerializeInput(Input()),
+            InputJson = VoiceGenerationContractMapper.SerializeInput(request),
+            EstimatedProviderCostUsd = quote.AmountUsd,
+            EstimatedProviderCostKnown = quote.IsKnown,
         };
 
         var result = await handler.ExecuteAsync(job, new Progress<int>(), CancellationToken.None);
@@ -122,6 +200,38 @@ public sealed class VoiceGenerationUnitTests
         Assert.NotNull(metadata);
         Assert.Equal("ar", metadata!.Language);
         Assert.Equal(320L, metadata.SizeBytes);
+    }
+
+    [Fact]
+    public async Task Handler_refuses_dispatch_when_the_current_voice_rate_exceeds_the_persisted_quote()
+    {
+        var request = Input();
+        var staleQuote = VoiceGenerationCostEstimator.Estimate(
+            request.Text.Length,
+            new VoiceGenerationOptions { PricingUsdPerMillionCharacters = 1000m });
+        var provider = new CountingVoiceProvider();
+        var handler = new VoiceGenerationJobHandler(
+            [provider],
+            Options.Create(new VoiceGenerationOptions
+            {
+                Enabled = true,
+                ProviderKey = "fake",
+                PricingUsdPerMillionCharacters = 2000m,
+            }),
+            NullLogger<VoiceGenerationJobHandler>.Instance);
+        var job = new GenerationJob
+        {
+            Id = Guid.NewGuid(),
+            JobType = GenerationJobTypes.VoiceGenerate,
+            InputJson = VoiceGenerationContractMapper.SerializeInput(request),
+            EstimatedProviderCostUsd = staleQuote.AmountUsd,
+            EstimatedProviderCostKnown = true,
+        };
+
+        await Assert.ThrowsAsync<VoiceProviderConfigurationException>(
+            () => handler.ExecuteAsync(job, new Progress<int>(), CancellationToken.None));
+
+        Assert.Equal(0, provider.Calls);
     }
 
     private static VoiceGenerationInput Input(string language = "ar") => new(

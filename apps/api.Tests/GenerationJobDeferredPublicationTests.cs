@@ -30,6 +30,7 @@ public sealed class GenerationJobDeferredPublicationFactory : GenerationJobsApiF
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.AddSingleton<DeferredMovieDispatchProbe>();
             services.AddTransient<IGenerationJobHandler>(provider =>
             {
@@ -219,7 +220,29 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
                 CreatedAt = now,
                 QueuedAt = now,
             };
-            db.AddRange(project, scene, shot, clip, job);
+            var reservation = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                UserId = userId,
+                GenerationJobId = jobId,
+                RequestId = $"generation:{jobId:N}",
+                Feature = UsageFeature.Movie,
+                Provider = "synthetic",
+                Model = "synthetic",
+                Status = UsageTransactionStatus.Pending,
+                EstimatedProviderCostUsd = 0m,
+                ProviderCostUsd = 0m,
+                ProviderCostKnown = false,
+                ChargedAmount = 0m,
+                ReversedAmount = 0m,
+                IsBillable = false,
+                ChargedUnit = UsageChargeUnit.Usd,
+                Currency = UsageCurrencies.Usd,
+                CreatedAt = now,
+                ReservedAt = now,
+            };
+            db.AddRange(project, scene, shot, clip, job, reservation);
             await db.SaveChangesAsync();
         }
 

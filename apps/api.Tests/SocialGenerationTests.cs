@@ -78,8 +78,8 @@ public sealed class SocialGenerationTests : IClassFixture<SocialGenerationApiFac
         Assert.Contains("postCount", asset.MetadataJson);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
         Assert.Equal(UsageFeature.Social, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
     }
 
     [Fact]
@@ -109,9 +109,8 @@ public sealed class SocialGenerationTests : IClassFixture<SocialGenerationApiFac
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await db.Assets.AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.True(usage.ProviderCostKnown);
-        Assert.Equal(0.001m, usage.ProviderCostUsd);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
     }
 
     [Fact]

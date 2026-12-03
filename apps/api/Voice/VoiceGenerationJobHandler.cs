@@ -30,6 +30,16 @@ public sealed class VoiceGenerationJobHandler(
         if (!settings.Enabled)
             throw new VoiceProviderUnavailableException();
 
+        // Configuration can change while a job is queued. Refuse a dispatch when the
+        // current validated quote is missing or exceeds the durable job reservation.
+        var currentQuote = VoiceGenerationCostEstimator.Estimate(request, settings);
+        if (!currentQuote.IsKnown
+            || currentQuote.AmountUsd is not { } currentAmount
+            || job.EstimatedProviderCostKnown != true
+            || job.EstimatedProviderCostUsd is not { } reservedAmount
+            || reservedAmount < currentAmount)
+            throw new VoiceProviderConfigurationException();
+
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
         if (provider is null)
             throw new VoiceProviderUnavailableException();

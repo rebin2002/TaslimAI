@@ -129,12 +129,11 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
         foreach (var row in rows.Where(row => row.FinalizationKey == prefix + row.AttemptNumber))
         {
             tried.Add(row.Provider.Trim());
-            // A circuit denial and an explicit rate rejection prove the vendor did
-            // not accept this attempt. Every other interrupted sequence needs reconciliation.
-            if (row.Status == GenerationProviderAttemptStatus.Failed && row.ResultClassification == nameof(ProviderAttemptResultCategory.CircuitOpen))
-                lastCategory = ProviderAttemptResultCategory.CircuitOpen;
-            else if (row.Status == GenerationProviderAttemptStatus.Failed && row.ResultClassification == nameof(ProviderAttemptResultCategory.RateLimited))
-                lastCategory = ProviderAttemptResultCategory.RateLimited;
+            // Only the explicit NotDispatched state proves the adapter did not submit.
+            // A legacy classification alone cannot safely release a spend hold.
+            if (row.Status == GenerationProviderAttemptStatus.NotDispatched
+                && Enum.TryParse<ProviderAttemptResultCategory>(row.ResultClassification, out var preDispatchCategory))
+                lastCategory = preDispatchCategory;
             else
                 needsReconciliation = true;
         }
@@ -168,7 +167,7 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
         return new(attempt.Id, generationJobId, jobConcurrencyToken, attempt.IdempotencyKey, capability, providerKey, attemptNumber, isRetry, isFallback, startedAt);
     }
 
-    public async Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null)
+    public async Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null, bool wasDispatched = true)
     {
         await EnsureCurrentClaimAsync(attempt.GenerationJobId, attempt.JobConcurrencyToken, cancellationToken);
         var row = await db.GenerationProviderAttempts.SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
@@ -177,20 +176,21 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
         if (replacedReservationId is { } reservationId)
         {
             var prior = await db.GenerationProviderAttempts.SingleAsync(item => item.Id == reservationId
-                && item.GenerationJobId == attempt.GenerationJobId && item.JobConcurrencyToken == attempt.JobConcurrencyToken,
+                && item.GenerationJobId == attempt.GenerationJobId
+                && item.JobConcurrencyToken == attempt.JobConcurrencyToken,
                 cancellationToken);
-            // The accepted result now accounts for this same-key logical dispatch.
+            // The accepted same-key result now carries the logical dispatch's
+            // reservation; keep the prior estimate from being counted twice.
             prior.EstimatedProviderCostUsd = 0m;
             prior.EstimatedProviderCostKnown = true;
         }
         row.ResultClassification = result.ToString();
-        row.Status = result switch
-        {
-            ProviderAttemptResultCategory.Success => GenerationProviderAttemptStatus.Succeeded,
-            ProviderAttemptResultCategory.Cancelled => GenerationProviderAttemptStatus.Cancelled,
-            ProviderAttemptResultCategory.CostGuardRejected => GenerationProviderAttemptStatus.Rejected,
-            _ => GenerationProviderAttemptStatus.Failed,
-        };
+        // A dispatched response (including success, timeout, rate limit or cancellation)
+        // is not final billing evidence. Keep pre-dispatch proof distinct from legacy
+        // Rejected rows, some of which represent a post-dispatch cost-guard failure.
+        row.Status = wasDispatched
+            ? GenerationProviderAttemptStatus.SpendPending
+            : GenerationProviderAttemptStatus.NotDispatched;
         row.FailureCode = errorCode;
         row.LatencyMs = latencyMs;
         row.EstimatedProviderCostUsd = estimatedCostUsd;
@@ -309,11 +309,7 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
     {
         var attempts = db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == generationJobId
-                && item.ResultClassification != nameof(ProviderAttemptResultCategory.CircuitOpen)
-                && item.ResultClassification != nameof(ProviderAttemptResultCategory.RateLimited)
-                && (item.EstimatedProviderCostKnown || item.Status == GenerationProviderAttemptStatus.Started
-                    || item.Status == GenerationProviderAttemptStatus.Succeeded || item.Status == GenerationProviderAttemptStatus.Cancelled
-                    || item.TimedOut || item.ResultClassification == nameof(ProviderAttemptResultCategory.TransientFailure)));
+                && item.Status != GenerationProviderAttemptStatus.NotDispatched);
         if (excludeReservationId is { } reservationId)
             attempts = attempts.Where(item => item.Id != reservationId);
         var estimates = await attempts.Select(item => item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd : null).ToListAsync(cancellationToken);

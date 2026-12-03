@@ -55,6 +55,7 @@ public sealed class DocumentExportCancellationGate
     // Other tests intentionally model a provider returning after cancellation to exercise
     // the publication-fence finalizer rather than the existing exception handler.
     public decimal? ReturnedActualCost { get; set; } = 0.0012m;
+    public bool ReturnVerifiedSpendReceipt { get; set; }
     public bool HonorProviderCancellation { get; set; }
     public Exception? FailureAfterRelease { get; set; }
     public bool InterruptNextSuccessfulAttemptFinalization { get; set; }
@@ -109,6 +110,21 @@ internal sealed class PublicationFenceInterruptionBudgetService(
 
     public bool TracksProviderReceipts(GenerationJob job) => inner.TracksProviderReceipts(job);
 
+    public Task<VerifiedProviderSpendReceipt?> VerifyProviderSpendReceiptAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        AiUsageMetadata? adapterUsage,
+        CancellationToken cancellationToken = default) =>
+        inner.VerifyProviderSpendReceiptAsync(job, attempt, adapterUsage, cancellationToken);
+
+    public Task<bool> FinalizeWithVerifiedProviderSpendReceiptAsync(
+        GenerationProviderAttempt attempt,
+        VerifiedProviderSpendReceipt receipt,
+        GenerationProviderAttemptStatus status,
+        string? failureCode = null,
+        CancellationToken cancellationToken = default) =>
+        inner.FinalizeWithVerifiedProviderSpendReceiptAsync(attempt, receipt, status, failureCode, cancellationToken);
+
     public Task RecordReportedCostAsync(
         GenerationJob job,
         GenerationProviderAttempt attempt,
@@ -125,7 +141,7 @@ internal sealed class PublicationFenceInterruptionBudgetService(
         CancellationToken cancellationToken = default)
     {
         var gate = holder.Gate;
-        if (status == GenerationProviderAttemptStatus.Succeeded && gate.TryClaimSuccessfulAttemptInterruption())
+        if (status == GenerationProviderAttemptStatus.SpendPending && gate.TryClaimSuccessfulAttemptInterruption())
         {
             gate.SignalSuccessfulAttemptFinalizationStarted();
             try
@@ -146,7 +162,7 @@ internal sealed class PublicationFenceInterruptionBudgetService(
         }
 
         await inner.CompleteAttemptAsync(attempt, actualProviderCostUsd, actualCostKnown, status, failureCode, cancellationToken);
-        if (status == GenerationProviderAttemptStatus.Succeeded && gate.SuccessfulAttemptInterruptionWasInjected)
+        if (status == GenerationProviderAttemptStatus.SpendPending && gate.SuccessfulAttemptInterruptionWasInjected)
             gate.SignalSuccessfulAttemptReconciled(actualProviderCostUsd, actualCostKnown);
     }
 
@@ -189,6 +205,41 @@ internal sealed class GatedDocumentProvider(DocumentExportCancellationGateHolder
         };
         var usage = new AiUsageMetadata("document-gate", "document-gate", 80, null, 120, 0.0012m, holder.Gate.ReturnedActualCost, 8, "completed", false, PricingVersion: "document-gate-v1", Currency: "USD", CostBasis: UsageCostBasis.Actual);
         return new DocumentProviderResult(draft, usage);
+    }
+}
+
+internal sealed class SyntheticDocumentAccountScopeResolver : IProviderAccountScopeResolver
+{
+    public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) =>
+        string.Equals(providerKey, "unknown", StringComparison.Ordinal)
+            ? $"synthetic-document-account:{workspaceId:N}"
+            : null;
+}
+
+internal sealed class ConditionalDocumentSpendReceiptVerifier(DocumentExportCancellationGateHolder holder) : IProviderSpendReceiptVerifier
+{
+    public bool CanVerify(string providerKey) => string.Equals(providerKey, "unknown", StringComparison.Ordinal);
+
+    public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+        ProviderSpendReceiptVerificationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (!holder.Gate.ReturnVerifiedSpendReceipt || string.IsNullOrWhiteSpace(request.ProviderAccountKey))
+            return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+        return Task.FromResult<VerifiedProviderSpendReceipt?>(new VerifiedProviderSpendReceipt(
+            request.GenerationJobId,
+            request.ProviderAttemptId,
+            request.JobConcurrencyToken,
+            request.ProviderKey,
+            request.ProviderAccountKey,
+            request.ProviderExecutionId,
+            $"synthetic-document-receipt:{request.ProviderAttemptId:N}",
+            UsageCurrencies.Usd,
+            ProviderSpendReceiptKind.FinalCost,
+            0.0012m,
+            new string('B', 64),
+            ProviderSpendReceiptSource.AuthenticatedProviderResponse));
     }
 }
 
@@ -252,6 +303,8 @@ public class DocumentExportCancellationAttemptApiFactory : GenerationJobsApiFact
         builder.ConfigureServices(services =>
         {
             services.AddSingleton(holder);
+            services.AddSingleton<IProviderAccountScopeResolver, SyntheticDocumentAccountScopeResolver>();
+            services.AddSingleton<IProviderSpendReceiptVerifier, ConditionalDocumentSpendReceiptVerifier>();
             services.RemoveAll<IGenerationBudgetService>();
             services.AddScoped<GenerationBudgetService>();
             services.AddScoped<IGenerationBudgetService>(provider =>
@@ -285,28 +338,17 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     [Theory(Timeout = 90_000)]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Provider_failure_after_durable_cancellation_settles_job_usage_and_attempt_as_cancelled_without_losing_receipts(bool seedKnownReceipt)
+    public async Task Provider_failure_after_durable_cancellation_settles_only_verified_spend_and_keeps_unknown_spend_pending(bool seedKnownReceipt)
     {
         const decimal reportedCostUsd = 0.0012m;
         var gate = factory.InstallGate();
         gate.FailureAfterRelease = new AiProviderUnavailableException();
+        gate.ReturnVerifiedSpendReceipt = seedKnownReceipt;
         using var client = factory.CreateClient();
         var auth = await Register(client);
         var created = await CreateDocumentJob(client, auth.PersonalWorkspace.Id);
 
         await gate.ProviderStarted.WaitAsync(TimeSpan.FromSeconds(20));
-        if (seedKnownReceipt)
-        {
-            using var receiptScope = factory.Services.CreateScope();
-            var receiptDb = receiptScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            var attempt = await receiptDb.GenerationProviderAttempts.SingleAsync(item => item.GenerationJobId == created.Job.Id);
-            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
-            attempt.ActualProviderCostUsd = reportedCostUsd;
-            attempt.ActualProviderCostKnown = true;
-            attempt.Currency = UsageCurrencies.Usd;
-            await receiptDb.SaveChangesAsync();
-        }
-
         var cancel = await SendWithCsrf(client, HttpMethod.Post, $"/api/generation/jobs/{created.Job.Id}/cancel", null);
         Assert.Equal(HttpStatusCode.Accepted, cancel.StatusCode);
         await WaitForCancellationVisible(client, created.Job.Id);
@@ -321,17 +363,20 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var attemptAfterFailure = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attemptAfterFailure.Status);
-        Assert.Equal("Cancelled", attemptAfterFailure.ResultClassification);
-        Assert.Equal(GenerationJobErrorCodes.Cancelled, attemptAfterFailure.FailureCode);
+        Assert.Equal(seedKnownReceipt ? GenerationProviderAttemptStatus.Cancelled : GenerationProviderAttemptStatus.SpendPending,
+            attemptAfterFailure.Status);
+        Assert.Equal(seedKnownReceipt ? "Cancelled" : "SpendPending", attemptAfterFailure.ResultClassification);
+        Assert.Equal(seedKnownReceipt ? GenerationJobErrorCodes.DocumentCancelled : GenerationJobErrorCodes.Cancelled,
+            attemptAfterFailure.FailureCode);
         Assert.Equal(seedKnownReceipt, attemptAfterFailure.ActualProviderCostKnown);
         Assert.Equal(seedKnownReceipt ? reportedCostUsd : null, attemptAfterFailure.ActualProviderCostUsd);
+        Assert.Equal(seedKnownReceipt, attemptAfterFailure.ProviderSpendReceiptVerified);
         Assert.NotNull(attemptAfterFailure.CompletedAt);
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
-        Assert.Equal(0m, usage.ProviderCostUsd);
-        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(seedKnownReceipt ? UsageTransactionStatus.Cancelled : UsageTransactionStatus.Pending, usage.Status);
+        Assert.Equal(seedKnownReceipt ? reportedCostUsd : 0m, usage.ProviderCostUsd);
+        Assert.Equal(seedKnownReceipt, usage.ProviderCostKnown);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.False(usage.IsBillable);
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
@@ -342,6 +387,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     public async Task Provider_failure_that_wins_before_cancellation_fails_job_attempt_and_usage_without_customer_debit()
     {
         var gate = factory.InstallGate();
+        gate.ReturnVerifiedSpendReceipt = true;
         var failureUsage = new AiUsageMetadata("document-gate", "document-gate", 80, null, 120, 0.0012m, 0.0012m, 8,
             "failed", false, PricingVersion: "document-gate-v1", Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual);
         gate.FailureAfterRelease = new DocumentGenerationStageException(DocumentGenerationStages.Provider,
@@ -383,6 +429,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     public async Task Ordinary_provider_success_still_succeeds_and_records_usage_without_customer_debit()
     {
         var gate = factory.InstallGate();
+        gate.ReturnVerifiedSpendReceipt = true;
         using var client = factory.CreateClient();
         var auth = await Register(client);
         var created = await CreateDocumentJob(client, auth.PersonalWorkspace.Id);
@@ -412,7 +459,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Cancellation_committed_before_publication_starts_finalizes_the_provider_attempt_as_cancelled()
+    public async Task Cancellation_after_provider_start_keeps_spend_pending_and_blocks_retry()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -430,18 +477,31 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         Assert.Equal(GenerationJobErrorCodes.DocumentCancelled, terminal.ErrorCode);
         Assert.DoesNotContain("assetId", terminal.ResultJson ?? string.Empty);
 
+        using (var retry = await SendWithCsrf(client, HttpMethod.Post,
+            $"/api/generation/jobs/{created.Job.Id}/retry", null, $"held-provider-retry-{Guid.NewGuid():N}"))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
+            using var body = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
+            Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                body.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
+
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
         Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
 
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         Assert.NotNull(attempt.CompletedAt);
-        Assert.Equal("Cancelled", attempt.ResultClassification);
+        Assert.Equal("SpendPending", attempt.ResultClassification);
+        Assert.StartsWith("synthetic-document-account:", attempt.ProviderAccountKey);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ActualProviderCostKnown);
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
@@ -474,17 +534,17 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         Assert.Equal(0, await db.StoredFiles.AsNoTracking().CountAsync(item => item.Status == StoredFileStatus.Ready && item.ConversationId == null && item.OriginalFileName.Contains("cancellation-gate-brief")));
 
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         Assert.NotNull(attempt.CompletedAt);
-        Assert.Equal("Cancelled", attempt.ResultClassification);
+        Assert.Equal("SpendPending", attempt.ResultClassification);
 
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Cancellation_at_publication_fence_preserves_a_known_receipt_without_publishing_or_charging()
+    public async Task Cancellation_at_publication_fence_does_not_treat_adapter_cost_as_a_provider_receipt()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -496,8 +556,9 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         await gate.PublisherStarted.WaitAsync(TimeSpan.FromSeconds(20));
 
         const decimal reportedCostUsd = 0.0012m;
-        // Model #519's provider-free durable receipt write after handler return but
-        // before publication. The worker still holds a stale Started attempt copy.
+        // Test-only direct column mutation after handler return but before publication.
+        // It is not provider-authenticated evidence; the worker still holds a stale
+        // Started copy and must leave final spend unresolved.
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -526,22 +587,22 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
 
         var finalizedAttempt = Assert.Single(await verifyDb.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, finalizedAttempt.Status);
-        Assert.Equal("Cancelled", finalizedAttempt.ResultClassification);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, finalizedAttempt.Status);
+        Assert.Equal("SpendPending", finalizedAttempt.ResultClassification);
         Assert.Equal(GenerationJobErrorCodes.Cancelled, finalizedAttempt.FailureCode);
-        Assert.Equal(reportedCostUsd, finalizedAttempt.ActualProviderCostUsd);
-        Assert.True(finalizedAttempt.ActualProviderCostKnown);
+        Assert.Null(finalizedAttempt.ActualProviderCostUsd);
+        Assert.False(finalizedAttempt.ActualProviderCostKnown);
         Assert.Equal(UsageCurrencies.Usd, finalizedAttempt.Currency);
         Assert.NotNull(finalizedAttempt.CompletedAt);
 
         var usage = await verifyDb.UsageTransactions.AsNoTracking()
             .SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Cancellation_observed_by_the_linked_worker_token_still_finalizes_the_attempt_and_keeps_the_export_unpublished()
+    public async Task Cancellation_observed_by_the_linked_worker_token_keeps_the_attempt_spend_pending()
     {
         var gate = factory.InstallGate();
         gate.HonorProviderCancellation = true;
@@ -563,7 +624,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
 
         var attempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync();
         var attempt = Assert.Single(attempts);
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         Assert.NotNull(attempt.CompletedAt);
     }
 
@@ -571,8 +632,8 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    public async Task Shutdown_interruption_after_publication_commit_reconciles_success_and_preserves_the_receipt(
-        bool successCasCommittedBeforeInterruption, bool receiptArrivesAfterPublication)
+    public async Task Shutdown_interruption_during_publication_transaction_rolls_back_success_and_holds_spend(
+        bool successCasCommittedBeforeInterruption, bool providerReportsCostMetadata)
     {
         using var isolatedFactory = new DocumentExportCancellationAttemptApiFactory();
         isolatedFactory.EnableSharedUserCap = true;
@@ -582,9 +643,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var gate = isolatedFactory.InstallGate();
         gate.InterruptNextSuccessfulAttemptFinalization = true;
         gate.CommitSuccessfulAttemptBeforeInterruption = successCasCommittedBeforeInterruption;
-        if (receiptArrivesAfterPublication) gate.ReturnedActualCost = null;
-        const decimal durableReceipt = 0.0047m;
-        var expectedCost = receiptArrivesAfterPublication ? durableReceipt : 0.0012m;
+        if (!providerReportsCostMetadata) gate.ReturnedActualCost = null;
         using var client = isolatedFactory.CreateClient();
         var auth = await Register(client);
         var created = await CreateDocumentJob(client, auth.PersonalWorkspace.Id);
@@ -598,60 +657,47 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             var receipt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
             Assert.Equal(GenerationProviderAttemptStatus.Started, receipt.Status);
-            Assert.Equal(gate.ReturnedActualCost, receipt.ActualProviderCostUsd);
-            Assert.Equal(gate.ReturnedActualCost.HasValue, receipt.ActualProviderCostKnown);
-            if (gate.ReturnedActualCost.HasValue)
-                Assert.Equal(UsageCurrencies.Usd, receipt.Currency);
+            // Adapter metadata alone is not persisted as an authenticated provider receipt.
+            Assert.Null(receipt.ActualProviderCostUsd);
+            Assert.False(receipt.ActualProviderCostKnown);
         }
         gate.ReleasePublisher();
         await gate.SuccessfulAttemptFinalizationStarted.WaitAsync(TimeSpan.FromSeconds(20));
 
-        using (var scope = isolatedFactory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            await AssertCommittedSuccessfulPublicationAsync(db, created.Job.Id);
-            var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
-                .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
-            if (receiptArrivesAfterPublication)
-            {
-                Assert.False(attempt.ActualProviderCostKnown);
-                Assert.Null(attempt.ActualProviderCostUsd);
-                // The provider omitted its cost. Its receipt arrives in a separate scope
-                // after publication, while the first success finalization is paused.
-                var updated = await db.GenerationProviderAttempts
-                    .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
-                    .ExecuteUpdateAsync(setters => setters
-                        .SetProperty(item => item.ActualProviderCostUsd, (decimal?)durableReceipt)
-                        .SetProperty(item => item.ActualProviderCostKnown, true));
-                Assert.Equal(1, updated);
-            }
-        }
-
-        // Disposing this isolated host cancels the worker's stopping token while the
-        // success-attempt CAS is held, after publication has durably committed.
+        // The spend hold is now written in the publication transaction. Interrupting
+        // while that transaction is open must roll back success and preserve a hold.
         var stopTask = isolatedFactory.StopHostAsync();
-        var recoveredReceipt = await gate.SuccessfulAttemptReconciled.WaitAsync(TimeSpan.FromSeconds(20));
+        var interruptedSpend = await gate.SuccessfulAttemptReconciled.WaitAsync(TimeSpan.FromSeconds(20));
         await stopTask.WaitAsync(TimeSpan.FromSeconds(20));
-        Assert.True(recoveredReceipt.Known);
-        Assert.Equal(expectedCost, recoveredReceipt.Cost);
+        Assert.False(interruptedSpend.Known);
+        Assert.Null(interruptedSpend.Cost);
 
         using (var db = isolatedFactory.CreateVerificationContext())
         {
-            await AssertCommittedSuccessfulPublicationAsync(db, created.Job.Id);
+            var job = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == created.Job.Id);
+            Assert.Equal(GenerationJobStatus.Cancelled, job.Status);
+            Assert.DoesNotContain("assetId", job.ResultJson ?? string.Empty);
+            Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
+            Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
+
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
-            Assert.Equal("Succeeded", attempt.ResultClassification);
-            Assert.Null(attempt.FailureCode);
-            Assert.Equal(expectedCost, attempt.ActualProviderCostUsd);
-            Assert.True(attempt.ActualProviderCostKnown);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Equal("SpendPending", attempt.ResultClassification);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
             Assert.NotNull(attempt.CompletedAt);
+            Assert.False(attempt.ProviderSpendReceiptVerified);
+
+            var usage = await db.UsageTransactions.AsNoTracking()
+                .SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
+            Assert.Equal(0m, usage.ChargedAmount);
         }
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Late_success_finalization_after_a_fence_cancel_cannot_reopen_the_attempt_and_preserves_its_provider_receipt()
+    public async Task Late_success_finalization_after_a_fence_cancel_cannot_overwrite_SpendPending()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -667,21 +713,18 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var terminal = await WaitForTerminal(client, created.Job.Id);
         Assert.Equal(GenerationJobStatus.Cancelled.ToString(), terminal.Status);
 
-        // Fix-present precondition: the first fence exit has finalized the attempt, so
-        // the job's attempt row is already terminal when the job itself is terminal.
-        // Without the fix the row is still Started here, and the late finalization
-        // below reopens it as a successful attempt with provider cost for an unpublished export.
+        // The first fence exit records the unresolved provider spend separately from
+        // the job cancellation; a late callback cannot overwrite that terminal hold.
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         }
 
-        // A late success from an independent scope - the shape a delayed provider
-        // completion or a retrying resilience layer would produce - must not mutate
-        // the terminal attempt or record an actual provider cost.
+        // A late adapter success from an independent scope must not mutate the
+        // terminal SpendPending attempt or turn its adapter cost into a receipt.
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -695,21 +738,21 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.Equal("Cancelled", attempt.ResultClassification);
-            Assert.Equal(0.0012m, attempt.ActualProviderCostUsd);
-            Assert.True(attempt.ActualProviderCostKnown);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Equal("SpendPending", attempt.ResultClassification);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
             Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
 
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-            Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
         }
     }
 
     [Fact(Timeout = 90_000)]
-    public async Task Concurrent_terminal_finalizations_after_a_publication_window_cancel_keep_one_cancelled_attempt_and_its_reported_provider_cost()
+    public async Task Concurrent_late_finalizations_cannot_overwrite_SpendPending_or_release_the_reservation()
     {
         var gate = factory.InstallGate();
         using var client = factory.CreateClient();
@@ -728,21 +771,19 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var terminal = await WaitForTerminal(client, created.Job.Id);
         Assert.Equal(GenerationJobStatus.Cancelled.ToString(), terminal.Status);
 
-        // Fix-present precondition: the second fence exit (the fenced completion losing
-        // the race) finalized the attempt before the job cancellation was committed.
+        // The cancellation fence records an unresolved-spend terminal attempt before
+        // the job becomes Cancelled; late finalizers must leave it held.
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
         }
 
-        // Race four terminal finalizations for the same attempt from four independent
-        // scopes, the shape a late provider success, a resilience-layer failure and a
-        // duplicate cancel path would produce. The terminal-state guard makes every
-        // overlapping finalization a no-op, so a cancelled export can never accumulate
-        // an actual provider cost regardless of which writer would have won.
+        // Race late adapter outcomes and a duplicate cancel from independent scopes.
+        // The SpendPending terminal-state guard makes every finalization a no-op and
+        // leaves the reservation held without attributing adapter cost.
         var finalizers = new[]
         {
             (Status: GenerationProviderAttemptStatus.Succeeded, Cost: (decimal?)0.0012m, FailureCode: (string?)null),
@@ -765,17 +806,17 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
             var attempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == created.Job.Id).ToListAsync();
             var attempt = Assert.Single(attempts);
             Assert.Equal(1, attempt.AttemptNumber);
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.Equal("Cancelled", attempt.ResultClassification);
-            Assert.Equal(0.0012m, attempt.ActualProviderCostUsd);
-            Assert.True(attempt.ActualProviderCostKnown);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Equal("SpendPending", attempt.ResultClassification);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
             Assert.NotNull(attempt.CompletedAt);
 
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
             Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
 
             var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-            Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
         }
 
@@ -1106,7 +1147,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
 
         var usage = Assert.Single(await db.UsageTransactions.AsNoTracking()
             .Where(item => item.RequestId == $"generation:{jobId:N}").ToListAsync());
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
     }
 
@@ -1140,11 +1181,12 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         return (await response.Content.ReadFromJsonAsync<AuthResponse>())!;
     }
 
-    private static async Task<HttpResponseMessage> SendWithCsrf(HttpClient client, HttpMethod method, string path, object? payload)
+    private static async Task<HttpResponseMessage> SendWithCsrf(HttpClient client, HttpMethod method, string path, object? payload, string? idempotencyKey = null)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
         using var request = new HttpRequestMessage(method, path);
         request.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString()!);
+        if (idempotencyKey is not null) request.Headers.Add("Idempotency-Key", idempotencyKey);
         // Integration reconciliation (vehicle-only, 2026-11-22): main now fails closed without a
         // unique Idempotency-Key on document-generation creation (cost-safety guardrail merged
         // after this lane was cut; the shipped browser client always sends one). Mirror the

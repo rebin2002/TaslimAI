@@ -16,7 +16,7 @@ namespace Taslim.Api.Tests;
 public sealed class GenerationBudgetProjectCapTests
 {
     [Fact]
-    public async Task Completed_actual_cost_from_another_job_is_reconciled_before_project_admission()
+    public async Task A_verified_provider_receipt_from_another_job_is_reconciled_before_project_admission()
     {
         await using var connection = new SqliteConnection("DataSource=:memory:");
         await connection.OpenAsync();
@@ -28,13 +28,11 @@ public sealed class GenerationBudgetProjectCapTests
         db.AddRange(fixture.Workspace, fixture.User, fixture.Project);
         db.GenerationJobs.AddRange(fixture.Jobs);
         db.GenerationProviderAttempts.Add(earlierAttempt);
+        db.UsageTransactions.Add(CreateReservation(fixture.Jobs[1], 0.20m, now));
         await db.SaveChangesAsync();
 
         var service = CreateService(db, projectCap: 1m);
-        await service.CompleteAttemptAsync(
-            earlierAttempt,
-            actualProviderCostUsd: 1.10m,
-            actualCostKnown: true,
+        await FinalizeWithTestReceiptAsync(db, service, fixture.Jobs[0], earlierAttempt, 1.10m,
             GenerationProviderAttemptStatus.Succeeded);
 
         var exception = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => service.BeginAttemptAsync(
@@ -46,7 +44,34 @@ public sealed class GenerationBudgetProjectCapTests
         Assert.Equal("PROJECT_COST_CAP_EXCEEDED", exception.Code);
         Assert.Equal(1.10m, earlierAttempt.ActualProviderCostUsd);
         Assert.True(earlierAttempt.ActualProviderCostKnown);
+        Assert.True(earlierAttempt.ProviderSpendReceiptVerified);
         Assert.Equal(1, await db.GenerationProviderAttempts.CountAsync());
+    }
+
+    [Fact]
+    public async Task Unverified_adapter_cost_does_not_replace_the_held_project_estimate()
+    {
+        await using var connection = new SqliteConnection("DataSource=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+
+        var now = DateTime.UtcNow;
+        var fixture = CreateProjectFixture(jobCount: 2, now);
+        var earlierAttempt = CreateAttempt(fixture.Jobs[0], 1, 0.50m, GenerationProviderAttemptStatus.Started, now);
+        db.AddRange(fixture.Workspace, fixture.User, fixture.Project);
+        db.GenerationJobs.AddRange(fixture.Jobs);
+        db.GenerationProviderAttempts.Add(earlierAttempt);
+        db.UsageTransactions.Add(CreateReservation(fixture.Jobs[1], 0.20m, now));
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db, projectCap: 1m);
+        await service.RecordReportedCostAsync(fixture.Jobs[0], earlierAttempt, 1.10m);
+        await service.CompleteAttemptAsync(earlierAttempt, 1.10m, true, GenerationProviderAttemptStatus.Succeeded);
+        await service.BeginAttemptAsync(fixture.Jobs[1], "synthetic", "provider-neutral", Estimate(0.20m, now));
+
+        Assert.Equal(1.10m, earlierAttempt.ActualProviderCostUsd);
+        Assert.False(earlierAttempt.ProviderSpendReceiptVerified);
+        Assert.Equal(2, await db.GenerationProviderAttempts.CountAsync());
     }
 
     [Theory]
@@ -67,7 +92,7 @@ public sealed class GenerationBudgetProjectCapTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task The_workspace_ceiling_keeps_its_estimate_even_when_a_project_receipt_is_smaller(bool enableProjectCap)
+    public async Task The_workspace_ceiling_keeps_its_estimate_when_only_unverified_actual_is_smaller(bool enableProjectCap)
     {
         await using var connection = new SqliteConnection("DataSource=:memory:");
         await connection.OpenAsync();
@@ -79,6 +104,7 @@ public sealed class GenerationBudgetProjectCapTests
         prior.ActualProviderCostUsd = 0.10m;
         db.AddRange(fixture.Workspace, fixture.User, fixture.Project, prior);
         db.GenerationJobs.AddRange(fixture.Jobs);
+        db.UsageTransactions.Add(CreateReservation(fixture.Jobs[1], 0.21m, now));
         await db.SaveChangesAsync();
         var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 1m, ProjectEstimatedCostCeilingUsd = enableProjectCap ? 1m : null };
         var service = new GenerationBudgetService(db, Options.Create(settings), NullLogger<GenerationBudgetService>.Instance);
@@ -103,11 +129,15 @@ public sealed class GenerationBudgetProjectCapTests
         prior.ActualProviderCostKnown = true;
         db.AddRange(fixture.Workspace, fixture.User, fixture.Project, prior);
         db.GenerationJobs.AddRange(fixture.Jobs);
+        db.UsageTransactions.Add(CreateReservation(fixture.Jobs[1], 0.21m, now));
         await db.SaveChangesAsync();
         var service = CreateService(db, 1m);
         var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
             service.BeginAttemptAsync(fixture.Jobs[1], "synthetic", null, Estimate(0.21m, now)));
         Assert.Equal("PROJECT_COST_CAP_EXCEEDED", rejection.Code);
+        var reservation = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == fixture.Jobs[1].Id);
+        reservation.EstimatedProviderCostUsd = 0.20m;
+        await db.SaveChangesAsync();
         await service.BeginAttemptAsync(fixture.Jobs[1], "synthetic", null, Estimate(0.20m, now));
     }
 
@@ -129,10 +159,14 @@ public sealed class GenerationBudgetProjectCapTests
         attempt.ActualProviderCostUsd = (decimal)invalidAmount;
         db.AddRange(fixture.Workspace, fixture.User, fixture.Project, job, attempt);
         await db.SaveChangesAsync();
-        await CreateService(db, 1m).CompleteAttemptAsync(attempt, known ? 0.67m : null, known, GenerationProviderAttemptStatus.Failed, "OUTPUT_INVALID");
+        var service = CreateService(db, 1m);
+        if (known)
+            await FinalizeWithTestReceiptAsync(db, service, job, attempt, 0.67m, GenerationProviderAttemptStatus.Failed, "OUTPUT_INVALID");
+        else
+            await service.CompleteAttemptAsync(attempt, null, false, GenerationProviderAttemptStatus.Failed, "OUTPUT_INVALID");
         Assert.Equal(GenerationProviderAttemptStatus.Failed, attempt.Status);
-        Assert.Equal(known ? 0.67m : (decimal)invalidAmount, attempt.ActualProviderCostUsd);
-        Assert.True(attempt.ActualProviderCostKnown);
+        Assert.Equal(known ? 0.67m : null, attempt.ActualProviderCostUsd);
+        Assert.Equal(known, attempt.ActualProviderCostKnown);
         Assert.Equal(known ? UsageCurrencies.Usd : currency, attempt.Currency);
     }
 
@@ -176,20 +210,34 @@ public sealed class GenerationBudgetProjectCapTests
             var fixture = CreateProjectFixture(3, now);
             receiptDb.AddRange(fixture.Workspace, fixture.User, fixture.Project);
             receiptDb.GenerationJobs.AddRange(fixture.Jobs);
-            await receiptDb.SaveChangesAsync();
+            var rejectedReservation = CreateReservation(fixture.Jobs[1], 0.30m, now);
+            receiptDb.UsageTransactions.AddRange(
+                CreateReservation(fixture.Jobs[0], 0.10m, now),
+                rejectedReservation,
+                CreateReservation(fixture.Jobs[2], 0.20m, now));
+            await receiptDb.SaveChangesAsync(token);
             var budget = CreateService(receiptDb, 1m);
             var attempt = await budget.BeginAttemptAsync(fixture.Jobs[0], "synthetic", null, Estimate(0.10m, now));
             var admission = CreateService(admissionDb, 1m);
             await using var transaction = await receiptDb.Database.BeginTransactionAsync(token);
-            await budget.RecordReportedCostAsync(fixture.Jobs[0], attempt, 0.80m, token);
+            await FinalizeWithTestReceiptAsync(receiptDb, budget, fixture.Jobs[0], attempt, 0.80m,
+                GenerationProviderAttemptStatus.Succeeded, cancellationToken: token);
             var pending = admission.BeginAttemptAsync(fixture.Jobs[1], "synthetic", null, Estimate(0.30m, now), token);
             await WaitForBudgetLockAsync(observer, receiptDb, admissionDb, pending, token);
             await transaction.CommitAsync(token);
             var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => pending);
             Assert.Equal("PROJECT_COST_CAP_EXCEEDED", rejected.Code);
+            rejectedReservation.Status = UsageTransactionStatus.Cancelled;
+            await receiptDb.SaveChangesAsync(token);
             await admission.BeginAttemptAsync(fixture.Jobs[2], "synthetic", null, Estimate(0.20m, now), token);
             Assert.Equal(2, await admissionDb.GenerationProviderAttempts.CountAsync(token));
-            Assert.False(await admissionDb.UsageTransactions.AnyAsync(token));
+            var usageRows = await admissionDb.UsageTransactions.AsNoTracking().ToListAsync(token);
+            Assert.Equal(3, usageRows.Count);
+            Assert.All(usageRows, row =>
+            {
+                Assert.Equal(0m, row.ChargedAmount);
+                Assert.False(row.IsBillable);
+            });
         });
 
     [DisposablePostgresFact]
@@ -262,18 +310,30 @@ public sealed class GenerationBudgetProjectCapTests
             var budget = CreateService(firstDb, settings);
             var otherBudget = CreateService(secondDb, settings);
             var now = DateTime.UtcNow;
+            var firstReservation = await firstDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == first.Id, token);
+            var secondReservation = await firstDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == second.Id, token);
+            firstReservation.EstimatedProviderCostUsd = 0.60m;
+            secondReservation.EstimatedProviderCostUsd = 0.60m;
+            secondReservation.Status = UsageTransactionStatus.Cancelled;
+            await firstDb.SaveChangesAsync(token);
+
             await using var transaction = await firstDb.Database.BeginTransactionAsync(token);
             var attempt = await budget.BeginAttemptAsync(first, "synthetic", null, Estimate(0.60m, now), token);
+            secondReservation.Status = UsageTransactionStatus.Pending;
+            await firstDb.SaveChangesAsync(token);
             var concurrent = otherBudget.BeginAttemptAsync(second, "synthetic", null, Estimate(0.60m, now), token);
             await WaitForBudgetLockAsync(observer, firstDb, secondDb, concurrent, token);
             await transaction.CommitAsync(token);
             Assert.Equal(rejectionCode, (await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => concurrent)).Code);
             Assert.Equal(1, await secondDb.GenerationProviderAttempts.CountAsync(token));
 
-            await budget.CompleteAttemptAsync(attempt, 0.80m, true, GenerationProviderAttemptStatus.Succeeded, cancellationToken: token);
+            await FinalizeWithTestReceiptAsync(firstDb, budget, first, attempt, 0.80m,
+                GenerationProviderAttemptStatus.Succeeded, cancellationToken: token);
             var over = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
                 otherBudget.BeginAttemptAsync(second, "synthetic", null, Estimate(0.30m, now), token));
             Assert.Equal(rejectionCode, over.Code);
+            secondReservation.EstimatedProviderCostUsd = 0.20m;
+            await firstDb.SaveChangesAsync(token);
             await otherBudget.BeginAttemptAsync(second, "synthetic", null, Estimate(0.20m, now), token);
             Assert.Equal(2, await secondDb.GenerationProviderAttempts.CountAsync(token));
         });
@@ -305,14 +365,22 @@ public sealed class GenerationBudgetProjectCapTests
             var (presentation, otherJob) = await SeedDifferentProjectsAsync(receiptDb, shareWorkspace: false, shareUser: true, token);
             presentation.JobType = GenerationJobTypes.PresentationGenerate;
             presentation.Status = GenerationJobStatus.Cancelled;
+            var cancelledReservation = await receiptDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == presentation.Id, token);
+            cancelledReservation.Feature = UsageFeature.Presentation;
+            cancelledReservation.Status = UsageTransactionStatus.Cancelled;
+            var now = DateTime.UtcNow;
             var attempt = CreateAttempt(presentation, 1, 0.10m, GenerationProviderAttemptStatus.Started, DateTime.UtcNow);
+            var probeJob = CreateSiblingJob(otherJob, now);
             receiptDb.GenerationProviderAttempts.Add(attempt);
+            receiptDb.GenerationJobs.Add(probeJob);
+            receiptDb.UsageTransactions.Add(CreateReservation(probeJob, 0.36m, now));
             await receiptDb.SaveChangesAsync(token);
             var settings = new GenerationBudgetOptions { Enabled = true, UserInternalSafetyCeilingUsd = 1m };
             var admission = CreateService(admissionDb, settings);
             await using var transaction = await receiptDb.Database.BeginTransactionAsync(token);
-            await CreateService(receiptDb, settings).CompleteAttemptAsync(attempt, 0.35m, true, GenerationProviderAttemptStatus.Cancelled, cancellationToken: token);
-            var pending = admission.BeginAttemptAsync(otherJob, "synthetic", null, Estimate(0.30m, DateTime.UtcNow), token);
+            await FinalizeWithTestReceiptAsync(receiptDb, CreateService(receiptDb, settings), presentation, attempt, 0.35m,
+                GenerationProviderAttemptStatus.Cancelled, cancellationToken: token);
+            var pending = admission.BeginAttemptAsync(otherJob, "synthetic", null, Estimate(0.30m, now), token);
             await WaitForBudgetLockAsync(observer, receiptDb, admissionDb, pending, token);
             await transaction.CommitAsync(token);
             await pending;
@@ -320,7 +388,7 @@ public sealed class GenerationBudgetProjectCapTests
             Assert.Equal(0.35m, receipt.ActualProviderCostUsd);
             Assert.Equal(GenerationProviderAttemptStatus.Cancelled, receipt.Status);
             var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
-                admission.BeginAttemptAsync(otherJob, "synthetic", null, Estimate(0.36m, DateTime.UtcNow), token));
+                admission.BeginAttemptAsync(probeJob, "synthetic", null, Estimate(0.36m, now), token));
             Assert.Equal("USER_INTERNAL_SAFETY_CEILING_EXCEEDED", rejection.Code);
             Assert.Equal(2, await admissionDb.GenerationProviderAttempts.CountAsync(token));
         });
@@ -340,6 +408,9 @@ public sealed class GenerationBudgetProjectCapTests
                 VoiceGenerationValues.Warm, VoiceGenerationValues.Clear, "Speak clearly.", null));
             receiptDb.AddRange(fixture.Workspace, fixture.User, fixture.Project);
             receiptDb.GenerationJobs.AddRange(fixture.Jobs);
+            receiptDb.UsageTransactions.AddRange(
+                CreateReservation(voiceJob, 0.10m, now),
+                CreateReservation(fixture.Jobs[1], 0.30m, now));
             await receiptDb.SaveChangesAsync(token);
 
             var settings = new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 1m };
@@ -360,8 +431,8 @@ public sealed class GenerationBudgetProjectCapTests
             voiceJob.Status = GenerationJobStatus.Cancelled;
             voiceJob.CancelledAt = DateTime.UtcNow;
             await receiptDb.SaveChangesAsync(token);
-            await budget.CompleteAttemptAsync(attempt, null, false, GenerationProviderAttemptStatus.Cancelled,
-                "JOB_CANCELLED", token);
+            await FinalizeWithTestReceiptAsync(receiptDb, budget, voiceJob, attempt, 1m,
+                GenerationProviderAttemptStatus.Cancelled, "JOB_CANCELLED", token);
 
             var persisted = await admissionDb.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == attempt.Id, token);
             Assert.Equal(GenerationProviderAttemptStatus.Cancelled, persisted.Status);
@@ -383,6 +454,14 @@ public sealed class GenerationBudgetProjectCapTests
             var (firstJob, secondJob) = await SeedDifferentProjectsAsync(firstDb, shareWorkspace, shareUser, token);
             var now = DateTime.UtcNow;
             var secondService = CreateService(secondDb, settings);
+            GenerationJob? probeJob = null;
+            if (rejectionCode is not null)
+            {
+                probeJob = CreateSiblingJob(secondJob, now);
+                secondDb.GenerationJobs.Add(probeJob);
+                secondDb.UsageTransactions.Add(CreateReservation(probeJob, 0.01m, now));
+                await secondDb.SaveChangesAsync(token);
+            }
             await using var transaction = await firstDb.Database.BeginTransactionAsync(token);
             await CreateService(firstDb, settings).BeginAttemptAsync(firstJob, "synthetic", null, Estimate(0.20m, now), token);
             var pending = secondService.BeginAttemptAsync(secondJob, "synthetic", null, Estimate(0.30m, now), token);
@@ -398,7 +477,7 @@ public sealed class GenerationBudgetProjectCapTests
             if (rejectionCode is not null)
             {
                 var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
-                    secondService.BeginAttemptAsync(secondJob, "synthetic", null, Estimate(0.01m, now), token));
+                    secondService.BeginAttemptAsync(probeJob!, "synthetic", null, Estimate(0.01m, now), token));
                 Assert.Equal(rejectionCode, rejection.Code);
                 Assert.Equal(2, await secondDb.GenerationProviderAttempts.CountAsync(token));
             }
@@ -419,6 +498,10 @@ public sealed class GenerationBudgetProjectCapTests
         else
             db.Add(second.User);
         db.AddRange(first.Workspace, first.User, first.Project, second.Project, first.Jobs[0], second.Jobs[0]);
+        await db.SaveChangesAsync(token);
+        db.UsageTransactions.AddRange(
+            CreateReservation(first.Jobs[0], 0.20m, now),
+            CreateReservation(second.Jobs[0], 0.30m, now));
         await db.SaveChangesAsync(token);
         return (first.Jobs[0], second.Jobs[0]);
     }
@@ -523,7 +606,7 @@ public sealed class GenerationBudgetProjectCapTests
     }
 
     [Fact]
-    public async Task Concurrent_jobs_cannot_both_reserve_cost_over_the_project_cap()
+    public async Task Concurrent_jobs_with_over_cap_queued_reservations_are_never_dispatched()
     {
         var databasePath = Path.Combine(Path.GetTempPath(), $"generation-budget-{Guid.NewGuid():N}.sqlite");
         try
@@ -538,6 +621,9 @@ public sealed class GenerationBudgetProjectCapTests
                 seedDb.Database.EnsureCreated();
                 seedDb.AddRange(fixture.Workspace, fixture.User, fixture.Project);
                 seedDb.GenerationJobs.AddRange(fixture.Jobs);
+                seedDb.UsageTransactions.AddRange(
+                    CreateReservation(fixture.Jobs[0], 0.60m, now),
+                    CreateReservation(fixture.Jobs[1], 0.60m, now));
                 await seedDb.SaveChangesAsync();
             }
 
@@ -546,9 +632,9 @@ public sealed class GenerationBudgetProjectCapTests
             startGate.SetResult(true);
             var admitted = await Task.WhenAll(starts);
 
-            Assert.Equal(1, admitted.Count(result => result));
+            Assert.Equal(0, admitted.Count(result => result));
             await using var verifyDb = new TaslimDbContext(options);
-            Assert.Equal(1, await verifyDb.GenerationProviderAttempts.CountAsync());
+            Assert.Equal(0, await verifyDb.GenerationProviderAttempts.CountAsync());
 
             async Task<bool> TryStartAsync(GenerationJob job)
             {
@@ -663,6 +749,7 @@ public sealed class GenerationBudgetProjectCapTests
             targetProject, sameWorkspaceOtherProject, otherWorkspaceProject,
             targetJob, sameWorkspaceJob, otherWorkspaceJob,
             sameWorkspaceOtherProjectAttempt, otherWorkspaceAttempt);
+        db.UsageTransactions.Add(CreateReservation(targetJob, 0.30m, now));
         await db.SaveChangesAsync();
 
         var service = CreateService(db, projectCap: 1m, workspaceCap: 1.5m);
@@ -688,6 +775,7 @@ public sealed class GenerationBudgetProjectCapTests
         var secondAttempt = CreateAttempt(fixture.Jobs[1], 1, secondPriorEstimate, GenerationProviderAttemptStatus.Succeeded, now);
         db.AddRange(fixture.Workspace, fixture.User, fixture.Project);
         db.GenerationJobs.AddRange(fixture.Jobs);
+        db.UsageTransactions.Add(CreateReservation(fixture.Jobs[2], 0m, now));
         db.GenerationProviderAttempts.AddRange(firstAttempt, secondAttempt);
         await db.SaveChangesAsync();
 
@@ -755,6 +843,85 @@ public sealed class GenerationBudgetProjectCapTests
         FinalizationKey = $"generation:{job.Id:N}:finalization:{attemptNumber}",
         EstimatedProviderCostUsd = estimatedCost,
         EstimatedProviderCostKnown = true,
+    };
+
+    private static async Task FinalizeWithTestReceiptAsync(
+        TaslimDbContext db,
+        GenerationBudgetService service,
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        decimal finalCostUsd,
+        GenerationProviderAttemptStatus status,
+        string? failureCode = null,
+        CancellationToken cancellationToken = default)
+    {
+        attempt.ProviderAccountKey ??= $"synthetic-account:{job.WorkspaceId:N}";
+        await db.SaveChangesAsync(cancellationToken);
+        var receipt = new VerifiedProviderSpendReceipt(
+            job.Id,
+            attempt.Id,
+            attempt.JobConcurrencyToken,
+            attempt.Provider,
+            attempt.ProviderAccountKey,
+            attempt.ProviderExecutionId,
+            $"synthetic-receipt:{attempt.Id:N}",
+            UsageCurrencies.Usd,
+            finalCostUsd == 0m ? ProviderSpendReceiptKind.ExplicitNoSpend : ProviderSpendReceiptKind.FinalCost,
+            finalCostUsd,
+            new string('A', 64),
+            ProviderSpendReceiptSource.AuthenticatedProviderResponse);
+        Assert.True(await service.FinalizeWithVerifiedProviderSpendReceiptAsync(
+            attempt, receipt, status, failureCode, cancellationToken));
+    }
+
+    private static UsageTransaction CreateReservation(GenerationJob job, decimal amountUsd, DateTime now)
+    {
+        var feature = string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            ? UsageFeature.Document
+            : string.Equals(job.JobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
+                ? UsageFeature.Presentation
+                : string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+                    ? UsageFeature.Social
+                    : string.Equals(job.JobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
+                        || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(job.JobType)
+                            ? UsageFeature.Voice
+                            : UsageFeature.Generation;
+        return new UsageTransaction
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = job.WorkspaceId,
+            UserId = job.CreatedByUserId,
+            ProjectId = job.ProjectId,
+            GenerationJobId = job.Id,
+            RequestId = $"generation:{job.Id:N}",
+            Feature = feature,
+            Provider = "synthetic",
+            Model = "synthetic",
+            Status = UsageTransactionStatus.Pending,
+            EstimatedProviderCostUsd = amountUsd,
+            ProviderCostUsd = 0m,
+            ProviderCostKnown = false,
+            ChargedAmount = 0m,
+            ReversedAmount = 0m,
+            IsBillable = false,
+            ChargedUnit = UsageChargeUnit.Usd,
+            Currency = UsageCurrencies.Usd,
+            CreatedAt = now,
+            ReservedAt = now,
+        };
+    }
+
+    private static GenerationJob CreateSiblingJob(GenerationJob source, DateTime now) => new()
+    {
+        Id = Guid.NewGuid(),
+        WorkspaceId = source.WorkspaceId,
+        ProjectId = source.ProjectId,
+        CreatedByUserId = source.CreatedByUserId,
+        JobType = source.JobType,
+        Status = GenerationJobStatus.Running,
+        InputJson = "{}",
+        ConcurrencyToken = Guid.NewGuid(),
+        CreatedAt = now,
     };
 
     private static GenerationCostEstimate Estimate(decimal amount, DateTime now) =>

@@ -102,8 +102,8 @@ public sealed class PresentationGenerationTests : IClassFixture<PresentationGene
         Assert.Equal(StoredFileStatus.Ready, representation.StoredFile.Status);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
         Assert.Equal(UsageFeature.Presentation, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
     }
 
     [Fact]

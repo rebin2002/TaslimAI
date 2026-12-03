@@ -75,8 +75,8 @@ public sealed class ImageGenerationFailureTests : IClassFixture<ImageGenerationF
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{created.Job.Id:N}");
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
     }
 }
 

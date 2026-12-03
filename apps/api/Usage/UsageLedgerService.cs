@@ -128,12 +128,13 @@ public sealed class UsageCostControl(
             Unknown = row.Status != UsageTransactionStatus.Cancelled
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
-        var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, window)
-            .Select(cost => new { Cost = cost, Unknown = false });
-        var cancelledDocuments = CancelledDocumentSpend.ForCancelledReservations(db, window)
-            .Select(cost => new { Cost = cost, Unknown = false });
-        var rows = await amounts.Concat(cancelled).Concat(cancelledDocuments).ToListAsync(cancellationToken);
-        return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
+        var rows = await amounts.ToListAsync(cancellationToken);
+        var cancelledAttempts = await CancelledGenerationSpend.ForCancelledReservations(db, window)
+            .ToListAsync(cancellationToken);
+        var cancelled = cancelledAttempts.Select(CancelledGenerationSpend.Exposure).ToArray();
+        return (
+            rows.Sum(row => row.Cost) + cancelled.Sum(item => item.CostUsd),
+            rows.Any(row => row.Unknown) || cancelled.Any(item => item.Unknown));
     }
 
     private async Task<string?> FindAnomalyCodeAsync(UsageTransaction transaction, CancellationToken cancellationToken)
@@ -182,6 +183,8 @@ public interface IUsageLedgerService
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default);
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
+    Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
+        CancelAsync(transaction, cancellationCode, cancellationToken);
     Task<UsageAdjustmentResult?> RefundAsync(UsageTransaction transaction, CancellationToken cancellationToken = default);
     Task<UsageAdjustmentResult?> ReverseAsync(UsageTransaction transaction, string idempotencyKey, string reason, CancellationToken cancellationToken = default);
 }
@@ -472,7 +475,10 @@ public sealed class UsageLedgerService(
         logger.LogInformation("Usage transaction failed. TransactionId={TransactionId}; Feature={Feature}; FailureCode={FailureCode}; ProviderCostUsd={ProviderCostUsd}", transaction.Id, transaction.Feature, failureCode, transaction.ProviderCostUsd);
     }
 
-    public async Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default)
+    public Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default) =>
+        CancelAsync(transaction, cancellationCode, null, cancellationToken);
+
+    public async Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
     {
         if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled) return;
         // The guard above reads this context's copy, which a worker may have loaded at
@@ -492,11 +498,27 @@ public sealed class UsageLedgerService(
         // Zero rows is fail-closed: the cancellation is not applied, the durable terminal
         // outcome is adopted instead, so a Cancelled row can never disagree with its ledger.
         var expectedStatus = transaction.Status;
+        var now = DateTime.UtcNow;
+        var providerCost = usage is null ? null : costCalculator.Calculate(usage);
+        var currency = string.IsNullOrWhiteSpace(usage?.Currency) ? transaction.Currency : usage.Currency.Trim().ToUpperInvariant();
+        var costBasis = usage is null ? null : string.IsNullOrWhiteSpace(usage.CostBasis)
+            ? usage.ActualCost.HasValue ? UsageCostBasis.Actual : providerCost.HasValue ? UsageCostBasis.Estimated : UsageCostBasis.Unknown
+            : usage.CostBasis;
+        var provider = usage?.ProviderKey ?? transaction.Provider;
+        var model = usage?.ModelKey ?? transaction.Model;
+        DateTime? actualRecordedAt = usage is null ? null : now;
+        var safeMetadataJson = usage?.SafeMetadataJson;
+        var inputTokens = usage?.InputTokens;
+        var cachedInputTokens = usage?.CachedInputTokens;
+        var outputTokens = usage?.OutputTokens;
+        var imageInputTokens = usage?.ImageInputTokens;
+        var imageOutputTokens = usage?.ImageOutputTokens;
+        var latencyMs = usage?.LatencyMs;
         if (db.Entry(transaction).State == EntityState.Added)
         {
             // A reservation this context has not saved yet has no durable row to race, so there
             // is nothing to guard: stage the cancellation on the pending insert as before.
-            ApplyCancellation(transaction, cancellationCode);
+            ApplyCancellation(transaction, cancellationCode, usage, providerCost, currency, costBasis, provider, model, now);
             await db.SaveChangesAsync(cancellationToken);
             logger.LogInformation("Usage transaction cancelled before its reservation was saved. TransactionId={TransactionId}; Feature={Feature}; FailureCode={FailureCode}", transaction.Id, transaction.Feature, cancellationCode);
             return;
@@ -506,19 +528,30 @@ public sealed class UsageLedgerService(
             .Where(item => item.Id == transaction.Id && item.Status == expectedStatus)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, UsageTransactionStatus.Cancelled)
-                .SetProperty(item => item.ProviderCostUsd, 0m)
-                .SetProperty(item => item.ProviderCostKnown, false)
+                .SetProperty(item => item.ProviderCostUsd, providerCost ?? 0m)
+                .SetProperty(item => item.ProviderCostKnown, providerCost.HasValue)
                 .SetProperty(item => item.ChargedAmount, 0m)
                 .SetProperty(item => item.ReversedAmount, 0m)
                 .SetProperty(item => item.IsBillable, false)
                 .SetProperty(item => item.BillableAt, (DateTime?)null)
-                .SetProperty(item => item.ActualRecordedAt, (DateTime?)null)
+                .SetProperty(item => item.ActualRecordedAt, actualRecordedAt)
                 .SetProperty(item => item.CompletedAt, (DateTime?)null)
+                .SetProperty(item => item.Provider, provider)
+                .SetProperty(item => item.Model, model)
+                .SetProperty(item => item.Currency, currency)
+                .SetProperty(item => item.CostBasis, costBasis)
+                .SetProperty(item => item.SafeMetadataJson, item => safeMetadataJson ?? item.SafeMetadataJson)
+                .SetProperty(item => item.InputTokens, inputTokens)
+                .SetProperty(item => item.CachedInputTokens, cachedInputTokens)
+                .SetProperty(item => item.OutputTokens, outputTokens)
+                .SetProperty(item => item.ImageInputTokens, imageInputTokens)
+                .SetProperty(item => item.ImageOutputTokens, imageOutputTokens)
+                .SetProperty(item => item.LatencyMs, latencyMs)
                 .SetProperty(item => item.FailureCode, cancellationCode),
                 cancellationToken);
         if (settled == 1)
         {
-            ApplyCancellation(transaction, cancellationCode);
+            ApplyCancellation(transaction, cancellationCode, usage, providerCost, currency, costBasis, provider, model, now);
             AcceptDurableCancellation(transaction);
             await db.SaveChangesAsync(cancellationToken);
             logger.LogInformation("Usage transaction cancelled. TransactionId={TransactionId}; Feature={Feature}; FailureCode={FailureCode}", transaction.Id, transaction.Feature, cancellationCode);
@@ -542,6 +575,17 @@ public sealed class UsageLedgerService(
                 item.ActualRecordedAt,
                 item.CompletedAt,
                 item.RefundedAt,
+                item.Provider,
+                item.Model,
+                item.Currency,
+                item.CostBasis,
+                item.SafeMetadataJson,
+                item.InputTokens,
+                item.CachedInputTokens,
+                item.OutputTokens,
+                item.ImageInputTokens,
+                item.ImageOutputTokens,
+                item.LatencyMs,
                 item.FailureCode,
             })
             .SingleOrDefaultAsync(cancellationToken);
@@ -562,21 +606,52 @@ public sealed class UsageLedgerService(
         transaction.ActualRecordedAt = committed.ActualRecordedAt;
         transaction.CompletedAt = committed.CompletedAt;
         transaction.RefundedAt = committed.RefundedAt;
+        transaction.Provider = committed.Provider;
+        transaction.Model = committed.Model;
+        transaction.Currency = committed.Currency;
+        transaction.CostBasis = committed.CostBasis;
+        transaction.SafeMetadataJson = committed.SafeMetadataJson;
+        transaction.InputTokens = committed.InputTokens;
+        transaction.CachedInputTokens = committed.CachedInputTokens;
+        transaction.OutputTokens = committed.OutputTokens;
+        transaction.ImageInputTokens = committed.ImageInputTokens;
+        transaction.ImageOutputTokens = committed.ImageOutputTokens;
+        transaction.LatencyMs = committed.LatencyMs;
         transaction.FailureCode = committed.FailureCode;
         AcceptDurableCancellation(transaction);
     }
 
-    private static void ApplyCancellation(UsageTransaction transaction, string cancellationCode)
+    private static void ApplyCancellation(
+        UsageTransaction transaction,
+        string cancellationCode,
+        AiUsageMetadata? usage = null,
+        decimal? providerCost = null,
+        string? currency = null,
+        string? costBasis = null,
+        string? provider = null,
+        string? model = null,
+        DateTime? now = null)
     {
         transaction.Status = UsageTransactionStatus.Cancelled;
-        transaction.ProviderCostUsd = 0m;
-        transaction.ProviderCostKnown = false;
+        transaction.ProviderCostUsd = providerCost ?? 0m;
+        transaction.ProviderCostKnown = providerCost.HasValue;
         transaction.ChargedAmount = 0m;
         transaction.ReversedAmount = 0m;
         transaction.IsBillable = false;
         transaction.BillableAt = null;
-        transaction.ActualRecordedAt = null;
+        transaction.ActualRecordedAt = usage is null ? null : now;
         transaction.CompletedAt = null;
+        transaction.Provider = provider ?? transaction.Provider;
+        transaction.Model = model ?? transaction.Model;
+        transaction.Currency = currency ?? transaction.Currency;
+        transaction.CostBasis = costBasis;
+        transaction.SafeMetadataJson = usage?.SafeMetadataJson ?? transaction.SafeMetadataJson;
+        transaction.InputTokens = usage?.InputTokens;
+        transaction.CachedInputTokens = usage?.CachedInputTokens;
+        transaction.OutputTokens = usage?.OutputTokens;
+        transaction.ImageInputTokens = usage?.ImageInputTokens;
+        transaction.ImageOutputTokens = usage?.ImageOutputTokens;
+        transaction.LatencyMs = usage?.LatencyMs;
         transaction.FailureCode = cancellationCode;
     }
 

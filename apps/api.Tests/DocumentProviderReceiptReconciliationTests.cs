@@ -120,7 +120,7 @@ public sealed class DocumentProviderReceiptReconciliationTests : IClassFixture<D
     [InlineData("actual-non-usd")]
     [InlineData("negative-usd-actual")]
     [InlineData("missing-cost")]
-    public async Task Original_provider_receipt_is_captured_only_as_nonnegative_actual_usd_without_reopening_cancelled_attempt(string receiptCase)
+    public async Task Unverified_adapter_usage_never_settles_cancelled_spend_or_reopens_the_attempt(string receiptCase)
     {
         var (usage, expectedKnown, expectedUsd) = CreateUsage(receiptCase);
         var gate = factory.InstallReceipt(usage);
@@ -168,13 +168,12 @@ public sealed class DocumentProviderReceiptReconciliationTests : IClassFixture<D
             Assert.Equal(initialModel, attempt.Model);
             Assert.Equal(initialEstimate, attempt.EstimatedProviderCostUsd);
             Assert.Equal(initialCurrency, attempt.Currency);
-            if (expectedKnown)
-                Assert.Equal(UsageCurrencies.Usd, attempt.Currency);
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.Equal("Cancelled", attempt.ResultClassification);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Equal("SpendPending", attempt.ResultClassification);
             Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
-            Assert.Equal(expectedKnown, attempt.ActualProviderCostKnown);
-            Assert.Equal(expectedUsd, attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ProviderSpendReceiptVerified);
             Assert.NotNull(attempt.CompletedAt);
 
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
@@ -183,9 +182,11 @@ public sealed class DocumentProviderReceiptReconciliationTests : IClassFixture<D
 
             var usageReceipt = Assert.Single(await db.UsageTransactions.AsNoTracking()
                 .Where(item => item.RequestId == $"generation:{created.Job.Id:N}").ToListAsync());
-            Assert.Equal(UsageTransactionStatus.Cancelled, usageReceipt.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usageReceipt.Status);
             Assert.Equal(0m, usageReceipt.ChargedAmount);
             Assert.False(usageReceipt.IsBillable);
+            Assert.False(usageReceipt.ProviderCostKnown);
+            Assert.Equal(0m, usageReceipt.ProviderCostUsd);
         }
 
         // This independent stale copy observed Started before cancellation. Its attempted
@@ -193,9 +194,9 @@ public sealed class DocumentProviderReceiptReconciliationTests : IClassFixture<D
         var rivalBudget = rivalScope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
         await rivalBudget
             .CompleteAttemptAsync(staleAttempt, 0.0099m, true, GenerationProviderAttemptStatus.Succeeded, null, CancellationToken.None);
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, staleAttempt.Status);
-        Assert.Equal(expectedKnown, staleAttempt.ActualProviderCostKnown);
-        Assert.Equal(expectedUsd, staleAttempt.ActualProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, staleAttempt.Status);
+        Assert.False(staleAttempt.ActualProviderCostKnown);
+        Assert.Null(staleAttempt.ActualProviderCostUsd);
         await rivalBudget
             .CompleteAttemptAsync(staleAttempt, expectedUsd, expectedKnown, GenerationProviderAttemptStatus.Cancelled,
                 GenerationJobErrorCodes.Cancelled, CancellationToken.None);
@@ -205,10 +206,12 @@ public sealed class DocumentProviderReceiptReconciliationTests : IClassFixture<D
             var db = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-            Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
-            Assert.Equal("Cancelled", attempt.ResultClassification);
-            Assert.Equal(expectedKnown, attempt.ActualProviderCostKnown);
-            Assert.Equal(expectedUsd, attempt.ActualProviderCostUsd);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+            Assert.Equal("SpendPending", attempt.ResultClassification);
+            Assert.Equal(GenerationJobErrorCodes.Cancelled, attempt.FailureCode);
+            Assert.False(attempt.ActualProviderCostKnown);
+            Assert.Null(attempt.ActualProviderCostUsd);
+            Assert.False(attempt.ProviderSpendReceiptVerified);
             Assert.Equal(GenerationJobStatus.Cancelled, (await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == created.Job.Id)).Status);
             Assert.False(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
             Assert.False(await db.GenerationJobOutputs.AsNoTracking().AnyAsync(item => item.GenerationJobId == created.Job.Id));
@@ -235,17 +238,20 @@ public sealed class DocumentProviderReceiptReconciliationTests : IClassFixture<D
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == created.Job.Id).ToListAsync());
-        Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
-        Assert.Equal(actualUsd, attempt.ActualProviderCostUsd);
-        Assert.True(attempt.ActualProviderCostKnown);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ActualProviderCostKnown);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
         Assert.Equal(UsageCurrencies.Usd, attempt.Currency);
         Assert.True(await db.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == created.Job.Id));
 
         var usageReceipt = Assert.Single(await db.UsageTransactions.AsNoTracking()
             .Where(item => item.RequestId == $"generation:{created.Job.Id:N}").ToListAsync());
-        Assert.Equal(UsageTransactionStatus.Completed, usageReceipt.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usageReceipt.Status);
         Assert.Equal(0m, usageReceipt.ChargedAmount);
-        Assert.True(usageReceipt.IsBillable);
+        Assert.False(usageReceipt.IsBillable);
+        Assert.False(usageReceipt.ProviderCostKnown);
+        Assert.Equal(0m, usageReceipt.ProviderCostUsd);
     }
 
     private static (AiUsageMetadata Usage, bool ExpectedKnown, decimal? ExpectedUsd) CreateUsage(string receiptCase) => receiptCase switch

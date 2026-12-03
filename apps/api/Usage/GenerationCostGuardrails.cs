@@ -194,29 +194,35 @@ public sealed class GenerationCostGuardrailService(
                 ? !row.EstimatedProviderCostUsd.HasValue
                 : (row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Refunded) && !row.ProviderCostKnown,
         });
-
-        if (includeCancelledGenerationSpend)
-            amounts = amounts.Concat(CancelledGenerationSpend.ForCancelledReservations(db, reservations)
-                .Select(cost => new { Cost = cost, Unknown = false }));
-
+        Exposure baseExposure;
         if (db.Database.IsNpgsql())
         {
             var total = await amounts.GroupBy(row => 1)
                 .Select(group => new { Cost = group.Sum(row => row.Cost), Unknown = group.Count(row => row.Unknown) })
                 .SingleOrDefaultAsync(cancellationToken);
-            return total is null ? Exposure.Empty : new Exposure(total.Cost, total.Unknown);
+            baseExposure = total is null ? Exposure.Empty : new Exposure(total.Cost, total.Unknown);
+        }
+        else
+        {
+            // SQLite has no exact decimal SUM. Stream its rows to keep the ledger precision
+            // without allocating an entire user's cross-workspace history.
+            decimal cost = 0m;
+            int unknown = 0;
+            await foreach (var row in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            {
+                cost += row.Cost;
+                if (row.Unknown) unknown++;
+            }
+            baseExposure = new Exposure(cost, unknown);
         }
 
-        // SQLite has no exact decimal SUM. Stream its rows to keep the ledger precision
-        // without allocating an entire user's cross-workspace history.
-        decimal cost = 0m;
-        int unknown = 0;
-        await foreach (var row in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken))
-        {
-            cost += row.Cost;
-            if (row.Unknown) unknown++;
-        }
-        return new Exposure(cost, unknown);
+        if (!includeCancelledGenerationSpend) return baseExposure;
+        var cancelledAttempts = await CancelledGenerationSpend.ForCancelledReservations(db, reservations)
+            .ToListAsync(cancellationToken);
+        var cancelled = cancelledAttempts.Select(CancelledGenerationSpend.Exposure).ToArray();
+        return new Exposure(
+            baseExposure.KnownCostUsd + cancelled.Sum(item => item.CostUsd),
+            baseExposure.UnknownCount + cancelled.Count(item => item.Unknown));
     }
 
     private sealed record Exposure(decimal KnownCostUsd, int UnknownCount)

@@ -86,11 +86,8 @@ public sealed class MusicGenerationTests : IClassFixture<MusicGenerationApiFacto
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{envelope.Job.Id:N}");
         Assert.Equal(UsageFeature.Music, usage.Feature);
-        Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
-        Assert.Equal(0.004m, usage.ProviderCostUsd);
-        Assert.Equal(0m, usage.ChargedAmount);
-        Assert.Equal("test", usage.Provider);
-        Assert.Equal("music-test", usage.Model);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, envelope.Job.Id);
 
         var asset = await db.Assets.AsNoTracking().Include(item => item.StoredFile).SingleAsync(item => item.SourceGenerationJobId == envelope.Job.Id);
         Assert.Equal(AssetTypes.Music, asset.AssetType);
@@ -128,7 +125,8 @@ public sealed class MusicGenerationTests : IClassFixture<MusicGenerationApiFacto
         Assert.Equal("audio/mpeg", playback.Content.Headers.ContentType?.MediaType);
 Assert.True((await playback.Content.ReadAsByteArrayAsync()).Length > 0);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == created.Job.Id);
-        Assert.Equal(0m, usage.ChargedAmount);
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, created.Job.Id);
 
         using var other = factory.CreateClient();
         await Register(other, $"music-other-{Guid.NewGuid():N}@example.com");
@@ -188,6 +186,9 @@ Assert.True((await playback.Content.ReadAsByteArrayAsync()).Length > 0);
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Equal(1, await db.GenerationJobs.CountAsync(item => item.IdempotencyKey == key));
         Assert.Equal(1, await db.UsageTransactions.CountAsync(item => item.RequestId == $"generation:{firstJob.Id:N}"));
+        var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{firstJob.Id:N}");
+        ProviderSpendPendingAssertions.AssertUsageHeld(usage);
+        await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, firstJob.Id);
     }
 
     private static async Task<AuthResponse> Register(HttpClient client, string email)
