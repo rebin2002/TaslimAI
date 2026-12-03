@@ -610,12 +610,12 @@ public sealed class GenerationJobService(
         }
         if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
             throw new GenerationJobValidationException("RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
+        if (GenerationStudioAvailability.ForJobType(source.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
+            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
         if (GenerationProviderRecovery.AppliesTo(source.JobType))
             throw new GenerationJobValidationException(
                 ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
                 "Research and Social retries must use their dedicated quote and confirmation route.");
-        if (GenerationStudioAvailability.ForJobType(source.JobType, researchOptions.Value, socialOptions.Value, voiceOptions.Value, musicOptions.Value) is { } unavailable)
-            throw new GenerationJobValidationException(unavailable.Code, unavailable.Message);
         if (string.IsNullOrWhiteSpace(idempotencyKey))
             throw new GenerationJobValidationException("RETRY_IDEMPOTENCY_REQUIRED", "A retry idempotency key is required.");
         if (string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase) && !imageOptions.Value.Enabled)
@@ -1964,18 +1964,11 @@ public sealed class GenerationJobWorker(
                 && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)).ToList();
             var unresolved = protectedProvider && unresolvedAttempts.Count > 0;
 
-            // Keep #1077's conservative recovery policy for other provider lanes. Research/Social
-            // keep #1244's claim-bound terminal outcome, but never automatically retry a possibly
-            // dispatched attempt: a new paid attempt must go through the explicit retry quote.
+            // Preserve generic-lane recovery semantics: a possibly-dispatched attempt is deferred
+            // without rewriting attempt or reservation state. Research/Social retain #1244's
+            // receipt-backed, claim-bound terminal handling below.
             if (possiblyDispatched && !protectedProvider)
             {
-                if (unresolvedAttempts.Count > 0)
-                {
-                    await MarkUnresolvedSpendPendingAsync(GenerationJobErrorCodes.ProviderOutcomeUnconfirmed);
-                    var held = await usage.BeginAsync(job, cancellationToken: cancellationToken);
-                    held.FailureCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed;
-                    await db.SaveChangesAsync(cancellationToken);
-                }
                 await recoveryFence.CommitAsync(cancellationToken);
                 logger.LogWarning(
                     "Expired generation lease recovery was deferred because a provider attempt outcome is unresolved. JobId={JobId}; RetryCount={RetryCount}",

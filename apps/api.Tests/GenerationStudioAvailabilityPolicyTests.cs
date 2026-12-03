@@ -247,6 +247,42 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
         return sourceId;
     }
 
+    internal static async Task<Guid> SeedQuoteEligibleFailedSource(IServiceProvider services, AuthResponse auth, string jobType)
+    {
+        var sourceId = Guid.NewGuid();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = NewFailedJob(sourceId, auth.User.Id, auth.PersonalWorkspace.Id, jobType);
+        db.GenerationJobs.Add(source);
+        await db.SaveChangesAsync();
+
+        var now = DateTime.UtcNow;
+        db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = sourceId,
+            JobConcurrencyToken = source.ConcurrencyToken,
+            IdempotencyKey = $"generation:{sourceId:N}:not-dispatched-proof",
+            Capability = jobType,
+            AttemptNumber = 1,
+            Provider = "synthetic",
+            Status = GenerationProviderAttemptStatus.NotDispatched,
+            ResultClassification = nameof(GenerationProviderAttemptStatus.NotDispatched),
+            ActualProviderCostKnown = false,
+            FinalizationKey = $"generation:{sourceId:N}:not-dispatched-proof",
+            StartedAt = now.AddSeconds(-1),
+            CompletedAt = now,
+        });
+        await db.SaveChangesAsync();
+
+        var usage = scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>();
+        var reservation = await usage.BeginAsync(source);
+        await usage.FailAsync(reservation, source.ErrorCode!, new AiUsageMetadata(
+            "system", $"{jobType}.not-dispatched", null, null, null, 0m, 0m, 0,
+            "not_dispatched", false, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual));
+        return sourceId;
+    }
+
     internal static GenerationJob NewFailedJob(Guid id, Guid userId, Guid workspaceId, string jobType) => new()
     {
         Id = id,
@@ -335,7 +371,7 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
     {
         using var client = factory.CreateClient();
         var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-retry-fenced-{jobType}-{Guid.NewGuid():N}@example.com");
-        var sourceId = await GenerationStudioDisabledAdmissionTests.SeedFailedSource(factory.Services, auth, jobType);
+        var sourceId = await GenerationStudioDisabledAdmissionTests.SeedQuoteEligibleFailedSource(factory.Services, auth, jobType);
         using var retry = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
             client, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, $"fenced-retry-{Guid.NewGuid():N}");
 
@@ -775,19 +811,59 @@ public sealed class GenerationStudioSyntheticBudget(TaslimDbContext db, Generati
 
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
     {
-        if (attempt.Status is GenerationProviderAttemptStatus.Succeeded or GenerationProviderAttemptStatus.Failed or GenerationProviderAttemptStatus.Cancelled) return;
-        attempt.Status = status;
-        attempt.ActualProviderCostUsd = actualCostKnown ? actualProviderCostUsd : null;
-        attempt.ActualProviderCostKnown = actualCostKnown && actualProviderCostUsd.HasValue;
-        attempt.FailureCode = failureCode;
-        attempt.ResultClassification = status.ToString();
-        attempt.RateLimited = failureCode?.Contains("RATE_LIMIT", StringComparison.OrdinalIgnoreCase) == true;
-        attempt.TimedOut = failureCode?.Contains("TIMEOUT", StringComparison.OrdinalIgnoreCase) == true
+        var actualCost = actualCostKnown ? actualProviderCostUsd : null;
+        var costKnown = actualCostKnown && actualProviderCostUsd.HasValue;
+        var preserveReceiptOnUnknownCancellation = status == GenerationProviderAttemptStatus.Cancelled && !actualCostKnown;
+        var rateLimited = failureCode?.Contains("RATE_LIMIT", StringComparison.OrdinalIgnoreCase) == true;
+        var timedOut = failureCode?.Contains("TIMEOUT", StringComparison.OrdinalIgnoreCase) == true
             || failureCode?.Contains("TIMED_OUT", StringComparison.OrdinalIgnoreCase) == true;
-        attempt.QualityControlRejected = failureCode?.Contains("QUALITY", StringComparison.OrdinalIgnoreCase) == true
+        var qualityControlRejected = failureCode?.Contains("QUALITY", StringComparison.OrdinalIgnoreCase) == true
             || failureCode?.Contains("OUTPUT_INVALID", StringComparison.OrdinalIgnoreCase) == true
             || failureCode?.Contains("CITATION_VALIDATION", StringComparison.OrdinalIgnoreCase) == true;
-        attempt.CompletedAt = DateTime.UtcNow;
-        await db.SaveChangesAsync(cancellationToken);
+        var completedAt = DateTime.UtcNow;
+        var updated = await db.GenerationProviderAttempts
+            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, status)
+                .SetProperty(item => item.EstimatedProviderCostUsd,
+                    item => status == GenerationProviderAttemptStatus.NotDispatched ? null : item.EstimatedProviderCostUsd)
+                .SetProperty(item => item.EstimatedProviderCostKnown,
+                    item => status == GenerationProviderAttemptStatus.NotDispatched ? false : item.EstimatedProviderCostKnown)
+                .SetProperty(item => item.ActualProviderCostUsd,
+                    item => preserveReceiptOnUnknownCancellation ? item.ActualProviderCostUsd : actualCost)
+                .SetProperty(item => item.ActualProviderCostKnown,
+                    item => preserveReceiptOnUnknownCancellation ? item.ActualProviderCostKnown : costKnown)
+                .SetProperty(item => item.FailureCode, failureCode)
+                .SetProperty(item => item.ResultClassification, status.ToString())
+                .SetProperty(item => item.RateLimited, rateLimited)
+                .SetProperty(item => item.TimedOut, timedOut)
+                .SetProperty(item => item.QualityControlRejected, qualityControlRejected)
+                .SetProperty(item => item.CompletedAt, completedAt), cancellationToken);
+
+        var entry = db.Entry(attempt);
+        if (updated != 1)
+        {
+            if (entry.State != EntityState.Detached) await entry.ReloadAsync(cancellationToken);
+            return;
+        }
+
+        attempt.Status = status;
+        if (status == GenerationProviderAttemptStatus.NotDispatched)
+        {
+            attempt.EstimatedProviderCostUsd = null;
+            attempt.EstimatedProviderCostKnown = false;
+        }
+        if (!preserveReceiptOnUnknownCancellation)
+        {
+            attempt.ActualProviderCostUsd = actualCost;
+            attempt.ActualProviderCostKnown = costKnown;
+        }
+        attempt.FailureCode = failureCode;
+        attempt.ResultClassification = status.ToString();
+        attempt.RateLimited = rateLimited;
+        attempt.TimedOut = timedOut;
+        attempt.QualityControlRejected = qualityControlRejected;
+        attempt.CompletedAt = completedAt;
+        entry.OriginalValues.SetValues(entry.CurrentValues);
     }
 }
