@@ -40,12 +40,13 @@ public sealed class ResearchSocialHistoricalRetryTests(GenerationJobLeaseRecover
     }
 
     [Theory]
-    [InlineData(GenerationJobTypes.ResearchGenerate, GenerationProviderAttemptStatus.Rejected, false)]
-    [InlineData(GenerationJobTypes.SocialGenerate, GenerationProviderAttemptStatus.Cancelled, true)]
-    [InlineData(GenerationJobTypes.ResearchGenerate, null, false)]
-    [InlineData(GenerationJobTypes.SystemTest, GenerationProviderAttemptStatus.Cancelled, false)]
-    public async Task Generic_retry_does_not_dispatch_research_or_social_and_remains_available_for_other_jobs(
-        string jobType, GenerationProviderAttemptStatus? attemptStatus, bool knownZero)
+    [InlineData(GenerationJobTypes.ResearchGenerate, GenerationProviderAttemptStatus.Rejected, false, GenerationJobErrorCodes.ProviderOutcomeRetryBlocked)]
+    [InlineData(GenerationJobTypes.SocialGenerate, GenerationProviderAttemptStatus.Cancelled, true, GenerationJobErrorCodes.ProviderOutcomeRetryBlocked)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, null, false, GenerationJobErrorCodes.ProviderOutcomeRetryBlocked)]
+    [InlineData(GenerationJobTypes.SystemTest, GenerationProviderAttemptStatus.Cancelled, false, GenerationJobErrorCodes.ProviderSpendReceiptRequired)]
+    [InlineData(GenerationJobTypes.SystemTest, null, false, null)]
+    public async Task Generic_retry_enforces_dedicated_routes_and_receipt_proof_and_allows_an_unattempted_system_job(
+        string jobType, GenerationProviderAttemptStatus? attemptStatus, bool knownZero, string? expectedRejection)
     {
         using var client = factory.CreateClient();
         var sourceId = await SeedHistoricalJobAsync(client, jobType, GenerationJobStatus.Failed,
@@ -55,11 +56,11 @@ public sealed class ResearchSocialHistoricalRetryTests(GenerationJobLeaseRecover
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        if (jobType is GenerationJobTypes.ResearchGenerate or GenerationJobTypes.SocialGenerate)
+        if (expectedRejection is not null)
         {
             Assert.Equal(HttpStatusCode.BadRequest, retry.StatusCode);
             var error = await retry.Content.ReadFromJsonAsync<ErrorEnvelope>();
-            Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
+            Assert.Equal(expectedRejection, error?.Error.Code);
             Assert.False(await db.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
         }
         else
