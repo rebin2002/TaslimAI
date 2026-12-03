@@ -2594,6 +2594,21 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             .ToListAsync(cancellationToken);
         foreach (var take in associatedTakes)
         {
+            if (string.Equals(take.Status, MovieTakeStatuses.Planned, StringComparison.OrdinalIgnoreCase)
+                && take.GenerationJobId is null
+                && take.MovieProductionVersionId is null
+                && take.AssetId is null
+                && take.SelectedAt is null
+                && take.FinalizedAt is null
+                && take.ArchivedAt is null)
+            {
+                // An unattached plan is not evidence that the quarantined output
+                // became durable. Preserve the plan, but sever its stale clip link
+                // so it cannot make cleanup restore the clip to the visible queue.
+                take.MovieClipId = null;
+                take.UpdatedAt = DateTime.UtcNow;
+                continue;
+            }
             if (!await IsUnownedShotExecutionPlaceholderAsync(take, cancellationToken))
             {
                 // A take with an unknown or durable owner is not speculative.
