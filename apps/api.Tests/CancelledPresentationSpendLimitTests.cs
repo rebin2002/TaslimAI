@@ -177,6 +177,92 @@ public sealed class CancelledPresentationSpendLimitTests
     }
 
     [Fact]
+    public async Task Verified_cancelled_provider_cost_is_counted_once_in_every_shared_cap_and_usage_window()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var user = AddUser(db);
+        var workspace = AddWorkspace(db);
+        var projectId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        db.Projects.Add(new Project { Id = projectId, WorkspaceId = workspace, Name = "Synthetic cost scope", CreatedAt = now, UpdatedAt = now });
+        var job = AddJob(db, user, workspace, now, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
+        job.ProjectId = projectId;
+        var reservation = db.UsageTransactions.Local.Single(item => item.GenerationJobId == job.Id && item.RequestId == $"generation:{job.Id:N}");
+        reservation.ProjectId = projectId;
+        db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = job.Id,
+            JobConcurrencyToken = job.ConcurrencyToken,
+            AttemptNumber = 1,
+            IdempotencyKey = $"synthetic:{job.Id:N}:attempt:1",
+            FinalizationKey = $"synthetic:{job.Id:N}:attempt:1",
+            Capability = GenerationJobTypes.PresentationGenerate,
+            Provider = "synthetic",
+            ProviderAccountKey = "synthetic-test-account",
+            Status = GenerationProviderAttemptStatus.Cancelled,
+            EstimatedProviderCostUsd = 0.90m,
+            EstimatedProviderCostKnown = true,
+            ActualProviderCostUsd = 0.20m,
+            ActualProviderCostKnown = true,
+            Currency = UsageCurrencies.Usd,
+            ProviderSpendReceiptVerified = true,
+            ProviderSpendReceiptId = $"verified-cancelled-{job.Id:N}",
+            ProviderSpendReceiptDigest = new string('A', 64),
+            ProviderSpendReceiptKind = nameof(ProviderSpendReceiptKind.FinalCost),
+            ProviderSpendReceiptCurrency = UsageCurrencies.Usd,
+            ProviderSpendReceiptSource = nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse),
+            ProviderSpendReceiptVerifiedAt = now,
+            StartedAt = now,
+            CompletedAt = now,
+        });
+        await db.SaveChangesAsync();
+
+        var caps = new GenerationCostGuardrailService(db, Options.Create(new GenerationBudgetOptions
+        {
+            Enabled = true,
+            WorkspaceInternalSafetyCeilingUsd = 0.20m,
+            UserEstimatedCostCeilingUsd = 0.20m,
+            ProjectEstimatedCostCeilingUsd = 0.20m,
+        }));
+        var atLimit = await caps.EvaluateAsync(user, workspace, projectId,
+            new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "test", now, "synthetic-test", []), true);
+        Assert.True(atLimit.Allowed);
+        Assert.Equal(0.20m, atLimit.WorkspaceCap!.UsedUsd);
+        Assert.Equal(0.20m, atLimit.UserCap!.UsedUsd);
+        Assert.Equal(0.20m, atLimit.ProjectCap!.UsedUsd);
+        var overLimit = await caps.EvaluateAsync(user, workspace, projectId,
+            new GenerationCostEstimate(true, 0.00000001m, UsageCurrencies.Usd, "test", now, "synthetic-test", []), true);
+        Assert.False(overLimit.Allowed);
+        Assert.Equal(0.20m, overLimit.WorkspaceCap!.UsedUsd);
+        Assert.Equal(0.20m, overLimit.UserCap!.UsedUsd);
+        Assert.Equal(0.20m, overLimit.ProjectCap!.UsedUsd);
+
+        foreach (var (settings, rejection) in new[]
+        {
+            (new UsageControlOptions { GuardrailsEnabled = true, DailyWorkspaceProviderCostCeilingUsd = 0.20m }, "DAILY_COST_CEILING_EXCEEDED"),
+            (new UsageControlOptions { GuardrailsEnabled = true, MonthlyWorkspaceProviderCostCeilingUsd = 0.20m }, "MONTHLY_COST_CEILING_EXCEEDED"),
+        })
+        {
+            var control = new UsageCostControl(db, Options.Create(settings), NullLogger<UsageCostControl>.Instance);
+            Assert.True((await control.CheckPreflightAsync(workspace, UsageFeature.Presentation, 0m)).Allowed);
+            Assert.Equal(rejection, (await control.CheckPreflightAsync(workspace, UsageFeature.Presentation, 0.00000001m)).RejectionCode);
+        }
+
+        var durableReservation = await db.UsageTransactions.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == job.Id && item.RequestId == $"generation:{job.Id:N}");
+        Assert.Equal(UsageTransactionStatus.Cancelled, durableReservation.Status);
+        Assert.False(durableReservation.IsBillable);
+        Assert.Equal(0m, durableReservation.ChargedAmount);
+        Assert.Equal(0m, durableReservation.ProviderCostUsd);
+        Assert.False(durableReservation.ProviderCostKnown);
+    }
+
+    [Fact]
     public async Task Provider_attempt_start_refuses_a_missing_or_undersized_durable_reservation()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");

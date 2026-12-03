@@ -13,6 +13,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
+using Taslim.Api.Music;
 using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
@@ -235,6 +236,27 @@ public sealed class ResearchPublicationCommitAckApiFactory : ResearchExportCance
     }
 }
 
+public sealed class MusicPublicationCommitAckApiFactory : DocumentPublicationCommitAckApiFactory
+{
+    protected override bool WorkerEnabled => false;
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("MusicGeneration:Enabled", "true");
+        builder.UseSetting("MusicGeneration:ProviderKey", "test");
+        builder.UseSetting("MusicGeneration:Model", "music-test");
+        builder.UseSetting("GenerationCostPricing:Version", "music-publication-ack-test-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "synthetic-test-fixture-only");
+        builder.UseSetting("GenerationCostPricing:Providers:test:MusicUsdPerSecond", "0.001");
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider, DeterministicMusicProvider>();
+        });
+    }
+}
+
 public sealed class GenerationPublicationCommitAcknowledgementTests
 {
     [Fact(Timeout = 90_000)]
@@ -341,6 +363,50 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         Assert.All(files, file => Assert.NotEqual(StoredFileStatus.Deleted, file.Status));
         Assert.Equal(1, await finalVerification.GenerationProviderAttempts.AsNoTracking()
             .CountAsync(item => item.GenerationJobId == jobId));
+    }
+
+    [Fact(Timeout = 90_000)]
+    public async Task Music_lost_publication_commit_ack_keeps_committed_audio_asset_and_file()
+    {
+        using var factory = new MusicPublicationCommitAckApiFactory();
+        using (var setup = factory.Services.CreateScope())
+            setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+
+        var gate = factory.InstallGate();
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client, "music-publication-ack");
+        var jobId = await CreateMusicJobAsync(client, auth.PersonalWorkspace.Id);
+        using var worker = CreateRecoveryTestWorker(factory);
+        await worker.StartAsync(CancellationToken.None);
+        await gate.PublisherStarted.WaitAsync(TimeSpan.FromSeconds(20));
+        factory.CommitFault.Arm(PublicationCommitFaultMode.AfterCommit);
+        gate.ReleasePublisher();
+        await WaitForCommitFaultAsync(factory.CommitFault);
+
+        try
+        {
+            using var verification = factory.CreateVerificationContext();
+            await AssertDurableSuccessAsync(verification, jobId);
+        }
+        finally
+        {
+            factory.CommitFault.ReleaseAfterCommit();
+        }
+
+        var terminal = await WaitForTerminalAsync(client, jobId);
+        Assert.Equal(GenerationJobStatus.Succeeded.ToString(), terminal.Status);
+        var finalized = await WaitForAttemptTerminalAsync(factory, jobId);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, finalized.Status);
+
+        using var finalVerification = factory.CreateVerificationContext();
+        await AssertDurableSuccessAsync(finalVerification, jobId);
+        var files = await GetPublishedFilesAsync(finalVerification, jobId);
+        Assert.NotEmpty(files);
+        Assert.All(files, file => Assert.NotEqual(StoredFileStatus.Deleted, file.Status));
+        Assert.True(await finalVerification.Assets.AsNoTracking().AnyAsync(item => item.SourceGenerationJobId == jobId));
+        Assert.Equal(1, await finalVerification.GenerationProviderAttempts.AsNoTracking()
+            .CountAsync(item => item.GenerationJobId == jobId));
+        await worker.StopAsync(CancellationToken.None);
     }
 
     [Fact(Timeout = 90_000)]
@@ -504,7 +570,7 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         }
     }
 
-    private static GenerationJobWorker CreateRecoveryTestWorker(UnknownPublicationRecoveryApiFactory factory)
+    private static GenerationJobWorker CreateRecoveryTestWorker(GenerationJobsApiFactory factory)
         => new(
             factory.Services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new GenerationJobOptions
@@ -599,6 +665,25 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             language = "en",
             useWebSources = true,
             attachmentIds = Array.Empty<Guid>(),
+        });
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        return body.GetProperty("job").GetProperty("id").GetGuid();
+    }
+
+    private static async Task<Guid> CreateMusicJobAsync(HttpClient client, Guid workspaceId)
+    {
+        using var response = await SendWithCsrfAsync(client, HttpMethod.Post, "/api/music-generation/jobs", new
+        {
+            workspaceId,
+            title = "Commit acknowledgement music",
+            description = "A synthetic instrumental cue used to test durable publication recovery.",
+            purpose = "Publication acknowledgement regression",
+            genre = "ambient",
+            mood = "calm",
+            durationSeconds = 30,
+            vocalPreference = "instrumental",
+            language = "auto",
         });
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();

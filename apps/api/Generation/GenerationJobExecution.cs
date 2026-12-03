@@ -85,6 +85,10 @@ public interface IGenerationJobHandler
     bool CanHandle(string jobType);
     string? ProviderKeyForAttempt(GenerationJob job) => job.Provider;
     string? ProviderModelForAttempt(GenerationJob job) => job.ProviderModel;
+    GenerationCostEstimate EstimateProviderCostForAttempt(GenerationJob job) =>
+        job.EstimatedProviderCostKnown == true && job.EstimatedProviderCostUsd.HasValue
+            ? new GenerationCostEstimate(true, job.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
+            : GenerationCostEstimate.Unknown("job_estimate_missing");
     Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken);
 }
 
@@ -2533,10 +2537,6 @@ public sealed class GenerationJobWorker(
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
         var researchOrSocial = GenerationProviderRecovery.AppliesTo(claimedJob.JobType);
         var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(claimedJob.JobType);
-        var reconcileDocumentResearchPublication =
-            string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(claimedJob.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(claimedJob.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
         async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
             if (providerAttempt is null) return;
@@ -2667,9 +2667,6 @@ public sealed class GenerationJobWorker(
         }
         async Task<bool> TryRecoverCommittedPublicationAsync(Exception exception)
         {
-            if (!reconcileDocumentResearchPublication)
-                return false;
-
             if (!publicationCommitted)
             {
                 var outcome = await ReadCommittedPublicationOutcomeAsync();
@@ -2789,12 +2786,9 @@ public sealed class GenerationJobWorker(
                 await movieExecutions.MarkRunningAsync(claimedJob.Id, claimedJob.ConcurrencyToken, stoppingToken);
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkRunningAsync(claimedJob.Id, claimedJob.ConcurrencyToken, stoppingToken);
-            var estimate = claimedJob.EstimatedProviderCostKnown == true && claimedJob.EstimatedProviderCostUsd.HasValue
-                ? new GenerationCostEstimate(true, claimedJob.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
-                : GenerationCostEstimate.Unknown("job_estimate_missing");
-            // SystemTest and MovieAssembly are provider-free local work. Movie video uses
-            // its specialized reservation/first-submission state machine; other billable
-            // lanes use the generic durable USD reservation gate.
+            var estimate = handler.EstimateProviderCostForAttempt(claimedJob);
+            // System tests and Movie assembly run locally. Movie video reuses its original
+            // operation on recovery and checks the provider quote before first submission.
             var providerFreeLocalJob = string.Equals(claimedJob.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(claimedJob.JobType, GenerationJobTypes.MovieAssembly, StringComparison.OrdinalIgnoreCase);
             if (researchOrSocial)

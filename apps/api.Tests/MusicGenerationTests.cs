@@ -91,6 +91,10 @@ public sealed class MusicGenerationTests : IClassFixture<MusicGenerationApiFacto
         Assert.Equal(UsageFeature.Music, usage.Feature);
         ProviderSpendPendingAssertions.AssertUsageHeld(usage);
         await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, envelope.Job.Id);
+        var attempt = Assert.Single(await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == envelope.Job.Id).ToListAsync());
+        Assert.Equal("test", attempt.Provider);
+        Assert.Equal("music-test", attempt.Model);
 
         var asset = await db.Assets.AsNoTracking().Include(item => item.StoredFile).SingleAsync(item => item.SourceGenerationJobId == envelope.Job.Id);
         Assert.Equal(AssetTypes.Music, asset.AssetType);
