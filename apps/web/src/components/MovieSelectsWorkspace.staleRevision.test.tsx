@@ -66,6 +66,7 @@ it.each([
   ["MOVIE_TIMELINE_STALE", 2],
   ["MOVIE_INSERT_TIMELINE_STALE", 2],
   ["MOVIE_INSERT_STORY_STALE", 1],
+  ["MOVIE_INSERT_SOURCE_RANGE_STALE", 1],
 ] as const)("refreshes after %s and requires the new decision to be selected explicitly", async (code, currentRevision) => {
   api.applyMovieMissingInsertDecision.mockImplementationOnce(async () => {
     revision = currentRevision;

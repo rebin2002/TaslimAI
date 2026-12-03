@@ -132,8 +132,22 @@ public sealed class MovieMissingInsertDecisionService(
             if (decision.AnchorTakeId != groundedTakeId)
                 throw Invalid("MOVIE_INSERT_SOURCE_NOT_GROUNDED", "The selected take must be the take grounded by the server planner.");
             var requestedSelectId = request.SelectId ?? decision.AnchorSelectId;
+            var mayReplaceIncompatibleAnchorSelect = false;
+            if (decision.AnchorSelectId is Guid groundedSelectId && requestedSelectId != groundedSelectId)
+            {
+                // A planner-pinned range remains authoritative unless that exact range cannot
+                // cover this bounded proposal. Only then may the reviewer explicitly choose a
+                // different currently approved range from the same grounded take.
+                await LockSourceSelectAsync(groundedSelectId, cancellationToken);
+                var groundedSelection = await ValidateSourceAsync(decision, groundedTakeId, groundedSelectId, cancellationToken);
+                mayReplaceIncompatibleAnchorSelect = groundedSelection.SelectDurationMilliseconds != decision.DurationMilliseconds;
+                if (!mayReplaceIncompatibleAnchorSelect)
+                    throw Conflict("MOVIE_INSERT_SELECT_NOT_GROUNDED", "The selected range must match the compatible range grounded by the server planner.");
+            }
             await LockSourceSelectAsync(requestedSelectId, cancellationToken);
-            var selection = await ValidateSourceAsync(decision, groundedTakeId, requestedSelectId, cancellationToken);
+            var selection = await ValidateSourceAsync(decision, groundedTakeId, requestedSelectId, cancellationToken, mayReplaceIncompatibleAnchorSelect);
+            if (selection.SelectDurationMilliseconds is int selectDuration && selectDuration != decision.DurationMilliseconds)
+                throw Conflict("MOVIE_INSERT_SOURCE_RANGE_STALE", "The approved source range must exactly match the bounded proposal duration.");
             selectedTakeId = selection.TakeId;
             selectedSelectId = selection.SelectId;
         }
@@ -149,6 +163,9 @@ public sealed class MovieMissingInsertDecisionService(
         var reviewedAt = DateTime.UtcNow;
         var reviewNote = Clean(request.Comment);
         Guid? reviewerId = userId;
+        var reviewedAnchorSelectId = outcome == MovieMissingInsertDecisionStatuses.Approved
+            ? selectedSelectId
+            : decision.AnchorSelectId;
         var reviewed = await db.MovieMissingInsertDecisions
             .Where(item => item.Id == decisionId && item.Status == MovieMissingInsertDecisionStatuses.PendingReview)
             .ExecuteUpdateAsync(setters => setters
@@ -156,6 +173,7 @@ public sealed class MovieMissingInsertDecisionService(
                 .SetProperty(item => item.ReviewedByUserId, reviewerId)
                 .SetProperty(item => item.ReviewedAt, reviewedAt)
                 .SetProperty(item => item.ReviewNote, reviewNote)
+                .SetProperty(item => item.AnchorSelectId, reviewedAnchorSelectId)
                 .SetProperty(item => item.SelectedTakeId, selectedTakeId)
                 .SetProperty(item => item.SelectedSelectId, selectedSelectId), cancellationToken);
         if (reviewed != 1)
@@ -168,6 +186,7 @@ public sealed class MovieMissingInsertDecisionService(
         decision.ReviewedByUserId = reviewerId;
         decision.ReviewedAt = reviewedAt;
         decision.ReviewNote = reviewNote;
+        decision.AnchorSelectId = reviewedAnchorSelectId;
         decision.SelectedTakeId = selectedTakeId;
         decision.SelectedSelectId = selectedSelectId;
         var persisted = await db.MovieMissingInsertDecisions.AsNoTracking().SingleAsync(item => item.Id == decisionId, cancellationToken);
@@ -246,17 +265,6 @@ public sealed class MovieMissingInsertDecisionService(
         // Shot planning uses the same row locks, so the values checked here remain stable through
         // publication; an earlier committed edit fails this equality check as stale.
         await ValidateContinuityAnchorsAsync(decision, cancellationToken);
-        await LockSourceSelectAsync(decision.SelectedSelectId, cancellationToken);
-        var source = await ValidateSourceAsync(decision, selectedTakeId, decision.SelectedSelectId, cancellationToken);
-        var duration = source.SelectDurationMilliseconds ?? decision.DurationMilliseconds;
-        if (duration != decision.DurationMilliseconds)
-            throw Conflict("MOVIE_INSERT_SOURCE_RANGE_STALE", "The approved source range no longer matches the bounded proposal range.");
-        var gapDuration = (long)decision.TimelineOutMilliseconds - decision.TimelineInMilliseconds;
-        var insertEndLong = (long)decision.TimelineInMilliseconds + duration;
-        if (duration <= 0 || gapDuration <= 0 || duration > gapDuration || insertEndLong > int.MaxValue)
-            throw Conflict("MOVIE_INSERT_TIMELINE_RANGE_STALE", "The approved insert duration does not fit within the saved uncovered range.");
-        var insertEnd = (int)insertEndLong;
-
         var targetTrack = current.Tracks.SingleOrDefault(item => item.Id == decision.TrackId && item.Kind == MovieTimelineTrackKinds.Video);
         if (targetTrack is null || targetTrack.IsMuted)
             throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The planned video track is no longer active on the canonical revision.");
@@ -273,6 +281,47 @@ public sealed class MovieMissingInsertDecisionService(
                 decision.BeforeShotId,
                 decision.AfterShotId))
             throw Conflict("MOVIE_INSERT_TIMELINE_STALE", "The saved insert-neighbor anchors no longer match the current draft timeline.");
+
+        await LockSourceSelectAsync(decision.SelectedSelectId, cancellationToken);
+        var source = await ValidateSourceAsync(decision, selectedTakeId, decision.SelectedSelectId, cancellationToken);
+        var duration = source.SelectDurationMilliseconds ?? decision.DurationMilliseconds;
+        if (duration != decision.DurationMilliseconds)
+        {
+            // Existing approvals created before review enforced exact range length can become
+            // permanently unapplicable. We have already validated and locked the current Story,
+            // timeline gap, continuity anchors, and source row in the established write order.
+            // Return only this duration-mismatch case to review, releasing its old source pin so
+            // an Approve-authorized reviewer can explicitly select a compatible current range.
+            var reset = await db.MovieMissingInsertDecisions
+                .Where(item => item.Id == decisionId
+                    && item.Status == MovieMissingInsertDecisionStatuses.Applying
+                    && item.SelectedTakeId == selectedTakeId
+                    && item.SelectedSelectId == decision.SelectedSelectId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, MovieMissingInsertDecisionStatuses.PendingReview)
+                    .SetProperty(item => item.AnchorSelectId, (Guid?)null)
+                    .SetProperty(item => item.SelectedTakeId, (Guid?)null)
+                    .SetProperty(item => item.SelectedSelectId, (Guid?)null)
+                    .SetProperty(item => item.ReviewedByUserId, (Guid?)null)
+                    .SetProperty(item => item.ReviewedAt, (DateTime?)null)
+                    .SetProperty(item => item.ReviewNote, (string?)null), cancellationToken);
+            if (reset != 1)
+                throw Conflict("MOVIE_INSERT_APPLY_RACE", "The missing-insert decision changed while its stale source range was being returned for review.");
+            decision.Status = MovieMissingInsertDecisionStatuses.PendingReview;
+            decision.AnchorSelectId = null;
+            decision.SelectedTakeId = null;
+            decision.SelectedSelectId = null;
+            decision.ReviewedByUserId = null;
+            decision.ReviewedAt = null;
+            decision.ReviewNote = null;
+            await transaction.CommitAsync(cancellationToken);
+            throw Conflict("MOVIE_INSERT_SOURCE_RANGE_STALE", "The approved source range no longer matches the bounded proposal range. Choose and approve a current range before applying again.");
+        }
+        var gapDuration = (long)decision.TimelineOutMilliseconds - decision.TimelineInMilliseconds;
+        var insertEndLong = (long)decision.TimelineInMilliseconds + duration;
+        if (duration <= 0 || gapDuration <= 0 || duration > gapDuration || insertEndLong > int.MaxValue)
+            throw Conflict("MOVIE_INSERT_TIMELINE_RANGE_STALE", "The approved insert duration does not fit within the saved uncovered range.");
+        var insertEnd = (int)insertEndLong;
 
         if (targetTrack.Items.Any(item => item.Kind != MovieTimelineItemKinds.Gap && Overlaps(item.TimelineInMilliseconds, item.TimelineOutMilliseconds, decision.TimelineInMilliseconds, decision.TimelineInMilliseconds + duration)))
             throw Conflict("MOVIE_INSERT_TIMELINE_RANGE_STALE", "The proposed bounded range is no longer available on the canonical video track.");
@@ -360,9 +409,16 @@ public sealed class MovieMissingInsertDecisionService(
             throw Conflict("MOVIE_INSERT_CONTINUITY_STALE", "Continuity or screen-direction anchors changed after this decision was reviewed.");
     }
 
-    private async Task<SourceSelection> ValidateSourceAsync(MovieMissingInsertDecision decision, Guid takeId, Guid? selectId, CancellationToken cancellationToken)
+    private async Task<SourceSelection> ValidateSourceAsync(
+        MovieMissingInsertDecision decision,
+        Guid takeId,
+        Guid? selectId,
+        CancellationToken cancellationToken,
+        bool allowReplacementForIncompatibleAnchorSelect = false)
     {
-        if (decision.AnchorSelectId is Guid anchorSelectId && selectId != anchorSelectId)
+        if (!allowReplacementForIncompatibleAnchorSelect
+            && decision.AnchorSelectId is Guid anchorSelectId
+            && selectId != anchorSelectId)
             throw Conflict("MOVIE_INSERT_SELECT_NOT_GROUNDED", "The selected range must match the range grounded by the server planner.");
         var take = await db.MovieTakes.AsNoTracking()
             .Include(item => item.MovieShot).ThenInclude(item => item.Scene)

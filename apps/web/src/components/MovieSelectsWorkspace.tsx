@@ -17,7 +17,7 @@ type ServerProposalChoice = {
   trackNumber: number | null;
   trackName: string | null;
 };
-const staleProposalMessage = "The canonical timeline or approved Story revision changed, or the approved source range was revoked. Review the current revision and prepare the insert proposal again.";
+const staleProposalMessage = "The canonical timeline or approved Story revision changed, or the approved source range was revoked or no longer matches its bounded proposal. Review the current revision or choose and approve a current matching range, then prepare the insert proposal again.";
 const filters: Array<{ id: SelectsFilter; label: string }> = [
   { id: "all", label: "All usable takes" },
   { id: "needs-review", label: "Needs review" },
@@ -139,6 +139,7 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
       && selectedApprovedSelect && selectedServerDecision?.status === "Approved"
       && selectedServerDecision.proposalId === selectedServerProposal?.id && selectedServerDecision.gapId === selectedServerProposal.gapId
       && selectedServerDecision.anchorTakeId === selectedRecommendation.subclip.takeId
+      && selectedServerDecision.selectedSelectId === selectedApprovedSelect.id
       && selectedApprovedSelect.durationMilliseconds === selectedServerDecision.durationMilliseconds,
   );
 
@@ -197,7 +198,8 @@ export function MovieSelectsWorkspace({ project }: { project: MovieProject }) {
   async function handleProposalError(cause: unknown, fallback: string) {
     if (cause instanceof ApiError && cause.status === 409 &&
       (cause.code === "MOVIE_TIMELINE_STALE" || cause.code === "MOVIE_INSERT_TIMELINE_STALE" || cause.code === "MOVIE_INSERT_STORY_STALE"
-        || cause.code === "MOVIE_INSERT_SOURCE_STALE" || cause.code === "MOVIE_INSERT_SELECT_STALE")) {
+        || cause.code === "MOVIE_INSERT_SOURCE_STALE" || cause.code === "MOVIE_INSERT_SELECT_STALE"
+        || cause.code === "MOVIE_INSERT_SOURCE_RANGE_STALE")) {
       await refreshStaleProposal();
     } else {
       setError(cause instanceof Error ? cause.message : fallback);
