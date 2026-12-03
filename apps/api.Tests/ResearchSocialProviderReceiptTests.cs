@@ -36,6 +36,30 @@ public sealed class ResearchSocialProviderReceiptTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("actual-cost")]
+    [InlineData("orphan-receipt")]
+    [InlineData("provider-execution-id")]
+    public async Task Valid_late_receipt_does_not_settle_with_malformed_not_dispatched_sibling(string evidence)
+    {
+        var (job, attempt) = await SeedAsync();
+        var sibling = NewAttempt(job, 2, GenerationProviderAttemptStatus.NotDispatched);
+        switch (evidence)
+        {
+            case "actual-cost": sibling.ActualProviderCostUsd = 0.19m; break;
+            case "orphan-receipt": sibling.ProviderSpendReceiptDigest = new string('B', 64); break;
+            case "provider-execution-id": sibling.ProviderExecutionId = "synthetic-submission-evidence"; break;
+        }
+        db.GenerationProviderAttempts.Add(sibling);
+        await db.SaveChangesAsync();
+        var receipt = await PersistProofAsync(job, attempt, Actual, ProviderSpendReceiptKind.FinalCost);
+
+        Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, receipt, CancellationToken.None));
+        await AssertHeldAsync();
+        var storedSibling = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == sibling.Id);
+        Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, storedSibling.Status);
+    }
+
+    [Theory]
     [InlineData(GenerationJobTypes.ResearchGenerate, GenerationJobStatus.Failed, false)]
     [InlineData(GenerationJobTypes.SocialGenerate, GenerationJobStatus.Cancelled, false)]
     [InlineData(GenerationJobTypes.ResearchGenerate, GenerationJobStatus.Cancelled, true)]

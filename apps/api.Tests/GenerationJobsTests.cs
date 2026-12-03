@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
@@ -17,6 +18,9 @@ namespace Taslim.Api.Tests;
 public class GenerationJobsApiFactory : WebApplicationFactory<Program>
 {
     protected readonly string databasePath = Path.Combine(Path.GetTempPath(), $"taslim-generation-{Guid.NewGuid():N}.db");
+    private readonly string? postgresConnectionString;
+    private readonly string? postgresAdminConnectionString;
+    private readonly string? postgresSchema;
     protected virtual bool WorkerEnabled => true;
     // Mirrors the shipped appsettings default, where Document Studio is off until
     // a deployment opts in. Tests that need to queue a document job through the
@@ -25,18 +29,44 @@ public class GenerationJobsApiFactory : WebApplicationFactory<Program>
     protected virtual bool DocumentEnabled => false;
     public GenerationJobsApiFactory()
     {
-        using var connection = new SqliteConnection($"Data Source={databasePath}");
-        connection.Open();
-        using (var pragma = connection.CreateCommand())
+        var configuredPostgres = Environment.GetEnvironmentVariable("TASLIM_GENERATION_JOBS_TEST_POSTGRES");
+        if (string.IsNullOrWhiteSpace(configuredPostgres))
         {
-            pragma.CommandText = "PRAGMA journal_mode=WAL;";
-            pragma.ExecuteNonQuery();
+            using var connection = new SqliteConnection($"Data Source={databasePath}");
+            connection.Open();
+            using (var pragma = connection.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA journal_mode=WAL;";
+                pragma.ExecuteNonQuery();
+            }
+            var sqliteOptions = new DbContextOptionsBuilder<TaslimDbContext>()
+                .UseSqlite(connection)
+                .Options;
+            using var sqliteDb = new TaslimDbContext(sqliteOptions);
+            sqliteDb.Database.EnsureCreated();
+            return;
         }
-        var options = new DbContextOptionsBuilder<TaslimDbContext>()
-            .UseSqlite(connection)
+
+        var adminBuilder = new NpgsqlConnectionStringBuilder(configuredPostgres) { Pooling = false };
+        postgresAdminConnectionString = adminBuilder.ConnectionString;
+        postgresSchema = $"generation_jobs_{Guid.NewGuid():N}";
+        using (var admin = new NpgsqlConnection(postgresAdminConnectionString))
+        {
+            admin.Open();
+            using var createSchema = admin.CreateCommand();
+            createSchema.CommandText = $"CREATE SCHEMA \"{postgresSchema}\"";
+            createSchema.ExecuteNonQuery();
+        }
+        adminBuilder.SearchPath = postgresSchema;
+        postgresConnectionString = adminBuilder.ConnectionString;
+        var postgresOptions = new DbContextOptionsBuilder<TaslimDbContext>()
+            .UseNpgsql(postgresConnectionString)
             .Options;
-        using var db = new TaslimDbContext(options);
-        db.Database.EnsureCreated();
+        using var postgresDb = new TaslimDbContext(postgresOptions);
+        postgresDb.Database.OpenConnection();
+        using var createTables = postgresDb.Database.GetDbConnection().CreateCommand();
+        createTables.CommandText = postgresDb.Database.GenerateCreateScript();
+        createTables.ExecuteNonQuery();
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -51,13 +81,25 @@ public class GenerationJobsApiFactory : WebApplicationFactory<Program>
         {
             services.AddSingleton<IStartupFilter, TestServerPeerStartupFilter>();
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
-            services.AddDbContext<TaslimDbContext>(options => options.UseSqlite($"Data Source={databasePath};Cache=Shared;Default Timeout=30"));
+            services.AddDbContext<TaslimDbContext>(options =>
+            {
+                if (postgresConnectionString is not null) options.UseNpgsql(postgresConnectionString);
+                else options.UseSqlite($"Data Source={databasePath};Cache=Shared;Default Timeout=30");
+            });
         });
     }
 
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
+        if (disposing && postgresSchema is not null && postgresAdminConnectionString is not null)
+        {
+            using var admin = new NpgsqlConnection(postgresAdminConnectionString);
+            admin.Open();
+            using var dropSchema = admin.CreateCommand();
+            dropSchema.CommandText = $"DROP SCHEMA IF EXISTS \"{postgresSchema}\" CASCADE";
+            dropSchema.ExecuteNonQuery();
+        }
         // Hosted workers can finish their final database observation after the
         // WebApplicationFactory begins disposal. Keep the unique ephemeral file
         // until the test process exits rather than allowing a late connection to

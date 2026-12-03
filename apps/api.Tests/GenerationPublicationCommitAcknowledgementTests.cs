@@ -417,15 +417,16 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
         await WaitForWorkerIdleAsync(factory, activeWorker.WorkerId, activeWorker.LastSeenAt);
         await executionWorker.StopAsync(CancellationToken.None);
 
+        var expectedAttemptStatus = faultMode == PublicationCommitFaultMode.BeforeCommit
+            ? GenerationProviderAttemptStatus.Started
+            : GenerationProviderAttemptStatus.SpendPending;
+        Guid originalAttemptId;
         using (var verification = factory.CreateVerificationContext())
         {
             var attempt = Assert.Single(await verification.GenerationProviderAttempts.AsNoTracking()
                 .Where(item => item.GenerationJobId == jobId).ToListAsync());
-            Assert.Equal(
-                faultMode == PublicationCommitFaultMode.BeforeCommit
-                    ? GenerationProviderAttemptStatus.Started
-                    : GenerationProviderAttemptStatus.SpendPending,
-                attempt.Status);
+            originalAttemptId = attempt.Id;
+            Assert.Equal(expectedAttemptStatus, attempt.Status);
             Assert.False(attempt.ActualProviderCostKnown);
             Assert.Null(attempt.ActualProviderCostUsd);
 
@@ -484,15 +485,22 @@ public sealed class GenerationPublicationCommitAcknowledgementTests
             Assert.Equal(GenerationJobStatus.Succeeded, recoveredJob.Status);
             Assert.Null(recoveredJob.ClaimExpiresAt);
         }
-        Assert.Equal(1, await recoveryDb.GenerationProviderAttempts.AsNoTracking()
-            .CountAsync(item => item.GenerationJobId == jobId));
-        // Recovery makes every unresolved dispatched attempt explicitly spend-pending,
-        // whether publication was rolled back or its commit outcome was unreadable.
-        Assert.Equal(GenerationProviderAttemptStatus.SpendPending,
-            await recoveryDb.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == jobId)
-            .Select(item => item.Status)
-            .SingleAsync());
+        var recoveredAttempt = await recoveryDb.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(originalAttemptId, recoveredAttempt.Id);
+        Assert.Equal(expectedAttemptStatus, recoveredAttempt.Status);
+        Assert.False(recoveredAttempt.ProviderSpendReceiptVerified);
+        Assert.False(recoveredAttempt.ActualProviderCostKnown);
+        Assert.Null(recoveredAttempt.ActualProviderCostUsd);
+        if (faultMode == PublicationCommitFaultMode.BeforeCommit)
+        {
+            var reservation = await recoveryDb.UsageTransactions.AsNoTracking()
+                .SingleAsync(item => item.GenerationJobId == jobId);
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.False(reservation.ProviderCostKnown);
+            Assert.False(reservation.IsBillable);
+            Assert.Equal(0m, reservation.ChargedAmount);
+        }
     }
 
     private static GenerationJobWorker CreateRecoveryTestWorker(UnknownPublicationRecoveryApiFactory factory)

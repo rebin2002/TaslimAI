@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -930,7 +931,7 @@ public sealed class GenerationJobFinalizationSourceContractTests
         var cancelRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task CancelRunningAsync("));
         Assert.Contains(RunningCancellationFence, cancelRunning);
         Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Cancelled)", cancelRunning);
-        var failRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task FailAsync("));
+        var failRunning = NormalizeWhitespace(ExtractMethod(source, " FailAsync(TaslimDbContext db, IGenerationJobUsageService usage, GenerationJob job, string code, string message,"));
         Assert.Contains(RunningFailureFence, failRunning);
         Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Failed)", failRunning);
 
@@ -948,11 +949,12 @@ public sealed class GenerationJobFinalizationSourceContractTests
         Assert.Contains("job.Status == GenerationJobStatus.Running && job.ClaimExpiresAt.HasValue && job.ClaimExpiresAt < now", normalizedRecovery);
         Assert.Contains("job.Status != GenerationJobStatus.Running || job.ConcurrencyToken != expired.ConcurrencyToken || job.ClaimExpiresAt is null || job.ClaimExpiresAt >= now", normalizedRecovery);
 
-        // Single-line Running guards that are not token-fenced must not finalize a
-        // job. On current main exactly two exist and both are reads: the user-facing
-        // cancellation request filter and the expired-claim discovery scan feeding the
-        // recovery loop above. A new unfenced finalization fails this assertion.
-        var unfencedLines = source.Split('\n')
+        // Bring a wrapped status-and-token pair onto one line before inspecting the
+        // remaining guards. The only query filters without a token are the cancellation
+        // request and the scan that discovers expired claims.
+        var joinedGuards = Regex.Replace(source,
+            @"(Status == GenerationJobStatus\.Running)\s+&&\s+(\w+\.ConcurrencyToken ==)", "$1 && $2");
+        var unfencedLines = joinedGuards.Split('\n')
             .Select(line => line.Trim())
             .Where(line => line.Contains("Status == GenerationJobStatus.Running", StringComparison.Ordinal)
                 && !line.Contains("ConcurrencyToken", StringComparison.Ordinal))
@@ -960,7 +962,7 @@ public sealed class GenerationJobFinalizationSourceContractTests
         // Publication acknowledgement recovery also inspects an already loaded job and usage row.
         const string pendingPublication = "&& ((durableJob.Status == GenerationJobStatus.Running && durableUsage?.Status == UsageTransactionStatus.Pending)";
         Assert.Single(unfencedLines, line => line == pendingPublication);
-        Assert.Equal(5, unfencedLines.Count(line => line != pendingPublication));
+        Assert.Equal(2, unfencedLines.Count(line => line != pendingPublication));
         Assert.DoesNotContain(unfencedLines, line => line.Contains("ExecuteUpdateAsync", StringComparison.Ordinal));
         Assert.Contains(unfencedLines, line => line.Contains("item.Id == jobId", StringComparison.Ordinal));
         Assert.Contains(unfencedLines, line => line.Contains("ClaimExpiresAt.HasValue", StringComparison.Ordinal));

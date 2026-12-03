@@ -62,14 +62,14 @@ internal static class ResearchSocialProviderReceipt
 
         // Every possibly-dispatched attempt needs its own matching final receipt. One
         // receipt cannot be used to collapse another unknown exposure into an actual.
-        if (attempts.Any(row => row.Status == GenerationProviderAttemptStatus.NotDispatched
-                && (row.ActualProviderCostKnown || row.ProviderSpendReceiptVerified
-                    || row.ProviderSpendReceiptId is not null))
-            || attempts.Where(row => row.Status != GenerationProviderAttemptStatus.NotDispatched)
-                .Any(row => !ProviderSpendReceiptValidation.IsPersistedAndValid(row)))
+        var outcomeAttempts = attempts
+            .Where(row => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(row))
+            .ToList();
+        if (outcomeAttempts.Any(row => row.Status == GenerationProviderAttemptStatus.NotDispatched
+                || !ProviderSpendReceiptValidation.IsPersistedAndValid(row)))
             return false;
 
-        var dispatched = attempts.Where(row => row.Status != GenerationProviderAttemptStatus.NotDispatched).ToList();
+        var dispatched = outcomeAttempts;
         if (dispatched.Count == 0
             || dispatched.GroupBy(row => (row.Provider, row.ProviderAccountKey, row.ProviderSpendReceiptId))
                 .Any(group => group.Count() > 1))

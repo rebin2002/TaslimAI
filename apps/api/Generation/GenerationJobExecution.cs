@@ -254,15 +254,15 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger, Taslim
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
         if (attempts.Count == 0
-            || attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            || attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
             return (false, null);
 
         var receiptAttempts = attempts
             .Where(ProviderSpendReceiptValidation.IsPersistedAndValid)
             .ToArray();
         if (receiptAttempts.Length == 0)
-            return allowNotDispatchedOnly && attempts.All(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched)
+            return allowNotDispatchedOnly && attempts.All(ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof)
                 ? (true, null)
                 : (false, null);
 
@@ -493,9 +493,9 @@ internal static class GenerationProviderRecovery
         var attempts = await db.GenerationProviderAttempts.AsNoTracking()
             .Where(attempt => attempt.GenerationJobId == jobId)
             .ToListAsync(cancellationToken);
-        return attempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-                ? attempt.ActualProviderCostKnown || attempt.ProviderSpendReceiptVerified || attempt.ProviderSpendReceiptId is not null
-                : !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        return attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
     }
 
     internal static async Task<bool> HasDurableProofForRetryAsync(
@@ -504,9 +504,10 @@ internal static class GenerationProviderRecovery
         var attempts = await db.GenerationProviderAttempts.AsNoTracking()
             .Where(attempt => attempt.GenerationJobId == jobId)
             .ToListAsync(cancellationToken);
-        return attempts.Count > 0 && attempts.All(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-            ? !attempt.ActualProviderCostKnown && !attempt.ProviderSpendReceiptVerified && attempt.ProviderSpendReceiptId is null
-            : ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        return attempts.Count > 0 && attempts.All(attempt =>
+            ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            || (attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
     }
 
     // The caller holds a database transaction until the attempt reservation or recovery write
@@ -965,8 +966,11 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            var unresolved = isMusic && attempts.Count == 0;
-            foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched))
+            var unresolved = (isMusic && attempts.Count == 0)
+                || attempts.Any(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
+                && !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
+            foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
+                    && !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)))
             {
                 if (ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
                 {
@@ -1001,8 +1005,9 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            if (attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            if (attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                    && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
                 unresolved = true;
             if (isMusic && attempts.Any(attempt => !GenerationJobWorker.IsSafeMusicRetryEvidence(attempt)))
                 unresolved = true;
@@ -2171,9 +2176,12 @@ public sealed class GenerationJobWorker(
                 .OrderBy(item => item.AttemptNumber)
                 .ThenBy(item => item.Id)
                 .ToListAsync(cancellationToken);
-            var hasUnresolvedProviderAttempt = attempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched);
-            var unresolvedAttempts = attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-                && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)).ToList();
+            var hasUnresolvedProviderAttempt = attempts.Any(item =>
+                !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
+            var unresolvedAttempts = attempts.Where(item =>
+                !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)
+                && (item.Status == GenerationProviderAttemptStatus.NotDispatched
+                    || !ProviderSpendReceiptValidation.IsPersistedAndValid(item))).ToList();
             var unresolved = protectedProvider && unresolvedAttempts.Count > 0;
             var missingMusicAttemptEvidence = isMusic && !hasAnyMusicAttempt;
             if (missingMusicAttemptEvidence)
@@ -2223,7 +2231,8 @@ public sealed class GenerationJobWorker(
 
             AiUsageMetadata SettlementUsage()
             {
-                var verified = attempts.Where(ProviderSpendReceiptValidation.IsPersistedAndValid).ToList();
+                var verified = attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
+                    && ProviderSpendReceiptValidation.IsPersistedAndValid(item)).ToList();
                 if (verified.Count == 0) return NoSpendUsage(job);
                 var latest = verified[^1];
                 var receipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(latest);
@@ -3579,10 +3588,10 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         CancellationToken cancellationToken)
     {
         if (currentAttempt is not null)
-            return currentAttempt.Status == GenerationProviderAttemptStatus.NotDispatched ? null : currentAttempt;
+            return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt;
         return await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == jobId
-                && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+            .Where(item => item.GenerationJobId == jobId)
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
             .OrderByDescending(item => item.AttemptNumber)
             .FirstOrDefaultAsync(cancellationToken);
     }
@@ -3603,6 +3612,9 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             ?? (effectiveCode == CancellationCode(job)
                 ? "The job was cancelled."
                 : GenerationJobErrorMessages.For(effectiveCode) ?? "The job was cancelled.");
+        var attemptFailureCode = string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            ? GenerationJobErrorCodes.Cancelled
+            : effectiveCode;
         var now = DateTime.UtcNow;
         await using var finalization = await db.Database.BeginTransactionAsync(cancellationToken);
         var cancelled = await db.GenerationJobs
@@ -3635,7 +3647,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
             var receiptSettled = verifiedReceipt is not null
                 && await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
                     unresolvedAttempt, verifiedReceipt, GenerationProviderAttemptStatus.Cancelled,
-                    effectiveCode, cancellationToken);
+                    attemptFailureCode, cancellationToken);
             if (receiptSettled)
             {
                 var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(
@@ -3647,7 +3659,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
                 if (string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase))
                     MarkMusicCostSettlement(unresolvedAttempt, null, "cancelled_without_authenticated_receipt");
                 await budget.CompleteAttemptAsync(unresolvedAttempt, null, false,
-                    GenerationProviderAttemptStatus.SpendPending, effectiveCode, cancellationToken);
+                    GenerationProviderAttemptStatus.SpendPending, attemptFailureCode, cancellationToken);
                 await usage.RecordPendingTelemetryAsync(transaction, providerUsage, cancellationToken);
                 transaction.FailureCode = effectiveCode;
                 await db.SaveChangesAsync(cancellationToken);
@@ -3839,7 +3851,7 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
 
     internal static bool IsSafeMusicRetryEvidence(GenerationProviderAttempt attempt) =>
         attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-            ? HasMusicDispatchProtocol(attempt.SafeMetadataJson)
+            ? ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt) && HasMusicDispatchProtocol(attempt.SafeMetadataJson)
             : ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)
                 && string.Equals(
                     attempt.ProviderSpendReceiptKind,
