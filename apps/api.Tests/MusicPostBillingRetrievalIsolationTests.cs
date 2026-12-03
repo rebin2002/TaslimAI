@@ -15,6 +15,17 @@ using Xunit;
 
 namespace Taslim.Api.Tests;
 
+internal static class SyntheticMusicQuoteSettings
+{
+    public static void Configure(IWebHostBuilder builder)
+    {
+        builder.UseSetting("GenerationCostPricing:Currency", "USD");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-music-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:test:MusicUsdPerSecond", "0.001");
+    }
+}
+
 /// <summary>
 /// Post-billing retrieval isolation for music. Once the provider has created and billed a
 /// generation, a transport failure while fetching the finished result is a delivery problem, not a
@@ -289,6 +300,7 @@ public sealed class MusicRetrievalFailureApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        SyntheticMusicQuoteSettings.Configure(builder);
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();
@@ -305,6 +317,7 @@ public sealed class MusicOutageApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        SyntheticMusicQuoteSettings.Configure(builder);
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();
@@ -645,6 +658,7 @@ public sealed class MusicUnconfirmedSubmissionApiFactory : GenerationJobsApiFact
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        SyntheticMusicQuoteSettings.Configure(builder);
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();
@@ -739,6 +753,7 @@ public sealed class MusicPostureApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        SyntheticMusicQuoteSettings.Configure(builder);
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();

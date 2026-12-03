@@ -233,15 +233,17 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger, Taslim
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
         if (attempts.Count == 0
-            || attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            || attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                    || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
             return (false, null);
 
         var receiptAttempts = attempts
-            .Where(ProviderSpendReceiptValidation.IsPersistedAndValid)
+            .Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
             .ToArray();
         if (receiptAttempts.Length == 0)
-            return allowNotDispatchedOnly && attempts.All(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched)
+            return allowNotDispatchedOnly && attempts.All(ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof)
                 ? (true, null)
                 : (false, null);
 
@@ -919,10 +921,10 @@ public sealed class GenerationJobService(
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
             var unresolved = isMusic && attempts.Count == 0;
-            foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-                         && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted))
+            foreach (var attempt in attempts.Where(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)))
             {
-                if (ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
+                if (attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                    && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
                 {
                     if (isMusic && !GenerationJobWorker.IsSafeMusicRetryEvidence(attempt)) unresolved = true;
                     continue;
@@ -950,15 +952,14 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            if (attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && attempt.ResultClassification != GenerationBudgetService.MovieNotSubmitted
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            if (attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                    && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
                 unresolved = true;
             if (isMusic && attempts.Any(attempt => !GenerationJobWorker.IsSafeMusicRetryEvidence(attempt)))
                 unresolved = true;
 
             var settledAttempts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && attempt.ResultClassification != GenerationBudgetService.MovieNotSubmitted
                     && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
                 .ToArray();
             if (settledAttempts.Length > 0)
@@ -1662,10 +1663,8 @@ public sealed class GenerationJobService(
                 var provenNotDispatched = await MovieVideoBudgetAttempt.CompleteOwnedAsync(db, budget, cancelledJob,
                     CancellationCode(job), cancellationToken);
                 var unresolved = await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(row => row.GenerationJobId == job.Id
-                        && row.Status != GenerationProviderAttemptStatus.NotDispatched
-                        && row.Status != GenerationProviderAttemptStatus.Rejected
-                        && row.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+                    .Where(row => row.GenerationJobId == job.Id)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
                     .OrderByDescending(row => row.AttemptNumber)
                     .Take(2)
                     .ToListAsync(cancellationToken);
@@ -1727,11 +1726,10 @@ public sealed class GenerationJobService(
             .Where(attempt => attempt.GenerationJobId == job.Id)
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
-        foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && item.Status != GenerationProviderAttemptStatus.Rejected
-                    && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted))
+        foreach (var attempt in attempts.Where(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)))
         {
-            if (ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)) continue;
+            if (attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)) continue;
             if (MovieVideoBudgetAttempt.IsVideoJob(job.JobType)
                 && await MovieVideoBudgetAttempt.IsProvenUnsubmittedAsync(db, job, attempt, cancellationToken))
             {
@@ -1751,13 +1749,11 @@ public sealed class GenerationJobService(
             .Where(attempt => attempt.GenerationJobId == job.Id)
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
-        var unresolved = attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-            && attempt.Status != GenerationProviderAttemptStatus.Rejected
-            && attempt.ResultClassification != GenerationBudgetService.MovieNotSubmitted
-            && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        var unresolved = attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
         var settled = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && attempt.Status != GenerationProviderAttemptStatus.Rejected
-                && attempt.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
             .ToArray();
         var transaction = await usage.BeginAsync(job, cancellationToken: cancellationToken);
         if (unresolved)
@@ -2327,29 +2323,29 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
             var isMusic = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
             var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
             var musicAttempts = isMusic
-                ? await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(item => item.GenerationJobId == job.Id)
+                ? await db.GenerationProviderAttempts
+                    .Where(item => item.GenerationJobId == job.Id
+                        && item.JobConcurrencyToken == expired.ConcurrencyToken)
                     .OrderByDescending(item => item.AttemptNumber)
                     .ToListAsync(cancellationToken)
                 : [];
-            var hasAnyMusicAttempt = isMusic && musicAttempts.Count > 0;
+            var hasAnyMusicAttempt = isMusic && await db.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == job.Id, cancellationToken);
             var latestUnresolvedAttempt = isMusic
                 ? musicAttempts.FirstOrDefault(item => !IsSafeMusicRetryEvidence(item))
                 : null;
             var hasUnresolvedProviderAttempt = isMusic
                 ? musicAttempts.Any(item => !IsSafeMusicRetryEvidence(item))
                 : await db.GenerationProviderAttempts.AsNoTracking()
-                    .AnyAsync(item => item.GenerationJobId == job.Id
-                        && item.Status != GenerationProviderAttemptStatus.NotDispatched,
-                        cancellationToken);
+                    .Where(item => item.GenerationJobId == job.Id)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+                    .AnyAsync(cancellationToken);
             var missingMusicAttemptEvidence = isMusic && !hasAnyMusicAttempt;
 
             var unresolvedMovieAttempts = movieVideo
                 ? await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(item => item.GenerationJobId == job.Id
-                        && item.Status != GenerationProviderAttemptStatus.NotDispatched
-                        && item.Status != GenerationProviderAttemptStatus.Rejected
-                        && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+                    .Where(item => item.GenerationJobId == job.Id)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
                     .OrderBy(item => item.AttemptNumber)
                     .Take(2)
                     .ToListAsync(cancellationToken)
@@ -3696,21 +3692,12 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
         GenerationProviderAttempt? currentAttempt,
         CancellationToken cancellationToken)
     {
-        var isMusic = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
         if (currentAttempt is not null)
-        {
-            if (currentAttempt.Status == GenerationProviderAttemptStatus.NotDispatched) return null;
-            if (!isMusic && (currentAttempt.Status == GenerationProviderAttemptStatus.Rejected
-                || currentAttempt.ResultClassification == GenerationBudgetService.MovieNotSubmitted)) return null;
-            return currentAttempt;
-        }
+            return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt;
 
         var attempts = db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == job.Id
-                && item.Status != GenerationProviderAttemptStatus.NotDispatched);
-        if (!isMusic)
-            attempts = attempts.Where(item => item.Status != GenerationProviderAttemptStatus.Rejected
-                && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted);
+            .Where(item => item.GenerationJobId == job.Id)
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression);
         return await attempts.OrderByDescending(item => item.AttemptNumber).FirstOrDefaultAsync(cancellationToken);
     }
 
@@ -4027,7 +4014,8 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
 
     internal static bool IsSafeMusicRetryEvidence(GenerationProviderAttempt attempt) =>
         attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-            ? HasMusicDispatchProtocol(attempt.SafeMetadataJson)
+            ? ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                && HasMusicDispatchProtocol(attempt.SafeMetadataJson)
             : ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)
                 && string.Equals(
                     attempt.ProviderSpendReceiptKind,

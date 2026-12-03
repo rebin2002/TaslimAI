@@ -87,6 +87,41 @@ public static class ProviderSpendReceiptValidation
 {
     private const decimal MaximumStoredUsd = 9_999_999_999.99999999m;
 
+    private static readonly System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchPredicate = attempt =>
+        attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+        && !attempt.ActualProviderCostKnown
+        && attempt.ActualProviderCostUsd == null
+        && !attempt.ProviderSpendReceiptVerified
+        && attempt.ProviderSpendReceiptId == null
+        && attempt.ProviderSpendReceiptDigest == null
+        && attempt.ProviderSpendReceiptKind == null
+        && attempt.ProviderSpendReceiptCurrency == null
+        && attempt.ProviderSpendReceiptSource == null
+        && attempt.ProviderSpendReceiptVerifiedAt == null
+        && attempt.ProviderExecutionId == null;
+
+    private static readonly Func<GenerationProviderAttempt, bool> DurableCleanNonDispatchCheck =
+        DurableCleanNonDispatchPredicate.Compile();
+
+    private static readonly System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> NotDurableCleanNonDispatchPredicate =
+        System.Linq.Expressions.Expression.Lambda<Func<GenerationProviderAttempt, bool>>(
+            System.Linq.Expressions.Expression.Not(DurableCleanNonDispatchPredicate.Body),
+            DurableCleanNonDispatchPredicate.Parameters);
+
+    /// <summary>
+    /// Only a durable NotDispatched row with no actual-cost claim, receipt metadata, or
+    /// provider execution identifier proves non-submission. Preallocated attempt IDs,
+    /// idempotency/finalization keys, selected provider/account, and estimates are allowed.
+    /// </summary>
+    public static bool HasDurableCleanNonDispatchProof(GenerationProviderAttempt attempt) =>
+        DurableCleanNonDispatchCheck(attempt);
+
+    public static System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchExpression =>
+        DurableCleanNonDispatchPredicate;
+
+    public static System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> NotDurableCleanNonDispatchExpression =>
+        NotDurableCleanNonDispatchPredicate;
+
     public static bool IsPersistedAndValid(GenerationProviderAttempt attempt) =>
         attempt.ProviderSpendReceiptVerified
         && attempt.ActualProviderCostKnown

@@ -553,7 +553,7 @@ public sealed class MovieSelectiveRegenerationAdmissionTests
             Assert.False(await db.MovieVideoProviderExecutions.AnyAsync(row => row.GenerationJobId == job.Id));
             var nextClaimStartedAt = DateTime.UtcNow;
             var next = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = job.WorkspaceId, ProjectId = job.ProjectId,
-                CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.MusicGenerate,
+                CreatedByUserId = job.CreatedByUserId, JobType = GenerationJobTypes.MovieClipGenerate,
                 Status = GenerationJobStatus.Running, EstimatedProviderCostKnown = true,
                 EstimatedProviderCostUsd = amount, StartedAt = nextClaimStartedAt,
                 ClaimExpiresAt = nextClaimStartedAt.AddMinutes(2), CreatedAt = nextClaimStartedAt };
@@ -565,7 +565,7 @@ public sealed class MovieSelectiveRegenerationAdmissionTests
                 next.ProjectId,
                 null,
                 $"generation:{next.Id:N}",
-                UsageFeature.Music,
+                UsageFeature.Movie,
                 generationJobId: next.Id,
                 estimatedProviderCostUsd: amount,
                 costEstimateJson: JsonSerializer.Serialize(new

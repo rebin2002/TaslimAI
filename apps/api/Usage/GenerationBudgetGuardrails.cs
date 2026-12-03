@@ -240,9 +240,9 @@ public sealed class GenerationBudgetService(
         var isMusicJob = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
         if (priorAttempts.Any(item => isMusicJob
                 ? !IsSafeForNextMusicAttempt(item, isMusic: true)
-                : item.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && item.ResultClassification != MovieNotSubmitted
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
+                : !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)
+                    && (item.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(item))))
         {
             if (attemptStart is not null) await attemptStart.RollbackAsync(cancellationToken);
             throw new GenerationBudgetRejectedException(
@@ -252,8 +252,8 @@ public sealed class GenerationBudgetService(
         if (isMusicJob && job.RetryOfJobId.HasValue)
             await EnsureMusicRetryLineageSafeAsync(job, cancellationToken);
         var nextAttemptNumber = priorAttempts.Count == 0 ? 1 : priorAttempts.Max(item => item.AttemptNumber) + 1;
-        var billablePriorAttempts = priorAttempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-            && item.ResultClassification != MovieNotSubmitted).ToArray();
+        var billablePriorAttempts = priorAttempts
+            .Where(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)).ToArray();
         var cumulativeProviderCost = billablePriorAttempts.Sum(item => ProviderSpendReceiptValidation.IsPersistedAndValid(item)
             ? item.ActualProviderCostUsd.GetValueOrDefault()
             : item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd.GetValueOrDefault() : 0m);
@@ -298,8 +298,8 @@ public sealed class GenerationBudgetService(
         if (string.IsNullOrWhiteSpace(accountScopeKey) || accountScopeKey.Length > 180 || accountScopeKey.Any(char.IsControl))
             accountScopeKey = null;
         var canVerifySpend = accountScopeKey is not null && verifierCount == 1;
-        var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-            && item.ResultClassification != MovieNotSubmitted);
+        var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item =>
+            !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
         if (verifierCount > 1 || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt))
             throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (!canVerifySpend)
@@ -367,7 +367,8 @@ public sealed class GenerationBudgetService(
     private static bool IsSafeForNextMusicAttempt(GenerationProviderAttempt attempt, bool isMusic)
     {
         if (attempt.Status == GenerationProviderAttemptStatus.NotDispatched)
-            return !isMusic || HasMusicDispatchProtocol(attempt.SafeMetadataJson);
+            return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                && (!isMusic || HasMusicDispatchProtocol(attempt.SafeMetadataJson));
 
         if (!ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
             return false;
@@ -453,8 +454,8 @@ public sealed class GenerationBudgetService(
         if (excludedReservation.HasValue)
             attempts = attempts.Where(row => row.GenerationJobId != job.Id || row.Id != excludedReservation.Value);
         var priorAttempts = await attempts.Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
-        var billablePriorAttempts = priorAttempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-            && item.ResultClassification != MovieNotSubmitted).ToArray();
+        var billablePriorAttempts = priorAttempts
+            .Where(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)).ToArray();
         var snapshot = new GenerationBudgetSnapshot(
             billablePriorAttempts.Length,
             billablePriorAttempts.Sum(item => ProviderSpendReceiptValidation.IsPersistedAndValid(item)
@@ -848,10 +849,10 @@ public sealed class GenerationBudgetService(
                 && (reservation.GenerationJobId == null || reservation.GenerationJobId != currentJobId)
                 && reservation.EstimatedProviderCostUsd.HasValue
                 && reservation.EstimatedProviderCostUsd.Value >= 0m
-                && !db.GenerationProviderAttempts.Any(attempt =>
-                    attempt.GenerationJobId == reservation.GenerationJobId
-                    && attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && attempt.ResultClassification != MovieNotSubmitted))
+                && !db.GenerationProviderAttempts
+                    .Where(attempt => attempt.GenerationJobId == reservation.GenerationJobId)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+                    .Any())
             .Select(reservation => reservation.EstimatedProviderCostUsd!.Value);
 
         decimal queuedReservationExposure = 0m;
@@ -870,8 +871,9 @@ public sealed class GenerationBudgetService(
         CancellationToken cancellationToken,
         bool includeOverruns = false)
     {
-        attempts = attempts.Where(attempt => attempt.ResultClassification != MovieNotSubmitted);
-        var verifiedAttempts = attempts.Where(attempt => attempt.ProviderSpendReceiptVerified
+        attempts = attempts.Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression);
+        var verifiedAttempts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && attempt.ProviderSpendReceiptVerified
                 && attempt.ActualProviderCostKnown
                 && attempt.ActualProviderCostUsd.HasValue
                 && attempt.ActualProviderCostUsd.Value >= 0m
@@ -895,8 +897,7 @@ public sealed class GenerationBudgetService(
                 && attempt.EstimatedProviderCostUsd.Value > attempt.ActualProviderCostUsd!.Value
                     ? attempt.EstimatedProviderCostUsd.Value : attempt.ActualProviderCostUsd!.Value)
             : verifiedAttempts.Select(attempt => attempt.ActualProviderCostUsd!.Value);
-        var held = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && !verifiedAttempts.Select(verifiedAttempt => verifiedAttempt.Id).Contains(attempt.Id)
+        var held = attempts.Where(attempt => !verifiedAttempts.Select(verifiedAttempt => verifiedAttempt.Id).Contains(attempt.Id)
                 && attempt.EstimatedProviderCostKnown
                 && attempt.EstimatedProviderCostUsd.HasValue
                 && attempt.EstimatedProviderCostUsd.Value >= 0m)
