@@ -160,6 +160,8 @@ public sealed class OpenAiResearchSearchProvider(
             ["model"] = string.IsNullOrWhiteSpace(options.SearchModel) ? settings.SearchModel : options.SearchModel,
             ["tools"] = new object[] { BuildWebSearchTool(request) },
             ["tool_choice"] = "required",
+            ["max_tool_calls"] = options.MaxSearchToolCalls,
+            ["max_output_tokens"] = options.MaxOutputTokens,
             ["include"] = new[] { "web_search_call.action.sources" },
             ["input"] = BuildInput(request),
         };
@@ -219,6 +221,7 @@ public sealed class OpenAiResearchSearchProvider(
             ["type"] = "web_search",
             ["search_context_size"] = request.Input.Depth.Equals("deep", StringComparison.OrdinalIgnoreCase) ? "high" : request.Input.Depth.Equals("quick", StringComparison.OrdinalIgnoreCase) ? "low" : "medium",
             ["external_web_access"] = true,
+            ["return_token_budget"] = "default",
         };
         var filters = BuildFilters(request.Preferences);
         if (filters is not null) tool["filters"] = filters;
@@ -375,11 +378,16 @@ public sealed class OpenAiResearchSearchProvider(
     private static Uri BuildResponsesUrl(string baseUrl) => new Uri($"{(string.IsNullOrWhiteSpace(baseUrl) ? "https://api.openai.com/v1" : baseUrl.TrimEnd('/'))}/responses", UriKind.Absolute);
 }
 
-public sealed class AiResearchReportProvider(IChatCompletionService completion, IResearchPromptBuilder promptBuilder) : IResearchReportProvider
+public sealed class AiResearchReportProvider(
+    IChatCompletionService completion,
+    IResearchPromptBuilder promptBuilder,
+    AiChatCostEstimator? costEstimator = null) : IResearchReportProvider
 {
     public async Task<ResearchReportProviderResult> GenerateAsync(ResearchReportPrompt prompt, ResearchGenerationOptions options, CancellationToken cancellationToken = default)
     {
         var request = new AiChatRequest([new AiChatMessage("user", promptBuilder.Build(prompt, options))], "You are Taslim Research Studio. Return only the required JSON research draft.", options.ReportTier, MaxOutputTokens: options.MaxOutputTokens, StructuredOutput: ResearchStructuredOutput.Spec);
+        if (costEstimator is not null && !costEstimator.Estimate(request).IsKnown)
+            throw new ResearchContextLimitException();
         var result = await completion.CompleteAsync(request, cancellationToken);
         ResearchDraft draft;
         try { draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new ResearchOutputValidationException(); }

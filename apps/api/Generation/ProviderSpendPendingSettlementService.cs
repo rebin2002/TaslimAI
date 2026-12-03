@@ -11,7 +11,8 @@ namespace Taslim.Api.Generation;
 /// This service never infers cost or account identity: it requires a durable per-attempt
 /// account scope and delegates evidence authentication and correlation to the configured
 /// provider receipt verifier. The reservation is completed only after every possibly
-/// dispatched attempt for the successful job has a persisted authenticated receipt.
+/// dispatched or contradictory attempt for the successful job has a persisted authenticated receipt;
+/// a canonical durable clean-nondispatch proof excludes that attempt from the receipt requirement.
 /// </summary>
 public sealed class ProviderSpendPendingSettlementService(
     TaslimDbContext db,
@@ -28,10 +29,11 @@ public sealed class ProviderSpendPendingSettlementService(
         // the reconciler is scoped and recreated for each worker recovery sweep, fairness must
         // live on the attempt row rather than in process-local state.
         var candidateAttempts = await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && attempt.ProviderAccountKey != null
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+            .Where(attempt => attempt.ProviderAccountKey != null
                 && (attempt.Status == GenerationProviderAttemptStatus.SpendPending
                     || attempt.Status == GenerationProviderAttemptStatus.Started
+                    || attempt.Status == GenerationProviderAttemptStatus.NotDispatched
                     || !attempt.ProviderSpendReceiptVerified)
                 && attempt.GenerationJob.Status == GenerationJobStatus.Succeeded)
             .OrderBy(attempt => attempt.ProviderSpendReceiptLastCheckedAt)
@@ -60,8 +62,8 @@ public sealed class ProviderSpendPendingSettlementService(
                 // below still requires proof for every possibly dispatched attempt on the job.
                 var observedAttempts = await db.GenerationProviderAttempts.AsNoTracking()
                     .Where(item => item.GenerationJobId == candidate.GenerationJobId
-                        && attemptIds.Contains(item.Id)
-                        && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+                        && attemptIds.Contains(item.Id))
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
                     .OrderBy(item => item.AttemptNumber)
                     .ThenBy(item => item.Id)
                     .ToListAsync(cancellationToken);
@@ -69,6 +71,14 @@ public sealed class ProviderSpendPendingSettlementService(
                 foreach (var observedAttempt in observedAttempts)
                 {
                     if (ProviderSpendReceiptValidation.IsPersistedAndValid(observedAttempt)) continue;
+
+                    // A contradictory NotDispatched status cannot be authenticated as spend by
+                    // the normal dispatch verifier; keep it unknown and hold the reservation.
+                    if (observedAttempt.Status == GenerationProviderAttemptStatus.NotDispatched)
+                    {
+                        await MarkReceiptCheckAsync(observedAttempt, cancellationToken);
+                        continue;
+                    }
 
                     // A missing durable account scope is not inferable from provider metadata.
                     // Rotate the row for fairness, but do not call a verifier without scope.
@@ -128,8 +138,8 @@ public sealed class ProviderSpendPendingSettlementService(
                 }
 
                 var currentAttempts = await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(item => item.GenerationJobId == candidate.GenerationJobId
-                        && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+                    .Where(item => item.GenerationJobId == candidate.GenerationJobId)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
                     .OrderBy(item => item.AttemptNumber)
                     .ThenBy(item => item.Id)
                     .ToListAsync(cancellationToken);
@@ -149,8 +159,8 @@ public sealed class ProviderSpendPendingSettlementService(
                 }
 
                 var settledAttempts = await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(item => item.GenerationJobId == candidate.GenerationJobId
-                        && item.Status != GenerationProviderAttemptStatus.NotDispatched)
+                    .Where(item => item.GenerationJobId == candidate.GenerationJobId)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
                     .OrderBy(item => item.AttemptNumber)
                     .ThenBy(item => item.Id)
                     .ToListAsync(cancellationToken);
@@ -158,7 +168,7 @@ public sealed class ProviderSpendPendingSettlementService(
                     || settledAttempts.Any(item => !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
                 {
                     // Preserve any individually verified receipts while keeping the complete
-                    // customer reservation pending until every dispatched attempt is proven.
+                    // customer reservation pending until every attempt without clean-nondispatch proof is proven.
                     await transaction.CommitAsync(cancellationToken);
                     continue;
                 }

@@ -7,6 +7,7 @@ public sealed class ResearchGenerationOptions
     public bool UserProvidedSourcesEnabled { get; set; } = true;
     public string SearchModel { get; set; } = "gpt-5.5";
     public string ReportTier { get; set; } = "Smart";
+    public int MaxSearchToolCalls { get; set; } = 1;
     public int MaxQuestionCharacters { get; set; } = 8_000;
     public int MaxAttachments { get; set; } = 5;
     public int MaxSourceCount { get; set; } = 16;
