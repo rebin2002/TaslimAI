@@ -122,6 +122,8 @@ ASP.NET Core Identity issues an HttpOnly `taslim.auth` cookie. In Production it 
 
 The API allows only configured origins and uses `AllowCredentials()`; wildcard CORS is not used. Private resources are authorized through Workspace membership. Projects are never directly owned by the browser user, and no authentication token is stored in localStorage.
 
+The login page links to a complete Identity password-recovery flow. Recovery is disabled until the API service has a TLS SMTP sender configured; deployment settings and security details are in [docs/PASSWORD_RECOVERY.md](docs/PASSWORD_RECOVERY.md).
+
 ### Railway HTTPS forwarding
 
 Railway terminates TLS at its ingress proxy, so the API uses ASP.NET Core Forwarded Headers Middleware to consume one `X-Forwarded-Proto` hop before exception handling, CORS, authentication, authorization, or antiforgery. Production processes only the forwarded scheme, with `ForwardLimit=1`, and preserves `CookieSecurePolicy.Always` for both auth and CSRF cookies. Local development remains direct HTTP with the existing `SameAsRequest` development policy.
@@ -278,7 +280,7 @@ Not included: Anthropic, Gemini, automatic cross-provider fallback, Movie, Voice
 
 Batch 3.3 adds the extensible `UsageTransaction` ledger and the `AddUsageLedger` migration. Chat creates one workspace-scoped pending transaction per `RequestId` and `Chat` feature, then marks it Completed only after provider success and usage metadata are known. Failed generations remain Failed with zero customer charge. Provider cost is calculated with the existing AI model catalog; no prices are duplicated in the ledger layer, and no real customer billing or payment gateway is active.
 
-Authenticated workspace usage endpoints are available at `GET /api/workspaces/{workspaceId}/usage/summary` and `GET /api/workspaces/{workspaceId}/usage?page=1&pageSize=20`. The Account page links to `/account/usage`, which shows localized English, Arabic, and Kurdish Sorani totals and paginated history. Normal usage responses intentionally omit provider costs, provider names, model names, pricing snapshots, and anomaly metadata. Admin-only `/api/admin/usage/*` endpoints and `/account/admin/usage` expose those internal fields only after server-side `TaslimAdministrator` role authorization. Configure optional role bootstrap emails under `Admin:BootstrapEmails` during a migration-enabled startup; no default administrator is created.
+Authenticated workspace usage endpoints are available at `GET /api/workspaces/{workspaceId}/usage/summary` and `GET /api/workspaces/{workspaceId}/usage?page=1&pageSize=20`. The Account page links to `/account/usage`, which shows localized English, Arabic, and Kurdish Sorani totals and paginated history. Normal usage responses intentionally omit provider costs, provider names, model names, pricing snapshots, and anomaly metadata. Admin-only `/api/admin/usage/*` endpoints and `/account/admin/usage` expose those internal fields only after server-side `TaslimAdministrator` role authorization. During migration-enabled startup, `Admin:BootstrapEmails` can designate already-registered accounts whose email is confirmed. See the administrator provisioning and rollout requirements in `docs/USAGE_ACCOUNTING_ARCHITECTURE.md`.
 
 ## Batch 3.4 memory and project context
 

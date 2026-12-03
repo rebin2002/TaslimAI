@@ -12,7 +12,7 @@ namespace Taslim.Api.Controllers;
 [ApiController]
 [Authorize]
 [Route("api/movie-studio")]
-public sealed class MovieStudioController(IMovieStudioService movies, IMovieProductionComplexityService complexity, IMovieDurationBudgetService durationBudgets, IMovieGuideService guides, IMovieStoryService stories, IMovieStoryCastService storyCast, IMovieCharacterContinuityService continuity, IMovieWorldContinuityService worldContinuity, IMovieProductionContinuityService productionContinuity, IMovieProductionReferencePackageService productionReferences, IMovieProductionPreflightService productionPreflight, IMovieTimelineService timeline, IMovieTimelineTransitionService transitionEdits, IMovieTakeSelectService takeSelects, IMovieShotExecutionService shotExecution, MovieAuthorizationService authorization, MovieShotImportanceService shotImportance, IMovieCinematographyPlanningService cinematographyPlanning, IMovieCharacterProductionSheetService productionSheets, IMovieLocationGeographySheetService geographySheets, IMoviePropBibleService propBible, IMovieReferenceReadinessService referenceReadiness, IMovieMissingInsertPlannerService insertPlanner) : ControllerBase
+public sealed class MovieStudioController(IMovieStudioService movies, IMovieProductionComplexityService complexity, IMovieDurationBudgetService durationBudgets, IMovieGuideService guides, IMovieStoryService stories, IMovieStoryCastService storyCast, IMovieCharacterContinuityService continuity, IMovieWorldContinuityService worldContinuity, IMovieProductionContinuityService productionContinuity, IMovieProductionReferencePackageService productionReferences, IMovieProductionPreflightService productionPreflight, IMovieTimelineService timeline, IMovieTimelineTransitionService transitionEdits, IMovieTakeSelectService takeSelects, IMovieShotExecutionService shotExecution, MovieAuthorizationService authorization, MovieShotImportanceService shotImportance, IMovieCinematographyPlanningService cinematographyPlanning, IMovieCharacterProductionSheetService productionSheets, IMovieLocationGeographySheetService geographySheets, IMoviePropBibleService propBible, IMovieReferenceReadinessService referenceReadiness, IMovieMissingInsertPlannerService insertPlanner, IMovieMissingInsertDecisionService insertDecisions) : ControllerBase
 {
     [HttpGet("cinematography/presets")]
     public IActionResult CinematographyPresets() => Ok(CinematographyPresetCatalog.All);
@@ -72,6 +72,12 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
             var result = await transitionEdits.ApplyAsync(GetUserId(), id, request, cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_TIMELINE_NOT_FOUND", "Movie timeline not found.") : Ok(result);
         }
+        // The transition-edit service enforces the project-scoped Movie Edit authority with
+        // the fail-closed collaboration guard, which throws on denial. Map that authorization
+        // outcome to a 403 with the established MOVIE_PERMISSION_DENIED code, matching
+        // MovieFinalAssembly, MovieStudioV2 and the caption-cue boundary, instead of letting a
+        // permission decision surface as an unhandled 500.
+        catch (MovieCollaborationForbiddenException exception) { return ApiResults.Error(this, 403, "MOVIE_PERMISSION_DENIED", exception.Message); }
         catch (MovieTimelineValidationException exception)
         {
             return ApiResults.Error(this, exception.Code == MovieTimelineValidationCodes.TimelineVersionConflict ? 409 : 400, exception.Code, exception.Message);
@@ -117,7 +123,52 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
             var result = await insertPlanner.GetAsync(GetUserId(), id, revisionId, cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
         }
-        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
+        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
+    }
+
+    [HttpGet("projects/{id:guid}/insert-planner/decisions")]
+    public async Task<IActionResult> GetMissingInsertDecisions(Guid id, CancellationToken cancellationToken)
+    {
+        var result = await insertDecisions.ListAsync(GetUserId(), id, cancellationToken);
+        return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
+    }
+
+    [HttpPost("projects/{id:guid}/insert-planner/decisions")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> MaterializeMissingInsertDecisions(Guid id, MovieMissingInsertMaterializeRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await insertDecisions.MaterializeAsync(GetUserId(), id, request, cancellationToken);
+            return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
+        }
+        catch (MovieMissingInsertPlannerException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
+        catch (MovieMissingInsertDecisionException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
+    }
+
+    [HttpPost("insert-planner/decisions/{decisionId:guid}/review")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> ReviewMissingInsertDecision(Guid decisionId, MovieMissingInsertReviewRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await insertDecisions.ReviewAsync(GetUserId(), decisionId, request, cancellationToken);
+            return result is null ? ApiResults.Error(this, 404, "MOVIE_INSERT_DECISION_NOT_FOUND", "Missing-insert decision not found.") : Ok(result);
+        }
+        catch (MovieMissingInsertDecisionException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
+    }
+
+    [HttpPost("insert-planner/decisions/{decisionId:guid}/apply")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> ApplyMissingInsertDecision(Guid decisionId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await insertDecisions.ApplyAsync(GetUserId(), decisionId, cancellationToken);
+            return result is null ? ApiResults.Error(this, 404, "MOVIE_INSERT_DECISION_NOT_FOUND", "Missing-insert decision not found.") : Ok(result);
+        }
+        catch (MovieMissingInsertDecisionException exception) { return ApiResults.Error(this, exception.IsConflict ? 409 : 400, exception.Code, exception.Message); }
+        catch (MovieTimelineValidationException exception) { return ApiResults.Error(this, 409, exception.Code, exception.Message); }
     }
 
     [HttpPost("projects/{id:guid}/timeline/revisions")]
@@ -129,7 +180,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
             var result = await timeline.CreateRevisionAsync(GetUserId(), id, request, cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
         }
-        catch (MovieTimelineValidationException exception) { return ApiResults.Error(this, exception.Code == MovieTimelineErrors.Locked ? 409 : 400, exception.Code, exception.Message); }
+        catch (MovieTimelineValidationException exception) { return ApiResults.Error(this, exception.Code is MovieTimelineErrors.Locked or MovieTimelineErrors.Stale ? 409 : 400, exception.Code, exception.Message); }
     }
 
     [HttpPost("projects/{id:guid}/timeline/transitions")]
@@ -141,7 +192,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
             var result = await timeline.ApplyTransitionEditAsync(GetUserId(), id, request, cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_TIMELINE_NOT_FOUND", "Movie timeline not found.") : Ok(result);
         }
-        catch (MovieTimelineValidationException exception) { return ApiResults.Error(this, exception.Code == MovieTimelineErrors.Locked ? 409 : 400, exception.Code, exception.Message); }
+        catch (MovieTimelineValidationException exception) { return ApiResults.Error(this, exception.Code is MovieTimelineErrors.Locked or MovieTimelineErrors.Stale ? 409 : 400, exception.Code, exception.Message); }
     }
 
     [HttpPost("timeline/revisions/{revisionId:guid}/tracks")]

@@ -30,6 +30,17 @@ internal sealed class AutopilotCycleContext
 
     public int EventsSkipped { get; set; }
 
+    public bool EventDrainBudgetExhausted { get; set; }
+
+    public bool RunAdvanceBudgetExhausted { get; set; }
+
+    public HashSet<Guid> DeferredRunIds { get; } = [];
+
+
+    public HashSet<Guid> PendingAdvanceRunIds { get; } = [];
+
+    public AutopilotLockHandle? ActiveWaveLease { get; set; }
+
     public string Outcome { get; set; } = "idle";
 
     public string? Reason { get; set; }
@@ -65,9 +76,14 @@ public sealed class AutopilotOrchestrator(
     IAutopilotNextWaveService nextWaves,
     AutopilotOptions options,
     TimeProvider timeProvider,
-    ILogger<AutopilotOrchestrator> logger) : IAutopilotOrchestrator
+    ILogger<AutopilotOrchestrator> logger,
+    Action? notifyCommittedEvent = null) : IAutopilotOrchestrator
 {
+    private const int MaxEventDrainPagesPerCycle = 4;
+    private const int MaxDeferredRunAdvancesPerCycle = 100;
+    private const string PendingRunAdvanceStatusDetail = "completion_event_pending_advance:";
     private readonly AutopilotOptions settings = options;
+    private readonly Action eventNotifier = notifyCommittedEvent ?? AutopilotEventDispatchSignal.NotifyCommittedEvent;
 
     public async Task<AutopilotCycleResult> ProcessPendingEventsAsync(CancellationToken cancellationToken = default)
     {
@@ -75,32 +91,39 @@ public sealed class AutopilotOrchestrator(
         var control = await EnsureControlAsync(cancellationToken);
         if (!await CanRunAsync(control, context, cancellationToken)) return context.ToResult(settings);
 
-        var now = UtcNow();
-        var pending = await db.AutopilotEvents.AsNoTracking()
-            .Where(item => item.Status == AutopilotEventStatuses.Queued
-                || item.Status == AutopilotEventStatuses.Received)
-            .Where(item => item.NextAttemptAt == null || item.NextAttemptAt <= now)
-            .OrderBy(item => item.ReceivedAt)
-            .Take(Math.Max(1, settings.MaxConcurrency))
-            .Select(item => item.Id)
-            .ToListAsync(cancellationToken);
-
-        if (pending.Count == 0)
+        await DrainPendingEventsAsync(context, cancellationToken);
+        if (await HasUnprocessedEventsAsync(cancellationToken))
         {
-            context.Outcome = "idle";
-            context.Reason = "no_pending_events";
+            DeferForPendingEvents(context, "unprocessed_completion_events_remain");
             return context.ToResult(settings);
         }
 
-        var processed = 0;
-        foreach (var eventId in pending)
+        await AdvanceDeferredRunsAsync(context, cancellationToken);
+        if (await HasUnprocessedEventsAsync(cancellationToken))
         {
-            var result = await ProcessEventInternalAsync(eventId, context, cancellationToken);
-            if (result) processed++;
+            DeferForPendingEvents(context, "completion_event_arrived_before_launch");
+            return context.ToResult(settings);
+        }
+        if (await HasPendingRunAdvancesAsync(context, cancellationToken))
+        {
+            context.Outcome = "drain_deferred";
+            context.Reason = "completion_run_advancement_deferred";
+            return context.ToResult(settings);
         }
 
-        context.Outcome = processed > 0 ? "cycles_completed" : "idle";
-        context.Reason ??= processed > 0 ? null : "no_events_advanced";
+        // Also run on an empty queue: after a crash between event commit and
+        // release/launch, the existing service can recover processed events here.
+        MergeNextWave(context, await nextWaves.ReconcileLaunchesAsync(cancellationToken));
+        if (await HasUnprocessedEventsAsync(cancellationToken))
+        {
+            context.Outcome = "drain_deferred";
+            context.Reason = "completion_event_arrived_before_launch";
+            return context.ToResult(settings);
+        }
+        MergeNextWave(context, await nextWaves.TryLaunchNextWavesAsync(cancellationToken));
+
+        context.Outcome = context.EventsProcessed > 0 ? "cycles_completed" : "idle";
+        context.Reason ??= context.EventsProcessed > 0 ? null : "no_pending_events";
         return context.ToResult(settings);
     }
 
@@ -110,7 +133,40 @@ public sealed class AutopilotOrchestrator(
         var control = await EnsureControlAsync(cancellationToken);
         if (!await CanRunAsync(control, context, cancellationToken)) return context.ToResult(settings);
         context.EventsExamined = 1;
-        await ProcessEventInternalAsync(eventId, context, cancellationToken);
+        await ProcessEventInternalAsync(eventId, context, cancellationToken, allowLockContentionRetry: true);
+
+        if (context.EventsProcessed > 0)
+        {
+            await DrainPendingEventsAsync(context, cancellationToken);
+            if (await HasUnprocessedEventsAsync(cancellationToken))
+            {
+                DeferForPendingEvents(context, "unprocessed_completion_events_remain");
+                return context.ToResult(settings);
+            }
+
+            await AdvanceDeferredRunsAsync(context, cancellationToken);
+            if (await HasUnprocessedEventsAsync(cancellationToken))
+            {
+                DeferForPendingEvents(context, "completion_event_arrived_before_launch");
+                return context.ToResult(settings);
+            }
+            if (await HasPendingRunAdvancesAsync(context, cancellationToken))
+            {
+                context.Outcome = "drain_deferred";
+                context.Reason = "completion_run_advancement_deferred";
+                return context.ToResult(settings);
+            }
+
+            MergeNextWave(context, await nextWaves.ReconcileLaunchesAsync(cancellationToken));
+            if (await HasUnprocessedEventsAsync(cancellationToken))
+            {
+                context.Outcome = "drain_deferred";
+                context.Reason = "completion_event_arrived_before_launch";
+                return context.ToResult(settings);
+            }
+            MergeNextWave(context, await nextWaves.TryLaunchNextWavesAsync(cancellationToken));
+        }
+
         context.Outcome = context.EventsProcessed > 0 ? "cycle_completed" : context.Outcome;
         return context.ToResult(settings);
     }
@@ -180,88 +236,316 @@ public sealed class AutopilotOrchestrator(
         if (staleEvents.Count > 0 || expiredClaims.Count > 0)
             await FlushAsync(context, cancellationToken);
 
+        context.EventsExamined += staleEvents.Count + expiredClaims.Count;
+        context.EventsProcessed += recovered;
+        context.Reason = reason;
+
+        // Recover durable completions before re-driving stalled runs or checking
+        // next-wave eligibility. A per-query page is bounded by MaxConcurrency;
+        // the loop does not launch until no queued/received work remains.
+        await DrainPendingEventsAsync(context, cancellationToken);
+        if (await HasUnprocessedEventsAsync(cancellationToken))
+        {
+            context.Outcome = "reconciliation_deferred";
+            context.Reason = PendingEventDeferralReason(context, "unprocessed_completion_events_remain");
+            return context.ToResult(settings);
+        }
+
         // A wave whose tasks are all terminal but whose run never advanced means the
-        // completion event was lost. Re-drive the run state machine from evidence.
-        // The pass is bounded twice over: a run is only re-driven until the documented
-        // watchdog budget is spent, and the pending-event test is evaluated against a
-        // materialized status list, because membership of a set-shaped constant cannot
-        // be translated to SQL, and an untranslatable predicate aborts this whole cycle.
+        // completion event was lost. Re-drive only after the durable queue drain, and
+        // keep the current-main provider-translation and attempt-budget safeguards.
         var terminalEventStatuses = AutopilotEventStatuses.Terminal.ToArray();
         var maxRunReconciliations = Math.Max(1, settings.MaxWatchdogReconciliations);
-        var stalledRuns = db.AutopilotRuns
+        // A wave whose event was recovered in this pass already had its evidence
+        // reconciled. Let the next watchdog pass decide if the run is still stale.
+        var wavesWithRecoveredEvents = staleEvents.Concat(expiredClaims)
+            .Select(item => item.WaveKey?.Trim())
+            .Where(key => !string.IsNullOrEmpty(key))
+            .ToHashSet(StringComparer.Ordinal);
+        var stalledRuns = await db.AutopilotRuns
             .Where(item => item.State == AutopilotRunStates.AwaitingEvents || item.State == AutopilotRunStates.InProgress)
             .Where(item => item.LastEventAt != null && item.LastEventAt < staleBefore)
-            .Where(item => item.ReconciliationCount < maxRunReconciliations);
-        var candidates = await stalledRuns.OrderBy(item => item.UpdatedAt)
-            .Select(item => new { item.Id, item.WaveKey, item.State })
+            .Where(item => item.ReconciliationCount < maxRunReconciliations)
+            .OrderBy(item => item.UpdatedAt)
             .Take(100)
             .ToListAsync(cancellationToken);
 
-        foreach (var candidate in candidates)
+        foreach (var run in stalledRuns)
         {
-            // The database keeps the acquired lock row write-locked through commit. A failed
-            // release or interrupted recovery rolls back the lease, run, handoff and audit together.
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            var lease = await locks.AcquireAsync(EfAutopilotLockService.WaveResource(candidate.WaveKey), "autopilot-watchdog", cancellationToken);
-            if (!lease.IsAcquired)
+            if (wavesWithRecoveredEvents.Contains(run.WaveKey.Trim())) continue;
+            var hasPendingEvent = await db.AutopilotEvents.AsNoTracking()
+                .AnyAsync(item => item.WaveKey != null && item.WaveKey.Trim() == run.WaveKey
+                    && !terminalEventStatuses.Contains(item.Status), cancellationToken);
+            if (hasPendingEvent) continue;
+            MarkRunAdvancePending(run);
+            context.DeferredRunIds.Add(run.Id);
+        }
+        if (stalledRuns.Count > 0)
+            await FlushAsync(context, cancellationToken);
+
+        await AdvanceDeferredRunsAsync(context, cancellationToken);
+        if (await HasUnprocessedEventsAsync(cancellationToken))
+        {
+            context.Outcome = "reconciliation_deferred";
+            context.Reason = PendingEventDeferralReason(context, "completion_event_arrived_before_launch");
+            return context.ToResult(settings);
+        }
+        if (await HasPendingRunAdvancesAsync(context, cancellationToken))
+        {
+            context.Outcome = "reconciliation_deferred";
+            context.Reason = "completion_run_advancement_deferred";
+            return context.ToResult(settings);
+        }
+
+        // Poll/reconcile only after completion intake is drained, then make one
+        // next-wave pass. This path is shared by the administrator /reconcile route.
+        MergeNextWave(context, await nextWaves.ReconcileLaunchesAsync(cancellationToken));
+        if (await HasUnprocessedEventsAsync(cancellationToken))
+        {
+            context.Outcome = "reconciliation_deferred";
+            context.Reason = "completion_event_arrived_before_launch";
+            return context.ToResult(settings);
+        }
+        MergeNextWave(context, await nextWaves.TryLaunchNextWavesAsync(cancellationToken));
+
+        context.Outcome = recovered > 0 || context.EventsProcessed > 0 ? "reconciled" : "no_reconciliation_needed";
+        return context.ToResult(settings);
+    }
+
+    private async Task DrainPendingEventsAsync(AutopilotCycleContext context, CancellationToken cancellationToken)
+    {
+        var pageSize = Math.Clamp(settings.MaxConcurrency, 1, 20);
+        var eventBudget = pageSize * MaxEventDrainPagesPerCycle;
+        var examined = 0;
+
+        while (examined < eventBudget)
+        {
+            var now = UtcNow();
+            var pending = await db.AutopilotEvents.AsNoTracking()
+                .Where(item => item.Status == AutopilotEventStatuses.Queued
+                    || item.Status == AutopilotEventStatuses.Received)
+                .Where(item => item.NextAttemptAt == null || item.NextAttemptAt <= now)
+                .OrderBy(item => item.ReceivedAt)
+                .ThenBy(item => item.Id)
+                .Take(Math.Min(pageSize, eventBudget - examined))
+                .Select(item => item.Id)
+                .ToListAsync(cancellationToken);
+
+            if (pending.Count == 0) return;
+            foreach (var eventId in pending)
+            {
+                await ProcessEventInternalAsync(eventId, context, cancellationToken);
+                examined++;
+            }
+        }
+
+        var nowAfterBudget = UtcNow();
+        context.EventDrainBudgetExhausted = await db.AutopilotEvents.AsNoTracking()
+            .AnyAsync(item => (item.Status == AutopilotEventStatuses.Queued
+                    || item.Status == AutopilotEventStatuses.Received)
+                && (item.NextAttemptAt == null || item.NextAttemptAt <= nowAfterBudget), cancellationToken);
+    }
+
+    private static void DeferForPendingEvents(AutopilotCycleContext context, string fallbackReason)
+    {
+        context.Outcome = "drain_deferred";
+        context.Reason = PendingEventDeferralReason(context, fallbackReason);
+    }
+
+    private static string PendingEventDeferralReason(AutopilotCycleContext context, string fallbackReason) =>
+        context.EventDrainBudgetExhausted ? "completion_event_drain_budget_exhausted" : fallbackReason;
+
+    private static bool IsPendingRunAdvance(string? statusDetail) =>
+        statusDetail?.StartsWith(PendingRunAdvanceStatusDetail, StringComparison.Ordinal) == true;
+
+    private static void MarkRunAdvancePending(AutopilotRun run)
+    {
+        if (!IsPendingRunAdvance(run.LastStatusDetail))
+            run.LastStatusDetail = PendingRunAdvanceStatusDetail + (run.LastStatusDetail ?? string.Empty);
+    }
+
+    private static string? OriginalRunStatusDetail(string? statusDetail)
+    {
+        if (!IsPendingRunAdvance(statusDetail)) return statusDetail;
+        var original = statusDetail![PendingRunAdvanceStatusDetail.Length..];
+        return original.Length == 0 ? null : original;
+    }
+
+    private Task<bool> HasUnprocessedEventsAsync(CancellationToken cancellationToken) =>
+        db.AutopilotEvents.AsNoTracking()
+            .AnyAsync(item => item.Status != AutopilotEventStatuses.Processed
+                && item.Status != AutopilotEventStatuses.DuplicateIgnored
+                && item.Status != AutopilotEventStatuses.RejectedUnsigned
+                && item.Status != AutopilotEventStatuses.RejectedReplay
+                && item.Status != AutopilotEventStatuses.RejectedInvalid
+                && item.Status != AutopilotEventStatuses.Failed, cancellationToken);
+
+    private async Task<bool> HasPendingRunAdvancesAsync(AutopilotCycleContext context, CancellationToken cancellationToken) =>
+        context.RunAdvanceBudgetExhausted || await db.AutopilotRuns.AsNoTracking()
+            .AnyAsync(item => item.LastStatusDetail != null
+                && item.LastStatusDetail.StartsWith(PendingRunAdvanceStatusDetail), cancellationToken);
+
+    private async Task AdvanceDeferredRunsAsync(AutopilotCycleContext context, CancellationToken cancellationToken)
+    {
+        var requestedRunIds = context.DeferredRunIds.ToArray();
+        var candidateRunIds = await db.AutopilotRuns.AsNoTracking()
+            .Where(item => (item.LastStatusDetail != null
+                    && item.LastStatusDetail.StartsWith(PendingRunAdvanceStatusDetail))
+                || requestedRunIds.Contains(item.Id))
+            .OrderBy(item => item.UpdatedAt)
+            .ThenBy(item => item.Id)
+            .Take(MaxDeferredRunAdvancesPerCycle + 1)
+            .Select(item => item.Id)
+            .ToListAsync(cancellationToken);
+        context.RunAdvanceBudgetExhausted = candidateRunIds.Count > MaxDeferredRunAdvancesPerCycle;
+        var runIds = candidateRunIds.Take(MaxDeferredRunAdvancesPerCycle).ToArray();
+        if (runIds.Length == 0) return;
+
+        var runs = await db.AutopilotRuns
+            .Where(item => runIds.Contains(item.Id))
+            .OrderBy(item => item.UpdatedAt)
+            .ToListAsync(cancellationToken);
+        var terminalEventStatuses = AutopilotEventStatuses.Terminal.ToArray();
+        var maxRunReconciliations = Math.Max(1, settings.MaxWatchdogReconciliations);
+
+        foreach (var run in runs)
+        {
+            var preLockStaleBefore = UtcNow().AddMinutes(-Math.Max(5, settings.EventStaleAfterMinutes));
+            var lockHeldByWatchdog = (run.State == AutopilotRunStates.AwaitingEvents || run.State == AutopilotRunStates.InProgress)
+                && run.LastEventAt != null
+                && run.LastEventAt < preLockStaleBefore;
+            // A watchdog recovery must keep its run mutation and lease release atomic.
+            // Ordinary event advancement instead commits each existing gate checkpoint
+            // independently, so an interruption can resume from the last durable state.
+            await using var transaction = lockHeldByWatchdog
+                ? await db.Database.BeginTransactionAsync(cancellationToken)
+                : null;
+            var runLock = await locks.AcquireAsync(
+                EfAutopilotLockService.WaveResource(run.WaveKey.Trim()),
+                lockHeldByWatchdog ? "autopilot-watchdog" : "autopilot-controller",
+                cancellationToken);
+
+            if (!runLock.IsAcquired)
             {
                 Record(context, AutopilotAuditFactory.Create(
                     AutopilotAuditActions.LockContended,
                     AutopilotAuditOutcomes.Contended,
-                    reason: "watchdog_wave_lease_contended",
-                    waveKey: candidate.WaveKey,
-                    runState: candidate.State,
-                    targetId: candidate.Id,
+                    reason: lockHeldByWatchdog ? "watchdog_wave_lease_contended" : "run_advance_wave_lease_contended",
+                    waveKey: run.WaveKey,
+                    runState: run.State,
+                    targetId: run.Id,
                     dryRun: settings.DryRun));
                 context.EventsSkipped++;
+                await FlushAsync(context, cancellationToken);
+                if (transaction is not null)
+                    await transaction.CommitAsync(cancellationToken);
+                continue;
             }
-            else
+
+            context.ActiveWaveLease = runLock;
+            var releaseAttempted = false;
+            try
             {
-                // A completion can arrive after the candidate scan. Recheck its state, budget
-                // and outstanding events under the same wave lease used by the event processor.
-                var run = await stalledRuns.SingleOrDefaultAsync(item => item.Id == candidate.Id
-                    && !db.AutopilotEvents.Any(e => e.WaveKey != null && e.WaveKey.Trim() == item.WaveKey
-                        && !terminalEventStatuses.Contains(e.Status)), cancellationToken);
-                if (run is not null)
+                await db.Entry(run).ReloadAsync(cancellationToken);
+                var previousRunState = run.State;
+                var isWatchdogRecovery = (run.State == AutopilotRunStates.AwaitingEvents || run.State == AutopilotRunStates.InProgress)
+                    && run.LastEventAt != null
+                    && run.LastEventAt < UtcNow().AddMinutes(-Math.Max(5, settings.EventStaleAfterMinutes));
+                if (IsPendingRunAdvance(run.LastStatusDetail))
                 {
-                    await AdvanceRunAsync(run, context, recovered: true, cancellationToken);
-                    if (run.ReconciliationCount >= maxRunReconciliations)
+                    var hasPendingEvent = await db.AutopilotEvents.AsNoTracking()
+                        .AnyAsync(item => item.WaveKey != null && item.WaveKey.Trim() == run.WaveKey
+                            && !terminalEventStatuses.Contains(item.Status), cancellationToken);
+
+                    if (hasPendingEvent)
                     {
-                        Record(context, AutopilotAuditFactory.Create(
-                            AutopilotAuditActions.WatchdogReconciled,
-                            AutopilotAuditOutcomes.Failed,
-                            reason: "watchdog_reconciliation_exhausted",
-                            statusDetail: $"run_reconciliations:{run.ReconciliationCount}",
-                            waveKey: run.WaveKey,
-                            runState: run.State,
-                            targetId: run.Id,
-                            dryRun: settings.DryRun));
+                        // Leave the durable marker in place; no recovery or launch may pass it.
+                        context.EventsSkipped++;
+                    }
+                    else if (isWatchdogRecovery && run.ReconciliationCount >= maxRunReconciliations)
+                    {
+                        // A concurrent writer may spend the budget after discovery but before
+                        // this lease. Clear only the stale work marker and record the stop once.
+                        run.LastStatusDetail = OriginalRunStatusDetail(run.LastStatusDetail);
+                        var exhaustionWasAudited = await db.AutopilotAuditEvents.AsNoTracking()
+                            .AnyAsync(item => item.Action == AutopilotAuditActions.WatchdogReconciled
+                                && item.Outcome == AutopilotAuditOutcomes.Failed
+                                && item.Reason == "watchdog_reconciliation_exhausted"
+                                && item.TargetId == run.Id, cancellationToken);
+                        if (!exhaustionWasAudited)
+                        {
+                            Record(context, AutopilotAuditFactory.Create(
+                                AutopilotAuditActions.WatchdogReconciled,
+                                AutopilotAuditOutcomes.Failed,
+                                reason: "watchdog_reconciliation_exhausted",
+                                statusDetail: $"run_reconciliations:{run.ReconciliationCount}",
+                                waveKey: run.WaveKey,
+                                runState: run.State,
+                                targetId: run.Id,
+                                dryRun: settings.DryRun));
+                        }
+                    }
+                    else
+                    {
+                        var recovered = isWatchdogRecovery
+                            && run.ReconciliationCount < maxRunReconciliations;
+
+                        context.PendingAdvanceRunIds.Add(run.Id);
+                        await AdvanceRunAsync(run, context, recovered, cancellationToken);
+                        run.LastStatusDetail = OriginalRunStatusDetail(run.LastStatusDetail);
+                        context.PendingAdvanceRunIds.Remove(run.Id);
+
+                        if (recovered && run.ReconciliationCount >= maxRunReconciliations)
+                        {
+                            Record(context, AutopilotAuditFactory.Create(
+                                AutopilotAuditActions.WatchdogReconciled,
+                                AutopilotAuditOutcomes.Failed,
+                                reason: "watchdog_reconciliation_exhausted",
+                                statusDetail: $"run_reconciliations:{run.ReconciliationCount}",
+                                waveKey: run.WaveKey,
+                                runState: run.State,
+                                targetId: run.Id,
+                                dryRun: settings.DryRun));
+                        }
+                    }
+                }
+
+                context.PendingAdvanceRunIds.Remove(run.Id);
+                await FlushAsync(context, cancellationToken);
+                var leaseToRelease = context.ActiveWaveLease ?? runLock;
+                releaseAttempted = true;
+                if (!await locks.ReleaseAsync(leaseToRelease, cancellationToken))
+                    throw new DbUpdateConcurrencyException("The watchdog lost ownership of the wave before committing recovery.");
+                if (transaction is not null)
+                    await transaction.CommitAsync(cancellationToken);
+
+                if (!string.Equals(previousRunState, run.State, StringComparison.OrdinalIgnoreCase))
+                    logger.LogInformation(
+                        "Autopilot run advanced. WaveKey={WaveKey}; From={From}; To={To}; Branch={Branch}; CandidateSha={CandidateSha}; DryRun={DryRun}",
+                        run.WaveKey, previousRunState, run.State, run.Branch, run.CandidateSha, settings.DryRun);
+            }
+            finally
+            {
+                context.PendingAdvanceRunIds.Remove(run.Id);
+                var leaseToRelease = context.ActiveWaveLease ?? runLock;
+                context.ActiveWaveLease = null;
+                if (transaction is null && !releaseAttempted)
+                {
+                    try
+                    {
+                        await locks.ReleaseAsync(leaseToRelease, CancellationToken.None);
+                    }
+                    catch (Exception exception)
+                    {
+                        logger.LogWarning(exception,
+                            "Autopilot ordinary wave lease could not be released after an interrupted checkpoint. WaveKey={WaveKey}; FencingToken={FencingToken}",
+                            run.WaveKey, leaseToRelease.FencingToken);
                     }
                 }
             }
-
-            await FlushAsync(context, cancellationToken);
-            if (lease.IsAcquired && !await locks.ReleaseAsync(lease, cancellationToken))
-                throw new DbUpdateConcurrencyException("The watchdog lost ownership of the wave before committing recovery.");
-            await transaction.CommitAsync(cancellationToken);
         }
 
-        context.EventsExamined = staleEvents.Count + expiredClaims.Count;
-        context.EventsProcessed = recovered;
-        context.Reason = reason;
-
-        // Bounded follow-on wave pass: launch what a gate-green wave is entitled to
-        // launch, then reconcile anything already launched (missed webhooks and
-        // restarts). Both steps are bounded and respect the kill switch.
-        MergeNextWave(context, await nextWaves.TryLaunchNextWavesAsync(cancellationToken));
-        MergeNextWave(context, await nextWaves.ReconcileLaunchesAsync(cancellationToken));
-
-        var processedCycle = await ProcessPendingEventsAsync(cancellationToken);
-        context.Outcome = recovered > 0 || processedCycle.EventsProcessed > 0 ? "reconciled" : "no_reconciliation_needed";
-        foreach (var action in processedCycle.PlannedActions) context.PlannedActions.Add(action);
-        foreach (var id in processedCycle.AuditedEventIds) context.AuditedEventIds.Add(id);
-        context.EventsProcessed += processedCycle.EventsProcessed;
-        return context.ToResult(settings);
+        context.DeferredRunIds.Clear();
     }
 
     private static void MergeNextWave(AutopilotCycleContext context, AutopilotNextWaveCycleResult result)
@@ -278,6 +562,7 @@ public sealed class AutopilotOrchestrator(
     public async Task<AutopilotControlSnapshot> SetControlAsync(bool? paused, bool? killSwitch, Guid? actorUserId, string reason, string? requestId = null, CancellationToken cancellationToken = default)
     {
         var control = await EnsureControlAsync(cancellationToken);
+        var wasBlocked = control.Paused || control.KillSwitchEngaged;
         if (paused.HasValue) control.Paused = paused.Value;
         if (killSwitch.HasValue) control.KillSwitchEngaged = killSwitch.Value;
         control.LastReason = reason;
@@ -292,10 +577,16 @@ public sealed class AutopilotOrchestrator(
             requestId: requestId,
             dryRun: settings.DryRun));
         await db.SaveChangesAsync(cancellationToken);
+        if (settings.Enabled && wasBlocked && !control.Paused && !control.KillSwitchEngaged)
+            eventNotifier();
         return Snapshot(control);
     }
 
-    private async Task<bool> ProcessEventInternalAsync(Guid eventId, AutopilotCycleContext context, CancellationToken cancellationToken)
+    private async Task<bool> ProcessEventInternalAsync(
+        Guid eventId,
+        AutopilotCycleContext context,
+        CancellationToken cancellationToken,
+        bool allowLockContentionRetry = false)
     {
         context.EventsExamined++;
         var intakeEvent = await db.AutopilotEvents.FirstOrDefaultAsync(item => item.Id == eventId, cancellationToken);
@@ -316,6 +607,19 @@ public sealed class AutopilotOrchestrator(
         }
 
         var now = UtcNow();
+        if ((intakeEvent.Status == AutopilotEventStatuses.Queued
+                || intakeEvent.Status == AutopilotEventStatuses.Received)
+            && intakeEvent.NextAttemptAt.HasValue
+            && intakeEvent.NextAttemptAt.Value > now
+            && !(allowLockContentionRetry
+                && string.Equals(intakeEvent.Reason, "wave_lock_contended", StringComparison.Ordinal)))
+        {
+            context.EventsSkipped++;
+            context.Outcome = "drain_deferred";
+            context.Reason = "completion_event_backoff_pending";
+            return false;
+        }
+
         var claimed = await db.AutopilotEvents
             .Where(item => item.Id == eventId
                 && item.Status != AutopilotEventStatuses.Processing
@@ -383,10 +687,35 @@ public sealed class AutopilotOrchestrator(
             return false;
         }
 
-        // The run row is keyed by the trimmed wave key (see ApplySignalAsync), so the
-        // exclusive lease must cover that same trimmed resource. Leasing the raw signal
-        // spelling lets two paddings of one wave - and the watchdog, which only ever
-        // sees the trimmed run key - hold different leases while writing the same run.
+        if (string.Equals(intakeEvent.SourceSystem, AutopilotInternalSignalSources.Polling, StringComparison.OrdinalIgnoreCase)
+            && !intakeEvent.SignatureVerified
+            && !intakeEvent.ReplayProtected)
+        {
+            // Polling lacks task_detail.stop_reason and the background-job flag.
+            // It is useful for diagnostics, but must not create/update a wave task,
+            // mark it succeeded, or move a run through an integration/release gate.
+            intakeEvent.Status = AutopilotEventStatuses.Processed;
+            intakeEvent.ProcessedAt = now;
+            intakeEvent.Reason = "polling_status_not_completion_evidence";
+            Record(context, AutopilotAuditFactory.Create(
+                AutopilotAuditActions.EventProcessed,
+                AutopilotAuditOutcomes.Blocked,
+                reason: "polling_status_not_completion_evidence",
+                statusDetail: "unsigned_poll_observation_ignored_for_gates",
+                waveKey: signal.WaveKey,
+                taskId: signal.TaskId,
+                targetId: intakeEvent.Id,
+                dryRun: settings.DryRun));
+            await FlushAsync(context, cancellationToken);
+            context.EventsProcessed++;
+            context.AuditedEventIds.Add(intakeEvent.Id);
+            context.Outcome = "polling_observation_only";
+            context.Reason = "verified_terminal_receipt_or_operator_repair_required";
+            return true;
+        }
+
+        // The persisted run is keyed by the trimmed wave key, so the event path must
+        // acquire the same resource to serialize padded and canonical spellings.
         var lockHandle = await locks.AcquireAsync(EfAutopilotLockService.WaveResource(signal.WaveKey!.Trim()), "autopilot-controller", cancellationToken);
         if (!lockHandle.IsAcquired)
         {
@@ -521,7 +850,6 @@ public sealed class AutopilotOrchestrator(
         task.UpdatedAt = now;
 
         var previousTaskState = task.State;
-        var previousRunState = run.State;
 
         switch (outcome)
         {
@@ -630,11 +958,10 @@ public sealed class AutopilotOrchestrator(
         intakeEvent.RunId = run.Id;
         intakeEvent.WaveTaskRecordId = task.Id;
 
-        run.LastEventAt = now;
-        // Real evidence ends the stall episode, so the watchdog budget is spent per
-        // episode rather than per run lifetime. Only a fresh event re-arms it: the
-        // calendar never does.
+        // Genuine completion evidence begins a new watchdog stall episode. Unsigned
+        // polling observations return before this point and therefore cannot re-arm it.
         run.ReconciliationCount = 0;
+        run.LastEventAt = now;
         run.UpdatedAt = now;
         if (run.Branch.Length == 0 && !string.IsNullOrWhiteSpace(signal.Branch)) run.Branch = signal.Branch!;
         if (run.BaseSha.Length == 0 && !string.IsNullOrWhiteSpace(signal.BaseSha)) run.BaseSha = signal.BaseSha!;
@@ -645,6 +972,7 @@ public sealed class AutopilotOrchestrator(
             run.WaveClosed = true;
             run.WaveCompletedAt ??= now;
         }
+        MarkRunAdvancePending(run);
 
         Record(context, AutopilotAuditFactory.Create(
             AutopilotAuditActions.EventProcessed,
@@ -661,15 +989,10 @@ public sealed class AutopilotOrchestrator(
             targetId: intakeEvent.Id,
             dryRun: settings.DryRun));
 
-        // Persist the run/task evidence before the state machine reads it back.
+        // Commit the exact completion before any run-advance or launch side effect.
+        // The cycle advances affected runs only after every due event is drained.
         await FlushAsync(context, cancellationToken);
-        await AdvanceRunAsync(run, context, recovered: false, cancellationToken);
-        await FlushAsync(context, cancellationToken);
-
-        if (!string.Equals(previousRunState, run.State, StringComparison.OrdinalIgnoreCase))
-            logger.LogInformation(
-                "Autopilot run advanced. WaveKey={WaveKey}; From={From}; To={To}; Branch={Branch}; CandidateSha={CandidateSha}; DryRun={DryRun}",
-                run.WaveKey, previousRunState, run.State, run.Branch, run.CandidateSha, settings.DryRun);
+        context.DeferredRunIds.Add(run.Id);
     }
 
     private async Task AdvanceRunAsync(AutopilotRun run, AutopilotCycleContext context, bool recovered, CancellationToken cancellationToken)
@@ -826,8 +1149,6 @@ public sealed class AutopilotOrchestrator(
         TransitionRun(run, AutopilotRunStates.ReleaseEligible, "release_eligible", context);
         await PrepareHandoffAsync(run, context, cancellationToken);
         await FlushAsync(context, cancellationToken);
-        if (!recovered)
-            MergeNextWave(context, await nextWaves.TryLaunchNextWavesAsync(cancellationToken));
     }
 
     private async Task PrepareHandoffAsync(AutopilotRun run, AutopilotCycleContext context, CancellationToken cancellationToken)
@@ -887,6 +1208,7 @@ public sealed class AutopilotOrchestrator(
                 targetId: run.Id,
                 dryRun: true));
             await EvaluateNextWaveEligibilityAsync(run, context, cancellationToken);
+            await FlushAsync(context, cancellationToken);
             return;
         }
 
@@ -933,6 +1255,9 @@ public sealed class AutopilotOrchestrator(
                 dryRun: false));
         }
 
+        // The production release stays a human decision; the next *development*
+        // batch may still start when the operator has explicitly allowed it.
+        await FlushAsync(context, cancellationToken);
     }
 
     private async Task EvaluateNextWaveEligibilityAsync(AutopilotRun run, AutopilotCycleContext context, CancellationToken cancellationToken)
@@ -1177,6 +1502,32 @@ public sealed class AutopilotOrchestrator(
 
     private async Task FlushAsync(AutopilotCycleContext context, CancellationToken cancellationToken)
     {
+        var checkpointLease = context.ActiveWaveLease;
+        var renewalService = locks as IAutopilotLockLeaseRenewalService;
+        await using var checkpointTransaction = checkpointLease is not null
+            && renewalService is not null
+            && db.Database.CurrentTransaction is null
+                ? await db.Database.BeginTransactionAsync(cancellationToken)
+                : null;
+
+        // Refresh the database-backed fencing lease inside the checkpoint transaction.
+        // This both rejects expired/replaced owners before SaveChanges and holds the
+        // lease row through the checkpoint commit. Watchdog advancement already has
+        // its encompassing transaction and therefore retains its all-or-nothing release.
+        if (checkpointLease is not null && renewalService is not null)
+        {
+            var renewed = await renewalService.RenewAsync(checkpointLease, cancellationToken);
+            if (!renewed.IsAcquired
+                || renewed.FencingToken != checkpointLease.FencingToken
+                || !string.Equals(renewed.OwnerToken, checkpointLease.OwnerToken, StringComparison.Ordinal))
+                throw new DbUpdateConcurrencyException("The wave lease was lost before checkpoint writes.");
+            context.ActiveWaveLease = renewed;
+        }
+
+        foreach (var run in db.AutopilotRuns.Local
+                     .Where(item => context.PendingAdvanceRunIds.Contains(item.Id)))
+            MarkRunAdvancePending(run);
+
         if (context.Audit.Count > 0)
         {
             db.AutopilotAuditEvents.AddRange(context.Audit);
@@ -1184,6 +1535,8 @@ public sealed class AutopilotOrchestrator(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        if (checkpointTransaction is not null)
+            await checkpointTransaction.CommitAsync(cancellationToken);
     }
 
     private static Dictionary<string, bool> ParseChecks(string? json)

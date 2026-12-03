@@ -2,15 +2,12 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
-using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Xunit;
@@ -148,13 +145,7 @@ public sealed class AdminUsageJsonWireContractTests
     private static async Task GrantAdminUsageRole(WebApplicationFactory<Program> factory, string email)
     {
         using var scope = factory.Services.CreateScope();
-        var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
-        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        if (!await roles.RoleExistsAsync(AdminPolicies.Role))
-            Assert.True((await roles.CreateAsync(new IdentityRole<Guid>(AdminPolicies.Role))).Succeeded);
-        var user = await users.FindByEmailAsync(email);
-        Assert.NotNull(user);
-        Assert.True((await users.AddToRoleAsync(user!, AdminPolicies.Role)).Succeeded);
+        await AdminTestUsers.GrantConfirmedRoleAsync(scope.ServiceProvider, email);
     }
 
     private sealed class AdminUsageWireApiFactory(AdminUsageReportDto report, AdminUsageTransactionDto transaction) : WebApplicationFactory<Program>

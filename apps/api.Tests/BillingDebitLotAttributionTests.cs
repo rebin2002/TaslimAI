@@ -866,10 +866,19 @@ public sealed class BillingDebitLotAttributionTests
         await using var scenario = await PostgresBillingScenario.CreateAsync(30, 0, migrate: true);
         await using var verify = new TaslimDbContext(scenario.ContextOptions());
         var otherWorkspaceId = Guid.NewGuid();
+        var movableEntitlementId = Guid.NewGuid();
         verify.Workspaces.Add(new Workspace
         {
             Id = otherWorkspaceId, Name = "Other test workspace", Slug = $"move-{otherWorkspaceId:N}",
             Type = WorkspaceType.Personal, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        });
+        // A directly attributed grant must stay in its original workspace. Use an
+        // unreferenced entitlement to exercise the race with its first allocation.
+        verify.CreditEntitlements.Add(new CreditEntitlement
+        {
+            Id = movableEntitlementId, WorkspaceId = scenario.WorkspaceId, Type = CreditEntitlementType.Purchased,
+            GrantedCredits = 10, GrantedAt = DateTime.UtcNow, CreatedAt = DateTime.UtcNow,
+            IdempotencyKey = $"allocation-race-entitlement:{movableEntitlementId:N}",
         });
         var movement = new CreditLedgerEntry
         {
@@ -883,11 +892,11 @@ public sealed class BillingDebitLotAttributionTests
         await using var attach = new TaslimDbContext(scenario.ContextOptions());
         await using var moveTransaction = await move.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
         await using var attachTransaction = await attach.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
-        await move.CreditEntitlements.Where(e => e.Id == scenario.IncludedEntitlementId)
+        await move.CreditEntitlements.Where(e => e.Id == movableEntitlementId)
             .ExecuteUpdateAsync(set => set.SetProperty(e => e.WorkspaceId, otherWorkspaceId));
         attach.CreditLedgerAllocations.Add(new CreditLedgerAllocation
         {
-            Id = Guid.NewGuid(), CreditLedgerEntryId = movement.Id, CreditEntitlementId = scenario.IncludedEntitlementId,
+            Id = Guid.NewGuid(), CreditLedgerEntryId = movement.Id, CreditEntitlementId = movableEntitlementId,
             Amount = movement.Amount,
         });
         var insertion = attach.SaveChangesAsync();
@@ -902,7 +911,7 @@ public sealed class BillingDebitLotAttributionTests
         await moveTransaction.CommitAsync();
         await insertion;
         Assert.Equal(PostgresErrorCodes.CheckViolation, await CommitSqlStateAsync(attachTransaction));
-        var lotWorkspace = await verify.CreditEntitlements.Where(e => e.Id == scenario.IncludedEntitlementId)
+        var lotWorkspace = await verify.CreditEntitlements.Where(e => e.Id == movableEntitlementId)
             .Select(e => e.WorkspaceId).SingleAsync();
         Assert.Equal(otherWorkspaceId, lotWorkspace);
         Assert.False(await verify.CreditLedgerAllocations.AnyAsync(a => a.CreditLedgerEntryId == movement.Id));

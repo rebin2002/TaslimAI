@@ -143,10 +143,27 @@ assert manifest["productionSafetyDefaults"]["databaseApplyMigrations"] is True
 assert manifest["productionSafetyDefaults"]["customerChargingEnabled"] is False
 assert manifest["productionSafetyDefaults"]["openAiEnabled"] is False
 assert manifest["productionSafetyDefaults"]["persistentStorageProvider"] == "S3Compatible"
-for key in ("source", "buildInputs", "migrations", "baseImages", "productionSafetyDefaults"):
+assert manifest["secretHygiene"] == {
+    "status": "passed",
+    "policy": "high-confidence credential pattern scan of committed HEAD content and filenames, including NUL-padded UTF-16/32 content",
+}
+for key in ("source", "buildInputs", "migrations", "baseImages", "productionSafetyDefaults", "secretHygiene"):
     assert manifest[key] == second[key], key
 
-serialized = Path(sys.argv[1]).read_text(encoding="utf-8").lower()
+def without_artifact_paths(value):
+    if isinstance(value, dict):
+        return {
+            key: without_artifact_paths(item)
+            for key, item in value.items()
+            if key not in {"path", "latestFile", "dockerfile"}
+        }
+    if isinstance(value, list):
+        return [without_artifact_paths(item) for item in value]
+    return value
+
+# Paths may legitimately contain domain terms such as PasswordReset; scan all
+# manifest metadata and values while excluding only artifact-identification fields.
+serialized = json.dumps(without_artifact_paths(manifest), sort_keys=True).lower()
 for forbidden in ("password", "secretkey", "accesskey", "apikey", "connectionstrings"):
     assert forbidden not in serialized, forbidden
 PY
@@ -277,7 +294,7 @@ from pathlib import Path
 
 original = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 restored = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-for key in ("source", "buildInputs", "migrations", "baseImages", "productionSafetyDefaults"):
+for key in ("source", "buildInputs", "migrations", "baseImages", "productionSafetyDefaults", "secretHygiene"):
     assert original[key] == restored[key], key
 PROVENANCE
 
@@ -285,5 +302,7 @@ if GITHUB_SHA="0000000000000000000000000000000000000000" bash "$script" "$temp_d
   echo "A mismatched GITHUB_SHA must fail closed." >&2
   exit 1
 fi
+
+bash "$repo_root/scripts/secret-hygiene-audit.test.sh"
 
 printf '%s\n' 'Release evidence behavior tests passed.'
