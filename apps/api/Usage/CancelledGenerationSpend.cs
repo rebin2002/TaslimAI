@@ -71,7 +71,8 @@ internal static class CancelledGenerationSpend
         var attempts = await matchedAttempts.ToListAsync(cancellationToken);
         return attempts.Select(attempt =>
         {
-            var verifiedActual = ProviderSpendReceiptValidation.IsPersistedAndValid(attempt);
+            var verifiedActual = attempt.Currency == UsageCurrencies.Usd
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt);
             var estimateKnown = attempt.EstimatedProviderCostKnown
                 && attempt.EstimatedProviderCostUsd is >= 0m;
             var knownCost = verifiedActual
