@@ -52,7 +52,7 @@ public sealed class ResearchSocialRetryCapFactory : ResearchSocialRetryAdmission
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:EstimatedOutputUsdPer1KTokens", "0.01");
         builder.UseSetting("UsageControls:GuardrailsEnabled", "true");
-        builder.UseSetting("UsageControls:DailyWorkspaceProviderCostCeilingUsd", "0.50");
+        builder.UseSetting("UsageControls:DailyWorkspaceProviderCostCeilingUsd", "1.25");
     }
 }
 
@@ -871,7 +871,7 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
                 Provider = "synthetic",
                 Model = "synthetic",
                 Status = UsageTransactionStatus.Completed,
-                ProviderCostUsd = 0.45m,
+                ProviderCostUsd = 1.20m,
                 ProviderCostKnown = true,
                 Currency = UsageCurrencies.Usd,
                 CostBasis = UsageCostBasis.Actual,
