@@ -594,7 +594,22 @@ public sealed class ProviderResilienceTests
             new ProviderRoutingProfile(EstimatedCostUsd: primaryEstimate, SupportsIdempotency: false));
         var secondary = new TestProvider("secondary", _ => Task.FromResult("unexpected"),
             new ProviderRoutingProfile(EstimatedCostUsd: secondaryEstimate));
-        var result = await job.ExecuteAsync([primary, secondary], ceiling);
+        // This scenario intentionally models a legacy adapter that was dispatched without
+        // an estimate, so it exercises the uncertain-outcome fallback guard. The configured
+        // production guard's pre-dispatch missing-price rejection is tested separately.
+        var orchestrator = new ProviderResilienceOrchestrator(
+            job.Services.GetRequiredService<IProviderResilienceStore>(),
+            new AllowAllProviderCostGuard(),
+            job.Services.GetRequiredService<IOptions<ProviderResilienceOptions>>(),
+            job.Services.GetRequiredService<TimeProvider>(),
+            NullLogger<ProviderResilienceOrchestrator>.Instance);
+        var result = await orchestrator.ExecuteAsync(
+            job.Id,
+            job.Token,
+            new ProviderRouteRequirements("movie.generate", MaxEstimatedCostUsd: ceiling, RequireIdempotency: false, AllowFallback: true),
+            job.Key,
+            "synthetic",
+            [primary, secondary]);
 
         var expectedCategory = primaryEstimate is null && ceiling == 0
             ? ProviderAttemptResultCategory.CostGuardRejected
