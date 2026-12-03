@@ -1,5 +1,4 @@
 using System.Text;
-using Microsoft.Extensions.Options;
 using Taslim.Api.Domain;
 using Taslim.Api.Usage;
 
@@ -17,7 +16,7 @@ public sealed record AiChatCostQuote(
 
 /// <summary>
 /// Produces a pre-dispatch maximum for the exact server-built Chat request. Text is bounded by
-/// UTF-8 bytes (at least one ordinary tokenizer token per input byte), plus explicit Responses
+/// UTF-8 bytes (at most one ordinary byte-level token per input byte), plus explicit Responses
 /// message framing overhead. Image-bearing requests reserve the model's entire remaining input
 /// context because image-tokenization costs cannot be inferred from the base64 payload length.
 /// The exact output cap is the same value placed in the provider request.
@@ -25,10 +24,9 @@ public sealed record AiChatCostQuote(
 public sealed class AiChatCostEstimator(
     IAiModelRouter router,
     AiModelCatalog catalog,
-    IAiCostCalculator calculator,
-    IOptions<AiOptions> options)
+    IAiCostCalculator calculator)
 {
-    private readonly AiOptions settings = options.Value;
+    private const decimal MaximumLedgerAmount = 9_999_999_999.99999999m;
 
     public AiChatCostQuote Estimate(AiChatRequest request)
     {
@@ -88,19 +86,27 @@ public sealed class AiChatCostEstimator(
             || model.InputPricePerMillion < 0m || model.CachedInputPricePerMillion < 0m || model.OutputPricePerMillion < 0m)
             return Unknown(selection, "chat_model_pricing_missing", outputCap);
 
-        // Cached input is not known before dispatch. Price both the fully uncached and fully
-        // cached extremes with the same production calculator and reserve the larger amount.
-        var uncachedUsage = new AiUsageMetadata(selection.ProviderKey, selection.ModelKey, inputUpperBound, 0, outputCap,
+        var usage = new AiUsageMetadata(selection.ProviderKey, selection.ModelKey, inputUpperBound, 0, outputCap,
             null, null, 0, "preflight", false);
-        var cachedUsage = uncachedUsage with { CachedInputTokens = inputUpperBound };
-        var uncached = calculator.Calculate(uncachedUsage);
-        var cached = calculator.Calculate(cachedUsage);
-        var snapshot = calculator.GetPricingSnapshot(uncachedUsage);
-        if (!uncached.HasValue || !cached.HasValue || snapshot is null)
+        var snapshot = calculator.GetPricingSnapshot(usage);
+        if (snapshot is null)
             return Unknown(selection, "chat_model_pricing_unrepresentable", outputCap);
 
-        var maximum = Math.Max(uncached.Value, cached.Value);
         var inputRate = Math.Max(model.InputPricePerMillion.Value, model.CachedInputPricePerMillion.Value);
+        decimal inputMaximum, outputMaximum, maximum;
+        try
+        {
+            inputMaximum = MaximumTokenCost(inputUpperBound, inputRate);
+            outputMaximum = MaximumTokenCost(outputCap, model.OutputPricePerMillion.Value);
+            maximum = inputMaximum + outputMaximum;
+        }
+        catch (OverflowException)
+        {
+            return Unknown(selection, "chat_model_pricing_unrepresentable", outputCap);
+        }
+        if (maximum > MaximumLedgerAmount)
+            return Unknown(selection, "chat_model_pricing_unrepresentable", outputCap);
+
         var estimate = new GenerationCostEstimate(
             true,
             maximum,
@@ -110,11 +116,20 @@ public sealed class AiChatCostEstimator(
             snapshot.Source,
             [
                 new GenerationCostComponent(GenerationCostDimension.TextInputTokens, inputUpperBound, "token", inputRate,
-                    decimal.Round(inputUpperBound * inputRate / 1_000_000m, 8, MidpointRounding.AwayFromZero), "chat-input-maximum"),
+                    inputMaximum, "chat-input-maximum"),
                 new GenerationCostComponent(GenerationCostDimension.TextOutputTokens, outputCap, "token", model.OutputPricePerMillion.Value,
-                    decimal.Round(outputCap * model.OutputPricePerMillion.Value / 1_000_000m, 8, MidpointRounding.AwayFromZero), "chat-output-cap"),
+                    outputMaximum, "chat-output-cap"),
             ]);
         return new AiChatCostQuote(selection, estimate, inputUpperBound, outputCap, snapshot.ToJson());
+    }
+
+    private static decimal MaximumTokenCost(int tokens, decimal ratePerMillion)
+    {
+        // Rates with exceptional precision are rounded upward before multiplication so all
+        // representable numeric(18,8) results fit decimal's precision without rounding down.
+        var rate = decimal.Round(ratePerMillion, 12, MidpointRounding.ToPositiveInfinity);
+        var ledgerUnits = decimal.Ceiling(rate * 100m * tokens);
+        return ledgerUnits / 100_000_000m;
     }
 
     private static AiChatCostQuote Unknown(AiProviderSelection selection, string reason, int? outputCap) =>

@@ -1404,14 +1404,14 @@ public sealed class ChatController(
         var quote = chatCostEstimator.Estimate(context);
         var spendingControlsEnabled = !quote.Selection.IsTestProvider
             && (generationBudgetOptions.Value.Enabled || usageCostControl.GuardrailsEnabled);
-        if (spendingControlsEnabled && !quote.IsKnown)
+        if (!quote.Selection.IsTestProvider && !quote.IsKnown)
             throw new ChatSpendAdmissionException("COST_ESTIMATE_UNKNOWN", "The paid Chat cost could not be estimated safely.");
 
         // A test/mock route is deliberately free and remains available under exhausted paid
         // budgets. The configured catalog maximum is still retained for priced paid requests,
         // even when guardrails are disabled, so a later strict cap sees the pending exposure.
         var estimatedCost = quote.Selection.IsTestProvider ? null : quote.Estimate.AmountUsd;
-        var estimateJson = quote.Selection.IsTestProvider || !quote.IsKnown ? null : quote.Estimate.ToJson();
+        var estimateJson = quote.Selection.IsTestProvider ? null : quote.Estimate.ToJson();
         if (!spendingControlsEnabled)
         {
             var existingUnguarded = await db.UsageTransactions.SingleOrDefaultAsync(row =>
