@@ -44,6 +44,12 @@ public sealed class ResearchGenerationJobHandler(
         {
             throw new ResearchGenerationStageException(ResearchGenerationStages.Validation, exception.Code, exception.Message);
         }
+        AiUsageMetadata MergeUsage(AiUsageMetadata search, AiUsageMetadata? report, int sourceCount, bool reportAttempted = true) =>
+            ResearchUsageAccounting.Merge(search, report, sourceCount, input.UseWebSources, reportAttempted);
+        AiUsageMetadata UnknownSearchUsage() => new(
+            "openai", settings.SearchModel, null, null, null, null, null, 0, "search_failed", false,
+            CostBasis: UsageCostBasis.Unknown,
+            SafeMetadataJson: "{\"researchStage\":\"search\",\"providerCostScope\":\"stage\"}");
         progress.Report(5);
         await ResearchSourceLifecycle.ClearIfClaimOwnedAsync(db, job, cancellationToken);
 
@@ -73,19 +79,19 @@ public sealed class ResearchGenerationJobHandler(
             }
             catch (ResearchSearchUnavailableException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", MergeUsage(UnknownSearchUsage(), null, 0, reportAttempted: false), exception);
             }
             catch (ResearchSearchFailedException exception) when (exception.Details?.FailureCategory is "configuration" or "rate_limited" or "transient")
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchUnavailable, "Web research is temporarily unavailable.", MergeUsage(UnknownSearchUsage(), null, 0, reportAttempted: false), exception);
             }
             catch (ResearchSearchTimeoutException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research took too long to complete.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research took too long to complete.", MergeUsage(UnknownSearchUsage(), null, 0, reportAttempted: false), exception);
             }
             catch (ResearchSearchFailedException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research could not be completed.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSearchFailed, "Web research could not be completed.", MergeUsage(UnknownSearchUsage(), null, 0, reportAttempted: false), exception);
             }
         }
         progress.Report(42);
@@ -101,7 +107,7 @@ public sealed class ResearchGenerationJobHandler(
         var maxSourceCount = Math.Min(settings.MaxSourceCount, ResearchGenerationDefaults.MaxSources(input.Depth));
         sourceCandidates = ResearchSourceSelection.Bound(sourceCandidates, maxSourceCount).ToList();
         if (sourceCandidates.Count == 0)
-            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", usage);
+            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", MergeUsage(usage, null, 0, reportAttempted: false));
         evidenceCandidates = evidenceProcessor.Normalize(sourceCandidates, evidenceCandidates, settings).ToList();
         sourceCandidates = (await contentFetcher.FetchAsync(sourceCandidates, settings, cancellationToken)).ToList();
         // The citation guard is a boundary, not an adapter convention. IResearchContentFetcher is an
@@ -112,7 +118,7 @@ public sealed class ResearchGenerationJobHandler(
         // the only identifiers the validator, the exports and the UI can describe.
         sourceCandidates = ResearchCitationUrlPolicy.FilterAdmissibleSourceLinks(sourceCandidates).ToList();
         if (sourceCandidates.Count == 0)
-            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", usage);
+            throw new ResearchGenerationStageException(ResearchGenerationStages.Search, GenerationJobErrorCodes.ResearchSourceUnavailable, "No usable research sources were found.", MergeUsage(usage, null, 0, reportAttempted: false));
         // Evidence is normalized against the source list before this point, so it can
         // still carry citations for sources the fetch stage dropped or the guard above
         // just removed. Left unreconciled, provider evidence gathered from a removed
@@ -141,7 +147,7 @@ public sealed class ResearchGenerationJobHandler(
             }
             catch (ResearchContextLimitException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Context, GenerationJobErrorCodes.ResearchContextTooLarge, "The selected research context is too large.", usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Context, GenerationJobErrorCodes.ResearchContextTooLarge, "The selected research context is too large.", MergeUsage(usage, null, sourceCandidates.Count, reportAttempted: false), exception);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -152,7 +158,8 @@ public sealed class ResearchGenerationJobHandler(
                     ResearchOutputInvalidException => GenerationJobErrorCodes.ResearchOutputInvalid,
                     _ => GenerationJobErrorCodes.ResearchGenerationFailed,
                 };
-                throw new ResearchGenerationStageException(ResearchGenerationStages.Report, code, "The research report could not be generated.", usage, exception);
+                var reportUsage = exception is ResearchOutputInvalidException invalid ? invalid.ReportUsage : null;
+                throw new ResearchGenerationStageException(ResearchGenerationStages.Report, code, "The research report could not be generated.", MergeUsage(usage, reportUsage, sourceCandidates.Count), exception);
             }
             try
             {
@@ -161,11 +168,11 @@ public sealed class ResearchGenerationJobHandler(
             }
             catch (ResearchCitationValidationException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchCitationValidationFailed, "The research report citations were invalid.", report.Usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchCitationValidationFailed, "The research report citations were invalid.", MergeUsage(usage, report.Usage, sourceCandidates.Count), exception);
             }
             catch (ResearchOutputValidationException exception)
             {
-                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchOutputInvalid, "The research report structure was invalid.", report.Usage, exception);
+                throw new ResearchGenerationStageException(ResearchGenerationStages.DraftValidation, GenerationJobErrorCodes.ResearchOutputInvalid, "The research report structure was invalid.", MergeUsage(usage, report.Usage, sourceCandidates.Count), exception);
             }
             progress.Report(70);
 
@@ -173,9 +180,9 @@ public sealed class ResearchGenerationJobHandler(
             var documentInput = new DocumentGenerationInput(job.WorkspaceId, input.ProjectId, report.Draft.Title, input.Question, "report", input.Depth, input.Audience, input.AdditionalInstructions, input.AttachmentIds, NormalizeOutputLanguage(report.Draft.Language, input.Language), "both", "professional", true);
             var rendered = new List<RenderedDocument>();
             try { rendered.Add(documentRenderer.RenderDocx(documentDraft, documentInput, documentSettings)); }
-            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderDocx, GenerationJobErrorCodes.ResearchRenderFailed, "The research DOCX report could not be rendered.", report.Usage, exception); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderDocx, GenerationJobErrorCodes.ResearchRenderFailed, "The research DOCX report could not be rendered.", MergeUsage(usage, report.Usage, sourceCandidates.Count), exception); }
             try { rendered.Add(documentRenderer.RenderPdf(documentDraft, documentInput, documentSettings)); }
-            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderPdf, GenerationJobErrorCodes.ResearchRenderFailed, "The research PDF report could not be rendered.", report.Usage, exception); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { throw new ResearchGenerationStageException(ResearchGenerationStages.RenderPdf, GenerationJobErrorCodes.ResearchRenderFailed, "The research PDF report could not be rendered.", MergeUsage(usage, report.Usage, sourceCandidates.Count), exception); }
 
             var metadata = JsonSerializer.Serialize(new
             {
@@ -290,31 +297,6 @@ public sealed class ResearchGenerationJobHandler(
 
     private static string NormalizeOutputLanguage(string draftLanguage, string requested) => draftLanguage is "en" or "ar" or "ku" ? draftLanguage : requested is "en" or "ar" or "ku" ? requested : "en";
 
-    private static AiUsageMetadata MergeUsage(AiUsageMetadata search, AiUsageMetadata report, int sourceCount)
-    {
-        var inputTokens = AddNullable(search.InputTokens, report.InputTokens);
-        var outputTokens = AddNullable(search.OutputTokens, report.OutputTokens);
-        var metadata = JsonSerializer.Serialize(new
-        {
-            researchStages = new[] { "search", "report" },
-            searchProvider = search.ProviderKey,
-            searchModel = search.ModelKey,
-            reportProvider = report.ProviderKey,
-            reportModel = report.ModelKey,
-            sourceCount,
-            searchCostReturned = search.ActualCost.HasValue || search.EstimatedCost.HasValue,
-            reportCostReturned = report.ActualCost.HasValue || report.EstimatedCost.HasValue,
-        });
-        return report with
-        {
-            InputTokens = inputTokens,
-            OutputTokens = outputTokens,
-            LatencyMs = Math.Min(int.MaxValue, search.LatencyMs + report.LatencyMs),
-            SafeMetadataJson = metadata,
-        };
-    }
-
-    private static int? AddNullable(int? left, int? right) => left.HasValue || right.HasValue ? (left ?? 0) + (right ?? 0) : null;
     private static string Trim(string value, int max) => value.Length <= max ? value : value[..Math.Max(1, max - 3)].TrimEnd() + "...";
 }
 

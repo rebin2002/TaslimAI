@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using Taslim.Api.Domain;
 using Taslim.Api.Research;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Contracts;
 
@@ -257,6 +258,54 @@ public static class ResearchGenerationCostEstimator
     public static decimal? Estimate(ResearchGenerationOptions options) => options.EstimatedOutputUsdPer1KTokens.HasValue
         ? decimal.Round(Math.Max(0m, options.MaxOutputTokens / 1_000m * options.EstimatedOutputUsdPer1KTokens.Value), 8, MidpointRounding.AwayFromZero)
         : null;
+
+    public static GenerationCostEstimate Quote(ResearchGenerationOptions options, bool includeWebSearch)
+    {
+        var components = new List<GenerationCostComponent>();
+        var unknownReasons = new List<string>();
+        decimal total = 0m;
+        var arithmeticFailed = options.MaxContextCharacters < 0 || options.MaxOutputTokens < 0;
+
+        void Add(GenerationCostDimension dimension, decimal quantity, string unit, decimal? unitPrice, string rateKey)
+        {
+            decimal? amount = null;
+            if (unitPrice.HasValue && !arithmeticFailed)
+            {
+                try
+                {
+                    amount = decimal.Round(checked(quantity * unitPrice.Value), 8, MidpointRounding.AwayFromZero);
+                    total = checked(total + amount.Value);
+                }
+                catch (OverflowException)
+                {
+                    arithmeticFailed = true;
+                    amount = null;
+                }
+            }
+            components.Add(new GenerationCostComponent(dimension, quantity, unit, unitPrice, amount, rateKey));
+            if (!unitPrice.HasValue) unknownReasons.Add(rateKey);
+        }
+
+        if (includeWebSearch)
+            Add(GenerationCostDimension.ProviderFixed, 1m, "search stage", options.EstimatedSearchStageUsd, "ResearchGeneration:EstimatedSearchStageUsd");
+
+        var inputTokensInThousands = decimal.Ceiling(Math.Max(0, options.MaxContextCharacters) / 4m) / 1_000m;
+        Add(GenerationCostDimension.TextInputTokens, inputTokensInThousands, "1,000 tokens", options.EstimatedInputUsdPer1KTokens, "ResearchGeneration:EstimatedInputUsdPer1KTokens");
+        var outputTokensInThousands = Math.Max(0, options.MaxOutputTokens) / 1_000m;
+        Add(GenerationCostDimension.TextOutputTokens, outputTokensInThousands, "1,000 tokens", options.EstimatedOutputUsdPer1KTokens, "ResearchGeneration:EstimatedOutputUsdPer1KTokens");
+
+        if (arithmeticFailed) unknownReasons.Add("research_quote_out_of_range");
+        var isKnown = unknownReasons.Count == 0;
+        return new GenerationCostEstimate(
+            isKnown,
+            isKnown ? total : null,
+            UsageCurrencies.Usd,
+            options.PricingVersion,
+            null,
+            options.PricingSource,
+            components,
+            isKnown ? null : string.Join(";", unknownReasons.Distinct(StringComparer.Ordinal)));
+    }
 }
 
 public static class ResearchBlockTypes
