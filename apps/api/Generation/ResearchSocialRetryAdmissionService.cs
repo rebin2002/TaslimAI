@@ -31,7 +31,8 @@ public sealed class ResearchSocialRetryAdmissionService(
     IAiModelRouter modelRouter,
     IOptions<SocialGenerationOptions> socialOptions,
     IDataProtectionProvider protectionProvider,
-    TimeProvider timeProvider)
+    TimeProvider timeProvider,
+    IGenerationBudgetService? receiptBudget = null)
 {
     public const string DedicatedRetryRouteRequiredCode = "RESEARCH_SOCIAL_RETRY_STUDIO_ROUTE_REQUIRED";
     public const string DedicatedRetryIdempotencyKeyPrefix = "research-social-retry-v1-";
@@ -261,6 +262,28 @@ public sealed class ResearchSocialRetryAdmissionService(
         if (outcomeAttempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched))
             return ProviderProofRequired();
 
+        if (recordVerifiedReceipt)
+        {
+            foreach (var attempt in outcomeAttempts)
+            {
+                if (ProviderSpendReceiptValidation.TryGetPersistedReceipt(attempt) is not null) continue;
+                if (!await ReconcileTerminalAttemptAsync(source, attempt, cancellationToken))
+                    return ProviderProofRequired();
+            }
+
+            // Read back what the authenticated finalizer actually committed. The
+            // subsequent ledger reconciliation and quote snapshot use only durable
+            // receipt state, never a transient verifier response.
+            attempts = await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(attempt => attempt.GenerationJobId == source.Id)
+                .OrderBy(attempt => attempt.AttemptNumber)
+                .ThenBy(attempt => attempt.Id)
+                .ToListAsync(cancellationToken);
+            outcomeAttempts = attempts
+                .Where(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt))
+                .ToList();
+        }
+
         var verifiedReceipts = new List<(GenerationProviderAttempt Attempt, VerifiedProviderSpendReceipt Receipt)>();
         foreach (var attempt in outcomeAttempts)
         {
@@ -352,6 +375,37 @@ public sealed class ResearchSocialRetryAdmissionService(
         StatusCodes.Status409Conflict,
         GenerationJobErrorCodes.ProviderOutcomeRetryBlocked,
         "Prior provider exposure is unresolved. Every possibly dispatched attempt needs a unique matching persisted verified receipt, or durable proof that it was not dispatched; the reservation remains held.");
+
+    private async Task<bool> ReconcileTerminalAttemptAsync(
+        GenerationJob source,
+        GenerationProviderAttempt attempt,
+        CancellationToken cancellationToken)
+    {
+        if (receiptBudget is null
+            || source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled)
+            || attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+            || ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt))
+            return false;
+
+        // Lease recovery rotates the job's current token. The attempt's durable token
+        // is the immutable identity required for authenticated provider readback; use
+        // a detached verifier context and never rewrite the terminal job or its token.
+        var attemptContext = new GenerationJob
+        {
+            Id = source.Id,
+            ConcurrencyToken = attempt.JobConcurrencyToken,
+        };
+        var receipt = await receiptBudget.VerifyProviderSpendReceiptAsync(
+            attemptContext, attempt, adapterUsage: null, cancellationToken: cancellationToken);
+        if (receipt is null || !ProviderSpendReceiptValidation.Matches(attempt, receipt))
+            return false;
+
+        var terminalAttemptStatus = source.Status == GenerationJobStatus.Cancelled
+            ? GenerationProviderAttemptStatus.Cancelled
+            : GenerationProviderAttemptStatus.Failed;
+        return await receiptBudget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+            attempt, receipt, terminalAttemptStatus, source.ErrorCode, cancellationToken);
+    }
 
     private GenerationCostEstimate EstimateFor(GenerationJob source, out RetryEstimateError? error)
     {

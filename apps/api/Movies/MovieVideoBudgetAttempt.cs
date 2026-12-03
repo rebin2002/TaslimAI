@@ -104,10 +104,11 @@ internal static class MovieVideoBudgetAttempt
         CancellationToken token)
     {
         if (!IsVideoJob(job.JobType)) return false;
-        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
-            .Where(row => row.GenerationJobId == job.Id).ToListAsync(token);
-        var unresolved = attempts
-            .Where(row => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(row)).ToArray();
+        var unresolved = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+            .Where(row => row.GenerationJobId == job.Id)
+            .Take(2)
+            .ToArrayAsync(token);
         if (unresolved.Length != 1 || unresolved[0].Status != GenerationProviderAttemptStatus.Started) return false;
         var input = ReadInput(job);
         var execution = await db.MovieVideoProviderExecutions.AsNoTracking()

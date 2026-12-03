@@ -181,6 +181,13 @@ public interface IUsageLedgerService
 
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default);
     Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Verified terminal provider-spend reconciliation is not supported by this ledger.");
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
@@ -542,6 +549,116 @@ public sealed class UsageLedgerService(
         transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
         var entry = db.Entry(transaction);
         entry.OriginalValues.SetValues(entry.CurrentValues);
+    }
+
+    public async Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default)
+    {
+        if (!transaction.GenerationJobId.HasValue
+            || terminalJobStatus is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled)
+            || verifiedUsage.ActualCost is not { } actualCost
+            || actualCost < 0m
+            || !string.Equals(verifiedUsage.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(verifiedUsage.CostBasis, UsageCostBasis.Actual, StringComparison.Ordinal))
+            return;
+
+        IDbContextTransaction? settlementTransaction = null;
+        try
+        {
+            if (costControl.HasWorkspaceSpendCeilings)
+            {
+                if (db.Database.CurrentTransaction is null)
+                    settlementTransaction = await db.Database.BeginTransactionAsync(cancellationToken);
+                await costControl.LockWorkspaceForAdmissionAsync(transaction.WorkspaceId, cancellationToken);
+                var entry = db.Entry(transaction);
+                if (entry.State != EntityState.Added)
+                {
+                    await entry.ReloadAsync(cancellationToken);
+                    if (entry.State == EntityState.Detached) return;
+                }
+            }
+
+            if (transaction.Status == UsageTransactionStatus.Pending)
+            {
+                if (terminalJobStatus == GenerationJobStatus.Cancelled)
+                    await CancelAsync(transaction, failureCode, verifiedUsage, cancellationToken);
+                else
+                    await FailAsync(transaction, failureCode, verifiedUsage, cancellationToken);
+                if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+
+            if (transaction.Status is not (UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled)
+                || transaction.IsBillable
+                || transaction.ChargedAmount != 0m
+                || transaction.ReversedAmount != 0m)
+            {
+                if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+
+            var providerCost = costCalculator.Calculate(verifiedUsage);
+            if (providerCost is not { } finalCost || finalCost != actualCost)
+            {
+                if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+                return;
+            }
+
+            var expectedStatus = transaction.Status;
+            var now = DateTime.UtcNow;
+            var updated = await db.UsageTransactions
+                .Where(item => item.Id == transaction.Id
+                    && item.GenerationJobId == transaction.GenerationJobId
+                    && item.Status == expectedStatus
+                    && !item.IsBillable
+                    && item.ChargedAmount == 0m
+                    && item.ReversedAmount == 0m)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Provider, verifiedUsage.ProviderKey)
+                    .SetProperty(item => item.Model, verifiedUsage.ModelKey)
+                    .SetProperty(item => item.ProviderCostUsd, finalCost)
+                    .SetProperty(item => item.ProviderCostKnown, true)
+                    .SetProperty(item => item.Currency, UsageCurrencies.Usd)
+                    .SetProperty(item => item.CostBasis, UsageCostBasis.Actual)
+                    .SetProperty(item => item.ActualRecordedAt, now)
+                    .SetProperty(item => item.SafeMetadataJson, item => verifiedUsage.SafeMetadataJson ?? item.SafeMetadataJson)
+                    .SetProperty(item => item.InputTokens, verifiedUsage.InputTokens)
+                    .SetProperty(item => item.CachedInputTokens, verifiedUsage.CachedInputTokens)
+                    .SetProperty(item => item.OutputTokens, verifiedUsage.OutputTokens)
+                    .SetProperty(item => item.ImageInputTokens, verifiedUsage.ImageInputTokens)
+                    .SetProperty(item => item.ImageOutputTokens, verifiedUsage.ImageOutputTokens)
+                    .SetProperty(item => item.LatencyMs, verifiedUsage.LatencyMs),
+                    cancellationToken);
+
+            if (updated == 1)
+            {
+                transaction.Provider = verifiedUsage.ProviderKey;
+                transaction.Model = verifiedUsage.ModelKey;
+                transaction.ProviderCostUsd = finalCost;
+                transaction.ProviderCostKnown = true;
+                transaction.Currency = UsageCurrencies.Usd;
+                transaction.CostBasis = UsageCostBasis.Actual;
+                transaction.ActualRecordedAt = now;
+                transaction.SafeMetadataJson = verifiedUsage.SafeMetadataJson ?? transaction.SafeMetadataJson;
+                transaction.InputTokens = verifiedUsage.InputTokens;
+                transaction.CachedInputTokens = verifiedUsage.CachedInputTokens;
+                transaction.OutputTokens = verifiedUsage.OutputTokens;
+                transaction.ImageInputTokens = verifiedUsage.ImageInputTokens;
+                transaction.ImageOutputTokens = verifiedUsage.ImageOutputTokens;
+                transaction.LatencyMs = verifiedUsage.LatencyMs;
+                db.Entry(transaction).OriginalValues.SetValues(db.Entry(transaction).CurrentValues);
+            }
+
+            if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+        }
+        finally
+        {
+            if (settlementTransaction is not null) await settlementTransaction.DisposeAsync();
+        }
     }
 
     public async Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default)

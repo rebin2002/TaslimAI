@@ -622,8 +622,9 @@ public sealed class GenerationBudgetService(
         AiUsageMetadata? adapterUsage,
         CancellationToken cancellationToken = default)
     {
+        var terminalRecovery = job.Status is GenerationJobStatus.Failed or GenerationJobStatus.Cancelled;
         if (job.Id != attempt.GenerationJobId
-            || job.ConcurrencyToken != attempt.JobConcurrencyToken
+            || (job.ConcurrencyToken != attempt.JobConcurrencyToken && !terminalRecovery)
             || ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)
             || string.IsNullOrWhiteSpace(attempt.ProviderAccountKey))
             return null;
@@ -635,7 +636,7 @@ public sealed class GenerationBudgetService(
 
             var verified = await verifiers[0].VerifyAsync(new ProviderSpendReceiptVerificationRequest(
                 job.Id,
-                job.ConcurrencyToken,
+                attempt.JobConcurrencyToken,
                 attempt.Id,
                 attempt.Provider,
                 attempt.ProviderAccountKey,

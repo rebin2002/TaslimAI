@@ -267,6 +267,8 @@ builder.Services.Configure<MovieGenerationCostEstimatorOptions>(builder.Configur
 builder.Services.AddScoped<IMovieGenerationCostEstimator, MovieGenerationCostEstimator>();
 builder.Services.AddScoped<IMovieBudgetDirectorService, MovieBudgetDirectorService>();
 builder.Services.Configure<GenerationBudgetOptions>(builder.Configuration.GetSection("GenerationBudget"));
+if (isProduction)
+    builder.Services.Configure<ProviderAccountScopeOptions>(builder.Configuration.GetSection("ProviderAccountScopes"));
 builder.Services.Configure<ProviderAccountScopeOptions>(builder.Configuration.GetSection("ProviderSpendReceipts"));
 builder.Services.AddSingleton<IProviderAccountScopeResolver, ConfiguredProviderAccountScopeResolver>();
 builder.Services.AddScoped<IGenerationBudgetService, GenerationBudgetService>();
