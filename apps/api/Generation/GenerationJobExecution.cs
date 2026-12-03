@@ -712,7 +712,7 @@ public sealed class GenerationJobService(
         }
         catch (DbUpdateException) when (normalizedKey is not null && ownsTransaction)
         {
-            await transaction!.RollbackAsync(CancellationToken.None);
+            await transaction!.DisposeAsync();
             db.Entry(job).State = EntityState.Detached;
             if (request.InternalMovieClipPublicationTarget?.Take is { } candidateTake)
                 db.Entry(candidateTake).State = EntityState.Detached;
@@ -724,7 +724,7 @@ public sealed class GenerationJobService(
         }
         catch
         {
-            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            // The owned transaction rolls back on disposal. A commit acknowledgement can fail after the database commits.
             db.Entry(job).State = EntityState.Detached;
             if (request.InternalMovieClipPublicationTarget?.Take is { } candidateTake
                 && db.Entry(candidateTake).State != EntityState.Detached)
@@ -1885,7 +1885,7 @@ public sealed class GenerationJobService(
         }
         catch (DbUpdateException) when (normalizedKey is not null && ownsTransaction)
         {
-            await transaction.RollbackAsync(CancellationToken.None);
+            await transaction.DisposeAsync();
             db.Entry(job).State = EntityState.Detached;
             var collisionExisting = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(
                 item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey,
@@ -1899,7 +1899,7 @@ public sealed class GenerationJobService(
         }
         catch
         {
-            if (ownsTransaction) await transaction.RollbackAsync(CancellationToken.None);
+            // The owned transaction rolls back on disposal. A commit acknowledgement can fail after the database commits.
             db.Entry(job).State = EntityState.Detached;
             throw;
         }
