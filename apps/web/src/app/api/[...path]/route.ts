@@ -25,9 +25,50 @@ function stripUntrustedForwardingHeaders(headers: Headers): void {
   }
 }
 
+// RFC 9110 §7.6.1 reserves these fields for a single transport hop, and Proxy-*
+// carries that hop's own auth challenge and credentials. The browser's hop ends
+// at this proxy, not the API behind it, so these fields must not cross either boundary.
+const HOP_BY_HOP_HEADERS: readonly string[] = [
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+];
+
+function stripHopByHopHeaders(headers: Headers): void {
+  const removable = new Set(HOP_BY_HOP_HEADERS);
+  // A sender may extend the set by naming fields in its own Connection header.
+  for (const token of (headers.get("connection") ?? "").split(",")) {
+    const name = token.trim().toLowerCase();
+    if (name) removable.add(name);
+  }
+  // Snapshot names: deleting during a live Headers iterator can skip the next key.
+  for (const name of [...headers.keys()]) {
+    if (removable.has(name)) headers.delete(name);
+  }
+}
+
 type RouteContext = { params: Promise<{ path: string[] }> };
 
 const bodyMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+// Response status text is untrusted upstream data. Accept only HTTP reason-phrase
+// bytes (HTAB, SP/VCHAR, and obs-text); otherwise degrade to the empty phrase.
+function safeStatusText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code !== 0x09 && !(code >= 0x20 && code <= 0x7e) && !(code >= 0x80 && code <= 0xff)) return "";
+  }
+  return value;
+}
+
+// Fetch Response bodies are forbidden for these statuses.
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
 function hasWorkspaceFileUploadAllowance(request: Request, path: string[]): boolean {
   return request.method === "POST"
@@ -141,11 +182,12 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
   headers.delete("host");
   headers.delete("content-length");
   headers.delete("accept-encoding");
-  headers.delete("connection");
   // The API trusts one hosting-proxy hop for the original HTTPS scheme so it
   // can issue Secure cookies. Never let a browser manufacture that metadata
   // through this same-origin proxy.
   stripUntrustedForwardingHeaders(headers);
+  // Keep transport-hop metadata (including Proxy-Authorization) out of the API.
+  stripHopByHopHeaders(headers);
 
   const init: RequestInit & { duplex?: "half" } = {
     method: request.method,
@@ -179,22 +221,49 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
     clearTimeout(timeout);
   }
 
-  const responseHeaders = new Headers(upstream.headers);
-  responseHeaders.delete("content-length");
-  responseHeaders.delete("content-encoding");
-  responseHeaders.delete("transfer-encoding");
+  // Treat every upstream-owned part of the response head as untrusted: invalid
+  // metadata must map to the existing safe 503 contract, not escape as a framework error.
+  try {
+    const responseHeaders = new Headers(upstream.headers);
+    responseHeaders.delete("content-length");
+    responseHeaders.delete("content-encoding");
+    stripHopByHopHeaders(responseHeaders);
+    // A personalized API response must never be stored by a shared cache.
+    // Public, unauthenticated API responses retain their upstream cache policy.
+    if (request.headers.has("cookie") || request.headers.has("authorization")) {
+      responseHeaders.set("cache-control", "private, no-store");
+    }
 
-  const setCookies = getSetCookieHeaders(responseHeaders);
-  responseHeaders.delete("set-cookie");
-  if (setCookies.length > 0) {
-    for (const cookie of setCookies) responseHeaders.append("set-cookie", cookie);
+    const setCookies = getSetCookieHeaders(responseHeaders);
+    responseHeaders.delete("set-cookie");
+    if (setCookies.length > 0) {
+      for (const cookie of setCookies) responseHeaders.append("set-cookie", cookie);
+    }
+
+    const bodylessStatus = NULL_BODY_STATUSES.has(upstream.status);
+    if (bodylessStatus && upstream.body) {
+      try {
+        void upstream.body.cancel().catch(() => {});
+      } catch {
+        // The stream may already be locked or errored; still return a bodyless response.
+      }
+    }
+    return new Response(bodylessStatus ? null : upstream.body, {
+      status: upstream.status,
+      statusText: safeStatusText(upstream.statusText),
+      headers: responseHeaders,
+    });
+  } catch {
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      // The stream is already errored; nothing left to release.
+    }
+    return Response.json(
+      { error: { code: "API_UNAVAILABLE", message: "The service is temporarily unavailable. Please try again." } },
+      { status: 503 },
+    );
   }
-
-  return new Response(upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers: responseHeaders,
-  });
 }
 
 export const GET = forward;

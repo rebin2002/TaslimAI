@@ -1,6 +1,8 @@
 using System.Text.Json;
+using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Taslim.Api.Autopilot;
 using Taslim.Api.Persistence;
@@ -41,6 +43,166 @@ public sealed class AutopilotControllerTests
         Assert.Equal(1, await db.AutopilotRuns.CountAsync());
         Assert.Equal(2, await db.AutopilotGateEvaluations.CountAsync());
         Assert.Contains(await db.AutopilotAuditEvents.ToListAsync(), item => item.Action == AutopilotAuditActions.EventDuplicateIgnored);
+    }
+
+    [Fact]
+    public async Task Source_case_variant_same_body_is_a_duplicate_and_is_not_reapplied()
+    {
+        using var host = new AutopilotTestHost();
+        const string externalEventId = "evt-source-case-duplicate";
+        var first = await host.SubmitRawAsync("completion-bridge", externalEventId, "wave-source-case", "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+        var replay = await host.SubmitRawAsync("Completion-Bridge", externalEventId, "wave-source-case", "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.Accepted, first.Outcome);
+        Assert.Equal(AutopilotIntakeOutcomes.Duplicate, replay.Outcome);
+        Assert.Equal(first.EventId, replay.EventId);
+
+        await host.RunCycleAsync();
+        await host.RunCycleAsync();
+
+        using var db = host.CreateContext();
+        Assert.Single(await db.AutopilotEvents.ToListAsync());
+        Assert.Single(await db.AutopilotRuns.ToListAsync());
+        Assert.Single(await db.AutopilotWaveTasks.ToListAsync());
+        Assert.Single(await db.AutopilotAuditEvents.Where(item => item.Action == AutopilotAuditActions.EventReceived).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Source_case_variant_with_different_body_is_rejected_as_a_conflict()
+    {
+        using var host = new AutopilotTestHost();
+        const string externalEventId = "evt-source-case-conflict";
+        var first = await host.SubmitRawAsync("completion-bridge", externalEventId, "wave-source-conflict", "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+        var changed = await host.SubmitRawAsync("Completion-Bridge", externalEventId, "wave-source-conflict", "task-1", AutopilotTaskOutcomes.Failed, CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.Accepted, first.Outcome);
+        Assert.Equal(AutopilotIntakeOutcomes.PayloadConflict, changed.Outcome);
+        Assert.Equal("idempotency_key_payload_conflict", changed.Reason);
+        Assert.Equal(first.EventId, changed.EventId);
+
+        using var db = host.CreateContext();
+        Assert.Single(await db.AutopilotEvents.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Source_case_variant_finds_existing_legacy_mixed_case_row_without_rewriting_it()
+    {
+        using var host = new AutopilotTestHost();
+        const string sourceSystem = "Completion-Bridge";
+        const string externalEventId = "evt-legacy-mixed-source";
+        const string waveKey = "wave-legacy-mixed-source";
+        var payload = AutopilotTestHost.BuildCompletionPayloadJson(waveKey, "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+        var payloadHash = new AutopilotEventAuthenticator(host.Options).ComputePayloadHash(payload);
+        var eventId = Guid.NewGuid();
+
+        using (var db = host.CreateContext())
+        {
+            db.AutopilotEvents.Add(new AutopilotEvent
+            {
+                Id = eventId,
+                EventType = AutopilotEventTypes.WaveTaskCompleted,
+                SourceSystem = sourceSystem,
+                ExternalEventId = externalEventId,
+                IdempotencyKey = AutopilotEventIntake.BuildIdempotencyKey(sourceSystem, externalEventId),
+                PayloadHash = payloadHash,
+                Status = AutopilotEventStatuses.Queued,
+                SignatureVerified = true,
+                ReplayProtected = true,
+                WaveKey = waveKey,
+                TaskId = "task-1",
+                ReceivedAt = DateTime.UtcNow,
+                QueuedAt = DateTime.UtcNow,
+                ConcurrencyToken = Guid.NewGuid(),
+                SignalJson = payload,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var replay = await host.SubmitRawAsync("completion-bridge", externalEventId, waveKey, "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.Duplicate, replay.Outcome);
+        Assert.Equal(eventId, replay.EventId);
+        using var verify = host.CreateContext();
+        var stored = await verify.AutopilotEvents.SingleAsync();
+        Assert.Equal(sourceSystem, stored.SourceSystem);
+        Assert.Equal(AutopilotEventIntake.BuildIdempotencyKey(sourceSystem, externalEventId), stored.IdempotencyKey);
+    }
+
+    [Fact]
+    public async Task External_event_id_remains_case_sensitive_when_sources_are_canonicalized()
+    {
+        using var host = new AutopilotTestHost();
+        var lower = await host.SubmitRawAsync("completion-bridge", "evt-case-sensitive", "wave-external-case", "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+        var upper = await host.SubmitRawAsync("Completion-Bridge", "EVT-case-sensitive", "wave-external-case", "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.Accepted, lower.Outcome);
+        Assert.Equal(AutopilotIntakeOutcomes.Accepted, upper.Outcome);
+        Assert.NotEqual(lower.EventId, upper.EventId);
+        using var db = host.CreateContext();
+        Assert.Equal(2, await db.AutopilotEvents.CountAsync());
+    }
+
+    [Fact]
+    public async Task Concurrent_same_identity_with_different_payload_is_rejected_as_a_conflict()
+    {
+        using var host = new AutopilotTestHost();
+        await host.InstallConcurrentPayloadConflictFixtureAsync();
+
+        var submission = await host.SubmitRawAsync(
+            "bridge-race",
+            "evt-race",
+            "wave-race",
+            "task-1",
+            AutopilotTaskOutcomes.Succeeded,
+            CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.PayloadConflict, submission.Outcome);
+        Assert.Equal("idempotency_key_payload_conflict", submission.Reason);
+
+        using var db = host.CreateContext();
+        var stored = await db.AutopilotEvents.SingleAsync();
+        Assert.Equal("winner-hash", stored.PayloadHash);
+        Assert.Contains(await db.AutopilotAuditEvents.ToListAsync(), item =>
+            item.Action == AutopilotAuditActions.EventRejected
+            && item.Reason == "idempotency_key_payload_conflict");
+    }
+
+    [Fact]
+    public async Task Source_case_variant_same_body_insert_race_recovers_the_duplicate_winner()
+    {
+        using var host = new AutopilotTestHost();
+        const string externalEventId = "evt-source-case-insert-duplicate";
+        var payload = AutopilotTestHost.BuildCompletionPayloadJson(
+            "wave-source-case-insert-duplicate", "task-1", AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+        var payloadHash = new AutopilotEventAuthenticator(host.Options).ComputePayloadHash(payload);
+        await host.InstallConcurrentRaceWinnerFixtureAsync("completion-bridge", externalEventId, payloadHash);
+
+        var submission = await host.SubmitRawAsync(
+            "Completion-Bridge", externalEventId, "wave-source-case-insert-duplicate", "task-1",
+            AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.Duplicate, submission.Outcome);
+        Assert.Equal("concurrent_duplicate_delivery", submission.Reason);
+        using var db = host.CreateContext();
+        Assert.Single(await db.AutopilotEvents.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Source_case_variant_different_body_insert_race_recovers_as_a_conflict()
+    {
+        using var host = new AutopilotTestHost();
+        const string externalEventId = "evt-source-case-insert-conflict";
+        await host.InstallConcurrentRaceWinnerFixtureAsync("completion-bridge", externalEventId, "committed-winner-hash");
+
+        var submission = await host.SubmitRawAsync(
+            "Completion-Bridge", externalEventId, "wave-source-case-insert-conflict", "task-1",
+            AutopilotTaskOutcomes.Succeeded, CompleteChecks());
+
+        Assert.Equal(AutopilotIntakeOutcomes.PayloadConflict, submission.Outcome);
+        Assert.Equal("idempotency_key_payload_conflict", submission.Reason);
+        Assert.Equal(Guid.Parse("00000000-0000-0000-0000-000000000097"), submission.EventId);
+        using var db = host.CreateContext();
+        Assert.Single(await db.AutopilotEvents.ToListAsync());
     }
 
     [Fact]
@@ -617,8 +779,18 @@ public sealed class AutopilotControllerTests
 
         public AutopilotCycleResult LastCycle { get; private set; } = new(true, true, "idle", null, 0, 0, 0, [], []);
 
-        public TaslimDbContext CreateContext() =>
-            new(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        public TaslimDbContext CreateContext()
+        {
+            return new TaslimDbContext(CreateOptions().Options);
+        }
+
+        private DbContextOptionsBuilder<TaslimDbContext> CreateOptions()
+        {
+            var builder = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection);
+            if (conflictInterceptor is not null) builder.AddInterceptors(conflictInterceptor);
+            if (raceInterceptor is not null) builder.AddInterceptors(raceInterceptor);
+            return builder;
+        }
 
         public async Task<AutopilotCycleResult> RunCycleAsync()
         {
@@ -686,7 +858,28 @@ public sealed class AutopilotControllerTests
             string candidateSha = CandidateSha,
             int? expectedTaskCount = 1)
         {
-            var payload = JsonSerializer.Serialize(new
+            var payload = BuildCompletionPayloadJson(waveKey, taskId, outcome, checks, failureClass, attempt, candidateSha, expectedTaskCount);
+
+            using var db = CreateContext();
+            var intake = new AutopilotEventIntake(
+                db,
+                new AutopilotEventAuthenticator(Options),
+                new EfAutopilotAuditLog(db),
+                Options,
+                TimeProvider.System);
+            return await intake.SubmitAsync(new AutopilotIntakeRequest(null, null, payload, sourceSystem, externalEventId, AutopilotEventTypes.WaveTaskCompleted));
+        }
+
+        public static string BuildCompletionPayloadJson(
+            string waveKey,
+            string taskId,
+            string outcome,
+            Dictionary<string, bool>? checks = null,
+            string? failureClass = null,
+            int attempt = 0,
+            string candidateSha = CandidateSha,
+            int? expectedTaskCount = 1) =>
+            JsonSerializer.Serialize(new
             {
                 waveKey,
                 taskId,
@@ -701,14 +894,60 @@ public sealed class AutopilotControllerTests
                 expectedTaskCount,
             });
 
+        public Task InstallConcurrentRaceWinnerFixtureAsync(string sourceSystem, string externalEventId, string payloadHash)
+        {
+            raceInterceptor = new(() => InsertConcurrentRaceWinnerAsync(sourceSystem, externalEventId, payloadHash));
+            return Task.CompletedTask;
+        }
+
+        private async Task InsertConcurrentRaceWinnerAsync(string sourceSystem, string externalEventId, string payloadHash)
+        {
             using var db = CreateContext();
-            var intake = new AutopilotEventIntake(
-                db,
-                new AutopilotEventAuthenticator(Options),
-                new EfAutopilotAuditLog(db),
-                Options,
-                TimeProvider.System);
-            return await intake.SubmitAsync(new AutopilotIntakeRequest(null, null, payload, sourceSystem, externalEventId, AutopilotEventTypes.WaveTaskCompleted));
+            db.AutopilotEvents.Add(new AutopilotEvent
+            {
+                Id = Guid.Parse("00000000-0000-0000-0000-000000000097"),
+                EventType = AutopilotEventTypes.WaveTaskCompleted,
+                SourceSystem = sourceSystem,
+                ExternalEventId = externalEventId,
+                IdempotencyKey = AutopilotEventIntake.BuildIdempotencyKey(sourceSystem, externalEventId),
+                PayloadHash = payloadHash,
+                Status = AutopilotEventStatuses.Queued,
+                SignatureVerified = true,
+                ReplayProtected = true,
+                Attempt = 0,
+                ReconciliationCount = 0,
+                ReceivedAt = DateTime.UtcNow,
+                ConcurrencyToken = Guid.Parse("00000000-0000-0000-0000-000000000096"),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public Task InstallConcurrentPayloadConflictFixtureAsync()
+        {
+            conflictInterceptor = new(InsertConcurrentWinnerAsync);
+            return Task.CompletedTask;
+        }
+
+        private async Task InsertConcurrentWinnerAsync()
+        {
+            using var db = CreateContext();
+            db.AutopilotEvents.Add(new AutopilotEvent
+            {
+                Id = Guid.Parse("00000000-0000-0000-0000-000000000099"),
+                EventType = AutopilotEventTypes.WaveTaskCompleted,
+                SourceSystem = "bridge-race",
+                ExternalEventId = "evt-race",
+                IdempotencyKey = "autopilot:bridge-race:evt-race",
+                PayloadHash = "winner-hash",
+                Status = AutopilotEventStatuses.Queued,
+                SignatureVerified = true,
+                ReplayProtected = true,
+                Attempt = 0,
+                ReconciliationCount = 0,
+                ReceivedAt = DateTime.UtcNow,
+                ConcurrencyToken = Guid.Parse("00000000-0000-0000-0000-000000000098"),
+            });
+            await db.SaveChangesAsync();
         }
 
         private AutopilotOrchestrator CreateOrchestrator(TaslimDbContext db) =>
@@ -727,6 +966,88 @@ public sealed class AutopilotControllerTests
         {
             connection.Close();
             connection.Dispose();
+        }
+
+        private InjectedAutopilotConflictInterceptor? conflictInterceptor;
+        private InjectedAutopilotRaceInterceptor? raceInterceptor;
+    }
+
+    private sealed class InjectedAutopilotConflictInterceptor(Func<Task> insertWinner) : DbCommandInterceptor
+    {
+        private int injected;
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            await InjectWinnerIfCandidateAsync(command, cancellationToken);
+            return await base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override async ValueTask<InterceptionResult<object>> ScalarExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<object> result,
+            CancellationToken cancellationToken = default)
+        {
+            await InjectWinnerIfCandidateAsync(command, cancellationToken);
+            return await base.ScalarExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            await InjectWinnerIfCandidateAsync(command, cancellationToken);
+            return await base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        private async Task InjectWinnerIfCandidateAsync(DbCommand command, CancellationToken cancellationToken)
+        {
+            if (Volatile.Read(ref injected) != 0
+                || !command.CommandText.Contains("AutopilotEvents", StringComparison.OrdinalIgnoreCase)
+                || !command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+                return;
+            var values = command.Parameters.Cast<DbParameter>()
+                .Select(parameter => parameter.Value?.ToString() ?? string.Empty)
+                .ToArray();
+            var hasLegacyIdentity = values.Contains("bridge-race", StringComparer.Ordinal)
+                && values.Contains("evt-race", StringComparer.Ordinal);
+            var hasCanonicalIdentity = values.Contains(
+                AutopilotEventIntake.BuildIdempotencyKey("bridge-race", "evt-race"), StringComparer.Ordinal);
+            if ((!hasLegacyIdentity && !hasCanonicalIdentity)
+                || values.Contains("winner-hash", StringComparer.Ordinal)
+                || Interlocked.Exchange(ref injected, 1) != 0)
+                return;
+            await insertWinner();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>Commits a source-case-varied winner after the empty replay check and before INSERT.</summary>
+    private sealed class InjectedAutopilotRaceInterceptor(Func<Task> insertWinner) : DbCommandInterceptor
+    {
+        private int injected;
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command,
+            CommandExecutedEventData eventData,
+            DbDataReader result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref injected) == 0
+                && command.CommandText.Contains("\"AutopilotRuns\"", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref injected, 1) == 0)
+            {
+                await insertWinner();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            return await base.ReaderExecutedAsync(command, eventData, result, cancellationToken);
         }
     }
 

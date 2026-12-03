@@ -42,6 +42,12 @@ public sealed class AutopilotOptions
     /// <summary>Requires every intake event to carry a valid signature. Must not be disabled in production.</summary>
     public bool RequireSignedEvents { get; set; } = true;
 
+    /// <summary>Opt-in receiver support for the selected method/path-bound v2 signature. Defaults off until coordinated sender cutover.</summary>
+    public bool EnableMethodPathV2Signatures { get; set; } = false;
+
+    /// <summary>Future cutover guard: reject legacy v1 signatures after every sender has moved to v2. Defaults off.</summary>
+    public bool RequireMethodPathV2Signatures { get; set; } = false;
+
     /// <summary>Maximum accepted clock skew for a signed event before it is treated as a replay.</summary>
     public int SignatureToleranceSeconds { get; set; } = 300;
 
