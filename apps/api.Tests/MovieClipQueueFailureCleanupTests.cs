@@ -201,7 +201,7 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
     }
 
     [Fact]
-    public async Task Persistent_conflict_cleanup_delete_failure_is_quarantined_then_reconciled_on_authorized_reads()
+    public async Task Legacy_cleanup_delete_failure_is_quarantined_then_reconciled_on_authorized_reads()
     {
         using var client = factory.CreateClient();
         var fixture = await MovieOperationalFixtures.CreateFullMovieAsync(
@@ -253,6 +253,8 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
         int jobsAfter;
         int usageAfter;
         int jobsForKey;
+        int clipsForKeyAfter;
+        int clipsForCanonicalJobAfter;
         int unlinkedClipsAfter;
         int cleanupPendingClipsAfter;
         Guid canonicalJobId;
@@ -261,6 +263,8 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
         Guid retryClipId;
         Guid? cleanupPendingClipId = null;
         Guid? cleanupPendingSnapshotId = null;
+        Guid? legacyCleanupClipId = null;
+        Guid? legacyCleanupSnapshotId = null;
         Guid? canonicalSnapshotId = null;
         bool pendingSnapshotRetained = false;
         HttpStatusCode? retryStatus = null;
@@ -273,9 +277,17 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
             await factory.Gate.WaitForFirstArrivalAsync(key).WaitAsync(TimeSpan.FromSeconds(40));
             var conflictingTask = MovieOperationalFixtures.SendWithCsrfAsync(
                 client, HttpMethod.Post, path, conflictingRequest, idempotencyKey: key);
-            await Task.WhenAll(canonicalTask, conflictingTask).WaitAsync(TimeSpan.FromSeconds(90));
-            canonicalResponse = await canonicalTask;
-            conflictingResponse = await conflictingTask;
+            try
+            {
+                conflictingResponse = await conflictingTask.WaitAsync(TimeSpan.FromSeconds(40));
+            }
+            finally
+            {
+                // A durable claim rejects the different payload before it reaches
+                // the job-creation rendezvous; release the canonical request explicitly.
+                factory.Gate.ReleaseFirstArrival(key);
+            }
+            canonicalResponse = await canonicalTask.WaitAsync(TimeSpan.FromSeconds(90));
             canonicalBody = await canonicalResponse.Content.ReadAsStringAsync();
             conflictingBody = await conflictingResponse.Content.ReadAsStringAsync();
 
@@ -293,6 +305,28 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
             retryJobId = retryJson.RootElement.GetProperty("job").GetProperty("id").GetGuid();
             retryClipId = retryJson.RootElement.GetProperty("clipId").GetGuid();
 
+            // Durable owner/key arbitration rejects the conflicting payload before
+            // speculative writes. Assert one canonical clip/job/snapshot/reservation,
+            // then seed a separate legacy quarantine row for the cleanup-read contract.
+            using (var claimScope = factory.Services.CreateScope())
+            {
+                var claimDb = claimScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                Assert.Equal(clipsBefore + 1,
+                    await claimDb.MovieClips.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
+                Assert.Equal(snapshotsBefore + 1,
+                    await claimDb.MovieCharacterContinuitySnapshots.CountAsync(item => item.MovieProjectId == fixture.Project.Project.Id));
+                Assert.Equal(jobsBefore + 1, await claimDb.GenerationJobs.CountAsync());
+                Assert.Equal(usageBefore + 1, await claimDb.UsageTransactions.CountAsync());
+                var canonicalClaim = await claimDb.MovieClips.AsNoTracking()
+                    .SingleAsync(item => item.IdempotencyKey == key);
+                Assert.Equal(canonicalClipId, canonicalClaim.Id);
+                Assert.Equal(canonicalJobId, canonicalClaim.GenerationJobId);
+            }
+            var legacyCleanup = await SeedLegacyCleanupPendingClipAsync(
+                factory, fixture.Project.Project.Id, fixture.Scene.Id, fixture.Shot.Id);
+            legacyCleanupClipId = legacyCleanup.ClipId;
+            legacyCleanupSnapshotId = legacyCleanup.SnapshotId;
+
             var projectAfter = await MovieOperationalFixtures.GetAsync<MovieStudioProjectDto>(
                 client, $"/api/movie-studio/projects/{fixture.Project.Project.Id}");
             var workspaceAfter = await MovieOperationalFixtures.GetAsync<MovieWorkspaceResponse>(
@@ -307,6 +341,8 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
             jobsAfter = await verificationDb.GenerationJobs.CountAsync();
             usageAfter = await verificationDb.UsageTransactions.CountAsync();
             jobsForKey = await verificationDb.GenerationJobs.CountAsync(item => item.IdempotencyKey == key);
+            clipsForKeyAfter = await verificationDb.MovieClips.CountAsync(item => item.IdempotencyKey == key);
+            clipsForCanonicalJobAfter = await verificationDb.MovieClips.CountAsync(item => item.GenerationJobId == canonicalJobId);
             unlinkedClipsAfter = await verificationDb.MovieClips.CountAsync(
                 item => item.MovieProjectId == fixture.Project.Project.Id && item.GenerationJobId == null);
             var cleanupPendingClip = await verificationDb.MovieClips.AsNoTracking()
@@ -372,6 +408,8 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
             && unlinkedClipsAfter == 1
             && cleanupPendingClipsAfter == 1
             && cleanupPendingSnapshotId.HasValue
+            && cleanupPendingClipId == legacyCleanupClipId
+            && cleanupPendingSnapshotId == legacyCleanupSnapshotId
             && pendingSnapshotRetained
             && canonicalSnapshotId.HasValue
             && canonicalSnapshotId != cleanupPendingSnapshotId;
@@ -384,6 +422,8 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
             && VisibleProjectClipIds(recoveredProject).Contains(canonicalClipId)
             && VisibleWorkspaceClipIds(recoveredWorkspace).Contains(canonicalClipId);
         var canonicalAccountingUnchanged = jobsForKey == 1
+            && clipsForKeyAfter == 1
+            && clipsForCanonicalJobAfter == 1
             && jobsAfter == jobsBefore + 1
             && usageAfter == usageBefore + 1
             && factory.Calls.Calls(FakeProviderKind.Movie) == 0;
@@ -397,11 +437,58 @@ public sealed class MovieClipCleanupDeleteFailureVisibilityTests
             + $"snapshotDelta={snapshotsAfter - snapshotsBefore}, pendingSnapshotRetained={pendingSnapshotRetained}, "
             + $"recoveredClipDelta={clipsAfterRecovery - clipsBefore}, recoveredSnapshotDelta={snapshotsAfterRecovery - snapshotsBefore}, "
             + $"recoveredUnlinked={unlinkedClipsAfterRecovery}, recoveredPending={cleanupPendingClipsAfterRecovery}, jobsForKey={jobsForKey}, "
+            + $"clipsForKey={clipsForKeyAfter}, clipsForJob={clipsForCanonicalJobAfter}, "
             + $"usageDelta={usageAfter - usageBefore}, providerCalls={factory.Calls.Calls(FakeProviderKind.Movie)}";
 
         Assert.True(retryRemainsCanonical && originalConflictPreserved && orphanClipIsHidden
             && pendingResidueIsQuarantined && cleanupReconcilesAfterDeleteRecovers
             && canonicalAccountingUnchanged, details);
+    }
+
+    private static async Task<(Guid ClipId, Guid SnapshotId)> SeedLegacyCleanupPendingClipAsync(
+        MovieClipCollisionApiFactory factory, Guid movieProjectId, Guid movieSceneId, Guid movieShotId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var latestVersion = await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+            .Where(item => item.MovieProjectId == movieProjectId && item.MovieShotId == movieShotId)
+            .Select(item => (int?)item.Version)
+            .MaxAsync() ?? 0;
+        var version = latestVersion + 1;
+        var snapshotJson = "{\"legacyCleanupFixture\":true}";
+        var snapshotHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(snapshotJson + Guid.NewGuid().ToString("N"))));
+        var now = DateTime.UtcNow;
+        var snapshot = new MovieCharacterContinuitySnapshot
+        {
+            Id = Guid.NewGuid(),
+            MovieProjectId = movieProjectId,
+            MovieSceneId = movieSceneId,
+            MovieShotId = movieShotId,
+            Version = version,
+            SnapshotJson = snapshotJson,
+            SnapshotHash = snapshotHash,
+            CreatedAt = now,
+        };
+        var clip = new MovieClip
+        {
+            Id = Guid.NewGuid(),
+            MovieProjectId = movieProjectId,
+            MovieSceneId = movieSceneId,
+            MovieShotId = movieShotId,
+            Status = "CleanupPending",
+            DurationSeconds = 5,
+            ContinuitySnapshotId = snapshot.Id,
+            ContinuitySnapshotVersion = version,
+            ContinuitySnapshotHash = snapshotHash,
+            ContinuitySnapshotJson = snapshotJson,
+            CreatedAt = now,
+            UpdatedAt = now,
+        };
+        db.MovieCharacterContinuitySnapshots.Add(snapshot);
+        db.MovieClips.Add(clip);
+        await db.SaveChangesAsync();
+        return (clip.Id, snapshot.Id);
     }
 
     private static List<Guid> VisibleProjectClipIds(MovieStudioProjectDto project) => project.Clips

@@ -798,44 +798,74 @@ public sealed class MovieClipRetryPostgresCommitIsolationTests
             var requestB = await MovieOperationalFixtures.BuildConfirmedMovieGenerationRequestAsync(
                 factory, path, new { title = "PostgreSQL candidate B" });
             var clipsBefore = await ClipCountAsync(factory, movie.Project.Project.Id);
+            var snapshotsBefore = await SnapshotCountAsync(factory, movie.Project.Project.Id);
             var usagesBefore = await UsageCountAsync(factory);
 
             factory.Gate.Register(key);
             factory.CommitFailure.ArmForGenerationJobTransaction(key);
-            var attempts = await Task.WhenAll(
-                CaptureAsync(client, path, requestA, key),
-                CaptureAsync(client, path, requestB, key));
+            var canonicalTask = CaptureAsync(client, path, requestA, key);
+            await factory.Gate.WaitForFirstArrivalAsync(key).WaitAsync(TimeSpan.FromSeconds(30));
 
-            var attemptSummaries = await Task.WhenAll(attempts.Select(async (attempt, index) =>
-                attempt.Response is { } response
-                    ? $"#{index}: HTTP {(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}"
-                    : $"#{index}: {attempt.Exception}"));
+            // The durable owner/key claim now rejects a different payload before it
+            // reaches job creation. Keep the canonical request parked at that seam,
+            // prove the conflicting replay is rejected, then release it so the
+            // generation-job transaction commit is the boundary faulted below.
+            try
+            {
+                var conflictingAttempt = await CaptureAsync(client, path, requestB, key)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                var conflictingSummary = conflictingAttempt.Response is { } conflictingResponse
+                    ? $"HTTP {(int)conflictingResponse.StatusCode} {await conflictingResponse.Content.ReadAsStringAsync()}"
+                    : conflictingAttempt.Exception?.ToString() ?? "no response";
+                Assert.True(conflictingAttempt.Response?.StatusCode == HttpStatusCode.BadRequest,
+                    $"A conflicting payload must be rejected at the durable claim boundary. {conflictingSummary}");
+                using (var rejection = JsonDocument.Parse(await conflictingAttempt.Response!.Content.ReadAsStringAsync()))
+                    Assert.Equal("IDEMPOTENCY_KEY_REUSED", rejection.RootElement.GetProperty("error").GetProperty("code").GetString());
+            }
+            finally
+            {
+                factory.Gate.ReleaseFirstArrival(key);
+            }
+
+            var failedAttempt = await canonicalTask.WaitAsync(TimeSpan.FromSeconds(60));
+            await AssertInjectedFailureAsync(failedAttempt);
             Assert.True(factory.CommitFailure.Failed is not null,
-                $"No generation-job commit was failed. {string.Join(" | ", attemptSummaries)}");
+                "The canonical generation-job commit should have been faulted after claim arbitration.");
             var failedJob = factory.CommitFailure.Failed!;
-            var acceptedPosition = Assert.Single(Enumerable.Range(0, attempts.Length),
-                index => attempts[index].Response?.StatusCode == HttpStatusCode.Accepted);
-            var failedPosition = Assert.Single(Enumerable.Range(0, attempts.Length), index => index != acceptedPosition);
-            await AssertInjectedFailureAsync(attempts[failedPosition]);
+            Assert.Equal(requestA["title"].GetString(), failedJob.Title);
 
-            var accepted = await ReadGenerationAsync(attempts[acceptedPosition].Response!);
-            var failedPayload = acceptedPosition == 0 ? requestB : requestA;
-            Assert.Equal(failedPayload["title"].GetString(), failedJob.Title);
-            Assert.NotEqual(accepted.Job.Id, failedJob.Id);
-            var afterRace = await SingleClipAsync(factory, movie.Project.Project.Id);
+            var pendingClaim = await SingleClipAsync(factory, movie.Project.Project.Id);
             Assert.Equal(clipsBefore + 1, await ClipCountAsync(factory, movie.Project.Project.Id));
-            Assert.Equal(accepted.ClipId, afterRace.Id);
-            Assert.Equal(accepted.Job.Id, afterRace.GenerationJobId);
+            Assert.Equal(snapshotsBefore + 1, await SnapshotCountAsync(factory, movie.Project.Project.Id));
+            Assert.Equal(key, pendingClaim.IdempotencyKey);
+            Assert.Null(pendingClaim.GenerationJobId);
+            Assert.NotNull(pendingClaim.PendingGenerationJobJson);
+            Assert.Equal(0, await JobCountAsync(factory, key));
+            Assert.Equal(0, await ReservationCountAsync(factory, failedJob.Id));
+            Assert.Equal(usagesBefore, await UsageCountAsync(factory));
+            Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
+
+            // The durable claim survives the failed job commit. Its identical replay
+            // resumes that claim and creates exactly one job/reservation without a
+            // second clip or snapshot.
+            using var canonicalRetry = await MovieOperationalFixtures.SendWithCsrfAsync(
+                client, HttpMethod.Post, path, requestA, null, key);
+            Assert.Equal(HttpStatusCode.Accepted, canonicalRetry.StatusCode);
+            var accepted = await ReadGenerationAsync(canonicalRetry);
+            Assert.NotEqual(accepted.Job.Id, failedJob.Id);
+            var afterRetry = await SingleClipAsync(factory, movie.Project.Project.Id);
+            Assert.Equal(accepted.ClipId, afterRetry.Id);
+            Assert.Equal(accepted.Job.Id, afterRetry.GenerationJobId);
+            Assert.Equal(clipsBefore + 1, await ClipCountAsync(factory, movie.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await SnapshotCountAsync(factory, movie.Project.Project.Id));
             Assert.Equal(1, await JobCountAsync(factory, key));
             Assert.Equal(1, await ReservationCountAsync(factory, accepted.Job.Id));
             Assert.Equal(usagesBefore + 1, await UsageCountAsync(factory));
             Assert.Equal(0, factory.Calls.Calls(FakeProviderKind.Movie));
 
-            // The request whose job transaction rolled back is now a genuine conflicting
-            // replay. It must be rejected without adding another speculative clip or
-            // changing the sole committed job/reservation.
+            // A different payload remains rejected after the canonical job commits.
             using var replay = await MovieOperationalFixtures.SendWithCsrfAsync(
-                client, HttpMethod.Post, path, failedPayload, null, key);
+                client, HttpMethod.Post, path, requestB, null, key);
             var replayBody = await replay.Content.ReadAsStringAsync();
             Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
             using (var rejection = JsonDocument.Parse(replayBody))
@@ -845,6 +875,7 @@ public sealed class MovieClipRetryPostgresCommitIsolationTests
             Assert.Equal(accepted.ClipId, canonicalAfterReplay.Id);
             Assert.Equal(accepted.Job.Id, canonicalAfterReplay.GenerationJobId);
             Assert.Equal(clipsBefore + 1, await ClipCountAsync(factory, movie.Project.Project.Id));
+            Assert.Equal(snapshotsBefore + 1, await SnapshotCountAsync(factory, movie.Project.Project.Id));
             Assert.Equal(1, await JobCountAsync(factory, key));
             Assert.Equal(1, await ReservationCountAsync(factory, accepted.Job.Id));
             Assert.Equal(usagesBefore + 1, await UsageCountAsync(factory));
@@ -899,6 +930,14 @@ public sealed class MovieClipRetryPostgresCommitIsolationTests
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         return await db.MovieClips.AsNoTracking().CountAsync(item => item.MovieProjectId == movieProjectId);
+    }
+
+    private static async Task<int> SnapshotCountAsync(MovieClipCommitIsolationApiFactory factory, Guid movieProjectId)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        return await db.MovieCharacterContinuitySnapshots.AsNoTracking()
+            .CountAsync(item => item.MovieProjectId == movieProjectId);
     }
 
     private static async Task<MovieClip> SingleClipAsync(MovieClipCommitIsolationApiFactory factory, Guid movieProjectId)
