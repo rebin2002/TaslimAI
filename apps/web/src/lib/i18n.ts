@@ -17,6 +17,8 @@ export const localeTags: Record<Locale, string> = {
 export const translations: Record<Locale, Record<string, string>> = {
   en: {
     "admin.center": "Admin Center",
+    "auth.sessionChecking": "Checking your session…",
+    "auth.sessionCheckUnavailable": "Unable to verify your session. Please try again.",
     "admin.centerUsage": "Usage & Costs",
     "admin.centerUsageDescription": "Review provider spend, customer charges, and usage by feature or workspace.",
     "admin.centerOperations": "Operations",
@@ -1147,6 +1149,8 @@ export const translations: Record<Locale, Record<string, string>> = {
 
   ar: {
     "admin.center": "مركز الإدارة",
+    "auth.sessionChecking": "جارٍ التحقق من جلستك…",
+    "auth.sessionCheckUnavailable": "تعذّر التحقق من جلستك. يرجى إعادة المحاولة.",
     "admin.centerUsage": "الاستخدام والتكاليف",
     "admin.centerUsageDescription": "راجع تكاليف المزوّدين ورسوم العملاء والاستخدام حسب الميزة أو مساحة العمل.",
     "admin.centerOperations": "العمليات",
@@ -2111,6 +2115,8 @@ export const translations: Record<Locale, Record<string, string>> = {
 
   ku: {
     "admin.center": "ناوەندی بەڕێوەبردن",
+    "auth.sessionChecking": "پشکنینی دانیشتنەکەت…",
+    "auth.sessionCheckUnavailable": "پشکنینی دانیشتن سەرنەکەوت. تکایە دووبارە هەوڵ بدەرەوە.",
     "admin.centerUsage": "بەکارهێنان و تێچووەکان",
     "admin.centerUsageDescription": "تێچووی دابینکەران، پارەی وەرگیراو لە کڕیاران و بەکارهێنان بەپێی تایبەتمەندی یان شوێنی کار بپشکنە.",
     "admin.centerOperations": "کارگێڕی",
