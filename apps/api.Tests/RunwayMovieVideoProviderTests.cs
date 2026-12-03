@@ -937,6 +937,7 @@ public sealed class RunwayMovieVideoProviderTests
         await Assert.ThrowsAsync<MovieVideoStaleWorkerException>(() => store.TouchAsync(job.Id, staleToken, CancellationToken.None));
         Assert.Null((await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync()).ProviderJobId);
 
+        await store.BeginSubmissionAttemptAsync(execution, job.ConcurrencyToken, CancellationToken.None);
         await store.PersistSubmittedAsync(execution, job.ConcurrencyToken, TaskId.ToString(), CancellationToken.None);
         Assert.Equal(TaskId.ToString(), (await db.MovieVideoProviderExecutions.AsNoTracking().SingleAsync()).ProviderJobId);
 

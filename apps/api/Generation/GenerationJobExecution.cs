@@ -2218,8 +2218,10 @@ public sealed class GenerationJobWorker(
                 await TouchWorkerHeartbeatSafelyAsync(db, workerId, workerIndex, null, null, consecutiveFailures, now, stoppingToken);
                 if (schedule.RecoveryDue(now))
                 {
-await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
+                    await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
                     await RecoverExpiredClaimsAsync(db, usage, movieExecutions, notifications, scope.ServiceProvider, stoppingToken);
+                    await scope.ServiceProvider.GetRequiredService<ProviderSpendPendingSettlementService>()
+                        .ReconcileSuccessfulPendingAsync(stoppingToken);
                     schedule.ScheduleNextRecovery(now);
                 }
                 var job = await ClaimAsync(db, stoppingToken);
@@ -3011,6 +3013,7 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
             if (providerAttempt is not null)
             {
                 await RefreshMovieProviderAttemptAsync(providerAttempt, stoppingToken);
+                CaptureAdapterUsageHint(providerAttempt, providerUsage);
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
             }
@@ -3345,6 +3348,7 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
                 && !IsProvenPreDispatchFailure(exception))
             {
                 await RefreshMovieProviderAttemptAsync(providerAttempt, CancellationToken.None);
+                CaptureAdapterUsageHint(providerAttempt, failureUsage);
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, failureUsage, CancellationToken.None);
             }
@@ -3821,6 +3825,17 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
         || exception is MovieDialogueVoiceProviderUnavailableException
         || exception is VoiceProviderConfigurationException
         || exception is DocumentGenerationStageException { Stage: DocumentGenerationStages.Validation };
+
+    private static void CaptureAdapterUsageHint(GenerationProviderAttempt? attempt, AiUsageMetadata? usage)
+    {
+        if (attempt is null || usage is null) return;
+        // This bounded field is only an untrusted verifier hint, never a receipt or a
+        // source of actual cost. It preserves stage evidence for late authenticated
+        // readback without allowing arbitrary provider metadata to exceed the column.
+        if (attempt.SafeMetadataJson is null && usage.SafeMetadataJson is { Length: <= 8_000 } metadata)
+            attempt.SafeMetadataJson = metadata;
+        attempt.LatencyMs = usage.LatencyMs;
+    }
 
     private static async Task<bool> FailAsync(
         TaslimDbContext db,

@@ -1,7 +1,9 @@
+using Taslim.Api.Ai;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using Taslim.Api.Domain;
 using Taslim.Api.Research;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Contracts;
 
@@ -254,9 +256,303 @@ public sealed class ResearchContextLimitException : Exception;
 
 public static class ResearchGenerationCostEstimator
 {
-    public static decimal? Estimate(ResearchGenerationOptions options) => options.EstimatedOutputUsdPer1KTokens.HasValue
-        ? decimal.Round(Math.Max(0m, options.MaxOutputTokens / 1_000m * options.EstimatedOutputUsdPer1KTokens.Value), 8, MidpointRounding.AwayFromZero)
-        : null;
+    public static decimal? Estimate(ResearchGenerationOptions options)
+    {
+        if (!options.EstimatedOutputUsdPer1KTokens.HasValue) return null;
+        try
+        {
+            return decimal.Round(Math.Max(0m, options.MaxOutputTokens / 1_000m * options.EstimatedOutputUsdPer1KTokens.Value), 8, MidpointRounding.AwayFromZero);
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+    }
+
+    public static GenerationCostEstimate Quote(ResearchGenerationOptions options, bool includeWebSearch)
+    {
+        var components = new List<GenerationCostComponent>();
+        var unknownReasons = new List<string>();
+        decimal total = 0m;
+        var arithmeticFailed = options.MaxContextCharacters < 0 || options.MaxOutputTokens < 0;
+
+        void Add(GenerationCostDimension dimension, decimal quantity, string unit, decimal? unitPrice, string rateKey)
+        {
+            decimal? amount = null;
+            if (unitPrice.HasValue && !arithmeticFailed)
+            {
+                try
+                {
+                    amount = decimal.Round(checked(quantity * unitPrice.Value), 8, MidpointRounding.AwayFromZero);
+                    total = checked(total + amount.Value);
+                }
+                catch (OverflowException)
+                {
+                    arithmeticFailed = true;
+                    amount = null;
+                }
+            }
+            components.Add(new GenerationCostComponent(dimension, quantity, unit, unitPrice, amount, rateKey));
+            if (!unitPrice.HasValue) unknownReasons.Add(rateKey);
+        }
+
+        if (includeWebSearch)
+            Add(GenerationCostDimension.ProviderFixed, 1m, "search stage", options.EstimatedSearchStageUsd, "ResearchGeneration:EstimatedSearchStageUsd");
+
+        var inputTokensInThousands = decimal.Ceiling(Math.Max(0, options.MaxContextCharacters) / 4m) / 1_000m;
+        Add(GenerationCostDimension.TextInputTokens, inputTokensInThousands, "1,000 tokens", options.EstimatedInputUsdPer1KTokens, "ResearchGeneration:EstimatedInputUsdPer1KTokens");
+        var outputTokensInThousands = Math.Max(0, options.MaxOutputTokens) / 1_000m;
+        Add(GenerationCostDimension.TextOutputTokens, outputTokensInThousands, "1,000 tokens", options.EstimatedOutputUsdPer1KTokens, "ResearchGeneration:EstimatedOutputUsdPer1KTokens");
+
+        if (arithmeticFailed) unknownReasons.Add("research_quote_out_of_range");
+        var isKnown = unknownReasons.Count == 0;
+        return new GenerationCostEstimate(
+            isKnown,
+            isKnown ? total : null,
+            UsageCurrencies.Usd,
+            options.PricingVersion,
+            null,
+            options.PricingSource,
+            components,
+            isKnown ? null : string.Join(";", unknownReasons.Distinct(StringComparer.Ordinal)));
+    }
+
+    /// <summary>
+    /// Quotes the exact server-selected report model plus the direct Research web-search route.
+    /// Search is reserved at the hosted Responses web-search context ceiling, one built-in
+    /// web-search call, and the configured output-token ceiling. Report input is reserved at the selected model's
+    /// context-window ceiling. The adapters enforce the same output/tool caps before dispatch.
+    /// </summary>
+    public static GenerationCostEstimate Quote(
+        ResearchGenerationOptions options,
+        bool includeWebSearch,
+        IAiModelRouter modelRouter,
+        AiModelCatalog modelCatalog,
+        string? openAiBaseUrl)
+    {
+        const int gpt55ContextWindow = 1_050_000;
+        const int hostedWebSearchContextWindow = 128_000;
+        const int gpt55LongContextThreshold = 272_000;
+        const decimal webSearchUsdPerThousandCalls = 10m;
+        const decimal maximumStoredUsd = 9_999_999_999.99999999m;
+        const string webSearchPriceSource = "https://developers.openai.com/api/docs/pricing";
+        const string gpt55PriceSource = "https://developers.openai.com/api/docs/models/gpt-5.5";
+
+        if (options.MaxOutputTokens < 16)
+            return GenerationCostEstimate.Unknown("research_output_cap_invalid");
+
+        var regionalMarkup = OpenAiRegionalMarkup(openAiBaseUrl);
+        if (regionalMarkup is null)
+            return GenerationCostEstimate.Unknown("research_provider_route_unpriced");
+
+        var components = new List<GenerationCostComponent>();
+        var pricingVersions = new List<string>();
+        var pricingSources = new List<string>();
+        decimal total = 0m;
+        var arithmeticFailed = false;
+
+        if (includeWebSearch)
+        {
+            if (options.MaxSearchToolCalls is < 1 or > 10)
+                return GenerationCostEstimate.Unknown("research_search_tool_call_cap_invalid");
+            var maxSearchToolCalls = options.MaxSearchToolCalls;
+            var configuredSearchModelName = string.IsNullOrWhiteSpace(options.SearchModel) ? "gpt-5.5" : options.SearchModel.Trim();
+            var configuredSearchModel = modelCatalog.Find(configuredSearchModelName);
+            var isPublishedGpt55 = configuredSearchModelName.Equals("gpt-5.5", StringComparison.OrdinalIgnoreCase)
+                || configuredSearchModelName.Equals("gpt-5.5-2026-04-23", StringComparison.OrdinalIgnoreCase);
+            if (!isPublishedGpt55 && configuredSearchModel is null)
+                return GenerationCostEstimate.Unknown("research_search_model_pricing_missing");
+            if (configuredSearchModel is not null
+                && (!configuredSearchModel.Enabled || !string.Equals(configuredSearchModel.ProviderKey, "openai", StringComparison.OrdinalIgnoreCase)))
+                return GenerationCostEstimate.Unknown("research_search_model_route_unpriced");
+
+            var searchContextWindow = Math.Min(
+                isPublishedGpt55 ? gpt55ContextWindow : configuredSearchModel!.ContextWindow,
+                hostedWebSearchContextWindow);
+            if (searchContextWindow <= options.MaxOutputTokens)
+                return GenerationCostEstimate.Unknown("research_search_context_cap_invalid");
+
+            var searchInputCap = searchContextWindow - options.MaxOutputTokens;
+            var searchIsLongContext = isPublishedGpt55 && searchInputCap > gpt55LongContextThreshold;
+            decimal searchInputRate;
+            decimal searchCachedInputRate;
+            decimal searchOutputRate;
+            if (isPublishedGpt55)
+            {
+                // GPT-5.5 published standard rates, using the published long-context schedule
+                // whenever the reserved ceiling can cross 272K input tokens.
+                searchInputRate = searchIsLongContext ? 10m : 5m;
+                searchCachedInputRate = searchIsLongContext ? 1m : 0.5m;
+                searchOutputRate = searchIsLongContext ? 45m : 30m;
+                if (configuredSearchModel is not null)
+                {
+                    if (configuredSearchModel.InputPricePerMillion is < 0m
+                        || configuredSearchModel.CachedInputPricePerMillion is < 0m
+                        || configuredSearchModel.OutputPricePerMillion is < 0m)
+                        return GenerationCostEstimate.Unknown("research_search_model_pricing_invalid");
+                    searchInputRate = Math.Max(searchInputRate, configuredSearchModel.InputPricePerMillion.GetValueOrDefault());
+                    searchCachedInputRate = Math.Max(searchCachedInputRate, configuredSearchModel.CachedInputPricePerMillion.GetValueOrDefault());
+                    searchOutputRate = Math.Max(searchOutputRate, configuredSearchModel.OutputPricePerMillion.GetValueOrDefault());
+                }
+                pricingVersions.Add("openai-gpt-5.5-standard-2026-12-03");
+                pricingSources.Add(gpt55PriceSource);
+                pricingSources.Add(webSearchPriceSource);
+            }
+            else
+            {
+                if (searchIsLongContext
+                    || configuredSearchModel!.InputPricePerMillion is null
+                    || configuredSearchModel.CachedInputPricePerMillion is null
+                    || configuredSearchModel.OutputPricePerMillion is null)
+                    return GenerationCostEstimate.Unknown("research_search_model_pricing_missing");
+                searchInputRate = configuredSearchModel.InputPricePerMillion.Value;
+                searchCachedInputRate = configuredSearchModel.CachedInputPricePerMillion.Value;
+                searchOutputRate = configuredSearchModel.OutputPricePerMillion.Value;
+                if (string.IsNullOrWhiteSpace(configuredSearchModel.PricingVersion)
+                    || string.IsNullOrWhiteSpace(configuredSearchModel.PricingSource))
+                    return GenerationCostEstimate.Unknown("research_search_model_pricing_unversioned");
+                pricingVersions.Add(configuredSearchModel.PricingVersion);
+                pricingSources.Add(configuredSearchModel.PricingSource);
+                pricingSources.Add(webSearchPriceSource);
+            }
+
+            if (options.EstimatedSearchStageUsd is < 0m
+                || options.EstimatedInputUsdPer1KTokens is < 0m
+                || options.EstimatedOutputUsdPer1KTokens is < 0m)
+                return GenerationCostEstimate.Unknown("research_pricing_invalid");
+            var configuredSearchFixedUsd = options.EstimatedSearchStageUsd ?? 0m;
+            var searchFixedUsd = Math.Max(webSearchUsdPerThousandCalls * maxSearchToolCalls / 1_000m, configuredSearchFixedUsd);
+            if (!TryResearchRatePerMillion(options.EstimatedInputUsdPer1KTokens, out var specificInputRate)
+                || !TryResearchRatePerMillion(options.EstimatedOutputUsdPer1KTokens, out var specificOutputRate))
+                return GenerationCostEstimate.Unknown("research_pricing_invalid");
+            searchInputRate = Math.Max(searchInputRate, Math.Max(searchCachedInputRate, specificInputRate));
+            searchOutputRate = Math.Max(searchOutputRate, specificOutputRate);
+
+            AddBounded(GenerationCostDimension.ProviderFixed, maxSearchToolCalls, "web_search call",
+                searchFixedUsd / maxSearchToolCalls, "openai:web_search:$10-per-1000-calls");
+            // Each additional hosted search can return a new context window of billable input.
+            // The output cap applies to the entire response.
+            var totalSearchInputCap = searchInputCap + (maxSearchToolCalls - 1) * searchContextWindow;
+            AddBounded(GenerationCostDimension.TextInputTokens, totalSearchInputCap, "tokens", searchInputRate,
+                "openai:" + configuredSearchModelName + ":input-context-maximum",
+                regionalMarkup.Value);
+            AddBounded(GenerationCostDimension.TextOutputTokens, options.MaxOutputTokens, "tokens", searchOutputRate,
+                "openai:" + configuredSearchModelName + ":output-cap",
+                regionalMarkup.Value);
+            if (configuredSearchModel?.PricingVersion is { Length: > 0 } searchVersion)
+                pricingVersions.Add(searchVersion);
+            if (configuredSearchModel?.PricingSource is { Length: > 0 } searchSource)
+                pricingSources.Add(searchSource);
+        }
+
+        AiProviderSelection reportSelection;
+        try
+        {
+            reportSelection = modelRouter.Select(new AiChatRequest(
+                [new AiChatMessage("user", string.Empty)],
+                "You are Taslim Research Studio. Return only the required JSON research draft.",
+                options.ReportTier,
+                MaxOutputTokens: options.MaxOutputTokens,
+                StructuredOutput: ResearchStructuredOutput.Spec));
+        }
+        catch (AiProviderUnavailableException)
+        {
+            return GenerationCostEstimate.Unknown("research_report_route_unavailable");
+        }
+
+        var reportModel = modelCatalog.Find(reportSelection.ModelKey);
+        if (reportModel is null || !reportModel.Enabled
+            || !string.Equals(reportModel.ProviderKey, reportSelection.ProviderKey, StringComparison.OrdinalIgnoreCase)
+            || reportModel.ContextWindow <= options.MaxOutputTokens)
+            return GenerationCostEstimate.Unknown("research_report_model_pricing_missing");
+        if (reportModel.InputPricePerMillion is null
+            || reportModel.CachedInputPricePerMillion is null
+            || reportModel.OutputPricePerMillion is null
+            || reportModel.InputPricePerMillion < 0m
+            || reportModel.CachedInputPricePerMillion < 0m
+            || reportModel.OutputPricePerMillion < 0m)
+            return GenerationCostEstimate.Unknown("research_report_model_pricing_missing");
+        if (string.IsNullOrWhiteSpace(reportModel.PricingVersion) || string.IsNullOrWhiteSpace(reportModel.PricingSource))
+            return GenerationCostEstimate.Unknown("research_report_model_pricing_unversioned");
+        if (options.EstimatedInputUsdPer1KTokens is < 0m || options.EstimatedOutputUsdPer1KTokens is < 0m)
+            return GenerationCostEstimate.Unknown("research_pricing_invalid");
+
+        if (!TryResearchRatePerMillion(options.EstimatedInputUsdPer1KTokens, out var researchInputRate)
+            || !TryResearchRatePerMillion(options.EstimatedOutputUsdPer1KTokens, out var researchOutputRate))
+            return GenerationCostEstimate.Unknown("research_pricing_invalid");
+        var reportInputRate = Math.Max(reportModel.InputPricePerMillion.Value, reportModel.CachedInputPricePerMillion.Value);
+        reportInputRate = Math.Max(reportInputRate, researchInputRate);
+        var reportOutputRate = Math.Max(reportModel.OutputPricePerMillion.Value, researchOutputRate);
+        var reportInputCap = reportModel.ContextWindow - options.MaxOutputTokens;
+        AddBounded(GenerationCostDimension.TextInputTokens, reportInputCap, "tokens", reportInputRate,
+            "report:" + reportModel.ModelKey + ":input-context-maximum", regionalMarkup.Value);
+        AddBounded(GenerationCostDimension.TextOutputTokens, options.MaxOutputTokens, "tokens", reportOutputRate,
+            "report:" + reportModel.ModelKey + ":output-cap", regionalMarkup.Value);
+        if (reportModel.PricingVersion is { Length: > 0 } reportVersion)
+            pricingVersions.Add(reportVersion);
+        if (reportModel.PricingSource is { Length: > 0 } reportSource)
+            pricingSources.Add(reportSource);
+        if (options.PricingVersion is { Length: > 0 } researchVersion)
+            pricingVersions.Add(researchVersion);
+        if (options.PricingSource is { Length: > 0 } researchSource)
+            pricingSources.Add(researchSource);
+
+        if (arithmeticFailed || total > maximumStoredUsd)
+            return GenerationCostEstimate.Unknown("research_quote_out_of_range");
+        return new GenerationCostEstimate(
+            true,
+            total,
+            UsageCurrencies.Usd,
+            string.Join(";", pricingVersions.Distinct(StringComparer.Ordinal)),
+            reportModel.PricingEffectiveDateUtc,
+            string.Join(";", pricingSources.Distinct(StringComparer.Ordinal)),
+            components);
+
+        void AddBounded(GenerationCostDimension dimension, int quantity, string unit, decimal unitRate, string rateKey, decimal markup = 1m)
+        {
+            if (arithmeticFailed)
+            {
+                components.Add(new GenerationCostComponent(dimension, quantity, unit, unitRate, null, rateKey));
+                return;
+            }
+            try
+            {
+                var amount = dimension == GenerationCostDimension.ProviderFixed
+                    ? decimal.Ceiling(checked(quantity * unitRate * markup * 100_000_000m)) / 100_000_000m
+                    : decimal.Ceiling(checked(quantity * unitRate * markup * 100m)) / 100_000_000m;
+                total = checked(total + amount);
+                components.Add(new GenerationCostComponent(dimension, quantity, unit, unitRate, amount, rateKey));
+            }
+            catch (OverflowException)
+            {
+                arithmeticFailed = true;
+                components.Add(new GenerationCostComponent(dimension, quantity, unit, unitRate, null, rateKey));
+            }
+        }
+    }
+
+    private static decimal? OpenAiRegionalMarkup(string? baseUrl)
+    {
+        var value = string.IsNullOrWhiteSpace(baseUrl) ? "https://api.openai.com/v1" : baseUrl;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) return null;
+        if (string.Equals(uri.Host, "api.openai.com", StringComparison.OrdinalIgnoreCase)) return 1m;
+        if (uri.Host.EndsWith(".api.openai.com", StringComparison.OrdinalIgnoreCase)) return 1.1m;
+        return null;
+    }
+
+    private static bool TryResearchRatePerMillion(decimal? perThousand, out decimal perMillion)
+    {
+        try
+        {
+            perMillion = checked(perThousand.GetValueOrDefault() * 1_000m);
+            return perMillion >= 0m;
+        }
+        catch (OverflowException)
+        {
+            perMillion = 0m;
+            return false;
+        }
+    }
 }
 
 public static class ResearchBlockTypes
