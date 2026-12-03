@@ -409,7 +409,39 @@ export type MovieProductionExecution = { generationJobId: string; jobType: strin
 export type MovieProductionPreflightCheck = { key: string; label: string; satisfied: boolean; required: boolean; detail: string };
 export type MovieProductionPreflightRecommendation = { key: string; label: string; detail: string; suggestedStage?: MovieProductionStage | null };
 export type MovieProductionAdaptiveResolution = { sourceResolution: string; targetResolution: string; processingPath: string; qualityTier: string; qualityConfidence: number; minimumQualityConfidence: number; qcEscalationRequired: boolean; escalateToSourceResolution: string | null; reasonCodes: string[] };
-export type MovieProductionPreflight = { schemaVersion: number; movieShotId: string; sourceProductionVersionId: string | null; isExpensiveProduction: boolean; canProceed: boolean; decision: string; summary: string; checks: MovieProductionPreflightCheck[]; recommendations: MovieProductionPreflightRecommendation[]; adaptiveResolution: MovieProductionAdaptiveResolution; costGuardrails: GenerationCostPreview; rejectionCode: string | null; rejectionMessage: string | null };
+export type MovieProductionPriceIntent = { expectedMaximumAmountUsd: number; currency: string; quoteFingerprint: string };
+export type MovieProductionPreflight = { schemaVersion: number; movieShotId: string; sourceProductionVersionId: string | null; isExpensiveProduction: boolean; canProceed: boolean; decision: string; summary: string; checks: MovieProductionPreflightCheck[]; recommendations: MovieProductionPreflightRecommendation[]; adaptiveResolution: MovieProductionAdaptiveResolution; costGuardrails: GenerationCostPreview; rejectionCode: string | null; rejectionMessage: string | null; priceIntent?: MovieProductionPriceIntent | null; quoteFingerprint?: string | null };
+export type MovieGenerationCostIntent = { durationSeconds: number; sourceResolution: string; targetResolution: string; qualityTier: string; processingPath: string; retryAttempts: number; upscalingRequested: boolean; upscalePasses: number };
+export type MovieSceneGenerationInput = { title?: string | null; sourceResolution?: string | null; targetResolution?: string | null; qualityTier?: string | null; processingPath?: string | null; retryAttempts?: number; upscalingRequested?: boolean; upscalePasses?: number; confirmationAccepted?: boolean; expectedProviderKey?: string | null; expectedProviderModelKey?: string | null; expectedProviderCostUsd?: number | null; expectedPriceIntent?: MovieGenerationCostIntent | null; expectedQuoteFingerprint?: string | null };
+export type MovieConfirmedGenerationInput = MovieSceneGenerationInput & { confirmationAccepted: true; expectedProviderKey: string; expectedProviderModelKey: string; expectedProviderCostUsd: number; expectedPriceIntent: MovieGenerationCostIntent; expectedQuoteFingerprint: string };
+export type MovieSceneGenerationPreview = { durationSeconds: number; sourceResolution: string; targetResolution: string; qualityTier: string; processingPath: string; executionProfileVerified: boolean; canConfirmCost: boolean; costGuardrails: GenerationCostPreview | null; rejectionCode: string | null; rejectionMessage: string | null; providerKey: string | null; providerModelKey: string | null; priceIntent: MovieGenerationCostIntent | null; quoteFingerprint: string | null };
+
+export function confirmedMovieGenerationInputFromPreview(preview: MovieSceneGenerationPreview): MovieConfirmedGenerationInput {
+  const maximumAmountUsd = preview.costGuardrails?.estimatedProviderCostUsd;
+  if (!preview.canConfirmCost || !preview.priceIntent || !preview.quoteFingerprint
+    || !preview.providerKey?.trim() || !preview.providerModelKey?.trim()
+    || !preview.costGuardrails?.estimatedProviderCostKnown
+    || preview.costGuardrails.currency !== "USD"
+    || maximumAmountUsd == null || !Number.isFinite(maximumAmountUsd)) {
+    throw new Error("This preview has no valid USD quote to confirm. Review the current quote before queueing.");
+  }
+
+  return {
+    sourceResolution: preview.priceIntent.sourceResolution,
+    targetResolution: preview.priceIntent.targetResolution,
+    qualityTier: preview.priceIntent.qualityTier,
+    processingPath: preview.priceIntent.processingPath,
+    retryAttempts: preview.priceIntent.retryAttempts,
+    upscalingRequested: preview.priceIntent.upscalingRequested,
+    upscalePasses: preview.priceIntent.upscalePasses,
+    confirmationAccepted: true,
+    expectedProviderKey: preview.providerKey,
+    expectedProviderModelKey: preview.providerModelKey,
+    expectedProviderCostUsd: maximumAmountUsd,
+    expectedPriceIntent: preview.priceIntent,
+    expectedQuoteFingerprint: preview.quoteFingerprint,
+  };
+}
 export type MovieTakeApproval = { id: string; userId: string; decision: string; comment: string | null; createdAt: string };
 export type MovieTake = { id: string; movieShotId: string; versionNumber: number; label: string; status: string; qualityLevel: string; autoDirectorEnabled: boolean; movieClipId: string | null; generationJobId: string | null; assetId: string | null; notes: string | null; selectedAt: string | null; finalizedAt: string | null; createdAt: string; updatedAt: string; approvals: MovieTakeApproval[]; execution: MovieProductionExecution | null };
 export type MovieTimelineItem = { id: string; sequence: number; kind: string; sourceTakeId: string | null; sourceSelectId?: string | null; sourceAssetId: string | null; timelineInMilliseconds: number; timelineOutMilliseconds: number; sourceInMilliseconds: number | null; sourceOutMilliseconds: number | null; durationMilliseconds: number; label: string | null; metadataJson: string | null; isGap: boolean };
@@ -502,6 +534,27 @@ export type MovieOverviewAction = { key: string; label: string; reason: string; 
 export type MovieOverviewWarning = { key: string; severity: string; label: string; detail: string; module: string | null; entityId: string | null; entityType: string | null };
 export type MovieOverviewActivity = { key: string; label: string; detail: string; occurredAt: string; module: string | null };
 export type MovieOverviewBlockedItem = { entityId: string; entityType: string; label: string; detail: string; module: string };
+export type MovieClipSegmentationPreview = {
+  movieProjectId: string;
+  totalDurationSeconds: number;
+  providerKey: string;
+  providerDeclaresSceneClipOperation: boolean;
+  canSplitByDuration: boolean;
+  minimumClipSeconds: number | null;
+  maximumClipSeconds: number | null;
+  segments: Array<{ sequence: number; startSeconds: number; durationSeconds: number }>;
+  // Optional for compatibility with older API releases. Still read-only:
+  // no generation, approval, pricing, or scene durations are inferred here.
+  canSplitByScene?: boolean;
+  sceneSegments?: Array<{
+    sceneId: string;
+    sceneSequence: number;
+    clipSequence: number;
+    timelineStartSeconds: number;
+    sceneOffsetSeconds: number;
+    durationSeconds: number;
+  }> | null;
+};
 export type MovieOverview = { project: MovieOverviewProject; story: MovieOverviewStory; cast: MovieOverviewResource; world: MovieOverviewResource; scenes: MovieOverviewCounts; shots: MovieOverviewCounts; progress: MovieOverviewProgress; takes: MovieOverviewTakes; approvals: MovieOverviewApprovals; cost: MovieOverviewCost; latestOutputAssetId: string | null; nextActions: MovieOverviewAction[]; warnings: MovieOverviewWarning[]; blockedItems: MovieOverviewBlockedItem[]; recentActivity: MovieOverviewActivity[] };
 export type MovieBudgetDirectorPlanItem = { key: string; label: string; generationUnits: number; durationSecondsPerUnit: number; rationale: string };
 export type MovieBudgetDirectorRequest = { durationSeconds: number; shotCount: number; candidatePassesPerShot: number; approvedReferenceReuseCount: number; salvagedSelectCount: number; missingInsertCount: number; selectedTakeCount: number; missingInsertDurationSeconds: number; selectedOnlyMastering: boolean; naiveSourceResolution?: string; naiveTargetResolution?: string; naiveQualityTier?: string; draftSourceResolution?: string; draftTargetResolution?: string; draftQualityTier?: string; masterSourceResolution?: string; masterTargetResolution?: string; masterQualityTier?: string };
@@ -1810,9 +1863,11 @@ export const api = {
   planMovieCameraProfile: (shotId: string, input: { characterEmotionalPurpose?: string | null; creativeNotes?: string | null; overrides?: CinematographyShotPlan | null; cameraProfile?: CinematographyCameraProfileOverride | null }) => request<MovieCinematographyPlanResponse>(`/api/movie-studio/shots/${shotId}/camera-profile`, { method: "POST", body: JSON.stringify(input) }, true),
   createMovieProject: (input: MovieStudioCreateInput) => request<MovieStudioResponse>("/api/movie-studio/projects", { method: "POST", body: JSON.stringify(input) }, true),
   getMovieOverview: (id: string) => request<MovieOverview>(`/api/movie-studio/projects/${id}/overview`),
+  getMovieClipSegmentationPreview: (id: string) => request<MovieClipSegmentationPreview>(`/api/movie-studio/projects/${id}/clip-segmentation-preview`),
   getMovieBudgetDirector: (id: string) => request<MovieBudgetDirectorEstimate>(`/api/movie-studio/projects/${id}/budget-director`),
   previewMovieBudgetDirector: (id: string, input: MovieBudgetDirectorRequest) => request<MovieBudgetDirectorEstimate>(`/api/movie-studio/projects/${id}/budget-director/preview`, { method: "POST", body: JSON.stringify(input) }, true),
   getMovieProject: (id: string) => request<MovieProject>(`/api/movie-studio/projects/${id}`),
+  updateMovieProjectDuration: (id: string, durationSeconds: number) => request<MovieProject>(`/api/movie-studio/projects/${id}/duration`, { method: "PATCH", body: JSON.stringify({ durationSeconds }) }, true),
   getMovieTimeline: (id: string) => request<MovieTimeline>(`/api/movie-studio/projects/${id}/timeline`),
   getMovieMissingInsertPlan: (id: string, revisionId?: string | null) => request<MovieMissingInsertPlan>(`/api/movie-studio/projects/${id}/insert-planner${revisionId ? `?revisionId=${encodeURIComponent(revisionId)}` : ""}`),
   getMovieMissingInsertDecisions: (id: string) => request<MovieMissingInsertDecision[]>(`/api/movie-studio/projects/${id}/insert-planner/decisions`),
@@ -1888,7 +1943,7 @@ export const api = {
   lockMoviePropBibleVersion: (versionId: string) => request<MoviePropBible>(`/api/movie-studio/prop-bible/versions/${versionId}/lock`, { method: "POST" }, true),
   addMovieWorldReference: (id: string, input: { name: string; kind: string; description?: string | null; tagsJson?: string | null; assetId?: string | null }) => request<MovieWorldReference>(`/api/movie-studio/projects/${id}/world-references`, { method: "POST", body: JSON.stringify(input) }, true),
   getMovieShotProduction: (shotId: string) => request<MovieShotProduction>(`/api/movie-studio/shots/${shotId}/production`),
-  getMovieProductionPreflight: (shotId: string, input: { sourceVersionId?: string | null; targetResolution?: string | null; qualityTier?: string | null } = {}) => request<MovieProductionPreflight>(`/api/movie-studio/shots/${shotId}/production/preflight?${new URLSearchParams(Object.fromEntries(Object.entries({ sourceVersionId: input.sourceVersionId, targetResolution: input.targetResolution, qualityTier: input.qualityTier }).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0))).toString()}`),
+  getMovieProductionPreflight: (shotId: string, input: { sourceVersionId?: string | null; targetResolution?: string | null; qualityTier?: string | null; expectedMaximumAmountUsd?: number | null; expectedQuoteFingerprint?: string | null } = {}) => request<MovieProductionPreflight>(`/api/movie-studio/shots/${shotId}/production/preflight?${new URLSearchParams(Object.fromEntries(Object.entries({ sourceVersionId: input.sourceVersionId, targetResolution: input.targetResolution, qualityTier: input.qualityTier, expectedMaximumAmountUsd: input.expectedMaximumAmountUsd?.toString(), expectedQuoteFingerprint: input.expectedQuoteFingerprint }).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0))).toString()}`),
   reviewMovieProductionContinuity: (projectId: string, sceneId?: string | null, shotId?: string | null) => request<MovieProductionContinuityReview>(`/api/movie-studio/projects/${projectId}/continuity-review${sceneId || shotId ? `?${new URLSearchParams({ ...(sceneId ? { sceneId } : {}), ...(shotId ? { shotId } : {}) }).toString()}` : ""}`),
   reviewMovieSceneContinuity: (sceneId: string) => request<MovieProductionContinuityReview>(`/api/movie-studio/scenes/${sceneId}/continuity-review`),
   reviewMovieShotContinuity: (shotId: string) => request<MovieProductionContinuityReview>(`/api/movie-studio/shots/${shotId}/continuity-review`),
@@ -1899,7 +1954,7 @@ export const api = {
   reviewMovieProductionVersion: (versionId: string, input: MovieProductionReviewInput) => request<MovieProductionVersion>(`/api/movie-studio/production/versions/${versionId}/review`, { method: "POST", body: JSON.stringify(input) }, true),
   selectMovieKeyframe: (versionId: string) => request<MovieProductionVersion>(`/api/movie-studio/production/versions/${versionId}/select-keyframe`, { method: "POST" }, true),
   createMovieMotionPreview: (shotId: string, input: { sourceVersionId: string; label?: string | null; compositionJson?: string; stageProvenanceJson?: string | null }) => request<MovieProductionVersion>(`/api/movie-studio/shots/${shotId}/production/motion-preview`, { method: "POST", body: JSON.stringify({ compositionJson: "{}", ...input }) }, true),
-  queueMovieProductionRender: (shotId: string, input: { sourceVersionId: string; label?: string | null; title?: string | null; targetResolution?: string | null; qualityTier?: string | null; estimatedProviderCostUsd?: number | null }, idempotencyKey = requestId()) => request<{ version: MovieProductionVersion; job: GenerationJob; clipId: string; project: MovieProject }>(`/api/movie-studio/shots/${shotId}/production/render`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  queueMovieProductionRender: (shotId: string, input: { sourceVersionId: string; label?: string | null; title?: string | null; targetResolution?: string | null; qualityTier?: string | null; confirmationAccepted: true; expectedMaximumAmountUsd: number; expectedQuoteFingerprint: string }, idempotencyKey = requestId()) => request<{ version: MovieProductionVersion; job: GenerationJob; clipId: string; project: MovieProject }>(`/api/movie-studio/shots/${shotId}/production/render`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   createMovieTakeFromProduction: (versionId: string, input: { label?: string | null; qualityLevel?: string; notes?: string | null }) => request<MovieTake>(`/api/movie-studio/production/versions/${versionId}/take`, { method: "POST", body: JSON.stringify(input) }, true),
   approveMovieTake: (takeId: string, input: { decision: "Approved" | "Rejected"; comment?: string | null }) => request<MovieTake>(`/api/movie-studio/takes/${takeId}/approvals`, { method: "POST", body: JSON.stringify(input) }, true),
   selectMovieTake: (takeId: string) => request<void>(`/api/movie-studio/takes/${takeId}/select`, { method: "POST" }, true),
@@ -1911,8 +1966,11 @@ export const api = {
   createMovieRegenerationRequest: (shotId: string, input: { actionType: string; requestedStage: MovieProductionStage; reason: string; sourceVersionId?: string | null; changedInputsJson: string; compositionJson?: string }, idempotencyKey = requestId()) => request<MovieSelectiveRegenerationResponse>(`/api/movie-studio/shots/${shotId}/regeneration-requests`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   confirmMovieRegeneration: (regenerationRequestId: string, confirm = true, idempotencyKey = requestId()) => request<MovieSelectiveRegenerationResponse>(`/api/movie-studio/regeneration-requests/${regenerationRequestId}/confirm`, generationInit({ method: "POST", body: JSON.stringify({ confirm }) }, idempotencyKey), true),
   getMovieRegenerationRequest: (requestId: string) => request<MovieSelectiveRegenerationResponse>(`/api/movie-studio/regeneration-requests/${requestId}`),
-  generateMovieScene: (projectId: string, sceneId: string, input: { title?: string | null } = {}, idempotencyKey = requestId()) => request<{ project: MovieProject; job: GenerationJob; clipId: string }>(`/api/movie-studio/projects/${projectId}/scenes/${sceneId}/generate`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
-  generateMovieShot: (shotId: string, input: { title?: string | null } = {}, idempotencyKey = requestId()) => request<{ project: MovieProject; job: GenerationJob; clipId: string }>(`/api/movie-studio/shots/${shotId}/generate`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  previewMovieSceneGeneration: (projectId: string, sceneId: string, input: MovieSceneGenerationInput) => request<MovieSceneGenerationPreview>(`/api/movie-studio/projects/${projectId}/scenes/${sceneId}/generation-preview`, { method: "POST", body: JSON.stringify(input) }, true),
+  previewMovieShotGeneration: (shotId: string, input: MovieSceneGenerationInput) => request<MovieSceneGenerationPreview>(`/api/movie-studio/shots/${shotId}/generation-preview`, { method: "POST", body: JSON.stringify(input) }, true),
+  generateMovieScene: (projectId: string, sceneId: string, input: MovieConfirmedGenerationInput, idempotencyKey = requestId()) => request<{ project: MovieProject; job: GenerationJob; clipId: string }>(`/api/movie-studio/projects/${projectId}/scenes/${sceneId}/generate`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  // Queue only with confirmation from previewMovieShotGeneration for this exact shot.
+  generateMovieShot: (shotId: string, input: MovieConfirmedGenerationInput, idempotencyKey = requestId()) => request<{ project: MovieProject; job: GenerationJob; clipId: string }>(`/api/movie-studio/shots/${shotId}/generate`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   lockMovieGuide: (projectId: string, revisionNumber?: number | null) => request<{ revision: { revisionNumber: number; status: string }; authoritativeContext: unknown }>(`/api/movie-studio/projects/${projectId}/guide/lock`, { method: "POST", body: JSON.stringify({ revisionNumber: revisionNumber ?? null }) }, true),
   applyMovieTimelineTransitionEdit: (projectId: string, input: { baseRevisionId?: string | null; decision: unknown }) => request<MovieTimelineRevision>(`/api/movie-studio/projects/${projectId}/timeline/transitions`, { method: "POST", body: JSON.stringify(input) }, true),
   createMovieDirectorProposal: (projectId: string, input: DirectorProposalInput) => request<DirectorProposalResponse>(`/api/movie-director/projects/${projectId}/proposals`, { method: "POST", body: JSON.stringify(input) }, true),

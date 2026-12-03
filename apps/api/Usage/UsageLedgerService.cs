@@ -98,19 +98,11 @@ public sealed class UsageCostControl(
             Unknown = row.Status != UsageTransactionStatus.Cancelled
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
-        var cancelled = CancelledPresentationSpend.ForCancelledReservations(db, window)
-            .Select(attempt => new
-            {
-                Cost = attempt.EstimatedProviderCostKnown
-                    && attempt.EstimatedProviderCostUsd.HasValue
-                    && attempt.EstimatedProviderCostUsd.Value >= 0m
-                        ? attempt.EstimatedProviderCostUsd.Value : 0m,
-                Unknown = !attempt.EstimatedProviderCostKnown
-                    || !attempt.EstimatedProviderCostUsd.HasValue
-                    || attempt.EstimatedProviderCostUsd.Value < 0m,
-            });
-        var rows = await amounts.Concat(cancelled).ToListAsync(cancellationToken);
-        return (rows.Sum(row => row.Cost), rows.Any(row => row.Unknown));
+        var rows = await amounts.ToListAsync(cancellationToken);
+        var cancelled = await CancelledPresentationSpend.ForCancelledReservations(db, window)
+            .ToListAsync(cancellationToken);
+        return (rows.Sum(row => row.Cost) + cancelled.Sum(row => row.KnownCostUsd),
+            rows.Any(row => row.Unknown) || cancelled.Any(row => row.Unknown));
     }
 
     private async Task<string?> FindAnomalyCodeAsync(UsageTransaction transaction, CancellationToken cancellationToken)

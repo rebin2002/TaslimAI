@@ -8,6 +8,7 @@ using Taslim.Api.Documents;
 using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
+using Taslim.Api.Movies;
 
 namespace Taslim.Api.Controllers;
 
@@ -16,7 +17,8 @@ namespace Taslim.Api.Controllers;
 public sealed class GenerationJobsController(
     IGenerationJobService jobs,
     IOptions<ImageGenerationOptions> imageOptions,
-    IOptions<DocumentGenerationOptions> documentOptions) : ControllerBase
+    IOptions<DocumentGenerationOptions> documentOptions,
+    IMovieProductionGenerationOrchestrator? productionOrchestrator = null) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
     [ValidateAntiForgeryToken]
@@ -80,7 +82,13 @@ public sealed class GenerationJobsController(
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
         try
         {
-            var job = await jobs.RetryAsync(GetUserId(), id, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
+            var job = productionOrchestrator is not null
+                && source is not null
+                && string.Equals(source.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase)
+                && GenerationJobPublicationContract.ReadMarker(source.InputJson).HasMarker
+                    ? await productionOrchestrator.RetryAsync(GetUserId(), id, idempotencyKey ?? string.Empty, cancellationToken)
+                    : await jobs.RetryAsync(GetUserId(), id, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return job is null
                 ? ApiResults.Error(this, 404, GenerationJobErrorCodes.NotFound, "Job not found.")
                 : Accepted(GenerationJobContractMapper.ToDto(job));
@@ -90,6 +98,10 @@ public sealed class GenerationJobsController(
         {
             var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
             return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
+        catch (MovieProductionValidationException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
         }
     }
 

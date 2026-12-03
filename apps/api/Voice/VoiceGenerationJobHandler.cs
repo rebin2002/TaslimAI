@@ -17,6 +17,8 @@ public sealed class VoiceGenerationJobHandler(
     private readonly VoiceGenerationOptions settings = options.Value;
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase);
+    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => settings.Model;
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
