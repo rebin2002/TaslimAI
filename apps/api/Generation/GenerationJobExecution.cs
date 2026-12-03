@@ -123,6 +123,13 @@ public interface IGenerationJobUsageService
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, bool hasBillableAsset = true, CancellationToken cancellationToken = default);
     Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default);
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, CancellationToken cancellationToken = default);
+    Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Verified terminal provider-spend reconciliation is not supported by this usage service.");
     Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
         CancelAsync(transaction, cancellationCode, cancellationToken);
 }
@@ -155,6 +162,14 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
 
     public Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
         ledger.CancelAsync(transaction, cancellationCode, usage, cancellationToken);
+
+    public Task ReconcileVerifiedTerminalSpendAsync(
+        UsageTransaction transaction,
+        GenerationJobStatus terminalJobStatus,
+        string failureCode,
+        AiUsageMetadata verifiedUsage,
+        CancellationToken cancellationToken = default) =>
+        ledger.ReconcileVerifiedTerminalSpendAsync(transaction, terminalJobStatus, failureCode, verifiedUsage, cancellationToken);
 }
 
 public interface IGenerationJobService
@@ -777,8 +792,9 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            if (attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            if (attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                    && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
                 unresolved = true;
 
             if (unresolved)
@@ -795,10 +811,12 @@ public sealed class GenerationJobService(
                 var verifiedUsage = ProviderSpendReceiptValidation.WithVerifiedCost(
                     null, representative, receipt, totalFinalCost);
                 var transaction = await usage.BeginAsync(current, cancellationToken: cancellationToken);
-                if (current.Status == GenerationJobStatus.Cancelled)
-                    await usage.CancelAsync(transaction, current.ErrorCode ?? "GENERATION_CANCELLED", verifiedUsage, cancellationToken);
-                else
-                    await usage.FailAsync(transaction, current.ErrorCode ?? "GENERATION_FAILED", verifiedUsage, cancellationToken);
+                await usage.ReconcileVerifiedTerminalSpendAsync(
+                    transaction,
+                    current.Status,
+                    current.ErrorCode ?? (current.Status == GenerationJobStatus.Cancelled ? "GENERATION_CANCELLED" : "GENERATION_FAILED"),
+                    verifiedUsage,
+                    cancellationToken);
             }
 
             if (current.RetryOfJobId is not Guid parentId)
@@ -1481,10 +1499,8 @@ public sealed class GenerationJobService(
                 var provenNotDispatched = await MovieVideoBudgetAttempt.CompleteOwnedAsync(db, budget, cancelledJob,
                     CancellationCode(job), cancellationToken);
                 var unresolved = await db.GenerationProviderAttempts.AsNoTracking()
-                    .Where(row => row.GenerationJobId == job.Id
-                        && row.Status != GenerationProviderAttemptStatus.NotDispatched
-                        && row.Status != GenerationProviderAttemptStatus.Rejected
-                        && row.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+                    .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+                    .Where(row => row.GenerationJobId == job.Id)
                     .OrderByDescending(row => row.AttemptNumber)
                     .Take(2)
                     .ToListAsync(cancellationToken);
@@ -1546,9 +1562,7 @@ public sealed class GenerationJobService(
             .Where(attempt => attempt.GenerationJobId == job.Id)
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
-        foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && item.Status != GenerationProviderAttemptStatus.Rejected
-                    && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted))
+        foreach (var attempt in attempts.Where(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)))
         {
             if (ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)) continue;
             if (MovieVideoBudgetAttempt.IsVideoJob(job.JobType)
@@ -1570,13 +1584,9 @@ public sealed class GenerationJobService(
             .Where(attempt => attempt.GenerationJobId == job.Id)
             .OrderBy(attempt => attempt.AttemptNumber)
             .ToListAsync(cancellationToken);
-        var unresolved = attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-            && attempt.Status != GenerationProviderAttemptStatus.Rejected
-            && attempt.ResultClassification != GenerationBudgetService.MovieNotSubmitted
-            && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
-        var settled = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && attempt.Status != GenerationProviderAttemptStatus.Rejected
-                && attempt.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+        var unresolved = attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+            && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)));
+        var settled = attempts.Where(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt))
             .ToArray();
         var transaction = await usage.BeginAsync(job, cancellationToken: cancellationToken);
         if (unresolved)
@@ -2119,10 +2129,8 @@ public sealed class GenerationJobWorker(
 
             var movieVideo = MovieVideoBudgetAttempt.IsVideoJob(job.JobType);
             var unresolvedAttempts = await db.GenerationProviderAttempts.AsNoTracking()
-                .Where(item => item.GenerationJobId == job.Id
-                    && item.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && item.Status != GenerationProviderAttemptStatus.Rejected
-                    && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted)
+                .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+                .Where(item => item.GenerationJobId == job.Id)
                 .OrderBy(item => item.AttemptNumber)
                 .Take(2)
                 .ToListAsync(cancellationToken);
@@ -3306,18 +3314,10 @@ public sealed class GenerationJobWorker(
         CancellationToken cancellationToken)
     {
         if (currentAttempt is not null)
-        {
-            if (currentAttempt.Status == GenerationProviderAttemptStatus.NotDispatched)
-                return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt;
-            return currentAttempt.Status == GenerationProviderAttemptStatus.Rejected
-                || currentAttempt.ResultClassification == GenerationBudgetService.MovieNotSubmitted ? null : currentAttempt;
-        }
+            return ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt;
         return await db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == jobId)
             .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
-            .Where(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
-                || (item.Status != GenerationProviderAttemptStatus.Rejected
-                    && item.ResultClassification != GenerationBudgetService.MovieNotSubmitted))
             .OrderByDescending(item => item.AttemptNumber)
             .FirstOrDefaultAsync(cancellationToken);
     }

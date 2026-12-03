@@ -104,10 +104,11 @@ internal static class MovieVideoBudgetAttempt
         CancellationToken token)
     {
         if (!IsVideoJob(job.JobType)) return false;
-        var attempts = await db.GenerationProviderAttempts.AsNoTracking().Where(row => row.GenerationJobId == job.Id
-                && row.Status != GenerationProviderAttemptStatus.Rejected).ToListAsync(token);
-        var unresolved = attempts.Where(row => row.Status != GenerationProviderAttemptStatus.NotDispatched
-                && row.ResultClassification != GenerationBudgetService.MovieNotSubmitted).ToArray();
+        var unresolved = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+            .Where(row => row.GenerationJobId == job.Id)
+            .Take(2)
+            .ToArrayAsync(token);
         if (unresolved.Length != 1 || unresolved[0].Status != GenerationProviderAttemptStatus.Started) return false;
         var input = ReadInput(job);
         var execution = await db.MovieVideoProviderExecutions.AsNoTracking()
@@ -149,6 +150,10 @@ internal static class MovieVideoBudgetAttempt
             || !attempt.EstimatedProviderCostKnown || attempt.EstimatedProviderCostUsd != job.EstimatedProviderCostUsd
             || attempt.Currency != UsageCurrencies.Usd || attempt.ProviderExecutionId is not null
             || attempt.ActualProviderCostKnown || attempt.ActualProviderCostUsd is not null
+            || attempt.ProviderSpendReceiptVerified || attempt.ProviderSpendReceiptId is not null
+            || attempt.ProviderSpendReceiptDigest is not null || attempt.ProviderSpendReceiptKind is not null
+            || attempt.ProviderSpendReceiptCurrency is not null || attempt.ProviderSpendReceiptSource is not null
+            || attempt.ProviderSpendReceiptVerifiedAt.HasValue
             || (attempt.Provider != "selected" && !SameKey(attempt.Provider, input.SelectedProviderKey!))
             || (attempt.Model is not null && !SameKey(attempt.Model, input.SelectedProviderModelKey!))
             || (execution is not null && (execution.AttemptCount != 0 || execution.ProviderJobId is not null
