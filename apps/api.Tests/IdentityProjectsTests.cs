@@ -28,6 +28,10 @@ public class TaslimApiFactory : WebApplicationFactory<Program>
         builder.UseEnvironment("Testing");
         builder.ConfigureServices(services =>
         {
+            // TestServer has no TCP peer. The shared integration fixture models
+            // ordinary same-host traffic explicitly; the peerless fail-closed
+            // behavior is exercised by its dedicated transport-boundary test.
+            services.AddSingleton<IStartupFilter, TestServerPeerStartupFilter>();
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddSingleton(connection);
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection));
