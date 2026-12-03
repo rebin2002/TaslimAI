@@ -3813,8 +3813,12 @@ public sealed class GenerationJobWorker(
         {
             if (!publicationCommitted)
                 foreach (var publication in publications) await publisher.DiscardAsync(publication, CancellationToken.None);
+            // The dispatch fence rejects both lost claims and a cancellation that arrived
+            // after claim. Only the current, unexpired owner may finalize a requested cancellation.
+            await CancelRunningAsync(db, usage, claimedJob, claimedJob.ConcurrencyToken,
+                CancellationToken.None, budget, movieExecutions, unresolvedAttempt: null, requireCancellationRequest: true);
             logger.LogInformation(
-                "Generation worker stopped before provider dispatch because its claim was no longer current. JobId={JobId}; RequestId={RequestId}",
+                "Provider dispatch was stopped by the claim or cancellation check. JobId={JobId}; RequestId={RequestId}",
                 claimedJob.Id, claimedJob.RequestId);
         }
         catch (MovieVideoStaleWorkerException)
@@ -4309,7 +4313,8 @@ public sealed class GenerationJobWorker(
         string? terminalCode = null,
         string? terminalMessage = null,
         bool providerCancelled = false,
-        string? pendingAttemptFailureCode = null)
+        string? pendingAttemptFailureCode = null,
+        bool requireCancellationRequest = false)
     {
         unresolvedAttempt = await FindUnresolvedProviderAttemptAsync(db, job, unresolvedAttempt, cancellationToken);
         var isMusic = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
@@ -4331,6 +4336,7 @@ public sealed class GenerationJobWorker(
         var current = db.GenerationJobs
             .Where(item => item.Id == job.Id && item.Status == GenerationJobStatus.Running
                 && item.ConcurrencyToken == concurrencyToken)
+            .Where(item => !requireCancellationRequest || item.CancellationRequested)
             .Where(item => item.ClaimExpiresAt > now)
             .Where(item => !movieVideo || providerCancelled || item.CancellationRequested);
         if (movieVideo)
