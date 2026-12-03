@@ -2,11 +2,11 @@
 
 ## Scope and current behavior
 
-Production now requires a provider account scope and exactly one registered provider-specific `IProviderSpendReceiptVerifier` before creating a paid provider-attempt record for `research.generate` or `social.generate`. The gate is in the shared `GenerationBudgetService.BeginAttemptAsync`, before the handler can call a provider. It does not alter unrelated job types. A missing scope, missing verifier, ambiguous verifier, or verifier/account discovery error fails closed with `PROVIDER_SPEND_RECEIPT_REQUIRED`; no attempt is recorded and no provider request is made. Even when a verifier is configured, Research/Social output cannot be published without a matching authenticated final-cost or explicit-no-spend receipt.
+An enabled Research or Social route can make its first paid attempt against a matching durable USD reservation. A missing provider account scope or unconnected verifier keeps the estimated spend reserved. Ambiguous verifiers or discovery errors stop dispatch. A prior attempt can be disregarded only when its durable record proves no dispatch. Contradictory evidence or an unresolved charge blocks a second paid attempt, including after cancellation or recovery.
 
-This change deliberately does not activate either route. The application has no production `IProviderSpendReceiptVerifier` implementation or registration, and this patch adds no provider account settings or secret. Consequently, the Research and Social worker routes remain unavailable for paid dispatch in Production until the prerequisites below are satisfied. Job creation may still queue work; the worker fails before provider dispatch and records the fail-closed error. This is a readiness boundary, not evidence that a provider receipt has been obtained.
+A valid result is published while the reservation remains pending and the customer charge stays at zero. Adapter usage or a partial Research stage cannot settle that reservation. Settlement requires authenticated matching evidence for the complete cost or explicit no-spend. The configured Research and Social availability controls still apply.
 
-## Evidence and configuration required before enabling a provider
+## Evidence and configuration for settlement
 
 For every provider key actually selected by a route, operators must supply a stable opaque account identifier under configuration section `ProviderAccountScopes:AccountScopes`, keyed by the exact provider key. The value must identify the billed provider account/project and must not be an API key, bearer token, or other secret. `ConfiguredProviderAccountScopeResolver` hashes the normalized provider key and opaque identity before persisting it. No such production value is added here.
 
@@ -14,7 +14,7 @@ A provider-specific server implementation must be registered as `IProviderSpendR
 
 Research requires particular care: `ResearchGenerationJobHandler` can call `OpenAiResearchSearchProvider` for web search and then `AiResearchReportProvider` for report generation. The current shared attempt record is not proof of all stage-level charges by itself. A production verifier must have authenticated, per-call evidence for every metered Research stage and bind/aggregate it to the original attempt, or the route must be redesigned to create and settle one durable attempt per provider call. Social uses `AiSocialGenerationProvider` via the AI completion router; its selected upstream provider must likewise return authenticated evidence that can be correlated to the durable attempt. Neither route currently persists provider-native receipt IDs/execution IDs sufficient to claim this evidence is available.
 
-Before enabling either route, implement and test the applicable provider verifier and adapter evidence capture, configure the non-secret account scope, register exactly one verifier for each used provider key, prove final-cost and explicit-no-spend handling with provider-free tests, and run the integration checks against provider sandbox/read-only evidence where available. Do not insert synthetic receipts or enable the route until these conditions are met.
+To enable settlement, implement and test the applicable provider verifier and adapter evidence capture, configure the non-secret account scope, register exactly one verifier for each used provider key, prove final-cost and explicit-no-spend handling with provider-free tests, and run the integration checks against provider sandbox/read-only evidence where available. Retain the unverified reservation until authentic evidence is available.
 
 ## Terminal recovery
 

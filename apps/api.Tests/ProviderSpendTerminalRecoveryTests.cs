@@ -1,6 +1,9 @@
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -19,60 +22,87 @@ public sealed class ProviderSpendTerminalRecoveryTests
     [Theory]
     [InlineData(GenerationJobTypes.ResearchGenerate, UsageFeature.Research)]
     [InlineData(GenerationJobTypes.SocialGenerate, UsageFeature.Social)]
-    public async Task Paid_research_and_social_attempts_require_scope_and_verifier_before_dispatch(
+    public async Task Production_allows_first_reserved_attempt_and_requires_proof_before_another(
         string jobType,
         UsageFeature feature)
     {
-        await AssertPaidRouteBlockedAsync(jobType, feature, hasScope: false, hasVerifier: false);
-        await AssertPaidRouteBlockedAsync(jobType, feature, hasScope: true, hasVerifier: false);
-        await AssertPaidRouteBlockedAsync(jobType, feature, hasScope: false, hasVerifier: true);
-    }
-
-    [Theory]
-    [InlineData(GenerationJobTypes.DocumentGenerate)]
-    [InlineData(GenerationJobTypes.ImageGenerate)]
-    [InlineData(GenerationJobTypes.MusicGenerate)]
-    public void Strict_receipt_policy_does_not_expand_to_unrelated_generation_types(string jobType) =>
-        Assert.False(ProviderSpendReceiptRoutePolicy.IsResearchOrSocialPaidRoute(jobType));
-
-    private static async Task AssertPaidRouteBlockedAsync(string jobType, UsageFeature feature, bool hasScope, bool hasVerifier)
-    {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
-        await using var db = new TaslimDbContext(options);
-        await db.Database.EnsureCreatedAsync();
-
+        using var baseFactory = new GenerationJobsNoWorkerFactory();
+        using var factory = baseFactory.WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment(Environments.Production);
+            builder.ConfigureAppConfiguration((_, configuration) =>
+                configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = "Host=test;Database=taslim_test;Username=test",
+                    ["Database:ApplyMigrations"] = "false",
+                    ["AllowedOrigins:0"] = "https://web.example.test",
+                    ["Files:S3Endpoint"] = "https://storage.example.test",
+                    ["Files:S3Bucket"] = "test-bucket",
+                    ["Files:S3AccessKey"] = "test-access-key",
+                    ["Files:S3SecretKey"] = "test-secret-key",
+                }));
+            builder.ConfigureServices(TestHostServiceOverrides.RemoveDatabaseStartupService);
+        });
+        using var scope = factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        Assert.True(services.GetRequiredService<IHostEnvironment>().IsProduction());
+        Assert.IsType<ConfiguredProviderAccountScopeResolver>(services.GetRequiredService<IProviderAccountScopeResolver>());
+        Assert.Empty(services.GetServices<IProviderSpendReceiptVerifier>());
+        var db = services.GetRequiredService<TaslimDbContext>();
+        var budget = services.GetRequiredService<IGenerationBudgetService>();
         var now = DateTime.UtcNow;
         var user = NewUser();
         var workspace = NewWorkspace();
         var job = NewJob(user.Id, workspace.Id, jobType, GenerationJobStatus.Running, Guid.NewGuid(), now);
         var reservation = NewReservation(user.Id, workspace.Id, job, feature, UsageTransactionStatus.Pending, now);
-        db.AddRange(user, workspace, job, reservation);
+        var estimate = new GenerationCostEstimate(true, 0.50m, UsageCurrencies.Usd, null, null, null, []);
+        db.AddRange(user, workspace, job);
         await db.SaveChangesAsync();
+        async Task<GenerationProviderAttempt> Start() =>
+            await budget.BeginAttemptAsync(job, "synthetic-provider", "synthetic-model", estimate);
 
-        var verifiers = hasVerifier
-            ? new IProviderSpendReceiptVerifier[] { new SyntheticBoundaryVerifier() }
-            : Array.Empty<IProviderSpendReceiptVerifier>();
-        var resolver = hasScope ? new SyntheticAccountScopeResolver() : null;
-        var budget = new GenerationBudgetService(
-            db,
-            Options.Create(new GenerationBudgetOptions { RequireVerifiedProviderCostForResearchAndSocial = true }),
-            NullLogger<GenerationBudgetService>.Instance,
-            verifiers,
-            resolver);
+        await Assert.ThrowsAsync<GenerationBudgetRejectedException>(Start);
+        db.Add(reservation);
+        await db.SaveChangesAsync();
+        var first = await Start();
+        Assert.Null(first.ProviderAccountKey);
+        Assert.Equal(0.50m, first.EstimatedProviderCostUsd);
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+            (await Assert.ThrowsAsync<GenerationBudgetRejectedException>(Start)).Code);
 
-        var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(
-            job,
-            "synthetic-provider",
-            "synthetic-model",
-            new GenerationCostEstimate(true, 0.50m, UsageCurrencies.Usd, null, null, null, [])));
+        await budget.CompleteAttemptAsync(first, null, false, GenerationProviderAttemptStatus.SpendPending);
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+            (await Assert.ThrowsAsync<GenerationBudgetRejectedException>(Start)).Code);
+        var held = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.Id == reservation.Id);
+        ProviderSpendPendingAssertions.AssertUsageHeld(held);
+        Assert.Equal(0.50m, held.EstimatedProviderCostUsd);
+        Assert.Equal(1, await db.GenerationProviderAttempts.CountAsync(item => item.GenerationJobId == job.Id));
 
-        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired, rejected.Code);
-        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().ToListAsync());
-        var durableJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == job.Id);
-        Assert.Equal(GenerationJobStatus.Running, durableJob.Status);
-        Assert.Equal(job.ConcurrencyToken, durableJob.ConcurrencyToken);
+        // Historical records can carry conflicting dispatch evidence. Only a clean
+        // non-dispatch record lets this reservation fund its first actual submission.
+        var prior = db.GenerationProviderAttempts.Where(item => item.Id == first.Id);
+        await prior.ExecuteUpdateAsync(update => update
+            .SetProperty(item => item.Status, GenerationProviderAttemptStatus.NotDispatched)
+            .SetProperty(item => item.ProviderExecutionId, "recorded-provider-execution"));
+        Assert.Equal(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+            (await Assert.ThrowsAsync<GenerationBudgetRejectedException>(Start)).Code);
+        // Some historic non-dispatch finalizations cleared the attempt estimate.
+        // A shared cap must still protect the original pending reservation.
+        await prior.ExecuteUpdateAsync(update => update
+            .SetProperty(item => item.EstimatedProviderCostUsd, (decimal?)null)
+            .SetProperty(item => item.EstimatedProviderCostKnown, false));
+        var otherJob = NewJob(user.Id, workspace.Id, jobType, GenerationJobStatus.Running, Guid.NewGuid(), now);
+        var otherReservation = NewReservation(user.Id, workspace.Id, otherJob, feature, UsageTransactionStatus.Pending, now);
+        db.AddRange(otherJob, otherReservation);
+        await db.SaveChangesAsync();
+        var cappedBudget = new GenerationBudgetService(db, Options.Create(new GenerationBudgetOptions
+            { Enabled = true, UserEstimatedCostCeilingUsd = 0.75m }), NullLogger<GenerationBudgetService>.Instance);
+        var unknown = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+            cappedBudget.BeginAttemptAsync(otherJob, "synthetic-provider", "synthetic-model", estimate));
+        Assert.Equal("GENERATION_EXPOSURE_UNKNOWN", unknown.Code);
+        Assert.False(await db.GenerationProviderAttempts.AnyAsync(item => item.GenerationJobId == otherJob.Id));
+        await prior.ExecuteUpdateAsync(update => update.SetProperty(item => item.ProviderExecutionId, (string?)null));
+        Assert.Equal(2, (await Start()).AttemptNumber);
     }
 
     [Theory]
@@ -267,18 +297,4 @@ public sealed class ProviderSpendTerminalRecoveryTests
         }
     }
 
-    private sealed class SyntheticAccountScopeResolver : IProviderAccountScopeResolver
-    {
-        public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) => "synthetic-test-account-scope";
-    }
-
-    private sealed class SyntheticBoundaryVerifier : IProviderSpendReceiptVerifier
-    {
-        public bool CanVerify(string providerKey) => string.Equals(providerKey, "synthetic-provider", StringComparison.Ordinal);
-
-        public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
-            ProviderSpendReceiptVerificationRequest request,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult<VerifiedProviderSpendReceipt?>(null);
-    }
 }

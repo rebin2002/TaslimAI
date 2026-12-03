@@ -761,8 +761,9 @@ public sealed class GenerationJobService(
                 .Where(attempt => attempt.GenerationJobId == current.Id)
                 .OrderBy(attempt => attempt.AttemptNumber)
                 .ToListAsync(cancellationToken);
-            if (attempts.Any(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                    && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            if (attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                    && (attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                        || !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))))
                 unresolved = true;
 
             if (unresolved)
@@ -1890,9 +1891,8 @@ public sealed class GenerationJobWorker(
             }
 
             var hasUnresolvedProviderAttempt = await db.GenerationProviderAttempts.AsNoTracking()
-                .AnyAsync(item => item.GenerationJobId == job.Id
-                    && item.Status != GenerationProviderAttemptStatus.NotDispatched,
-                    cancellationToken);
+                .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+                .AnyAsync(item => item.GenerationJobId == job.Id, cancellationToken);
             if (hasUnresolvedProviderAttempt)
             {
                 await recoveryFence.CommitAsync(cancellationToken);
@@ -2356,12 +2356,6 @@ public sealed class GenerationJobWorker(
             if (providerAttempt is not null)
                 providerSpendReceipt = await budget.VerifyProviderSpendReceiptAsync(
                     claimedJob, providerAttempt, providerUsage, stoppingToken);
-            if (providerAttempt is not null
-                && budget.RequiresVerifiedProviderSpendReceipt(claimedJob)
-                && providerSpendReceipt is null)
-                throw new GenerationBudgetRejectedException(
-                    GenerationJobErrorCodes.ProviderSpendReceiptRequired,
-                    "This paid route cannot publish provider output without authenticated final-cost or explicit no-spend evidence.");
             await progress.DrainAsync();
             if ((GenerationJobTypes.MovieTypes.Contains(claimedJob.JobType) || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 && !result.Outputs.Any(output => output.Asset is not null
