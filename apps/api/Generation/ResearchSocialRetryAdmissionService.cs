@@ -203,13 +203,14 @@ public sealed class ResearchSocialRetryAdmissionService(
             .ToListAsync(cancellationToken);
         if (source.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed && attempts.Count == 0)
             return ProviderProofRequired();
-        if (attempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
-                && (attempt.ActualProviderCostKnown || attempt.ProviderSpendReceiptVerified
-                    || attempt.ProviderSpendReceiptId is not null)))
+        var outcomeAttempts = attempts
+            .Where(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt))
+            .ToList();
+        if (outcomeAttempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched))
             return ProviderProofRequired();
 
         var verifiedReceipts = new List<(GenerationProviderAttempt Attempt, VerifiedProviderSpendReceipt Receipt)>();
-        foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched))
+        foreach (var attempt in outcomeAttempts)
         {
             var receipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(attempt);
             if (receipt is null || !ProviderSpendReceiptValidation.PersistedReceiptMatches(attempt, receipt))
