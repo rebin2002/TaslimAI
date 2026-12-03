@@ -117,6 +117,21 @@ public static class ProviderSpendReceiptValidation
     public static bool HasDurableCleanNonDispatchProof(GenerationProviderAttempt attempt) =>
         DurableCleanNonDispatchCheck(attempt);
 
+    // Used before changing a Started row to NotDispatched: the caller supplies the
+    // pre-dispatch event, while these durable fields must independently show no
+    // contradictory provider outcome or spend evidence.
+    public static bool HasCleanNonDispatchEvidenceFields(GenerationProviderAttempt attempt) =>
+        !attempt.ActualProviderCostKnown
+        && attempt.ActualProviderCostUsd == null
+        && !attempt.ProviderSpendReceiptVerified
+        && attempt.ProviderSpendReceiptId == null
+        && attempt.ProviderSpendReceiptDigest == null
+        && attempt.ProviderSpendReceiptKind == null
+        && attempt.ProviderSpendReceiptCurrency == null
+        && attempt.ProviderSpendReceiptSource == null
+        && attempt.ProviderSpendReceiptVerifiedAt == null
+        && attempt.ProviderExecutionId == null;
+
     public static Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchExpression =>
         DurableCleanNonDispatchPredicate;
 
