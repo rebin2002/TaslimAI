@@ -460,20 +460,48 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
     }
 
     [Fact]
-    public async Task Duplicate_receipt_id_across_attempts_remains_hold_only()
+    public async Task Same_receipt_id_in_same_provider_account_scope_remains_hold_only()
     {
         using var client = factory.CreateClient();
         var auth = await RegisterAsync(client);
         var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.SocialGenerate);
+        var receiptId = $"same-scope-receipt:{Guid.NewGuid():N}";
         await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 1, provider: "synthetic-provider-a",
-            account: "synthetic-account-a", receiptId: "duplicate-receipt-id");
-        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 2, provider: "synthetic-provider-b",
-            account: "synthetic-account-b", receiptId: "duplicate-receipt-id");
+            account: "synthetic-account-a", receiptId: receiptId);
+        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 2, provider: "synthetic-provider-a",
+            account: "synthetic-account-a", receiptId: receiptId, expectedFinalizationSucceeded: false);
 
         using var quoteResponse = await client.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
         Assert.Equal(HttpStatusCode.Conflict, quoteResponse.StatusCode);
         var error = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
         Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+    }
+
+    [Theory]
+    [InlineData("synthetic-provider-a", "synthetic-account-a", "synthetic-provider-b", "synthetic-account-b")]
+    [InlineData("synthetic-provider-a", "synthetic-account-a", "synthetic-provider-a", "synthetic-account-b")]
+    [InlineData("synthetic-provider-a", "synthetic-account-a", "synthetic-provider-b", "synthetic-account-a")]
+    public async Task Same_receipt_id_in_distinct_provider_account_scopes_is_not_a_collision(
+        string firstProvider, string firstAccount, string secondProvider, string secondAccount)
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.SocialGenerate);
+        var sharedReceiptId = $"same-receipt-id:{Guid.NewGuid():N}";
+        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 1, provider: firstProvider,
+            account: firstAccount, receiptId: sharedReceiptId);
+        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 2, provider: secondProvider,
+            account: secondAccount, receiptId: sharedReceiptId);
+
+        using var quoteResponse = await client.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
+        Assert.NotNull(quote);
+        Assert.Equal(0.40m, quote.PriorVerifiedProviderSpendUsd);
+        Assert.True(quote.ConfirmationRequired);
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
@@ -543,7 +571,8 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
         int attemptNumber,
         string provider = "synthetic-retry-provider",
         string? account = null,
-        string? receiptId = null)
+        string? receiptId = null,
+        bool expectedFinalizationSucceeded = true)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -582,7 +611,7 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
                 $"synthetic-retry-proof|{source.Id:N}|{attempt.Id:N}|{amountUsd.ToString(System.Globalization.CultureInfo.InvariantCulture)}"))),
             ProviderSpendReceiptSource.AuthenticatedProviderResponse);
         var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
-        Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+        Assert.Equal(expectedFinalizationSucceeded, await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
             attempt, receipt, GenerationProviderAttemptStatus.Failed, source.ErrorCode, CancellationToken.None));
     }
 
