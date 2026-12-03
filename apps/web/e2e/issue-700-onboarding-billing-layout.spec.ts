@@ -758,16 +758,15 @@ test.describe("issue #700 onboarding and billing layout", () => {
     await expect(page).toHaveURL(/\/create\/?$/);
     for (const width of [375, 768, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      const visibleStudioHrefs = await page.locator("a.studio-card[href^='/create/']").evaluateAll((elements) => elements
+      const expectedRoutes = [...studioRoutes, "/create/health", "/create/product-ad"].sort();
+      await expect.poll(() => page.locator("a.studio-card[href^='/create/']").evaluateAll((elements) => elements
         .filter((element) => {
           const link = element as HTMLAnchorElement;
           const style = window.getComputedStyle(link);
           return style.display !== "none" && style.visibility !== "hidden" && link.getClientRects().length > 0;
         })
         .map((element) => (element as HTMLAnchorElement).pathname)
-        .sort());
-      const expectedRoutes = [...studioRoutes, "/create/health", "/create/product-ad"].sort();
-      expect(visibleStudioHrefs, `full Studio catalog at ${width}px`).toEqual(expectedRoutes);
+        .sort()), { message: `full Studio catalog at ${width}px` }).toEqual(expectedRoutes);
       await expect(page.locator(".studio-chooser-count")).toHaveText(String(expectedRoutes.length));
       await expect(page.locator(".studio-category:has(a.studio-card[href='/create/social'])")).toBeVisible();
       expect.soft(await page.evaluate(() => document.documentElement.scrollWidth), `Create chooser must not overflow horizontally at ${width}px`).toBeLessThanOrEqual(width);
