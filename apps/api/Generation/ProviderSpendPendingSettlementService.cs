@@ -42,11 +42,11 @@ public sealed class ProviderSpendPendingSettlementService(
             .ToListAsync(cancellationToken);
 
         var settledCount = 0;
-        var remainingReceiptLookups = BatchSize;
-        foreach (var candidate in candidateAttempts.DistinctBy(item => item.GenerationJobId))
+        foreach (var jobCandidates in candidateAttempts.GroupBy(item => item.GenerationJobId))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (remainingReceiptLookups == 0) break;
+            var candidate = jobCandidates.First();
+            var attemptIds = jobCandidates.Select(item => item.AttemptId).ToArray();
 
             try
             {
@@ -56,11 +56,11 @@ public sealed class ProviderSpendPendingSettlementService(
                         cancellationToken);
                 if (job is null) continue;
 
-                // Include every attempt for this job, not just the first pending row and not
-                // just the current worker token. An old or unscoped possibly-dispatched attempt
-                // without a matching receipt is still unknown spend and blocks settlement.
+                // Verify only the attempts selected by the fair, bounded sweep. Settlement
+                // below still requires proof for every possibly dispatched attempt on the job.
                 var observedAttempts = await db.GenerationProviderAttempts.AsNoTracking()
                     .Where(item => item.GenerationJobId == candidate.GenerationJobId
+                        && attemptIds.Contains(item.Id)
                         && item.Status != GenerationProviderAttemptStatus.NotDispatched)
                     .OrderBy(item => item.AttemptNumber)
                     .ThenBy(item => item.Id)
@@ -77,9 +77,6 @@ public sealed class ProviderSpendPendingSettlementService(
                         await MarkReceiptCheckAsync(observedAttempt, cancellationToken);
                         continue;
                     }
-                    if (remainingReceiptLookups == 0) break;
-
-                    remainingReceiptLookups--;
                     var receipt = await budget.VerifyProviderSpendReceiptAsync(
                         job,
                         observedAttempt,

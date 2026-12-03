@@ -326,6 +326,54 @@ public sealed class ProviderSpendPendingSettlementTests
         Assert.False(persistedUsage.ProviderCostKnown);
     }
 
+    [Fact]
+    public async Task A_job_larger_than_the_sweep_does_not_hide_its_last_receipt_or_another_job()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options;
+        var now = DateTime.UtcNow;
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = $"sweep-{Guid.NewGuid():N}", DisplayName = "Owner" };
+        var workspace = new Workspace { Id = Guid.NewGuid(), Slug = Guid.NewGuid().ToString("N"), Name = "Sweep", Type = WorkspaceType.Personal };
+        var many = NewJob(user.Id, workspace.Id, now, GenerationJobTypes.DocumentGenerate);
+        var single = NewJob(user.Id, workspace.Id, now.AddSeconds(22), GenerationJobTypes.DocumentGenerate);
+        var attempts = Enumerable.Range(1, 21).Select(n => NewAttempt(many, now.AddSeconds(n),
+            hasAccountScope: true, attemptNumber: n, provider: n <= 20 ? "unsupported" : "synthetic-late-provider")).ToArray();
+        var other = NewAttempt(single, now.AddSeconds(22), hasAccountScope: true);
+        var verifier = new SyntheticLateReceiptVerifier();
+        verifier.ReceiptCosts[attempts[^1].Id] = 0.12m;
+        verifier.ReceiptCosts[other.Id] = 0.42m;
+        var charging = new RecordingUsageChargingService();
+        await using (var seed = new TaslimDbContext(options))
+        {
+            await seed.Database.EnsureCreatedAsync();
+            seed.AddRange(user, workspace, many, single, other);
+            seed.AddRange(attempts);
+            await seed.SaveChangesAsync();
+            var usage = CreateRealUsageService(seed, charging);
+            await usage.BeginAsync(many, estimatedProviderCostUsd: 1m);
+            await usage.BeginAsync(single, estimatedProviderCostUsd: 1m);
+        }
+
+        for (var sweep = 0; sweep < 3; sweep++)
+        {
+            await using var db = new TaslimDbContext(options);
+            await CreateReconciler(db, verifier, CreateRealUsageService(db, charging)).ReconcileSuccessfulPendingAsync();
+        }
+
+        await using var result = new TaslimDbContext(options);
+        var partial = await result.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == attempts[20].Id);
+        Assert.True(partial.ProviderSpendReceiptVerified);
+        Assert.Equal(0.12m, partial.ActualProviderCostUsd);
+        var held = await result.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == many.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, held.Status);
+        Assert.False(held.ProviderCostKnown);
+        var settled = await result.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == single.Id);
+        Assert.Equal(UsageTransactionStatus.Completed, settled.Status);
+        Assert.Equal(0.42m, settled.ProviderCostUsd);
+        Assert.Equal(1, charging.CallCount);
+    }
+
     private static GenerationJob NewJob(Guid userId, Guid workspaceId, DateTime now, string jobType = GenerationJobTypes.MusicGenerate) => new()
     {
         Id = Guid.NewGuid(),
