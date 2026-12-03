@@ -158,7 +158,7 @@ public sealed class GenerationBudgetService(
                 && item.UserId == job.CreatedByUserId
                 && item.ProjectId == job.ProjectId
                 && item.RequestId == $"generation:{job.Id:N}"
-                && item.Feature == UsageFeatureForJob(job.JobType), cancellationToken);
+                && item.Feature == GenerationJobUsageFeatureMapper.ForJobType(job.JobType), cancellationToken);
         if (!providerFreePreDispatch && (reservation is null
             || reservation.Status != UsageTransactionStatus.Pending
             || !reservation.ReservedAt.HasValue
@@ -322,7 +322,7 @@ public sealed class GenerationBudgetService(
             && item.UserId == job.CreatedByUserId
             && item.ProjectId == job.ProjectId
             && item.RequestId == $"generation:{job.Id:N}"
-            && item.Feature == UsageFeatureForJob(job.JobType), cancellationToken);
+            && item.Feature == GenerationJobUsageFeatureMapper.ForJobType(job.JobType), cancellationToken);
         if (reservation is null
             || reservation.Status != UsageTransactionStatus.Pending
             || !reservation.ReservedAt.HasValue
@@ -399,27 +399,6 @@ public sealed class GenerationBudgetService(
                 $"SELECT pg_advisory_xact_lock(hashtextextended({scopeKey}, 0))",
                 cancellationToken);
     }
-
-    private static UsageFeature UsageFeatureForJob(string jobType) =>
-        string.Equals(jobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
-            ? UsageFeature.Image
-            : string.Equals(jobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-                ? UsageFeature.Document
-                : string.Equals(jobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
-                    ? UsageFeature.Presentation
-                    : string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-                        ? UsageFeature.Research
-                        : string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
-                            || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(jobType)
-                                ? UsageFeature.Voice
-                                : string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-                                    ? UsageFeature.Music
-                                    : string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
-                                        ? UsageFeature.Social
-                                        : GenerationJobTypes.MovieSoundTypes.Contains(jobType)
-                                            || GenerationJobTypes.MovieTypes.Contains(jobType)
-                                                ? UsageFeature.Movie
-                                                : UsageFeature.Generation;
 
     private static GenerationBudgetRejectedException MissingReservation(Guid jobId) => new(
         "GENERATION_RESERVATION_REQUIRED",
@@ -509,6 +488,10 @@ public sealed class GenerationBudgetService(
             : durable.Status;
         var verifiedAt = DateTime.UtcNow;
         var finalFailureCode = failureCode ?? durable.FailureCode;
+        var transaction = db.Database.IsNpgsql() ? db.Database.CurrentTransaction : null;
+        var savepoint = $"provider_receipt_{durable.Id:N}";
+        if (transaction is not null)
+            await transaction.CreateSavepointAsync(savepoint, cancellationToken);
         int affectedRows;
         try
         {
@@ -533,20 +516,22 @@ public sealed class GenerationBudgetService(
                     .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
                     cancellationToken);
         }
-        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        catch (Exception exception) when (exception is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }
+            or DbUpdateException { InnerException: PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } })
         {
-            // The preflight reuse check is advisory under concurrency; the durable unique index
-            // is authoritative. A losing race must fail closed without settling the held attempt.
+            // PostgreSQL aborts the statement's transaction on a duplicate. Restore the
+            // caller's transaction so the worker can still persist its pending spend.
+            if (transaction is not null)
+            {
+                await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+                await transaction.ReleaseSavepointAsync(savepoint, CancellationToken.None);
+            }
             logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
                 durable.Id, durable.Provider);
             return false;
         }
-        catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-        {
-            logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
-                durable.Id, durable.Provider);
-            return false;
-        }
+        if (transaction is not null)
+            await transaction.ReleaseSavepointAsync(savepoint, cancellationToken);
 
         if (affectedRows == 0)
         {
