@@ -5,8 +5,13 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Generation;
+using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Xunit;
@@ -34,6 +39,54 @@ public sealed class MusicQuoteAdmissionApiFactory(
         builder.UseSetting("GenerationCostPricing:Source", "synthetic-test-fixture-only");
         if (configureRate)
             builder.UseSetting($"GenerationCostPricing:Providers:{ProviderKey}:MusicUsdPerSecond", rate);
+    }
+}
+
+public sealed class MusicDispatchPricingApiFactory : GenerationJobsApiFactory
+{
+    public DispatchProbeMusicProvider Provider { get; } = new();
+    protected override bool WorkerEnabled => false;
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        base.ConfigureWebHost(builder);
+        builder.UseSetting("MusicGeneration:Enabled", "true");
+        builder.UseSetting("MusicGeneration:ProviderKey", "test-music");
+        builder.UseSetting("MusicGeneration:Model", "test-music-model");
+        builder.UseSetting("UsageControls:GuardrailsEnabled", "false");
+        builder.UseSetting("GenerationCostPricing:Currency", UsageCurrencies.Usd);
+        builder.UseSetting("GenerationCostPricing:Version", "music-dispatch-current-v2");
+        builder.UseSetting("GenerationCostPricing:Source", "synthetic-test-fixture-only");
+        builder.UseSetting("GenerationCostPricing:Providers:test-music:MusicUsdPerSecond", "0.002");
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider>(Provider);
+        });
+    }
+}
+
+public sealed class DispatchProbeMusicProvider : IMusicGenerationProvider
+{
+    private int calls;
+    public int Calls => Volatile.Read(ref calls);
+    public string Key => "test-music";
+
+    public Task<MusicProviderResult> GenerateAsync(MusicGenerationInput request, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref calls);
+        cancellationToken.ThrowIfCancellationRequested();
+        var content = new byte[417];
+        content[0] = 0xFF;
+        content[1] = 0xFB;
+        content[2] = 0x90;
+        content[3] = 0x64;
+        return Task.FromResult(new MusicProviderResult(
+            content,
+            "audio/mpeg",
+            "mp3",
+            request.DurationSeconds,
+            new MusicProviderUsage(0, 0, 0m, 0m, 1, CostBasis: UsageCostBasis.Actual)));
     }
 }
 
@@ -92,6 +145,83 @@ public sealed class MusicGenerationQuoteAdmissionTests
         Assert.Equal(jobQuote.PricingVersion, reservationQuote.PricingVersion);
         Assert.Equal(jobQuote.PricingSource, reservationQuote.PricingSource);
         Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Worker_reprices_music_at_dispatch_and_refuses_a_quote_above_the_durable_reservation()
+    {
+        using var factory = new MusicDispatchPricingApiFactory();
+        using (var startup = factory.Services.CreateScope())
+            await startup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        using var response = await SendWithCsrfAsync(client, auth.PersonalWorkspace.Id);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var created = (await response.Content.ReadFromJsonAsync<CreateMusicGenerationResponse>())!;
+        var jobId = created.Job.Id;
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = await db.GenerationJobs.SingleAsync(item => item.Id == jobId);
+            var reservation = await db.UsageTransactions.SingleAsync(item => item.GenerationJobId == jobId);
+            var previouslyQuoted = new GenerationCostEstimate(true, 0.03m, UsageCurrencies.Usd,
+                "music-route-quote-test-v1", DateTime.UtcNow, "synthetic-test-fixture-only",
+                [new GenerationCostComponent(GenerationCostDimension.MusicDurationSeconds, 30m, "seconds", 0.001m, 0.03m, "musicPerSecond")]);
+            job.EstimatedProviderCostUsd = 0.03m;
+            job.EstimatedProviderCostKnown = true;
+            job.CostEstimateJson = previouslyQuoted.ToJson();
+            reservation.EstimatedProviderCostUsd = 0.03m;
+            reservation.CostEstimateJson = previouslyQuoted.ToJson();
+            await db.SaveChangesAsync();
+
+            var current = scope.ServiceProvider.GetRequiredService<IGenerationCostEstimator>().Estimate(
+                new GenerationCostEstimationRequest("test-music", "test-music-model", MusicDurationSeconds: 30m));
+            Assert.True(current.IsKnown);
+            Assert.Equal(0.06m, current.AmountUsd);
+            Assert.Equal("music-dispatch-current-v2", current.PricingVersion);
+        }
+
+        using var worker = new GenerationJobWorker(
+            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new GenerationJobOptions
+            {
+                WorkerEnabled = true,
+                WorkerConcurrency = 1,
+                PollIntervalMilliseconds = 25,
+                CancellationPollMilliseconds = 10,
+                ClaimRecoveryIntervalMilliseconds = 60_000,
+                ClaimLeaseMinutes = 2,
+                MaxAutomaticRetries = 1,
+            }),
+            NullLogger<GenerationJobWorker>.Instance);
+        await worker.StartAsync(CancellationToken.None);
+        GenerationJobDto? terminal = null;
+        try
+        {
+            for (var attempt = 0; attempt < 400; attempt++)
+            {
+                terminal = await client.GetFromJsonAsync<GenerationJobDto>($"/api/generation/jobs/{jobId}");
+                if (terminal?.Status is "Succeeded" or "Failed" or "Cancelled") break;
+                await Task.Delay(25);
+            }
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        Assert.NotNull(terminal);
+        Assert.Equal(0, factory.Provider.Calls);
+        Assert.Equal("Failed", terminal!.Status);
+        Assert.Equal("GENERATION_RESERVATION_REQUIRED", terminal.ErrorCode);
+        using var finalScope = factory.Services.CreateScope();
+        var finalDb = finalScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Empty(await finalDb.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == jobId).ToListAsync());
+        var finalReservation = await finalDb.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == jobId);
+        Assert.Equal(0m, finalReservation.ChargedAmount);
+        Assert.False(finalReservation.IsBillable);
     }
 
     [Theory]

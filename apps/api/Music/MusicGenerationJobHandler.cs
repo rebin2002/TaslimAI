@@ -7,6 +7,7 @@ using Taslim.Api.Assets;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Music;
 
@@ -22,25 +23,28 @@ public interface IMusicGenerationProvider
 public sealed class MusicGenerationJobHandler(
     IEnumerable<IMusicGenerationProvider> providers,
     IOptions<MusicGenerationOptions> options,
+    IGenerationCostEstimator costEstimator,
     ILogger<MusicGenerationJobHandler> logger) : IGenerationJobHandler
 {
     private readonly MusicGenerationOptions settings = options.Value;
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
+    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => settings.Model;
+
+    public GenerationCostEstimate EstimateProviderCostForAttempt(GenerationJob job)
+    {
+        var request = DeserializeInput(job.InputJson);
+        MusicGenerationRequestValidator.Validate(request, settings);
+        return costEstimator.Estimate(new GenerationCostEstimationRequest(
+            settings.ProviderKey,
+            settings.Model,
+            MusicDurationSeconds: request.DurationSeconds));
+    }
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
-        MusicGenerationInput request;
-        try
-        {
-            request = JsonSerializer.Deserialize<MusicGenerationInput>(job.InputJson)
-                ?? throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "The music request is invalid.");
-        }
-        catch (JsonException)
-        {
-            throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "The music request is invalid.");
-        }
-
+        var request = DeserializeInput(job.InputJson);
         MusicGenerationRequestValidator.Validate(request, settings);
         cancellationToken.ThrowIfCancellationRequested();
         progress.Report(10);
@@ -97,6 +101,19 @@ public sealed class MusicGenerationJobHandler(
             CostBasis: generated.Usage.CostBasis,
             SafeMetadataJson: generated.Usage.SafeMetadataJson);
         return new GenerationHandlerResult(resultJson, [new GenerationHandlerOutput(GenerationJobOutputTypes.StoredFile, null, metadata, artifact, asset)], usage);
+    }
+
+    private static MusicGenerationInput DeserializeInput(string inputJson)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<MusicGenerationInput>(inputJson)
+                ?? throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "The music request is invalid.");
+        }
+        catch (JsonException)
+        {
+            throw new MusicRequestValidationException(GenerationJobErrorCodes.MusicRequestInvalid, "The music request is invalid.");
+        }
     }
 }
 

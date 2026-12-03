@@ -85,6 +85,10 @@ public interface IGenerationJobHandler
     bool CanHandle(string jobType);
     string? ProviderKeyForAttempt(GenerationJob job) => job.Provider;
     string? ProviderModelForAttempt(GenerationJob job) => job.ProviderModel;
+    GenerationCostEstimate EstimateProviderCostForAttempt(GenerationJob job) =>
+        job.EstimatedProviderCostKnown == true && job.EstimatedProviderCostUsd.HasValue
+            ? new GenerationCostEstimate(true, job.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
+            : GenerationCostEstimate.Unknown("job_estimate_missing");
     Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken);
 }
 
@@ -2104,9 +2108,6 @@ public sealed class GenerationJobWorker(
         GenerationProviderAttempt? providerAttempt = null;
         VerifiedProviderSpendReceipt? providerSpendReceipt = null;
         var presentation = claimedJob.JobType == GenerationJobTypes.PresentationGenerate;
-        var reconcileDocumentResearchPublication =
-            string.Equals(claimedJob.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(claimedJob.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase);
         async Task CompletePublishedAttemptAsync(CancellationToken cancellationToken)
         {
             if (providerAttempt is null) return;
@@ -2216,9 +2217,6 @@ public sealed class GenerationJobWorker(
         }
         async Task<bool> TryRecoverCommittedPublicationAsync(Exception exception)
         {
-            if (!reconcileDocumentResearchPublication)
-                return false;
-
             if (!publicationCommitted)
             {
                 var outcome = await ReadCommittedPublicationOutcomeAsync();
@@ -2339,9 +2337,7 @@ public sealed class GenerationJobWorker(
                 await movieExecutions.MarkRunningAsync(claimedJob.Id, claimedJob.ConcurrencyToken, stoppingToken);
             if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
                 await dialogueExecutions.MarkRunningAsync(claimedJob.Id, claimedJob.ConcurrencyToken, stoppingToken);
-            var estimate = claimedJob.EstimatedProviderCostKnown == true && claimedJob.EstimatedProviderCostUsd.HasValue
-                ? new GenerationCostEstimate(true, claimedJob.EstimatedProviderCostUsd, UsageCurrencies.Usd, null, null, null, [])
-                : GenerationCostEstimate.Unknown("job_estimate_missing");
+            var estimate = handler.EstimateProviderCostForAttempt(claimedJob);
             // SystemTest and final MovieAssembly are provider-free local work. Keep their
             // ordinary zero-cost usage completion, without creating a synthetic spend hold.
             var providerFreeLocalJob = string.Equals(claimedJob.JobType, GenerationJobTypes.SystemTest, StringComparison.OrdinalIgnoreCase)

@@ -5,6 +5,7 @@ using Taslim.Api.Domain;
 using Taslim.Api.Documents;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Npgsql;
 
 namespace Taslim.Api.Usage;
 
@@ -167,6 +168,16 @@ public sealed class GenerationBudgetService(
             throw MissingReservation(job.Id);
 
         var reservedCostUsd = providerFreePreDispatch ? 0m : reservation?.EstimatedProviderCostUsd ?? 0m;
+        if (!providerFreePreDispatch
+            && string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
+            && (!estimate.IsKnown
+                || estimate.AmountUsd is not { } musicQuoteUsd
+                || musicQuoteUsd <= 0m
+                || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)))
+            throw new GenerationBudgetRejectedException(
+                GenerationJobErrorCodes.MusicPricingUnavailable,
+                "The configured music provider has no valid USD cost estimate.");
+
         if (!providerFreePreDispatch && ((estimate.IsKnown
                 && (!estimate.AmountUsd.HasValue
                     || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)))
@@ -404,26 +415,44 @@ public sealed class GenerationBudgetService(
             : durable.Status;
         var verifiedAt = DateTime.UtcNow;
         var finalFailureCode = failureCode ?? durable.FailureCode;
-        var affectedRows = await db.GenerationProviderAttempts
-            .Where(item => item.Id == durable.Id
-                && item.Status == durable.Status
-                && !item.ProviderSpendReceiptVerified)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(item => item.Status, finalStatus)
-                .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
-                .SetProperty(item => item.ActualProviderCostKnown, true)
-                .SetProperty(item => item.Currency, UsageCurrencies.Usd)
-                .SetProperty(item => item.ProviderSpendReceiptVerified, true)
-                .SetProperty(item => item.ProviderSpendReceiptId, receipt.ReceiptId)
-                .SetProperty(item => item.ProviderSpendReceiptDigest, receipt.EvidenceDigest.ToUpperInvariant())
-                .SetProperty(item => item.ProviderSpendReceiptKind, receipt.Kind.ToString())
-                .SetProperty(item => item.ProviderSpendReceiptCurrency, receipt.Currency)
-                .SetProperty(item => item.ProviderSpendReceiptSource, receipt.Source.ToString())
-                .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
-                .SetProperty(item => item.FailureCode, finalFailureCode)
-                .SetProperty(item => item.ResultClassification, finalStatus.ToString())
-                .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
-                cancellationToken);
+        int affectedRows;
+        try
+        {
+            affectedRows = await db.GenerationProviderAttempts
+                .Where(item => item.Id == durable.Id
+                    && item.Status == durable.Status
+                    && !item.ProviderSpendReceiptVerified)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, finalStatus)
+                    .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
+                    .SetProperty(item => item.ActualProviderCostKnown, true)
+                    .SetProperty(item => item.Currency, UsageCurrencies.Usd)
+                    .SetProperty(item => item.ProviderSpendReceiptVerified, true)
+                    .SetProperty(item => item.ProviderSpendReceiptId, receipt.ReceiptId)
+                    .SetProperty(item => item.ProviderSpendReceiptDigest, receipt.EvidenceDigest.ToUpperInvariant())
+                    .SetProperty(item => item.ProviderSpendReceiptKind, receipt.Kind.ToString())
+                    .SetProperty(item => item.ProviderSpendReceiptCurrency, receipt.Currency)
+                    .SetProperty(item => item.ProviderSpendReceiptSource, receipt.Source.ToString())
+                    .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
+                    .SetProperty(item => item.FailureCode, finalFailureCode)
+                    .SetProperty(item => item.ResultClassification, finalStatus.ToString())
+                    .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
+                    cancellationToken);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            // The preflight reuse check is advisory under concurrency; the durable unique index
+            // is authoritative. A losing race must fail closed without settling the held attempt.
+            logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
+                durable.Id, durable.Provider);
+            return false;
+        }
+        catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            logger.LogWarning("Provider receipt reuse lost a concurrent uniqueness race. AttemptId={AttemptId}; Provider={Provider}",
+                durable.Id, durable.Provider);
+            return false;
+        }
 
         if (affectedRows == 0)
         {

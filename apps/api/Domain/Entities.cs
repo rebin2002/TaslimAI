@@ -242,6 +242,7 @@ public static class GenerationJobErrorCodes
     public const string MusicDurationUnsupported = "MUSIC_DURATION_UNSUPPORTED";
     public const string MusicVocalPreferenceUnsupported = "MUSIC_VOCAL_PREFERENCE_UNSUPPORTED";
     public const string MusicLanguageUnsupported = "MUSIC_LANGUAGE_UNSUPPORTED";
+    public const string MusicPricingUnavailable = "MUSIC_PRICING_UNAVAILABLE";
     public const string MusicProviderUnavailable = "MUSIC_PROVIDER_UNAVAILABLE";
     public const string MusicProviderTimeout = "MUSIC_PROVIDER_TIMEOUT";
     public const string MusicProviderRateLimited = "MUSIC_PROVIDER_RATE_LIMITED";
