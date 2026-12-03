@@ -1,4 +1,4 @@
-import { PresentationStudioView } from "@/components/PresentationStudioView";
+import { PresentationRevokedSessionAlert, PresentationStudioView } from "@/components/PresentationStudioView";
 import { ProtectedPage } from "@/components/ProtectedPage";
 import { internalReturnPath, requireAuthenticatedPage } from "@/lib/serverAuth";
 
@@ -9,5 +9,5 @@ export default async function PresentationStudioPage({ searchParams }: { searchP
   // PresentationStudioView selects its project from ?projectId, so an
   // anonymous or expired visit must return to the same studio selection.
   await requireAuthenticatedPage(internalReturnPath("/create/presentation", query));
-  return <ProtectedPage><PresentationStudioView /></ProtectedPage>;
+  return <ProtectedPage sessionInvalidatedContent={<PresentationRevokedSessionAlert />}><PresentationStudioView /></ProtectedPage>;
 }

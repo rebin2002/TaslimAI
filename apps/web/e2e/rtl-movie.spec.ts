@@ -137,10 +137,10 @@ test.describe("Movie Studio RTL", () => {
       const projectId = await createFullMovieProject(page);
       for (const slug of deepModules) {
         await page.goto(`/create/movie/${projectId}/${slug}`);
-        await expect(page.locator("main.movie-workspace-main")).toBeVisible({ timeout: 30_000 });
+        await expect(page.locator(".movie-workspace-main")).toBeVisible({ timeout: 30_000 });
         await applyLocale(page, locale, `${slug} (${locale})`);
         await expectNoHorizontalOverflow(page, `${slug} (${locale})`);
-        await expect(page.locator("main.movie-workspace-main")).toBeVisible();
+        await expect(page.locator(".movie-workspace-main")).toBeVisible();
       }
     });
   }

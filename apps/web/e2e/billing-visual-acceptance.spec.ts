@@ -10,6 +10,13 @@ import { appendFileSync, copyFileSync, mkdirSync } from "node:fs";
  * Billing payloads and rendered credits remain deterministic in-browser
  * mocks; no real user, provider, charge, migration or paid generation is used.
  *
+ * Exception: the cross-route collision walk visits the server-gated
+ * `/account` route and therefore runs on the shared `authenticatedPage`
+ * fixture (a real disposable test user registered against the local E2E
+ * API), the same pattern used by the server-gated Billing suites in
+ * #652/#753 and by billing-tablet-navigation-overflow.spec.ts. No
+ * browser-only fake session is injected there.
+ *
  * Head mode (default) asserts the fixed layout: zero text-box collisions,
  * zero page-level horizontal overflow, viewport containment, disabled plan
  * change/checkout controls alongside one read-only refresh action, and localized plan/price/credit/status labels at
@@ -421,7 +428,6 @@ test.describe(`Billing route visual acceptance${BASELINE ? " (baseline control: 
   test("cross-route CSS collision walk: /account geometry is unchanged by the billing route", async ({ authenticatedPage: page }, testInfo) => {
     test.skip(BASELINE, "cross-route walk only applies to the fixed head build");
     await page.addInitScript(() => window.localStorage.setItem("taslim-locale", "en"));
-    await mockBillingSurface(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     const snapshot = async () => page.evaluate(() => {
       const serialize = (el: Element) => {

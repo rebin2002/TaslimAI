@@ -3,6 +3,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationJob, GenerationRetryQuote } from "@/lib/api";
+import { persistSocialActiveJobId, readSocialActiveJobId } from "@/lib/socialStudioState";
 
 const harness = vi.hoisted(() => {
   const messages: Record<string, string> = {
@@ -115,7 +116,7 @@ async function mountResearch(source: GenerationJob) {
   await mount(<ResearchStudioView />);
 }
 async function mountSocial(source: GenerationJob) {
-  sessionStorage.setItem(`taslim:social-generation:${workspaceId}`, source.id);
+  persistSocialActiveJobId({ userId: "user-1", workspaceId }, source.id);
   harness.api.getGenerationJob.mockResolvedValue(source);
   await mount(<SocialStudioView />);
 }
@@ -192,7 +193,7 @@ describe("Research and Social Studio retry confirmation", () => {
 
     await settle(() => post.resolve(makeJob("social", "Running", "social-retry-2")));
     expect(container.textContent).toContain("jobs.statusRunning");
-    expect(sessionStorage.getItem(`taslim:social-generation:${workspaceId}`)).toBe("social-retry-2");
+    expect(readSocialActiveJobId({ userId: "user-1", workspaceId })).toBe("social-retry-2");
   });
 
   it("keeps Research Create Another but exposes no retry when the backend holds a persisted attempt", async () => {
@@ -249,7 +250,7 @@ describe("Research and Social Studio retry confirmation", () => {
   it("preserves Social's succeeded-but-unavailable fallback without requesting a retry quote", async () => {
     const source = makeJob("social", "Succeeded");
     harness.api.getGenerationJob.mockResolvedValue(source);
-    sessionStorage.setItem(`taslim:social-generation:${workspaceId}`, source.id);
+    persistSocialActiveJobId({ userId: "user-1", workspaceId }, source.id);
     await mount(<SocialStudioView />);
 
     expect(container.textContent).toContain("social.completedLoadError");

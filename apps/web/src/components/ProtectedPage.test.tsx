@@ -7,7 +7,7 @@ import { ProtectedPage, PROTECTED_PAGE_AUTH_TIMEOUT_MS, protectedPageLoginPath }
 // Hydration harness: ProtectedPage reads the auth state through useAuth(), so
 // the gate can be exercised deterministically with every post-login hydration
 // state, without a transport, a browser, or a provider.
-const authHarness = vi.hoisted(() => ({ state: { user: null as unknown, loading: true } }));
+const authHarness = vi.hoisted(() => ({ state: { user: null as unknown, loading: true, sessionInvalidatedPathname: null as string | null } }));
 vi.mock("@/components/AuthProvider", () => ({
   useAuth: () => authHarness.state,
 }));
@@ -98,7 +98,7 @@ describe("protected page loading boundary", () => {
     const hydratedUser = { id: "user-1", email: "owner@example.test", onboardingCompletedAt: null };
 
     function renderGate(user: unknown, loading: boolean): string {
-      authHarness.state = { user, loading };
+      authHarness.state = { user, loading, sessionInvalidatedPathname: null };
       return renderToStaticMarkup(<ProtectedPage><div id="projects-view">projects</div></ProtectedPage>);
     }
 
@@ -119,6 +119,33 @@ describe("protected page loading boundary", () => {
       const html = renderGate(null, true);
       expect(html).toContain("loading-state");
       expect(html).not.toContain("projects-view");
+    });
+
+    it("renders only the route-scoped safe fallback after protected-read invalidation", () => {
+      authHarness.state = { user: null, loading: false, sessionInvalidatedPathname: "/projects" };
+      const html = renderToStaticMarkup(
+        <ProtectedPage sessionInvalidatedContent={<div role="alert">Session ended safely.</div>}>
+          <div id="projects-view">private project content</div>
+        </ProtectedPage>,
+      );
+
+      expect(html).toContain('role="alert"');
+      expect(html).toContain("Session ended safely.");
+      expect(html).not.toContain("private project content");
+      expect(html).not.toContain("loading-state");
+    });
+
+    it("does not expose a fallback for another route or an ordinary signed-out visit", () => {
+      authHarness.state = { user: null, loading: false, sessionInvalidatedPathname: "/create/presentation" };
+      const html = renderToStaticMarkup(
+        <ProtectedPage sessionInvalidatedContent={<div role="alert">Session ended safely.</div>}>
+          <div id="projects-view">private project content</div>
+        </ProtectedPage>,
+      );
+
+      expect(html).toContain("loading-state");
+      expect(html).not.toContain("Session ended safely.");
+      expect(html).not.toContain("private project content");
     });
 
     it("arms the bootstrap watchdog only while no session has hydrated", async () => {

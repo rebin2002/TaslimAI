@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
@@ -30,7 +31,8 @@ public sealed record MovieMissingInsertTimelineItemSnapshot(
     Guid? SourceShotId,
     Guid? SourceTakeId,
     int TimelineInMilliseconds,
-    int TimelineOutMilliseconds);
+    int TimelineOutMilliseconds,
+    Guid? SourceSelectId = null);
 
 public sealed record MovieMissingInsertTimelineTrackSnapshot(
     Guid Id,
@@ -70,7 +72,8 @@ public sealed record MovieMissingInsertShotSnapshot(
     string? CameraMotion,
     string? Dialogue,
     string? VisualContinuityNotes,
-    Guid? StorySceneId);
+    Guid? StorySceneId,
+    string? ScreenDirectionJson = null);
 
 public sealed record MovieMissingInsertProductionKitSnapshot(
     Guid ShotId,
@@ -191,6 +194,12 @@ public static class MovieMissingInsertPlanner
 
             var insertType = SelectInsertType(anchor, kit);
             var duration = Math.Min(gap.DurationMilliseconds, MaximumProposalDurationMilliseconds);
+            var anchorItem = ResolveAnchorItem(gap, timeline, anchor.Id);
+            if (anchorItem?.SourceTakeId is not Guid anchorTakeId)
+            {
+                warnings.Add(new("gap_anchor_take_missing", "blocking", "The neighboring coverage has no server-known take to use for a provider-neutral minimal insert; no client-supplied source was accepted.", dto.Id));
+                continue;
+            }
             var proposalId = StableId($"{input.MovieProjectId:N}|{timeline?.Id:N}|{gap.Id:N}|{insertType}|{anchor.Id:N}");
             var storyScene = input.ApprovedStory.StorySceneIdsByMovieSceneId[anchor.SceneId];
             var sourceFields = new List<string> { "neighboring_shot_plan", "approved_story_scene_link", "locked_movie_guide", "production_kit" };
@@ -218,7 +227,11 @@ public static class MovieMissingInsertPlanner
                 anchor.CameraAndFraming,
                 anchor.CameraMotion,
                 anchor.VisualContinuityNotes,
-                new MovieMissingInsertProposalGroundingDto(storyScene, input.ApprovedStory.RevisionId, input.LockedGuide.RevisionId, anchor.Id, kit.PackageHash, sourceFields)));
+                new MovieMissingInsertProposalGroundingDto(storyScene, input.ApprovedStory.RevisionId, input.LockedGuide.RevisionId, anchor.Id, kit.PackageHash, sourceFields),
+                anchorTakeId,
+                anchorItem.SourceSelectId,
+                ContinuityAnchorJson(gap, anchor),
+                ScreenDirectionAnchorJson(gap, anchor)));
         }
 
         var finalTime = assembledAtUtc ?? DateTime.UtcNow;
@@ -263,6 +276,28 @@ public static class MovieMissingInsertPlanner
         if (durationMilliseconds > cursor)
             result.Add(new GapCandidate(track.Id, cursor, durationMilliseconds, previous?.Id, null, previous?.SourceShotId, null, null));
         return MergeGaps(result);
+    }
+
+    public static bool HasExactGapAnchors(
+        MovieMissingInsertTimelineTrackSnapshot track,
+        int durationMilliseconds,
+        int timelineInMilliseconds,
+        int timelineOutMilliseconds,
+        Guid? beforeTimelineItemId,
+        Guid? afterTimelineItemId,
+        Guid? beforeShotId,
+        Guid? afterShotId)
+    {
+        if (!track.Kind.Equals(MovieTimelineTrackKinds.Video, StringComparison.OrdinalIgnoreCase) || track.IsMuted)
+            return false;
+
+        return FindTimelineGaps(track, durationMilliseconds).Any(gap =>
+            gap.TimelineInMilliseconds == timelineInMilliseconds
+            && gap.TimelineOutMilliseconds == timelineOutMilliseconds
+            && gap.BeforeTimelineItemId == beforeTimelineItemId
+            && gap.AfterTimelineItemId == afterTimelineItemId
+            && gap.BeforeShotId == beforeShotId
+            && gap.AfterShotId == afterShotId);
     }
 
     private static IReadOnlyList<GapCandidate> MergeGaps(IReadOnlyList<GapCandidate> candidates)
@@ -320,6 +355,44 @@ public static class MovieMissingInsertPlanner
         if (gap.BeforeShotId is Guid before && shots.TryGetValue(before, out var beforeShot)) return beforeShot;
         return null;
     }
+
+    private static MovieMissingInsertTimelineItemSnapshot? ResolveAnchorItem(
+        GapCandidate gap,
+        MovieMissingInsertTimelineSnapshot? timeline,
+        Guid anchorShotId)
+    {
+        if (timeline is null) return null;
+        var preferredId = gap.AfterShotId == anchorShotId ? gap.AfterTimelineItemId : gap.BeforeTimelineItemId;
+        return timeline.Tracks.SelectMany(item => item.Items)
+            .Where(item => item.SourceShotId == anchorShotId)
+            .OrderByDescending(item => item.Id == preferredId)
+            .ThenBy(item => item.TimelineInMilliseconds)
+            .FirstOrDefault();
+    }
+
+    private static string ContinuityAnchorJson(GapCandidate gap, MovieMissingInsertShotSnapshot anchor) =>
+        JsonSerializer.Serialize(new
+        {
+            beforeShotId = gap.BeforeShotId,
+            afterShotId = gap.AfterShotId,
+            anchorShotId = anchor.Id,
+            sceneId = anchor.SceneId,
+            locationSet = Limit(anchor.LocationSet, 1_000),
+            continuityReferences = Limit(anchor.ContinuityReferences, 1_000),
+            visualContinuityNotes = Limit(anchor.VisualContinuityNotes, 1_000),
+        });
+
+    private static string ScreenDirectionAnchorJson(GapCandidate gap, MovieMissingInsertShotSnapshot anchor) =>
+        JsonSerializer.Serialize(new
+        {
+            beforeShotId = gap.BeforeShotId,
+            afterShotId = gap.AfterShotId,
+            anchorShotId = anchor.Id,
+            screenDirection = Limit(anchor.ScreenDirectionJson, 2_000),
+        });
+
+    private static string? Limit(string? value, int maximum) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Length <= maximum ? value : value[..maximum];
 
     private static MovieMissingInsertProductionKitSnapshot? ResolveKit(GapCandidate gap, IReadOnlyDictionary<Guid, MovieMissingInsertProductionKitSnapshot> kits)
     {
@@ -404,14 +477,20 @@ public sealed class MovieMissingInsertPlannerService(
         var timelineEntity = await db.MovieTimelines.AsNoTracking()
             .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
             .SingleOrDefaultAsync(item => item.MovieProjectId == movieProjectId, cancellationToken);
+        if (timelineEntity is not null && timelineEntity.CurrentRevisionId is null && timelineEntity.Revisions.Count > 0)
+            throw new MovieMissingInsertPlannerException("MOVIE_INSERT_TIMELINE_STALE", "Timeline history exists but the canonical revision pointer is missing; refresh the current revision before planning.", isConflict: true);
         var revision = timelineEntity is null
             ? null
             : timelineRevisionId.HasValue
                 ? timelineEntity.Revisions.FirstOrDefault(item => item.Id == timelineRevisionId.Value)
-                : timelineEntity.Revisions.FirstOrDefault(item => item.Id == timelineEntity.CurrentRevisionId)
-                    ?? timelineEntity.Revisions.OrderByDescending(item => item.RevisionNumber).FirstOrDefault();
+                : timelineEntity.Revisions.FirstOrDefault(item => item.Id == timelineEntity.CurrentRevisionId);
         if (timelineRevisionId.HasValue && revision is null)
             throw new MovieMissingInsertPlannerException("MOVIE_INSERT_PLANNER_REVISION_NOT_FOUND", "The selected timeline revision does not belong to this movie project.");
+        if (timelineEntity is not null && timelineRevisionId.HasValue && timelineEntity.CurrentRevisionId != timelineRevisionId.Value)
+            throw new MovieMissingInsertPlannerException("MOVIE_INSERT_TIMELINE_STALE", "The requested timeline revision is no longer the canonical revision.", isConflict: true);
+        if (timelineEntity?.CurrentRevisionId is Guid currentRevisionId
+            && (revision is null || revision.Id != currentRevisionId || revision.RevisionNumber != timelineEntity.CurrentRevisionNumber))
+            throw new MovieMissingInsertPlannerException("MOVIE_INSERT_TIMELINE_STALE", "The canonical timeline revision pointer is inconsistent; refresh the current revision before planning.", isConflict: true);
 
         var shotEntities = await db.MovieShots.AsNoTracking()
             .Include(item => item.Scene)
@@ -434,7 +513,7 @@ public sealed class MovieMissingInsertPlannerService(
             item.Id, item.MovieSceneId, item.Scene.Sequence, item.Scene.Title, item.Sequence, item.Description, item.Purpose, item.Subjects,
             MovieShotReadiness.ParseSubjectCharacterIds(item.SubjectCharacterIdsJson), item.LocationSet, item.ProductionRequirements, item.ContinuityReferences,
             item.CameraAndFraming, item.CameraMotion, item.Dialogue, item.VisualContinuityNotes,
-            story?.StorySceneIdsByMovieSceneId.GetValueOrDefault(item.MovieSceneId))).ToArray();
+            story?.StorySceneIdsByMovieSceneId.GetValueOrDefault(item.MovieSceneId), item.ScreenDirectionJson)).ToArray();
 
         var timeline = revision is null
             ? null
@@ -454,7 +533,8 @@ public sealed class MovieMissingInsertPlannerService(
                         item.SourceTakeId.HasValue && takeShotIds.TryGetValue(item.SourceTakeId.Value, out var shotId) ? shotId : null,
                         item.SourceTakeId,
                         item.TimelineInMilliseconds,
-                        item.TimelineOutMilliseconds)).ToArray())).ToArray());
+                        item.TimelineOutMilliseconds,
+                        item.SourceSelectId)).ToArray())).ToArray());
 
         var anchorShotIds = timeline?.Tracks
             .Where(item => item.Kind.Equals(MovieTimelineTrackKinds.Video, StringComparison.OrdinalIgnoreCase))
@@ -499,7 +579,8 @@ public sealed class MovieMissingInsertPlannerService(
     }
 }
 
-public sealed class MovieMissingInsertPlannerException(string code, string message) : Exception(message)
+public sealed class MovieMissingInsertPlannerException(string code, string message, bool isConflict = false) : Exception(message)
 {
     public string Code { get; } = code;
+    public bool IsConflict { get; } = isConflict;
 }

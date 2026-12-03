@@ -22,6 +22,7 @@ using Taslim.Api.AcademicIntegration;
 using Taslim.Api.Billing;
 using Taslim.Api.Benchmarking;
 using Taslim.Api.Domain;
+using Taslim.Api.Email;
 using Taslim.Api.Documents;
 using Taslim.Api.Presentations;
 using Taslim.Api.Research;
@@ -73,6 +74,7 @@ builder.Services.AddOptions<FileSettings>()
     .ValidateOnStart();
 var maxUploadRequestBodyBytes = builder.Configuration.GetValue<long>("Files:MaxFileSizeBytes", FileSettings.MaxUserUploadFileSizeBytes)
     + FileSettings.MultipartFormOverheadBytes;
+const long maxPasswordRecoveryRequestBodyBytes = 16 * 1024;
 builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = maxUploadRequestBodyBytes);
 
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
@@ -110,7 +112,7 @@ builder.Services.AddDataProtection()
     .SetApplicationName("Taslim.Api")
     .PersistKeysToDbContext<TaslimDbContext>();
 
-builder.Services.AddIdentity<ApplicationUser, IdentityRole<Guid>>(options =>
+var identityBuilder = builder.Services.AddIdentity<ApplicationUser, IdentityRole<Guid>>(options =>
     {
         options.User.RequireUniqueEmail = true;
         options.Password.RequiredLength = 10;
@@ -124,6 +126,11 @@ builder.Services.AddIdentity<ApplicationUser, IdentityRole<Guid>>(options =>
     })
     .AddEntityFrameworkStores<TaslimDbContext>()
     .AddDefaultTokenProviders();
+// The recovery window must apply to password-reset tokens only. Configuring the
+// shared DataProtectionTokenProviderOptions would instead give email confirmation,
+// phone-change and two-factor tokens the same 60-minute lifetime, so the reset
+// purpose is routed through a provider with its own options and purpose chain.
+identityBuilder.AddPasswordResetTokenProvider();
 // The application already loads the current user on every authenticated request
 // for active-account enforcement. Validate Identity's security stamp on that
 // same cadence so password changes and explicit revocations do not leave other
@@ -137,6 +144,15 @@ builder.Services.AddAuthorization(options =>
 });
 builder.Services.AddScoped<IAuthorizationHandler, AdminUsageAuthorizationHandler>();
 builder.Services.AddRateLimiter(RateLimiting.Configure);
+builder.Services.Configure<PasswordRecoveryOptions>(builder.Configuration.GetSection("PasswordRecovery"));
+builder.Services.Configure<SmtpEmailOptions>(builder.Configuration.GetSection("Email"));
+builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+builder.Services.AddSingleton<PasswordRecoveryAccountLimiter>();
+builder.Services.AddScoped<PasswordRecoveryAdmissionFilter>();
+builder.Services.AddScoped<PasswordResetOutboxService>();
+builder.Services.AddSingleton<IPasswordResetTokenIssuer, IdentityPasswordResetTokenIssuer>();
+builder.Services.AddSingleton<IPasswordResetWorkerInterlock, NoOpPasswordResetWorkerInterlock>();
+builder.Services.AddHostedService<PasswordResetEmailWorker>();
 
 builder.Services.ConfigureApplicationCookie(options =>
 {
@@ -374,6 +390,7 @@ builder.Services.AddScoped<IMovieTimelineTransitionService, MovieTimelineTransit
 builder.Services.AddScoped<IMovieTakeSelectService, MovieTakeSelectService>();
     builder.Services.AddScoped<IMovieFinalMasteringService, MovieFinalMasteringService>();
 builder.Services.AddScoped<IMovieMissingInsertPlannerService, MovieMissingInsertPlannerService>();
+builder.Services.AddScoped<IMovieMissingInsertDecisionService, MovieMissingInsertDecisionService>();
 builder.Services.AddScoped<IMovieFinalAssemblyService, MovieFinalAssemblyService>();
 builder.Services.Configure<MovieFinalAssemblyOptions>(builder.Configuration.GetSection("MovieFinalAssembly"));
 builder.Services.AddScoped<MovieFinalAssemblyExecutionStore>();
@@ -613,6 +630,11 @@ ProductionConfigurationValidator.Validate(app.Configuration, app.Environment);
 // Must run before exception handling, CORS, authentication, and antiforgery
 // so Request.IsHttps reflects Railway's external HTTPS request.
 app.UseForwardedHeaders();
+if (app.Environment.IsStaging())
+{
+    // The public staging endpoint uses HTTPS even when the internal proxy hop uses HTTP.
+    app.UseCookiePolicy(new CookiePolicyOptions { Secure = CookieSecurePolicy.Always });
+}
 app.UseMiddleware<RequestCorrelationMiddleware>();
 
 if (!app.Environment.IsDevelopment())
@@ -642,6 +664,23 @@ app.UseCors("Frontend");
 app.UseRouting();
 app.Use(async (context, next) =>
 {
+    if (HttpMethods.IsPost(context.Request.Method)
+        && context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>() is
+            { ControllerName: "Auth", ActionName: "ForgotPassword" or "ResetPassword" })
+    {
+        var requestBodySizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (requestBodySizeFeature is { IsReadOnly: false })
+            requestBodySizeFeature.MaxRequestBodySize = maxPasswordRecoveryRequestBodyBytes;
+
+        if (context.Request.ContentLength is long recoveryContentLength
+            && recoveryContentLength > maxPasswordRecoveryRequestBodyBytes)
+        {
+            context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            context.Response.Headers.CacheControl = "no-store";
+            return;
+        }
+    }
+
     if (HttpMethods.IsPost(context.Request.Method)
         && context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>() is { ControllerName: "Files", ActionName: "Upload" })
     {

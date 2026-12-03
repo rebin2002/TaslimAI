@@ -3,6 +3,7 @@ import { API_URL, assetFileUrl, assetRepresentationUrl } from "./apiBase";
 import { awaitWithChatStreamWatchdog, CHAT_STREAM_WATCHDOG_TIMEOUT_MS, ChatStreamTransportError } from "./chatStreamTransport";
 import { collectAllProjectPages } from "./projectListPagination";
 import { isAbortError } from "./requestLifecycle";
+import { AUTH_SESSION_ROTATED_EVENT, assertPrivateReadAllowed, notifySessionInvalidated, trackSessionRead } from "./sessionReadLifecycle";
 import { getUserUploadSizeError } from "./fileUploadLimits";
 import {
   isIdempotentRead,
@@ -182,7 +183,7 @@ export type BillingPlan = { code: string; name: string; monthlyPriceUsd: number;
 export type BillingPlanOption = BillingPlan & { isCurrent: boolean };
 export type BillingSubscription = { status: string; currentPeriodStart: string; currentPeriodEnd: string; nextRenewalAt: string; cancelAtPeriodEnd: boolean };
 export type BillingPeriod = { id: string; status: string; startsAt: string; endsAt: string; includedCredits: number };
-export type BillingCredits = { includedGranted: number; includedRemaining: number; purchasedRemaining: number; adjustmentBalance: number; totalRemaining: number };
+export type BillingCredits = { includedGranted: number; includedRemaining: number; purchasedRemaining: number; adjustmentBalance: number; totalRemaining: number; historicalAdjustment?: number };
 export type CreditLedgerEntry = { id: string; type: string; amount: number; reason: string; createdAt: string };
 export type BillingPaymentStatus = { status: string; provider: string | null; lastFailureReason: string | null; lastPaymentAt: string | null };
 export type BillingActions = { checkoutAvailable: boolean; upgradeAvailable: boolean; downgradeAvailable: boolean; cancelAvailable: boolean; disabledReason: string };
@@ -387,11 +388,11 @@ export type MovieProductionAdaptiveResolution = { sourceResolution: string; targ
 export type MovieProductionPreflight = { schemaVersion: number; movieShotId: string; sourceProductionVersionId: string | null; isExpensiveProduction: boolean; canProceed: boolean; decision: string; summary: string; checks: MovieProductionPreflightCheck[]; recommendations: MovieProductionPreflightRecommendation[]; adaptiveResolution: MovieProductionAdaptiveResolution; costGuardrails: GenerationCostPreview; rejectionCode: string | null; rejectionMessage: string | null };
 export type MovieTakeApproval = { id: string; userId: string; decision: string; comment: string | null; createdAt: string };
 export type MovieTake = { id: string; movieShotId: string; versionNumber: number; label: string; status: string; qualityLevel: string; autoDirectorEnabled: boolean; movieClipId: string | null; generationJobId: string | null; assetId: string | null; notes: string | null; selectedAt: string | null; finalizedAt: string | null; createdAt: string; updatedAt: string; approvals: MovieTakeApproval[]; execution: MovieProductionExecution | null };
-export type MovieTimelineItem = { id: string; sequence: number; kind: string; sourceTakeId: string | null; sourceAssetId: string | null; timelineInMilliseconds: number; timelineOutMilliseconds: number; sourceInMilliseconds: number | null; sourceOutMilliseconds: number | null; durationMilliseconds: number; label: string | null; metadataJson: string | null; isGap: boolean };
+export type MovieTimelineItem = { id: string; sequence: number; kind: string; sourceTakeId: string | null; sourceSelectId?: string | null; sourceAssetId: string | null; timelineInMilliseconds: number; timelineOutMilliseconds: number; sourceInMilliseconds: number | null; sourceOutMilliseconds: number | null; durationMilliseconds: number; label: string | null; metadataJson: string | null; isGap: boolean };
 export type MovieTimelineTrack = { id: string; trackNumber: number; kind: string; name: string | null; isMuted: boolean; items: MovieTimelineItem[] };
 export type MovieTimelineRevision = { id: string; movieProjectId: string; revisionNumber: number; baseRevisionId: string | null; status: string; label: string | null; changeSummary: string | null; durationMilliseconds: number; createdAt: string; updatedAt: string; lockedAt: string | null; lockedByUserId: string | null; tracks: MovieTimelineTrack[] };
 export type MovieTimeline = { id: string; movieProjectId: string; currentRevisionNumber: number; currentRevisionId: string | null; lockedRevisionNumber: number | null; lockedRevisionId: string | null; revisions: MovieTimelineRevision[]; currentRevision: MovieTimelineRevision | null };
-export type MovieTimelineRevisionRequest = { baseRevisionId?: string | null; label?: string | null; changeSummary?: string | null; tracks?: Array<{ kind: string; name?: string | null; trackNumber?: number | null; isMuted?: boolean; items: Array<{ kind: string; sourceTakeId?: string | null; sourceAssetId?: string | null; timelineInMilliseconds: number; timelineOutMilliseconds?: number | null; sourceInMilliseconds?: number | null; sourceOutMilliseconds?: number | null; label?: string | null; metadataJson?: string | null }> }> };
+export type MovieTimelineRevisionRequest = { baseRevisionId?: string | null; expectedBaseRevisionUpdatedAt?: string | null; label?: string | null; changeSummary?: string | null; tracks?: Array<{ kind: string; name?: string | null; trackNumber?: number | null; isMuted?: boolean; items: Array<{ kind: string; sourceTakeId?: string | null; sourceSelectId?: string | null; sourceAssetId?: string | null; timelineInMilliseconds: number; timelineOutMilliseconds?: number | null; sourceInMilliseconds?: number | null; sourceOutMilliseconds?: number | null; label?: string | null; metadataJson?: string | null }> }> };
 export type MovieTakeUpscaleEligibility = { takeId: string; movieShotId: string; eligible: boolean; isSelected: boolean; isFinal: boolean; code: string; message: string; targetMasterResolution: string; sourceResolution: string | null; auditId: string | null; auditStatus: string | null; evaluatedAt: string };
 export type MovieFinalMaster = { id: string; movieProjectId: string; movieShotId: string; sourceTakeId: string; sourceMovieClipId: string | null; sourceAssetId: string | null; outputAssetId: string | null; generationJobId: string | null; targetProfile: string; sourceWidth: number | null; sourceHeight: number | null; targetWidth: number; targetHeight: number; state: string; stateReason: string | null; qcStatus: string; qcResultJson: string | null; provenanceJson: string | null; supersedesMasterId: string | null; supersededByMasterId: string | null; requestedAt: string; updatedAt: string; completedAt: string | null; supersededAt: string | null };
 export type MovieProductionVersion = { id: string; movieShotId: string; versionNumber: number; stage: MovieProductionStage; status: "Draft" | "PendingApproval" | "Approved" | "Rejected" | "Selected"; label: string | null; compositionJson: string; regenerationMetadataJson: string | null; stageProvenanceJson: string | null; continuitySnapshotReferenceJson: string | null; cinematographyReferenceJson: string | null; sourceVersionId: string | null; generationJobId: string | null; assetId: string | null; firstFrameAssetId: string | null; lastFrameAssetId: string | null; firstFrameNotes: string | null; lastFrameNotes: string | null; rejectionReason: string | null; createdAt: string; updatedAt: string; reviewedAt: string | null; assetReferences: MovieProductionAssetReference[]; execution: MovieProductionExecution | null; isLocked?: boolean; lockedAt?: string | null; lockedByUserId?: string | null; isSelected?: boolean };
@@ -1089,7 +1090,27 @@ async function parseError(response: Response) {
   return await response.json().catch(() => null) as ErrorBody | null;
 }
 
+function isSessionScopedRead(path: string, init: RequestInit) {
+  const endpoint = path.split("?", 1)[0];
+  return path.startsWith("/api/")
+    && !["/api/auth/csrf", "/api/auth/password-policy"].includes(endpoint)
+    && isIdempotentRead(init);
+}
+
 export async function request<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
+  // Server-side callers do not share a browser session or cancellation registry.
+  const sessionScoped = typeof window !== "undefined" && isSessionScopedRead(path, init);
+  if (sessionScoped) assertPrivateReadAllowed(path);
+  const sessionRead = sessionScoped ? trackSessionRead(init.signal ?? undefined) : null;
+  try {
+    const trackedInit = sessionRead ? { ...init, signal: sessionRead.signal } : init;
+    return await requestCore<T>(path, trackedInit, withCsrf, retryCsrf, retryThrottled, revision);
+  } finally {
+    sessionRead?.release();
+  }
+}
+
+async function requestCore<T>(path: string, init: RequestInit = {}, withCsrf = false, retryCsrf = true, retryThrottled = true, revision?: ProjectRevisionSink): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
   if (withCsrf) headers.set("X-CSRF-TOKEN", csrfToken ?? await csrf());
@@ -1123,8 +1144,18 @@ export async function request<T>(path: string, init: RequestInit = {}, withCsrf 
     return request<T>(path, init, withCsrf, retryCsrf, false, revision);
   }
 
-  const body = await response.json().catch(() => null) as T & ErrorBody | null;
+  let body: (T & ErrorBody) | null;
+  try {
+    body = await response.json() as T & ErrorBody;
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (response.ok) throw new ApiError(502, "The service returned an unreadable response.", undefined, "INVALID_RESPONSE");
+    body = null;
+  }
   if (!response.ok) {
+    if (response.status === 401 && isSessionScopedRead(path, init) && path !== "/api/auth/me") {
+      notifySessionInvalidated();
+    }
     if (response.status === 400 && withCsrf && retryCsrf && body?.error?.code === "CSRF_VALIDATION_FAILED") {
       csrfToken = null;
       await csrf(true);
@@ -1499,6 +1530,126 @@ export type MovieTakeSelectRecord = {
   reviewedAt: string | null;
   reviewNote: string | null;
 };
+export type MovieMissingInsertPlan = {
+  contractVersion: string;
+  movieProjectId: string;
+  timelineRevisionId: string | null;
+  timelineRevisionNumber: number | null;
+  timelineStatus: string;
+  requiresApproval: boolean;
+  canonicalTimelineChanged: boolean;
+  generationQueued: boolean;
+  grounding: {
+    approvedStoryRevisionId: string | null;
+    approvedStoryRevisionNumber: number | null;
+    lockedGuideRevisionId: string | null;
+    lockedGuideRevisionNumber: number | null;
+    productionKits: Array<{ shotId: string; packageHash: string; schemaVersion: number }>;
+    isComplete: boolean;
+  };
+  gaps: Array<{
+    id: string;
+    kind: string;
+    trackId: string | null;
+    timelineInMilliseconds: number;
+    timelineOutMilliseconds: number;
+    durationMilliseconds: number;
+    beforeTimelineItemId: string | null;
+    afterTimelineItemId: string | null;
+    beforeShotId: string | null;
+    afterShotId: string | null;
+    sceneId: string | null;
+    label: string;
+  }>;
+  continuityFindings: Array<{
+    code: string;
+    severity: string;
+    beforeShotId: string | null;
+    afterShotId: string | null;
+    sceneId: string | null;
+    message: string;
+    action: string;
+  }>;
+  proposals: MovieMissingInsertProposal[];
+  warnings: Array<{ code: string; severity: string; message: string; gapId: string | null }>;
+  assembledAtUtc: string;
+};
+export type MovieMissingInsertProposal = {
+    id: string;
+    gapId: string;
+    approvalStatus: string;
+    requiresApproval: boolean;
+    changesStoryCanon: boolean;
+    insertType: string;
+    sceneId: string | null;
+    storySceneId: string | null;
+    anchorShotId: string | null;
+    durationMilliseconds: number;
+    description: string;
+    purpose: string;
+    subjects: string | null;
+    locationSet: string | null;
+    productionRequirements: string | null;
+    continuityReferences: string | null;
+    cameraAndFraming: string | null;
+    cameraMotion: string | null;
+    visualContinuityNotes: string | null;
+    grounding: {
+      storySceneId: string | null;
+      approvedStoryRevisionId: string | null;
+      lockedGuideRevisionId: string | null;
+      anchorShotId: string | null;
+      productionKitHash: string | null;
+      sourceFields: string[];
+    };
+  anchorTakeId: string | null;
+  anchorSelectId: string | null;
+  continuityAnchorJson: string | null;
+  screenDirectionAnchorJson: string | null;
+};
+export type MovieMissingInsertDecision = {
+  id: string;
+  movieProjectId: string;
+  proposalId: string;
+  gapId: string;
+  timelineRevisionId: string;
+  timelineRevisionNumber: number;
+  trackId: string;
+  beforeTimelineItemId: string | null;
+  afterTimelineItemId: string | null;
+  timelineInMilliseconds: number;
+  timelineOutMilliseconds: number;
+  beforeShotId: string | null;
+  afterShotId: string | null;
+  sceneId: string | null;
+  storySceneId: string | null;
+  anchorShotId: string | null;
+  approvedStoryRevisionId: string | null;
+  lockedGuideRevisionId: string | null;
+  productionKitHash: string | null;
+  productionKitSchemaVersion: number | null;
+  anchorTakeId: string | null;
+  anchorSelectId: string | null;
+  selectedTakeId: string | null;
+  selectedSelectId: string | null;
+  contractVersion: string;
+  insertType: string;
+  durationMilliseconds: number;
+  description: string;
+  purpose: string;
+  proposalGroundingJson: string;
+  continuityAnchorJson: string;
+  screenDirectionAnchorJson: string;
+  status: string;
+  createdByUserId: string;
+  createdAt: string;
+  reviewedByUserId: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+  appliedByUserId: string | null;
+  appliedAt: string | null;
+  appliedTimelineRevisionId: string | null;
+};
 export type MovieTeamMember = { id: string; userId: string; displayName: string; role: string; isProjectOwner: boolean; permissions: string[]; createdAt: string; updatedAt: string };
 export type MovieComment = { id: string; targetType: string; targetId: string; authorUserId: string; authorDisplayName: string; body: string; parentCommentId: string | null; mentions: { userId: string; displayName: string }[]; createdAt: string; updatedAt: string; resolvedAt: string | null };
 export type MovieReview = { id: string; targetType: string; targetId: string; requestedByUserId: string; requestedByDisplayName: string; reviewerUserId: string; reviewerDisplayName: string; isFinal: boolean; status: string; requestNote: string | null; decisionNote: string | null; createdAt: string; reviewedAt: string | null };
@@ -1517,7 +1668,13 @@ export const api = {
   updateProfile: (input: ProfileInput) => request<AuthResponse>("/api/auth/profile", { method: "PATCH", body: JSON.stringify(input) }, true),
   completeOnboarding: (input: OnboardingInput) => request<AuthResponse>("/api/auth/onboarding/complete", { method: "POST", body: JSON.stringify(input) }, true),
   changePassword: (input: ChangePasswordInput) => request<{ success: boolean }>("/api/auth/password", { method: "POST", body: JSON.stringify(input) }, true),
-  revokeOtherSessions: async () => { const result = await request<{ success: boolean }>("/api/auth/sessions/revoke", { method: "POST" }, true); csrfToken = null; await csrf(true); return result; },
+  revokeOtherSessions: async () => {
+    const result = await request<{ success: boolean }>("/api/auth/sessions/revoke", { method: "POST" }, true);
+    csrfToken = null;
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(AUTH_SESSION_ROTATED_EVENT));
+    await csrf(true);
+    return result;
+  },
   listProjects: (workspaceId: string, status: "Active" | "Archived", signal?: AbortSignal) => request<Project[]>(`/api/workspaces/${workspaceId}/projects?status=${status}`, { signal }),
   // The server pages this list and clamps every request to its own page size,
   // so surfaces that render the complete list (the projects index tabs and
@@ -1608,7 +1765,12 @@ export const api = {
   createDocumentGenerationJob: (input: DocumentGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/document-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
   createPresentationGenerationJob: (input: PresentationGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/presentation-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
   createResearchGenerationJob: (input: ResearchGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/research-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
-  createSocialGenerationJob: (input: SocialGenerationInput, idempotencyKey = requestId()) => request<{ job: GenerationJob }>("/api/social-generation/jobs", generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true).then((response) => response.job),
+  createSocialGenerationJob: (input: SocialGenerationInput, idempotencyKey = requestId(), expectedUserId?: string) =>
+    request<{ job: GenerationJob }>("/api/social-generation/jobs", generationInit({
+      method: "POST",
+      headers: expectedUserId ? { "X-Taslim-Expected-User": expectedUserId } : undefined,
+      body: JSON.stringify(input),
+    }, idempotencyKey), true).then((response) => response.job),
   getMovieProvider: () => request<{ provider: MovieProviderReadiness }>("/api/movie-studio/provider"),
   getCinematographyPresets: () => request<CinematographyPreset[]>("/api/movie-studio/cinematography/presets"),
   getCinematographyPlanningValues: () => request<{ shotSizes: string[]; framings: string[]; cameraAngles: string[]; cameraPositions: string[]; cameraMovements: string[]; compositionIntents: string[]; lensLookIntents: string[]; focalLengthIntents: string[]; depths: string[]; focusIntents: string[]; lightingIntents: string[]; subjectEmphases: string[]; visualTransitionIntents: string[]; exposureLooks: string[] }>("/api/movie-studio/cinematography/planning-values"),
@@ -1620,6 +1782,11 @@ export const api = {
   previewMovieBudgetDirector: (id: string, input: MovieBudgetDirectorRequest) => request<MovieBudgetDirectorEstimate>(`/api/movie-studio/projects/${id}/budget-director/preview`, { method: "POST", body: JSON.stringify(input) }, true),
   getMovieProject: (id: string) => request<MovieProject>(`/api/movie-studio/projects/${id}`),
   getMovieTimeline: (id: string) => request<MovieTimeline>(`/api/movie-studio/projects/${id}/timeline`),
+  getMovieMissingInsertPlan: (id: string, revisionId?: string | null) => request<MovieMissingInsertPlan>(`/api/movie-studio/projects/${id}/insert-planner${revisionId ? `?revisionId=${encodeURIComponent(revisionId)}` : ""}`),
+  getMovieMissingInsertDecisions: (id: string) => request<MovieMissingInsertDecision[]>(`/api/movie-studio/projects/${id}/insert-planner/decisions`),
+  materializeMovieMissingInsertDecisions: (id: string, input: { timelineRevisionId?: string | null }) => request<MovieMissingInsertDecision[]>(`/api/movie-studio/projects/${id}/insert-planner/decisions`, { method: "POST", body: JSON.stringify(input) }, true),
+  reviewMovieMissingInsertDecision: (decisionId: string, input: { decision: "Approved" | "Rejected"; takeId?: string | null; selectId?: string | null; comment?: string | null }) => request<MovieMissingInsertDecision>(`/api/movie-studio/insert-planner/decisions/${decisionId}/review`, { method: "POST", body: JSON.stringify(input) }, true),
+  applyMovieMissingInsertDecision: (decisionId: string) => request<MovieMissingInsertDecision>(`/api/movie-studio/insert-planner/decisions/${decisionId}/apply`, { method: "POST", body: "{}" }, true),
   getMovieTimelineTransitions: (id: string) => request<MovieTimelineTransitionEdit>(`/api/movie-studio/projects/${id}/timeline/transition-edits`),
   applyMovieTimelineTransition: (id: string, input: { timeline: MovieCanonicalTimeline; decision: MovieTimelineEditDecision }) => request<MovieTimelineTransitionEdit>(`/api/movie-studio/projects/${id}/timeline/transition-edits`, { method: "POST", body: JSON.stringify(input) }, true),
   createMovieTimelineRevision: (id: string, input: MovieTimelineRevisionRequest) => request<MovieTimelineRevision>(`/api/movie-studio/projects/${id}/timeline/revisions`, { method: "POST", body: JSON.stringify(input) }, true),

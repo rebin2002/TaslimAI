@@ -41,8 +41,8 @@ public sealed class AdminUsageExactAmountResponseTests
             null,
             null,
             321,
-            null,
-            0.01m,
+            highMagnitude,
+            2_000_000_000.00000002m,
             true,
             -highMagnitude,
             2_000_000_000.00000002m,
@@ -68,19 +68,19 @@ public sealed class AdminUsageExactAmountResponseTests
                 0,
                 0,
                 1,
-                0.01m,
+                2_000_000_000.00000002m,
                 -highMagnitude,
-                0m,
+                highMagnitude,
                 0,
                 1,
                 highMagnitude,
                 "USD"),
             new AdminUsageBreakdownsDto(
-                new[] { new AdminUsageFeatureBreakdownDto("Image", 1, 0, 0, 0, 0.01m, -highMagnitude) },
-                new[] { new AdminUsageDailyBreakdownDto(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc), 1, 0.01m, -highMagnitude) },
-                new[] { new AdminUsageWorkspaceBreakdownDto(workspaceId, "Exactness workspace", 1, 0.01m, -highMagnitude) },
-                new[] { new AdminUsageUserBreakdownDto(userId, "user@example.test", "Exactness user", 1, 0.01m, -highMagnitude) },
-                new[] { new AdminUsageStatusBreakdownDto("Refunded", 1, 0, 0, 0, 0.01m, -highMagnitude) }),
+                new[] { new AdminUsageFeatureBreakdownDto("Image", 1, 0, 0, 0, highMagnitude, -highMagnitude) },
+                new[] { new AdminUsageDailyBreakdownDto(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc), 1, 2_000_000_000.00000002m, -highMagnitude) },
+                new[] { new AdminUsageWorkspaceBreakdownDto(workspaceId, "Exactness workspace", 1, 3_000_000_000.00000003m, -highMagnitude) },
+                new[] { new AdminUsageUserBreakdownDto(userId, "user@example.test", "Exactness user", 1, highMagnitude, -highMagnitude) },
+                new[] { new AdminUsageStatusBreakdownDto("Refunded", 1, 0, 0, 0, 2_000_000_000.00000002m, -highMagnitude) }),
             new AdminUsageTransactionListDto(new[] { transaction }, 1, 20, 1, 1));
         var service = new StubAdminUsageService(report, transaction);
         var controller = new AdminUsageController(service);
@@ -88,7 +88,9 @@ public sealed class AdminUsageExactAmountResponseTests
         var reportResult = await controller.Report(new AdminUsageQuery { WorkspaceId = workspaceId, UserId = userId, Page = 1, PageSize = 20 }, CancellationToken.None);
         var reportJson = Assert.IsType<JsonObject>(Assert.IsType<OkObjectResult>(reportResult.Result).Value);
         var summaryJson = reportJson["summary"]!.AsObject();
+        Assert.Equal("2000000000.00000002", summaryJson["totalProviderCostUsdExact"]!.GetValue<string>());
         Assert.Equal("-1000000000.00000001", summaryJson["totalCustomerChargesUsdExact"]!.GetValue<string>());
+        Assert.Equal("1000000000.00000001", summaryJson["pendingEstimatedProviderCostUsdExact"]!.GetValue<string>());
         Assert.Equal("1000000000.00000001", summaryJson["excessReversedAmountUsdExact"]!.GetValue<string>());
         Assert.Equal(-highMagnitude, summaryJson["totalCustomerChargesUsd"]!.GetValue<decimal>());
         Assert.Equal(1, summaryJson["transactionCount"]!.GetValue<int>());
@@ -97,8 +99,15 @@ public sealed class AdminUsageExactAmountResponseTests
         Assert.Equal(userId, service.LastFilter.UserId);
 
         var featureJson = reportJson["breakdowns"]!["byFeature"]!.AsArray()[0]!.AsObject();
+        Assert.Equal("1000000000.00000001", featureJson["providerCostUsdExact"]!.GetValue<string>());
         Assert.Equal("-1000000000.00000001", featureJson["customerChargesUsdExact"]!.GetValue<string>());
+        Assert.Equal("2000000000.00000002", reportJson["breakdowns"]!["byDay"]![0]!["providerCostUsdExact"]!.GetValue<string>());
+        Assert.Equal("3000000000.00000003", reportJson["breakdowns"]!["byWorkspace"]![0]!["providerCostUsdExact"]!.GetValue<string>());
+        Assert.Equal("1000000000.00000001", reportJson["breakdowns"]!["byUser"]![0]!["providerCostUsdExact"]!.GetValue<string>());
+        Assert.Equal("2000000000.00000002", reportJson["breakdowns"]!["byStatus"]![0]!["providerCostUsdExact"]!.GetValue<string>());
         var transactionJson = reportJson["transactions"]!["items"]!.AsArray()[0]!.AsObject();
+        Assert.Equal("1000000000.00000001", transactionJson["estimatedProviderCostUsdExact"]!.GetValue<string>());
+        Assert.Equal("2000000000.00000002", transactionJson["providerCostUsdExact"]!.GetValue<string>());
         Assert.Equal("-1000000000.00000001", transactionJson["chargedAmountExact"]!.GetValue<string>());
         Assert.Equal("2000000000.00000002", transactionJson["grossChargedAmountExact"]!.GetValue<string>());
         Assert.Equal("3000000000.00000003", transactionJson["reversedAmountExact"]!.GetValue<string>());
@@ -129,5 +138,10 @@ public sealed class AdminUsageExactAmountResponseTests
 
         public Task<AdminUsageTransactionDto?> GetTransactionAsync(Guid id, CancellationToken cancellationToken = default)
             => Task.FromResult(id == transaction.Id ? transaction : null);
+
+        public Task<AdminCreditLedgerAttributionReviewReportDto> GetCreditLedgerAttributionReviewAsync(
+            AdminCreditLedgerAttributionReviewFilter filter, CancellationToken cancellationToken = default)
+            => Task.FromResult(new AdminCreditLedgerAttributionReviewReportDto(
+                Array.Empty<AdminCreditLedgerAttributionReviewItemDto>(), filter.Page, filter.PageSize, 0, 0));
     }
 }
