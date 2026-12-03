@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Taslim.Api.Ai;
 using Taslim.Api.Controllers;
@@ -52,6 +53,10 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
     [Fact]
     public async Task Research_job_creates_cited_report_asset_representations_sources_and_zero_charge_usage()
     {
+        var researchOptions = factory.Services.GetRequiredService<IOptions<ResearchGenerationOptions>>().Value;
+        var expectedQuote = ResearchGenerationCostEstimator.Estimate(researchOptions);
+        Assert.NotNull(expectedQuote);
+
         using var client = factory.CreateClient();
         var searchProvider = Assert.IsType<FakeResearchSearchProvider>(factory.Services.GetRequiredService<IResearchSearchProvider>());
         var reportProvider = Assert.IsType<FakeResearchReportProvider>(factory.Services.GetRequiredService<IResearchReportProvider>());
@@ -81,14 +86,19 @@ public sealed class ResearchGenerationTests : IClassFixture<ResearchApiFactory>
         Assert.Equal("S1", sourceResponse.GetProperty("sources")[0].GetProperty("citationId").GetString());
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == createdResponse.Job.Id);
+        Assert.Equal(expectedQuote, persistedJob.EstimatedProviderCostUsd);
+        Assert.True(persistedJob.EstimatedProviderCostKnown);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
         Assert.Equal(UsageFeature.Research, usage.Feature);
+        Assert.Equal(expectedQuote, usage.EstimatedProviderCostUsd);
         ProviderSpendPendingAssertions.AssertUsageHeld(usage);
         await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, createdResponse.Job.Id);
         Assert.Empty(factory.Services.GetServices<IProviderSpendReceiptVerifier>());
         Assert.Null(factory.Services.GetService<IProviderAccountScopeResolver>());
         Assert.NotNull(usage.EstimatedProviderCostUsd);
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == createdResponse.Job.Id);
+        Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
         Assert.Equal(usage.EstimatedProviderCostUsd, attempt.EstimatedProviderCostUsd);
         Assert.True(attempt.EstimatedProviderCostKnown);
         Assert.False(attempt.ProviderSpendReceiptVerified);
