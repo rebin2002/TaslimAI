@@ -38,7 +38,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
         Task? recoveryTask = null;
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(scopedConnection)
                 .AddInterceptors(probe)
@@ -242,7 +242,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
 
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var setupOptions = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(scopedConnection)
                 .Options;
@@ -460,7 +460,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
 
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnection).Options;
             var now = DateTime.UtcNow;
             var userId = Guid.NewGuid();
@@ -549,6 +549,127 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
             Assert.True(held.EstimatedProviderCostKnown);
             Assert.False(held.ProviderSpendReceiptVerified);
             Assert.Null(held.ActualProviderCostUsd);
+        }
+        finally
+        {
+            await using var drop = admin.CreateCommand();
+            drop.CommandText = $"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE";
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [DisposablePostgresFact]
+    public async Task Scope_cost_keeps_estimated_reservation_when_verified_receipt_timestamp_is_missing()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"generation_scope_receipt_timestamp_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(connectionString);
+        await admin.OpenAsync();
+        await using (var create = admin.CreateCommand())
+        {
+            create.CommandText = $"CREATE SCHEMA \"{schema}\"";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
+            var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnection).Options;
+            var now = DateTime.UtcNow;
+            var userId = Guid.NewGuid();
+            var workspaceId = Guid.NewGuid();
+            var heldJob = CreateCapJob(Guid.NewGuid(), workspaceId, userId, now.AddMinutes(-2));
+            heldJob.Status = GenerationJobStatus.Failed;
+            var candidate = CreateCapJob(Guid.NewGuid(), workspaceId, userId, now);
+            candidate.EstimatedProviderCostUsd = 0.1m;
+            var heldAttempt = new GenerationProviderAttempt
+            {
+                Id = Guid.NewGuid(),
+                GenerationJobId = heldJob.Id,
+                JobConcurrencyToken = heldJob.ConcurrencyToken,
+                IdempotencyKey = $"generation:{heldJob.Id:N}:attempt:1",
+                Capability = heldJob.JobType,
+                AttemptNumber = 1,
+                Provider = "synthetic",
+                Model = "test-model",
+                ProviderAccountKey = "synthetic-account",
+                Status = GenerationProviderAttemptStatus.SpendPending,
+                ResultClassification = "SpendPending",
+                EstimatedProviderCostUsd = 0.6m,
+                EstimatedProviderCostKnown = true,
+                ActualProviderCostUsd = 0.1m,
+                ActualProviderCostKnown = true,
+                ProviderSpendReceiptVerified = true,
+                ProviderSpendReceiptId = "receipt-without-verified-at",
+                ProviderSpendReceiptDigest = new string('A', 64),
+                ProviderSpendReceiptKind = nameof(ProviderSpendReceiptKind.FinalCost),
+                ProviderSpendReceiptCurrency = UsageCurrencies.Usd,
+                ProviderSpendReceiptSource = nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse),
+                Currency = UsageCurrencies.Usd,
+                FinalizationKey = $"generation:{heldJob.Id:N}:attempt:1",
+                StartedAt = now.AddMinutes(-1),
+                CompletedAt = now,
+                // ProviderSpendReceiptVerifiedAt intentionally remains absent. Every
+                // other receipt field is populated, but this is not persisted proof.
+            };
+
+            await using (var setup = new TaslimDbContext(options))
+            {
+                await setup.Database.EnsureCreatedAsync();
+                setup.AddRange(
+                    new Workspace
+                    {
+                        Id = workspaceId,
+                        Name = "Incomplete receipt scope",
+                        Slug = $"incomplete-receipt-{workspaceId:N}",
+                        Type = WorkspaceType.Personal,
+                        CreatedAt = now,
+                        UpdatedAt = now,
+                    },
+                    new ApplicationUser
+                    {
+                        Id = userId,
+                        UserName = $"incomplete-receipt-{userId:N}@example.test",
+                        NormalizedUserName = $"INCOMPLETE-RECEIPT-{userId:N}@EXAMPLE.TEST",
+                        Email = $"incomplete-receipt-{userId:N}@example.test",
+                        NormalizedEmail = $"INCOMPLETE-RECEIPT-{userId:N}@EXAMPLE.TEST",
+                        SecurityStamp = Guid.NewGuid().ToString("N"),
+                        ConcurrencyStamp = Guid.NewGuid().ToString("N"),
+                        DisplayName = "Incomplete receipt scope",
+                    },
+                    heldJob,
+                    candidate,
+                    heldAttempt);
+                setup.UsageTransactions.Add(CreateReservation(candidate, now, 0.1m));
+                await setup.SaveChangesAsync();
+            }
+
+            await using var db = new TaslimDbContext(options);
+            var persistedIncompleteAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+                .SingleAsync(item => item.Id == heldAttempt.Id);
+            Assert.Null(persistedIncompleteAttempt.ProviderSpendReceiptVerifiedAt);
+            Assert.False(ProviderSpendReceiptValidation.IsPersistedAndValid(persistedIncompleteAttempt));
+
+            var budget = new GenerationBudgetService(
+                db,
+                Options.Create(new GenerationBudgetOptions
+                {
+                    Enabled = true,
+                    WorkspaceInternalSafetyCeilingUsd = 0.5m,
+                }),
+                NullLogger<GenerationBudgetService>.Instance);
+            var candidateJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == candidate.Id);
+            var estimate = new GenerationCostEstimate(true, 0.1m, UsageCurrencies.Usd, "test", now, "synthetic", []);
+            var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(
+                () => budget.BeginAttemptAsync(candidateJob, "synthetic", "test-model", estimate, CancellationToken.None));
+
+            Assert.Equal("WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED", rejection.Code);
+            Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == candidate.Id)
+                .ToListAsync());
+            var pending = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.GenerationJobId == candidate.Id);
+            Assert.Equal(UsageTransactionStatus.Pending, pending.Status);
+            Assert.Equal(0.1m, pending.EstimatedProviderCostUsd);
         }
         finally
         {

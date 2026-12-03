@@ -187,13 +187,13 @@ public sealed class MovieStoryRevisionAllocationConflictTests
         try
         {
             var noBarrier = new DbContextOptionsBuilder<TaslimDbContext>()
-                .UseNpgsql(new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+                .UseNpgsql(new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString)
                 .Options;
             // Only the two racing writers carry the barrier; the base-revision seed create must not
             // wait for a second snapshot reader that never arrives on that single path.
             var barrier = new StoryAllocationBarrier(expectedRevisionNumber: 2);
             var raceOptions = new DbContextOptionsBuilder<TaslimDbContext>()
-                .UseNpgsql(new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+                .UseNpgsql(new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString)
                 .AddInterceptors(barrier)
                 .Options;
             await using var seedDb = new TaslimDbContext(noBarrier);

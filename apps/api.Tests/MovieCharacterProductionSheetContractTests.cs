@@ -244,7 +244,7 @@ public sealed class MovieCharacterProductionSheetContractTests
             }
 
             options = new DbContextOptionsBuilder<TaslimDbContext>()
-                .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString)
+                .UseNpgsql(new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString)
                 .Options;
             await using var db = new TaslimDbContext(options);
             await db.Database.EnsureCreatedAsync();

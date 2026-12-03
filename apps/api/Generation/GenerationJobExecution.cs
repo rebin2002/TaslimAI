@@ -2599,6 +2599,13 @@ public sealed class GenerationJobWorker(
                 scope.ServiceProvider.GetRequiredService<IOptions<SocialGenerationOptions>>().Value,
                 scope.ServiceProvider.GetRequiredService<IOptions<VoiceGenerationOptions>>().Value,
                 scope.ServiceProvider.GetRequiredService<IOptions<MusicGenerationOptions>>().Value);
+            if (GenerationJobTypes.MovieDialogueVoiceTypes.Contains(claimedJob.JobType))
+                unavailable ??= GenerationStudioAvailability.ForMovieDialogueVoice(
+                    scope.ServiceProvider.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>().Value);
+            if (string.Equals(claimedJob.JobType, GenerationJobTypes.MovieQuickGenerate, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(claimedJob.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase))
+                unavailable ??= GenerationStudioAvailability.ForMovieVideo(
+                    scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
             if (unavailable is not null)
                 throw new GenerationStudioUnavailableException(unavailable.Code, unavailable.Message);
             var handlers = scope.ServiceProvider.GetServices<IGenerationJobHandler>();
@@ -3392,6 +3399,8 @@ public sealed class GenerationJobWorker(
     private static bool IsProvenPreDispatchFailure(Exception exception) =>
         exception is MovieProviderUnavailableException { WasDispatched: false }
         || exception is MovieSoundProviderUnavailableException { WasDispatched: false }
+        || exception is GenerationStudioUnavailableException
+        || exception is MovieDialogueVoiceProviderUnavailableException
         || exception is VoiceProviderConfigurationException
         || exception is DocumentGenerationStageException { Stage: DocumentGenerationStages.Validation };
 

@@ -23,6 +23,7 @@ public sealed class ChatRegenerationTargetMigrationTests
         command.CommandText = $"CREATE SCHEMA \"{schema}\"";
         await command.ExecuteNonQueryAsync();
         connection.SearchPath = schema;
+        connection.Pooling = false;
         try
         {
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(connection.ConnectionString,

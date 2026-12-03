@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Images;
@@ -103,18 +104,24 @@ public sealed class ImageGenerationTests : IClassFixture<ImageGenerationApiFacto
     {
         using var client = factory.CreateClient();
         var auth = await Register(client, $"image-{Guid.NewGuid():N}@example.com");
-        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/image-generation/jobs", new
+        var imageRequest = new ImageGenerationRequest
         {
-            workspaceId = auth.PersonalWorkspace.Id,
-            title = "Product hero",
-            description = "A refined ceramic cup on a pale stone table for a product page.",
-            style = "product",
-            aspectRatio = "landscape",
-            quality = "high",
-            mood = "calm and premium",
-            background = "soft morning light",
-            textInImage = "Taslim",
-        });
+            WorkspaceId = auth.PersonalWorkspace.Id,
+            Title = "Product hero",
+            Description = "A refined ceramic cup on a pale stone table for a product page.",
+            Style = "product",
+            AspectRatio = "landscape",
+            Quality = "high",
+            Mood = "calm and premium",
+            Background = "soft morning light",
+            TextInImage = "Taslim",
+        };
+        var imageOptions = factory.Services.GetRequiredService<IOptions<ImageGenerationOptions>>().Value;
+        var prompt = factory.Services.GetRequiredService<IImagePromptBuilder>().Build(ImageGenerationContractMapper.ToInput(imageRequest));
+        var expectedQuote = ImageGenerationCostEstimator.Estimate(prompt, imageOptions.Pricing);
+        Assert.NotNull(expectedQuote);
+
+        var response = await SendWithCsrf(client, HttpMethod.Post, "/api/image-generation/jobs", imageRequest);
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var responseText = await response.Content.ReadAsStringAsync();
         Assert.DoesNotContain("provider", responseText, StringComparison.OrdinalIgnoreCase);
@@ -130,10 +137,17 @@ public sealed class ImageGenerationTests : IClassFixture<ImageGenerationApiFacto
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var persistedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == envelope.Job.Id);
+        Assert.Equal(expectedQuote, persistedJob.EstimatedProviderCostUsd);
+        Assert.True(persistedJob.EstimatedProviderCostKnown);
         var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{envelope.Job.Id:N}");
         Assert.Equal(UsageFeature.Image, usage.Feature);
+        Assert.Equal(expectedQuote, usage.EstimatedProviderCostUsd);
         ProviderSpendPendingAssertions.AssertUsageHeld(usage);
         await ProviderSpendPendingAssertions.AssertSpendPendingAttempts(db, envelope.Job.Id);
+        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == envelope.Job.Id);
+        Assert.Equal(expectedQuote, attempt.EstimatedProviderCostUsd);
+        Assert.True(attempt.EstimatedProviderCostKnown);
 
         var asset = await db.Assets.AsNoTracking().Include(item => item.StoredFile).SingleAsync(item => item.SourceGenerationJobId == envelope.Job.Id);
         Assert.Equal(AssetTypes.Image, asset.AssetType);

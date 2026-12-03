@@ -123,23 +123,32 @@ public sealed class CancelledPresentationSpendLimitTests
         var over = estimate with { AmountUsd = 0.01m };
         Assert.False((await preflight.EvaluateAsync(user, workspace, null, over, confirmationAccepted: true)).Allowed);
 
-        // A recovered job's older cancelled attempt keeps its original estimate for the worker's
-        // attempt-based limit. Its foreign finalization cannot replace that estimate with an actual.
-        var recovered = AddJob(db, user, workspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed);
-        AddAttempt(db, recovered, 1, 0.25m, 9m);
-        await db.SaveChangesAsync();
         foreach (var (options, rejection) in new[]
         {
             (new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 60.25m }, "WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED"),
             (new GenerationBudgetOptions { Enabled = true, UserEstimatedCostCeilingUsd = 60.25m }, "USER_COST_CAP_EXCEEDED"),
         })
         {
-            // Each cap decision starts from the same durable history. A refused
-            // candidate still has a pending reservation until its job is finalized;
-            // keep that reservation inside this rollback-only scenario.
-            await using var scenario = await db.Database.BeginTransactionAsync();
+            // Give each approved scope an independent historical exposure set. A refused
+            // candidate intentionally keeps its durable reservation pending; it must not
+            // leak into a second, otherwise unrelated cap-setting scenario.
+            var admissionUser = AddUser(db);
+            var admissionOtherUser = AddUser(db);
+            var admissionWorkspace = AddWorkspace(db);
+            var admissionOtherWorkspace = AddWorkspace(db);
+            var capSource = AddJob(db, admissionUser, admissionWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
+            AddAttempt(db, capSource, 1, 20m, 0.40m);
+            AddAttempt(db, capSource, 2, 20m, null);
+            AddAttempt(db, AddJob(db, admissionUser, admissionOtherWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.20m);
+            AddAttempt(db, AddJob(db, admissionOtherUser, admissionWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 20m, 0.10m);
+            var recovered = AddJob(db, admissionUser, admissionWorkspace, past, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed);
+            // The recovered attempt's prior estimate is still held even though its
+            // adapter-reported actual differs and no trusted receipt settled the attempt.
+            AddAttempt(db, recovered, 1, 0.25m, 9m);
+            await db.SaveChangesAsync();
+
             var budget = new GenerationBudgetService(db, Options.Create(options), NullLogger<GenerationBudgetService>.Instance);
-            var acceptedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0m);
+            var acceptedCandidate = AddJob(db, admissionUser, admissionWorkspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0m);
             acceptedCandidate.Status = GenerationJobStatus.Running;
             acceptedCandidate.StartedAt = DateTime.UtcNow;
             acceptedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
@@ -147,15 +156,13 @@ public sealed class CancelledPresentationSpendLimitTests
             var accepted = await budget.BeginAttemptAsync(acceptedCandidate, "synthetic", "model", estimate);
             Assert.Equal(GenerationProviderAttemptStatus.Started, accepted.Status);
 
-            var refusedCandidate = AddJob(db, user, workspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.01m);
+            var refusedCandidate = AddJob(db, admissionUser, admissionWorkspace, DateTime.UtcNow, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.01m);
             refusedCandidate.Status = GenerationJobStatus.Running;
             refusedCandidate.StartedAt = DateTime.UtcNow;
             refusedCandidate.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(2);
             await db.SaveChangesAsync();
             var refused = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(refusedCandidate, "synthetic", "model", over));
             Assert.Equal(rejection, refused.Code);
-            await scenario.RollbackAsync();
-            db.ChangeTracker.Clear();
         }
     }
 
@@ -205,7 +212,7 @@ public sealed class CancelledPresentationSpendLimitTests
             await create.ExecuteNonQueryAsync();
         try
         {
-            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema }.ConnectionString;
+            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema, Pooling = false }.ConnectionString;
             await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options);
             await db.Database.ExecuteSqlRawAsync(db.Database.GenerateCreateScript());
             await CheckWorkspaceWindowsAsync(db);

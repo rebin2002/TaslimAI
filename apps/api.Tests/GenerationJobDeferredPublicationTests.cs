@@ -31,9 +31,11 @@ public sealed class GenerationJobDeferredPublicationFactory : GenerationJobsApiF
         base.ConfigureWebHost(builder);
         builder.ConfigureServices(services =>
         {
-            services.RemoveAll<IGenerationJobHandler>();
-            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
-            services.AddSingleton<DeferredMovieDispatchProbe>();
+        services.RemoveAll<IGenerationJobHandler>();
+        services.RemoveAll<IMovieVideoProvider>();
+        services.AddSingleton<IMovieVideoProvider, DeferredPublicationNoopMovieVideoProvider>();
+        SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
+        services.AddSingleton<DeferredMovieDispatchProbe>();
             services.AddTransient<IGenerationJobHandler>(provider =>
             {
                 var probe = provider.GetRequiredService<DeferredMovieDispatchProbe>();
@@ -63,6 +65,25 @@ public sealed class DeferredMovieDispatchProbe : IGenerationJobHandler
         Interlocked.Increment(ref calls);
         return Task.FromResult(new GenerationHandlerResult("{}", Array.Empty<GenerationHandlerOutput>()));
     }
+}
+
+/// <summary>Available only to prove legacy dispatch reaches the synthetic handler; no provider methods may be called.</summary>
+public sealed class DeferredPublicationNoopMovieVideoProvider : IMovieVideoProvider
+{
+    private static InvalidOperationException UnexpectedCall() =>
+        new("The legacy deferred-publication test must not call a Movie provider.");
+
+    public string Key => "synthetic-movie";
+    public bool IsAvailable => true;
+    public IReadOnlyCollection<string> SupportedOperations { get; } = [MovieStudioOperations.SceneClip];
+    public Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoSubmission>(UnexpectedCall());
+    public Task<MovieVideoProviderStatus> GetStatusAsync(string providerJobId, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoProviderStatus>(UnexpectedCall());
+    public Task<MovieVideoProviderOutput> RetrieveAsync(string providerJobId, MovieVideoProviderStatus status, CancellationToken cancellationToken) =>
+        Task.FromException<MovieVideoProviderOutput>(UnexpectedCall());
+    public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) =>
+        Task.FromException(UnexpectedCall());
 }
 
 public sealed class GenerationJobDeferredPublicationTests : IClassFixture<GenerationJobDeferredPublicationFactory>
@@ -842,7 +863,7 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
         string? stepSummaryReceipt = null;
         try
         {
-            var testBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+            var testBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(testBuilder.ConnectionString).Options;
             Guid jobId;
             Guid token;
