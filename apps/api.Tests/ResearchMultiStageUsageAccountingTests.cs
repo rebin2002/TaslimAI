@@ -16,6 +16,7 @@ using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
 using Taslim.Api.Research;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -35,7 +36,7 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.Equal("Failed", result.Job.Status);
         Assert.Equal(expectedCode, result.Job.ErrorCode);
         Assert.Empty(result.Job.Outputs);
-        Assert.Equal(UsageTransactionStatus.Failed, result.Usage.Status);
+        Assert.Equal(complete ? UsageTransactionStatus.Failed : UsageTransactionStatus.Pending, result.Usage.Status);
         Assert.False(result.Usage.IsBillable);
         Assert.Equal(0m, result.Usage.ChargedAmount);
         Assert.Equal(complete, result.Usage.ProviderCostKnown);
@@ -43,10 +44,17 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.Equal(complete ? UsageCostBasis.Actual : UsageCostBasis.Unknown, result.Usage.CostBasis);
         Assert.Equal(complete, result.Attempt.ActualProviderCostKnown);
         Assert.Equal(complete ? 0.10m : (decimal?)null, result.Attempt.ActualProviderCostUsd);
+        Assert.Equal(complete, result.Attempt.ProviderSpendReceiptVerified);
+        Assert.Equal(complete ? GenerationProviderAttemptStatus.Failed : GenerationProviderAttemptStatus.SpendPending, result.Attempt.Status);
         var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);
         Assert.Equal("actual", evidence.Report.GetProperty("status").GetString());
         Assert.Equal(0.06m, evidence.Report.GetProperty("reportedAmount").GetDecimal());
         Assert.Equal(complete ? "complete" : "incomplete", evidence.Total.GetProperty("status").GetString());
+        if (!complete)
+        {
+            Assert.NotNull(result.Usage.EstimatedProviderCostUsd);
+            Assert.Equal(result.Usage.EstimatedProviderCostUsd, result.Attempt.EstimatedProviderCostUsd);
+        }
     }
 
     [Fact]
@@ -67,6 +75,8 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.True(result.Attempt.ActualProviderCostKnown,
             $"Attempt status={result.Attempt.Status}; actualCost={result.Attempt.ActualProviderCostUsd?.ToString() ?? "<null>"}; attemptId={result.Attempt.Id}");
         Assert.Equal(0.10m, result.Attempt.ActualProviderCostUsd);
+        Assert.True(result.Attempt.ProviderSpendReceiptVerified);
+        Assert.NotNull(ProviderSpendReceiptValidation.TryGetPersistedReceipt(result.Attempt));
 
         var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);
         Assert.Equal("complete", evidence.Total.GetProperty("status").GetString());
@@ -93,6 +103,7 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.Equal($"generation:{result.Job.Id:N}", result.Usage.RequestId);
         Assert.True(result.Attempt.ActualProviderCostKnown);
         Assert.Equal(0.10m, result.Attempt.ActualProviderCostUsd);
+        Assert.True(result.Attempt.ProviderSpendReceiptVerified);
 
         var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);
         Assert.Equal("complete", evidence.Total.GetProperty("status").GetString());
@@ -113,6 +124,7 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.Equal(0m, result.Usage.ChargedAmount);
         Assert.False(result.Usage.IsBillable);
         Assert.Equal(0.10m, result.Attempt.ActualProviderCostUsd);
+        Assert.True(result.Attempt.ProviderSpendReceiptVerified);
 
         var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);
         Assert.Equal("complete", evidence.Total.GetProperty("status").GetString());
@@ -134,7 +146,7 @@ public sealed class ResearchMultiStageUsageAccountingTests
 
         Assert.Equal("Failed", result.Job.Status);
         Assert.Equal(GenerationJobErrorCodes.ResearchRenderFailed, result.Job.ErrorCode);
-        Assert.Equal(UsageTransactionStatus.Failed, result.Usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, result.Usage.Status);
         Assert.False(result.Usage.ProviderCostKnown);
         Assert.Equal(0m, result.Usage.ProviderCostUsd);
         Assert.Equal(UsageCostBasis.Unknown, result.Usage.CostBasis);
@@ -147,6 +159,14 @@ public sealed class ResearchMultiStageUsageAccountingTests
         Assert.Equal(result.Usage.EstimatedProviderCostUsd, result.Attempt.EstimatedProviderCostUsd);
         Assert.False(result.Attempt.ActualProviderCostKnown);
         Assert.Null(result.Attempt.ActualProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, result.Attempt.Status);
+        Assert.False(result.Attempt.ProviderSpendReceiptVerified);
+        Assert.Null(result.Attempt.ProviderSpendReceiptId);
+        Assert.Null(result.Attempt.ProviderSpendReceiptDigest);
+        Assert.Null(result.Attempt.ProviderSpendReceiptKind);
+        Assert.Null(result.Attempt.ProviderSpendReceiptCurrency);
+        Assert.Null(result.Attempt.ProviderSpendReceiptSource);
+        Assert.Null(result.Attempt.ProviderSpendReceiptVerifiedAt);
 
         var evidence = ReadCostEvidence(result.Usage.SafeMetadataJson);
         Assert.Equal("incomplete", evidence.Total.GetProperty("status").GetString());
@@ -190,11 +210,23 @@ public sealed class ResearchMultiStageUsageAccountingTests
         var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.GenerationJobId == terminal.Id);
         Assert.False(attempt.ActualProviderCostKnown);
         Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.Null(attempt.ProviderSpendReceiptId);
+        Assert.Null(attempt.ProviderSpendReceiptDigest);
+        Assert.Null(attempt.ProviderSpendReceiptKind);
+        Assert.Null(attempt.ProviderSpendReceiptCurrency);
+        Assert.Null(attempt.ProviderSpendReceiptSource);
+        Assert.Null(attempt.ProviderSpendReceiptVerifiedAt);
         var reservation = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == terminal.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
         Assert.False(reservation.ProviderCostKnown);
         Assert.Equal(UsageCostBasis.Unknown, reservation.CostBasis);
         Assert.False(reservation.IsBillable);
         Assert.Equal(0m, reservation.ChargedAmount);
+        Assert.NotNull(reservation.EstimatedProviderCostUsd);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.Equal(reservation.EstimatedProviderCostUsd, attempt.EstimatedProviderCostUsd);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
         var evidence = ReadCostEvidence(reservation.SafeMetadataJson);
         Assert.Equal("incomplete", evidence.Total.GetProperty("status").GetString());
         Assert.Equal(JsonValueKind.Null, evidence.Search.GetProperty("reportedAmount").ValueKind);
@@ -357,6 +389,14 @@ internal sealed class ResearchMultiStageUsageApiFactory(
             else
                 services.AddSingleton<IResearchReportProvider>(provider => new AiResearchReportProvider(
                     new ReceivedResearchChatResponse(reportResponse), provider.GetRequiredService<IResearchPromptBuilder>()));
+            services.RemoveAll<IGenerationJobHandler>();
+            services.AddScoped<ResearchGenerationJobHandler>();
+            services.AddScoped<IGenerationJobHandler>(provider => new SyntheticResearchAttemptHandler(
+                provider.GetRequiredService<ResearchGenerationJobHandler>()));
+            services.RemoveAll<IProviderAccountScopeResolver>();
+            services.AddSingleton<IProviderAccountScopeResolver, SyntheticResearchAccountScopeResolver>();
+            services.RemoveAll<IProviderSpendReceiptVerifier>();
+            services.AddSingleton<IProviderSpendReceiptVerifier, SyntheticResearchSpendReceiptVerifier>();
             services.RemoveAll<IDocumentRenderer>();
             if (failDocx) services.AddSingleton<IDocumentRenderer, FailDocxRenderer>();
             else services.AddSingleton<IDocumentRenderer, DocumentRenderer>();

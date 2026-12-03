@@ -345,8 +345,9 @@ public sealed class UsageLedgerService(
 
     /// <summary>
     /// Retains non-financial handler telemetry on an unresolved generation reservation.
-    /// Provider metadata, token counts, and latency are not spend proof: this method is
-    /// a pending-only compare-and-set and never changes the held estimate or cost state.
+    /// Safe stage diagnostics are retained for Research/Social, and an explicit Unknown cost basis
+    /// only for Research; neither is spend proof. This pending-only compare-and-set never changes
+    /// the held estimate, cost amount/known flag, receipt fields, or status.
     /// </summary>
     public async Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
     {
@@ -356,11 +357,17 @@ public sealed class UsageLedgerService(
 
         var provider = string.IsNullOrWhiteSpace(usage.ProviderKey) ? transaction.Provider : usage.ProviderKey.Trim();
         var model = string.IsNullOrWhiteSpace(usage.ModelKey) ? transaction.Model : usage.ModelKey.Trim();
+        var researchTelemetry = transaction.Feature == UsageFeature.Research;
+        var researchSocialTelemetry = transaction.Feature is UsageFeature.Research or UsageFeature.Social;
+        var safeMetadataJson = researchSocialTelemetry ? usage.SafeMetadataJson : null;
         if (db.Entry(transaction).State == EntityState.Added)
         {
             transaction.Provider = provider;
             transaction.Model = model;
             transaction.LatencyMs = usage.LatencyMs;
+            if (researchTelemetry)
+                transaction.CostBasis = UsageCostBasis.Unknown;
+            transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
             return;
         }
 
@@ -372,7 +379,9 @@ public sealed class UsageLedgerService(
             .ExecuteUpdateAsync(update => update
                 .SetProperty(item => item.Provider, provider)
                 .SetProperty(item => item.Model, model)
-                .SetProperty(item => item.LatencyMs, usage.LatencyMs), cancellationToken);
+                .SetProperty(item => item.LatencyMs, usage.LatencyMs)
+                .SetProperty(item => item.CostBasis, item => researchTelemetry ? UsageCostBasis.Unknown : item.CostBasis)
+                .SetProperty(item => item.SafeMetadataJson, item => safeMetadataJson ?? item.SafeMetadataJson), cancellationToken);
         if (updated != 1)
         {
             if (db.Entry(transaction).State != EntityState.Detached)
@@ -383,6 +392,9 @@ public sealed class UsageLedgerService(
         transaction.Provider = provider;
         transaction.Model = model;
         transaction.LatencyMs = usage.LatencyMs;
+        if (researchTelemetry)
+            transaction.CostBasis = UsageCostBasis.Unknown;
+        transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
         var entry = db.Entry(transaction);
         entry.OriginalValues.SetValues(entry.CurrentValues);
     }
