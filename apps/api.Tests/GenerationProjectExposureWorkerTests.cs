@@ -31,8 +31,8 @@ public sealed class GenerationProjectExposureWorkerTests
     [Fact]
     public async Task Recovered_shared_user_reservation_in_another_workspace_blocks_before_handler_dispatch()
     {
-        var handler = new CountingSystemTestHandler();
-        using var app = new GenerationJobsApiFactory();
+        var handler = new CountingDocumentHandler();
+        using var app = new DocumentEnabledGenerationJobsApiFactory();
         using var host = app.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
@@ -74,7 +74,7 @@ public sealed class GenerationProjectExposureWorkerTests
             Id = interruptedJobId,
             WorkspaceId = firstWorkspace.Id,
             CreatedByUserId = userId,
-            JobType = GenerationJobTypes.SystemTest,
+            JobType = GenerationJobTypes.DocumentGenerate,
             Status = GenerationJobStatus.Failed,
             InputJson = "{}",
             ConcurrencyToken = Guid.NewGuid(), // Recovery replaced the claim; the attempt keeps the old token.
@@ -89,7 +89,7 @@ public sealed class GenerationProjectExposureWorkerTests
             IdempotencyKey = $"generation:{interruptedJobId:N}:attempt:1",
             AttemptNumber = 1,
             Provider = "synthetic",
-            Capability = GenerationJobTypes.SystemTest,
+            Capability = GenerationJobTypes.DocumentGenerate,
             Status = GenerationProviderAttemptStatus.Started,
             ResultClassification = "Started",
             Currency = UsageCurrencies.Usd,
@@ -104,7 +104,7 @@ public sealed class GenerationProjectExposureWorkerTests
             Id = blockedJobId,
             WorkspaceId = secondWorkspace.Id,
             CreatedByUserId = userId,
-            JobType = GenerationJobTypes.SystemTest,
+            JobType = GenerationJobTypes.DocumentGenerate,
             Status = GenerationJobStatus.Queued,
             InputJson = "{}",
             ConcurrencyToken = Guid.NewGuid(),
@@ -116,8 +116,11 @@ public sealed class GenerationProjectExposureWorkerTests
         await using (var seed = host.Services.CreateAsyncScope())
         {
             var db = seed.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await using var seedTransaction = await db.Database.BeginTransactionAsync();
             db.AddRange(user, firstWorkspace, secondWorkspace, interruptedJob, interruptedAttempt, blockedJob);
             await db.SaveChangesAsync();
+            await seed.ServiceProvider.GetRequiredService<IGenerationJobUsageService>().BeginAsync(blockedJob, 0.30m);
+            await seedTransaction.CommitAsync();
         }
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -152,6 +155,9 @@ public sealed class GenerationProjectExposureWorkerTests
         {
             services.RemoveAll<IGenerationJobHandler>();
             services.AddSingleton<IGenerationJobHandler>(new DocumentWithReceipt());
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
+            services.RemoveAll<IProviderSpendReceiptVerifier>();
+            services.AddSingleton<IProviderSpendReceiptVerifier>(new SyntheticDocumentCancellationSpendReceiptVerifier(ActualCost));
             services.RemoveAll<IGeneratedAssetPublisher>();
             services.AddSingleton<IGeneratedAssetPublisher>(publisher);
             services.PostConfigure<GenerationBudgetOptions>(options =>
@@ -167,7 +173,7 @@ public sealed class GenerationProjectExposureWorkerTests
         var workspace = new Workspace { Id = Guid.NewGuid(), Name = "Worker fixture", Slug = Guid.NewGuid().ToString("N"), Type = WorkspaceType.Personal, CreatedAt = now, UpdatedAt = now };
         var project = new Project { Id = Guid.NewGuid(), WorkspaceId = workspace.Id, Name = "Capped project", CreatedAt = now, UpdatedAt = now };
         var first = Job(user.Id, project, GenerationJobStatus.Queued, 0.10m, now);
-        var next = Job(user.Id, project, GenerationJobStatus.Pending, 0.30m, now);
+        var next = Job(user.Id, project, GenerationJobStatus.Running, 0.30m, now);
         var replacementToken = Guid.NewGuid();
         Guid originalToken;
         Guid originalAttemptId;
@@ -176,10 +182,14 @@ public sealed class GenerationProjectExposureWorkerTests
             await using (var seed = host.Services.CreateAsyncScope())
             {
                 var db = seed.ServiceProvider.GetRequiredService<TaslimDbContext>();
+                await using var seedTransaction = await db.Database.BeginTransactionAsync();
                 db.AddRange(user, workspace, project, first, next,
                     new WorkspaceMember { Id = Guid.NewGuid(), UserId = user.Id, WorkspaceId = workspace.Id, Role = WorkspaceRole.Owner, JoinedAt = now });
                 await db.SaveChangesAsync();
-                await seed.ServiceProvider.GetRequiredService<IGenerationJobUsageService>().BeginAsync(first, 0.10m);
+                var usageService = seed.ServiceProvider.GetRequiredService<IGenerationJobUsageService>();
+                await usageService.BeginAsync(first, 0.10m);
+                await usageService.BeginAsync(next, 0.30m);
+                await seedTransaction.CommitAsync();
             }
 
             await publisher.PublicationEntered.WaitAsync(TimeSpan.FromSeconds(20));
@@ -190,10 +200,18 @@ public sealed class GenerationProjectExposureWorkerTests
             originalToken = attempt.JobConcurrencyToken;
             originalAttemptId = attempt.Id;
             Assert.Equal(GenerationProviderAttemptStatus.Started, attempt.Status);
+            Assert.True(attempt.ProviderSpendReceiptVerified);
+            Assert.Null(attempt.CompletedAt);
             Assert.True(attempt.ActualProviderCostKnown);
             Assert.Equal(ActualCost, attempt.ActualProviderCostUsd);
             var estimate = new GenerationCostEstimate(true, 0.30m, UsageCurrencies.Usd, "fixture", now, "fixture", []);
             var budget = concurrent.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+            // A competing adapter finalizer cannot erase the authenticated amount.
+            await budget.CompleteAttemptAsync(attempt, 0m, true, GenerationProviderAttemptStatus.NotDispatched);
+            var stillActive = await observer.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == attempt.Id);
+            Assert.Equal(GenerationProviderAttemptStatus.Started, stillActive.Status);
+            Assert.True(stillActive.ProviderSpendReceiptVerified);
+            Assert.Equal(ActualCost, stillActive.ActualProviderCostUsd);
             var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(next, "fixture", "document", estimate));
             Assert.Equal(sharedOnly ? "USER_COST_CAP_EXCEEDED" : "PROJECT_COST_CAP_EXCEEDED", rejection.Code);
             Assert.False(await observer.GenerationProviderAttempts.AnyAsync(row => row.GenerationJobId == next.Id));
@@ -269,12 +287,14 @@ public sealed class GenerationProjectExposureWorkerTests
             var crossWorkspaceCandidate = new GenerationJob
             {
                 Id = Guid.NewGuid(), WorkspaceId = secondWorkspace.Id, CreatedByUserId = user.Id,
-                JobType = GenerationJobTypes.DocumentGenerate, Status = GenerationJobStatus.Pending,
+                JobType = GenerationJobTypes.DocumentGenerate, Status = GenerationJobStatus.Running,
                 RequestId = Guid.NewGuid().ToString("N"), InputJson = "{}", ConcurrencyToken = Guid.NewGuid(),
                 EstimatedProviderCostKnown = true, EstimatedProviderCostUsd = 0.30m, CreatedAt = now, QueuedAt = now,
             };
             durable.AddRange(secondWorkspace, crossWorkspaceCandidate);
             await durable.SaveChangesAsync(timeout.Token);
+            await settled.ServiceProvider.GetRequiredService<IGenerationJobUsageService>()
+                .BeginAsync(crossWorkspaceCandidate, 0.30m, timeout.Token);
             var userBudget = new GenerationBudgetService(durable, Options.Create(new GenerationBudgetOptions
             {
                 Enabled = true,
@@ -303,25 +323,25 @@ public sealed class GenerationProjectExposureWorkerTests
 
         public Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
         {
-            var receipt = new AiUsageMetadata("fixture", "document", null, null, null, 0.10m, ActualCost, 1, "completed", true,
+            var receipt = new AiUsageMetadata("fixture", "document", null, null, null, 0.10m, 0.17m, 1, "completed", true,
                 Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual);
             var output = new GenerationHandlerOutput("document", null, "{}", Asset: new GeneratedAssetDescriptor("Fixture", null, AssetTypes.Document));
             return Task.FromResult(new GenerationHandlerResult("{}", [output], receipt));
         }
     }
 
-    private sealed class CountingSystemTestHandler : IGenerationJobHandler
+    private sealed class CountingDocumentHandler : IGenerationJobHandler
     {
         private int calls;
 
         public int Calls => Volatile.Read(ref calls);
 
-        public bool CanHandle(string jobType) => jobType == GenerationJobTypes.SystemTest;
+        public bool CanHandle(string jobType) => jobType == GenerationJobTypes.DocumentGenerate;
 
         public Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref calls);
-            throw new InvalidOperationException("The provider-free dispatch sentinel must not execute for an exhausted shared budget.");
+            throw new InvalidOperationException("The paid Document handler must not execute for an exhausted shared budget.");
         }
     }
 

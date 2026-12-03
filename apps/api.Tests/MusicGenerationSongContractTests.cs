@@ -571,7 +571,7 @@ internal sealed class CountingUsageCostControl : IUsageCostControl
     public Task MarkAnomalyAsync(UsageTransaction transaction, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
-internal sealed class NoCallMusicProvider : IMusicGenerationProvider
+internal sealed class NoCallMusicProvider : IMusicGenerationProvider, INonBillableMusicGenerationProvider
 {
     private int calls;
 

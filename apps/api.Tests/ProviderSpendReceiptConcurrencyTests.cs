@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Taslim.Api.Domain;
+using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Xunit;
@@ -83,7 +84,8 @@ public sealed class ProviderSpendReceiptConcurrencyTests
             var budget = new GenerationBudgetService(
                 verification,
                 Options.Create(new GenerationBudgetOptions { Enabled = true }),
-                NullLogger<GenerationBudgetService>.Instance);
+                NullLogger<GenerationBudgetService>.Instance,
+                new SyntheticTestMusicOwnerMarginService());
             var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() => budget.BeginAttemptAsync(
                 heldJob,
                 "synthetic-receipt-race-provider",

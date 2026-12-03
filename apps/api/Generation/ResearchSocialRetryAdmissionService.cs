@@ -89,6 +89,9 @@ public sealed class ResearchSocialRetryAdmissionService(
         if (replaySource is null || !string.Equals(replaySource.JobType, expectedJobType, StringComparison.OrdinalIgnoreCase))
             return ResearchSocialRetryAdmissionResult.Error(StatusCodes.Status404NotFound, GenerationJobErrorCodes.NotFound, "Job not found.");
         var stableIdempotencyKey = $"research-social-retry-v1-{jobId:N}";
+        // This optimistic lookup preserves same-caller replay behavior. It is not
+        // the admission guard: a source-row lock and a second lookup below decide
+        // which project member may create the only child.
         var existingChildren = await db.GenerationJobs.AsNoTracking()
             .Where(job => job.RetryOfJobId == jobId)
             .OrderBy(job => job.CreatedAt)
@@ -102,7 +105,47 @@ public sealed class ResearchSocialRetryAdmissionService(
                 "RESEARCH_SOCIAL_RETRY_ALREADY_CREATED", "A retry already exists for this job.");
         }
 
-        var current = await EvaluateCurrentAsync(userId, jobId, expectedJobType, cancellationToken);
+        var current = await EvaluateCurrentAsync(userId, jobId, expectedJobType, cancellationToken,
+            recordVerifiedReceipt: true, checkForRetryChild: false);
+        if (!current.Allowed) return current.Result;
+        if (!string.Equals(claims.Snapshot, current.Snapshot, StringComparison.Ordinal))
+            return ResearchSocialRetryAdmissionResult.Error(StatusCodes.Status409Conflict,
+                "RESEARCH_SOCIAL_RETRY_CONFIRMATION_STALE", "The job or cost estimate changed. Review the retry details again.");
+
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        // A no-op UPDATE is a transaction-scoped row lock on PostgreSQL and the
+        // other supported relational providers. Keeping it in the transaction
+        // that creates the child, reservation, and queue entry serializes members
+        // of the same workspace even though idempotency keys are caller-scoped.
+        var lockedSource = await db.GenerationJobs
+            .Where(row => row.Id == jobId && row.JobType == replaySource.JobType)
+            .ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, row => row.Status), cancellationToken);
+        if (lockedSource != 1)
+            return ResearchSocialRetryAdmissionResult.Error(StatusCodes.Status404NotFound,
+                GenerationJobErrorCodes.NotFound, "Job not found.");
+
+        // The first lookup can race; this is the decisive read after acquiring the
+        // source lock. A different member receives a conflict, while the original
+        // caller can safely replay the existing child.
+        existingChildren = await db.GenerationJobs.AsNoTracking()
+            .Where(job => job.RetryOfJobId == jobId)
+            .OrderBy(job => job.CreatedAt)
+            .ToListAsync(cancellationToken);
+        if (existingChildren.Count > 0)
+        {
+            var sameCallerChild = existingChildren.FirstOrDefault(job => job.CreatedByUserId == userId
+                && string.Equals(job.IdempotencyKey, stableIdempotencyKey, StringComparison.Ordinal));
+            if (sameCallerChild is not null)
+                return ResearchSocialRetryAdmissionResult.FromJob(sameCallerChild);
+            return ResearchSocialRetryAdmissionResult.Error(StatusCodes.Status409Conflict,
+                "RESEARCH_SOCIAL_RETRY_ALREADY_CREATED", "A retry already exists for this job.");
+        }
+
+        // Re-read source/proof/reservation/caps under the lock. Receipt reconciliation
+        // already ran before the transaction; skipping its nested transaction here is
+        // safe because this fresh evaluation requires the reconciled ledger to match.
+        current = await EvaluateCurrentAsync(userId, jobId, expectedJobType, cancellationToken,
+            recordVerifiedReceipt: false, checkForRetryChild: false);
         if (!current.Allowed) return current.Result;
         if (!string.Equals(claims.Snapshot, current.Snapshot, StringComparison.Ordinal))
             return ResearchSocialRetryAdmissionResult.Error(StatusCodes.Status409Conflict,
@@ -152,6 +195,7 @@ public sealed class ResearchSocialRetryAdmissionService(
                 ConfirmationAccepted = request.Confirmed,
                 InternalResearchSocialRetryProofValidated = true,
             }, cancellationToken, stableIdempotencyKey, requestId: null, retryOfJobId: current.Source.Id);
+            await transaction.CommitAsync(cancellationToken);
             return ResearchSocialRetryAdmissionResult.FromJob(job);
         }
         catch (GenerationJobForbiddenException)
@@ -176,7 +220,9 @@ public sealed class ResearchSocialRetryAdmissionService(
         Guid userId,
         Guid jobId,
         string expectedJobType,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool recordVerifiedReceipt = true,
+        bool checkForRetryChild = true)
     {
         var source = await jobs.GetAsync(userId, jobId, cancellationToken);
         if (source is null || !string.Equals(source.JobType, expectedJobType, StringComparison.OrdinalIgnoreCase))
@@ -193,7 +239,8 @@ public sealed class ResearchSocialRetryAdmissionService(
             || await db.GenerationJobOutputs.AsNoTracking().AnyAsync(output => output.GenerationJobId == source.Id, cancellationToken)
             || await db.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == source.Id, cancellationToken))
             return CurrentRetryEvaluation.Reject(StatusCodes.Status409Conflict, "RETRY_RESULT_ALREADY_AVAILABLE", "A result is already available for this job.");
-        if (await db.GenerationJobs.AsNoTracking().AnyAsync(retry => retry.RetryOfJobId == source.Id, cancellationToken))
+        if (checkForRetryChild
+            && await db.GenerationJobs.AsNoTracking().AnyAsync(retry => retry.RetryOfJobId == source.Id, cancellationToken))
             return CurrentRetryEvaluation.Reject(StatusCodes.Status409Conflict, "RESEARCH_SOCIAL_RETRY_ALREADY_CREATED", "A retry already exists for this job.");
 
         var attempts = await db.GenerationProviderAttempts.AsNoTracking()
@@ -217,12 +264,14 @@ public sealed class ResearchSocialRetryAdmissionService(
                 return ProviderProofRequired();
             verifiedReceipts.Add((attempt, receipt));
         }
-        if (verifiedReceipts.Select(item => item.Receipt.ReceiptId).Distinct(StringComparer.Ordinal).Count() != verifiedReceipts.Count)
+        if (verifiedReceipts.Select(item => (
+                item.Attempt.Provider, item.Attempt.ProviderAccountKey, item.Receipt.ReceiptId))
+            .Distinct().Count() != verifiedReceipts.Count)
             return ProviderProofRequired();
 
         var priorVerifiedSpend = verifiedReceipts.Sum(item => item.Receipt.Kind == ProviderSpendReceiptKind.FinalCost
             ? item.Receipt.FinalCostUsd : 0m);
-        if (verifiedReceipts.Count > 0)
+        if (recordVerifiedReceipt && verifiedReceipts.Count > 0)
         {
             var latest = verifiedReceipts[^1];
             if (!await ResearchSocialProviderReceipt.RecordAsync(

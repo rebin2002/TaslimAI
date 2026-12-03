@@ -403,6 +403,16 @@ public sealed class UsageLedgerService(
     public async Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default)
     {
         if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled) return;
+        if (transaction.Feature == UsageFeature.Music)
+        {
+            var resolution = await ResolveMusicSpendEvidenceAsync(transaction, requireReceipt: true, cancellationToken);
+            if (!resolution.CanSettle || resolution.VerifiedUsage is null)
+            {
+                await KeepMusicReservationPendingAsync(transaction, cancellationToken);
+                return;
+            }
+            usage = resolution.VerifiedUsage;
+        }
         var now = DateTime.UtcNow;
         var providerCost = costCalculator.Calculate(usage);
         var snapshot = string.IsNullOrWhiteSpace(usage.PricingSnapshotJson) ? costCalculator.GetPricingSnapshot(usage)?.ToJson() : usage.PricingSnapshotJson;
@@ -498,6 +508,16 @@ public sealed class UsageLedgerService(
     public async Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default)
     {
         if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled) return;
+        if (transaction.Feature == UsageFeature.Music)
+        {
+            var resolution = await ResolveMusicSpendEvidenceAsync(transaction, requireReceipt: false, cancellationToken);
+            if (!resolution.CanSettle)
+            {
+                await KeepMusicReservationPendingAsync(transaction, cancellationToken);
+                return;
+            }
+            usage = resolution.VerifiedUsage;
+        }
         var now = DateTime.UtcNow;
         transaction.Status = UsageTransactionStatus.Failed;
         var providerCost = usage is null ? null : costCalculator.Calculate(usage);
@@ -537,6 +557,16 @@ public sealed class UsageLedgerService(
     public async Task CancelAsync(UsageTransaction transaction, string cancellationCode, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
     {
         if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled) return;
+        if (transaction.Feature == UsageFeature.Music)
+        {
+            var resolution = await ResolveMusicSpendEvidenceAsync(transaction, requireReceipt: false, cancellationToken);
+            if (!resolution.CanSettle)
+            {
+                await KeepMusicReservationPendingAsync(transaction, cancellationToken);
+                return;
+            }
+            usage = resolution.VerifiedUsage;
+        }
         // The guard above reads this context's copy, which a worker may have loaded at
         // reservation time and held across the whole provider window. While that copy says
         // Pending, the charge leg and the refund leg can both have committed elsewhere, and
@@ -675,6 +705,56 @@ public sealed class UsageLedgerService(
         transaction.LatencyMs = committed.LatencyMs;
         transaction.FailureCode = committed.FailureCode;
         AcceptDurableCancellation(transaction);
+    }
+
+    private async Task<(bool CanSettle, AiUsageMetadata? VerifiedUsage)> ResolveMusicSpendEvidenceAsync(
+        UsageTransaction transaction,
+        bool requireReceipt,
+        CancellationToken cancellationToken)
+    {
+        if (transaction.GenerationJobId is not Guid jobId)
+            return (false, null);
+
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => attempt.GenerationJobId == jobId)
+            .OrderBy(attempt => attempt.AttemptNumber)
+            .ToListAsync(cancellationToken);
+        if (attempts.Count == 0
+            || attempts.Any(attempt => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)
+                && !ProviderSpendReceiptValidation.IsPersistedAndValid(attempt)))
+            return (false, null);
+
+        var receiptAttempts = attempts
+            .Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && ProviderSpendReceiptValidation.IsPersistedAndValid(attempt))
+            .ToArray();
+        if (receiptAttempts.Length == 0)
+            return !requireReceipt && attempts.All(ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof)
+                ? (true, null)
+                : (false, null);
+
+        var representative = receiptAttempts[^1];
+        var receipt = new VerifiedProviderSpendReceipt(
+            representative.GenerationJobId,
+            representative.Id,
+            representative.JobConcurrencyToken,
+            representative.Provider,
+            representative.ProviderAccountKey!,
+            representative.ProviderExecutionId,
+            representative.ProviderSpendReceiptId!,
+            representative.ProviderSpendReceiptCurrency!,
+            Enum.Parse<ProviderSpendReceiptKind>(representative.ProviderSpendReceiptKind!, ignoreCase: false),
+            representative.ActualProviderCostUsd!.Value,
+            representative.ProviderSpendReceiptDigest!,
+            Enum.Parse<ProviderSpendReceiptSource>(representative.ProviderSpendReceiptSource!, ignoreCase: false));
+        var aggregateCost = receiptAttempts.Sum(attempt => attempt.ActualProviderCostUsd.GetValueOrDefault());
+        return (true, ProviderSpendReceiptValidation.WithVerifiedCost(null, representative, receipt, aggregateCost));
+    }
+
+    private async Task KeepMusicReservationPendingAsync(UsageTransaction transaction, CancellationToken cancellationToken)
+    {
+        transaction.FailureCode = GenerationJobErrorCodes.ProviderSpendReceiptRequired;
+        await db.SaveChangesAsync(cancellationToken);
     }
 
     private static void ApplyCancellation(

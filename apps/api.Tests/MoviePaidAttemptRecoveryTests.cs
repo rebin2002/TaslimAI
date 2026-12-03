@@ -12,6 +12,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
+using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Tests.ProviderTesting;
 using Taslim.Api.Usage;
@@ -49,7 +50,7 @@ public class MoviePaidAttemptRecoveryTests
         var accountScope = scope.ServiceProvider.GetRequiredService<IProviderAccountScopeResolver>();
         Assert.Equal($"synthetic-test-account:{provider.Key}:{movie.Owner.PersonalWorkspace.Id:N}",
             accountScope.ResolveAccountScopeKey(provider.Key, movie.Owner.PersonalWorkspace.Id));
-        Assert.IsType<SyntheticFakeMovieSpendReceiptVerifier>(Assert.Single(
+        Assert.IsType<SyntheticFakeGenerationSpendReceiptVerifier>(Assert.Single(
             scope.ServiceProvider.GetServices<IProviderSpendReceiptVerifier>().Where(item => item.CanVerify(provider.Key))));
         await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id);
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, model);
@@ -117,11 +118,12 @@ public class MoviePaidAttemptRecoveryTests
                 if (prior == StoredSubmission.ReservationOverrun)
                 {
                     var other = await CreatePendingMusicReservationAsync(db, scope.ServiceProvider, job, competingMusicQuote);
-                    var otherAttempt = await budget.BeginAttemptAsync(other, provider.Key, model,
+                    const string musicModel = "synthetic-music-model";
+                    var otherAttempt = await budget.BeginAttemptAsync(other, "fake-music", musicModel,
                         new GenerationCostEstimate(true, competingMusicQuote, UsageCurrencies.Usd, null, null, null, []));
-                    otherAttempt.ProviderExecutionId = $"fake-movie-{Guid.NewGuid():N}";
+                    otherAttempt.ProviderExecutionId = $"{otherAttempt.Provider}-{Guid.NewGuid():N}";
                     await db.SaveChangesAsync();
-                    var syntheticUsage = new AiUsageMetadata(provider.Key, model, null, null, null, null, 0.01m, 0,
+                    var syntheticUsage = new AiUsageMetadata(otherAttempt.Provider, otherAttempt.Model, null, null, null, null, 0.01m, 0,
                         "completed", true, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual,
                         SafeMetadataJson: "{\"deterministic\":true}");
                     var receipt = await budget.VerifyProviderSpendReceiptAsync(other, otherAttempt, syntheticUsage);
@@ -290,7 +292,7 @@ public class MoviePaidAttemptRecoveryTests
                 Assert.Equal(provider.Key, attempt.Provider);
                 Assert.Equal(model, attempt.Model);
                 Assert.Equal($"synthetic-test-account:{provider.Key}:{job.WorkspaceId:N}", attempt.ProviderAccountKey);
-                var verifier = scope.ServiceProvider.GetRequiredService<SyntheticFakeMovieSpendReceiptVerifier>();
+                var verifier = scope.ServiceProvider.GetRequiredService<SyntheticFakeGenerationSpendReceiptVerifier>();
                 var matchingReceipts = verifier.VerifiedReceipts.Where(item => item.ProviderAttemptId == attempt.Id).ToArray();
                 Assert.True(matchingReceipts.Length == 1,
                     $"Expected one authenticated synthetic receipt. Attempt={attempt.Id:N}, provider={attempt.Provider}, "
@@ -384,28 +386,36 @@ public sealed class MoviePaidAttemptRecoveryFactory : MovieOperationalApiFactory
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         base.ConfigureWebHost(builder);
+        builder.UseSetting("MusicGeneration:ProviderKey", "fake-music");
         builder.ConfigureServices(services =>
         {
+            services.RemoveAll<IMusicOwnerMarginService>();
+            services.AddSingleton<IMusicOwnerMarginService, SyntheticTestMusicOwnerMarginService>();
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider>(serviceProvider => new FakeMusicGenerationProvider(
+                serviceProvider.GetRequiredService<FakeProviderScenarioCatalog>(),
+                serviceProvider.GetRequiredService<FakeProviderCallLog>()));
             services.RemoveAll<IProviderAccountScopeResolver>();
             services.RemoveAll<IProviderSpendReceiptVerifier>();
-            services.AddSingleton<IProviderAccountScopeResolver, SyntheticFakeMovieAccountScopeResolver>();
-            services.AddSingleton<SyntheticFakeMovieSpendReceiptVerifier>();
+            services.AddSingleton<IProviderAccountScopeResolver, SyntheticFakeGenerationAccountScopeResolver>();
+            services.AddSingleton<SyntheticFakeGenerationSpendReceiptVerifier>();
             services.AddSingleton<IProviderSpendReceiptVerifier>(serviceProvider =>
-                serviceProvider.GetRequiredService<SyntheticFakeMovieSpendReceiptVerifier>());
+                serviceProvider.GetRequiredService<SyntheticFakeGenerationSpendReceiptVerifier>());
         });
     }
 }
 
-internal sealed class SyntheticFakeMovieAccountScopeResolver : IProviderAccountScopeResolver
+internal sealed class SyntheticFakeGenerationAccountScopeResolver : IProviderAccountScopeResolver
 {
     public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) =>
-        string.Equals(providerKey, "fake-movie", StringComparison.Ordinal)
+        providerKey is "fake-movie" or "fake-music"
             ? $"synthetic-test-account:{providerKey}:{workspaceId:N}"
             : null;
 }
 
-internal sealed class SyntheticFakeMovieSpendReceiptVerifier : IProviderSpendReceiptVerifier
+internal sealed class SyntheticFakeGenerationSpendReceiptVerifier : IProviderSpendReceiptVerifier
 {
+    private static readonly string[] SupportedProviders = ["fake-movie", "fake-music"];
     private readonly ConcurrentQueue<VerifiedProviderSpendReceipt> receipts = new();
     private readonly ConcurrentQueue<ProviderSpendReceiptVerificationRequest> verificationRequests = new();
 
@@ -413,7 +423,7 @@ internal sealed class SyntheticFakeMovieSpendReceiptVerifier : IProviderSpendRec
     public IReadOnlyList<ProviderSpendReceiptVerificationRequest> VerificationRequests => verificationRequests.ToArray();
 
     public bool CanVerify(string providerKey) =>
-        string.Equals(providerKey, "fake-movie", StringComparison.Ordinal);
+        SupportedProviders.Contains(providerKey, StringComparer.Ordinal);
 
     public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
         ProviderSpendReceiptVerificationRequest request,
@@ -421,11 +431,12 @@ internal sealed class SyntheticFakeMovieSpendReceiptVerifier : IProviderSpendRec
     {
         cancellationToken.ThrowIfCancellationRequested();
         verificationRequests.Enqueue(request);
-        const string executionPrefix = "fake-movie-";
+        var accountScopePrefix = $"synthetic-test-account:{request.ProviderKey}:";
+        var executionPrefix = $"{request.ProviderKey}-";
         var executionId = request.ProviderExecutionId;
         if (!CanVerify(request.ProviderKey)
             || string.IsNullOrWhiteSpace(request.ProviderAccountKey)
-            || !request.ProviderAccountKey.StartsWith("synthetic-test-account:fake-movie:", StringComparison.Ordinal)
+            || !request.ProviderAccountKey.StartsWith(accountScopePrefix, StringComparison.Ordinal)
             || executionId is null
             || !executionId.StartsWith(executionPrefix, StringComparison.Ordinal)
             || !Guid.TryParseExact(executionId[executionPrefix.Length..], "N", out _)
@@ -446,6 +457,7 @@ internal sealed class SyntheticFakeMovieSpendReceiptVerifier : IProviderSpendRec
             "0.01",
             UsageCurrencies.Usd);
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence)));
+        var studioLabel = request.ProviderKey == "fake-movie" ? "movie" : "music";
         var receipt = new VerifiedProviderSpendReceipt(
             request.GenerationJobId,
             request.ProviderAttemptId,
@@ -453,7 +465,7 @@ internal sealed class SyntheticFakeMovieSpendReceiptVerifier : IProviderSpendRec
             request.ProviderKey,
             request.ProviderAccountKey,
             executionId,
-            $"synthetic-movie-readback:{request.ProviderAttemptId:N}",
+            $"synthetic-{studioLabel}-readback:{request.ProviderAttemptId:N}",
             UsageCurrencies.Usd,
             ProviderSpendReceiptKind.FinalCost,
             verifiedCostUsd,

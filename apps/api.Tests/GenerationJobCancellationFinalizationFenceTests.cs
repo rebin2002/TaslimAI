@@ -158,7 +158,7 @@ public sealed class GenerationJobCancellationFinalizationFenceTests : IDisposabl
         var adapterTelemetry = ProviderUsage with { ActualCost = adapterReportedCost, Currency = "EUR" };
         var budget = new GenerationBudgetService(db, Options.Create(new GenerationBudgetOptions()),
             NullLogger<GenerationBudgetService>.Instance,
-            new IProviderSpendReceiptVerifier[] { new MatchingPresentationSpendReceiptVerifier(authenticatedReceiptCost) });
+            receiptVerifiers: new IProviderSpendReceiptVerifier[] { new MatchingPresentationSpendReceiptVerifier(authenticatedReceiptCost) });
         var receipt = await budget.VerifyProviderSpendReceiptAsync(job, attempt, adapterTelemetry);
         Assert.NotNull(receipt);
         Assert.Equal(ProviderSpendReceiptSource.AuthenticatedProviderResponse, receipt!.Source);

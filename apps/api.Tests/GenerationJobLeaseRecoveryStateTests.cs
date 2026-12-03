@@ -657,6 +657,148 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
         await transaction.RollbackAsync();
     }
 
+    [Theory]
+    [InlineData(GenerationJobTypes.MusicGenerate, "actual-cost")]
+    [InlineData(GenerationJobTypes.MusicGenerate, "receipt-id")]
+    [InlineData(GenerationJobTypes.MusicGenerate, "receipt-digest")]
+    [InlineData(GenerationJobTypes.MusicGenerate, "provider-execution-id")]
+    [InlineData(GenerationJobTypes.MusicGenerate, "rejected")]
+    [InlineData(GenerationJobTypes.MusicGenerate, "previous-claim")]
+    [InlineData(GenerationJobTypes.MusicGenerate, "movie-not-submitted")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "actual-cost")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "receipt-id")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "receipt-digest")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "provider-execution-id")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "rejected")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "previous-claim")]
+    [InlineData(GenerationJobTypes.ResearchGenerate, "movie-not-submitted")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "actual-cost")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "receipt-id")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "receipt-digest")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "provider-execution-id")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "rejected")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "previous-claim")]
+    [InlineData(GenerationJobTypes.SocialGenerate, "movie-not-submitted")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "actual-cost")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "receipt-id")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "receipt-digest")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "provider-execution-id")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "rejected")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "previous-claim")]
+    [InlineData(GenerationJobTypes.MovieClipGenerate, "movie-not-submitted")]
+    public async Task Dirty_attempt_evidence_stays_unresolved_tracked_and_reloaded_and_counts_as_workspace_exposure(
+        string heldJobType, string evidence)
+    {
+        var now = DateTime.UtcNow;
+        var userId = Guid.NewGuid();
+        var workspaceId = Guid.NewGuid();
+        var heldJobId = Guid.NewGuid();
+        var candidateJobId = Guid.NewGuid();
+        var claimToken = Guid.NewGuid();
+        var workspace = new Workspace
+        {
+            Id = workspaceId, Name = "Dirty marker exposure", Slug = $"dirty-{workspaceId:N}",
+            Type = WorkspaceType.Personal, CreatedAt = now, UpdatedAt = now,
+        };
+        var user = new ApplicationUser
+        {
+            Id = userId, UserName = $"dirty-{userId:N}@example.test", NormalizedUserName = $"DIRTY-{userId:N}@EXAMPLE.TEST",
+            Email = $"dirty-{userId:N}@example.test", NormalizedEmail = $"DIRTY-{userId:N}@EXAMPLE.TEST",
+            SecurityStamp = Guid.NewGuid().ToString("N"), ConcurrencyStamp = Guid.NewGuid().ToString("N"),
+            DisplayName = "Dirty marker test", CreatedAt = now, UpdatedAt = now,
+        };
+        var heldJob = new GenerationJob
+        {
+            Id = heldJobId, WorkspaceId = workspaceId, CreatedByUserId = userId, JobType = heldJobType,
+            Status = GenerationJobStatus.Failed, InputJson = "{}", Title = "Held exposure",
+            ConcurrencyToken = claimToken, CreatedAt = now.AddMinutes(-5), QueuedAt = now.AddMinutes(-4),
+            StartedAt = now.AddMinutes(-3), FailedAt = now,
+        };
+        var candidateJob = new GenerationJob
+        {
+            Id = candidateJobId, WorkspaceId = workspaceId, CreatedByUserId = userId,
+            JobType = GenerationJobTypes.ResearchGenerate, Status = GenerationJobStatus.Running,
+            InputJson = "{}", Title = "Exposure candidate", EstimatedProviderCostUsd = 0.10m,
+            EstimatedProviderCostKnown = true, ConcurrencyToken = Guid.NewGuid(),
+            CreatedAt = now, QueuedAt = now, StartedAt = now, ClaimExpiresAt = now.AddMinutes(2),
+        };
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(), GenerationJobId = heldJobId, JobConcurrencyToken = claimToken,
+            IdempotencyKey = $"generation:{heldJobId:N}:attempt:1", FinalizationKey = $"generation:{heldJobId:N}:attempt:1",
+            Capability = heldJobType, AttemptNumber = 1, Provider = "synthetic-provider", Model = "synthetic-model",
+            Status = GenerationProviderAttemptStatus.NotDispatched,
+            ResultClassification = nameof(GenerationProviderAttemptStatus.NotDispatched),
+            EstimatedProviderCostUsd = 0.60m, EstimatedProviderCostKnown = true,
+            Currency = UsageCurrencies.Usd, StartedAt = now.AddMinutes(-2), CompletedAt = now.AddMinutes(-1),
+        };
+        switch (evidence)
+        {
+            case "actual-cost":
+                attempt.ActualProviderCostKnown = true;
+                attempt.ActualProviderCostUsd = 0.19m;
+                break;
+            case "receipt-id":
+                attempt.ProviderSpendReceiptId = "unverified-receipt-marker";
+                break;
+            case "receipt-digest":
+                attempt.ProviderSpendReceiptDigest = new string('C', 64);
+                break;
+            case "provider-execution-id":
+                attempt.ProviderExecutionId = "synthetic-submission-evidence";
+                break;
+            case "rejected":
+                attempt.Status = GenerationProviderAttemptStatus.Rejected;
+                attempt.ResultClassification = nameof(GenerationProviderAttemptStatus.Rejected);
+                break;
+            case "previous-claim":
+                attempt.Status = GenerationProviderAttemptStatus.Cancelled;
+                attempt.ResultClassification = nameof(GenerationProviderAttemptStatus.Cancelled);
+                attempt.JobConcurrencyToken = Guid.NewGuid();
+                break;
+            case "movie-not-submitted":
+                attempt.Status = GenerationProviderAttemptStatus.Started;
+                attempt.ResultClassification = GenerationBudgetService.MovieNotSubmitted;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(evidence));
+        }
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.AddRange(workspace, user,
+            new WorkspaceMember { Id = Guid.NewGuid(), WorkspaceId = workspaceId, UserId = userId, Role = WorkspaceRole.Owner, JoinedAt = now },
+            heldJob, candidateJob, attempt);
+        await db.SaveChangesAsync();
+
+        var trackedJob = await db.GenerationJobs.SingleAsync(item => item.Id == heldJobId);
+        var trackedAttempt = await db.GenerationProviderAttempts.SingleAsync(item => item.Id == attempt.Id);
+        Assert.False(ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(trackedAttempt));
+        var trackedSelection = await GenerationJobWorker.FindUnresolvedProviderAttemptAsync(
+            db, trackedJob, trackedAttempt, CancellationToken.None);
+        Assert.Equal(attempt.Id, trackedSelection?.Id);
+
+        db.Entry(trackedAttempt).State = EntityState.Detached;
+        var reloaded = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.Id == attempt.Id);
+        Assert.False(ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(reloaded));
+        var reloadedSelection = await GenerationJobWorker.FindUnresolvedProviderAttemptAsync(
+            db, trackedJob, currentAttempt: null, CancellationToken.None);
+        Assert.Equal(attempt.Id, reloadedSelection?.Id);
+
+        await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>()
+            .BeginAsync(candidateJob, 0.10m, CancellationToken.None);
+        var budget = new GenerationBudgetService(
+            db,
+            Options.Create(new GenerationBudgetOptions { Enabled = true, WorkspaceInternalSafetyCeilingUsd = 0.50m }),
+            NullLogger<GenerationBudgetService>.Instance);
+        var estimate = new GenerationCostEstimate(true, 0.10m, UsageCurrencies.Usd, "synthetic-test", now, "synthetic", []);
+        var rejection = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+            budget.BeginAttemptAsync(candidateJob, "synthetic-candidate", "test-model", estimate, CancellationToken.None));
+        Assert.Equal("WORKSPACE_INTERNAL_SAFETY_CEILING_EXCEEDED", rejection.Code);
+        Assert.Empty(await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(item => item.GenerationJobId == candidateJobId).ToListAsync());
+    }
+
     private GenerationJobWorker CreateWorker(int maxAutomaticRetries, GenerationJobLeaseRecoveryStateFactory? testFactory = null)
         => new(
             (testFactory ?? factory).Services.GetRequiredService<IServiceScopeFactory>(),
