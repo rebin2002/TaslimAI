@@ -412,7 +412,7 @@ public sealed class ResearchSourceLifecycleTests
         var oldClaim = Guid.NewGuid();
         var recoveredClaim = Guid.NewGuid();
         var now = DateTime.UtcNow;
-        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;
         try
         {
@@ -776,7 +776,7 @@ public sealed class ResearchSourceLifecycleTests
         var oldClaim = Guid.NewGuid();
         var recoveredClaim = Guid.NewGuid();
         var now = DateTime.UtcNow;
-        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;
         try
         {
@@ -938,7 +938,7 @@ public sealed class ResearchSourceLifecycleTests
         var jobId = Guid.NewGuid();
         var claim = Guid.NewGuid();
         var now = DateTime.UtcNow;
-        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;
         try
         {

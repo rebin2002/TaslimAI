@@ -228,7 +228,7 @@ public sealed class ProviderBenchmarkingTests
 
         try
         {
-            var scopedBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+            var scopedBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedBuilder.ConnectionString).Options;
             await using var db = new TaslimDbContext(options);
             await db.Database.EnsureCreatedAsync();

@@ -528,7 +528,7 @@ public sealed class UsageCancellationDurableStatusGuardTests : IDisposable
             create.CommandText = $"CREATE SCHEMA \"{schema}\"";
             await create.ExecuteNonQueryAsync();
         }
-        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+        var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;
         await using var bootstrap = new TaslimDbContext(options);
         await bootstrap.Database.EnsureCreatedAsync();

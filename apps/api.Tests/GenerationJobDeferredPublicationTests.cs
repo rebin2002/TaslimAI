@@ -831,7 +831,7 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
         string? stepSummaryReceipt = null;
         try
         {
-            var testBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+            var testBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(testBuilder.ConnectionString).Options;
             Guid jobId;
             Guid token;

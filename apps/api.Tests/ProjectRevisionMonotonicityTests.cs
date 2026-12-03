@@ -676,7 +676,7 @@ public sealed class ProjectRevisionMonotonicityTests : IClassFixture<TaslimApiFa
                 create.CommandText = $"CREATE SCHEMA \"{schema}\"";
                 await create.ExecuteNonQueryAsync();
             }
-            var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+            var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped.ConnectionString).Options;
             var instance = new RevisionSchema(options, schema);
             instance.Db = instance.CreateContext();
