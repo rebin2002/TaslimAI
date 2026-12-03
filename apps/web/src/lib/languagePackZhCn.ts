@@ -32,7 +32,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { code: "priority-module-draft", scope: "module", module: "movie", note: "36 of 151 keys; brief, workspace and guide copy only." },
       { code: "priority-module-draft", scope: "module", module: "movieDeep", note: "10 of 92 keys; room sheet and take-review copy only." },
       { code: "module-untranslated", scope: "module", module: "movieModule", note: "0 of 56 keys; served by the English fallback." },
-      { code: "priority-module-draft", scope: "module", module: "movieBody", note: "6 of 147 keys; production quote confirmation only." },
+      { code: "priority-module-draft", scope: "module", module: "movieBody", note: "8 of 161 keys cover production render confirmation and retry." },
       { code: "module-untranslated", scope: "module", module: "movieShell", note: "0 of 14 keys; served by the English fallback." },
       { code: "module-untranslated", scope: "module", module: "movieAudio", note: "0 of 10 keys; served by the English fallback." },
       { code: "module-untranslated", scope: "module", module: "movieTeam", note: "0 of 9 keys; served by the English fallback." },
@@ -42,7 +42,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     coverage: [
       { namespace: "movie", translated: 36, total: 151 },
       { namespace: "movieDeep", translated: 10, total: 92 },
-      { namespace: "movieBody", translated: 8, total: 149 },
+      { namespace: "movieBody", translated: 8, total: 161 },
       { namespace: "account", translated: 20, total: 80 },
       { namespace: "auth", translated: 22, total: 48 },
       { namespace: "navigation", translated: 11, total: 21 },

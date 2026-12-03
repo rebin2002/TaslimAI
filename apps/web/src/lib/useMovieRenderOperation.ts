@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { api, type MovieProductionPriceIntent, type MovieProject } from "@/lib/api";
+import { api, ApiError, type MovieProductionPriceIntent, type MovieProject } from "@/lib/api";
 import { bindMovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 
 type RenderTarget = {
@@ -15,10 +15,13 @@ type Dispatch = (operation: Operation) => Promise<unknown>;
 const storageError = "This browser could not preserve the confirmed render request for retry. No render was submitted.";
 
 export async function queueMovieRenderWithReceipt(...args: Parameters<typeof api.queueMovieProductionRender>) {
-  const receipt = await api.queueMovieProductionRender(...args);
-  if (!receipt?.job?.id || !receipt.clipId || !receipt.version?.id)
-    throw new Error("The render confirmation could not be read. Retry the same render to check its status.");
-  return receipt;
+  try {
+    const receipt = await api.queueMovieProductionRender(...args);
+    if (receipt?.job?.id && receipt.clipId && receipt.version?.id) return receipt;
+  } catch (error) {
+    if (!(error instanceof ApiError && error.code === "INVALID_RESPONSE")) throw error;
+  }
+  throw new Error("The render confirmation could not be read. Retry the same render to check its status.");
 }
 
 export function confirmedMovieRenderInput(target: Pick<RenderTarget, "sourceVersionId" | "targetResolution" | "qualityTier">,
