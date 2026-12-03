@@ -167,12 +167,23 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
         return new(attempt.Id, generationJobId, jobConcurrencyToken, attempt.IdempotencyKey, capability, providerKey, attemptNumber, isRetry, isFallback, startedAt);
     }
 
-    public async Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, bool wasDispatched = true)
+    public async Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null, bool wasDispatched = true)
     {
         await EnsureCurrentClaimAsync(attempt.GenerationJobId, attempt.JobConcurrencyToken, cancellationToken);
         var row = await db.GenerationProviderAttempts.SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
         if (row is null || row.JobConcurrencyToken != attempt.JobConcurrencyToken)
             throw new StaleProviderWorkerException(attempt.GenerationJobId);
+        if (replacedReservationId is { } reservationId)
+        {
+            var prior = await db.GenerationProviderAttempts.SingleAsync(item => item.Id == reservationId
+                && item.GenerationJobId == attempt.GenerationJobId
+                && item.JobConcurrencyToken == attempt.JobConcurrencyToken,
+                cancellationToken);
+            // The accepted same-key result now carries the logical dispatch's
+            // reservation; keep the prior estimate from being counted twice.
+            prior.EstimatedProviderCostUsd = 0m;
+            prior.EstimatedProviderCostKnown = true;
+        }
         row.ResultClassification = result.ToString();
         // A dispatched response (including success, timeout, rate limit or cancellation)
         // is not final billing evidence. Keep pre-dispatch proof distinct from legacy

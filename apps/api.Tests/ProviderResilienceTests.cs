@@ -736,6 +736,40 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
+    public async Task Attempt_completion_keeps_dispatch_state_and_replaces_prior_reservation_idempotently()
+    {
+        using var job = new ResilienceJob();
+        await job.SeedAsync();
+        var store = job.Services.GetRequiredService<IProviderResilienceStore>();
+        var now = DateTime.UtcNow;
+        Assert.Equal(ProviderFinalizationClaimResult.Claimed,
+            await store.TryClaimFinalizationAsync(job.Id, job.Token, job.Key, now, TimeSpan.FromMinutes(5)));
+
+        var dispatched = await store.StartAttemptAsync(job.Id, job.Token, job.Key, "movie.generate", "same-provider", 1, false, false, now, reservedCostUsd: 1m);
+        await store.CompleteAttemptAsync(dispatched, ProviderAttemptResultCategory.TimedOut, "PROVIDER_TIMEOUT", 10, 1m, now, wasDispatched: true);
+
+        var beforeDispatch = await store.StartAttemptAsync(job.Id, job.Token, job.Key, "movie.generate", "fallback", 2, false, true, now);
+        await store.CompleteAttemptAsync(beforeDispatch, ProviderAttemptResultCategory.Unavailable, "NOT_SUBMITTED", 0, null, now, wasDispatched: false);
+
+        var accepted = await store.StartAttemptAsync(job.Id, job.Token, job.Key, "movie.generate", "same-provider", 3, true, false, now, reservedCostUsd: 1m);
+        await store.CompleteAttemptAsync(accepted, ProviderAttemptResultCategory.Success, null, 20, 0.42m, now,
+            replacedReservationId: dispatched.Id, wasDispatched: true);
+        await store.CompleteAttemptAsync(accepted, ProviderAttemptResultCategory.Success, null, 20, 0.42m, now,
+            replacedReservationId: dispatched.Id, wasDispatched: true);
+
+        var attempts = await job.AttemptsAsync();
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempts.Single(item => item.Id == dispatched.Id).Status);
+        Assert.Equal(0m, attempts.Single(item => item.Id == dispatched.Id).EstimatedProviderCostUsd);
+        Assert.True(attempts.Single(item => item.Id == dispatched.Id).EstimatedProviderCostKnown);
+        Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempts.Single(item => item.Id == beforeDispatch.Id).Status);
+        Assert.False(attempts.Single(item => item.Id == beforeDispatch.Id).EstimatedProviderCostKnown);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempts.Single(item => item.Id == accepted.Id).Status);
+        Assert.Equal(0.42m, attempts.Single(item => item.Id == accepted.Id).EstimatedProviderCostUsd);
+        Assert.False(attempts.Single(item => item.Id == accepted.Id).ActualProviderCostKnown);
+        Assert.Equal(0.42m, await store.GetCumulativeEstimatedCostAsync(job.Id));
+    }
+
+    [Fact]
     public async Task An_unpriced_started_attempt_on_the_same_job_blocks_a_new_execution_key()
     {
         using var job = new ResilienceJob();
@@ -933,7 +967,7 @@ public sealed class ProviderResilienceTests
         private readonly object finalizationLock = new();
         private TaskCompletionSource<bool>? duplicateClaimBarrier;
         private int duplicateClaimParticipants;
-        public List<(string ProviderKey, bool IsRetry, bool IsFallback, ProviderAttemptResultCategory Category, string? ErrorCode, bool WasDispatched)> Attempts { get; } = [];
+        public List<(string ProviderKey, bool IsRetry, bool IsFallback, ProviderAttemptResultCategory Category, string? ErrorCode, bool WasDispatched, Guid? ReplacedReservationId)> Attempts { get; } = [];
         public ManualTimeProvider Time { get; } = new();
         public bool StaleWorker { get; set; }
         public bool CancellationRequested { get; set; }
@@ -986,9 +1020,9 @@ public sealed class ProviderResilienceTests
             var attempt = new ProviderAttemptRecord(Guid.NewGuid(), generationJobId, jobConcurrencyToken, idempotencyKey, capability, providerKey, attemptNumber, isRetry, isFallback, startedAt);
             return Task.FromResult(attempt);
         }
-        public Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, bool wasDispatched = true)
+        public Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null, bool wasDispatched = true)
         {
-            Attempts.Add((attempt.ProviderKey, attempt.IsRetry, attempt.IsFallback, result, errorCode, wasDispatched));
+            Attempts.Add((attempt.ProviderKey, attempt.IsRetry, attempt.IsFallback, result, errorCode, wasDispatched, replacedReservationId));
             return Task.CompletedTask;
         }
         public Task<ProviderCircuitAdmission> TryAcquireCircuitAsync(string providerKey, string capability, DateTime now, TimeSpan probeLease, CancellationToken cancellationToken = default)

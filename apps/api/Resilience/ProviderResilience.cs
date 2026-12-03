@@ -203,7 +203,7 @@ public interface IProviderResilienceStore
     Task CompleteFinalizationAsync(Guid generationJobId, Guid jobConcurrencyToken, string idempotencyKey, ProviderAttemptResultCategory result, CancellationToken cancellationToken = default, string? errorCode = null);
     Task<ProviderAttemptHistory> ReadAttemptHistoryAsync(Guid generationJobId, string idempotencyKey, CancellationToken cancellationToken = default);
     Task<ProviderAttemptRecord> StartAttemptAsync(Guid generationJobId, Guid jobConcurrencyToken, string idempotencyKey, string capability, string providerKey, int attemptNumber, bool isRetry, bool isFallback, DateTime startedAt, CancellationToken cancellationToken = default, decimal? reservedCostUsd = null);
-    Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, bool wasDispatched = true);
+    Task CompleteAttemptAsync(ProviderAttemptRecord attempt, ProviderAttemptResultCategory result, string? errorCode, long latencyMs, decimal? estimatedCostUsd, DateTime completedAt, CancellationToken cancellationToken = default, Guid? replacedReservationId = null, bool wasDispatched = true);
     Task<ProviderCircuitAdmission> TryAcquireCircuitAsync(string providerKey, string capability, DateTime now, TimeSpan probeLease, CancellationToken cancellationToken = default);
     Task RecordCircuitSuccessAsync(string providerKey, string capability, DateTime now, CancellationToken cancellationToken = default);
     Task RecordCircuitFailureAsync(string providerKey, string capability, DateTime now, int failureThreshold, TimeSpan openDuration, CancellationToken cancellationToken = default);
@@ -591,6 +591,7 @@ public sealed class ProviderResilienceOrchestrator(
             TOutput? value = default;
             decimal? attemptCost = null;
             var wasDispatched = true;
+            var accepted = false;
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -607,6 +608,7 @@ public sealed class ProviderResilienceOrchestrator(
                         profile.EstimatedCostUsd),
                     input,
                     timeout.Token);
+                accepted = true;
                 attemptCost = success.EstimatedCostUsd ?? profile.EstimatedCostUsd;
                 if (ExceedsCostLimit(cumulativeCost, attemptCost, maxCost))
                 {
@@ -640,6 +642,9 @@ public sealed class ProviderResilienceOrchestrator(
                     category);
             }
             stopwatch.Stop();
+            // If a same-key result is accepted after an earlier uncertain attempt,
+            // replace that reservation rather than counting both against the budget.
+            var replacedReservation = accepted ? attempts.UncertainAttemptId : null;
             // Unless trusted adapter code proves no request was submitted, any
             // non-success may have followed accepted paid work. Keep the estimate
             // reserved; adapter fields are estimates, never final billing evidence.
@@ -656,7 +661,8 @@ public sealed class ProviderResilienceOrchestrator(
                 attemptCost,
                 timeProvider.GetUtcNow().UtcDateTime,
                 cancellationToken,
-                wasDispatched);
+                replacedReservationId: replacedReservation,
+                wasDispatched: wasDispatched);
             if (category == ProviderAttemptResultCategory.Success)
                 return new(category, value, null, attempts.Count, provider.Key);
 
