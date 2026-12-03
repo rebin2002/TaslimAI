@@ -7,10 +7,49 @@ using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Movies;
 
+internal sealed record MovieTimelineWriteSnapshot(Guid TimelineId, int CurrentRevisionNumber, Guid? CurrentRevisionId);
+
+internal static class MovieTimelineWriteCoordination
+{
+    // All timeline writers lock this pointer row before reading revision/track/item state.
+    // The shared order serializes in-place edits with publication without locking a revision first.
+    public static Task<MovieTimelineWriteSnapshot?> ReadAsync(TaslimDbContext db, Guid movieProjectId, CancellationToken cancellationToken) =>
+        db.MovieTimelines.AsNoTracking()
+            .Where(item => item.MovieProjectId == movieProjectId)
+            .Select(item => new MovieTimelineWriteSnapshot(item.Id, item.CurrentRevisionNumber, item.CurrentRevisionId))
+            .SingleOrDefaultAsync(cancellationToken);
+
+    public static async Task<MovieTimeline?> LockAsync(TaslimDbContext db, MovieTimelineWriteSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        MovieTimeline? timeline;
+        if (db.Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL")
+        {
+            timeline = await db.MovieTimelines
+                .FromSqlInterpolated($"SELECT * FROM \"MovieTimelines\" WHERE \"Id\" = {snapshot.TimelineId} FOR UPDATE")
+                .SingleOrDefaultAsync(cancellationToken);
+        }
+        else
+        {
+            timeline = await db.MovieTimelines.SingleOrDefaultAsync(item => item.Id == snapshot.TimelineId, cancellationToken);
+        }
+
+        // Tracking queries do not overwrite an entity already held by a long-lived DbContext.
+        // Refresh the locked row so the post-wait pointer comparison uses database state.
+        if (timeline is not null)
+            await db.Entry(timeline).ReloadAsync(cancellationToken);
+        return timeline;
+    }
+
+    public static bool Matches(MovieTimeline timeline, MovieTimelineWriteSnapshot snapshot) =>
+        timeline.Id == snapshot.TimelineId
+        && timeline.CurrentRevisionNumber == snapshot.CurrentRevisionNumber
+        && timeline.CurrentRevisionId == snapshot.CurrentRevisionId;
+}
+
 public interface IMovieTimelineService
 {
     Task<MovieTimelineDto?> GetAsync(Guid userId, Guid movieProjectId, CancellationToken cancellationToken);
-    Task<MovieTimelineRevisionDto?> CreateRevisionAsync(Guid userId, Guid movieProjectId, MovieTimelineRevisionRequest request, CancellationToken cancellationToken);
+    Task<MovieTimelineRevisionDto?> CreateRevisionAsync(Guid userId, Guid movieProjectId, MovieTimelineRevisionRequest request, CancellationToken cancellationToken, bool requireCurrentRevision = false);
     Task<MovieTimelineTrackDto?> AddTrackAsync(Guid userId, Guid revisionId, MovieTimelineTrackRequest request, CancellationToken cancellationToken);
     Task<MovieTimelineItemDto?> AddItemAsync(Guid userId, Guid trackId, MovieTimelineItemRequest request, CancellationToken cancellationToken);
     Task<MovieTimelineRevisionDto?> LockRevisionAsync(Guid userId, Guid revisionId, CancellationToken cancellationToken);
@@ -27,26 +66,36 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
         return timeline is null ? null : ToDto(timeline);
     }
 
-    public async Task<MovieTimelineRevisionDto?> CreateRevisionAsync(Guid userId, Guid movieProjectId, MovieTimelineRevisionRequest request, CancellationToken cancellationToken)
+    public async Task<MovieTimelineRevisionDto?> CreateRevisionAsync(Guid userId, Guid movieProjectId, MovieTimelineRevisionRequest request, CancellationToken cancellationToken, bool requireCurrentRevision = false)
     {
         var movie = await db.MovieProjects.FirstOrDefaultAsync(item => item.Id == movieProjectId, cancellationToken);
         if (movie is null || !await collaboration.HasPermissionAsync(userId, movieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
         ValidateBounded(request.Label, 160, "Timeline revision label");
         ValidateBounded(request.ChangeSummary, 2_000, "Timeline revision change summary");
 
-        var timeline = await db.MovieTimelines
-            .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
-            .FirstOrDefaultAsync(item => item.MovieProjectId == movieProjectId, cancellationToken);
-        var now = DateTime.UtcNow;
-        var isNewTimeline = timeline is null;
-        if (timeline is null)
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        var snapshot = await MovieTimelineWriteCoordination.ReadAsync(db, movieProjectId, cancellationToken);
+        var isNewTimeline = snapshot is null;
+        MovieTimeline timeline;
+        if (snapshot is null)
         {
+            var createdAt = DateTime.UtcNow;
             timeline = new MovieTimeline
             {
                 Id = Guid.NewGuid(), MovieProjectId = movieProjectId, CurrentRevisionNumber = 0,
-                CreatedAt = now, UpdatedAt = now,
+                CreatedAt = createdAt, UpdatedAt = createdAt,
             };
         }
+        else
+        {
+            var locked = await MovieTimelineWriteCoordination.LockAsync(db, snapshot, cancellationToken);
+            if (locked is null || !MovieTimelineWriteCoordination.Matches(locked, snapshot)) throw Stale();
+            timeline = await db.MovieTimelines
+                .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
+                .SingleAsync(item => item.Id == snapshot.TimelineId, cancellationToken);
+        }
+        var now = DateTime.UtcNow;
 
         var baseRevision = request.BaseRevisionId.HasValue
             ? timeline.Revisions.FirstOrDefault(item => item.Id == request.BaseRevisionId.Value)
@@ -55,6 +104,23 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
                 : timeline.Revisions.OrderByDescending(item => item.RevisionNumber).FirstOrDefault();
         if (request.BaseRevisionId.HasValue && baseRevision is null)
             throw Invalid("The base timeline revision does not belong to this movie project.");
+
+        if (requireCurrentRevision && request.BaseRevisionId != timeline.CurrentRevisionId)
+            throw Stale();
+
+        if (request.Tracks is not null && baseRevision is not null)
+        {
+            if (request.ExpectedBaseRevisionUpdatedAt is DateTime expectedBaseRevisionUpdatedAt)
+            {
+                if (expectedBaseRevisionUpdatedAt != baseRevision.UpdatedAt) throw Stale();
+            }
+            else if (!ContainsCurrentDraftContent(baseRevision, request.Tracks))
+            {
+                // Older clients have no snapshot token. Permit their non-destructive snapshots,
+                // but never let one omit content already committed to this base revision.
+                throw Stale();
+            }
+        }
 
         var revision = new MovieTimelineRevision
         {
@@ -79,29 +145,23 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
             revision.DurationMilliseconds = CalculateDuration(revision);
         }
 
-        foreach (var previous in timeline.Revisions.Where(item => item.Id != revision.Id && item.Status == MovieTimelineRevisionStatuses.Draft))
-            previous.Status = MovieTimelineRevisionStatuses.Superseded;
-        if (isNewTimeline)
-        {
-            db.MovieTimelines.Add(timeline);
-            await db.SaveChangesAsync(cancellationToken);
-        }
-        db.MovieTimelineRevisions.Add(revision);
-        await db.SaveChangesAsync(cancellationToken);
-        timeline.CurrentRevisionNumber = revision.RevisionNumber;
-        timeline.CurrentRevisionId = revision.Id;
-        timeline.UpdatedAt = now;
-        await db.SaveChangesAsync(cancellationToken);
-
-        return ToDto(await QueryRevision().SingleAsync(item => item.Id == revision.Id, cancellationToken));
+        var published = await PublishRevisionAsync(timeline, revision, isNewTimeline, cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        return published;
     }
 
     public async Task<MovieTimelineRevisionDto?> ApplyTransitionEditAsync(Guid userId, Guid movieProjectId, Taslim.Api.Contracts.MovieTimelineTransitionEditRequest request, CancellationToken cancellationToken)
     {
+        if (!await collaboration.HasPermissionAsync(userId, movieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        var snapshot = await MovieTimelineWriteCoordination.ReadAsync(db, movieProjectId, cancellationToken);
+        if (snapshot is null) return null;
+        var locked = await MovieTimelineWriteCoordination.LockAsync(db, snapshot, cancellationToken);
+        if (locked is null || !MovieTimelineWriteCoordination.Matches(locked, snapshot)) throw Stale();
         var timeline = await db.MovieTimelines
             .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
-            .FirstOrDefaultAsync(item => item.MovieProjectId == movieProjectId, cancellationToken);
-        if (timeline is null || !await collaboration.HasPermissionAsync(userId, movieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+            .SingleAsync(item => item.Id == snapshot.TimelineId, cancellationToken);
         var baseRevision = request.BaseRevisionId.HasValue
             ? timeline.Revisions.FirstOrDefault(item => item.Id == request.BaseRevisionId.Value)
             : timeline.Revisions.FirstOrDefault(item => item.Id == timeline.CurrentRevisionId);
@@ -121,17 +181,64 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
             DurationMilliseconds = baseRevision.DurationMilliseconds, CreatedByUserId = userId, CreatedAt = now, UpdatedAt = now, Timeline = timeline,
         };
         foreach (var sourceTrack in baseRevision.Tracks.OrderBy(item => item.TrackNumber)) CloneTrack(revision, sourceTrack, now);
-        foreach (var previous in timeline.Revisions.Where(item => item.Status == MovieTimelineRevisionStatuses.Draft)) previous.Status = MovieTimelineRevisionStatuses.Superseded;
-        db.MovieTimelineRevisions.Add(revision);
-        timeline.CurrentRevisionNumber = revision.RevisionNumber; timeline.CurrentRevisionId = revision.Id; timeline.UpdatedAt = now;
-        await db.SaveChangesAsync(cancellationToken);
-        return ToDto(await QueryRevision().SingleAsync(item => item.Id == revision.Id, cancellationToken));
+        var published = await PublishRevisionAsync(timeline, revision, false, cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        return published;
     }
+
+    private async Task<MovieTimelineRevisionDto> PublishRevisionAsync(MovieTimeline timeline, MovieTimelineRevision revision,
+        bool isNewTimeline, CancellationToken cancellationToken)
+    {
+        if (isNewTimeline)
+        {
+            var created = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "MovieTimelines" ("Id", "MovieProjectId", "CurrentRevisionNumber", "CreatedAt", "UpdatedAt")
+                VALUES ({timeline.Id}, {timeline.MovieProjectId}, 0, {timeline.CreatedAt}, {timeline.UpdatedAt})
+                ON CONFLICT ("MovieProjectId") DO NOTHING
+                """, cancellationToken);
+            if (created != 1) throw Stale();
+            db.Entry(timeline).State = EntityState.Unchanged;
+        }
+
+        // Reserve the number before inserting the revision with its unique timeline/number key.
+        // Only this transaction's winner can create children and advance the canonical pointer.
+        var reserved = await db.MovieTimelines
+            .Where(item => item.Id == timeline.Id && item.CurrentRevisionNumber == revision.RevisionNumber - 1
+                && item.CurrentRevisionId == timeline.CurrentRevisionId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.CurrentRevisionNumber, revision.RevisionNumber), cancellationToken);
+        if (reserved != 1) throw Stale();
+
+        foreach (var previous in timeline.Revisions.Where(item => item.Status == MovieTimelineRevisionStatuses.Draft))
+            previous.Status = MovieTimelineRevisionStatuses.Superseded;
+        db.MovieTimelineRevisions.Add(revision);
+        await db.SaveChangesAsync(cancellationToken);
+        timeline.CurrentRevisionNumber = revision.RevisionNumber;
+        timeline.CurrentRevisionId = revision.Id;
+        timeline.UpdatedAt = revision.UpdatedAt;
+        await db.SaveChangesAsync(cancellationToken);
+        await db.Entry(revision).ReloadAsync(cancellationToken);
+        var result = ToDto(await QueryRevision().SingleAsync(item => item.Id == revision.Id, cancellationToken));
+        return result;
+    }
+
+    private static MovieTimelineValidationException Stale() =>
+        new(MovieTimelineErrors.Stale, "The canonical timeline or draft content changed. Reload the timeline before editing.");
 
     public async Task<MovieTimelineTrackDto?> AddTrackAsync(Guid userId, Guid revisionId, MovieTimelineTrackRequest request, CancellationToken cancellationToken)
     {
+        var reference = await db.MovieTimelineRevisions.AsNoTracking()
+            .Where(item => item.Id == revisionId)
+            .Select(item => new { item.MovieTimelineId, MovieProjectId = item.Timeline.MovieProjectId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (reference is null || !await collaboration.HasPermissionAsync(userId, reference.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        var snapshot = await MovieTimelineWriteCoordination.ReadAsync(db, reference.MovieProjectId, cancellationToken);
+        if (snapshot is null || snapshot.TimelineId != reference.MovieTimelineId) throw Stale();
+        var locked = await MovieTimelineWriteCoordination.LockAsync(db, snapshot, cancellationToken);
+        if (locked is null || !MovieTimelineWriteCoordination.Matches(locked, snapshot)) throw Stale();
         var revision = await QueryRevision().FirstOrDefaultAsync(item => item.Id == revisionId, cancellationToken);
-        if (revision is null || !await CanEditAsync(userId, revision, cancellationToken)) return null;
+        if (revision is null) return null;
         EnsureDraft(revision);
         ValidateTrackKind(request.Kind);
         ValidateBounded(request.Name, 160, "Timeline track name");
@@ -146,37 +253,67 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
         };
         if (revision.Tracks.Any(item => item.TrackNumber == track.TrackNumber))
             throw Invalid("Track numbers must be unique within a revision.");
-        revision.Tracks.Add(track);
+        // IDs are assigned by the service, so mark the new dependent explicitly Added rather
+        // than relying on graph-attach key heuristics to distinguish it from an existing row.
+        db.MovieTimelineTracks.Add(track);
         Touch(revision, now);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return ToDto(track);
     }
 
     public async Task<MovieTimelineItemDto?> AddItemAsync(Guid userId, Guid trackId, MovieTimelineItemRequest request, CancellationToken cancellationToken)
     {
+        var reference = await db.MovieTimelineTracks.AsNoTracking()
+            .Where(item => item.Id == trackId)
+            .Select(item => new { item.Revision.MovieTimelineId, MovieProjectId = item.Revision.Timeline.MovieProjectId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (reference is null || !await collaboration.HasPermissionAsync(userId, reference.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        var snapshot = await MovieTimelineWriteCoordination.ReadAsync(db, reference.MovieProjectId, cancellationToken);
+        if (snapshot is null || snapshot.TimelineId != reference.MovieTimelineId) throw Stale();
+        var locked = await MovieTimelineWriteCoordination.LockAsync(db, snapshot, cancellationToken);
+        if (locked is null || !MovieTimelineWriteCoordination.Matches(locked, snapshot)) throw Stale();
         var track = await db.MovieTimelineTracks
             .Include(item => item.Revision).ThenInclude(item => item.Timeline)
             .Include(item => item.Items)
             .FirstOrDefaultAsync(item => item.Id == trackId, cancellationToken);
-        if (track is null || !await CanEditAsync(userId, track.Revision, cancellationToken)) return null;
+        if (track is null) return null;
         EnsureDraft(track.Revision);
         var movie = await db.MovieProjects.AsNoTracking().FirstAsync(item => item.Id == track.Revision.Timeline.MovieProjectId, cancellationToken);
         var now = DateTime.UtcNow;
         var materialized = await MaterializeItemAsync(track.Revision, track, request, movie.WorkspaceId, movie.ProjectId, now, cancellationToken);
         ValidateNoOverlaps(track.Items.Append(materialized));
-        track.Items.Add(materialized);
+        // As with tracks, these have non-default GUIDs; an explicit Add guarantees an INSERT.
+        db.MovieTimelineItems.Add(materialized);
         track.UpdatedAt = now;
         Touch(track.Revision, now);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return ToDto(materialized);
     }
 
     public async Task<MovieTimelineRevisionDto?> LockRevisionAsync(Guid userId, Guid revisionId, CancellationToken cancellationToken)
     {
+        var reference = await db.MovieTimelineRevisions.AsNoTracking()
+            .Where(item => item.Id == revisionId)
+            .Select(item => new { MovieProjectId = item.Timeline.MovieProjectId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (reference is null || !await collaboration.HasPermissionAsync(userId, reference.MovieProjectId, MoviePermissions.FinalApproval, cancellationToken)) return null;
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        var snapshot = await MovieTimelineWriteCoordination.ReadAsync(db, reference.MovieProjectId, cancellationToken);
+        if (snapshot is null) throw Stale();
+        var locked = await MovieTimelineWriteCoordination.LockAsync(db, snapshot, cancellationToken);
+        if (locked is null || !MovieTimelineWriteCoordination.Matches(locked, snapshot)) throw Stale();
         var revision = await QueryRevision().FirstOrDefaultAsync(item => item.Id == revisionId, cancellationToken);
-        if (revision is null || !await collaboration.HasPermissionAsync(userId, revision.Timeline.MovieProjectId, MoviePermissions.FinalApproval, cancellationToken)) return null;
+        if (revision is null) return null;
         if (revision.Status == MovieTimelineRevisionStatuses.Locked)
+        {
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
             return ToDto(revision);
+        }
         EnsureDraft(revision);
         ValidateRevision(revision);
         var now = DateTime.UtcNow;
@@ -189,6 +326,7 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
         timeline.LockedRevisionId = revision.Id;
         timeline.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return ToDto(revision);
     }
 
@@ -222,6 +360,46 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
             }
             ValidateNoOverlaps(track.Items);
         }
+    }
+
+    private static bool ContainsCurrentDraftContent(MovieTimelineRevision revision, IReadOnlyList<MovieTimelineTrackRequest> requests)
+    {
+        var requestedByNumber = new Dictionary<int, MovieTimelineTrackRequest>();
+        var usedNumbers = new HashSet<int>();
+        foreach (var request in requests)
+        {
+            var trackNumber = request.TrackNumber ?? (usedNumbers.Count == 0 ? 1 : usedNumbers.Max() + 1);
+            if (!usedNumbers.Add(trackNumber)) return false;
+            requestedByNumber.Add(trackNumber, request);
+        }
+
+        foreach (var currentTrack in revision.Tracks)
+        {
+            if (!requestedByNumber.TryGetValue(currentTrack.TrackNumber, out var requestedTrack)
+                || !string.Equals(currentTrack.Kind, requestedTrack.Kind, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(currentTrack.Name, Clean(requestedTrack.Name), StringComparison.Ordinal)
+                || currentTrack.IsMuted != requestedTrack.IsMuted)
+                return false;
+
+            var unmatchedItems = requestedTrack.Items.ToList();
+            foreach (var currentItem in currentTrack.Items)
+            {
+                var matchingIndex = unmatchedItems.FindIndex(request =>
+                    string.Equals(currentItem.Kind, request.Kind, StringComparison.OrdinalIgnoreCase)
+                    && currentItem.SourceTakeId == request.SourceTakeId
+                    && currentItem.SourceSelectId == request.SourceSelectId
+                    && currentItem.SourceAssetId == request.SourceAssetId
+                    && currentItem.TimelineInMilliseconds == request.TimelineInMilliseconds
+                    && request.TimelineOutMilliseconds == currentItem.TimelineOutMilliseconds
+                    && currentItem.SourceInMilliseconds == request.SourceInMilliseconds
+                    && currentItem.SourceOutMilliseconds == request.SourceOutMilliseconds
+                    && string.Equals(currentItem.Label, Clean(request.Label), StringComparison.Ordinal)
+                    && string.Equals(currentItem.MetadataJson, request.MetadataJson?.Trim(), StringComparison.Ordinal));
+                if (matchingIndex < 0) return false;
+                unmatchedItems.RemoveAt(matchingIndex);
+            }
+        }
+        return true;
     }
 
     private async Task<MovieTimelineItem> MaterializeItemAsync(
@@ -414,9 +592,6 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
         revision.Tracks.Add(track);
     }
 
-    private async Task<bool> CanEditAsync(Guid userId, MovieTimelineRevision revision, CancellationToken cancellationToken) =>
-        await collaboration.HasPermissionAsync(userId, revision.Timeline.MovieProjectId, MoviePermissions.Edit, cancellationToken);
-
     private IQueryable<MovieTimeline> QueryTimeline() => db.MovieTimelines.AsNoTracking()
         .Include(item => item.Revisions).ThenInclude(item => item.Tracks).ThenInclude(item => item.Items)
         .Include(item => item.CurrentRevision)
@@ -451,8 +626,20 @@ public sealed class MovieTimelineService(TaslimDbContext db, MovieCollaborationA
     private static void Touch(MovieTimelineRevision revision, DateTime now)
     {
         revision.DurationMilliseconds = CalculateDuration(revision);
-        revision.UpdatedAt = now;
-        revision.Timeline.UpdatedAt = now;
+        var contentUpdatedAt = NextContentUpdatedAt(revision.UpdatedAt, now);
+        revision.UpdatedAt = contentUpdatedAt;
+        revision.Timeline.UpdatedAt = contentUpdatedAt;
+    }
+
+    private static DateTime NextContentUpdatedAt(DateTime previous, DateTime now)
+    {
+        // PostgreSQL timestamps have microsecond precision; make the snapshot token advance
+        // even when two in-place edits occur within the same stored timestamp quantum.
+        var previousTicks = previous.ToUniversalTime().Ticks;
+        var storedPrecisionPrevious = new DateTime(previousTicks - previousTicks % 10, DateTimeKind.Utc);
+        var utcTicks = now.ToUniversalTime().Ticks;
+        var storedPrecisionNow = new DateTime(utcTicks - utcTicks % 10, DateTimeKind.Utc);
+        return storedPrecisionNow > storedPrecisionPrevious ? storedPrecisionNow : storedPrecisionPrevious.AddTicks(10);
     }
 
     private static void EnsureDraft(MovieTimelineRevision revision)

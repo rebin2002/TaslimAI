@@ -23,15 +23,19 @@ async function mockRecoveryAvailability(page: Page, available: boolean) {
   });
 }
 
+type AuthMeResponse = {
+  user?: { onboardingCompletedAt?: string | null; onboardingIntent?: string | null };
+};
+
 type OnboardingTraffic = {
   csrfRequests: Request[];
   csrfResponses: Response[];
   completionRequests: Request[];
   completionResponses: Response[];
-  authMeResponses: Response[];
+  authMeResponses: Array<{ ok: boolean; body: AuthMeResponse | null }>;
 };
 
-function captureOnboardingTraffic(page: Page) {
+async function captureOnboardingTraffic(page: Page) {
   const traffic: OnboardingTraffic = {
     csrfRequests: [],
     csrfResponses: [],
@@ -46,13 +50,23 @@ function captureOnboardingTraffic(page: Page) {
     if (url.pathname === "/api/auth/csrf" && request.method() === "GET") traffic.csrfRequests.push(request);
     if (url.pathname === "/api/auth/onboarding/complete" && request.method() === "POST") traffic.completionRequests.push(request);
   };
+  await page.route(`${E2E_API_URL}/api/auth/me`, async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    // Snapshot the live response before Chromium can navigate away from its Network.getResponseBody handle.
+    const response = await route.fetch();
+    const body = response.ok() ? await response.json() as AuthMeResponse : null;
+    traffic.authMeResponses.push({ ok: response.ok(), body });
+    await route.fulfill({ response });
+  });
   const onResponse = (response: Response) => {
     const url = new URL(response.url());
     if (url.origin !== apiOrigin) return;
     const method = response.request().method();
     if (url.pathname === "/api/auth/csrf" && method === "GET") traffic.csrfResponses.push(response);
     if (url.pathname === "/api/auth/onboarding/complete" && method === "POST") traffic.completionResponses.push(response);
-    if (url.pathname === "/api/auth/me" && method === "GET") traffic.authMeResponses.push(response);
   };
   page.on("request", onRequest);
   page.on("response", onResponse);
@@ -128,12 +142,10 @@ async function verifyKeyboardOnboarding(page: Page, traffic: OnboardingTraffic) 
   await expect.poll(() => traffic.authMeResponses.length).toBeGreaterThan(authMeResponsesBeforeReload);
   await expect(page.getByRole("dialog")).toHaveCount(0);
   const persistedResponse = traffic.authMeResponses.at(-1)!;
-  expect(persistedResponse.ok()).toBe(true);
-  const persistedAuth = await persistedResponse.json() as {
-    user?: { onboardingCompletedAt?: string | null; onboardingIntent?: string | null };
-  };
-  expect(persistedAuth.user?.onboardingCompletedAt).toBeTruthy();
-  expect(persistedAuth.user?.onboardingIntent).toBe("chat");
+  expect(persistedResponse.ok).toBe(true);
+  const persistedAuth = persistedResponse.body;
+  expect(persistedAuth?.user?.onboardingCompletedAt).toBeTruthy();
+  expect(persistedAuth?.user?.onboardingIntent).toBe("chat");
 }
 
 test.describe("authentication and onboarding", () => {
@@ -221,7 +233,7 @@ test.describe("authentication and onboarding", () => {
   });
 
   test("registers a user and completes the guided onboarding flow", async ({ page, testUser }) => {
-    const observer = captureOnboardingTraffic(page);
+    const observer = await captureOnboardingTraffic(page);
     try {
       await registerInUi(page, testUser, false);
       await verifyKeyboardOnboarding(page, observer.traffic);

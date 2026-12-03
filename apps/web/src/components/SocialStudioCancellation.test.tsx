@@ -126,9 +126,11 @@ vi.mock("lucide-react", () => {
 });
 
 import { SocialStudioView } from "./SocialStudioView";
+import { persistSocialActiveJobId, readSocialActiveJobId, socialActiveJobStorageKey } from "@/lib/socialStudioState";
 
 const wsA = { id: "workspace-a" };
 const wsB = { id: "workspace-b" };
+const pointerKey = (workspaceId: string) => socialActiveJobStorageKey({ userId: "user-a", workspaceId })!;
 
 type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
 function deferred<T>(): Deferred<T> {
@@ -161,8 +163,6 @@ async function settle(fn: () => void) { await act(async () => { fn(); await drai
 function allNodes(node: TestNode): TestNode[] { return [node, ...node.childNodes.flatMap(allNodes)]; }
 function findByClass(node: TestNode, cls: string) { return allNodes(node).filter((n) => (n.getAttribute("class")?.split(/\s+/) ?? []).includes(cls)); }
 function findByTag(node: TestNode, tag: string) { return allNodes(node).filter((n) => n.nodeName === tag.toUpperCase()); }
-/** The pointer a Social Studio session keeps for the job it is watching. */
-function pointerKey(workspaceId: string) { return `taslim:social-generation:${workspaceId}`; }
 function progressPercent() {
   return findByClass(container, "generation-progress-track")[0]?.getAttribute("aria-valuenow") ?? null;
 }
@@ -259,7 +259,7 @@ describe("Social Studio generation submissions", () => {
     await act(async () => { root.unmount(); });
     await mount();
     await submitForm();
-    await vi.waitFor(() => expect(storage.get(pointerKey(wsA.id))).toBe("saved-job-1"));
+    await vi.waitFor(() => expect(readSocialActiveJobId({ userId: "user-a", workspaceId: wsA.id })).toBe("saved-job-1"));
     expect(requests[1]).toEqual(requests[0]);
     expect(committed.size).toBe(1);
 
@@ -300,7 +300,7 @@ describe("Social Studio generation submissions", () => {
     vi.stubGlobal("window", reloadedWindow);
     await mount();
     await submitForm();
-    await vi.waitFor(() => expect(storage.get(pointerKey(wsA.id))).toBe("saved-job-2"));
+    await vi.waitFor(() => expect(readSocialActiveJobId({ userId: "user-a", workspaceId: wsA.id })).toBe("saved-job-2"));
     expect(requests[2]).toEqual(requests[1]);
     const another = findByTag(container, "BUTTON").find((button) => button.textContent?.includes("social.createAnother"));
     await settle(() => { another!.dispatchEvent({ type: "click", bubbles: true }); });
@@ -308,7 +308,7 @@ describe("Social Studio generation submissions", () => {
     await vi.waitFor(() => expect(requests).toHaveLength(4));
     expect(requests[3]).toEqual(requests[0]);
     expect(committed.size).toBe(2);
-    expect(storage.get(pointerKey(wsA.id))).toBe("saved-job-1");
+    expect(readSocialActiveJobId({ userId: "user-a", workspaceId: wsA.id })).toBe("saved-job-1");
   });
 
   it("uses a new key for an edited campaign or another account with the same workspace and brief", async () => {
@@ -336,7 +336,7 @@ describe("Social Studio generation submissions", () => {
 describe("Social Studio cancellation session semantics", () => {
   it("keeps a cancellation that settles after a workspace switch from releasing the new session's work lock", async () => {
     // Session A is watching a running Social generation and asks for it to stop.
-    storage.set(pointerKey(wsA.id), "job-a-1");
+    persistSocialActiveJobId({ userId: "user-a", workspaceId: wsA.id }, "job-a-1");
     harness.api.getGenerationJob.mockResolvedValue(job({ progressPercent: 10 }));
     await mount();
     await runTimers();
@@ -370,7 +370,7 @@ describe("Social Studio cancellation session semantics", () => {
 
   it("discards a cancellation response that settles after the session was replaced and restored", async () => {
     // Session A asks to stop job-a-1 while it is at 10%.
-    storage.set(pointerKey(wsA.id), "job-a-1");
+    persistSocialActiveJobId({ userId: "user-a", workspaceId: wsA.id }, "job-a-1");
     let frame = 0;
     const restoreA = job({ progressPercent: 10 });
     const authoritative = job({ progressPercent: 55 });
@@ -401,7 +401,7 @@ describe("Social Studio cancellation session semantics", () => {
     expect(progressPercent()).toBe("55");
   });
   it("keeps a cancellation from an old account from unlocking a new account in the same workspace", async () => {
-    storage.set(pointerKey(wsA.id), "job-a-1");
+    persistSocialActiveJobId({ userId: "user-a", workspaceId: wsA.id }, "job-a-1");
     harness.api.getGenerationJob.mockResolvedValue(job({ progressPercent: 10 }));
     await mount();
     await runTimers();

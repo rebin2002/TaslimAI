@@ -8,7 +8,8 @@ describe("Presentation Studio route authentication boundary", () => {
     expect(source).toContain('import { internalReturnPath, requireAuthenticatedPage } from "@/lib/serverAuth";');
     expect(source).toContain('export const dynamic = "force-dynamic";');
     expect(source).toContain('await requireAuthenticatedPage(internalReturnPath("/create/presentation", query));');
-    expect(source).toContain("return <ProtectedPage><PresentationStudioView /></ProtectedPage>");
+    expect(source).toContain('import { PresentationRevokedSessionAlert, PresentationStudioView } from "@/components/PresentationStudioView";');
+    expect(source).toContain("return <ProtectedPage sessionInvalidatedContent={<PresentationRevokedSessionAlert />}><PresentationStudioView /></ProtectedPage>;");
   });
 
   it("keeps the studio selection promised to a signed-out visitor", () => {

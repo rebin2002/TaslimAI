@@ -94,7 +94,7 @@ test.describe("Movie Studio V2 operational browser contracts", () => {
           level: 1,
         }),
       ).toBeVisible({ timeout: 20_000 });
-      await expect(page.locator("main.movie-workspace-main")).toBeVisible();
+      await expect(page.locator(".movie-workspace-main")).toBeVisible();
       if (room === "QC") {
         await expect(page.locator('[aria-label="Delivery verdict"]')).toBeVisible();
         await expect(page.getByText("Not ready for delivery", { exact: true })).toBeVisible();
