@@ -770,6 +770,40 @@ public sealed class ProviderResilienceTests
     }
 
     [Fact]
+    public async Task Dirty_not_dispatched_evidence_keeps_its_estimate_and_requires_reconciliation()
+    {
+        using var job = new ResilienceJob();
+        await job.SeedAsync();
+        var store = job.Services.GetRequiredService<IProviderResilienceStore>();
+        var now = DateTime.UtcNow;
+        var prior = await store.StartAttemptAsync(job.Id, job.Token, job.Key, "movie.generate", "primary", 1,
+            false, false, now, reservedCostUsd: 0.80m);
+        await store.CompleteAttemptAsync(prior, ProviderAttemptResultCategory.Unavailable, "NOT_SUBMITTED", 0,
+            0.80m, now, wasDispatched: false);
+        var dirty = await job.Db.GenerationProviderAttempts.SingleAsync(item => item.Id == prior.Id);
+        dirty.ActualProviderCostKnown = true;
+        dirty.ActualProviderCostUsd = 0.05m;
+        dirty.ProviderSpendReceiptDigest = new string('A', 64);
+        dirty.ProviderExecutionId = "synthetic-execution-id";
+        await job.Db.SaveChangesAsync();
+
+        var history = await store.ReadAttemptHistoryAsync(job.Id, job.Key);
+        Assert.True(history.RequiresReconciliation);
+        Assert.Null(history.LastCategory);
+        Assert.Equal(0.80m, await store.GetCumulativeEstimatedCostAsync(job.Id));
+
+        var fallback = new TestProvider("fallback", _ => Task.FromResult("unexpected"),
+            new ProviderRoutingProfile(EstimatedCostUsd: 0.20m));
+        var result = await job.ExecuteAsync([fallback], ceiling: 2);
+        Assert.Equal("PROVIDER_RECONCILIATION_REQUIRED", result.ErrorCode);
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, fallback.Calls);
+        var held = Assert.Single(await job.AttemptsAsync());
+        Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, held.Status);
+        Assert.Equal(0.80m, held.EstimatedProviderCostUsd);
+    }
+
+    [Fact]
     public async Task An_unpriced_started_attempt_on_the_same_job_blocks_a_new_execution_key()
     {
         using var job = new ResilienceJob();

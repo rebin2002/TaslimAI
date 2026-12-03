@@ -890,7 +890,7 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
             Guid token;
             await using (var db = new TaslimDbContext(options))
             {
-                await db.Database.EnsureCreatedAsync();
+                await db.Database.ExecuteSqlRawAsync(db.Database.GenerateCreateScript());
                 (jobId, token, _) = await SeedPostgresClaimGraph(db);
             }
 

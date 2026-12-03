@@ -610,6 +610,19 @@ public sealed class GenerationBudgetProjectCapTests
     }
 
     [Fact]
+    public async Task Sqlite_dirty_not_dispatched_evidence_keeps_the_estimate_in_shared_user_cap_exposure()
+    {
+        await using var connection = new SqliteConnection("DataSource=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        await VerifyDirtyNotDispatchedSharedUserCapAsync(db, CancellationToken.None);
+    }
+
+    [DisposablePostgresFact]
+    public Task PostgreSql_dirty_not_dispatched_evidence_keeps_the_estimate_in_shared_user_cap_exposure() =>
+        WithPostgresContextsAsync((db, _, _, token) => VerifyDirtyNotDispatchedSharedUserCapAsync(db, token));
+
+    [Fact]
     public async Task Concurrent_jobs_with_over_cap_queued_reservations_are_never_dispatched()
     {
         var databasePath = Path.Combine(Path.GetTempPath(), $"generation-budget-{Guid.NewGuid():N}.sqlite");
@@ -950,6 +963,55 @@ public sealed class GenerationBudgetProjectCapTests
         var db = new TaslimDbContext(options);
         db.Database.EnsureCreated();
         return db;
+    }
+
+    private static async Task VerifyDirtyNotDispatchedSharedUserCapAsync(
+        TaslimDbContext db,
+        CancellationToken cancellationToken)
+    {
+        var now = DateTime.UtcNow;
+        var fixture = CreateProjectFixture(2, now);
+        var dirtyJob = fixture.Jobs[0];
+        dirtyJob.Status = GenerationJobStatus.Failed;
+        dirtyJob.FailedAt = now;
+        var dirtyReservation = CreateReservation(dirtyJob, 0.80m, now);
+        dirtyReservation.Status = UsageTransactionStatus.Failed;
+        var requestedJob = fixture.Jobs[1];
+        var requestedReservation = CreateReservation(requestedJob, 0.30m, now);
+        var dirtyAttempt = CreateAttempt(dirtyJob, 1, 0.80m, GenerationProviderAttemptStatus.NotDispatched, now);
+        // The status claims no dispatch but contradictory actual-cost evidence makes
+        // this row potentially dispatched; the known estimate must remain held.
+        dirtyAttempt.ActualProviderCostUsd = 0.01m;
+
+        db.AddRange(fixture.Workspace, fixture.User, fixture.Project);
+        db.GenerationJobs.AddRange(fixture.Jobs);
+        db.UsageTransactions.AddRange(dirtyReservation, requestedReservation);
+        db.GenerationProviderAttempts.Add(dirtyAttempt);
+        await db.SaveChangesAsync(cancellationToken);
+
+        var service = CreateService(db, new GenerationBudgetOptions
+        {
+            Enabled = true,
+            UserEstimatedCostCeilingUsd = 1m,
+        });
+        var rejected = await Assert.ThrowsAsync<GenerationBudgetRejectedException>(() =>
+            service.BeginAttemptAsync(requestedJob, "synthetic", "provider-neutral", Estimate(0.30m, now), cancellationToken));
+        Assert.Equal("USER_COST_CAP_EXCEEDED", rejected.Code);
+        Assert.False(await db.GenerationProviderAttempts.AnyAsync(
+            attempt => attempt.GenerationJobId == requestedJob.Id, cancellationToken));
+
+        // With all contradictory fields cleared, the same preallocated estimate is a
+        // clean proof of non-dispatch and no longer counts as a provider attempt. The
+        // failed original reservation is terminal, so the new request is admitted.
+        dirtyAttempt.ActualProviderCostUsd = null;
+        await db.SaveChangesAsync(cancellationToken);
+        await service.BeginAttemptAsync(
+            requestedJob, "synthetic", "provider-neutral", Estimate(0.30m, now), cancellationToken);
+        Assert.Equal(GenerationProviderAttemptStatus.Started,
+            await db.GenerationProviderAttempts.AsNoTracking()
+                .Where(attempt => attempt.GenerationJobId == requestedJob.Id)
+                .Select(attempt => attempt.Status)
+                .SingleAsync(cancellationToken));
     }
 
     private sealed record ProjectBudgetFixture(

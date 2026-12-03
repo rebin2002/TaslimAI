@@ -200,8 +200,9 @@ public sealed class GenerationBudgetService(
             };
 
         var priorAttempts = await db.GenerationProviderAttempts.AsNoTracking().Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
-        if (priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched
-            && !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
+        if (priorAttempts.Any(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)
+                && (item.Status == GenerationProviderAttemptStatus.NotDispatched
+                    || !ProviderSpendReceiptValidation.IsPersistedAndValid(item))))
         {
             if (attemptStart is not null) await attemptStart.RollbackAsync(cancellationToken);
             throw new GenerationBudgetRejectedException(
@@ -209,13 +210,13 @@ public sealed class GenerationBudgetService(
                 "A matching provider receipt proving final cost or no spend is unavailable. The reservation remains held and this job cannot start another provider attempt.");
         }
         var nextAttemptNumber = priorAttempts.Count == 0 ? 1 : priorAttempts.Max(item => item.AttemptNumber) + 1;
-        var cumulativeProviderCost = priorAttempts.Sum(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
+        var cumulativeProviderCost = priorAttempts.Sum(item => ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)
             ? 0m
             : ProviderSpendReceiptValidation.IsPersistedAndValid(item)
                 ? item.ActualProviderCostUsd.GetValueOrDefault()
                 : item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd.GetValueOrDefault() : 0m);
         var snapshot = new GenerationBudgetSnapshot(
-            priorAttempts.Count(item => item.Status != GenerationProviderAttemptStatus.NotDispatched),
+            priorAttempts.Count(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)),
             cumulativeProviderCost,
             await ScopeCostWithPendingReservationsAsync(
                 db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId),
@@ -258,7 +259,8 @@ public sealed class GenerationBudgetService(
         if (string.IsNullOrWhiteSpace(accountScopeKey) || accountScopeKey.Length > 180 || accountScopeKey.Any(char.IsControl))
             accountScopeKey = null;
         var canVerifySpend = accountScopeKey is not null && verifierCount == 1;
-        var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item => item.Status != GenerationProviderAttemptStatus.NotDispatched);
+        var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item =>
+            !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
         if (verifierCount > 1 || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt))
             throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (!canVerifySpend)
@@ -719,12 +721,13 @@ public sealed class GenerationBudgetService(
         // Until a possibly-dispatched attempt exists, the pending usage row is the
         // durable exposure for that queued job. Once dispatch may have happened, the
         // attempt carries the original held amount, so including both would double-count.
+        var attemptsWithPossibleDispatch = attempts
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression);
         var queuedCandidates = reservations.Where(reservation =>
                 reservation.Status == UsageTransactionStatus.Pending
                 && (reservation.GenerationJobId == null || reservation.GenerationJobId != currentJobId)
-                && !db.GenerationProviderAttempts.Any(attempt =>
-                    attempt.GenerationJobId == reservation.GenerationJobId
-                    && attempt.Status != GenerationProviderAttemptStatus.NotDispatched));
+                && !attemptsWithPossibleDispatch.Any(attempt =>
+                    attempt.GenerationJobId == reservation.GenerationJobId));
         if (failOnUnknownExposure && await queuedCandidates.AnyAsync(reservation =>
                 !reservation.ReservedAt.HasValue
                 || !reservation.EstimatedProviderCostUsd.HasValue
@@ -780,7 +783,7 @@ public sealed class GenerationBudgetService(
         var heldEstimates = new Dictionary<Guid, decimal>();
         foreach (var attempt in distinctAttempts)
         {
-            if (attempt.Status == GenerationProviderAttemptStatus.NotDispatched) continue;
+            if (ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)) continue;
 
             if (attempt.Currency == UsageCurrencies.Usd
                 && ProviderSpendReceiptValidation.TryGetPersistedReceipt(attempt) is not null)
@@ -824,8 +827,8 @@ public sealed class GenerationBudgetService(
         var heldTotal = estimateIds.Length == 0
             ? 0m
             : await attempts.AsNoTracking()
+                .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
                 .Where(attempt => estimateIds.Contains(attempt.Id)
-                    && attempt.Status != GenerationProviderAttemptStatus.NotDispatched
                     && attempt.EstimatedProviderCostKnown
                     && attempt.EstimatedProviderCostUsd.HasValue
                     && attempt.EstimatedProviderCostUsd.Value >= 0m)

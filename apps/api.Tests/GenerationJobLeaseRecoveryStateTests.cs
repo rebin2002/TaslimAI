@@ -453,11 +453,15 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
     }
 
     [Theory]
-    [InlineData(GenerationProviderAttemptStatus.Rejected, false, true)]
-    [InlineData(GenerationProviderAttemptStatus.Cancelled, true, true)]
-    [InlineData(GenerationProviderAttemptStatus.Cancelled, false, false)]
+    [InlineData(GenerationProviderAttemptStatus.Rejected, false, true, null)]
+    [InlineData(GenerationProviderAttemptStatus.Cancelled, true, true, null)]
+    [InlineData(GenerationProviderAttemptStatus.Cancelled, false, false, null)]
+    [InlineData(GenerationProviderAttemptStatus.NotDispatched, true, true, null)]
+    [InlineData(GenerationProviderAttemptStatus.NotDispatched, false, true, "actual-cost")]
+    [InlineData(GenerationProviderAttemptStatus.NotDispatched, false, true, "receipt-digest")]
+    [InlineData(GenerationProviderAttemptStatus.NotDispatched, false, true, "provider-execution-id")]
     public async Task Unverified_attempt_status_cost_or_previous_claim_does_not_prove_safe_recovery(
-        GenerationProviderAttemptStatus status, bool knownZero, bool sameClaim)
+        GenerationProviderAttemptStatus status, bool knownZero, bool sameClaim, string? malformedEvidence)
     {
         using var isolatedFactory = new GenerationJobLeaseRecoveryStateFactory();
         using var client = isolatedFactory.CreateClient();
@@ -474,14 +478,21 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
             tracked.Status = GenerationJobStatus.Running;
             tracked.StartedAt = now.AddMinutes(-5);
             tracked.ClaimExpiresAt = now.AddMinutes(-1);
-            db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+            var attempt = new GenerationProviderAttempt
             {
                 Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = priorClaimToken,
                 IdempotencyKey = $"generation:{job.Id:N}:control", Capability = GenerationJobTypes.ResearchGenerate,
                 Provider = "synthetic-provider", AttemptNumber = 1, Status = status, ResultClassification = status.ToString(),
                 ActualProviderCostKnown = knownZero, ActualProviderCostUsd = knownZero ? 0m : null,
                 FinalizationKey = $"generation:{job.Id:N}:control", StartedAt = now.AddMinutes(-4), CompletedAt = now.AddMinutes(-3),
-            });
+            };
+            switch (malformedEvidence)
+            {
+                case "actual-cost": attempt.ActualProviderCostUsd = 0.19m; break;
+                case "receipt-digest": attempt.ProviderSpendReceiptDigest = new string('C', 64); break;
+                case "provider-execution-id": attempt.ProviderExecutionId = "synthetic-submission-evidence"; break;
+            }
+            db.GenerationProviderAttempts.Add(attempt);
             await db.SaveChangesAsync();
             if (sameClaim)
             {
@@ -734,7 +745,10 @@ public sealed class GenerationJobLeaseRecoveryStateTests : IClassFixture<Generat
 
     private static async Task<HttpResponseMessage> SendWithCsrfAsync(HttpClient client, HttpMethod method, string path, object? payload, string? idempotencyKey = null)
     {
-        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var csrfResponse = await client.GetAsync("/api/auth/csrf");
+        Assert.True(csrfResponse.IsSuccessStatusCode,
+            $"CSRF endpoint returned {(int)csrfResponse.StatusCode}: {await csrfResponse.Content.ReadAsStringAsync()}");
+        var csrf = await csrfResponse.Content.ReadFromJsonAsync<JsonElement>();
         using var request = new HttpRequestMessage(method, path)
         {
             Content = payload is null ? null : JsonContent.Create(payload),

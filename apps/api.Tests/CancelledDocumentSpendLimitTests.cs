@@ -68,15 +68,15 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
                 Status = UsageTransactionStatus.Cancelled, CreatedAt = reservedAt,
             });
             AddAttempt(seed, cancelled.Job, 1, 0.30m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled,
-                startedAt: reservedAt, completedAt: now);
+                startedAt: reservedAt, completedAt: now, verifiedReceipt: true);
             AddAttempt(seed, cancelled.Job, 2, 0.10m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled,
-                startedAt: reservedAt, completedAt: now);
-            // Only a confirmed, nonnegative USD receipt is eligible, matching the established
-            // cancelled-Presentation path; unknown, malformed, and non-USD reports are not amounts.
-            AddAttempt(seed, cancelled.Job, 3, 5m, false, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now);
-            AddAttempt(seed, cancelled.Job, 4, null, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now);
-            AddAttempt(seed, cancelled.Job, 5, 9m, true, "EUR", GenerationProviderAttemptStatus.Cancelled, reservedAt, now);
-            AddAttempt(seed, cancelled.Job, 6, -3m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now);
+                startedAt: reservedAt, completedAt: now, verifiedReceipt: true);
+            // Only a confirmed, nonnegative USD receipt can replace its estimate; malformed,
+            // unknown, and non-USD adapter values leave the conservative estimate held.
+            AddAttempt(seed, cancelled.Job, 3, 5m, false, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now, estimatedUsd: 0.02m);
+            AddAttempt(seed, cancelled.Job, 4, null, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now, estimatedUsd: 0.02m);
+            AddAttempt(seed, cancelled.Job, 5, 9m, true, "EUR", GenerationProviderAttemptStatus.Cancelled, reservedAt, now, estimatedUsd: 0.02m);
+            AddAttempt(seed, cancelled.Job, 6, -3m, true, UsageCurrencies.Usd, GenerationProviderAttemptStatus.Cancelled, reservedAt, now, estimatedUsd: 0.02m);
 
             // A customer refund remains a separate ledger fact. The completed attempt is already
             // represented by the Refunded usage row and must not be counted again from its attempt.
@@ -101,12 +101,12 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
             });
             await seed.SaveChangesAsync();
 
-            // Valid cancelled receipts ($0.30 + $0.10) plus an already-refunded provider cost
-            // ($0.15) reach exactly $0.55. Equality is admitted; any positive increment is denied.
+            // Valid cancelled receipts ($0.30 + $0.10), held estimates ($0.02 x 4), and an
+            // already-refunded provider cost ($0.15) reach exactly $0.63. Equality is admitted.
             foreach (var (settings, rejection) in new[]
             {
-                (new UsageControlOptions { GuardrailsEnabled = true, DailyWorkspaceProviderCostCeilingUsd = 0.55m }, "DAILY_COST_CEILING_EXCEEDED"),
-                (new UsageControlOptions { GuardrailsEnabled = true, MonthlyWorkspaceProviderCostCeilingUsd = 0.55m }, "MONTHLY_COST_CEILING_EXCEEDED"),
+                (new UsageControlOptions { GuardrailsEnabled = true, DailyWorkspaceProviderCostCeilingUsd = 0.63m }, "DAILY_COST_CEILING_EXCEEDED"),
+                (new UsageControlOptions { GuardrailsEnabled = true, MonthlyWorkspaceProviderCostCeilingUsd = 0.63m }, "MONTHLY_COST_CEILING_EXCEEDED"),
             })
             {
                 var control = Control(seed, settings);
@@ -150,13 +150,13 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
             UsageTransactionStatus.Cancelled, OriginalEstimate, "{\"quote\":\"old-document-quote\"}");
         // The receipt was delivered in the current date/month, but the spend remains attributed to
         // the original reservation period and must not slide into either current workspace window.
-        AddAttempt(seed, old.Job, 1, 0.80m, true, UsageCurrencies.Usd,
-            GenerationProviderAttemptStatus.Cancelled, oldReservationAt, now);
+            AddAttempt(seed, old.Job, 1, 0.80m, true, UsageCurrencies.Usd,
+                GenerationProviderAttemptStatus.Cancelled, oldReservationAt, now, verifiedReceipt: true);
 
         var currentUnknown = AddDocumentReservation(seed, user, workspace, now.AddMinutes(-1),
             UsageTransactionStatus.Cancelled, 0.05m, "{\"quote\":\"unknown-document\"}");
-        AddAttempt(seed, currentUnknown.Job, 1, 0.95m, false, UsageCurrencies.Usd,
-            GenerationProviderAttemptStatus.Cancelled, now.AddMinutes(-1), now);
+            AddAttempt(seed, currentUnknown.Job, 1, 0.95m, false, UsageCurrencies.Usd,
+                GenerationProviderAttemptStatus.Cancelled, now.AddMinutes(-1), now, estimatedUsd: 0.05m);
         await seed.SaveChangesAsync();
 
         var daily = Control(seed, new UsageControlOptions
@@ -222,17 +222,33 @@ public sealed class CancelledDocumentSpendLimitTests : IAsyncLifetime
     }
 
     private static void AddAttempt(TaslimDbContext db, GenerationJob job, int number, decimal? actual,
-        bool known, string currency, GenerationProviderAttemptStatus status, DateTime startedAt, DateTime completedAt)
+        bool known, string currency, GenerationProviderAttemptStatus status, DateTime startedAt, DateTime completedAt,
+        decimal? estimatedUsd = null, bool verifiedReceipt = false)
     {
         var key = $"synthetic-document:{job.Id:N}:{number}";
-        db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+        var attempt = new GenerationProviderAttempt
         {
             Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = job.ConcurrencyToken,
             IdempotencyKey = key, FinalizationKey = key, Capability = GenerationJobTypes.DocumentGenerate,
             AttemptNumber = number, Provider = "synthetic", Model = "synthetic-model", Status = status,
             ResultClassification = status.ToString(), ActualProviderCostUsd = actual, ActualProviderCostKnown = known,
+            EstimatedProviderCostUsd = estimatedUsd, EstimatedProviderCostKnown = estimatedUsd.HasValue,
             Currency = currency, StartedAt = startedAt, CompletedAt = completedAt,
-        });
+        };
+        if (verifiedReceipt)
+        {
+            attempt.ProviderAccountKey = $"synthetic-account:{job.WorkspaceId:N}";
+            attempt.ProviderSpendReceiptVerified = true;
+            attempt.ProviderSpendReceiptId = key;
+            attempt.ProviderSpendReceiptDigest = new string('A', 64);
+            attempt.ProviderSpendReceiptKind = actual == 0m
+                ? ProviderSpendReceiptKind.ExplicitNoSpend.ToString()
+                : ProviderSpendReceiptKind.FinalCost.ToString();
+            attempt.ProviderSpendReceiptCurrency = currency;
+            attempt.ProviderSpendReceiptSource = ProviderSpendReceiptSource.AuthenticatedProviderResponse.ToString();
+            attempt.ProviderSpendReceiptVerifiedAt = completedAt;
+        }
+        db.GenerationProviderAttempts.Add(attempt);
     }
 
     private static UsageCostControl Control(TaslimDbContext db, UsageControlOptions settings) => new(
