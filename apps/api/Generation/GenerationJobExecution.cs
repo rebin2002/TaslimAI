@@ -137,26 +137,7 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
             job.ProjectId,
             null,
             $"generation:{job.Id:N}",
-            string.Equals(job.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
-                ? UsageFeature.Image
-                : string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-                    ? UsageFeature.Document
-                    : string.Equals(job.JobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
-                        ? UsageFeature.Presentation
-                        : string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-                            ? UsageFeature.Research
-                            : (string.Equals(job.JobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
-                                || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(job.JobType))
-                                    ? UsageFeature.Voice
-                                    : string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-                                    ? UsageFeature.Music
-                                    : string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
-                                        ? UsageFeature.Social
-                                        : GenerationJobTypes.MovieSoundTypes.Contains(job.JobType)
-                                            ? UsageFeature.Movie
-                                        : GenerationJobTypes.MovieTypes.Contains(job.JobType)
-                                            ? UsageFeature.Movie
-                                            : UsageFeature.Generation,
+            GenerationJobUsageFeatureMapper.ForJobType(job.JobType),
             cancellationToken,
             job.Id,
             estimatedProviderCostUsd,

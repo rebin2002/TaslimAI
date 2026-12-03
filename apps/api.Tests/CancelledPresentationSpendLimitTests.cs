@@ -29,6 +29,7 @@ public sealed class CancelledPresentationSpendLimitTests
         var otherWorkspace = AddWorkspace(db);
         var today = DateTime.UtcNow.Date;
         var previousDay = today.AddDays(-1);
+        var currentAttemptStartedAt = DateTime.UtcNow.AddSeconds(-2);
 
         var job = AddJob(db, user, workspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled);
         // Even a second historical reservation that points at this job cannot multiply an attempt.
@@ -45,7 +46,9 @@ public sealed class CancelledPresentationSpendLimitTests
         AddAttempt(db, AddJob(db, user, workspace, previousDay, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, 0.1m, 0.1m);
         AddAttempt(db, AddJob(db, user, workspace, today.AddMonths(-2), GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 5m);
         AddAttempt(db, AddJob(db, user, otherWorkspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Cancelled), 1, null, 25m);
-        AddAttempt(db, AddJob(db, user, workspace, today, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled), 1, null, 12m);
+        var documentJob = AddJob(db, user, workspace, previousDay, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        AddAttempt(db, documentJob, 1, 12m, 99m, costKnown: false);
+        db.GenerationProviderAttempts.Local.Single(item => item.GenerationJobId == documentJob.Id).StartedAt = currentAttemptStartedAt;
         // This completed job already has its cost on the normal ledger. A cancelled attempt from
         // the same job does not add that expense again.
         var completedJob = AddJob(db, user, workspace, today, GenerationJobTypes.PresentationGenerate, UsageTransactionStatus.Completed, 0.04m);
@@ -70,7 +73,7 @@ public sealed class CancelledPresentationSpendLimitTests
             });
         await db.SaveChangesAsync();
 
-        const decimal daily = 4.54m;
+        const decimal daily = 16.54m;
         var monthly = daily + (previousDay.Month == today.Month ? 0.1m : 0m);
         foreach (var (settings, rejection) in new[]
         {
@@ -319,6 +322,224 @@ public sealed class CancelledPresentationSpendLimitTests
             await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", admin);
             await drop.ExecuteNonQueryAsync();
         }
+    }
+
+    [Fact]
+    public async Task Non_presentation_cancelled_spend_preserves_receipts_estimates_provenance_and_dispatch_proofs()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        await CheckNonPresentationCancelledSpendAsync(db);
+    }
+
+    [DisposablePostgresFact]
+    public async Task PostgreSql_18_non_presentation_cancelled_spend_blocks_a_second_paid_request_at_cap()
+    {
+        var connection = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
+        var schema = $"cancelled_generation_spend_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(connection);
+        await admin.OpenAsync();
+        await using (var versionCommand = new NpgsqlCommand("SHOW server_version_num", admin))
+        {
+            var versionText = Convert.ToString(await versionCommand.ExecuteScalarAsync());
+            Assert.True(int.TryParse(versionText, out var version) && version >= 180000 && version < 190000,
+                $"The cancellation-cap qualification requires PostgreSQL 18; connected server reported '{versionText}'.");
+        }
+        await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", admin))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema, Pooling = false }.ConnectionString;
+            await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options);
+            await db.Database.ExecuteSqlRawAsync(db.Database.GenerateCreateScript());
+            await CheckNonPresentationCancelledSpendAsync(db);
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", admin);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task CheckNonPresentationCancelledSpendAsync(TaslimDbContext db)
+    {
+        var user = AddUser(db);
+        var otherUser = AddUser(db);
+        var workspace = AddWorkspace(db);
+        var lateReservationWorkspace = AddWorkspace(db);
+        var now = DateTime.UtcNow;
+        var priorMonth = now.AddMonths(-1);
+        var currentAttemptStartedAt = now.AddSeconds(-2);
+        var monthStart = new DateTime(now.Year, now.Month, 1, 0, 0, 0, DateTimeKind.Utc);
+        var priorMonthEnd = monthStart.AddTicks(-1);
+        var projectId = Guid.NewGuid();
+        var otherProjectId = Guid.NewGuid();
+        var lateReservationProjectId = Guid.NewGuid();
+        db.Projects.AddRange(
+            new Project { Id = projectId, WorkspaceId = workspace, Name = "Cancellation scope", CreatedAt = now, UpdatedAt = now },
+            new Project { Id = otherProjectId, WorkspaceId = workspace, Name = "Mismatched cancellation scope", CreatedAt = now, UpdatedAt = now },
+            new Project { Id = lateReservationProjectId, WorkspaceId = lateReservationWorkspace, Name = "Late reservation scope", CreatedAt = now, UpdatedAt = now });
+
+        void SetProject(GenerationJob job, Guid id, DateTime? reservationCreatedAt = null)
+        {
+            job.ProjectId = id;
+            var reservation = db.UsageTransactions.Local.Single(item =>
+                item.GenerationJobId == job.Id && item.RequestId == $"generation:{job.Id:N}");
+            reservation.ProjectId = id;
+            if (reservationCreatedAt.HasValue) reservation.CreatedAt = reservationCreatedAt.Value;
+        }
+
+        GenerationProviderAttempt AttemptFor(GenerationJob job) =>
+            db.GenerationProviderAttempts.Local.Single(item => item.GenerationJobId == job.Id);
+
+        void MarkVerified(GenerationProviderAttempt attempt, decimal cost, DateTime verifiedAt)
+        {
+            attempt.Provider = "synthetic";
+            attempt.ProviderAccountKey = "synthetic-document-account";
+            attempt.ActualProviderCostUsd = cost;
+            attempt.ActualProviderCostKnown = true;
+            attempt.Currency = UsageCurrencies.Usd;
+            attempt.ProviderSpendReceiptVerified = true;
+            attempt.ProviderSpendReceiptId = $"synthetic-receipt:{attempt.Id:N}";
+            attempt.ProviderSpendReceiptDigest = new string('A', 64);
+            attempt.ProviderSpendReceiptKind = nameof(ProviderSpendReceiptKind.FinalCost);
+            attempt.ProviderSpendReceiptCurrency = UsageCurrencies.Usd;
+            attempt.ProviderSpendReceiptSource = nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse);
+            attempt.ProviderSpendReceiptVerifiedAt = verifiedAt;
+        }
+
+        var verifiedJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(verifiedJob, projectId);
+        AddAttempt(db, verifiedJob, 1, 0.25m, 0.50m);
+        var verifiedAttempt = AttemptFor(verifiedJob);
+        verifiedAttempt.Status = GenerationProviderAttemptStatus.NotDispatched;
+        verifiedAttempt.StartedAt = currentAttemptStartedAt;
+        MarkVerified(verifiedAttempt, 0.50m, currentAttemptStartedAt);
+        var verifiedReservation = db.UsageTransactions.Local.Single(item =>
+            item.GenerationJobId == verifiedJob.Id && item.RequestId == $"generation:{verifiedJob.Id:N}");
+        verifiedReservation.ProviderCostUsd = 0.50m;
+        verifiedReservation.ProviderCostKnown = true;
+        verifiedReservation.IsBillable = false;
+        verifiedReservation.ChargedAmount = 0m;
+
+        // Noncanonical same-feature aliases and a same-request other-feature alias must not multiply spend.
+        db.UsageTransactions.AddRange(
+            new UsageTransaction
+            {
+                Id = Guid.NewGuid(), WorkspaceId = workspace, UserId = user, ProjectId = projectId,
+                GenerationJobId = verifiedJob.Id, CreatedAt = now, RequestId = $"legacy:{verifiedJob.Id:N}",
+                Feature = UsageFeature.Document, Status = UsageTransactionStatus.Cancelled,
+            },
+            new UsageTransaction
+            {
+                Id = Guid.NewGuid(), WorkspaceId = workspace, UserId = user, ProjectId = projectId,
+                GenerationJobId = verifiedJob.Id, CreatedAt = now, RequestId = $"generation:{verifiedJob.Id:N}",
+                Feature = UsageFeature.Generation, Status = UsageTransactionStatus.Cancelled,
+            });
+
+        var estimateJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(estimateJob, projectId);
+        AddAttempt(db, estimateJob, 1, 0.40m, 99m, costKnown: false);
+        AttemptFor(estimateJob).Status = GenerationProviderAttemptStatus.NotDispatched;
+        AttemptFor(estimateJob).StartedAt = currentAttemptStartedAt;
+
+        var executionIdJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(executionIdJob, projectId);
+        AddAttempt(db, executionIdJob, 1, 0.30m, null);
+        AttemptFor(executionIdJob).Status = GenerationProviderAttemptStatus.NotDispatched;
+        AttemptFor(executionIdJob).ProviderExecutionId = "synthetic-provider-execution";
+        AttemptFor(executionIdJob).StartedAt = currentAttemptStartedAt;
+
+        var spendPendingJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(spendPendingJob, projectId);
+        AddAttempt(db, spendPendingJob, 1, 0.20m, 9m, costKnown: false);
+        AttemptFor(spendPendingJob).Status = GenerationProviderAttemptStatus.SpendPending;
+        AttemptFor(spendPendingJob).StartedAt = currentAttemptStartedAt;
+
+        // Preallocated attempt keys, selected provider/account, and an estimate are not contradictory evidence.
+        var cleanNotDispatchedJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(cleanNotDispatchedJob, projectId);
+        AddAttempt(db, cleanNotDispatchedJob, 1, 5m, null);
+        AttemptFor(cleanNotDispatchedJob).Status = GenerationProviderAttemptStatus.NotDispatched;
+        AttemptFor(cleanNotDispatchedJob).Provider = "synthetic";
+        AttemptFor(cleanNotDispatchedJob).ProviderAccountKey = "synthetic-clean-account";
+        AttemptFor(cleanNotDispatchedJob).StartedAt = currentAttemptStartedAt;
+
+        // A Pending reservation and its Started attempt are counted through the ordinary Pending path once.
+        var pendingJob = AddJob(db, user, workspace, now, GenerationJobTypes.DocumentGenerate,
+            UsageTransactionStatus.Pending, reservedProviderCostUsd: 0.70m);
+        SetProject(pendingJob, projectId);
+        AddAttempt(db, pendingJob, 1, 0.70m, null);
+        AttemptFor(pendingJob).Status = GenerationProviderAttemptStatus.Started;
+        AttemptFor(pendingJob).StartedAt = currentAttemptStartedAt;
+
+        // This otherwise receipt-backed attempt is ignored for the job's workspace/user scopes because
+        // the canonical reservation's project provenance contradicts the durable job.
+        var wrongProjectJob = AddJob(db, user, workspace, priorMonth, GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(wrongProjectJob, projectId);
+        db.UsageTransactions.Local.Single(item =>
+            item.GenerationJobId == wrongProjectJob.Id && item.RequestId == $"generation:{wrongProjectJob.Id:N}").ProjectId = otherProjectId;
+        AddAttempt(db, wrongProjectJob, 1, 100m, 101m, costKnown: false);
+        AttemptFor(wrongProjectJob).Status = GenerationProviderAttemptStatus.SpendPending;
+        AttemptFor(wrongProjectJob).StartedAt = currentAttemptStartedAt;
+
+        // A canonical reservation re-keyed/created after the attempt remains attributed to the
+        // previous month, not the current daily or monthly window.
+        var lateReservationJob = AddJob(db, otherUser, lateReservationWorkspace, priorMonthEnd,
+            GenerationJobTypes.DocumentGenerate, UsageTransactionStatus.Cancelled);
+        SetProject(lateReservationJob, lateReservationProjectId, now);
+        AddAttempt(db, lateReservationJob, 1, 0.01m, 0.05m);
+        AttemptFor(lateReservationJob).Status = GenerationProviderAttemptStatus.NotDispatched;
+        AttemptFor(lateReservationJob).StartedAt = priorMonthEnd;
+        MarkVerified(AttemptFor(lateReservationJob), 0.05m, priorMonthEnd);
+
+        await db.SaveChangesAsync();
+
+        const decimal expectedExposure = 2.10m; // $0.50 receipt + $0.40/$0.30/$0.20 possible spend + $0.70 Pending.
+        var caps = new GenerationCostGuardrailService(db, Options.Create(new GenerationBudgetOptions
+        {
+            Enabled = true,
+            WorkspaceInternalSafetyCeilingUsd = expectedExposure,
+            UserEstimatedCostCeilingUsd = expectedExposure,
+            ProjectEstimatedCostCeilingUsd = expectedExposure,
+        }));
+        var atLimit = await caps.EvaluateAsync(user, workspace, projectId,
+            new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, "synthetic", now, "document-test", []), true);
+        Assert.True(atLimit.Allowed);
+        Assert.Equal(expectedExposure, atLimit.WorkspaceCap!.UsedUsd);
+        Assert.Equal(expectedExposure, atLimit.UserCap!.UsedUsd);
+        Assert.Equal(expectedExposure, atLimit.ProjectCap!.UsedUsd);
+        Assert.False((await caps.EvaluateAsync(user, workspace, projectId,
+            new GenerationCostEstimate(true, 0.00000001m, UsageCurrencies.Usd, "synthetic", now, "document-test", []), true)).Allowed);
+
+        var windowOptions = new UsageControlOptions
+        {
+            GuardrailsEnabled = true,
+            DailyWorkspaceProviderCostCeilingUsd = expectedExposure,
+            MonthlyWorkspaceProviderCostCeilingUsd = expectedExposure,
+        };
+        var dailyControl = new UsageCostControl(db, Options.Create(windowOptions), NullLogger<UsageCostControl>.Instance);
+        Assert.True((await dailyControl.CheckPreflightAsync(workspace, UsageFeature.Document, 0m)).Allowed);
+        Assert.Equal("DAILY_COST_CEILING_EXCEEDED",
+            (await dailyControl.CheckPreflightAsync(workspace, UsageFeature.Document, 0.00000001m)).RejectionCode);
+        var monthlyControl = new UsageCostControl(db, Options.Create(new UsageControlOptions
+        {
+            GuardrailsEnabled = true,
+            MonthlyWorkspaceProviderCostCeilingUsd = expectedExposure,
+        }), NullLogger<UsageCostControl>.Instance);
+        Assert.Equal("MONTHLY_COST_CEILING_EXCEEDED",
+            (await monthlyControl.CheckPreflightAsync(workspace, UsageFeature.Document, 0.00000001m)).RejectionCode);
+
+        var lateReservationControl = new UsageCostControl(db, Options.Create(new UsageControlOptions
+        {
+            GuardrailsEnabled = true,
+            DailyWorkspaceProviderCostCeilingUsd = 0.05m,
+            MonthlyWorkspaceProviderCostCeilingUsd = 0.05m,
+        }), NullLogger<UsageCostControl>.Instance);
+        Assert.True((await lateReservationControl.CheckPreflightAsync(lateReservationWorkspace, UsageFeature.Document, 0m)).Allowed);
+        Assert.True((await lateReservationControl.CheckPreflightAsync(lateReservationWorkspace, UsageFeature.Document, 0.00000001m)).Allowed);
     }
 
     private static Guid AddWorkspace(TaslimDbContext db)

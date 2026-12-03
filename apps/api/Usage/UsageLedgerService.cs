@@ -88,8 +88,9 @@ public sealed class UsageCostControl(
 
     private async Task<(decimal Cost, bool HasUnknown)> ProviderCostForWindowAsync(Guid workspaceId, DateTime start, DateTime end, CancellationToken cancellationToken)
     {
-        var window = db.UsageTransactions.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.CreatedAt >= start && row.CreatedAt < end);
+        var reservations = db.UsageTransactions.AsNoTracking()
+            .Where(row => row.WorkspaceId == workspaceId);
+        var window = reservations.Where(row => row.CreatedAt >= start && row.CreatedAt < end);
         var amounts = window.Select(row => new
         {
             Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed
@@ -99,9 +100,8 @@ public sealed class UsageCostControl(
                 && (row.Status == UsageTransactionStatus.Pending ? !row.EstimatedProviderCostUsd.HasValue : !row.ProviderCostKnown),
         });
         var rows = await amounts.ToListAsync(cancellationToken);
-        var cancellationHistory = db.UsageTransactions.AsNoTracking().Where(row => row.WorkspaceId == workspaceId);
-        var cancelled = await CancelledPresentationSpend.ForCancelledReservations(db, cancellationHistory, start, end)
-            .ToListAsync(cancellationToken);
+        var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
+            db, reservations, start, end, cancellationToken);
         return (rows.Sum(row => row.Cost) + cancelled.Sum(row => row.KnownCostUsd),
             rows.Any(row => row.Unknown) || cancelled.Any(row => row.Unknown));
     }
