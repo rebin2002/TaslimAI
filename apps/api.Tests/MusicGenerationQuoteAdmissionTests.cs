@@ -5,8 +5,10 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
+using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Xunit;
@@ -34,6 +36,12 @@ public sealed class MusicQuoteAdmissionApiFactory(
         builder.UseSetting("GenerationCostPricing:Source", "synthetic-test-fixture-only");
         if (configureRate)
             builder.UseSetting($"GenerationCostPricing:Providers:{ProviderKey}:MusicUsdPerSecond", rate);
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IMusicGenerationProvider>();
+            services.AddSingleton<IMusicGenerationProvider>(new QuoteAdmissionMusicProvider("test-music"));
+            services.AddSingleton<IMusicGenerationProvider>(new QuoteAdmissionMusicProvider("unpriced-test-music"));
+        });
     }
 }
 
@@ -159,4 +167,14 @@ public sealed class MusicGenerationQuoteAdmissionTests
         });
         return await client.SendAsync(request);
     }
+}
+
+internal sealed class QuoteAdmissionMusicProvider(string key) : IMusicGenerationProvider
+{
+    public string Key { get; } = key;
+
+    public Task<MusicProviderResult> GenerateAsync(
+        MusicGenerationInput request,
+        CancellationToken cancellationToken = default)
+        => throw new InvalidOperationException("The quote-admission test provider must never be invoked.");
 }

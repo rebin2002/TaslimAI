@@ -77,9 +77,10 @@ public static class MusicGenerationCostEstimator
             && string.Equals(quote.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
             return quote with { Currency = UsageCurrencies.Usd };
 
-        // In-process fixtures may explicitly promise that they never call a paid provider. Prefer a
-        // configured synthetic quote when one exists; otherwise a known zero is safe for that contract.
-        if (provider is INonBillableMusicGenerationProvider)
+        // In-process fixtures may explicitly promise that they never call a paid provider. A zero
+        // quote is allowed only when no rule exists; configured zero/non-USD/invalid rates fail closed.
+        if (provider is INonBillableMusicGenerationProvider
+            && string.Equals(quote.UnknownReason, "pricing_rule_missing", StringComparison.Ordinal))
             return new GenerationCostEstimate(
                 true, 0m, UsageCurrencies.Usd, "explicit-nonbillable-music-provider-v1", DateTime.UtcNow,
                 "explicit_nonbillable_provider_contract", []);

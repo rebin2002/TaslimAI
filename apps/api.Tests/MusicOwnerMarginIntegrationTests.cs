@@ -35,6 +35,9 @@ public sealed class PaidMusicOwnerMarginApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "mubert");
         builder.UseSetting("MusicGeneration:Model", "owner-margin-test-model");
+        builder.UseSetting("GenerationCostPricing:Version", "owner-margin-synthetic-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "synthetic-test-fixture-only");
+        builder.UseSetting("GenerationCostPricing:Providers:mubert:MusicUsdPerSecond", "0.001");
     }
 }
 
@@ -289,6 +292,11 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
 
             // A stale job provider must never be written as the provider that received a
             // new submission. Recovery may only query the adapter bound at attempt creation.
+            job.Status = GenerationJobStatus.Running;
+            job.StartedAt = DateTime.UtcNow;
+            job.ClaimExpiresAt = DateTime.UtcNow.AddMinutes(5);
+            job.ConcurrencyToken = Guid.NewGuid();
+            await db.SaveChangesAsync();
             var fake = new NonBillableMusicProbe();
             var safeBudget = new GenerationBudgetService(
                 db,
@@ -299,7 +307,7 @@ public sealed class MusicPaidOwnerMarginBoundaryIntegrationTests : IClassFixture
                 Options.Create(new MusicGenerationOptions { Enabled = true, ProviderKey = fake.Key }));
             var boundAttempt = await safeBudget.BeginAttemptAsync(
                 job, "stale-provider", "test-model",
-                new GenerationCostEstimate(true, 0.05m, UsageCurrencies.Usd, "test", DateTime.UtcNow, "test", []));
+                new GenerationCostEstimate(true, 0.02m, UsageCurrencies.Usd, "test", DateTime.UtcNow, "test", []));
             Assert.Equal(fake.Key, boundAttempt.Provider);
             Assert.Contains("\"musicProviderBound\":true", boundAttempt.SafeMetadataJson);
             boundAttempt.ProviderExecutionId = "opaque-operation-id";

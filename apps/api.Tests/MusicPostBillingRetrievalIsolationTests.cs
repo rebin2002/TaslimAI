@@ -404,7 +404,7 @@ public sealed class MusicSubmissionUnconfirmedIsolationTests : IClassFixture<Mus
         Assert.Equal(submissionsBefore + 1, UnconfirmedProvider().Submissions);
         submissionsBefore = UnconfirmedProvider().Submissions;
         var usage = await SingleUsageRow(submitted.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ChargedAmount);
 
         // Fail-closed retry (explicit product policy): the customer's retry endpoint refuses this code
@@ -426,7 +426,7 @@ public sealed class MusicSubmissionUnconfirmedIsolationTests : IClassFixture<Mus
         }
         Assert.Equal(submissionsBefore, UnconfirmedProvider().Submissions);
         var afterRetry = await SingleUsageRow(submitted.Id);
-        Assert.Equal(UsageTransactionStatus.Failed, afterRetry.Status);
+        Assert.Equal(UsageTransactionStatus.Pending, afterRetry.Status);
         Assert.Equal(0m, afterRetry.ChargedAmount);
     }
     [Fact]
@@ -789,7 +789,7 @@ public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPosture
                 Assert.Equal("taslim:dispatch-pending", attempt.ProviderExecutionId);
                 Assert.Contains("musicDispatchProtocol", attempt.SafeMetadataJson, StringComparison.Ordinal);
                 var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{submitted.Id:N}");
-                Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+                Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
                 Assert.Equal(0m, usage.ChargedAmount);
             }
 
@@ -848,7 +848,7 @@ public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPosture
                 Assert.Equal("posture-rejected-after-acceptance", attempt.ProviderExecutionId);
                 Assert.DoesNotContain("provider_declared_no_charge", attempt.SafeMetadataJson ?? string.Empty, StringComparison.Ordinal);
                 var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{submitted.Id:N}");
-                Assert.Equal(UsageTransactionStatus.Failed, usage.Status);
+                Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
                 Assert.Equal(0m, usage.ChargedAmount);
             }
 
@@ -896,7 +896,7 @@ public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPosture
                 var usage = await db.UsageTransactions.AsNoTracking().SingleAsync(item => item.RequestId == $"generation:{submitted.Id:N}");
                 Assert.False(usage.ProviderCostKnown);
                 Assert.Equal(0m, usage.ProviderCostUsd);
-                Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+                Assert.Null(usage.CostBasis);
                 Assert.Equal(0m, usage.ChargedAmount);
             }
 
@@ -1027,7 +1027,7 @@ public sealed class MusicRetryPostureIsolationTests : IClassFixture<MusicPosture
                 var usage = await db.UsageTransactions.AsNoTracking()
                     .SingleAsync(item => item.RequestId == $"generation:{submitted.Id:N}");
                 // The usage row is cancelled, not charged twice, and carries the unreconciled code.
-                Assert.Equal(UsageTransactionStatus.Cancelled, usage.Status);
+                Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             }
             Assert.Equal(before, provider.Submissions);
         }

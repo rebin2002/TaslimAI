@@ -694,7 +694,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ProviderCostUsd);
         Assert.False(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+        Assert.Null(usage.CostBasis);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
 
@@ -729,8 +729,9 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
     [Fact]
     public async Task Recovery_without_durable_acceptance_keeps_possible_dispatch_held_and_not_retryable()
     {
-        // No durable accepted-operation ID is not proof that no call reached the provider. This fake increments
-        // its submission counter before losing the reply, so recovery must retain the reservation and block retry.
+        // No durable accepted-operation ID is not proof that no call reached the provider. This fake persists
+        // the dispatch marker, increments its submission counter, then loses the reply, so recovery must retain
+        // the reservation and block retry.
         var provider = Provider();
         var submissionsBefore = provider.SubmittedGenerations;
         provider.Reset(AcceptedCancellationMode.HangWithoutReporting);
@@ -966,7 +967,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.False(usage.ProviderCostKnown);
             Assert.Equal(0m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+            Assert.Null(usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == job.Id);
@@ -1169,7 +1170,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
     }
 
     [Fact]
-    public async Task Expired_pre_dispatch_music_lease_allows_manual_retry_when_attempt_proves_zero_dispatch()
+    public async Task Expired_music_lease_without_durable_not_dispatched_proof_stays_held_and_blocks_retry()
     {
         var provider = Provider();
         var submissionsBefore = provider.SubmittedGenerations;
@@ -1187,8 +1188,9 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             });
         await preDispatchReached.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-        // The production worker reserved the attempt before entering the fake provider. Its current
-        // protocol marker and blank provider id are positive evidence that the create POST was not sent.
+        // The production worker reserved the attempt before entering the fake provider. It is parked before
+        // the marker callback, but absence of the marker after a process/lease loss is not durable proof that
+        // the request was never sent. Recovery must keep the estimate and refuse a retry.
         using (var evidenceScope = factory.Services.CreateScope())
         {
             var attempt = await evidenceScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
@@ -1227,51 +1229,31 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             }
         }
 
-        using (var recoveryEvidenceScope = factory.Services.CreateScope())
-        {
-            var recoveredAttempt = await recoveryEvidenceScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
-                .GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
-            Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, recoveredAttempt.Status);
-            Assert.False(recoveredAttempt.EstimatedProviderCostKnown);
-            Assert.Null(recoveredAttempt.EstimatedProviderCostUsd);
-            Assert.False(recoveredAttempt.ActualProviderCostKnown);
-            Assert.Null(recoveredAttempt.ActualProviderCostUsd);
-        }
-
-        // Let the abandoned process continue: its now-stale claim must reject the dispatch stamp before the
-        // fake transport increments its submission counter. Only the later member retry may submit.
+        // Let the abandoned worker continue before asserting or disposing it. Its stale claim must reject
+        // the durable dispatch stamp before the fake transport increments its submission counter.
         releasePreDispatch.TrySetResult();
         for (var attempt = 0; attempt < 400 && provider.DispatchSinkFaults == 0; attempt++) await Task.Delay(25);
         Assert.Equal(1, provider.DispatchSinkFaults);
         Assert.Equal(submissionsBefore, provider.SubmittedGenerations);
         await lost.StopAsync();
 
-        var retry = await SendWithCsrf(lost.Client, HttpMethod.Post, $"/api/generation/jobs/{lost.JobId}/retry", null, $"f361b-pre-dispatch-retry-{Guid.NewGuid():N}");
-        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
-        var child = (await retry.Content.ReadFromJsonAsync<GenerationJobDto>(Json))!;
-        Assert.Equal(lost.JobId, child.RetryOfJobId);
-        Assert.Equal(1, await CountChildrenAsync(lost.JobId));
+        using (var recoveryEvidenceScope = factory.Services.CreateScope())
+        {
+            var recoveredAttempt = await recoveryEvidenceScope.ServiceProvider.GetRequiredService<TaslimDbContext>()
+                .GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
+            Assert.Equal(GenerationProviderAttemptStatus.SpendPending, recoveredAttempt.Status);
+            Assert.True(recoveredAttempt.EstimatedProviderCostKnown);
+            Assert.NotNull(recoveredAttempt.EstimatedProviderCostUsd);
+            Assert.False(recoveredAttempt.ActualProviderCostKnown);
+            Assert.Null(recoveredAttempt.ActualProviderCostUsd);
+            Assert.False(recoveredAttempt.ProviderSpendReceiptVerified);
+        }
 
-        provider.Reset(AcceptedCancellationMode.ReportThenFinishOnRelease);
-        using var childProcess = new CancellationTokenSource();
-        var childWorker = CreateWorker(cancellationPollMilliseconds: 60_000);
-        await ((IHostedService)childWorker).StartAsync(childProcess.Token);
-        try
-        {
-            for (var attempt = 0; attempt < 400 && provider.ReportedAcceptances == 0; attempt++) await Task.Delay(25);
-            Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
-            Assert.Equal(1, provider.ReportedAcceptances);
-            provider.Release();
-            var succeeded = await WaitForStatusAsync(lost.Client, child.Id, "Succeeded");
-            Assert.Equal("Succeeded", succeeded.Status);
-        }
-        finally
-        {
-            provider.Release();
-            childProcess.Cancel();
-            await ((IHostedService)childWorker).StopAsync(CancellationToken.None);
-        }
-        Assert.Equal(submissionsBefore + 1, provider.SubmittedGenerations);
+        await AssertRetryRefusedAsync(lost.Client, lost.JobId, GenerationJobErrorCodes.MusicSubmissionRetryBlocked);
+        await AssertReservationHeldAsync(lost.JobId);
+        await AssertUnknownProviderCostAsync(lost.JobId);
+        Assert.Equal(0, await CountChildrenAsync(lost.JobId));
+        Assert.Equal(submissionsBefore, provider.SubmittedGenerations);
     }
 
     [Fact]
@@ -1355,7 +1337,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.False(usage.ProviderCostKnown);
             Assert.Equal(0m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+            Assert.Null(usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
@@ -1397,7 +1379,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
             Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.False(usage.ProviderCostKnown);
             Assert.Equal(0m, usage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+            Assert.Null(usage.CostBasis);
             Assert.Equal(0m, usage.ChargedAmount);
             Assert.Equal(0m, usage.ReversedAmount);
             var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(item => item.GenerationJobId == lost.JobId);
@@ -1675,7 +1657,7 @@ public sealed class MusicAcceptedCancellationLeaseRecoveryTests : IDisposable
         Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
         Assert.Equal(0m, usage.ProviderCostUsd);
         Assert.False(usage.ProviderCostKnown);
-        Assert.Equal(UsageCostBasis.Unknown, usage.CostBasis);
+        Assert.Null(usage.CostBasis);
         Assert.Equal(0m, usage.ChargedAmount);
         Assert.Equal(0m, usage.ReversedAmount);
 
@@ -1894,35 +1876,31 @@ internal sealed class AcceptedCancellationMusicProvider : IMusicGenerationProvid
         Func<string, Task>? onSubmissionAccepted,
         Func<Task>? onDispatchSubmitting = null)
     {
-        if (Mode != AcceptedCancellationMode.HangWithoutReporting)
+        // Every fake path that can reach the synthetic paid-submission counter follows the real provider
+        // contract: persist the marker first. The ReportThenHang/HangWithoutReporting distinction is only
+        // whether the accepted-operation receipt is returned, not whether dispatch may have happened.
+        if (BeforeMarkerStampAsync is not null) await BeforeMarkerStampAsync();
+        if (onDispatchSubmitting is null)
         {
-            // Both real providers stamp the durable marker before the billable create is issued, so this
-            // is the seam the F-36.1b pre-dispatch guard is exercised through. HangWithoutReporting keeps
-            // the interface default on purpose: it is what a provider double predating F-36.1 does, and
-            // its pre-submission posture has to stay exactly as it was.
-            if (BeforeMarkerStampAsync is not null) await BeforeMarkerStampAsync();
-            if (onDispatchSubmitting is null)
-            {
-                throw new InvalidOperationException("The music handler must attach a pre-dispatch sink for an evidence-aware provider.");
-            }
+            throw new InvalidOperationException("The music handler must attach a pre-dispatch sink for an evidence-aware provider.");
+        }
 
-            Interlocked.Increment(ref dispatchSinkCalls);
-            try
-            {
-                await onDispatchSubmitting();
-            }
-            catch (OperationCanceledException)
-            {
-                // A deliberate caller cancellation is still a cancellation, not a marker fault.
-                throw;
-            }
-            catch (Exception)
-            {
-                // Fail closed above: the counter that stands in for "a generation was paid for" is only
-                // reached when the marker was durable, so a failed write leaves it exactly where it was.
-                Interlocked.Increment(ref dispatchSinkFaults);
-                throw new MusicProviderUnavailableException();
-            }
+        Interlocked.Increment(ref dispatchSinkCalls);
+        try
+        {
+            await onDispatchSubmitting();
+        }
+        catch (OperationCanceledException)
+        {
+            // A deliberate caller cancellation is still a cancellation, not a marker fault.
+            throw;
+        }
+        catch (Exception)
+        {
+            // Fail closed above: the counter that stands in for "a generation was paid for" is only
+            // reached when the marker was durable, so a failed write leaves it exactly where it was.
+            Interlocked.Increment(ref dispatchSinkFaults);
+            throw new MusicProviderUnavailableException();
         }
         Interlocked.Increment(ref submittedGenerations);
         if (Mode is AcceptedCancellationMode.ReportThenHang or AcceptedCancellationMode.ReportThenFinishOnRelease)
