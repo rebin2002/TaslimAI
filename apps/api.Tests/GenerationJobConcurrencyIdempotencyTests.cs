@@ -999,8 +999,12 @@ public sealed class GenerationJobFinalizationSourceContractTests
 
     private static int CountOccurrences(string haystack, string needle)
     {
+        // LINQ predicates may wrap across source lines; count the same concrete fence
+        // after collapsing whitespace rather than treating formatting as a missing guard.
+        var normalizedHaystack = string.Join(" ", haystack.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        var normalizedNeedle = string.Join(" ", needle.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         var count = 0;
-        for (var index = haystack.IndexOf(needle, StringComparison.Ordinal); index >= 0; index = haystack.IndexOf(needle, index + needle.Length, StringComparison.Ordinal))
+        for (var index = normalizedHaystack.IndexOf(normalizedNeedle, StringComparison.Ordinal); index >= 0; index = normalizedHaystack.IndexOf(normalizedNeedle, index + normalizedNeedle.Length, StringComparison.Ordinal))
             count++;
         return count;
     }

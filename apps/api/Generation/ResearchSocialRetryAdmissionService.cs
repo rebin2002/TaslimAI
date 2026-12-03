@@ -30,6 +30,7 @@ public sealed class ResearchSocialRetryAdmissionService(
     TimeProvider timeProvider)
 {
     public const string DedicatedRetryRouteRequiredCode = "RESEARCH_SOCIAL_RETRY_STUDIO_ROUTE_REQUIRED";
+    public const string DedicatedRetryIdempotencyKeyPrefix = "research-social-retry-v1-";
     private static readonly TimeSpan QuoteLifetime = TimeSpan.FromMinutes(5);
     private readonly IDataProtector protector = protectionProvider.CreateProtector("Taslim.ResearchSocialRetryConfirmation.v1");
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -88,7 +89,7 @@ public sealed class ResearchSocialRetryAdmissionService(
         var replaySource = await jobs.GetAsync(userId, jobId, cancellationToken);
         if (replaySource is null || !string.Equals(replaySource.JobType, expectedJobType, StringComparison.OrdinalIgnoreCase))
             return ResearchSocialRetryAdmissionResult.Error(StatusCodes.Status404NotFound, GenerationJobErrorCodes.NotFound, "Job not found.");
-        var stableIdempotencyKey = $"research-social-retry-v1-{jobId:N}";
+        var stableIdempotencyKey = $"{DedicatedRetryIdempotencyKeyPrefix}{jobId:N}";
         // This optimistic lookup preserves same-caller replay behavior. It is not
         // the admission guard: a source-row lock and a second lookup below decide
         // which project member may create the only child.

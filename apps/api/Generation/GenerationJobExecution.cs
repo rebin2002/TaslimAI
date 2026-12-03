@@ -4293,7 +4293,8 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
         AiUsageMetadata? providerUsage = null,
         string? terminalCode = null,
         string? terminalMessage = null,
-        bool providerCancelled = false)
+        bool providerCancelled = false,
+        string? pendingAttemptFailureCode = null)
     {
         unresolvedAttempt = await FindUnresolvedProviderAttemptAsync(db, job, unresolvedAttempt, cancellationToken);
         var isMusic = string.Equals(job.JobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
@@ -4375,9 +4376,10 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
             else
             {
                 if (isMusic) MarkMusicCostSettlement(unresolvedAttempt, null, "cancelled_without_authenticated_receipt");
+                var pendingCode = pendingAttemptFailureCode ?? (job.JobType == GenerationJobTypes.PresentationGenerate
+                    ? GenerationJobErrorCodes.Cancelled : attemptFailureCode);
                 await budget.CompleteAttemptAsync(unresolvedAttempt, null, false,
-                    GenerationProviderAttemptStatus.SpendPending, job.JobType == GenerationJobTypes.PresentationGenerate
-                        ? GenerationJobErrorCodes.Cancelled : attemptFailureCode, cancellationToken);
+                    GenerationProviderAttemptStatus.SpendPending, pendingCode, cancellationToken);
                 await usage.RecordPendingTelemetryAsync(transaction, providerUsage, cancellationToken);
                 transaction.FailureCode = effectiveCode;
                 await db.SaveChangesAsync(cancellationToken);
@@ -4436,9 +4438,15 @@ await movieExecutions.TryCancelPendingAsync(null, stoppingToken);
             var cancellationRecorded = await db.GenerationJobs.AsNoTracking().AnyAsync(item =>
                 item.Id == job.Id && item.CancellationRequested &&
                 item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken, cancellationToken);
-            if (cancellationRecorded && await CancelRunningAsync(db, usage, job, concurrencyToken, cancellationToken,
-                    budget, movieExecutions, unresolvedAttempt, verifiedReceipt, providerUsage))
-                return false;
+            if (cancellationRecorded)
+            {
+                // A failed Document provider call with unknown spend retains the generic
+                // attempt cancellation code. The job still reports DocumentCancelled.
+                var pendingCode = job.JobType == GenerationJobTypes.DocumentGenerate ? GenerationJobErrorCodes.Cancelled : null;
+                await CancelRunningAsync(db, usage, job, concurrencyToken, cancellationToken,
+                    budget, movieExecutions, unresolvedAttempt, verifiedReceipt, providerUsage,
+                    pendingAttemptFailureCode: pendingCode);
+            }
             return false;
         }
         if (GenerationJobTypes.MovieSoundTypes.Contains(job.JobType))
