@@ -164,7 +164,9 @@ public sealed class GenerationJobUsageService(IUsageLedgerService ledger) : IGen
             : ledger.FailAsync(transaction, GenerationJobErrorCodes.NoBillableAsset, usage, cancellationToken);
 
     public Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) =>
-        ledger.RecordPendingTelemetryAsync(transaction, usage, cancellationToken);
+        transaction.Feature is UsageFeature.Research or UsageFeature.Social
+            ? ledger.RecordPendingTelemetryAsync(transaction, usage, cancellationToken)
+            : Task.CompletedTask;
 
     public Task FailAsync(UsageTransaction transaction, string failureCode, AiUsageMetadata? usage = null, CancellationToken cancellationToken = default) =>
         ledger.FailAsync(transaction, failureCode, usage, cancellationToken);
@@ -3238,7 +3240,8 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         }
         else
         {
-            await usage.CancelAsync(transaction, CancellationCode(job), NoSpendUsage(job), cancellationToken);
+            var evidence = GenerationProviderRecovery.AppliesTo(job.JobType) ? NoSpendUsage(job) : null;
+            await usage.CancelAsync(transaction, CancellationCode(job), evidence, cancellationToken);
         }
         await finalization.CommitAsync(cancellationToken);
     }
@@ -3304,7 +3307,11 @@ var qualityFailure = exception as GenerationQualityControlException ?? exception
         }
         else
         {
-            await usage.FailAsync(transaction, code, NoSpendUsage(job), cancellationToken);
+            // A Research/Social stage can prove it stopped before dispatch. Other paid
+            // features require a matched provider receipt to record a known monetary amount.
+            var evidence = GenerationProviderRecovery.AppliesTo(job.JobType) ? NoSpendUsage(job)
+                : job.JobType is GenerationJobTypes.SystemTest or GenerationJobTypes.MovieAssembly ? providerUsage : null;
+            await usage.FailAsync(transaction, code, evidence, cancellationToken);
         }
         await finalization.CommitAsync(cancellationToken);
         return true;
