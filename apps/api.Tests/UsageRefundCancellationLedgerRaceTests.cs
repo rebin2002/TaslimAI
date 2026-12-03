@@ -380,7 +380,7 @@ public sealed class UsageRefundCancellationLedgerRaceTests : IDisposable
             await create.ExecuteNonQueryAsync();
         }
 
-        var scopedBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+        var scopedBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedBuilder.ConnectionString).Options;
         try
         {
@@ -517,7 +517,7 @@ public sealed class UsageRefundCancellationLedgerRaceTests : IDisposable
         var adminConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres")!;
         var schema = $"refund_seq_{Guid.NewGuid():N}";
         await CreatePostgresSchemaAsync(adminConnectionString, schema);
-        var scopedBuilder = new NpgsqlConnectionStringBuilder(adminConnectionString) { SearchPath = schema };
+        var scopedBuilder = new NpgsqlConnectionStringBuilder(adminConnectionString) { SearchPath = schema, Pooling = false };
         var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedBuilder.ConnectionString).Options;
         try
         {

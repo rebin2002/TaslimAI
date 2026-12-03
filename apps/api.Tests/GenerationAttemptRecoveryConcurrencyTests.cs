@@ -38,7 +38,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
         Task? recoveryTask = null;
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(scopedConnection)
                 .AddInterceptors(probe)
@@ -240,7 +240,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
 
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var setupOptions = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(scopedConnection)
                 .Options;
@@ -458,7 +458,7 @@ public sealed class GenerationAttemptRecoveryConcurrencyTests
 
         try
         {
-            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+            var scopedConnection = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedConnection).Options;
             var now = DateTime.UtcNow;
             var userId = Guid.NewGuid();

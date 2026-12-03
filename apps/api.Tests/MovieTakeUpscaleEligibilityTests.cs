@@ -179,6 +179,7 @@ public sealed class MovieTakeUpscaleEligibilityTests
         try
         {
             settings.SearchPath = schema;
+            settings.Pooling = false;
             var options = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(settings.ConnectionString, provider => provider.MigrationsHistoryTable("__EFMigrationsHistory", schema))
                 .Options;

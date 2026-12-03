@@ -199,7 +199,7 @@ public sealed class CancelledPresentationSpendLimitTests
             await create.ExecuteNonQueryAsync();
         try
         {
-            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema }.ConnectionString;
+            var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema, Pooling = false }.ConnectionString;
             await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped).Options);
             await db.Database.ExecuteSqlRawAsync(db.Database.GenerateCreateScript());
             await CheckWorkspaceWindowsAsync(db);

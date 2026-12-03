@@ -56,6 +56,7 @@ public sealed partial class MovieFinalAssemblyQueueRedrive696Tests
         try
         {
             connection.SearchPath = schema;
+            connection.Pooling = false;
             await VerifyAtomicPublication(new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(connection.ConnectionString));
         }
         finally

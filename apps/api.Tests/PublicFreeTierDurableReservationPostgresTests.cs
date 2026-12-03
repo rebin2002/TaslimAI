@@ -643,6 +643,7 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
         var scopedConnectionString = new NpgsqlConnectionStringBuilder(rootConnectionString)
         {
             SearchPath = schema,
+            Pooling = false,
         }.ConnectionString;
         try
         {
