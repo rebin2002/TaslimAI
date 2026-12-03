@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
+using Taslim.Api.Tests.ProviderTesting;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -242,6 +243,7 @@ public sealed class MovieStudioIdempotencyTests : IClassFixture<MovieOperational
                 .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.GenerationJobId, (Guid?)canonical.Job.Id));
         }
 
+        var providerCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
         using var replay = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, path, new { title = "Canonical payload clip" },
             idempotencyKey: canonicalKey);
@@ -249,6 +251,7 @@ public sealed class MovieStudioIdempotencyTests : IClassFixture<MovieOperational
         Assert.Contains("IDEMPOTENCY_KEY_REUSED",
             await replay.Content.ReadAsStringAsync(), StringComparison.Ordinal);
 
+        Assert.Equal(providerCallsBefore, factory.Calls.Calls(FakeProviderKind.Movie));
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.Null((await verifyDb.MovieClips.AsNoTracking()

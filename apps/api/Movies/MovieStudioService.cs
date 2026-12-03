@@ -1674,6 +1674,12 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                     throw new GenerationJobValidationException(
                         "IDEMPOTENCY_KEY_REUSED",
                         "The idempotent generation clip is linked to a different job.");
+                if (await db.MovieClips.AnyAsync(
+                        item => item.Id != canonicalClip.Id && item.GenerationJobId == existingJob.Id,
+                        cancellationToken))
+                    throw new GenerationJobValidationException(
+                        "IDEMPOTENCY_KEY_REUSED",
+                        "The idempotent generation job is linked to a different clip.");
                 if (canonicalClip.GenerationJobId is null)
                 {
                     canonicalClip.GenerationJobId = existingJob.Id;
