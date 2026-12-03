@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
@@ -32,10 +33,17 @@ public sealed class MovieProviderFakeFinalizationApiFactory : MovieOperationalAp
         builder.UseSetting("VoiceGeneration:Enabled", "true");
         builder.UseSetting("VoiceGeneration:ProviderKey", "fake-voice");
         builder.UseSetting("MovieDialogueVoice:Enabled", "true");
-        builder.UseSetting("MovieDialogueVoice:ProviderKey", "fake");
+        builder.UseSetting("MovieDialogueVoice:ProviderKey", "fake-voice");
+        builder.UseSetting("VoiceGeneration:Model", "fake-voice-model");
         builder.UseSetting("MovieFinalAssembly:Enabled", "true");
         builder.UseSetting("MovieFinalAssembly:FfmpegPath", "unused-deterministic-executor");
         builder.UseSetting("GenerationJobs:PollIntervalMilliseconds", "250");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-provider-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-music:MusicUsdPerSecond", "0.001");
+        builder.UseSetting("GenerationCostPricing:Providers:fake-voice:VoiceUsdPerCharacter", "0.0001");
+        builder.UseSetting("VoiceGeneration:PricingUsdPerMillionCharacters", "100");
+        builder.UseSetting("VoiceGeneration:PricingVersion", "synthetic-fake-voice-v1");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();
@@ -46,6 +54,10 @@ public sealed class MovieProviderFakeFinalizationApiFactory : MovieOperationalAp
             services.AddSingleton<IVoiceGenerationProvider>(sp => new FakeVoiceGenerationProvider(
                 sp.GetRequiredService<FakeProviderScenarioCatalog>(),
                 sp.GetRequiredService<FakeProviderCallLog>()));
+            services.RemoveAll<IMovieDialogueVoiceProvider>();
+            services.AddSingleton<IMovieDialogueVoiceProvider>(sp => new MovieDialogueVoiceProviderAdapter(
+                sp.GetRequiredService<IVoiceGenerationProvider>(), sp.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
+                sp.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
             services.RemoveAll<IMovieFinalAssemblyExecutor>();
             services.AddSingleton<IMovieFinalAssemblyExecutor, DeterministicMovieFinalAssemblyExecutor>();
         });
@@ -64,7 +76,9 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
     {
         this.factory = factory;
         using var scope = factory.Services.CreateScope();
-        scope.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreated();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        db.Database.EnsureCreated();
+        SyntheticProviderBudgetQuotes.EnsureMovieVideoQuote(db);
     }
 
     [Fact]
@@ -151,6 +165,17 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
         var dialogueJob = await WaitForJobAsync(client, dialogueQueued.Job.Id);
         Assert.Equal(GenerationJobStatus.Succeeded.ToString(), dialogueJob.Status);
         Assert.Single(dialogueJob.Outputs);
+        Assert.Equal(1, factory.Calls.Calls(FakeProviderKind.Voice));
+        using (var dialogueScope = factory.Services.CreateScope())
+        {
+            var dialogueDb = dialogueScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var reservation = await dialogueDb.UsageTransactions.SingleAsync(item => item.GenerationJobId == dialogueJob.Id);
+            var attempt = await dialogueDb.GenerationProviderAttempts.SingleAsync(item => item.GenerationJobId == dialogueJob.Id);
+            Assert.Equal("We have one hour.".Length * 0.0001m, reservation.EstimatedProviderCostUsd);
+            Assert.Equal(reservation.EstimatedProviderCostUsd, attempt.EstimatedProviderCostUsd);
+            Assert.Equal("fake-voice", attempt.Provider);
+            Assert.False(attempt.ActualProviderCostKnown);
+        }
 
         var dialogueTake = await WaitForDialogueTakeAsync(client, firstVideo.ClipId, dialogueLine.Id, dialogueQueued.Take.Id);
         Assert.Equal(MovieDialogueTakeStatuses.Succeeded, dialogueTake.Status);

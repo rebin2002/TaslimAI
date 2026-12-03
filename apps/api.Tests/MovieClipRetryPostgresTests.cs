@@ -42,6 +42,7 @@ public sealed class MovieClipRetryPostgresTests
         }
 
         connection.SearchPath = schema;
+        connection.Pooling = false;
         try
         {
             await using (var bootstrap = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>()

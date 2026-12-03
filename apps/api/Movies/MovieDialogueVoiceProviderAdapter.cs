@@ -3,6 +3,7 @@ using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Voice;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Movies;
 
@@ -21,6 +22,18 @@ public sealed class MovieDialogueVoiceProviderAdapter(
     private readonly VoiceGenerationOptions voiceSettings = voiceOptions.Value;
 
     public string Key => provider.Key;
+
+    private bool IsConfigured => movieSettings.Enabled
+        && voiceSettings.Enabled
+        && string.Equals(movieSettings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(voiceSettings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
+        && !string.IsNullOrWhiteSpace(voiceSettings.Model)
+        && !string.Equals(voiceSettings.Model, "unconfigured", StringComparison.OrdinalIgnoreCase);
+
+    public GenerationCostEstimate EstimateCost(int textCharacters) =>
+        IsConfigured && string.Equals(movieSettings.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase)
+            ? VoiceGenerationCostEstimator.Estimate(textCharacters, voiceSettings)
+            : GenerationCostEstimate.Unknown("movie_dialogue_price_unavailable");
 
     public async Task<MovieDialogueVoiceProviderResult> GenerateAsync(
         MovieDialogueVoiceProviderRequest request,
@@ -97,12 +110,7 @@ public sealed class MovieDialogueVoiceProviderAdapter(
 
     private void EnsureConfigured(MovieDialogueVoiceProviderRequest request)
     {
-        if (!movieSettings.Enabled
-            || !voiceSettings.Enabled
-            || !string.Equals(movieSettings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(voiceSettings.ProviderKey, Key, StringComparison.OrdinalIgnoreCase)
-            || string.IsNullOrWhiteSpace(voiceSettings.Model)
-            || string.Equals(voiceSettings.Model, "unconfigured", StringComparison.OrdinalIgnoreCase))
+        if (!IsConfigured)
             throw new MovieDialogueVoiceProviderUnavailableException();
         if (!MovieDialogueLanguages.Supported.Contains(request.Language?.Trim() ?? string.Empty)
             || string.IsNullOrWhiteSpace(request.Text)

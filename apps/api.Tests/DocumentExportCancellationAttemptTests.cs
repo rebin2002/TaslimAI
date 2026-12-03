@@ -740,7 +740,7 @@ public sealed class DocumentExportCancellationAttemptTests : IClassFixture<Docum
         var cancelledOutcome = (Status: GenerationProviderAttemptStatus.Cancelled, Cost: (decimal?)null, CostKnown: false, FailureCode: (string?)GenerationJobErrorCodes.Cancelled, Classification: "Cancelled");
         try
         {
-            var scopedBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema };
+            var scopedBuilder = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false };
             Guid attemptId;
             var plainOptions = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scopedBuilder.ConnectionString).Options;
             await using (var db = new TaslimDbContext(plainOptions))

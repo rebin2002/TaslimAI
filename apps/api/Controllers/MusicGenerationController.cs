@@ -40,20 +40,31 @@ public sealed class MusicGenerationController(
             MusicGenerationRequestValidator.Validate(input, options.Value);
             var selectedProvider = providers.FirstOrDefault(provider =>
                 string.Equals(provider.Key, options.Value.ProviderKey, StringComparison.OrdinalIgnoreCase));
-            var estimate = MusicGenerationCostEstimator.Estimate(costEstimator, selectedProvider, options.Value, input);
-            if (!estimate.IsKnown || estimate.AmountUsd is null || estimate.AmountUsd < 0m)
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable,
-                    GenerationJobErrorCodes.MusicProviderCostEstimateUnavailable,
-                    "Music generation is unavailable because a server-owned USD reservation quote is not configured.");
+            var estimate = costEstimator.Estimate(new GenerationCostEstimationRequest(
+                options.Value.ProviderKey,
+                options.Value.Model,
+                MusicDurationSeconds: input.DurationSeconds));
+            var explicitNonBillableZeroQuote = !estimate.IsKnown
+                && string.Equals(estimate.UnknownReason, "pricing_rule_missing", StringComparison.Ordinal)
+                && selectedProvider is INonBillableMusicGenerationProvider;
+            if (explicitNonBillableZeroQuote)
+                estimate = new GenerationCostEstimate(
+                    true, 0m, UsageCurrencies.Usd, "explicit-nonbillable-music-provider-v1", DateTime.UtcNow,
+                    "explicit_nonbillable_provider_contract", []);
+            if (!estimate.IsKnown
+                || estimate.AmountUsd is not { } quotedAmount
+                || quotedAmount < 0m
+                || (quotedAmount == 0m && !explicitNonBillableZeroQuote)
+                || !string.Equals(estimate.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "MUSIC_PRICING_UNAVAILABLE", "The configured music provider has no valid USD cost estimate.");
 
-            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, estimate.AmountUsd, cancellationToken);
+            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Music, quotedAmount, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
-            if (!preflight.EstimatedProviderCostUsd.HasValue)
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable,
-                    GenerationJobErrorCodes.MusicProviderCostEstimateUnavailable,
-                    "Music generation is unavailable because a server-owned USD reservation quote is not configured.");
-            var persistedEstimate = estimate with { AmountUsd = preflight.EstimatedProviderCostUsd.Value };
+            var reservedAmount = preflight.EstimatedProviderCostUsd is { } preflightAmount
+                ? Math.Max(quotedAmount, preflightAmount)
+                : quotedAmount;
+            var persistedEstimate = estimate with { AmountUsd = reservedAmount };
             var job = await jobs.CreateAsync(GetUserId(), new CreateGenerationJobRequest
             {
                 WorkspaceId = request.WorkspaceId,
@@ -61,7 +72,7 @@ public sealed class MusicGenerationController(
                 JobType = GenerationJobTypes.MusicGenerate,
                 Title = request.Title,
                 InputJson = System.Text.Json.JsonSerializer.Serialize(input),
-                EstimatedProviderCostUsd = persistedEstimate.AmountUsd,
+                EstimatedProviderCostUsd = reservedAmount,
                 InternalCostEstimate = persistedEstimate,
                 InternalCostEstimateJson = persistedEstimate.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());

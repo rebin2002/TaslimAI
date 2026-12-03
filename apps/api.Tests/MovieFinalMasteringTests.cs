@@ -175,7 +175,7 @@ public sealed class MovieFinalMasteringTests
         OnMigratedPostgresAsync(async options =>
         {
             await using var seed = new TaslimDbContext(options);
-            var (userId, takeId) = await SeedReadyTakeAsync(seed);
+            var (userId, takeId) = await SeedReadyTakeAsync(seed, historicalSchema: true);
             var futureIndexCount = await seed.Database.SqlQueryRaw<int>("""
                 SELECT count(*)::integer AS "Value" FROM pg_indexes
                 WHERE schemaname = current_schema() AND indexname = 'UX_MovieFinalMasters_ActiveTakeProfile'
@@ -199,9 +199,9 @@ public sealed class MovieFinalMasteringTests
         {
             await using var db = new TaslimDbContext(options);
             await db.Database.ExecuteSqlRawAsync(FutureIndexSql);
-            await VerifyActiveMasterRaceAsync(options);
+            await VerifyActiveMasterRaceAsync(options, historicalSchema: true);
             var active = await db.MovieFinalMasters.AsNoTracking().SingleAsync(item => item.SupersededByMasterId == null);
-            await VerifySupersessionConflictsAsync(options, active);
+            await VerifySupersessionConflictsAsync(options, active, historicalSchema: true);
         });
 
     [DisposablePostgresFact]
@@ -209,7 +209,7 @@ public sealed class MovieFinalMasteringTests
         OnMigratedPostgresAsync(async options =>
         {
             await using var db = new TaslimDbContext(options);
-            var (userId, takeId) = await SeedReadyTakeAsync(db);
+            var (userId, takeId) = await SeedReadyTakeAsync(db, historicalSchema: true);
             var service = CreateService(db);
             var first = await service.RequestAsync(userId, takeId, new MovieFinalMasteringRequest(), CancellationToken.None);
             var successor = await service.RequestAsync(userId, takeId,
@@ -248,6 +248,7 @@ public sealed class MovieFinalMasteringTests
         try
         {
             connection.SearchPath = schema;
+            connection.Pooling = false;
             var options = new DbContextOptionsBuilder<TaslimDbContext>()
                 .UseNpgsql(connection.ConnectionString, provider => provider.MigrationsHistoryTable("__EFMigrationsHistory", schema))
                 .Options;
@@ -283,7 +284,7 @@ public sealed class MovieFinalMasteringTests
         }
     }
 
-    private static async Task<(Guid UserId, Guid TakeId)> SeedReadyTakeAsync(TaslimDbContext db)
+    private static async Task<(Guid UserId, Guid TakeId)> SeedReadyTakeAsync(TaslimDbContext db, bool historicalSchema = false)
     {
         var (userId, _, shotId, workspaceId) = await SeedAsync(db);
         var sourceAssetId = Guid.NewGuid();
@@ -302,17 +303,39 @@ public sealed class MovieFinalMasteringTests
 
         var take = await new MovieV2Service(db, new WorkspaceAccessService(db))
             .AddTakeAsync(userId, shotId, new MovieV2TakeRequest { AssetId = sourceAssetId }, CancellationToken.None);
+        if (historicalSchema)
+            await SeedApprovedTakeStateAsync(db, userId, take!.Id);
+        else
+            await new MovieV2Service(db, new WorkspaceAccessService(db))
+                .ApproveTakeAsync(userId, take!.Id, new MovieV2ApprovalRequest { Decision = MovieApprovalDecisions.Approved }, CancellationToken.None);
         await new MovieV2Service(db, new WorkspaceAccessService(db))
-            .ApproveTakeAsync(userId, take!.Id, new MovieV2ApprovalRequest { Decision = MovieApprovalDecisions.Approved }, CancellationToken.None);
-        await new MovieV2Service(db, new WorkspaceAccessService(db))
-            .SelectTakeAsync(userId, take.Id, false, CancellationToken.None);
+            .SelectTakeAsync(userId, take!.Id, false, CancellationToken.None);
         return (userId, take.Id);
     }
 
-    private static async Task VerifyActiveMasterRaceAsync(DbContextOptions<TaslimDbContext> options)
+    private static async Task SeedApprovedTakeStateAsync(TaslimDbContext db, Guid userId, Guid takeId)
+    {
+        var take = await db.MovieTakes.SingleAsync(item => item.Id == takeId);
+        var approvedAt = DateTime.UtcNow;
+        take.Status = MovieTakeStatuses.Approved;
+        take.StatusChangedAt = approvedAt;
+        take.StatusChangedByUserId = userId;
+        take.UpdatedAt = approvedAt;
+        db.MovieTakeApprovals.Add(new MovieTakeApproval
+        {
+            Id = Guid.NewGuid(),
+            MovieTakeId = take.Id,
+            UserId = userId,
+            Decision = MovieApprovalDecisions.Approved,
+            CreatedAt = approvedAt,
+        });
+        await db.SaveChangesAsync();
+    }
+
+    private static async Task VerifyActiveMasterRaceAsync(DbContextOptions<TaslimDbContext> options, bool historicalSchema = false)
     {
         await using var seedDb = new TaslimDbContext(options);
-        var (userId, takeId) = await SeedReadyTakeAsync(seedDb);
+        var (userId, takeId) = await SeedReadyTakeAsync(seedDb, historicalSchema);
         var interceptor = new CanonicalWinnerOnSaveInterceptor(options);
         var racedOptions = new DbContextOptionsBuilder<TaslimDbContext>(options).AddInterceptors(interceptor).Options;
         await using var racedDb = new TaslimDbContext(racedOptions);
@@ -332,7 +355,8 @@ public sealed class MovieFinalMasteringTests
         Assert.Equal(replacement.Id, history.Single(item => item.SupersededByMasterId == null).Id);
     }
 
-    private static async Task VerifySupersessionConflictsAsync(DbContextOptions<TaslimDbContext> options, MovieFinalMaster active)
+    private static async Task VerifySupersessionConflictsAsync(
+        DbContextOptions<TaslimDbContext> options, MovieFinalMaster active, bool historicalSchema = false)
     {
         await using var stale = new TaslimDbContext(options);
         var predecessor = await stale.MovieFinalMasters.SingleAsync(item => item.Id == active.Id);
@@ -352,9 +376,12 @@ public sealed class MovieFinalMasteringTests
         var movies = new MovieV2Service(writer, new WorkspaceAccessService(writer));
         var otherTake = await movies.AddTakeAsync(active.RequestedByUserId, active.MovieShotId,
             new MovieV2TakeRequest { AssetId = active.SourceAssetId }, CancellationToken.None);
-        await movies.ApproveTakeAsync(active.RequestedByUserId, otherTake!.Id,
-            new MovieV2ApprovalRequest { Decision = MovieApprovalDecisions.Approved }, CancellationToken.None);
-        await movies.SelectTakeAsync(active.RequestedByUserId, otherTake.Id, false, CancellationToken.None);
+        if (historicalSchema)
+            await SeedApprovedTakeStateAsync(writer, active.RequestedByUserId, otherTake!.Id);
+        else
+            await movies.ApproveTakeAsync(active.RequestedByUserId, otherTake!.Id,
+                new MovieV2ApprovalRequest { Decision = MovieApprovalDecisions.Approved }, CancellationToken.None);
+        await movies.SelectTakeAsync(active.RequestedByUserId, otherTake!.Id, false, CancellationToken.None);
         var occupied = await service.RequestAsync(active.RequestedByUserId, otherTake.Id, new MovieFinalMasteringRequest(), CancellationToken.None);
         Assert.NotNull(occupied);
 

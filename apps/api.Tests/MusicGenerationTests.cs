@@ -22,6 +22,9 @@ public sealed class MusicGenerationApiFactory : GenerationJobsApiFactory
         builder.UseSetting("MusicGeneration:Enabled", "true");
         builder.UseSetting("MusicGeneration:ProviderKey", "test");
         builder.UseSetting("MusicGeneration:Model", "music-test");
+        builder.UseSetting("GenerationCostPricing:Version", "synthetic-provider-quotes-v1");
+        builder.UseSetting("GenerationCostPricing:Source", "test-fixture");
+        builder.UseSetting("GenerationCostPricing:Providers:test:MusicUsdPerSecond", "0.001");
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IMusicGenerationProvider>();

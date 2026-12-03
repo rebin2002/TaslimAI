@@ -36,7 +36,7 @@ public sealed class CreatorPrivacyFencePostgresLocaleTests : IAsyncLifetime
             await create.ExecuteNonQueryAsync();
         }
 
-        schemaConnectionString = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema }.ConnectionString;
+        schemaConnectionString = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = schema, Pooling = false }.ConnectionString;
         options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(schemaConnectionString).Options;
         await using var db = new TaslimDbContext(options);
         await db.Database.EnsureCreatedAsync();

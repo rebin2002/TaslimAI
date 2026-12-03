@@ -69,7 +69,7 @@ public sealed class MovieDialogueVoiceTests
         var service = new MovieDialogueProductionService(
             db,
             new MovieAuthorizationService(new MovieCollaborationAccess(db, new WorkspaceAccessService(db))),
-            null!);
+            null!, Options.Create(new MovieDialogueVoiceOptions()), [], new CountingUsageCostControl());
 
         var storedFile = await db.StoredFiles.SingleAsync(item => item.Id == storedFileId);
         storedFile.Status = StoredFileStatus.Failed;
