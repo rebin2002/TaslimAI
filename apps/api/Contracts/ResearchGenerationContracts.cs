@@ -1,6 +1,6 @@
-using Taslim.Api.Ai;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using Taslim.Api.Ai;
 using Taslim.Api.Domain;
 using Taslim.Api.Research;
 using Taslim.Api.Usage;
@@ -250,7 +250,15 @@ public sealed class ResearchRequestValidationException(string code, string messa
     public string Code { get; } = code;
 }
 
-public sealed class ResearchOutputValidationException : Exception;
+public static class ResearchGenerationErrorCodes
+{
+    public const string PricingUnavailable = "RESEARCH_PRICING_UNAVAILABLE";
+}
+
+public sealed class ResearchOutputValidationException : Exception
+{
+    internal AiUsageMetadata? ReportUsage { get; init; }
+}
 public sealed class ResearchCitationValidationException : Exception;
 public sealed class ResearchContextLimitException : Exception;
 

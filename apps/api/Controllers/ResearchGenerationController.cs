@@ -1,4 +1,3 @@
-using Taslim.Api.Ai;
 using System.Globalization;
 using System.Security.Claims;
 using System.Text;
@@ -7,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -29,7 +29,8 @@ public sealed class ResearchGenerationController(
     AiModelCatalog modelCatalog,
     IAiModelRouter modelRouter,
     IUsageCostControl costControl,
-    WorkspaceAccessService access) : ControllerBase
+    WorkspaceAccessService access,
+    ResearchSocialRetryAdmissionService retryAdmission) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -55,7 +56,7 @@ public sealed class ResearchGenerationController(
             var estimate = ResearchGenerationCostEstimator.Quote(
                 options.Value, input.UseWebSources, modelRouter, modelCatalog, aiOptions.Value.OpenAI.BaseUrl);
             if (!estimate.IsKnown || estimate.AmountUsd is not { } quotedUsd)
-                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.ResearchPricingUnavailable,
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, ResearchGenerationErrorCodes.PricingUnavailable,
                     "Research pricing is not configured for every enabled provider stage.");
             var preflight = await costControl.CheckPreflightAsync(input.WorkspaceId, UsageFeature.Research, quotedUsd, cancellationToken);
             if (!preflight.Allowed)
@@ -89,6 +90,33 @@ public sealed class ResearchGenerationController(
         {
             return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
         }
+    }
+
+    [HttpGet("jobs/{jobId:guid}/retry-quote")]
+    public async Task<IActionResult> RetryQuote(Guid jobId, CancellationToken cancellationToken)
+    {
+        var result = await retryAdmission.GetQuoteAsync(GetUserId(), jobId, GenerationJobTypes.ResearchGenerate, cancellationToken);
+        return result.Quote is not null
+            ? Ok(result.Quote)
+            : ApiResults.Error(this, result.StatusCode, result.ErrorCode!, result.ErrorMessage!);
+    }
+
+    [HttpPost("jobs/{jobId:guid}/retry")]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.ExpensiveAi)]
+    public async Task<IActionResult> Retry(Guid jobId, [FromBody] ResearchSocialRetryConfirmationRequest request, CancellationToken cancellationToken)
+    {
+        if (!ModelState.IsValid) return ApiResults.Validation(this);
+        if (string.IsNullOrWhiteSpace(Request.Headers["Idempotency-Key"].FirstOrDefault()))
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, "IDEMPOTENCY_KEY_REQUIRED", "A unique Idempotency-Key header is required for Research retries.");
+        try
+        {
+            var result = await retryAdmission.ConfirmAsync(GetUserId(), jobId, GenerationJobTypes.ResearchGenerate, request, cancellationToken);
+            return result.Job is not null
+                ? Accepted(GenerationJobContractMapper.ToDto(result.Job))
+                : ApiResults.Error(this, result.StatusCode, result.ErrorCode!, result.ErrorMessage!);
+        }
+        catch (GenerationJobForbiddenException) { return Forbid(); }
     }
 
     [HttpGet("jobs/{jobId:guid}/sources")]

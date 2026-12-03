@@ -10,7 +10,7 @@ import { applyChatStreamEvent, createChatStreamState, failChatStream, stopChatSt
 import { chatStreamAnnouncementKey, type ChatStreamAnnouncement } from "@/lib/chatStreamAnnouncement";
 import { beginChatStreamSession, invalidateChatStreamSessions, isCurrentChatStreamSession } from "@/lib/chatStreamSession";
 import { chatThreadAriaCurrent, resolveChatThreadListMount } from "@/lib/chatThreadFocus";
-import { chatComposerFailureDescriptionId, resolveChatComposerFailure } from "@/lib/chatComposerRecovery";
+import { chatComposerFailureDescriptionId, chatRequestErrorKey, resolveChatComposerFailure } from "@/lib/chatComposerRecovery";
 import { restoreRecoveryFocus } from "@/lib/recoveryFocus";
 import { resolveChatAttachmentScope } from "@/lib/chatAttachmentScope";
 import { beginChatAttachmentUpload, invalidateChatAttachmentUploads, isCurrentChatAttachmentUpload } from "@/lib/chatAttachmentLifecycle";
@@ -350,7 +350,7 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
         } else if (streamEvent.type === "message.failed") {
           setStreamAnnouncement("failed");
           setRetryRequest(retryable);
-          setError(streamEvent.data.code === "CONVERSATION_ARCHIVED" ? t("chat.archivedError") : t("chat.generationError"));
+          setError(t(chatRequestErrorKey(streamEvent.data.code, "send")));
         }
       }, id, attachmentIds, controller.signal);
       if (!isCurrentStream()) return;
@@ -369,7 +369,7 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
       } else {
         setStreamAnnouncement("failed");
         if (activeConversationId) setRetryRequest(createSendRetryRequest(activeConversationId, text, id, attachmentIds));
-        setError(caught instanceof ApiError && caught.code === "CONVERSATION_ARCHIVED" ? t("chat.archivedError") : t("chat.generationError"));
+        setError(t(chatRequestErrorKey(caught instanceof ApiError ? caught.code : undefined, "send")));
       }
       setGenerating(false);
     } finally {
@@ -405,7 +405,7 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
         } else if (streamEvent.type === "message.failed") {
           setStreamAnnouncement("failed");
           setRetryRequest(retryable);
-          setError(t("chat.regenerateError"));
+          setError(t(chatRequestErrorKey(streamEvent.data.code, "regenerate")));
         }
       }, retryable.requestId, controller.signal);
     } catch (caught) {
@@ -419,7 +419,7 @@ export function ChatView({ conversationId }: Readonly<ChatViewProps>) {
       } else {
         setStreamAnnouncement("failed");
         setRetryRequest(retryable);
-        setError(t("chat.regenerateError"));
+        setError(t(chatRequestErrorKey(caught instanceof ApiError ? caught.code : undefined, "regenerate")));
       }
     } finally {
       if (isCurrentStream()) {

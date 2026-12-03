@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Music;
 using Taslim.Api.Ai;
@@ -14,6 +15,7 @@ namespace Taslim.Api.Usage;
 public sealed class GenerationBudgetOptions
 {
     public bool Enabled { get; set; }
+    public bool RequireVerifiedProviderCostForPublication { get; set; }
     public decimal? MaxEstimatedCostPerJobUsd { get; set; }
     public int? MaxProviderAttemptsPerJob { get; set; }
     public decimal? MaxCumulativeEstimatedCostPerJobUsd { get; set; }
@@ -82,7 +84,12 @@ public static class GenerationBudgetGuardrail
 
 public interface IGenerationBudgetService
 {
+    // Existing optional implementations remain source-compatible; the production service
+    // opts into the configured shared-cap receipt contract.
+    bool TracksProviderReceipts(GenerationJob job) => false;
+    bool RequiresVerifiedProviderCostForPublication => false;
     Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default);
+    Task RecordReportedCostAsync(GenerationJob job, GenerationProviderAttempt attempt, decimal reportedUsd, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task RevalidateReservedAttemptAsync(GenerationJob job, GenerationProviderAttempt original, GenerationCostEstimate estimate,
         CancellationToken cancellationToken = default) =>
         throw new GenerationBudgetRejectedException("COST_ESTIMATE_UNKNOWN", "The existing provider reservation could not be revalidated.");
@@ -127,6 +134,12 @@ public sealed class GenerationBudgetService(
     private readonly IProviderSpendReceiptVerifier[] registeredReceiptVerifiers = receiptVerifiers?.ToArray() ?? [];
     private readonly bool documentStudioEnabled = documentOptions?.Value.Enabled ?? true;
     private readonly bool movieSoundEnabled = movieSoundOptions?.Value.Enabled ?? true;
+
+    private bool HasUserCeiling => settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue;
+    private bool HasSharedCeiling => settings.WorkspaceInternalSafetyCeilingUsd.HasValue || HasUserCeiling;
+    private bool UsesProjectCap(GenerationJob job) => settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue;
+    public bool TracksProviderReceipts(GenerationJob job) => UsesProjectCap(job) || (settings.Enabled && HasSharedCeiling);
+    public bool RequiresVerifiedProviderCostForPublication => settings.RequireVerifiedProviderCostForPublication;
 
     public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
@@ -232,7 +245,7 @@ public sealed class GenerationBudgetService(
             ? new GenerationCostEstimate(true, 0m, UsageCurrencies.Usd, null, null, "provider-free-pre-dispatch", [])
             : estimate with
             {
-                IsKnown = true,
+                IsKnown = estimate.IsKnown,
                 AmountUsd = reservedCostUsd,
                 Currency = UsageCurrencies.Usd,
             };
@@ -259,21 +272,21 @@ public sealed class GenerationBudgetService(
             ? item.ActualProviderCostUsd.GetValueOrDefault()
             : item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd.GetValueOrDefault() : 0m);
         var snapshot = new GenerationBudgetSnapshot(
-            priorAttempts.Count(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)),
+            billablePriorAttempts.Length,
             cumulativeProviderCost,
             await ScopeCostWithPendingReservationsAsync(
                 db.GenerationProviderAttempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId),
                 db.UsageTransactions.Where(item => item.WorkspaceId == job.WorkspaceId), job.Id,
-                settings.WorkspaceInternalSafetyCeilingUsd.HasValue, cancellationToken),
+                settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue, cancellationToken),
             await ScopeCostWithPendingReservationsAsync(
                 db.GenerationProviderAttempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId),
                 db.UsageTransactions.Where(item => item.UserId == job.CreatedByUserId), job.Id,
-                settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue, cancellationToken),
+                settings.Enabled && HasUserCeiling, cancellationToken),
             job.ProjectId.HasValue
                 ? await ScopeCostWithPendingReservationsAsync(
                     db.GenerationProviderAttempts.Where(item => item.GenerationJob.ProjectId == job.ProjectId.Value),
                     db.UsageTransactions.Where(item => item.ProjectId == job.ProjectId.Value), job.Id,
-                    settings.ProjectEstimatedCostCeilingUsd.HasValue, cancellationToken)
+                    UsesProjectCap(job), cancellationToken)
                 : 0m);
         var decision = providerFreePreDispatch
             ? GenerationBudgetDecision.Allow()
@@ -304,6 +317,8 @@ public sealed class GenerationBudgetService(
         var canVerifySpend = accountScopeKey is not null && verifierCount == 1;
         var hasPossiblyDispatchedPriorAttempt = priorAttempts.Any(item =>
             !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item));
+        if (settings.RequireVerifiedProviderCostForPublication && !canVerifySpend)
+            throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (verifierCount > 1 || (!canVerifySpend && hasPossiblyDispatchedPriorAttempt))
             throw ProviderReceiptVerifierUnavailable(normalizedProvider);
         if (!canVerifySpend)
@@ -458,8 +473,12 @@ public sealed class GenerationBudgetService(
         if (excludedReservation.HasValue)
             attempts = attempts.Where(row => row.GenerationJobId != job.Id || row.Id != excludedReservation.Value);
         var priorAttempts = await attempts.Where(item => item.GenerationJobId == job.Id).ToListAsync(cancellationToken);
-        var billablePriorAttempts = priorAttempts
-            .Where(item => !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)).ToArray();
+        var billablePriorAttempts = priorAttempts.Where(item =>
+            !ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(item)).ToArray();
+        if (billablePriorAttempts.Any(item => item.Status == GenerationProviderAttemptStatus.NotDispatched
+                || !ProviderSpendReceiptValidation.IsPersistedAndValid(item)))
+            throw new GenerationBudgetRejectedException(GenerationJobErrorCodes.ProviderSpendReceiptRequired,
+                "A matching receipt is required before resuming this reserved provider attempt.");
         var snapshot = new GenerationBudgetSnapshot(
             billablePriorAttempts.Length,
             billablePriorAttempts.Sum(item => ProviderSpendReceiptValidation.IsPersistedAndValid(item)
@@ -467,18 +486,16 @@ public sealed class GenerationBudgetService(
                 : item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd.GetValueOrDefault() : 0m),
             await ScopeCostWithPendingReservationsAsync(
                 attempts.Where(item => item.GenerationJob.WorkspaceId == job.WorkspaceId),
-                db.UsageTransactions.Where(item => item.WorkspaceId == job.WorkspaceId), job.Id,
-                settings.WorkspaceInternalSafetyCeilingUsd.HasValue, cancellationToken),
+                db.UsageTransactions.Where(item => item.WorkspaceId == job.WorkspaceId), job.Id, settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue, cancellationToken),
             await ScopeCostWithPendingReservationsAsync(
                 attempts.Where(item => item.GenerationJob.CreatedByUserId == job.CreatedByUserId),
-                db.UsageTransactions.Where(item => item.UserId == job.CreatedByUserId), job.Id,
-                settings.UserInternalSafetyCeilingUsd.HasValue || settings.UserEstimatedCostCeilingUsd.HasValue, cancellationToken),
+                db.UsageTransactions.Where(item => item.UserId == job.CreatedByUserId), job.Id, settings.Enabled && HasUserCeiling, cancellationToken),
             excludedReservation.HasValue && settings.ProjectEstimatedCostCeilingUsd.HasValue && job.ProjectId.HasValue
                 ? await ScopeCostWithPendingReservationsAsync(
                     attempts.Where(item => item.GenerationJob.ProjectId == job.ProjectId.Value
                         && item.GenerationJob.WorkspaceId == job.WorkspaceId),
                     db.UsageTransactions.Where(item => item.ProjectId == job.ProjectId.Value
-                        && item.WorkspaceId == job.WorkspaceId), job.Id, hasCeiling: true, cancellationToken, includeOverruns: true)
+                        && item.WorkspaceId == job.WorkspaceId), job.Id, UsesProjectCap(job), cancellationToken, includeOverruns: true)
                 : 0m);
         var decision = GenerationBudgetGuardrail.Evaluate(estimate, snapshot, settings);
         if (!decision.Allowed)
@@ -490,23 +507,109 @@ public sealed class GenerationBudgetService(
         return snapshot;
     }
 
-    private async Task AcquireSpendingScopeLocksAsync(GenerationJob job, CancellationToken cancellationToken)
+    public async Task RecordReportedCostAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        decimal reportedUsd,
+        CancellationToken cancellationToken = default)
     {
-        if (!db.Database.IsNpgsql() || !settings.Enabled) return;
+        var recordsCancelledProviderSpend = string.Equals(job.JobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+        if ((!TracksProviderReceipts(job) && !recordsCancelledProviderSpend) || reportedUsd < 0m)
+            return;
 
-        // A transaction-scoped lock serializes first-dispatch reservations across jobs,
-        // including jobs from different workspaces that share a user-level cap. Every
-        // admission acquires scopes in the same order to avoid lock-order cycles.
-        var scopeKeys = new List<string>
+        await using var admissionTransaction = await BeginAdmissionTransactionAsync(
+            job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+        var now = DateTime.UtcNow;
+        // Adapter-reported cost is diagnostic/cancellation metadata only: this write never
+        // sets receipt-verification fields and shared-cap readers ignore it without proof.
+        var recorded = await db.GenerationProviderAttempts
+            .Where(row => row.Id == attempt.Id && row.GenerationJobId == job.Id
+                && row.JobConcurrencyToken == job.ConcurrencyToken
+                && row.GenerationJob.ProjectId == job.ProjectId
+                && row.GenerationJob.WorkspaceId == job.WorkspaceId
+                && row.GenerationJob.CreatedByUserId == job.CreatedByUserId
+                && row.GenerationJob.JobType == job.JobType
+                && !row.ProviderSpendReceiptVerified
+                && (row.Status == GenerationProviderAttemptStatus.Started
+                    || (recordsCancelledProviderSpend && row.Status == GenerationProviderAttemptStatus.Cancelled))
+                && (!row.ActualProviderCostKnown || !row.ActualProviderCostUsd.HasValue
+                    || row.ActualProviderCostUsd < 0m || row.Currency != UsageCurrencies.Usd)
+                && (row.GenerationJob.JobType != GenerationJobTypes.PresentationGenerate
+                    || (row.GenerationJob.Status == GenerationJobStatus.Running
+                        && row.GenerationJob.ConcurrencyToken == row.JobConcurrencyToken
+                        && row.GenerationJob.ClaimExpiresAt > now)))
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(row => row.ActualProviderCostUsd, reportedUsd)
+                .SetProperty(row => row.ActualProviderCostKnown, true)
+                .SetProperty(row => row.Currency, UsageCurrencies.Usd), cancellationToken);
+        if (recorded == 1)
         {
-            $"generation:user:{job.CreatedByUserId:N}",
-            $"generation:workspace:{job.WorkspaceId:N}",
-        };
-        if (job.ProjectId.HasValue) scopeKeys.Add($"generation:project:{job.ProjectId.Value:N}");
-        foreach (var scopeKey in scopeKeys)
-            await db.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT pg_advisory_xact_lock(hashtextextended({scopeKey}, 0))",
-                cancellationToken);
+            attempt.ActualProviderCostUsd = reportedUsd;
+            attempt.ActualProviderCostKnown = true;
+            attempt.Currency = UsageCurrencies.Usd;
+        }
+        if (admissionTransaction is not null)
+            await admissionTransaction.CommitAsync(cancellationToken);
+    }
+
+    private async Task AcquireSpendingScopeLocksAsync(GenerationJob job, CancellationToken cancellationToken) =>
+        await LockSpendingScopeRowsAsync(job.ProjectId, job.WorkspaceId, job.CreatedByUserId, cancellationToken);
+
+    private async Task<IDbContextTransaction?> BeginAdmissionTransactionAsync(
+        Guid? projectId,
+        Guid workspaceId,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        var lockUser = settings.Enabled && HasUserCeiling;
+        var lockWorkspace = settings.Enabled && settings.WorkspaceInternalSafetyCeilingUsd.HasValue;
+        var lockProject = settings.Enabled && settings.ProjectEstimatedCostCeilingUsd.HasValue && projectId.HasValue;
+        if (!lockUser && !lockWorkspace && !lockProject) return null;
+
+        var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        try
+        {
+            await LockSpendingScopeRowsAsync(projectId, workspaceId, userId, cancellationToken);
+            return transaction;
+        }
+        catch
+        {
+            if (transaction is not null) await transaction.DisposeAsync();
+            throw;
+        }
+    }
+
+    private async Task LockSpendingScopeRowsAsync(
+        Guid? projectId,
+        Guid workspaceId,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        if (!settings.Enabled) return;
+
+        // Match CreateAsync and UsageCostControl: user, then workspace, then project.
+        // Row locks work across replicas and serialize durable reservations and receipt settlement.
+        if (HasUserCeiling)
+        {
+            var locked = await db.Users.Where(user => user.Id == userId)
+                .ExecuteUpdateAsync(update => update.SetProperty(user => user.UpdatedAt, user => user.UpdatedAt), cancellationToken);
+            if (locked != 1) throw new InvalidOperationException("The generation budget user could not be locked.");
+        }
+        if (settings.WorkspaceInternalSafetyCeilingUsd.HasValue)
+        {
+            var locked = await db.Workspaces.Where(workspace => workspace.Id == workspaceId)
+                .ExecuteUpdateAsync(update => update.SetProperty(workspace => workspace.UpdatedAt, workspace => workspace.UpdatedAt), cancellationToken);
+            if (locked != 1) throw new InvalidOperationException("The generation budget workspace could not be locked.");
+        }
+        if (settings.ProjectEstimatedCostCeilingUsd.HasValue && projectId.HasValue)
+        {
+            var locked = await db.Projects.Where(project => project.Id == projectId && project.WorkspaceId == workspaceId)
+                .ExecuteUpdateAsync(update => update.SetProperty(project => project.UpdatedAt, project => project.UpdatedAt), cancellationToken);
+            if (locked != 1) throw new InvalidOperationException("The generation budget project could not be locked.");
+        }
     }
 
     private static GenerationBudgetRejectedException MissingReservation(Guid jobId) => new(
@@ -578,12 +681,24 @@ public sealed class GenerationBudgetService(
             || !ProviderSpendReceiptValidation.Matches(attempt, receipt))
             return false;
 
+        var scope = await db.GenerationJobs.AsNoTracking().Where(job => job.Id == attempt.GenerationJobId)
+            .Select(job => new { job.ProjectId, job.WorkspaceId, job.CreatedByUserId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (scope is null) return false;
+        await using var admissionTransaction = await BeginAdmissionTransactionAsync(
+            scope.ProjectId, scope.WorkspaceId, scope.CreatedByUserId, cancellationToken);
+
         var durable = await db.GenerationProviderAttempts.AsNoTracking()
             .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
         if (durable is null || !ProviderSpendReceiptValidation.Matches(durable, receipt)) return false;
-        if (ProviderSpendReceiptValidation.IsPersistedAndValid(durable))
-            return ProviderSpendReceiptValidation.PersistedReceiptMatches(durable, receipt);
-        if (durable.Status == GenerationProviderAttemptStatus.NotDispatched) return false;
+        var receiptAlreadyBound = ProviderSpendReceiptValidation.IsPersistedAndValid(durable);
+        if (receiptAlreadyBound)
+        {
+            if (!ProviderSpendReceiptValidation.PersistedReceiptMatches(durable, receipt)) return false;
+            if (durable.Status != GenerationProviderAttemptStatus.Started || status == GenerationProviderAttemptStatus.Started)
+                return true;
+        }
+        if (ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(durable)) return false;
 
         var receiptAlreadyUsed = await db.GenerationProviderAttempts.AsNoTracking().AnyAsync(item =>
             item.Id != durable.Id
@@ -593,10 +708,12 @@ public sealed class GenerationBudgetService(
             cancellationToken);
         if (receiptAlreadyUsed) return false;
 
-        var finalStatus = durable.Status is GenerationProviderAttemptStatus.Started or GenerationProviderAttemptStatus.SpendPending
+        var finalStatus = status != GenerationProviderAttemptStatus.Started
+            && durable.Status is (GenerationProviderAttemptStatus.Started or GenerationProviderAttemptStatus.SpendPending)
             ? status
             : durable.Status;
-        var verifiedAt = DateTime.UtcNow;
+        var now = DateTime.UtcNow;
+        var verifiedAt = receiptAlreadyBound ? durable.ProviderSpendReceiptVerifiedAt!.Value : now;
         var finalFailureCode = failureCode ?? durable.FailureCode;
         var transaction = db.Database.IsNpgsql() ? db.Database.CurrentTransaction : null;
         var savepoint = $"provider_receipt_{durable.Id:N}";
@@ -608,7 +725,7 @@ public sealed class GenerationBudgetService(
             affectedRows = await db.GenerationProviderAttempts
                 .Where(item => item.Id == durable.Id
                     && item.Status == durable.Status
-                    && !item.ProviderSpendReceiptVerified)
+                    && item.ProviderSpendReceiptVerified == receiptAlreadyBound)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(item => item.Status, finalStatus)
                     .SetProperty(item => item.ActualProviderCostUsd, receipt.FinalCostUsd)
@@ -623,7 +740,8 @@ public sealed class GenerationBudgetService(
                     .SetProperty(item => item.ProviderSpendReceiptVerifiedAt, verifiedAt)
                     .SetProperty(item => item.FailureCode, finalFailureCode)
                     .SetProperty(item => item.ResultClassification, finalStatus.ToString())
-                    .SetProperty(item => item.CompletedAt, item => item.CompletedAt ?? verifiedAt),
+                    .SetProperty(item => item.CompletedAt, item => finalStatus == GenerationProviderAttemptStatus.Started
+                        ? item.CompletedAt : item.CompletedAt ?? now),
                     cancellationToken);
         }
         catch (Exception exception) when (exception is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }
@@ -647,7 +765,32 @@ public sealed class GenerationBudgetService(
         {
             var committed = await db.GenerationProviderAttempts.AsNoTracking()
                 .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
-            return committed is not null && ProviderSpendReceiptValidation.PersistedReceiptMatches(committed, receipt);
+            if (committed is null || !ProviderSpendReceiptValidation.PersistedReceiptMatches(committed, receipt))
+                return false;
+
+            // Another writer can bind the same receipt before publication closes. Preserve
+            // the original verified cost and allow exactly one terminal transition.
+            if (committed.Status == GenerationProviderAttemptStatus.Started && status != GenerationProviderAttemptStatus.Started)
+            {
+                var finished = await db.GenerationProviderAttempts
+                    .Where(row => row.Id == committed.Id && row.Status == GenerationProviderAttemptStatus.Started
+                        && row.JobConcurrencyToken == receipt.JobConcurrencyToken
+                        && row.ProviderSpendReceiptVerified && row.ProviderSpendReceiptId == receipt.ReceiptId)
+                    .ExecuteUpdateAsync(update => update
+                        .SetProperty(row => row.Status, status)
+                        .SetProperty(row => row.ResultClassification, status.ToString())
+                        .SetProperty(row => row.FailureCode, failureCode ?? committed.FailureCode)
+                        .SetProperty(row => row.CompletedAt, row => row.CompletedAt ?? now), cancellationToken);
+                if (finished == 1)
+                {
+                    attempt.Status = status;
+                    attempt.ResultClassification = status.ToString();
+                    attempt.FailureCode = failureCode ?? committed.FailureCode;
+                    attempt.CompletedAt = committed.CompletedAt ?? now;
+                }
+                if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
+            }
+            return true;
         }
 
         attempt.Status = finalStatus;
@@ -663,19 +806,24 @@ public sealed class GenerationBudgetService(
         attempt.ProviderSpendReceiptVerifiedAt = verifiedAt;
         attempt.FailureCode = finalFailureCode;
         attempt.ResultClassification = finalStatus.ToString();
-        attempt.CompletedAt ??= verifiedAt;
+        if (finalStatus != GenerationProviderAttemptStatus.Started) attempt.CompletedAt ??= now;
         await db.SaveChangesAsync(cancellationToken);
+        if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
         return true;
     }
 
     public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
     {
+        var scope = await db.GenerationJobs.AsNoTracking().Where(job => job.Id == attempt.GenerationJobId)
+            .Select(job => new { job.ProjectId, job.WorkspaceId, job.CreatedByUserId })
+            .SingleOrDefaultAsync(cancellationToken);
+        await using var admissionTransaction = scope is null
+            ? null
+            : await BeginAdmissionTransactionAsync(scope.ProjectId, scope.WorkspaceId, scope.CreatedByUserId, cancellationToken);
         var isMusicAttempt = string.Equals(attempt.Capability, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
-        var durableAttempt = isMusicAttempt
-            ? await db.GenerationProviderAttempts.AsNoTracking()
-                .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken)
-            : null;
-        if (isMusicAttempt && durableAttempt is not null && ProviderSpendReceiptValidation.IsPersistedAndValid(durableAttempt))
+        var durableAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.Id == attempt.Id, cancellationToken);
+        if (durableAttempt is not null && ProviderSpendReceiptValidation.IsPersistedAndValid(durableAttempt))
         {
             // A receipt finalizer already won. Refresh the tracked instance so a later SaveChanges in
             // this scope cannot overwrite authenticated spend with stale adapter usage or status.
@@ -685,12 +833,20 @@ public sealed class GenerationBudgetService(
             return;
         }
 
+        if (status == GenerationProviderAttemptStatus.NotDispatched
+            && durableAttempt is not null
+            && !ProviderSpendReceiptValidation.HasCleanNonDispatchEvidenceFields(durableAttempt))
+        {
+            status = GenerationProviderAttemptStatus.SpendPending;
+            failureCode ??= GenerationJobErrorCodes.ProviderSpendReceiptRequired;
+        }
+
         if (isMusicAttempt)
         {
             var provenNotDispatched = status == GenerationProviderAttemptStatus.NotDispatched
                 && durableAttempt is { Status: GenerationProviderAttemptStatus.Started }
                 && HasMusicDispatchProtocol(durableAttempt.SafeMetadataJson)
-                && string.IsNullOrWhiteSpace(durableAttempt.ProviderExecutionId);
+                && ProviderSpendReceiptValidation.HasCleanNonDispatchEvidenceFields(durableAttempt);
             if (!provenNotDispatched)
             {
                 // Adapter usage, estimated cost and provider IDs are not authenticated settlement.
@@ -728,7 +884,8 @@ public sealed class GenerationBudgetService(
         // The previous read-check-write guarded only on the caller's in-memory copy,
         // which let two contexts that had each observed Started last-write-win the row.
         var affectedRows = await db.GenerationProviderAttempts
-            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
+            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started
+                && !item.ProviderSpendReceiptVerified)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.Status, finalStatus)
                 .SetProperty(item => item.EstimatedProviderCostUsd, item => finalStatus == GenerationProviderAttemptStatus.NotDispatched ? null : item.EstimatedProviderCostUsd)
@@ -802,6 +959,7 @@ public sealed class GenerationBudgetService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
     }
 
     private static void ApplyFinalization(
@@ -843,75 +1001,138 @@ public sealed class GenerationBudgetService(
         IQueryable<GenerationProviderAttempt> attempts,
         IQueryable<UsageTransaction> reservations,
         Guid currentJobId,
-        bool hasCeiling,
-        CancellationToken cancellationToken,
-        bool includeOverruns = false)
+        bool failOnUnknownExposure,
+        CancellationToken cancellationToken, bool includeOverruns = false)
     {
-        if (!settings.Enabled || !hasCeiling) return 0m;
+        var attemptExposure = await ScopeCostAsync(attempts, failOnUnknownExposure, cancellationToken, includeOverruns);
 
         // Until a possibly-dispatched attempt exists, the pending usage row is the
         // durable exposure for that queued job. Once dispatch may have happened, the
         // attempt carries the original held amount, so including both would double-count.
         var attemptsWithPossibleDispatch = attempts
             .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression);
-        var queuedReservations = reservations.Where(reservation =>
+        var queuedCandidates = reservations.Where(reservation =>
                 reservation.Status == UsageTransactionStatus.Pending
                 && (reservation.GenerationJobId == null || reservation.GenerationJobId != currentJobId)
                 && !attemptsWithPossibleDispatch.Any(attempt =>
-                    attempt.GenerationJobId == reservation.GenerationJobId))
-            .Select(reservation => reservation.EstimatedProviderCostUsd >= 0m
-                ? reservation.EstimatedProviderCostUsd : null);
+                    attempt.GenerationJobId == reservation.GenerationJobId));
+        if (failOnUnknownExposure && await queuedCandidates.AnyAsync(reservation =>
+                !reservation.ReservedAt.HasValue
+                || !reservation.EstimatedProviderCostUsd.HasValue
+                || reservation.EstimatedProviderCostUsd.Value < 0m
+                || reservation.Currency != UsageCurrencies.Usd
+                || reservation.ChargedUnit != UsageChargeUnit.Usd
+                || reservation.ProviderCostKnown
+                || reservation.ProviderCostUsd != 0m
+                || reservation.ChargedAmount != 0m
+                || reservation.ReversedAmount != 0m
+                || reservation.IsBillable,
+                cancellationToken))
+            throw UnknownExposure();
 
-        var verifiedAttempts = attempts.Where(attempt => attempt.Status != GenerationProviderAttemptStatus.NotDispatched
-                && attempt.ProviderSpendReceiptVerified
-                && attempt.ActualProviderCostKnown
-                && attempt.ActualProviderCostUsd.HasValue
-                && attempt.ActualProviderCostUsd.Value >= 0m
-                && attempt.ProviderAccountKey != null
-                && attempt.ProviderSpendReceiptId != null
-                && attempt.ProviderSpendReceiptDigest != null
-                && attempt.ProviderSpendReceiptDigest.Length == 64
-                && attempt.ProviderSpendReceiptCurrency == UsageCurrencies.Usd
-                && attempt.ProviderSpendReceiptVerifiedAt.HasValue
-                && (attempt.ProviderSpendReceiptKind == nameof(ProviderSpendReceiptKind.FinalCost)
-                    || attempt.ProviderSpendReceiptKind == nameof(ProviderSpendReceiptKind.ExplicitNoSpend)
-                        && attempt.ActualProviderCostUsd.Value == 0m)
-                && (attempt.ProviderSpendReceiptSource == nameof(ProviderSpendReceiptSource.AuthenticatedProviderResponse)
-                    || attempt.ProviderSpendReceiptSource == nameof(ProviderSpendReceiptSource.AuthenticatedReadback)
-                        && attempt.ProviderExecutionId != null
-                        && attempt.ProviderExecutionId != ""));
-        var verified = verifiedAttempts.Select(attempt => includeOverruns
-            && attempt.EstimatedProviderCostKnown
-            && attempt.EstimatedProviderCostUsd > attempt.ActualProviderCostUsd
-                ? attempt.EstimatedProviderCostUsd : attempt.ActualProviderCostUsd);
-        var unresolved = attemptsWithPossibleDispatch
-            .Where(attempt => !verifiedAttempts.Select(verifiedAttempt => verifiedAttempt.Id).Contains(attempt.Id))
-            .Select(attempt => attempt.EstimatedProviderCostKnown && attempt.EstimatedProviderCostUsd >= 0m
-                ? attempt.EstimatedProviderCostUsd : null);
+        var queuedReservations = queuedCandidates.Where(reservation =>
+                reservation.ReservedAt.HasValue
+                && reservation.EstimatedProviderCostUsd.HasValue
+                && reservation.EstimatedProviderCostUsd.Value >= 0m
+                && reservation.Currency == UsageCurrencies.Usd
+                && reservation.ChargedUnit == UsageChargeUnit.Usd
+                && !reservation.ProviderCostKnown
+                && reservation.ProviderCostUsd == 0m
+                && reservation.ChargedAmount == 0m
+                && reservation.ReversedAmount == 0m
+                && !reservation.IsBillable)
+            .Select(reservation => reservation.EstimatedProviderCostUsd!.Value);
 
-        // A single snapshot prevents an attempt moving between the held and verified
-        // sets during admission. A contradictory legacy row with no estimate has no
-        // safe amount to aggregate, so an enforced ceiling must refuse new exposure.
-        var amounts = verified.Concat(unresolved).Concat(queuedReservations);
+        decimal queuedReservationExposure = 0m;
         if (db.Database.IsNpgsql())
+            queuedReservationExposure = await queuedReservations.SumAsync(cancellationToken);
+        else
         {
-            var exposure = await amounts.GroupBy(_ => 1)
-                .Select(group => new { Total = group.Sum(), Unknown = group.Count(amount => amount == null) })
-                .SingleOrDefaultAsync(cancellationToken);
-            if (exposure?.Unknown > 0) throw UnknownExposure();
-            return exposure?.Total ?? 0m;
+            await foreach (var amount in queuedReservations.AsAsyncEnumerable().WithCancellation(cancellationToken))
+                queuedReservationExposure += amount;
+        }
+        return attemptExposure + queuedReservationExposure;
+    }
+
+    private async Task<decimal> ScopeCostAsync(
+        IQueryable<GenerationProviderAttempt> attempts,
+        bool failOnUnknownExposure,
+        CancellationToken cancellationToken, bool includeOverruns = false)
+    {
+        var rows = await attempts.AsNoTracking().ToListAsync(cancellationToken);
+        var distinctAttempts = rows
+            .GroupBy(attempt => attempt.Id)
+            .Select(group => group.First())
+            .ToArray();
+        var verifiedReceipts = new Dictionary<Guid, decimal>();
+        var heldEstimates = new Dictionary<Guid, decimal>();
+        foreach (var attempt in distinctAttempts)
+        {
+            if (ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(attempt)) continue;
+
+            if (attempt.Status != GenerationProviderAttemptStatus.NotDispatched
+                && attempt.Currency == UsageCurrencies.Usd
+                && ProviderSpendReceiptValidation.TryGetPersistedReceipt(attempt) is not null)
+            {
+                var actual = attempt.ActualProviderCostUsd!.Value;
+                verifiedReceipts[attempt.Id] = includeOverruns && attempt.EstimatedProviderCostKnown
+                    ? Math.Max(actual, attempt.EstimatedProviderCostUsd.GetValueOrDefault()) : actual;
+                continue;
+            }
+
+            if (attempt.EstimatedProviderCostKnown
+                && attempt.EstimatedProviderCostUsd.HasValue
+                && attempt.EstimatedProviderCostUsd.Value >= 0m)
+            {
+                heldEstimates[attempt.Id] = attempt.EstimatedProviderCostUsd.Value;
+                continue;
+            }
+
+            if (failOnUnknownExposure) throw UnknownExposure();
         }
 
-        // SQLite cannot aggregate exact decimal amounts on the server.
-        decimal total = 0m;
-        await foreach (var amount in amounts.AsAsyncEnumerable().WithCancellation(cancellationToken))
-            total += amount ?? throw UnknownExposure();
-        return total;
+        var verifiedSnapshotTotal = verifiedReceipts.Values.Sum();
+        var heldSnapshotTotal = heldEstimates.Values.Sum();
+        if (!db.Database.IsNpgsql())
+        {
+            // SQLite cannot translate exact decimal MAX/SUM. Attempts are materialized
+            // and grouped by durable attempt identity before client-side decimal addition.
+            return verifiedSnapshotTotal + heldSnapshotTotal;
+        }
+
+        // On PostgreSQL, validate receipt snapshots canonically first, then aggregate
+        // distinct attempts using numeric SQL sums. Queued reservations are handled by
+        // the caller and never overlap these possibly-dispatched attempts.
+        var verifiedIds = verifiedReceipts.Keys.ToArray();
+        var estimateIds = heldEstimates.Keys.ToArray();
+        var verifiedTotal = verifiedIds.Length == 0
+            ? 0m
+            : await attempts.AsNoTracking()
+                .Where(attempt => verifiedIds.Contains(attempt.Id))
+                .GroupBy(attempt => attempt.Id)
+                .Select(group => group.Max(attempt => includeOverruns && attempt.EstimatedProviderCostKnown
+                    && attempt.EstimatedProviderCostUsd > attempt.ActualProviderCostUsd
+                        ? attempt.EstimatedProviderCostUsd ?? 0m : attempt.ActualProviderCostUsd ?? 0m))
+                .SumAsync(cancellationToken);
+        var heldTotal = estimateIds.Length == 0
+            ? 0m
+            : await attempts.AsNoTracking()
+                .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
+                .Where(attempt => estimateIds.Contains(attempt.Id)
+                    && attempt.EstimatedProviderCostKnown
+                    && attempt.EstimatedProviderCostUsd.HasValue
+                    && attempt.EstimatedProviderCostUsd.Value >= 0m)
+                .GroupBy(attempt => attempt.Id)
+                .Select(group => group.Max(attempt => attempt.EstimatedProviderCostUsd ?? 0m))
+                .SumAsync(cancellationToken);
+        if (verifiedTotal != verifiedSnapshotTotal || heldTotal != heldSnapshotTotal)
+            throw UnknownExposure();
+        return verifiedTotal + heldTotal;
     }
+
     private static GenerationBudgetRejectedException UnknownExposure() => new(
         "GENERATION_EXPOSURE_UNKNOWN",
         "Provider exposure in this spending scope cannot be estimated safely.");
-
 }
 
 public sealed class GenerationBudgetRejectedException(string code, string message) : Exception(message)

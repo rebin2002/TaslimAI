@@ -8,6 +8,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Authorization;
@@ -141,6 +142,8 @@ public sealed class ChatControllerPrincipalTests
         {
             connection.Open();
             Db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+            Catalog = new AiModelCatalog(new ConfigurationBuilder().Build());
+            CostCalculator = new AiCostCalculator(Catalog);
             Access = new WorkspaceAccessService(Db);
             Usage = new UnreachableUsageLedger();
             Storage = new UnreachableStorage();
@@ -152,6 +155,8 @@ public sealed class ChatControllerPrincipalTests
         public UnreachableUsageLedger Usage { get; }
         public UnreachableStorage Storage { get; }
         public CountingChatCompletionService Completion { get; }
+        private AiModelCatalog Catalog { get; }
+        private IAiCostCalculator CostCalculator { get; }
         // Batch-C (#891/#908) admission reads router readiness only, after the principal and
         // membership guards. A ready stub keeps this file's unreachable-by-design contract:
         // reaching Select here means a guard stopped guarding.
@@ -163,7 +168,15 @@ public sealed class ChatControllerPrincipalTests
             Completion,
             Router,
             new AiContextBuilder(Options.Create(new AiOptions())),
+            new AiChatCostEstimator(
+                Router,
+                Catalog,
+                CostCalculator),
             Usage,
+            null!,
+            null!,
+            null!,
+            Options.Create(new Taslim.Api.Usage.GenerationBudgetOptions()),
             Options.Create(new JsonOptions()),
             Storage,
             Options.Create(new Taslim.Api.Files.FileOptions()),

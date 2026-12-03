@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Taslim.Api.Ai;
 using Taslim.Api.Domain;
 
@@ -87,7 +88,7 @@ public static class ProviderSpendReceiptValidation
 {
     private const decimal MaximumStoredUsd = 9_999_999_999.99999999m;
 
-    private static readonly System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchPredicate = attempt =>
+    private static readonly Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchPredicate = attempt =>
         attempt.Status == GenerationProviderAttemptStatus.NotDispatched
         && !attempt.ActualProviderCostKnown
         && attempt.ActualProviderCostUsd == null
@@ -103,9 +104,9 @@ public static class ProviderSpendReceiptValidation
     private static readonly Func<GenerationProviderAttempt, bool> DurableCleanNonDispatchCheck =
         DurableCleanNonDispatchPredicate.Compile();
 
-    private static readonly System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> NotDurableCleanNonDispatchPredicate =
-        System.Linq.Expressions.Expression.Lambda<Func<GenerationProviderAttempt, bool>>(
-            System.Linq.Expressions.Expression.Not(DurableCleanNonDispatchPredicate.Body),
+    private static readonly Expression<Func<GenerationProviderAttempt, bool>> NotDurableCleanNonDispatchPredicate =
+        Expression.Lambda<Func<GenerationProviderAttempt, bool>>(
+            Expression.Not(DurableCleanNonDispatchPredicate.Body),
             DurableCleanNonDispatchPredicate.Parameters);
 
     /// <summary>
@@ -116,10 +117,25 @@ public static class ProviderSpendReceiptValidation
     public static bool HasDurableCleanNonDispatchProof(GenerationProviderAttempt attempt) =>
         DurableCleanNonDispatchCheck(attempt);
 
-    public static System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchExpression =>
+    // Used before changing a Started row to NotDispatched: the caller supplies the
+    // pre-dispatch event, while these durable fields must independently show no
+    // contradictory provider outcome or spend evidence.
+    public static bool HasCleanNonDispatchEvidenceFields(GenerationProviderAttempt attempt) =>
+        !attempt.ActualProviderCostKnown
+        && attempt.ActualProviderCostUsd == null
+        && !attempt.ProviderSpendReceiptVerified
+        && attempt.ProviderSpendReceiptId == null
+        && attempt.ProviderSpendReceiptDigest == null
+        && attempt.ProviderSpendReceiptKind == null
+        && attempt.ProviderSpendReceiptCurrency == null
+        && attempt.ProviderSpendReceiptSource == null
+        && attempt.ProviderSpendReceiptVerifiedAt == null
+        && attempt.ProviderExecutionId == null;
+
+    public static Expression<Func<GenerationProviderAttempt, bool>> DurableCleanNonDispatchExpression =>
         DurableCleanNonDispatchPredicate;
 
-    public static System.Linq.Expressions.Expression<Func<GenerationProviderAttempt, bool>> NotDurableCleanNonDispatchExpression =>
+    public static Expression<Func<GenerationProviderAttempt, bool>> NotDurableCleanNonDispatchExpression =>
         NotDurableCleanNonDispatchPredicate;
 
     public static bool IsPersistedAndValid(GenerationProviderAttempt attempt) =>
@@ -138,6 +154,29 @@ public static class ProviderSpendReceiptValidation
         && Enum.IsDefined(source)
         && (source != ProviderSpendReceiptSource.AuthenticatedReadback || IsConcreteProviderExecutionId(attempt.ProviderExecutionId))
         && attempt.ProviderSpendReceiptVerifiedAt.HasValue;
+
+    public static VerifiedProviderSpendReceipt? TryGetPersistedReceipt(GenerationProviderAttempt attempt)
+    {
+        if (!IsPersistedAndValid(attempt)
+            || !Enum.TryParse<ProviderSpendReceiptKind>(attempt.ProviderSpendReceiptKind, out var kind)
+            || !Enum.TryParse<ProviderSpendReceiptSource>(attempt.ProviderSpendReceiptSource, out var source))
+            return null;
+
+        var receipt = new VerifiedProviderSpendReceipt(
+            attempt.GenerationJobId,
+            attempt.Id,
+            attempt.JobConcurrencyToken,
+            attempt.Provider,
+            attempt.ProviderAccountKey!,
+            attempt.ProviderExecutionId,
+            attempt.ProviderSpendReceiptId!,
+            attempt.ProviderSpendReceiptCurrency!,
+            kind,
+            attempt.ActualProviderCostUsd!.Value,
+            attempt.ProviderSpendReceiptDigest!,
+            source);
+        return PersistedReceiptMatches(attempt, receipt) ? receipt : null;
+    }
 
     public static bool PersistedReceiptMatches(GenerationProviderAttempt attempt, VerifiedProviderSpendReceipt receipt) =>
         IsPersistedAndValid(attempt)

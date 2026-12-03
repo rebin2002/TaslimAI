@@ -1,4 +1,5 @@
 import type { Asset, GenerationJob, SocialJobResult, SocialPost, StoredFile } from "./api";
+import { requestId } from "./api";
 import {
   clearSessionDraft,
   defaultSessionDraftStore,
@@ -55,6 +56,77 @@ export function persistSocialActiveJobId(target: SocialDraftTarget, jobId: strin
 export function clearSocialActiveJobId(target: SocialDraftTarget): boolean {
   return clearSessionDraft(defaultSessionDraftStore(), socialActiveJobNamespace, toSocialDraftPrincipal(target));
 }
+
+function submissionStorageKey(accountId: string, workspaceId: string) {
+  return `taslim:social-submission:${encodeURIComponent(accountId)}:${encodeURIComponent(workspaceId)}`;
+}
+
+type SocialSubmission = { key: string; digest: string | null };
+const tabSubmissions = new WeakMap<Window, Map<string, string | null>>();
+
+function tabSubmissionKeys() {
+  let keys = tabSubmissions.get(window);
+  if (!keys) {
+    keys = new Map();
+    tabSubmissions.set(window, keys);
+  }
+  return keys;
+}
+
+function validSubmissionKey(key: unknown): key is string {
+  return typeof key === "string" && key.length > 0 && key.length <= 80;
+}
+
+function legacySubmissionKey(scope: string, digest: string) {
+  const raw = window.sessionStorage.getItem(scope);
+  if (!raw) return null;
+  try {
+    const old: unknown = JSON.parse(raw);
+    return isRecord(old) && old.digest === digest && validSubmissionKey(old.key) ? old.key : null;
+  } catch { return null; }
+}
+
+// Each unanswered brief owns a separate tab entry until the server acknowledges it.
+export async function resolveSocialSubmission(accountId: string, workspaceId: string, payload: string, isCurrent: () => boolean): Promise<SocialSubmission> {
+  const fresh = { key: requestId(), digest: null };
+  let bytes: ArrayBuffer;
+  try { bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload)); }
+  catch { return fresh; }
+  if (!isCurrent()) return fresh;
+  const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const scope = submissionStorageKey(accountId, workspaceId);
+  const entry = `${scope}:${digest}`;
+  const keys = tabSubmissionKeys();
+  let key = keys.get(entry) ?? fresh.key;
+  try {
+    const stored = window.sessionStorage.getItem(entry);
+    if (!keys.has(entry) && validSubmissionKey(stored)) key = stored;
+    const legacy = legacySubmissionKey(scope, digest);
+    if (!keys.has(entry) && !validSubmissionKey(stored) && legacy) key = legacy;
+    if (stored !== key) window.sessionStorage.setItem(entry, key);
+    // Retire the old one-brief slot only after this precise brief has its own durable key.
+    if (legacy) window.sessionStorage.removeItem(scope);
+  } catch { /* The tab retains every unresolved key in memory if storage is unavailable. */ }
+  keys.set(entry, key);
+  return { key, digest };
+}
+
+export function clearSocialSubmission(accountId: string, workspaceId: string, submission: SocialSubmission) {
+  if (!submission.digest) return;
+  const scope = submissionStorageKey(accountId, workspaceId);
+  const entry = `${scope}:${submission.digest}`;
+  const keys = tabSubmissionKeys();
+  if (keys.get(entry) !== submission.key) return;
+  keys.delete(entry);
+  try {
+    if (window.sessionStorage.getItem(entry) === submission.key) window.sessionStorage.removeItem(entry);
+    if (legacySubmissionKey(scope, submission.digest) === submission.key) window.sessionStorage.removeItem(scope);
+  } catch {
+    // Ignore the acknowledged key if the storage backend could not delete it.
+    keys.set(entry, null);
+  }
+}
+
 export function isSocialJobForWorkspace(job: GenerationJob | null, workspaceId: string | null | undefined) {
   return !!job && !!workspaceId && job.workspaceId === workspaceId && typeof job.jobType === "string" && job.jobType.trim().toLowerCase() === "social.generate";
 }

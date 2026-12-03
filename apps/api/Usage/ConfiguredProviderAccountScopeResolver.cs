@@ -21,7 +21,7 @@ public sealed class ConfiguredProviderAccountScopeResolver(
 
     public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId)
     {
-        _ = workspaceId; // Provider accounts are shared across workspaces; receipt uniqueness must not fragment.
+        _ = workspaceId; // The provider account is shared across workspaces; scope must not fragment receipt uniqueness.
         if (string.IsNullOrWhiteSpace(providerKey)) return null;
         var normalizedProvider = providerKey.Trim().ToLowerInvariant();
         if (normalizedProvider.Length > 80 || normalizedProvider.Any(char.IsControl)) return null;

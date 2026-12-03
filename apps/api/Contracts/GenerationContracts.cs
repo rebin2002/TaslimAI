@@ -32,6 +32,10 @@ public sealed class CreateGenerationJobRequest
 
     [JsonIgnore, BindNever]
     public string? InternalCostEstimateJson { get; set; }
+
+    [JsonIgnore, BindNever]
+    internal bool InternalResearchSocialRetryProofValidated { get; set; }
+
     [JsonIgnore]
     public bool ConfirmationAccepted { get; set; }
 

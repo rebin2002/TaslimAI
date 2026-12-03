@@ -389,13 +389,24 @@ public sealed class AiResearchReportProvider(
         if (costEstimator is not null && !costEstimator.Estimate(request).IsKnown)
             throw new ResearchContextLimitException();
         var result = await completion.CompleteAsync(request, cancellationToken);
-        ResearchDraft draft;
-        try { draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new ResearchOutputValidationException(); }
-        catch (Exception exception) when (exception is JsonException or ResearchOutputValidationException)
+        var reportUsage = result.Usage with
         {
-            throw new ResearchOutputInvalidException(result.Usage with { SafeMetadataJson = ReportStageMetadata(result.Usage.SafeMetadataJson) }, exception);
+            SafeMetadataJson = ReportStageMetadata(result.Usage.SafeMetadataJson),
+        };
+        try
+        {
+            var draft = JsonSerializer.Deserialize<ResearchDraft>(result.Content, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                ?? throw new ResearchOutputValidationException { ReportUsage = reportUsage };
+            return new ResearchReportProviderResult(draft, reportUsage);
         }
-        return new ResearchReportProviderResult(draft, result.Usage with { SafeMetadataJson = ReportStageMetadata(result.Usage.SafeMetadataJson) });
+        catch (ResearchOutputValidationException)
+        {
+            throw new ResearchOutputValidationException { ReportUsage = reportUsage };
+        }
+        catch (JsonException exception)
+        {
+            throw new ResearchOutputInvalidException(reportUsage, exception);
+        }
     }
 
     private static string ReportStageMetadata(string? providerMetadata)
@@ -416,7 +427,7 @@ public sealed class AiResearchReportProvider(
         try
         {
             using var document = JsonDocument.Parse(metadataJson);
-            return document.RootElement.Clone();
+            return document.RootElement.ValueKind == JsonValueKind.Object ? document.RootElement.Clone() : null;
         }
         catch (JsonException)
         {

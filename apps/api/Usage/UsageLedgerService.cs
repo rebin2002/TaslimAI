@@ -19,6 +19,9 @@ public sealed class SafeUsageChargingService : IUsageChargingService
 
 public interface IUsageCostControl
 {
+    // Default members keep existing test and extension controls source-compatible. Only the
+    // production UsageCostControl opts into durable workspace-cap admission.
+    bool GuardrailsEnabled => false;
     bool HasWorkspaceSpendCeilings => false;
     Task LockWorkspaceForAdmissionAsync(Guid workspaceId, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
@@ -37,15 +40,23 @@ public sealed class UsageCostControl(
     ILogger<UsageCostControl> logger) : IUsageCostControl
 {
     private readonly UsageControlOptions settings = options.Value;
+    public bool GuardrailsEnabled => settings.GuardrailsEnabled;
     public bool HasWorkspaceSpendCeilings => settings.GuardrailsEnabled
         && (settings.DailyWorkspaceProviderCostCeilingUsd.HasValue || settings.MonthlyWorkspaceProviderCostCeilingUsd.HasValue);
 
+    /// <summary>
+    /// Serializes workspace-cap reservations. The caller must retain a database transaction through
+    /// the subsequent preflight and pending-ledger insert so another request cannot observe the old
+    /// exposure and commit a second hold against it.
+    /// </summary>
     public async Task LockWorkspaceForAdmissionAsync(Guid workspaceId, CancellationToken cancellationToken = default)
     {
         if (!HasWorkspaceSpendCeilings) return;
         if (db.Database.CurrentTransaction is null)
             throw new InvalidOperationException("Workspace usage admission locking requires an active database transaction.");
 
+        // Match GenerationBudgetService's existing cross-replica serialization technique, but keep
+        // this lock scoped to UsageControls and its daily/monthly provider-cost windows.
         var locked = await db.Workspaces
             .Where(workspace => workspace.Id == workspaceId)
             .ExecuteUpdateAsync(update => update.SetProperty(workspace => workspace.UpdatedAt, workspace => workspace.UpdatedAt), cancellationToken);
@@ -111,7 +122,8 @@ public sealed class UsageCostControl(
         var window = reservations.Where(row => row.CreatedAt >= start && row.CreatedAt < end);
         var amounts = window.Select(row => new
         {
-            Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed
+            // A refund reverses customer billing, not provider spend.
+            Cost = row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Refunded
                 ? row.ProviderCostKnown ? row.ProviderCostUsd : 0m
                 : row.Status == UsageTransactionStatus.Pending ? row.EstimatedProviderCostUsd ?? 0m : 0m,
             Unknown = row.Status != UsageTransactionStatus.Cancelled
@@ -121,7 +133,7 @@ public sealed class UsageCostControl(
         var cancelled = await CancelledGenerationSpend.ForCancelledReservationsAsync(
             db, reservations, start, end, cancellationToken);
         return (rows.Sum(row => row.Cost) + cancelled.Sum(row => row.KnownCostUsd),
-            rows.Any(row => row.Unknown) || cancelled.Any(row => row.Unknown));
+            rows.Any(row => row.Unknown) || cancelled.Any(item => item.Unknown));
     }
 
     private async Task<string?> FindAnomalyCodeAsync(UsageTransaction transaction, CancellationToken cancellationToken)
@@ -168,6 +180,7 @@ public interface IUsageLedgerService
         string? costEstimateJson = null);
 
     Task CompleteAsync(UsageTransaction transaction, AiUsageMetadata usage, CancellationToken cancellationToken = default);
+    Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task ReconcileVerifiedTerminalSpendAsync(
         UsageTransaction transaction,
         GenerationJobStatus terminalJobStatus,
@@ -226,12 +239,51 @@ public sealed class UsageLedgerService(
         if (existing is not null)
         {
             EnsureRequestScopeMatches(existing, userId, projectId, conversationId, generationJobId);
-            // A generation transaction is permanently tied to its job idempotency key.
-            // Never reopen a terminal generation after a retry or duplicate worker delivery.
-            if (existing.GenerationJobId.HasValue && existing.Status is (UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled or UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded))
-                return existing;
-            if (existing.Status is UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled)
+            // A replay resolves before preflight. In particular, an existing pending hold must not
+            // be counted against itself and then rejected when its caller retries the same key.
+            if (IsIdempotentReplay(existing)) return existing;
+        }
+
+        var appliesWorkspaceControls = await AppliesWorkspaceControlsAsync(generationJobId, estimatedProviderCostUsd, cancellationToken);
+        IDbContextTransaction? admissionTransaction = null;
+        try
+        {
+            if (appliesWorkspaceControls && costControl.HasWorkspaceSpendCeilings)
             {
+                if (db.Database.CurrentTransaction is null)
+                    admissionTransaction = await db.Database.BeginTransactionAsync(cancellationToken);
+                await costControl.LockWorkspaceForAdmissionAsync(workspaceId, cancellationToken);
+
+                // A same-key request may have committed while this caller waited for the workspace
+                // row. Re-read under the lock and let it replay before running the spending check.
+                if (existing is not null) db.Entry(existing).State = EntityState.Detached;
+                existing = await db.UsageTransactions.SingleOrDefaultAsync(transaction =>
+                    transaction.WorkspaceId == workspaceId && transaction.RequestId == requestId && transaction.Feature == feature,
+                    cancellationToken);
+                if (existing is not null)
+                {
+                    EnsureRequestScopeMatches(existing, userId, projectId, conversationId, generationJobId);
+                    if (IsIdempotentReplay(existing))
+                    {
+                        if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
+                        return existing;
+                    }
+                }
+            }
+
+            if (appliesWorkspaceControls)
+            {
+                var preflight = await costControl.CheckPreflightAsync(workspaceId, feature, estimatedProviderCostUsd, cancellationToken);
+                if (!preflight.Allowed)
+                    throw new UsageGuardrailRejectedException(
+                        preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED",
+                        preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+            }
+
+            if (existing is not null)
+            {
+                // Only non-generation failed/cancelled transactions are reopened. A generation
+                // transaction is permanently tied to its job idempotency key (handled above).
                 existing.Status = UsageTransactionStatus.Pending;
                 existing.ProviderCostUsd = 0m;
                 existing.ProviderCostKnown = false;
@@ -255,52 +307,91 @@ public sealed class UsageLedgerService(
                 existing.Provider = "pending";
                 existing.Model = "pending";
                 await db.SaveChangesAsync(cancellationToken);
+                if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
+                return existing;
             }
-            return existing;
-        }
 
-        var transaction = new UsageTransaction
-        {
-            Id = Guid.NewGuid(),
-            WorkspaceId = workspaceId,
-            UserId = userId,
-            ProjectId = projectId,
-            ConversationId = conversationId,
-            GenerationJobId = generationJobId,
-            RequestId = requestId,
-            Feature = feature,
-            Provider = "pending",
-            Model = "pending",
-            Status = UsageTransactionStatus.Pending,
-            EstimatedProviderCostUsd = estimatedProviderCostUsd,
-            CostEstimateJson = costEstimateJson,
-            ProviderCostUsd = 0m,
-            ProviderCostKnown = false,
-            ChargedAmount = 0m,
-            ReversedAmount = 0m,
-            IsBillable = false,
-            ChargedUnit = UsageChargeUnit.Usd,
-            Currency = UsageCurrencies.Usd,
-            CreatedAt = DateTime.UtcNow,
-            ReservedAt = DateTime.UtcNow,
-        };
-        db.UsageTransactions.Add(transaction);
-        try
-        {
-            await db.SaveChangesAsync(cancellationToken);
+            var transaction = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                UserId = userId,
+                ProjectId = projectId,
+                ConversationId = conversationId,
+                GenerationJobId = generationJobId,
+                RequestId = requestId,
+                Feature = feature,
+                Provider = "pending",
+                Model = "pending",
+                Status = UsageTransactionStatus.Pending,
+                EstimatedProviderCostUsd = estimatedProviderCostUsd,
+                CostEstimateJson = costEstimateJson,
+                ProviderCostUsd = 0m,
+                ProviderCostKnown = false,
+                ChargedAmount = 0m,
+                ReversedAmount = 0m,
+                IsBillable = false,
+                ChargedUnit = UsageChargeUnit.Usd,
+                Currency = UsageCurrencies.Usd,
+                CreatedAt = DateTime.UtcNow,
+                ReservedAt = DateTime.UtcNow,
+            };
+            db.UsageTransactions.Add(transaction);
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                db.Entry(transaction).State = EntityState.Detached;
+                var concurrent = await db.UsageTransactions.SingleAsync(item =>
+                    item.WorkspaceId == workspaceId && item.RequestId == requestId && item.Feature == feature,
+                    cancellationToken);
+                EnsureRequestScopeMatches(concurrent, userId, projectId, conversationId, generationJobId);
+                logger.LogInformation("Usage transaction already exists for idempotent request. WorkspaceId={WorkspaceId}; Feature={Feature}", workspaceId, feature);
+                if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
+                return concurrent;
+            }
+
+            if (admissionTransaction is not null) await admissionTransaction.CommitAsync(cancellationToken);
             return transaction;
         }
-        catch (DbUpdateException)
+        finally
         {
-            db.Entry(transaction).State = EntityState.Detached;
-            var concurrent = await db.UsageTransactions.SingleAsync(item =>
-                item.WorkspaceId == workspaceId && item.RequestId == requestId && item.Feature == feature,
-                cancellationToken);
-            EnsureRequestScopeMatches(concurrent, userId, projectId, conversationId, generationJobId);
-            logger.LogInformation("Usage transaction already exists for idempotent request. WorkspaceId={WorkspaceId}; Feature={Feature}", workspaceId, feature);
-            return concurrent;
+            if (admissionTransaction is not null) await admissionTransaction.DisposeAsync();
         }
     }
+
+    private async Task<bool> AppliesWorkspaceControlsAsync(
+        Guid? generationJobId,
+        decimal? estimatedProviderCostUsd,
+        CancellationToken cancellationToken)
+    {
+        if (!costControl.GuardrailsEnabled || !generationJobId.HasValue)
+            return false;
+
+        // Only generation types whose existing API admission contract uses UsageControls participate.
+        // Movie-specific paths retain their independent GenerationBudget policy. A missing estimate
+        // for an applicable provider job must still reach CheckPreflightAsync so strict
+        // RejectUnknownEstimates policy can refuse admission; disabled policy remains a no-op there.
+        var jobType = await db.GenerationJobs.AsNoTracking()
+            .Where(job => job.Id == generationJobId.Value)
+            .Select(job => job.JobType)
+            .SingleOrDefaultAsync(cancellationToken);
+        return jobType is not null && (
+            string.Equals(jobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsIdempotentReplay(UsageTransaction existing) =>
+        existing.Status is UsageTransactionStatus.Pending or UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded
+        || (existing.GenerationJobId.HasValue
+            && existing.Status is UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled);
 
     private static void EnsureRequestScopeMatches(
         UsageTransaction existing,
@@ -326,26 +417,35 @@ public sealed class UsageLedgerService(
                 if (db.Database.CurrentTransaction is null)
                     settlementTransaction = await db.Database.BeginTransactionAsync(cancellationToken);
                 await costControl.LockWorkspaceForAdmissionAsync(transaction.WorkspaceId, cancellationToken);
+
+                // A worker can carry a pending copy across the provider call while another
+                // finalizer has already settled this reservation. Refresh only after acquiring
+                // the same workspace lock used by admission so this settlement cannot race a
+                // preflight that still counts the old estimate.
                 var entry = db.Entry(transaction);
                 if (entry.State != EntityState.Added)
                 {
                     await entry.ReloadAsync(cancellationToken);
-                    if (entry.State == EntityState.Detached) return;
+                    if (entry.State == EntityState.Detached)
+                        return;
                 }
             }
 
             if (transaction.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded or UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled)
             {
-                if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+                if (settlementTransaction is not null)
+                    await settlementTransaction.CommitAsync(cancellationToken);
                 return;
             }
+
             if (transaction.Feature == UsageFeature.Music)
             {
                 var resolution = await ResolveMusicSpendEvidenceAsync(transaction, requireReceipt: true, cancellationToken);
                 if (!resolution.CanSettle || resolution.VerifiedUsage is null)
                 {
                     await KeepMusicReservationPendingAsync(transaction, cancellationToken);
-                    if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+                    if (settlementTransaction is not null)
+                        await settlementTransaction.CommitAsync(cancellationToken);
                     return;
                 }
                 usage = resolution.VerifiedUsage;
@@ -384,13 +484,71 @@ public sealed class UsageLedgerService(
             transaction.FailureCode = null;
             await costControl.MarkAnomalyAsync(transaction, cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
-            if (settlementTransaction is not null) await settlementTransaction.CommitAsync(cancellationToken);
+            if (settlementTransaction is not null)
+                await settlementTransaction.CommitAsync(cancellationToken);
             logger.LogInformation("Usage transaction completed. TransactionId={TransactionId}; Feature={Feature}; ProviderCostUsd={ProviderCostUsd}; PricingVersion={PricingVersion}", transaction.Id, transaction.Feature, transaction.ProviderCostUsd, transaction.PricingVersion ?? "none");
         }
         finally
         {
-            if (settlementTransaction is not null) await settlementTransaction.DisposeAsync();
+            if (settlementTransaction is not null)
+                await settlementTransaction.DisposeAsync();
         }
+    }
+
+    /// <summary>
+    /// Retains non-financial handler telemetry on an unresolved generation reservation.
+    /// Safe stage diagnostics are retained for Research/Social, and an explicit Unknown cost basis
+    /// only for Research; neither is spend proof. This pending-only compare-and-set never changes
+    /// the held estimate, cost amount/known flag, receipt fields, or status.
+    /// </summary>
+    public async Task RecordPendingTelemetryAsync(UsageTransaction transaction, AiUsageMetadata? usage, CancellationToken cancellationToken = default)
+    {
+        if (usage is null || transaction.Status != UsageTransactionStatus.Pending
+            || transaction.ProviderCostKnown || transaction.ProviderCostUsd != 0m)
+            return;
+
+        var provider = string.IsNullOrWhiteSpace(usage.ProviderKey) ? transaction.Provider : usage.ProviderKey.Trim();
+        var model = string.IsNullOrWhiteSpace(usage.ModelKey) ? transaction.Model : usage.ModelKey.Trim();
+        var researchTelemetry = transaction.Feature == UsageFeature.Research;
+        var researchSocialTelemetry = transaction.Feature is UsageFeature.Research or UsageFeature.Social;
+        var safeMetadataJson = researchSocialTelemetry ? usage.SafeMetadataJson : null;
+        if (db.Entry(transaction).State == EntityState.Added)
+        {
+            transaction.Provider = provider;
+            transaction.Model = model;
+            transaction.LatencyMs = usage.LatencyMs;
+            if (researchTelemetry)
+                transaction.CostBasis = UsageCostBasis.Unknown;
+            transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
+            return;
+        }
+
+        var updated = await db.UsageTransactions
+            .Where(item => item.Id == transaction.Id
+                && item.Status == UsageTransactionStatus.Pending
+                && !item.ProviderCostKnown
+                && item.ProviderCostUsd == 0m)
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(item => item.Provider, provider)
+                .SetProperty(item => item.Model, model)
+                .SetProperty(item => item.LatencyMs, usage.LatencyMs)
+                .SetProperty(item => item.CostBasis, item => researchTelemetry ? UsageCostBasis.Unknown : item.CostBasis)
+                .SetProperty(item => item.SafeMetadataJson, item => safeMetadataJson ?? item.SafeMetadataJson), cancellationToken);
+        if (updated != 1)
+        {
+            if (db.Entry(transaction).State != EntityState.Detached)
+                await db.Entry(transaction).ReloadAsync(cancellationToken);
+            return;
+        }
+
+        transaction.Provider = provider;
+        transaction.Model = model;
+        transaction.LatencyMs = usage.LatencyMs;
+        if (researchTelemetry)
+            transaction.CostBasis = UsageCostBasis.Unknown;
+        transaction.SafeMetadataJson = safeMetadataJson ?? transaction.SafeMetadataJson;
+        var entry = db.Entry(transaction);
+        entry.OriginalValues.SetValues(entry.CurrentValues);
     }
 
     public async Task ReconcileVerifiedTerminalSpendAsync(

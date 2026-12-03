@@ -934,6 +934,9 @@ public sealed class GenerationJobFinalizationSourceContractTests
     private const string RecoveryFence = "&& item.ConcurrencyToken == expired.ConcurrencyToken";
     private const string WorkerTokenFence = "job.Id == jobId && job.Status == GenerationJobStatus.Running && job.ConcurrencyToken == concurrencyToken";
     private const string TerminalFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken";
+    // The failure finalizer's durable-cancellation fence: a recorded cancellation must not be
+    // rewritten as a provider failure by a stage error that wins the race against the monitor.
+    private const string FailureCancellationFence = "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken && !item.CancellationRequested";
     private const string RunningCancellationFence =
         "item.Id == job.Id && item.Status == GenerationJobStatus.Running && item.ConcurrencyToken == concurrencyToken)"
         + " .Where(item => !requireCancellationRequest || item.CancellationRequested)"
@@ -965,7 +968,8 @@ public sealed class GenerationJobFinalizationSourceContractTests
         Assert.Equal(1, CountOccurrences(normalizedSource, CompletionFence));
         Assert.Equal(2, CountOccurrences(source, WorkerTokenFence));
         Assert.Equal(2, CountOccurrences(normalizedSource, TerminalFence));
-        var attemptResolution = NormalizeWhitespace(ExtractMethod(source, "private static async Task<GenerationProviderAttempt?> FindUnresolvedProviderAttemptAsync("));
+        Assert.Equal(1, CountOccurrences(normalizedSource, FailureCancellationFence));
+        var attemptResolution = NormalizeWhitespace(ExtractMethod(source, "static async Task<GenerationProviderAttempt?> FindUnresolvedProviderAttemptAsync("));
         Assert.Contains("ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(currentAttempt) ? null : currentAttempt", attemptResolution);
         Assert.Contains(".Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)", attemptResolution);
 
@@ -982,10 +986,10 @@ public sealed class GenerationJobFinalizationSourceContractTests
         // token and lease guard. Cancellation finalization is intentionally distinct:
         // the recovery path requires CancellationRequested, while an active worker
         // cancellation is fenced by the live claim and lease.
-        var cancelRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task CancelRunningAsync("));
+        var cancelRunning = NormalizeWhitespace(ExtractMethod(source, "static async Task<bool> CancelRunningAsync("));
         Assert.Contains(RunningCancellationFence, cancelRunning);
         Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Cancelled)", cancelRunning);
-        var failRunning = NormalizeWhitespace(ExtractMethod(source, "private static async Task<bool> FailAsync("));
+        var failRunning = NormalizeWhitespace(ExtractMethod(source, "static async Task<bool> FailAsync("));
         Assert.Contains(RunningFailureFence, failRunning);
         Assert.Contains(".SetProperty(item => item.Status, GenerationJobStatus.Failed)", failRunning);
 
@@ -1046,8 +1050,12 @@ public sealed class GenerationJobFinalizationSourceContractTests
 
     private static int CountOccurrences(string haystack, string needle)
     {
+        // LINQ predicates may wrap across source lines; count the same concrete fence
+        // after collapsing whitespace rather than treating formatting as a missing guard.
+        var normalizedHaystack = string.Join(" ", haystack.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        var normalizedNeedle = string.Join(" ", needle.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         var count = 0;
-        for (var index = haystack.IndexOf(needle, StringComparison.Ordinal); index >= 0; index = haystack.IndexOf(needle, index + needle.Length, StringComparison.Ordinal))
+        for (var index = normalizedHaystack.IndexOf(normalizedNeedle, StringComparison.Ordinal); index >= 0; index = normalizedHaystack.IndexOf(normalizedNeedle, index + normalizedNeedle.Length, StringComparison.Ordinal))
             count++;
         return count;
     }

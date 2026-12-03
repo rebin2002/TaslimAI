@@ -245,7 +245,29 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
                 CostEstimateJson = quote.ToJson(),
                 CreatedAt = now,
             };
-            db.AddRange(project, scene, shot, clip, job);
+            var reservation = new UsageTransaction
+            {
+                Id = Guid.NewGuid(),
+                WorkspaceId = workspaceId,
+                UserId = userId,
+                GenerationJobId = jobId,
+                RequestId = $"generation:{jobId:N}",
+                Feature = UsageFeature.Movie,
+                Provider = "synthetic",
+                Model = "synthetic",
+                Status = UsageTransactionStatus.Pending,
+                EstimatedProviderCostUsd = quote.AmountUsd,
+                ProviderCostUsd = 0m,
+                ProviderCostKnown = false,
+                ChargedAmount = 0m,
+                ReversedAmount = 0m,
+                IsBillable = false,
+                ChargedUnit = UsageChargeUnit.Usd,
+                Currency = UsageCurrencies.Usd,
+                CreatedAt = now,
+                ReservedAt = now,
+            };
+            db.AddRange(project, scene, shot, clip, job, reservation);
             await db.SaveChangesAsync();
             await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>()
                 .BeginAsync(job, quote.AmountUsd);
@@ -273,7 +295,8 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
         Assert.NotNull(final);
         Assert.Equal(GenerationJobStatus.Failed, final!.Status);
         Assert.NotEqual("MOVIE_PRODUCTION_LINK_INCOMPLETE", final.ErrorCode);
-        Assert.Equal(callsBefore + 1, probe.Calls);
+        Assert.True(probe.Calls == callsBefore + 1,
+            $"Terminal worker result: status={final.Status}, code={final.ErrorCode}, message={final.ErrorMessage}");
         Assert.Equal(handlerResolutionsBefore + 1, probe.HandlerResolutions);
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
@@ -869,7 +892,7 @@ public sealed class GenerationJobPendingPublicationTests : IClassFixture<Generat
             Guid token;
             await using (var db = new TaslimDbContext(options))
             {
-                await db.Database.EnsureCreatedAsync();
+                await db.Database.ExecuteSqlRawAsync(db.Database.GenerateCreateScript());
                 (jobId, token, _) = await SeedPostgresClaimGraph(db);
             }
 

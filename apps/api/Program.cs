@@ -66,7 +66,13 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddOptions<HealthOptions>()
     .Bind(builder.Configuration.GetSection("Health"))
     .Validate(options => options.ProbeTimeoutSeconds is >= 1 and <= 60, "Health:ProbeTimeoutSeconds must be between 1 and 60 seconds.")
+    .Validate(options => options.WorkerProbeCacheSeconds is >= 0 and <= 60, "Health:WorkerProbeCacheSeconds must be between 0 and 60 seconds.")
     .ValidateOnStart();
+// Replica-wide so consecutive anonymous readiness probes share one bounded
+// heartbeat read instead of issuing one query each. It holds only a status
+// string, so a singleton here captures no scoped services.
+builder.Services.AddSingleton(sp => new WorkerLivenessProbeCache(
+    sp.GetRequiredService<IOptions<HealthOptions>>().Value.WorkerProbeCache));
 builder.Services.AddScoped<OperationalHealthService>();
 builder.Services.AddOptions<FileSettings>()
     .Bind(builder.Configuration.GetSection("Files"))
@@ -262,10 +268,9 @@ builder.Services.AddScoped<IMovieGenerationCostEstimator, MovieGenerationCostEst
 builder.Services.AddScoped<IMovieBudgetDirectorService, MovieBudgetDirectorService>();
 builder.Services.Configure<GenerationBudgetOptions>(builder.Configuration.GetSection("GenerationBudget"));
 if (isProduction)
-{
     builder.Services.Configure<ProviderAccountScopeOptions>(builder.Configuration.GetSection("ProviderAccountScopes"));
-    builder.Services.AddScoped<IProviderAccountScopeResolver, ConfiguredProviderAccountScopeResolver>();
-}
+builder.Services.Configure<ProviderAccountScopeOptions>(builder.Configuration.GetSection("ProviderSpendReceipts"));
+builder.Services.AddSingleton<IProviderAccountScopeResolver, ConfiguredProviderAccountScopeResolver>();
 builder.Services.AddScoped<IGenerationBudgetService, GenerationBudgetService>();
 builder.Services.AddScoped<IGenerationCostGuardrailService, GenerationCostGuardrailService>();
 builder.Services.AddScoped<IAdminUsageService, AdminUsageService>();
@@ -287,6 +292,7 @@ builder.Services.AddScoped<IGenerationJobQueue, DatabaseGenerationJobQueue>();
 builder.Services.AddScoped<IGenerationJobUsageService, GenerationJobUsageService>();
 builder.Services.AddScoped<ProviderSpendPendingSettlementService>();
 builder.Services.AddScoped<IGenerationJobService, GenerationJobService>();
+builder.Services.AddScoped<ResearchSocialRetryAdmissionService>();
 builder.Services.Configure<UpscalingJobOptions>(builder.Configuration.GetSection("UpscalingJobs"));
 builder.Services.AddScoped<IUpscalingJobService, UpscalingJobService>();
 builder.Services.AddSingleton<IUpscalingProvider, UnavailableUpscalingProvider>();
@@ -714,6 +720,7 @@ app.Use(async (context, next) =>
     await next();
 });
 app.UseAuthentication();
+app.UseMiddleware<SocialGenerationRateLimitClassificationMiddleware>();
 app.UseRateLimiter();
 app.UseMiddleware<AntiforgeryValidationMiddleware>();
 app.UseAuthorization();

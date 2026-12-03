@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Resilience;
 
@@ -121,7 +122,6 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
         var rows = await db.GenerationProviderAttempts.AsNoTracking()
             .Where(item => item.GenerationJobId == generationJobId)
             .OrderBy(item => item.AttemptNumber)
-            .Select(item => new { item.AttemptNumber, item.FinalizationKey, item.Provider, item.Status, item.ResultClassification })
             .ToListAsync(cancellationToken);
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         ProviderAttemptResultCategory? lastCategory = null;
@@ -129,9 +129,8 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
         foreach (var row in rows.Where(row => row.FinalizationKey == prefix + row.AttemptNumber))
         {
             tried.Add(row.Provider.Trim());
-            // Only the explicit NotDispatched state proves the adapter did not submit.
-            // A legacy classification alone cannot safely release a spend hold.
-            if (row.Status == GenerationProviderAttemptStatus.NotDispatched
+            // Only a complete durable clean-nondispatch proof may release a spend hold.
+            if (ProviderSpendReceiptValidation.HasDurableCleanNonDispatchProof(row)
                 && Enum.TryParse<ProviderAttemptResultCategory>(row.ResultClassification, out var preDispatchCategory))
                 lastCategory = preDispatchCategory;
             else
@@ -308,8 +307,8 @@ public sealed class EfProviderResilienceStore(TaslimDbContext db) : IProviderRes
     public async Task<decimal> GetCumulativeEstimatedCostAsync(Guid generationJobId, CancellationToken cancellationToken = default, Guid? excludeReservationId = null)
     {
         var attempts = db.GenerationProviderAttempts.AsNoTracking()
-            .Where(item => item.GenerationJobId == generationJobId
-                && item.Status != GenerationProviderAttemptStatus.NotDispatched);
+            .Where(item => item.GenerationJobId == generationJobId)
+            .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression);
         if (excludeReservationId is { } reservationId)
             attempts = attempts.Where(item => item.Id != reservationId);
         var estimates = await attempts.Select(item => item.EstimatedProviderCostKnown ? item.EstimatedProviderCostUsd : null).ToListAsync(cancellationToken);

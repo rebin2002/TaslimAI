@@ -50,7 +50,7 @@ public class ConfiguredGenerationStudioApiFactory(bool studiosEnabled, bool work
                 services.RemoveAll<IGenerationBudgetService>();
                 services.AddSingleton<GenerationStudioDispatchProbe>();
                 services.AddSingleton<IGenerationJobHandler, GenerationStudioSyntheticHandler>();
-                services.AddSingleton<IGenerationBudgetService, GenerationStudioSyntheticBudget>();
+                services.AddScoped<IGenerationBudgetService, GenerationStudioSyntheticBudget>();
             });
         }
     }
@@ -189,9 +189,16 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
             jobType = GenerationJobTypes.ResearchGenerate,
             inputJson = "{}",
         }, $"unauthorized-create-{Guid.NewGuid():N}");
+        using var socialCreate = await SendWithCsrf(otherClient, HttpMethod.Post, "/api/generation/jobs", new
+        {
+            workspaceId = owner.PersonalWorkspace.Id,
+            jobType = GenerationJobTypes.SocialGenerate,
+            inputJson = "{}",
+        }, $"unauthorized-social-create-{Guid.NewGuid():N}");
         using var retry = await SendWithCsrf(otherClient, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, $"unauthorized-retry-{Guid.NewGuid():N}");
 
         Assert.Equal(HttpStatusCode.Forbidden, create.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, socialCreate.StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, retry.StatusCode);
     }
 
@@ -229,6 +236,26 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
         GenerationJobTypes.MusicGenerate => new { workspaceId, description = "A synthetic ambient track.", purpose = "Availability fixture", genre = "cinematic", mood = "calm", durationSeconds = 60, vocalPreference = "instrumental", language = "auto" },
         _ => throw new ArgumentOutOfRangeException(nameof(jobType)),
     };
+
+    internal static string GenericInputJson(string jobType, Guid workspaceId)
+    {
+        if (jobType == GenerationJobTypes.MusicGenerate) return MusicInputJson();
+        if (!string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)) return "{}";
+        var input = SocialGenerationContractMapper.ToInput(new SocialGenerationRequest
+        {
+            WorkspaceId = workspaceId,
+            Prompt = "Write a synthetic launch announcement for the availability check.",
+            SocialType = "announcement",
+            Platform = "linkedin",
+            Tone = "professional",
+            Language = "en",
+            IncludeHashtags = true,
+            GenerateVariants = true,
+            AssetIds = Array.Empty<Guid>(),
+            AttachmentIds = Array.Empty<Guid>(),
+        });
+        return SocialGenerationContractMapper.SerializeInput(input);
+    }
 
     private static string ExpectedUnavailableCode(string jobType) => jobType switch
     {
@@ -289,6 +316,44 @@ public sealed class GenerationStudioDisabledAdmissionTests : IClassFixture<Disab
         return sourceId;
     }
 
+    internal static async Task<Guid> SeedQuoteEligibleFailedSource(IServiceProvider services, AuthResponse auth, string jobType)
+    {
+        var sourceId = Guid.NewGuid();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = NewFailedJob(sourceId, auth.User.Id, auth.PersonalWorkspace.Id, jobType);
+        if (string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase))
+            source.InputJson = ResearchSocialRetryAdmissionFactory.ValidResearchInputJson(auth.PersonalWorkspace.Id);
+        db.GenerationJobs.Add(source);
+        await db.SaveChangesAsync();
+
+        var now = DateTime.UtcNow;
+        db.GenerationProviderAttempts.Add(new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = sourceId,
+            JobConcurrencyToken = source.ConcurrencyToken,
+            IdempotencyKey = $"generation:{sourceId:N}:not-dispatched-proof",
+            Capability = jobType,
+            AttemptNumber = 1,
+            Provider = "synthetic",
+            Status = GenerationProviderAttemptStatus.NotDispatched,
+            ResultClassification = nameof(GenerationProviderAttemptStatus.NotDispatched),
+            ActualProviderCostKnown = false,
+            FinalizationKey = $"generation:{sourceId:N}:not-dispatched-proof",
+            StartedAt = now.AddSeconds(-1),
+            CompletedAt = now,
+        });
+        await db.SaveChangesAsync();
+
+        var usage = scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>();
+        var reservation = await usage.BeginAsync(source);
+        await usage.FailAsync(reservation, source.ErrorCode!, new AiUsageMetadata(
+            "system", $"{jobType}.not-dispatched", null, null, null, 0m, 0m, 0,
+            "not_dispatched", false, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual));
+        return sourceId;
+    }
+
     internal static string MusicInputJson() => JsonSerializer.Serialize(new MusicGenerationInput(
         "A synthetic ambient track for an availability test.",
         "Generation Studio availability control",
@@ -345,11 +410,9 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
     }
 
     [Theory]
-    [InlineData(GenerationJobTypes.ResearchGenerate)]
-    [InlineData(GenerationJobTypes.SocialGenerate)]
     [InlineData(GenerationJobTypes.VoiceGenerate)]
     [InlineData(GenerationJobTypes.MusicGenerate)]
-    public async Task Enabled_module_generic_create_and_retry_remain_available(string jobType)
+    public async Task Enabled_non_research_social_generic_create_and_retry_remain_available(string jobType)
     {
         using var client = factory.CreateClient();
         var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-enabled-{jobType}-{Guid.NewGuid():N}@example.com");
@@ -358,9 +421,7 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = jobType == GenerationJobTypes.MusicGenerate
-                ? GenerationStudioDisabledAdmissionTests.MusicInputJson()
-                : "{}",
+            inputJson = GenerationStudioDisabledAdmissionTests.GenericInputJson(jobType, auth.PersonalWorkspace.Id),
         }, createKey);
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
         var queued = (await create.Content.ReadFromJsonAsync<GenerationJobDto>())!;
@@ -391,6 +452,26 @@ public sealed class GenerationStudioEnabledAdmissionTests : IClassFixture<Enable
             Assert.Equal(GenerationProviderAttemptStatus.NotDispatched, attempt.Status);
             Assert.True(GenerationJobWorker.IsSafeMusicRetryEvidence(attempt));
         }
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate)]
+    [InlineData(GenerationJobTypes.SocialGenerate)]
+    public async Task Enabled_research_social_generic_retry_requires_the_dedicated_confirmation_route(string jobType)
+    {
+        using var client = factory.CreateClient();
+        var auth = await GenerationStudioDisabledAdmissionTests.Register(client, $"module-retry-fenced-{jobType}-{Guid.NewGuid():N}@example.com");
+        var sourceId = await GenerationStudioDisabledAdmissionTests.SeedQuoteEligibleFailedSource(factory.Services, auth, jobType);
+        using var retry = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
+            client, HttpMethod.Post, $"/api/generation/jobs/{sourceId}/retry", null, $"fenced-retry-{Guid.NewGuid():N}");
+
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        var body = await retry.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
+            body.GetProperty("error").GetProperty("code").GetString());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(job => job.RetryOfJobId == sourceId));
     }
 
     [Theory]
@@ -468,7 +549,7 @@ public sealed class GenerationStudioProviderReadinessTests : IClassFixture<Enabl
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = "{}",
+            inputJson = GenerationStudioDisabledAdmissionTests.GenericInputJson(jobType, auth.PersonalWorkspace.Id),
         }, $"enabled-other-{Guid.NewGuid():N}");
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }
@@ -502,7 +583,7 @@ public sealed class GenerationStudioProductionPolicyParityTests : IClassFixture<
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType,
-            inputJson = "{}",
+            inputJson = GenerationStudioDisabledAdmissionTests.GenericInputJson(jobType, auth.PersonalWorkspace.Id),
         }, $"production-generic-{Guid.NewGuid():N}");
         using var dedicated = await GenerationStudioDisabledAdmissionTests.SendWithCsrf(
             client,
@@ -790,7 +871,7 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
 
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        foreach (var (_, id) in jobIds)
+        foreach (var (jobType, id) in jobIds)
         {
             var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
             Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
@@ -801,11 +882,34 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
             Assert.Null(usage.ActualRecordedAt);
             Assert.Null(usage.CompletedAt);
             Assert.True(await verifyDb.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == id));
-            // This test uses an in-memory counting budget probe; durable attempt persistence
-            // is asserted by the GenerationBudgetService and provider-backed integration tests.
-            Assert.False(await verifyDb.GenerationProviderAttempts.AsNoTracking()
-                .AnyAsync(item => item.GenerationJobId == id));
+            var storedAttempts = await verifyDb.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == id).ToListAsync();
+            if (jobType is GenerationJobTypes.ResearchGenerate or GenerationJobTypes.SocialGenerate)
+            {
+                // The first synthetic handler run may publish without a verifier, but
+                // its durable exposure remains held and the attempt is not represented
+                // as settled until authenticated provider proof is available.
+                var storedAttempt = Assert.Single(storedAttempts);
+                Assert.Equal(GenerationProviderAttemptStatus.SpendPending, storedAttempt.Status);
+                Assert.False(storedAttempt.ActualProviderCostKnown);
+                Assert.False(storedAttempt.ProviderSpendReceiptVerified);
+            }
+            else
+            {
+                Assert.Empty(storedAttempts);
+            }
         }
+
+        var researchSocialIds = jobIds
+            .Where(job => job.JobType == GenerationJobTypes.ResearchGenerate || job.JobType == GenerationJobTypes.SocialGenerate)
+            .Select(job => job.Id)
+            .ToArray();
+        var attempts = await verifyDb.GenerationProviderAttempts.AsNoTracking()
+            .Where(attempt => researchSocialIds.Contains(attempt.GenerationJobId))
+            .OrderBy(attempt => attempt.GenerationJobId)
+            .ToListAsync();
+        Assert.Equal(researchSocialIds.OrderBy(id => id), attempts.Select(attempt => attempt.GenerationJobId));
+        Assert.All(attempts, attempt => Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status));
     }
 
     private static async Task<GenerationJobDto> WaitForTerminal(HttpClient client, Guid id)
@@ -863,12 +967,12 @@ public sealed class GenerationStudioSyntheticHandler(GenerationStudioDispatchPro
     ];
 }
 
-public sealed class GenerationStudioSyntheticBudget(GenerationStudioDispatchProbe probe) : IGenerationBudgetService
+public sealed class GenerationStudioSyntheticBudget(TaslimDbContext db, GenerationStudioDispatchProbe probe) : IGenerationBudgetService
 {
-    public Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
+    public async Task<GenerationProviderAttempt> BeginAttemptAsync(GenerationJob job, string provider, string? model, GenerationCostEstimate estimate, CancellationToken cancellationToken = default)
     {
         probe.RecordBudget(job.Id);
-        return Task.FromResult(new GenerationProviderAttempt
+        var attempt = new GenerationProviderAttempt
         {
             Id = Guid.NewGuid(),
             GenerationJobId = job.Id,
@@ -877,11 +981,81 @@ public sealed class GenerationStudioSyntheticBudget(GenerationStudioDispatchProb
             Capability = job.JobType,
             AttemptNumber = 1,
             Provider = "synthetic",
+            Model = model,
             Status = GenerationProviderAttemptStatus.Started,
             ResultClassification = "Started",
+            EstimatedProviderCostUsd = estimate.AmountUsd,
+            EstimatedProviderCostKnown = estimate.IsKnown && estimate.AmountUsd.HasValue,
+            CostEstimateJson = estimate.ToJson(),
+            PricingVersion = estimate.PricingVersion,
+            Currency = estimate.Currency,
+            FinalizationKey = $"synthetic:{job.Id:N}",
             StartedAt = DateTime.UtcNow,
-        });
+        };
+        if (job.JobType == GenerationJobTypes.ResearchGenerate || job.JobType == GenerationJobTypes.SocialGenerate)
+        {
+            // #1244's Research/Social success path finalizes a durable row under the claim token.
+            db.GenerationProviderAttempts.Add(attempt);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        return attempt;
     }
 
-    public Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public async Task CompleteAttemptAsync(GenerationProviderAttempt attempt, decimal? actualProviderCostUsd, bool actualCostKnown, GenerationProviderAttemptStatus status, string? failureCode = null, CancellationToken cancellationToken = default)
+    {
+        var actualCost = actualCostKnown ? actualProviderCostUsd : null;
+        var costKnown = actualCostKnown && actualProviderCostUsd.HasValue;
+        var preserveReceiptOnUnknownCancellation = status == GenerationProviderAttemptStatus.Cancelled && !actualCostKnown;
+        var rateLimited = failureCode?.Contains("RATE_LIMIT", StringComparison.OrdinalIgnoreCase) == true;
+        var timedOut = failureCode?.Contains("TIMEOUT", StringComparison.OrdinalIgnoreCase) == true
+            || failureCode?.Contains("TIMED_OUT", StringComparison.OrdinalIgnoreCase) == true;
+        var qualityControlRejected = failureCode?.Contains("QUALITY", StringComparison.OrdinalIgnoreCase) == true
+            || failureCode?.Contains("OUTPUT_INVALID", StringComparison.OrdinalIgnoreCase) == true
+            || failureCode?.Contains("CITATION_VALIDATION", StringComparison.OrdinalIgnoreCase) == true;
+        var completedAt = DateTime.UtcNow;
+        var updated = await db.GenerationProviderAttempts
+            .Where(item => item.Id == attempt.Id && item.Status == GenerationProviderAttemptStatus.Started)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, status)
+                .SetProperty(item => item.EstimatedProviderCostUsd,
+                    item => status == GenerationProviderAttemptStatus.NotDispatched ? null : item.EstimatedProviderCostUsd)
+                .SetProperty(item => item.EstimatedProviderCostKnown,
+                    item => status == GenerationProviderAttemptStatus.NotDispatched ? false : item.EstimatedProviderCostKnown)
+                .SetProperty(item => item.ActualProviderCostUsd,
+                    item => preserveReceiptOnUnknownCancellation ? item.ActualProviderCostUsd : actualCost)
+                .SetProperty(item => item.ActualProviderCostKnown,
+                    item => preserveReceiptOnUnknownCancellation ? item.ActualProviderCostKnown : costKnown)
+                .SetProperty(item => item.FailureCode, failureCode)
+                .SetProperty(item => item.ResultClassification, status.ToString())
+                .SetProperty(item => item.RateLimited, rateLimited)
+                .SetProperty(item => item.TimedOut, timedOut)
+                .SetProperty(item => item.QualityControlRejected, qualityControlRejected)
+                .SetProperty(item => item.CompletedAt, completedAt), cancellationToken);
+
+        var entry = db.Entry(attempt);
+        if (updated != 1)
+        {
+            if (entry.State != EntityState.Detached) await entry.ReloadAsync(cancellationToken);
+            return;
+        }
+
+        attempt.Status = status;
+        if (status == GenerationProviderAttemptStatus.NotDispatched)
+        {
+            attempt.EstimatedProviderCostUsd = null;
+            attempt.EstimatedProviderCostKnown = false;
+        }
+        if (!preserveReceiptOnUnknownCancellation)
+        {
+            attempt.ActualProviderCostUsd = actualCost;
+            attempt.ActualProviderCostKnown = costKnown;
+        }
+        attempt.FailureCode = failureCode;
+        attempt.ResultClassification = status.ToString();
+        attempt.RateLimited = rateLimited;
+        attempt.TimedOut = timedOut;
+        attempt.QualityControlRejected = qualityControlRejected;
+        attempt.CompletedAt = completedAt;
+        entry.OriginalValues.SetValues(entry.CurrentValues);
+    }
 }

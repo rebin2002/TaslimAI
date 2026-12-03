@@ -18,13 +18,13 @@ internal static class CancelledGenerationSpend
         DateTime? attemptStartedAtBefore = null,
         CancellationToken cancellationToken = default)
     {
-        // NotDispatched releases exposure only when it is a complete, internally consistent
-        // proof that nothing was dispatched and no actual-cost or receipt evidence exists.
+        // Only the shared #1244 expression proves clean non-dispatch. Dirty NotDispatched rows
+        // remain possible spend and retain their authenticated actual or conservative estimate.
         var possibleAttempts = db.GenerationProviderAttempts.AsNoTracking()
             .Where(ProviderSpendReceiptValidation.NotDurableCleanNonDispatchExpression)
             .Where(attempt => attempt.GenerationJob.Status == GenerationJobStatus.Cancelled
-            && (attemptStartedAtFrom == null || attempt.StartedAt >= attemptStartedAtFrom.Value)
-            && (attemptStartedAtBefore == null || attempt.StartedAt < attemptStartedAtBefore.Value));
+                && (attemptStartedAtFrom == null || attempt.StartedAt >= attemptStartedAtFrom.Value)
+                && (attemptStartedAtBefore == null || attempt.StartedAt < attemptStartedAtBefore.Value));
 
         IQueryable<GenerationProviderAttempt>? matchedAttempts = null;
         foreach (var mapping in GenerationJobUsageFeatureMapper.ExplicitMappings)
@@ -58,7 +58,7 @@ internal static class CancelledGenerationSpend
             ? genericFeatureAttempts
             : matchedAttempts.Concat(genericFeatureAttempts);
 
-        var attempts = await matchedAttempts.ToListAsync(cancellationToken);
+        var attempts = await matchedAttempts!.ToListAsync(cancellationToken);
         return attempts.Select(attempt =>
         {
             var verifiedActual = attempt.Currency == UsageCurrencies.Usd

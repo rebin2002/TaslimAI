@@ -367,6 +367,14 @@ export type GenerationCostPreview = {
   projectCap: GenerationCostCap | null;
   warnings: GenerationCostWarning[];
 };
+export type GenerationRetryQuote = {
+  jobId: string;
+  confirmationRequired: boolean;
+  priorVerifiedProviderSpendUsd: number | null;
+  estimatedNextAttemptProviderCostUsd: number | null;
+  currency: string;
+  confirmationToken: string;
+};
 export type GenerationJob = {
   id: string;
   workspaceId: string;
@@ -1108,7 +1116,7 @@ let csrfToken: string | null = null;
 let csrfRequest: Promise<string> | null = null;
 let csrfRefreshRequest: Promise<string> | null = null;
 
-function requestId() {
+export function requestId() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
@@ -1987,6 +1995,10 @@ export const api = {
     true,
   ),
   getGenerationJob: (jobId: string) => request<GenerationJob>(`/api/generation/jobs/${jobId}`),
+  getResearchGenerationRetryQuote: (jobId: string) => request<GenerationRetryQuote>(`/api/research-generation/jobs/${encodeURIComponent(jobId)}/retry-quote`),
+  retryResearchGenerationJob: (jobId: string, input: { confirmationToken: string; confirmed: boolean }, idempotencyKey: string) => request<GenerationJob>(`/api/research-generation/jobs/${encodeURIComponent(jobId)}/retry`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  getSocialGenerationRetryQuote: (jobId: string) => request<GenerationRetryQuote>(`/api/social-generation/jobs/${encodeURIComponent(jobId)}/retry-quote`),
+  retrySocialGenerationJob: (jobId: string, input: { confirmationToken: string; confirmed: boolean }, idempotencyKey: string) => request<GenerationJob>(`/api/social-generation/jobs/${encodeURIComponent(jobId)}/retry`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   getResearchSources: (jobId: string) => request<{ jobId: string; sources: ResearchSource[] }>(`/api/research-generation/jobs/${jobId}/sources`),
   downloadResearchSourcesExport: async (jobId: string) => {
     const response = await fetch(`${API_URL}/api/research-generation/jobs/${jobId}/sources/export`, { credentials: "include" });

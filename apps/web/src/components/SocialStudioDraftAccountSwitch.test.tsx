@@ -119,6 +119,7 @@ class TestDocument extends TestNode {
 
 const harness = vi.hoisted(() => ({
   // One tab: the SAME storage map survives an identity swap, exactly as sessionStorage does.
+  requestIdSequence: 0,
   auth: { workspace: null as { id: string } | null, user: null as { id: string } | null },
   api: {
     listProjects: vi.fn(), listFiles: vi.fn(), listAssets: vi.fn(), getGenerationJob: vi.fn(),
@@ -136,6 +137,7 @@ vi.mock("next/navigation", () => ({ useSearchParams: () => searchParams }));
 vi.mock("next/link", () => ({ default: (p: { href: string; children?: unknown }) => <a href={p.href}>{p.children as never}</a> }));
 vi.mock("@/lib/api", () => ({
   api: harness.api,
+  requestId: () => `synthetic-social-request-${++harness.requestIdSequence}`,
   ApiError: class ApiError extends Error {
     status: number | null; code: string | null;
     constructor(status: number | null, message: string, _f?: unknown, code?: string | null) {
@@ -418,6 +420,8 @@ describe("Social Studio same-tab account switch, rendered through the studio (#6
     await flushAutosave();
     harness.api.createSocialGenerationJob.mockResolvedValue(completedSocialJob(privatePreview));
     await submitForm();
+    await vi.waitFor(() => expect(harness.api.createSocialGenerationJob).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(renderedText()).toContain(privatePreview));
     expect(renderedText()).toContain(privatePreview);
     expect(readSocialActiveJobId({ userId: ACCOUNT_A, workspaceId: SHARED_WORKSPACE.id })).toBe("synthetic-job-a-688");
 

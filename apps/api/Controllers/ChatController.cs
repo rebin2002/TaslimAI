@@ -30,7 +30,12 @@ public sealed class ChatController(
     IChatCompletionService completion,
     IAiModelRouter modelRouter,
     AiContextBuilder contextBuilder,
+    AiChatCostEstimator chatCostEstimator,
     IUsageLedgerService usageLedger,
+    IGenerationCostGuardrailService generationCostGuardrails,
+    IUsageCostControl usageCostControl,
+    IAiCostCalculator aiCostCalculator,
+    IOptions<GenerationBudgetOptions> generationBudgetOptions,
     IOptions<Microsoft.AspNetCore.Mvc.JsonOptions> mvcJsonOptions,
     IFileStorageService fileStorage,
     IOptions<FileSettings> fileOptions,
@@ -213,12 +218,12 @@ public sealed class ChatController(
             return;
         }
 
-        var laterUserMessageExists = !existingRequestBelongsToTurn && await db.ChatMessages.AnyAsync(message =>
+        var targetWasSuperseded = !existingRequestBelongsToTurn && await db.ChatMessages.AnyAsync(message =>
             message.ConversationId == conversationId &&
-            message.Role == ChatMessageRole.User &&
+            (message.Role == ChatMessageRole.User || (message.Role == ChatMessageRole.Assistant && message.Status == ChatMessageStatus.Completed)) &&
             message.Sequence > assistant.Sequence,
             cancellationToken);
-        if (laterUserMessageExists)
+        if (targetWasSuperseded)
         {
             await WriteEventAsync("message.failed", new { code = "MESSAGE_NOT_REGENERABLE", message = "Regenerate the latest response before continuing the conversation." }, cancellationToken);
             return;
@@ -244,6 +249,7 @@ public sealed class ChatController(
         ChatMessage? assistant = null;
         UsageTransaction? usageTransaction = null;
         var persisted = false;
+        var providerMayHaveDispatched = false;
         AiUsageMetadata? providerReceipt = null;
         var isNewAssistantRow = false;
         try
@@ -298,12 +304,12 @@ public sealed class ChatController(
                     return;
                 }
                 var assistantSequence = await ReserveNextMessageSequenceAsync(conversation.Id, cancellationToken);
-                var laterUserMessageExists = await db.ChatMessages.AnyAsync(message =>
+                var targetWasSuperseded = await db.ChatMessages.AnyAsync(message =>
                     message.ConversationId == conversation.Id &&
-                    message.Role == ChatMessageRole.User &&
+                    (message.Role == ChatMessageRole.User || (message.Role == ChatMessageRole.Assistant && message.Status == ChatMessageStatus.Completed)) &&
                     message.Sequence > replacedAssistantSequence,
                     cancellationToken);
-                if (laterUserMessageExists)
+                if (targetWasSuperseded)
                 {
                     await WriteEventAsync("message.failed", new { code = "MESSAGE_NOT_REGENERABLE", message = "Regenerate the latest response before continuing the conversation." }, cancellationToken);
                     return;
@@ -344,11 +350,14 @@ public sealed class ChatController(
                 await WriteExistingRegenerationStateAsync(conversation, sourceUser, replacedAssistantId, replacedAssistantSequence, winner, CancellationToken.None);
                 return;
             }
-            usageTransaction = await usageLedger.GetOrCreatePendingAsync(conversation.WorkspaceId, GetUserId(), conversation.ProjectId, conversation.Id, requestId, UsageFeature.Chat, cancellationToken);
+            var context = await BuildContextAsync(conversation, sourceUser.Id, cancellationToken, sourceUser.Sequence, deferImageReadback: true);
+            usageTransaction = await BeginUsageAsync(conversation, requestId, context, cancellationToken);
+            context = await HydrateImageAttachmentsAsync(conversation.Id, sourceUser.Id, context, cancellationToken);
+            StartStreamingResponse();
             await EnsureStreamAuthorizationAsync(userId, conversation.WorkspaceId, sessionStamp, cancellationToken);
             await WriteEventAsync("message.started", new { conversation = ToDto(conversation), userMessage = ToMessageDto(sourceUser), assistantMessage = ToMessageDto(assistant) }, cancellationToken);
 
-            var context = await BuildContextAsync(conversation, sourceUser.Id, cancellationToken, sourceUser.Sequence);
+            providerMayHaveDispatched = true;
             var result = await StreamAuthorizedAsync(conversation, context, userId, sessionStamp, receipt => providerReceipt = receipt,
                 (delta, token) => WriteEventAsync("message.delta", new { messageId = assistant.Id, delta }, token),
                 cancellationToken);
@@ -367,7 +376,7 @@ public sealed class ChatController(
             if (!persisted && assistant is not null)
             {
                 await PersistRegenerationFailureAsync(conversation, assistant);
-                await RecordInterruptedUsageAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", providerReceipt ?? exception.Usage);
+                await RecordInterruptedUsageAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", providerReceipt ?? exception.Usage, providerMayHaveDispatched);
                 logger.LogInformation("Chat regeneration stopped after stream authorization changed. ConversationId={ConversationId}; TraceId={TraceId}", conversation.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -376,8 +385,46 @@ public sealed class ChatController(
             if (!persisted && assistant is not null)
             {
                 await PersistRegenerationFailureAsync(conversation, assistant);
-                await RecordInterruptedUsageAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), providerReceipt);
+                await RecordInterruptedUsageAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), providerReceipt, providerMayHaveDispatched);
                 logger.LogInformation("Chat regeneration cancelled. ConversationId={ConversationId}; TraceId={TraceId}", conversation.Id, HttpContext.TraceIdentifier);
+            }
+        }
+        catch (FileContentUnavailableException)
+        {
+            if (!persisted && assistant is not null)
+            {
+                await PersistRegenerationFailureAsync(conversation, assistant);
+                if (usageTransaction is not null)
+                    await usageLedger.FailAsync(usageTransaction, "ATTACHMENT_CONTENT_UNAVAILABLE", cancellationToken: CancellationToken.None);
+            }
+            try
+            {
+                if (!Response.HasStarted)
+                {
+                    Response.Clear();
+                    Response.StatusCode = StatusCodes.Status422UnprocessableEntity;
+                    await Response.WriteAsJsonAsync(new ErrorEnvelope(new ErrorBody("ATTACHMENT_CONTENT_UNAVAILABLE", AttachmentContentFailureMessage)), CancellationToken.None);
+                }
+                else
+                {
+                    await WriteEventAsync("message.failed", new { code = "ATTACHMENT_CONTENT_UNAVAILABLE", message = AttachmentContentFailureMessage }, CancellationToken.None);
+                }
+            }
+            catch { /* client disconnected */ }
+        }
+        catch (ChatSpendAdmissionException exception)
+        {
+            if (!persisted && assistant is not null)
+                await PersistRegenerationFailureAsync(conversation, assistant);
+            if (!Response.HasStarted)
+            {
+                Response.Clear();
+                Response.StatusCode = exception.StatusCode;
+                await Response.WriteAsJsonAsync(new ErrorEnvelope(new ErrorBody(exception.Code, exception.Message)), CancellationToken.None);
+            }
+            else
+            {
+                try { await WriteEventAsync("message.failed", new { code = exception.Code, message = exception.Message }, CancellationToken.None); } catch { /* client disconnected */ }
             }
         }
         catch (Exception exception)
@@ -385,10 +432,17 @@ public sealed class ChatController(
             if (!persisted && assistant is not null)
             {
                 await PersistRegenerationFailureAsync(conversation, assistant);
-                if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: providerReceipt ?? (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
+                var receipt = providerReceipt ?? (exception as AiProviderException)?.Usage;
+                if (usageTransaction is not null && !ShouldRetainUnknownPaidReservation(usageTransaction, providerMayHaveDispatched, receipt))
+                    await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: receipt, cancellationToken: CancellationToken.None);
                 LogGenerationFailure(exception, conversation.Id);
             }
-            try { await WriteEventAsync("message.failed", new { code = "AI_GENERATION_FAILED", message = "Taslim could not regenerate a response right now." }, CancellationToken.None); } catch { /* client disconnected */ }
+            try
+            {
+                if (!Response.HasStarted) StartStreamingResponse();
+                await WriteEventAsync("message.failed", new { code = "AI_GENERATION_FAILED", message = "Taslim could not regenerate a response right now." }, CancellationToken.None);
+            }
+            catch { /* client disconnected */ }
         }
     }
 
@@ -444,13 +498,19 @@ public sealed class ChatController(
         if (prepared.ExistingResult is not null) return Ok(prepared.ExistingResult);
 
         UsageTransaction? usage = null;
+        var providerMayHaveDispatched = false;
         try
         {
-            usage = await BeginUsageAsync(prepared, cancellationToken);
-            var context = await BuildContextAsync(prepared.Conversation!, prepared.UserMessage!.Id, cancellationToken);
+            var context = await BuildContextAsync(prepared.Conversation!, prepared.UserMessage!.Id, cancellationToken, deferImageReadback: true);
+            usage = await BeginUsageAsync(prepared, context, cancellationToken);
+            context = await HydrateImageAttachmentsAsync(prepared.Conversation!.Id, prepared.UserMessage!.Id, context, cancellationToken);
+            providerMayHaveDispatched = true;
             var result = await completion.CompleteAsync(context, cancellationToken);
             PersistSuccess(prepared, result);
-            await usageLedger.CompleteAsync(usage, result.Usage, cancellationToken);
+            if (!ShouldRetainUnknownPaidReservation(usage, providerMayHaveDispatched, result.Usage))
+                await usageLedger.CompleteAsync(usage, result.Usage, cancellationToken);
+            else
+                await db.SaveChangesAsync(cancellationToken);
             return Ok(new SendMessageResponse(ToDto(prepared.Conversation!), ToMessageDto(prepared.UserMessage!), ToMessageDto(prepared.AssistantMessage!, result.Usage.IsTestResponse)));
         }
         catch (FileContentUnavailableException)
@@ -459,17 +519,25 @@ public sealed class ChatController(
             if (usage is not null) await usageLedger.FailAsync(usage, "ATTACHMENT_CONTENT_UNAVAILABLE", cancellationToken: CancellationToken.None);
             return AttachmentContentFailure();
         }
+        catch (ChatSpendAdmissionException exception)
+        {
+            await PersistFailureAsync(prepared, exception);
+            return ApiResults.Error(this, exception.StatusCode, exception.Code, exception.Message);
+        }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             await PersistFailureAsync(prepared, exception);
-            if (usage is not null) await usageLedger.FailAsync(usage, UsageFailureCodes.FromException(exception), usage: (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
+            var receipt = (exception as AiProviderException)?.Usage;
+            if (usage is not null && !ShouldRetainUnknownPaidReservation(usage, providerMayHaveDispatched, receipt))
+                await usageLedger.FailAsync(usage, UsageFailureCodes.FromException(exception), usage: receipt, cancellationToken: CancellationToken.None);
             LogGenerationFailure(exception, prepared.Conversation!.Id);
             return GenerationFailure();
         }
         catch (OperationCanceledException exception)
         {
             await PersistFailureAsync(prepared, exception);
-            if (usage is not null) await usageLedger.CancelAsync(usage, UsageFailureCodes.FromException(exception), CancellationToken.None);
+            if (usage is not null && !ShouldRetainUnknownPaidReservation(usage, providerMayHaveDispatched, null))
+                await usageLedger.CancelAsync(usage, UsageFailureCodes.FromException(exception), CancellationToken.None);
             throw;
         }
     }
@@ -487,14 +555,9 @@ public sealed class ChatController(
             return;
         }
 
-        Response.StatusCode = StatusCodes.Status200OK;
-        Response.ContentType = "text/event-stream; charset=utf-8";
-        Response.Headers.CacheControl = "no-cache, no-transform";
-        Response.Headers.Pragma = "no-cache";
-        Response.Headers.Append("X-Accel-Buffering", "no");
-
         if (!ModelState.IsValid)
         {
+            StartStreamingResponse();
             await WriteEventAsync("message.failed", new { code = "VALIDATION_ERROR", message = "Please enter a message." }, cancellationToken);
             return;
         }
@@ -502,6 +565,7 @@ public sealed class ChatController(
         PreparedChat? prepared = null;
         UsageTransaction? usageTransaction = null;
         var persisted = false;
+        var providerMayHaveDispatched = false;
         AiUsageMetadata? providerReceipt = null;
         var userId = GetUserId();
         var sessionStamp = CurrentSecurityStamp();
@@ -510,17 +574,22 @@ public sealed class ChatController(
             prepared = await PrepareMessageAsync(conversationId, request, cancellationToken);
             if (prepared.Error is not null)
             {
+                StartStreamingResponse();
                 await WriteEventAsync("message.failed", ErrorData(prepared.Error), cancellationToken);
                 return;
             }
 
             if (prepared.ExistingResult is not null)
             {
+                StartStreamingResponse();
                 await WriteReplayAsync(prepared.ExistingResult, cancellationToken);
                 return;
             }
 
-            usageTransaction = await BeginUsageAsync(prepared, cancellationToken);
+            var context = await BuildContextAsync(prepared.Conversation!, prepared.UserMessage!.Id, cancellationToken, deferImageReadback: true);
+            usageTransaction = await BeginUsageAsync(prepared, context, cancellationToken);
+            context = await HydrateImageAttachmentsAsync(prepared.Conversation!.Id, prepared.UserMessage!.Id, context, cancellationToken);
+            StartStreamingResponse();
             await EnsureStreamAuthorizationAsync(userId, prepared.Conversation!.WorkspaceId, sessionStamp, cancellationToken);
             await WriteEventAsync("message.started", new
             {
@@ -529,7 +598,7 @@ public sealed class ChatController(
                 assistantMessage = ToMessageDto(prepared.AssistantMessage!),
             }, cancellationToken);
 
-            var context = await BuildContextAsync(prepared.Conversation!, prepared.UserMessage!.Id, cancellationToken);
+            providerMayHaveDispatched = true;
             var result = await StreamAuthorizedAsync(prepared.Conversation!, context, userId, sessionStamp, receipt => providerReceipt = receipt,
                 (delta, token) => WriteEventAsync("message.delta", new { messageId = prepared.AssistantMessage!.Id, delta }, token),
                 cancellationToken);
@@ -549,7 +618,7 @@ public sealed class ChatController(
             if (!persisted && prepared is not null && prepared.ExistingResult is null)
             {
                 await PersistFailureAsync(prepared, exception);
-                await RecordInterruptedUsageAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", providerReceipt ?? exception.Usage);
+                await RecordInterruptedUsageAsync(usageTransaction, "CHAT_STREAM_ACCESS_REVOKED", providerReceipt ?? exception.Usage, providerMayHaveDispatched);
                 logger.LogInformation("Chat generation stopped after stream authorization changed. ConversationId={ConversationId}; TraceId={TraceId}", prepared.Conversation!.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -558,7 +627,7 @@ public sealed class ChatController(
             if (!persisted && prepared is not null && prepared.ExistingResult is null)
             {
                 await PersistFailureAsync(prepared, new AiGenerationException("The generation request was cancelled."));
-                await RecordInterruptedUsageAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), providerReceipt);
+                await RecordInterruptedUsageAsync(usageTransaction, UsageFailureCodes.FromException(new OperationCanceledException()), providerReceipt, providerMayHaveDispatched);
                 logger.LogInformation("Chat generation cancelled. ConversationId={ConversationId}; TraceId={TraceId}", prepared.Conversation!.Id, HttpContext.TraceIdentifier);
             }
         }
@@ -569,17 +638,44 @@ public sealed class ChatController(
                 await PersistFailureAsync(prepared, new FileContentUnavailableException());
                 if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, "ATTACHMENT_CONTENT_UNAVAILABLE", cancellationToken: CancellationToken.None);
             }
-            try { await WriteEventAsync("message.failed", new { code = "ATTACHMENT_CONTENT_UNAVAILABLE", message = AttachmentContentFailureMessage }, CancellationToken.None); } catch { /* client disconnected */ }
+            try
+            {
+                if (!Response.HasStarted) StartStreamingResponse();
+                await WriteEventAsync("message.failed", new { code = "ATTACHMENT_CONTENT_UNAVAILABLE", message = AttachmentContentFailureMessage }, CancellationToken.None);
+            }
+            catch { /* client disconnected */ }
+        }
+        catch (ChatSpendAdmissionException exception)
+        {
+            if (!persisted && prepared is not null && prepared.ExistingResult is null)
+                await PersistFailureAsync(prepared, exception);
+            if (!Response.HasStarted)
+            {
+                Response.Clear();
+                Response.StatusCode = exception.StatusCode;
+                await Response.WriteAsJsonAsync(new ErrorEnvelope(new ErrorBody(exception.Code, exception.Message)), CancellationToken.None);
+            }
+            else
+            {
+                try { await WriteEventAsync("message.failed", new { code = exception.Code, message = exception.Message }, CancellationToken.None); } catch { /* client disconnected */ }
+            }
         }
         catch (Exception exception)
         {
             if (!persisted && prepared is not null && prepared.ExistingResult is null)
             {
                 await PersistFailureAsync(prepared, exception);
-                if (usageTransaction is not null) await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: providerReceipt ?? (exception as AiProviderException)?.Usage, cancellationToken: CancellationToken.None);
+                var receipt = providerReceipt ?? (exception as AiProviderException)?.Usage;
+                if (usageTransaction is not null && !ShouldRetainUnknownPaidReservation(usageTransaction, providerMayHaveDispatched, receipt))
+                    await usageLedger.FailAsync(usageTransaction, UsageFailureCodes.FromException(exception), usage: receipt, cancellationToken: CancellationToken.None);
                 LogGenerationFailure(exception, prepared.Conversation!.Id);
             }
-            try { await WriteEventAsync("message.failed", new { code = "AI_GENERATION_FAILED", message = "Taslim could not generate a response right now. Your message was saved." }, CancellationToken.None); } catch { /* client disconnected */ }
+            try
+            {
+                if (!Response.HasStarted) StartStreamingResponse();
+                await WriteEventAsync("message.failed", new { code = "AI_GENERATION_FAILED", message = "Taslim could not generate a response right now. Your message was saved." }, CancellationToken.None);
+            }
+            catch { /* client disconnected */ }
         }
     }
 
@@ -771,6 +867,7 @@ public sealed class ChatController(
         UsageTransaction usageTransaction, AiGenerationResult result, CancellationToken token)
     {
         var commitStarted = false;
+        var retainReservation = ShouldRetainUnknownPaidReservation(usageTransaction, providerMayHaveDispatched: true, result.Usage);
         await using var finalization = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, token);
         try
         {
@@ -783,7 +880,8 @@ public sealed class ChatController(
                 .Where(item => item.Id == conversation.Id && (item.LastMessageAt == null || item.LastMessageAt < assistant.CreatedAt))
                 .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.LastMessageAt, assistant.CreatedAt), CancellationToken.None);
             await db.Entry(conversation).ReloadAsync(CancellationToken.None);
-            await usageLedger.CompleteAsync(usageTransaction, result.Usage, CancellationToken.None);
+            if (!retainReservation)
+                await usageLedger.CompleteAsync(usageTransaction, result.Usage, CancellationToken.None);
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             await finalization.CommitAsync(CancellationToken.None);
@@ -808,7 +906,9 @@ public sealed class ChatController(
                                 message.Id == assistant.Id && message.ConversationId == conversation.Id
                                 && message.Status == ChatMessageStatus.Completed),
                         }).SingleAsync(CancellationToken.None);
-                    if (resultState.Status == UsageTransactionStatus.Completed && resultState.AssistantCompleted) return;
+                    if (resultState.AssistantCompleted
+                        && (resultState.Status == UsageTransactionStatus.Completed
+                            || (retainReservation && resultState.Status == UsageTransactionStatus.Pending))) return;
                     if (resultState.Status != UsageTransactionStatus.Pending || resultState.AssistantCompleted)
                         throw new InvalidOperationException("Chat settlement requires reconciliation.");
                 }
@@ -820,9 +920,19 @@ public sealed class ChatController(
         }
     }
 
-    private async Task RecordInterruptedUsageAsync(UsageTransaction? usageTransaction, string reason, AiUsageMetadata? usage)
+    private async Task RecordInterruptedUsageAsync(
+        UsageTransaction? usageTransaction,
+        string reason,
+        AiUsageMetadata? usage,
+        bool providerMayHaveDispatched)
     {
         if (usageTransaction is null) return;
+        if (ShouldRetainUnknownPaidReservation(usageTransaction, providerMayHaveDispatched, usage))
+        {
+            logger.LogWarning("Chat provider spend remains reserved because no trusted final cost receipt is available. TransactionId={TransactionId}; ConversationId={ConversationId}",
+                usageTransaction.Id, usageTransaction.ConversationId);
+            return;
+        }
         if (usage is null)
             await usageLedger.CancelAsync(usageTransaction, reason, CancellationToken.None);
         else
@@ -954,7 +1064,12 @@ public sealed class ChatController(
             : ApiResults.Error(this, StatusCodes.Status409Conflict, "REQUEST_ID_REUSED", "That message request cannot be reused with different attachments.");
     }
 
-    private async Task<AiChatRequest> BuildContextAsync(Conversation conversation, Guid currentMessageId, CancellationToken cancellationToken, long? includedThroughSequence = null)
+    private async Task<AiChatRequest> BuildContextAsync(
+        Conversation conversation,
+        Guid currentMessageId,
+        CancellationToken cancellationToken,
+        long? includedThroughSequence = null,
+        bool deferImageReadback = false)
     {
         var history = await db.ChatMessages.AsNoTracking()
             .Where(message => message.ConversationId == conversation.Id
@@ -1049,85 +1164,102 @@ public sealed class ChatController(
                 throw new FileContentUnavailableException();
             string? dataUrl = null;
             if (FileContentTypes.IsImage(file.Extension))
-            {
-                // A storage adapter can only wrap the exception raised by the
-                // object-open call. An R2 connection can also fail while the
-                // body is still streaming, and the resulting S3 or transport
-                // exception carries the endpoint account and object key inside
-                // its message. Bound the read to the configured storage
-                // operation timeout, compare the body with the size recorded at
-                // upload so a truncated object cannot reach the model, and log
-                // only the sanitized category. That keeps an attachment
-                // readback failure on the existing attachment-content contract
-                // instead of surfacing it as a generic generation failure with
-                // the wrong usage code.
-                using var readbackTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                readbackTimeout.CancelAfter(fileOptions.Value.StorageOperationTimeout);
-                var readbackToken = readbackTimeout.Token;
-                // Legacy objects stored under an earlier, larger limit stay
-                // readable at their recorded size, but the recorded size is
-                // data rather than authority, so the bound is additionally
-                // clamped to a concrete absolute ceiling.
-                var readbackBound = StorageReadbackFaults.ResolveReadbackBound(fileOptions.Value.MaxFileSizeBytes, file.SizeBytes);
-                try
-                {
-                    await using var stream = await fileStorage.OpenReadAsync(file.StorageKey, readbackToken) ?? throw new FileContentUnavailableException();
-                    var bytes = await StorageReadbackFaults.ReadBoundedAsync(stream, readbackBound, readbackToken);
-                    if (bytes.LongLength != file.SizeBytes)
-                        throw new InvalidDataException("Stored attachment content did not match its recorded size.");
-                    dataUrl = $"data:{file.ContentType};base64,{Convert.ToBase64String(bytes)}";
-                }
-                catch (Exception exception) when (StorageReadbackFaults.Classify(exception) == StorageReadbackFaults.FailureCategory.Cancelled)
-                {
-                    // Cancellation must survive the readback as cancellation, even
-                    // when the SDK reports an aborted request through a client or
-                    // transport wrapper around the original cancellation.
-                    if (exception is OperationCanceledException)
-                    {
-                        // Raw cancellation: caller aborts and storage-side timeouts
-                        // are distinguished exactly as before.
-                        if (cancellationToken.IsCancellationRequested || !readbackTimeout.IsCancellationRequested)
-                            throw;
-                    }
-                    else if (cancellationToken.IsCancellationRequested)
-                    {
-                        // Wrapped caller cancellation: propagate the unwrapped
-                        // cancellation so request finalization records the user
-                        // cancel path, and the provider wrapper text required to
-                        // stay private by incident #459 never reaches logs.
-                        throw StorageReadbackFaults.FindCancellation(exception)!;
-                    }
-                    // Otherwise the linked timeout token alone was the source of the
-                    // cancellation (for example the SDK surfacing its own abort), which
-                    // is a readback fault and falls on the content contract below.
-                    logger.LogWarning(
-                        "Chat attachment readback failed. ConversationId={ConversationId}; MessageId={MessageId}; FileId={FileId}; StorageProvider={StorageProvider}; FailureClass={FailureClass}; TimeoutSeconds={TimeoutSeconds}",
-                        conversation.Id,
-                        currentMessageId,
-                        file.StoredFileId,
-                        fileStorage.ProviderKey,
-                        "timeout",
-                        fileOptions.Value.StorageOperationTimeout.TotalSeconds);
-                    throw new FileContentUnavailableException();
-                }
-                catch (Exception exception) when (StorageReadbackFaults.IsReadbackFault(exception))
-                {
-                    logger.LogWarning(
-                        "Chat attachment readback failed. ConversationId={ConversationId}; MessageId={MessageId}; FileId={FileId}; StorageProvider={StorageProvider}; FailureClass={FailureClass}; TimeoutSeconds={TimeoutSeconds}",
-                        conversation.Id,
-                        currentMessageId,
-                        file.StoredFileId,
-                        fileStorage.ProviderKey,
-                        StorageReadbackFaults.Classify(exception).ToString("G").ToLowerInvariant(),
-                        fileOptions.Value.StorageOperationTimeout.TotalSeconds);
-                    throw new FileContentUnavailableException();
-                }
-            }
+                dataUrl = deferImageReadback
+                    ? DeferredImageDataUrlMarker
+                    : await ReadImageDataUrlAsync(conversation.Id, currentMessageId, file.StoredFileId, file.StorageKey, file.ContentType, file.SizeBytes, cancellationToken);
             fileContexts.Add(new AiFileContext(file.OriginalFileName, file.ContentType, file.ExtractedText, dataUrl));
         }
         var attachmentCharacters = fileContexts.Sum(file => file.ExtractedText?.Length ?? 0);
         logger.LogInformation("Chat attachment context prepared. ConversationId={ConversationId}; MessageId={MessageId}; AttachmentCount={AttachmentCount}; ContextIncluded={ContextIncluded}; AttachmentContextCharacterCount={AttachmentContextCharacterCount}; AttachmentContextTokenEstimate={AttachmentContextTokenEstimate}", conversation.Id, currentMessageId, files.Count, fileContexts.Count > 0, attachmentCharacters, (attachmentCharacters + 3) / 4);
         return contextBuilder.Build(history.Select(message => new AiChatMessage(message.Role, message.Content)).ToList(), project?.Instructions, project?.ContextNotes, memories, fileContexts);
+    }
+
+    private async Task<AiChatRequest> HydrateImageAttachmentsAsync(
+        Guid conversationId,
+        Guid currentMessageId,
+        AiChatRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.Attachments is null || !request.Attachments.Any(file => string.Equals(file.DataUrl, DeferredImageDataUrlMarker, StringComparison.Ordinal)))
+            return request;
+
+        var files = await db.ChatMessageAttachments.AsNoTracking()
+            .Where(attachment => attachment.ChatMessageId == currentMessageId)
+            .OrderBy(attachment => attachment.SortOrder)
+            .Select(attachment => new
+            {
+                attachment.StoredFileId,
+                attachment.StoredFile.ContentType,
+                attachment.StoredFile.Extension,
+                attachment.StoredFile.SizeBytes,
+                attachment.StoredFile.Status,
+                attachment.StoredFile.StorageKey,
+            })
+            .ToListAsync(cancellationToken);
+        if (files.Count != request.Attachments.Count) throw new FileContentUnavailableException();
+
+        var hydrated = request.Attachments.ToArray();
+        for (var index = 0; index < hydrated.Length; index++)
+        {
+            if (!string.Equals(hydrated[index].DataUrl, DeferredImageDataUrlMarker, StringComparison.Ordinal)) continue;
+            var file = files[index];
+            if (file.Status != StoredFileStatus.Ready || !FileContentTypes.IsImage(file.Extension))
+                throw new FileContentUnavailableException();
+            var dataUrl = await ReadImageDataUrlAsync(
+                conversationId, currentMessageId, file.StoredFileId, file.StorageKey, file.ContentType, file.SizeBytes, cancellationToken);
+            hydrated[index] = hydrated[index] with { DataUrl = dataUrl };
+        }
+
+        return request with { Attachments = hydrated };
+    }
+
+    private async Task<string> ReadImageDataUrlAsync(
+        Guid conversationId,
+        Guid currentMessageId,
+        Guid fileId,
+        string storageKey,
+        string contentType,
+        long sizeBytes,
+        CancellationToken cancellationToken)
+    {
+        // Bound both open and streamed-body work. Provider wrappers can surface body-read
+        // failures after the initial open, so retain the sanitized storage-fault contract.
+        using var readbackTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        readbackTimeout.CancelAfter(fileOptions.Value.StorageOperationTimeout);
+        var readbackToken = readbackTimeout.Token;
+        var readbackBound = StorageReadbackFaults.ResolveReadbackBound(fileOptions.Value.MaxFileSizeBytes, sizeBytes);
+        try
+        {
+            await using var stream = await fileStorage.OpenReadAsync(storageKey, readbackToken) ?? throw new FileContentUnavailableException();
+            var bytes = await StorageReadbackFaults.ReadBoundedAsync(stream, readbackBound, readbackToken);
+            if (bytes.LongLength != sizeBytes)
+                throw new InvalidDataException("Stored attachment content did not match its recorded size.");
+            return $"data:{contentType};base64,{Convert.ToBase64String(bytes)}";
+        }
+        catch (Exception exception) when (StorageReadbackFaults.Classify(exception) == StorageReadbackFaults.FailureCategory.Cancelled)
+        {
+            if (exception is OperationCanceledException)
+            {
+                if (cancellationToken.IsCancellationRequested || !readbackTimeout.IsCancellationRequested)
+                    throw;
+            }
+            else if (cancellationToken.IsCancellationRequested)
+            {
+                throw StorageReadbackFaults.FindCancellation(exception)!;
+            }
+            logger.LogWarning(
+                "Chat attachment readback failed. ConversationId={ConversationId}; MessageId={MessageId}; FileId={FileId}; StorageProvider={StorageProvider}; FailureClass={FailureClass}; TimeoutSeconds={TimeoutSeconds}",
+                conversationId, currentMessageId, fileId, fileStorage.ProviderKey, "timeout", fileOptions.Value.StorageOperationTimeout.TotalSeconds);
+            throw new FileContentUnavailableException();
+        }
+        catch (Exception exception) when (StorageReadbackFaults.IsReadbackFault(exception))
+        {
+            logger.LogWarning(
+                "Chat attachment readback failed. ConversationId={ConversationId}; MessageId={MessageId}; FileId={FileId}; StorageProvider={StorageProvider}; FailureClass={FailureClass}; TimeoutSeconds={TimeoutSeconds}",
+                conversationId, currentMessageId, fileId, fileStorage.ProviderKey,
+                StorageReadbackFaults.Classify(exception).ToString("G").ToLowerInvariant(), fileOptions.Value.StorageOperationTimeout.TotalSeconds);
+            throw new FileContentUnavailableException();
+        }
     }
 
     private async Task<bool> CanGenerateForStoredTurnAsync(Guid userMessageId, CancellationToken cancellationToken)
@@ -1259,14 +1391,123 @@ public sealed class ChatController(
         throw new InvalidOperationException($"Could not reserve conversation message sequence after {maxAttempts} attempts.");
     }
 
-    private Task<UsageTransaction> BeginUsageAsync(PreparedChat prepared, CancellationToken cancellationToken) => usageLedger.GetOrCreatePendingAsync(
-        prepared.Conversation!.WorkspaceId,
-        GetUserId(),
-        prepared.Conversation.ProjectId,
-        prepared.Conversation.Id,
-        prepared.UserMessage!.RequestId!,
-        UsageFeature.Chat,
-        cancellationToken);
+    private Task<UsageTransaction> BeginUsageAsync(PreparedChat prepared, AiChatRequest context, CancellationToken cancellationToken) =>
+        BeginUsageAsync(prepared.Conversation!, prepared.UserMessage!.RequestId!, context, cancellationToken);
+
+    private async Task<UsageTransaction> BeginUsageAsync(
+        Conversation conversation,
+        string requestId,
+        AiChatRequest context,
+        CancellationToken cancellationToken)
+    {
+        var userId = GetUserId();
+        var quote = chatCostEstimator.Estimate(context);
+        var spendingControlsEnabled = !quote.Selection.IsTestProvider
+            && (generationBudgetOptions.Value.Enabled || usageCostControl.GuardrailsEnabled);
+        if (!quote.Selection.IsTestProvider && !quote.IsKnown)
+            throw new ChatSpendAdmissionException("COST_ESTIMATE_UNKNOWN", "The paid Chat cost could not be estimated safely.");
+
+        // A test/mock route is deliberately free and remains available under exhausted paid
+        // budgets. The configured catalog maximum is still retained for priced paid requests,
+        // even when guardrails are disabled, so a later strict cap sees the pending exposure.
+        var estimatedCost = quote.Selection.IsTestProvider ? null : quote.Estimate.AmountUsd;
+        var estimateJson = quote.Selection.IsTestProvider ? null : quote.Estimate.ToJson();
+        if (!spendingControlsEnabled)
+        {
+            var existingUnguarded = await db.UsageTransactions.SingleOrDefaultAsync(row =>
+                row.WorkspaceId == conversation.WorkspaceId && row.RequestId == requestId && row.Feature == UsageFeature.Chat,
+                cancellationToken);
+            if (existingUnguarded is not null)
+                RejectPaidReplay(existingUnguarded, userId, conversation, quote.Selection.IsTestProvider);
+
+            var unguarded = await usageLedger.GetOrCreatePendingAsync(
+                conversation.WorkspaceId, userId, conversation.ProjectId, conversation.Id, requestId, UsageFeature.Chat,
+                cancellationToken, estimatedProviderCostUsd: estimatedCost, costEstimateJson: estimateJson);
+            unguarded.Provider = quote.Selection.ProviderKey;
+            unguarded.Model = quote.Selection.ModelKey;
+            await db.SaveChangesAsync(cancellationToken);
+            return unguarded;
+        }
+
+        await using var admission = await db.Database.BeginTransactionAsync(cancellationToken);
+        await SharedSpendingBudgetLocks.AcquireChatAdmissionAsync(
+            db, userId, conversation.WorkspaceId, conversation.ProjectId,
+            generationBudgetOptions.Value, usageCostControl, cancellationToken);
+
+        // Check the exact request key while the shared user/workspace/project locks are held.
+        // Replays never consume another quote, and terminal failures are not overwritten because
+        // this schema has one Chat ledger row per request rather than one row per provider attempt.
+        var existing = await db.UsageTransactions.SingleOrDefaultAsync(row =>
+            row.WorkspaceId == conversation.WorkspaceId && row.RequestId == requestId && row.Feature == UsageFeature.Chat,
+            cancellationToken);
+        if (existing is not null)
+            RejectPaidReplay(existing, userId, conversation, quote.Selection.IsTestProvider);
+
+        var generationPreflight = await generationCostGuardrails.EvaluateAsync(
+            userId, conversation.WorkspaceId, conversation.ProjectId, quote.Estimate, confirmationAccepted: true, cancellationToken);
+        if (!generationPreflight.Allowed)
+            throw new ChatSpendAdmissionException(
+                generationPreflight.RejectionCode ?? "COST_ESTIMATE_UNKNOWN",
+                generationPreflight.RejectionMessage ?? "This Chat request exceeds a configured spending limit.");
+
+        if (usageCostControl.GuardrailsEnabled)
+        {
+            var usagePreflight = await usageCostControl.CheckPreflightAsync(
+                conversation.WorkspaceId, UsageFeature.Chat, estimatedCost, cancellationToken);
+            if (!usagePreflight.Allowed)
+                throw new ChatSpendAdmissionException(
+                    usagePreflight.RejectionCode ?? "COST_ESTIMATE_UNKNOWN",
+                    usagePreflight.RejectionMessage ?? "This Chat request exceeds a configured spending limit.");
+        }
+
+        var transaction = await usageLedger.GetOrCreatePendingAsync(
+            conversation.WorkspaceId, userId, conversation.ProjectId, conversation.Id, requestId, UsageFeature.Chat,
+            cancellationToken, estimatedProviderCostUsd: estimatedCost, costEstimateJson: estimateJson);
+        transaction.Provider = quote.Selection.ProviderKey;
+        transaction.Model = quote.Selection.ModelKey;
+        await db.SaveChangesAsync(cancellationToken);
+        await admission.CommitAsync(cancellationToken);
+        return transaction;
+    }
+
+    private static void RejectPaidReplay(UsageTransaction existing, Guid userId, Conversation conversation, bool isTestProvider)
+    {
+        if (existing.UserId != userId || existing.ProjectId != conversation.ProjectId || existing.ConversationId != conversation.Id)
+            throw new ChatSpendAdmissionException("REQUEST_ID_REUSED", "That request identifier belongs to a different Chat operation.", StatusCodes.Status409Conflict);
+        if (existing.Status == UsageTransactionStatus.Pending)
+            throw new ChatSpendAdmissionException("MESSAGE_IN_PROGRESS", "That Chat request already has a pending provider reservation.", StatusCodes.Status409Conflict);
+        if (existing.Status is UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded
+            || ((existing.Status is UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled)
+                && (!isTestProvider || !string.Equals(existing.Provider, "mock", StringComparison.OrdinalIgnoreCase))))
+            throw new ChatSpendAdmissionException("GENERATION_RESERVATION_REQUIRED", "This Chat request already has a provider-spend record. Start a new request to reserve any additional attempt.", StatusCodes.Status409Conflict);
+        // Only an explicitly marked free/mock failure or cancellation may be reopened by the
+        // existing ledger idempotency path. Paid and legacy-unmarked terminal rows stay fenced.
+    }
+
+    private bool ShouldRetainUnknownPaidReservation(
+        UsageTransaction transaction,
+        bool providerMayHaveDispatched,
+        AiUsageMetadata? receipt) =>
+        providerMayHaveDispatched
+        && transaction.Feature == UsageFeature.Chat
+        && !string.Equals(transaction.Provider, "mock", StringComparison.OrdinalIgnoreCase)
+        && (receipt is null || !aiCostCalculator.Calculate(receipt).HasValue);
+
+    private void StartStreamingResponse()
+    {
+        Response.StatusCode = StatusCodes.Status200OK;
+        Response.ContentType = "text/event-stream; charset=utf-8";
+        Response.Headers.CacheControl = "no-cache, no-transform";
+        Response.Headers.Pragma = "no-cache";
+        Response.Headers["X-Accel-Buffering"] = "no";
+    }
+
+    private sealed class ChatSpendAdmissionException(string code, string message, int statusCode = StatusCodes.Status400BadRequest)
+        : Exception(message)
+    {
+        public string Code { get; } = code;
+        public int StatusCode { get; } = statusCode;
+    }
 
     private async Task PersistFailureAsync(PreparedChat prepared, Exception exception)
     {
@@ -1300,6 +1541,7 @@ public sealed class ChatController(
 
     private void LogGenerationFailure(Exception exception, Guid conversationId) => logger.LogError(exception, "Chat generation failed. Provider architecture handled the failure. ConversationId={ConversationId}; UserId={UserId}; TraceId={TraceId}", conversationId, GetUserId(), HttpContext.TraceIdentifier);
 
+    private const string DeferredImageDataUrlMarker = "quote-only://deferred-image-readback";
     private const string AttachmentContentFailureMessage = "We received your file, but couldn't read its contents. Please try the file again.";
 
     private IActionResult AttachmentContentFailure() => ApiResults.Error(this, StatusCodes.Status422UnprocessableEntity, "ATTACHMENT_CONTENT_UNAVAILABLE", AttachmentContentFailureMessage);

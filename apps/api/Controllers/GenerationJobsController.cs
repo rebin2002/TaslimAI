@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
+using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Documents;
@@ -9,6 +10,8 @@ using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Movies;
+using Taslim.Api.Social;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Controllers;
 
@@ -18,6 +21,9 @@ public sealed class GenerationJobsController(
     IGenerationJobService jobs,
     IOptions<ImageGenerationOptions> imageOptions,
     IOptions<DocumentGenerationOptions> documentOptions,
+    IOptions<SocialGenerationOptions> socialOptions,
+    WorkspaceAccessService access,
+    IUsageCostControl costControl,
     IMovieProductionGenerationOrchestrator? productionOrchestrator = null) : ControllerBase
 {
     [HttpPost("api/generation/jobs")]
@@ -26,6 +32,7 @@ public sealed class GenerationJobsController(
     public async Task<IActionResult> Create(CreateGenerationJobRequest request, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid) return ApiResults.Validation(this);
+        var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
         if (string.Equals(request.JobType.Trim(), GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
         // The dedicated Document Studio route honours the kill switch, but a
@@ -35,9 +42,61 @@ public sealed class GenerationJobsController(
         // studio is disabled.
         if (string.Equals(request.JobType.Trim(), GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase) && !documentOptions.Value.Enabled)
             return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
+        // Match the Social kill-switch precedence of its dedicated route, but keep the
+        // generic entry point's workspace authorization boundary ahead of availability.
+        // An authorized caller receives the existing 503 even when the embedded payload
+        // is empty or malformed; an unrelated workspace member still receives Forbid.
+        if (string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await access.IsMemberAsync(GetUserId(), request.WorkspaceId, cancellationToken)) return Forbid();
+            if (GenerationStudioAvailability.ForSocial(socialOptions.Value) is { } unavailable)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
+            if (string.IsNullOrWhiteSpace(idempotencyKey))
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, "IDEMPOTENCY_KEY_REQUIRED", "A unique Idempotency-Key header is required for social generation.");
+        }
+        // The generic job entry accepts Social input as JSON, so it must pass through
+        // the same mapper and validator as Social Studio before CreateAsync can reserve
+        // usage or put work on the queue. Bind the embedded scope to the outer job too;
+        // the studio route naturally keeps these values identical.
+        SocialGenerationInput? socialInput = null;
+        if (string.Equals(request.JobType.Trim(), GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!SocialGenerationContractMapper.TryDeserializeRequestInput(request.InputJson, out var parsedSocialInput) || parsedSocialInput is null)
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.SocialRequestInvalid, "The social request is invalid.");
+            try
+            {
+                SocialGenerationRequestValidator.Validate(parsedSocialInput, socialOptions.Value);
+                if (parsedSocialInput.WorkspaceId != request.WorkspaceId)
+                    throw new SocialRequestValidationException("WORKSPACE_MISMATCH", "The selected workspace is not available.");
+                if (parsedSocialInput.ProjectId != request.ProjectId)
+                    throw new SocialRequestValidationException(GenerationJobErrorCodes.SocialRequestInvalid, "The selected project does not match the Social job scope.");
+                request.InputJson = SocialGenerationContractMapper.SerializeInput(parsedSocialInput);
+                socialInput = parsedSocialInput;
+            }
+            catch (SocialRequestValidationException exception)
+            {
+                return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
+            }
+        }
         try
         {
-            var job = await jobs.CreateAsync(GetUserId(), request, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), HttpContext.TraceIdentifier);
+            if (socialInput is not null)
+            {
+                var replay = await jobs.FindExistingSocialReplayAsync(GetUserId(), request, idempotencyKey, cancellationToken);
+                if (replay is not null)
+                    return CreatedAtAction(nameof(Get), new { id = replay.Id }, GenerationJobContractMapper.ToDto(replay));
+
+                var preflight = await costControl.CheckPreflightAsync(
+                    socialInput.WorkspaceId,
+                    UsageFeature.Social,
+                    SocialGenerationCostEstimator.Estimate(socialOptions.Value),
+                    cancellationToken);
+                if (!preflight.Allowed)
+                    return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+                request.EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd;
+            }
+
+            var job = await jobs.CreateAsync(GetUserId(), request, cancellationToken, idempotencyKey, HttpContext.TraceIdentifier);
             return CreatedAtAction(nameof(Get), new { id = job.Id }, GenerationJobContractMapper.ToDto(job));
         }
         catch (GenerationJobForbiddenException) { return Forbid(); }
@@ -45,6 +104,10 @@ public sealed class GenerationJobsController(
         {
             var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
             return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
+        catch (UsageGuardrailRejectedException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
         }
     }
 
@@ -66,9 +129,13 @@ public sealed class GenerationJobsController(
     [HttpPost("api/generation/jobs/{id:guid}/retry")]
     [ValidateAntiForgeryToken]
     [EnableRateLimiting(RateLimiting.Generation)]
-    public async Task<IActionResult> Retry(Guid id, CancellationToken cancellationToken)
+    public async Task<IActionResult> Retry(
+        Guid id,
+        [FromServices] ResearchSocialRetryAdmissionService retryAdmission,
+        CancellationToken cancellationToken)
     {
-        var source = await jobs.GetAsync(GetUserId(), id, cancellationToken);
+        var userId = GetUserId();
+        var source = await jobs.GetAsync(userId, id, cancellationToken);
         if (source is not null && !imageOptions.Value.Enabled && string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.ImageStudioUnavailable, "Image generation is not available right now.");
         // A retry resumes provider work, so it is gated by the same kill switch as
@@ -80,6 +147,21 @@ public sealed class GenerationJobsController(
             return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, DocumentStudioAvailability.UnavailableCode, DocumentStudioAvailability.UnavailableMessage);
         if (source is not null && string.Equals(source.JobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase))
             return ApiResults.Error(this, StatusCodes.Status400BadRequest, GenerationJobErrorCodes.DedicatedRouteRequired, "Use the Image Studio endpoint for image generation.");
+        if (source is not null && (string.Equals(source.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(source.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)))
+        {
+            var eligibility = await retryAdmission.GetQuoteAsync(GetUserId(), source.Id, source.JobType, cancellationToken);
+            if (eligibility.Quote is null)
+            {
+                var statusCode = eligibility.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeRetryBlocked
+                    ? StatusCodes.Status400BadRequest
+                    : eligibility.StatusCode;
+                return ApiResults.Error(this, statusCode, eligibility.ErrorCode!, eligibility.ErrorMessage!);
+            }
+            return ApiResults.Error(this, StatusCodes.Status409Conflict,
+                ResearchSocialRetryAdmissionService.DedicatedRetryRouteRequiredCode,
+                "Use the Research or Social Studio retry flow so its current confirmation and spending-limit checks can run.");
+        }
         try
         {
             var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
@@ -98,6 +180,10 @@ public sealed class GenerationJobsController(
         {
             var statusCode = IsStudioUnavailableCode(exception.Code) ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status400BadRequest;
             return ApiResults.Error(this, statusCode, exception.Code, exception.Message);
+        }
+        catch (UsageGuardrailRejectedException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, exception.Code, exception.Message);
         }
         catch (MovieProductionValidationException exception)
         {

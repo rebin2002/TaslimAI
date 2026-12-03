@@ -194,7 +194,6 @@ public sealed class GenerationCostGuardrailService(
                 ? !row.EstimatedProviderCostUsd.HasValue
                 : (row.Status == UsageTransactionStatus.Completed || row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Refunded) && !row.ProviderCostKnown,
         });
-
         if (db.Database.IsNpgsql())
         {
             var total = await amounts.GroupBy(row => 1)
