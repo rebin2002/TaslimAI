@@ -152,7 +152,7 @@ public sealed class GenerationBudgetService(
                 && item.UserId == job.CreatedByUserId
                 && item.ProjectId == job.ProjectId
                 && item.RequestId == $"generation:{job.Id:N}"
-                && item.Feature == UsageFeatureForJob(job.JobType), cancellationToken);
+                && item.Feature == GenerationJobUsageFeatureMapper.ForJobType(job.JobType), cancellationToken);
         if (!providerFreePreDispatch && (reservation is null
             || reservation.Status != UsageTransactionStatus.Pending
             || !reservation.ReservedAt.HasValue
@@ -305,27 +305,6 @@ public sealed class GenerationBudgetService(
                 $"SELECT pg_advisory_xact_lock(hashtextextended({scopeKey}, 0))",
                 cancellationToken);
     }
-
-    private static UsageFeature UsageFeatureForJob(string jobType) =>
-        string.Equals(jobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase)
-            ? UsageFeature.Image
-            : string.Equals(jobType, GenerationJobTypes.DocumentGenerate, StringComparison.OrdinalIgnoreCase)
-                ? UsageFeature.Document
-                : string.Equals(jobType, GenerationJobTypes.PresentationGenerate, StringComparison.OrdinalIgnoreCase)
-                    ? UsageFeature.Presentation
-                    : string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
-                        ? UsageFeature.Research
-                        : string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase)
-                            || GenerationJobTypes.MovieDialogueVoiceTypes.Contains(jobType)
-                                ? UsageFeature.Voice
-                                : string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase)
-                                    ? UsageFeature.Music
-                                    : string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
-                                        ? UsageFeature.Social
-                                        : GenerationJobTypes.MovieSoundTypes.Contains(jobType)
-                                            || GenerationJobTypes.MovieTypes.Contains(jobType)
-                                                ? UsageFeature.Movie
-                                                : UsageFeature.Generation;
 
     private static GenerationBudgetRejectedException MissingReservation(Guid jobId) => new(
         "GENERATION_RESERVATION_REQUIRED",
