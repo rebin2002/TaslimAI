@@ -31,6 +31,7 @@ public sealed class ContextRecordingFactory : WebApplicationFactory<Program>
         builder.UseEnvironment("Testing");
         builder.ConfigureServices(services =>
         {
+            services.AddSingleton<IStartupFilter, TestServerPeerStartupFilter>();
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddSingleton(connection);
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection));

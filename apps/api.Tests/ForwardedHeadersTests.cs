@@ -35,6 +35,7 @@ public sealed class ProductionApiFactory : WebApplicationFactory<Program>
         }));
         builder.ConfigureServices(services =>
         {
+            TestHostServiceOverrides.RemoveDatabaseStartupService(services);
             services.RemoveAll<DbContextOptions<TaslimDbContext>>();
             services.AddSingleton(connection);
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(connection));

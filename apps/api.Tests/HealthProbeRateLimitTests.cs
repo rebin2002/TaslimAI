@@ -82,6 +82,7 @@ public sealed class HealthProbeRateLimitTests
             }));
             builder.ConfigureServices(services =>
             {
+                TestHostServiceOverrides.RemoveDatabaseStartupService(services);
                 services.RemoveAll<DbContextOptions<TaslimDbContext>>();
                 services.RemoveAll<IFileStorageService>();
                 services.AddSingleton<IFileStorageService>(storage);
