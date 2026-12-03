@@ -1,11 +1,14 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
@@ -22,6 +25,8 @@ namespace Taslim.Api.Tests;
 
 public class ResearchSocialRetryAdmissionFactory : GenerationJobsApiFactory
 {
+    internal SyntheticTerminalReceiptVerifier TerminalReceiptVerifier { get; } = new();
+
     protected override bool WorkerEnabled => false;
 
     internal static string ValidResearchInputJson(Guid workspaceId) => ResearchGenerationContractMapper.SerializeInput(
@@ -48,6 +53,72 @@ public class ResearchSocialRetryAdmissionFactory : GenerationJobsApiFactory
         base.ConfigureWebHost(builder);
         builder.UseSetting("ResearchGeneration:Enabled", "true");
         builder.UseSetting("SocialGeneration:Enabled", "true");
+        builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IProviderSpendReceiptVerifier>();
+            services.AddSingleton<IProviderSpendReceiptVerifier>(TerminalReceiptVerifier);
+        });
+    }
+}
+
+public enum SyntheticTerminalReceiptMode
+{
+    Matching,
+    Missing,
+    WrongAttemptToken,
+}
+
+internal sealed class SyntheticTerminalReceiptVerifier : IProviderSpendReceiptVerifier
+{
+    internal const string ProviderKey = "synthetic-terminal-recovery";
+
+    private sealed record Plan(
+        SyntheticTerminalReceiptMode Mode,
+        decimal FinalCostUsd,
+        ProviderSpendReceiptKind Kind);
+
+    private readonly ConcurrentDictionary<Guid, Plan> plans = new();
+    internal ConcurrentQueue<ProviderSpendReceiptVerificationRequest> Requests { get; } = new();
+
+    internal void SetPlan(
+        Guid attemptId,
+        SyntheticTerminalReceiptMode mode,
+        decimal finalCostUsd,
+        ProviderSpendReceiptKind kind = ProviderSpendReceiptKind.FinalCost) =>
+        plans[attemptId] = new Plan(mode, finalCostUsd, kind);
+
+    public bool CanVerify(string providerKey) =>
+        string.Equals(providerKey, ProviderKey, StringComparison.Ordinal);
+
+    public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+        ProviderSpendReceiptVerificationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Requests.Enqueue(request);
+        if (!plans.TryGetValue(request.ProviderAttemptId, out var plan)
+            || plan.Mode == SyntheticTerminalReceiptMode.Missing)
+            return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+
+        var token = plan.Mode == SyntheticTerminalReceiptMode.WrongAttemptToken
+            ? Guid.NewGuid()
+            : request.JobConcurrencyToken;
+        var digestInput = string.Join("|", "synthetic-terminal-readback", request.GenerationJobId.ToString("N"),
+            request.ProviderAttemptId.ToString("N"), token.ToString("N"),
+            plan.FinalCostUsd.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var receipt = new VerifiedProviderSpendReceipt(
+            request.GenerationJobId,
+            request.ProviderAttemptId,
+            token,
+            request.ProviderKey,
+            request.ProviderAccountKey!,
+            request.ProviderExecutionId,
+            $"synthetic-terminal-receipt:{request.ProviderAttemptId:N}",
+            UsageCurrencies.Usd,
+            plan.Kind,
+            plan.FinalCostUsd,
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput))),
+            ProviderSpendReceiptSource.AuthenticatedReadback);
+        return Task.FromResult<VerifiedProviderSpendReceipt?>(receipt);
     }
 }
 
@@ -572,6 +643,201 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
         Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate, GenerationJobStatus.Failed, 40, ProviderSpendReceiptKind.FinalCost)]
+    [InlineData(GenerationJobTypes.SocialGenerate, GenerationJobStatus.Cancelled, 40, ProviderSpendReceiptKind.FinalCost)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, GenerationJobStatus.Cancelled, 0, ProviderSpendReceiptKind.ExplicitNoSpend)]
+    public async Task Matching_terminal_readback_reconciles_before_quote_without_charging_or_replaying(
+        string jobType,
+        GenerationJobStatus terminalStatus,
+        int costCents,
+        ProviderSpendReceiptKind receiptKind)
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, jobType);
+        var terminalAttempt = await AddTerminalSpendPendingAttemptAsync(sourceId, terminalStatus);
+        var costUsd = costCents / 100m;
+        factory.TerminalReceiptVerifier.SetPlan(
+            terminalAttempt.AttemptId, SyntheticTerminalReceiptMode.Matching, costUsd, receiptKind);
+        var route = jobType == GenerationJobTypes.ResearchGenerate ? "research-generation" : "social-generation";
+        var retryPath = $"/api/{route}/jobs/{sourceId}/retry";
+
+        using var quoteResponse = await client.GetAsync($"/api/{route}/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
+        Assert.NotNull(quote);
+        Assert.Equal(costUsd, quote.PriorVerifiedProviderSpendUsd);
+        Assert.Equal(costUsd > 0m, quote.ConfirmationRequired);
+
+        using var repeatedQuoteResponse = await client.GetAsync($"/api/{route}/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.OK, repeatedQuoteResponse.StatusCode);
+        var repeatedQuote = await repeatedQuoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
+        Assert.NotNull(repeatedQuote);
+        Assert.Equal(quote.PriorVerifiedProviderSpendUsd, repeatedQuote.PriorVerifiedProviderSpendUsd);
+        Assert.Equal(quote.EstimatedNextAttemptProviderCostUsd, repeatedQuote.EstimatedNextAttemptProviderCostUsd);
+
+        var readbacks = factory.TerminalReceiptVerifier.Requests
+            .Where(request => request.ProviderAttemptId == terminalAttempt.AttemptId)
+            .ToArray();
+        var readback = Assert.Single(readbacks);
+        Assert.Equal(sourceId, readback.GenerationJobId);
+        Assert.Equal(terminalAttempt.AttemptToken, readback.JobConcurrencyToken);
+        Assert.NotEqual(terminalAttempt.TerminalToken, readback.JobConcurrencyToken);
+        Assert.Equal(terminalAttempt.ProviderExecutionId, readback.ProviderExecutionId);
+        Assert.Null(readback.AdapterUsage);
+
+        using var retryResponse = await PostRetryAsync(
+            client, retryPath, quote.ConfirmationToken, quote.ConfirmationRequired,
+            $"terminal-matching-retry-{Guid.NewGuid():N}");
+        Assert.Equal(HttpStatusCode.Accepted, retryResponse.StatusCode);
+        var retryJob = await retryResponse.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(retryJob);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = await verifyDb.GenerationJobs.AsNoTracking().SingleAsync(job => job.Id == sourceId);
+        Assert.Equal(terminalStatus, source.Status);
+        Assert.Equal(terminalAttempt.TerminalToken, source.ConcurrencyToken);
+        var attempt = await verifyDb.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(row => row.Id == terminalAttempt.AttemptId);
+        Assert.Equal(terminalStatus == GenerationJobStatus.Cancelled
+            ? GenerationProviderAttemptStatus.Cancelled
+            : GenerationProviderAttemptStatus.Failed, attempt.Status);
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
+        Assert.Equal(receiptKind.ToString(), attempt.ProviderSpendReceiptKind);
+        var originalUsage = await verifyDb.UsageTransactions.AsNoTracking()
+            .SingleAsync(row => row.GenerationJobId == sourceId);
+        Assert.Equal(terminalStatus == GenerationJobStatus.Cancelled
+            ? UsageTransactionStatus.Cancelled
+            : UsageTransactionStatus.Failed, originalUsage.Status);
+        Assert.True(originalUsage.ProviderCostKnown);
+        Assert.Equal(costUsd, originalUsage.ProviderCostUsd);
+        Assert.Equal(UsageCostBasis.Actual, originalUsage.CostBasis);
+        Assert.Equal(UsageCurrencies.Usd, originalUsage.Currency);
+        Assert.False(originalUsage.IsBillable);
+        Assert.Equal(0m, originalUsage.ChargedAmount);
+        Assert.Equal(0m, originalUsage.ReversedAmount);
+        Assert.Null(originalUsage.BillableAt);
+
+        var retryUsage = await verifyDb.UsageTransactions.AsNoTracking()
+            .SingleAsync(row => row.GenerationJobId == retryJob.Id);
+        Assert.Equal(UsageTransactionStatus.Pending, retryUsage.Status);
+        Assert.Equal(quote.EstimatedNextAttemptProviderCostUsd, retryUsage.EstimatedProviderCostUsd);
+        Assert.False(retryUsage.IsBillable);
+        Assert.Equal(0m, retryUsage.ChargedAmount);
+        Assert.Equal(1, await verifyDb.GenerationJobs.CountAsync(job => job.RetryOfJobId == sourceId));
+    }
+
+    [Theory]
+    [InlineData(GenerationJobTypes.ResearchGenerate, SyntheticTerminalReceiptMode.Missing)]
+    [InlineData(GenerationJobTypes.ResearchGenerate, SyntheticTerminalReceiptMode.WrongAttemptToken)]
+    [InlineData(GenerationJobTypes.SocialGenerate, SyntheticTerminalReceiptMode.Missing)]
+    [InlineData(GenerationJobTypes.SocialGenerate, SyntheticTerminalReceiptMode.WrongAttemptToken)]
+    public async Task Missing_or_mismatched_terminal_readback_keeps_the_hold_and_blocks_dedicated_and_generic_retry(
+        string jobType,
+        SyntheticTerminalReceiptMode mode)
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, jobType);
+        var terminalStatus = jobType == GenerationJobTypes.SocialGenerate
+            ? GenerationJobStatus.Cancelled
+            : GenerationJobStatus.Failed;
+        var terminalAttempt = await AddTerminalSpendPendingAttemptAsync(sourceId, terminalStatus);
+        factory.TerminalReceiptVerifier.SetPlan(
+            terminalAttempt.AttemptId, mode, 0.40m, ProviderSpendReceiptKind.FinalCost);
+        var route = jobType == GenerationJobTypes.ResearchGenerate ? "research-generation" : "social-generation";
+
+        using var quoteResponse = await client.GetAsync($"/api/{route}/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.Conflict, quoteResponse.StatusCode);
+        var error = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
+        var readback = Assert.Single(factory.TerminalReceiptVerifier.Requests,
+            request => request.ProviderAttemptId == terminalAttempt.AttemptId);
+        Assert.Equal(terminalAttempt.AttemptToken, readback.JobConcurrencyToken);
+        Assert.NotEqual(terminalAttempt.TerminalToken, readback.JobConcurrencyToken);
+
+        using var genericRetry = await PostAsync(
+            client, $"/api/generation/jobs/{sourceId}/retry", $"generic-terminal-retry-{Guid.NewGuid():N}");
+        Assert.Equal(HttpStatusCode.BadRequest, genericRetry.StatusCode);
+        var genericError = await genericRetry.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, genericError?.Error.Code);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var attempt = await verifyDb.GenerationProviderAttempts.AsNoTracking()
+            .SingleAsync(row => row.Id == terminalAttempt.AttemptId);
+        Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status);
+        Assert.False(attempt.ProviderSpendReceiptVerified);
+        Assert.Null(attempt.ProviderSpendReceiptId);
+        var usage = await verifyDb.UsageTransactions.AsNoTracking()
+            .SingleAsync(row => row.GenerationJobId == sourceId);
+        Assert.Equal(terminalStatus == GenerationJobStatus.Cancelled
+            ? UsageTransactionStatus.Cancelled
+            : UsageTransactionStatus.Failed, usage.Status);
+        Assert.False(usage.ProviderCostKnown);
+        Assert.Equal(0m, usage.ProviderCostUsd);
+        Assert.False(usage.IsBillable);
+        Assert.Equal(0m, usage.ChargedAmount);
+        Assert.Equal(0m, usage.ReversedAmount);
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+    }
+
+    private async Task<(Guid AttemptId, Guid AttemptToken, Guid TerminalToken, string ProviderExecutionId)>
+        AddTerminalSpendPendingAttemptAsync(Guid sourceId, GenerationJobStatus terminalStatus)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
+        var attemptToken = source.ConcurrencyToken;
+        var terminalToken = Guid.NewGuid();
+        var providerExecutionId = $"synthetic-terminal-execution:{Guid.NewGuid():N}";
+        var key = $"generation:{source.Id:N}:attempt:1";
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = source.Id,
+            JobConcurrencyToken = attemptToken,
+            IdempotencyKey = key,
+            FinalizationKey = key,
+            Capability = source.JobType,
+            AttemptNumber = 1,
+            Provider = SyntheticTerminalReceiptVerifier.ProviderKey,
+            ProviderExecutionId = providerExecutionId,
+            Model = "synthetic-terminal-model",
+            ProviderAccountKey = $"synthetic-terminal-account:{source.WorkspaceId:N}",
+            Status = GenerationProviderAttemptStatus.SpendPending,
+            ResultClassification = GenerationProviderAttemptStatus.SpendPending.ToString(),
+            FailureCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed,
+            EstimatedProviderCostUsd = source.EstimatedProviderCostUsd,
+            EstimatedProviderCostKnown = source.EstimatedProviderCostKnown.GetValueOrDefault(),
+            Currency = UsageCurrencies.Usd,
+            StartedAt = DateTime.UtcNow.AddMinutes(-2),
+            CompletedAt = DateTime.UtcNow.AddMinutes(-1),
+        };
+        source.Status = terminalStatus;
+        source.ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed;
+        source.ConcurrencyToken = terminalToken;
+        source.FailedAt = terminalStatus == GenerationJobStatus.Failed ? DateTime.UtcNow : null;
+        source.CancelledAt = terminalStatus == GenerationJobStatus.Cancelled ? DateTime.UtcNow : null;
+        source.ClaimExpiresAt = null;
+        var usage = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == source.Id);
+        usage.Status = terminalStatus == GenerationJobStatus.Cancelled
+            ? UsageTransactionStatus.Cancelled
+            : UsageTransactionStatus.Failed;
+        usage.ProviderCostKnown = false;
+        usage.ProviderCostUsd = 0m;
+        usage.Currency = UsageCurrencies.Usd;
+        usage.IsBillable = false;
+        usage.ChargedAmount = 0m;
+        usage.ReversedAmount = 0m;
+        usage.BillableAt = null;
+        db.GenerationProviderAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+        return (attempt.Id, attemptToken, terminalToken, providerExecutionId);
     }
 
     private async Task<AuthResponse> RegisterAsync(HttpClient client)
