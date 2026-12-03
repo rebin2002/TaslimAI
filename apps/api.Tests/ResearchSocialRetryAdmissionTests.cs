@@ -9,6 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
+using Taslim.Api.Controllers;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
