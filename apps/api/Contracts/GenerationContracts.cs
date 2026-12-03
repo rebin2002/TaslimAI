@@ -32,14 +32,22 @@ public sealed class CreateGenerationJobRequest
 
     [JsonIgnore, BindNever]
     public string? InternalCostEstimateJson { get; set; }
+
+    [JsonIgnore, BindNever]
+    internal bool InternalResearchSocialRetryProofValidated { get; set; }
+
     [JsonIgnore]
     public bool ConfirmationAccepted { get; set; }
 
     [JsonIgnore, BindNever]
     internal MovieClipPublicationTarget? InternalMovieClipPublicationTarget { get; set; }
+
+    [JsonIgnore, BindNever]
+    internal MovieSoundTrackPublicationTarget? InternalMovieSoundTrackPublicationTarget { get; set; }
 }
 
 internal sealed record MovieClipPublicationTarget(Guid MovieClipId, MovieTake? Take);
+internal sealed record MovieSoundTrackPublicationTarget(Guid MovieSoundTrackId);
 
 public static class GenerationCostEstimateStatuses
 {

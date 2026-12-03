@@ -1,10 +1,17 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
+using Taslim.Api.Research;
+using Taslim.Api.Social;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -33,25 +40,29 @@ public sealed class ResearchSocialProviderReceiptTests : IAsyncLifetime
     [InlineData(GenerationJobTypes.SocialGenerate, GenerationJobStatus.Cancelled, false)]
     [InlineData(GenerationJobTypes.ResearchGenerate, GenerationJobStatus.Cancelled, true)]
     [InlineData(GenerationJobTypes.SocialGenerate, GenerationJobStatus.Failed, true)]
-    public async Task Late_actual_enriches_only_provider_cost_and_identical_replay_is_idempotent(
-        string capability, GenerationJobStatus terminal, bool zero)
+    public async Task Persisted_verified_receipt_reconciles_late_usage_and_replay_is_idempotent(
+        string capability, GenerationJobStatus terminal, bool explicitNoSpend)
     {
         var (job, attempt) = await SeedAsync(capability, terminal);
-        var amount = zero ? 0m : Actual;
-        var receipt = Report(amount);
+        var amount = explicitNoSpend ? 0m : Actual;
+        var kind = explicitNoSpend ? ProviderSpendReceiptKind.ExplicitNoSpend : ProviderSpendReceiptKind.FinalCost;
+        var receipt = await PersistProofAsync(job, attempt, amount, kind);
         var trackedReservation = await db.UsageTransactions.SingleAsync();
-        Assert.True(await RecordAsync(job, attempt, receipt));
-        Assert.True(attempt.ActualProviderCostKnown);
+        var estimateBefore = trackedReservation.EstimatedProviderCostUsd;
+
+        Assert.True(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, receipt, CancellationToken.None));
+        Assert.True(ProviderSpendReceiptValidation.IsPersistedAndValid(attempt));
         Assert.Equal(amount, attempt.ActualProviderCostUsd);
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, attempt.Status);
+        Assert.Equal(terminal == GenerationJobStatus.Cancelled
+            ? GenerationProviderAttemptStatus.Cancelled
+            : GenerationProviderAttemptStatus.Failed, attempt.Status);
         Assert.True(trackedReservation.ProviderCostKnown);
         Assert.Equal(amount, trackedReservation.ProviderCostUsd);
+        Assert.Equal(UsageCostBasis.Actual, trackedReservation.CostBasis);
+        Assert.Equal(estimateBefore, trackedReservation.EstimatedProviderCostUsd);
 
-        // A later worker SaveChanges on the same EF-tracked attempt must preserve the receipt.
-        attempt.LatencyMs = 902;
-        await db.SaveChangesAsync();
         var recorded = await db.UsageTransactions.AsNoTracking().SingleAsync();
-        Assert.True(await RecordAsync(job, attempt, receipt));
+        Assert.True(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, receipt, CancellationToken.None));
         var replayed = await db.UsageTransactions.AsNoTracking().SingleAsync();
         Assert.Equal(recorded.Id, replayed.Id);
         Assert.Equal(recorded.ActualRecordedAt, replayed.ActualRecordedAt);
@@ -63,238 +74,121 @@ public sealed class ResearchSocialProviderReceiptTests : IAsyncLifetime
         Assert.Equal(0m, replayed.ReversedAmount);
         Assert.Null(replayed.BillableAt);
         Assert.False(await db.UsageTransactionAdjustments.AnyAsync());
-        var stored = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
-        Assert.Equal(attempt.Id, stored.Id);
-        Assert.True(stored.ActualProviderCostKnown);
-        Assert.Equal(amount, stored.ActualProviderCostUsd);
-        Assert.Equal(job.ConcurrencyToken, stored.JobConcurrencyToken);
-        Assert.Equal(GenerationProviderAttemptStatus.Cancelled, stored.Status);
-        var durable = await db.GenerationJobs.AsNoTracking().SingleAsync();
-        Assert.Equal(terminal, durable.Status);
-        Assert.NotEqual(job.ConcurrencyToken, durable.ConcurrencyToken);
-    }
-
-    [Theory]
-    [InlineData("null-usage")]
-    [InlineData("absent-actual")]
-    [InlineData("estimate-only")]
-    [InlineData("negative")]
-    [InlineData("simulated")]
-    [InlineData("too-precise")]
-    [InlineData("too-large")]
-    [InlineData("foreign-currency")]
-    [InlineData("missing-currency")]
-    [InlineData("raw-foreign-display-usd")]
-    [InlineData("raw-no-currency-display-usd")]
-    public async Task Invalid_receipt_leaves_attempt_and_reservation_unknown(string kind)
-    {
-        var (job, attempt) = await SeedAsync();
-        var usd = Report(Actual);
-        var usage = kind switch
-        {
-            "null-usage" => null,
-            "absent-actual" => usd with { ActualCost = null },
-            "estimate-only" => usd with { CostBasis = UsageCostBasis.Estimated },
-            "negative" => usd with { ActualCost = -1m },
-            "simulated" => usd with { IsTestResponse = true },
-            "too-precise" => usd with { ActualCost = 0.000000001m },
-            "too-large" => usd with { ActualCost = 10_000_000_000m },
-            "foreign-currency" => usd with { Currency = "EUR" },
-            "missing-currency" => usd with { Currency = null },
-            "raw-foreign-display-usd" => usd with { ProviderReport = (Actual, "EUR") },
-            "raw-no-currency-display-usd" => usd with { ProviderReport = (Actual, null) },
-            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
-        };
-        Assert.False(await RecordAsync(job, attempt, usage));
-        await AssertBothUnknownAsync();
     }
 
     [Fact]
-    public async Task Raw_USD_provider_receipt_survives_catalog_estimate_enrichment()
+    public async Task Adapter_metadata_cannot_overwrite_attempt_cost_or_release_unknown_reservation()
     {
         var (job, attempt) = await SeedAsync();
-        var usage = Report(0.88m) with { CostBasis = UsageCostBasis.Estimated, ProviderReport = (Actual, "USD") };
-        Assert.True(await RecordAsync(job, attempt, usage));
-        Assert.Equal(Actual, (await db.GenerationProviderAttempts.AsNoTracking().SingleAsync()).ActualProviderCostUsd);
-        Assert.Equal(Actual, (await db.UsageTransactions.AsNoTracking().SingleAsync()).ProviderCostUsd);
+        var usage = new AiUsageMetadata("synthetic", "model", 100, null, 20, 0.05m, Actual, 5,
+            "stop", false, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Actual);
+
+#pragma warning disable CS0618
+        Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, usage, CancellationToken.None));
+#pragma warning restore CS0618
+
+        var storedAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
+        var storedUsage = await db.UsageTransactions.AsNoTracking().SingleAsync();
+        Assert.False(storedAttempt.ActualProviderCostKnown);
+        Assert.Null(storedAttempt.ActualProviderCostUsd);
+        Assert.False(storedAttempt.ProviderSpendReceiptVerified);
+        Assert.False(storedUsage.ProviderCostKnown);
+        Assert.Equal(0m, storedUsage.ProviderCostUsd);
+        Assert.Equal(0.50m, storedUsage.EstimatedProviderCostUsd);
+        Assert.Equal(UsageTransactionStatus.Pending, storedUsage.Status);
     }
 
     [Fact]
-    public async Task Web_research_report_receipt_does_not_establish_cost_of_search_plus_report()
-    {
-        var (job, attempt) = await SeedAsync(GenerationJobTypes.ResearchGenerate, webSources: true);
-        Assert.False(await RecordAsync(job, attempt, Report(Actual)));
-        await AssertBothUnknownAsync();
-    }
-
-    [Theory]
-    [InlineData("job")]
-    [InlineData("workspace")]
-    [InlineData("user")]
-    [InlineData("capability")]
-    [InlineData("claim")]
-    [InlineData("attempt")]
-    [InlineData("running")]
-    [InlineData("succeeded")]
-    public async Task Late_receipt_requires_its_original_dispatch_and_a_failed_or_cancelled_durable_job(string mismatch)
+    public async Task Mismatched_or_missing_receipt_proof_leaves_ledger_held()
     {
         var (job, attempt) = await SeedAsync();
-        switch (mismatch)
-        {
-            case "job": job.Id = Guid.NewGuid(); break;
-            case "workspace": job.WorkspaceId = Guid.NewGuid(); break;
-            case "user": job.CreatedByUserId = Guid.NewGuid(); break;
-            case "capability": job.JobType = GenerationJobTypes.ResearchGenerate; break;
-            case "claim": job.ConcurrencyToken = Guid.NewGuid(); break;
-            case "attempt":
-                attempt = new GenerationProviderAttempt { Id = Guid.NewGuid(), GenerationJobId = job.Id,
-                    Capability = job.JobType, JobConcurrencyToken = job.ConcurrencyToken };
-                break;
-            case "running":
-            case "succeeded":
-                var status = mismatch == "running" ? GenerationJobStatus.Running : GenerationJobStatus.Succeeded;
-                await db.GenerationJobs.ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, status));
-                break;
-            default: throw new ArgumentOutOfRangeException(nameof(mismatch));
-        }
-        Assert.False(await RecordAsync(job, attempt, Report(Actual)));
-        await AssertBothUnknownAsync();
+        var receipt = CreateReceipt(job, attempt, Actual, ProviderSpendReceiptKind.FinalCost);
+        var mismatched = receipt with { ProviderAttemptId = Guid.NewGuid() };
+        Assert.False(await Budget().FinalizeWithVerifiedProviderSpendReceiptAsync(
+            attempt, mismatched, GenerationProviderAttemptStatus.Failed, job.ErrorCode, CancellationToken.None));
+        Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, receipt, CancellationToken.None));
+        await AssertHeldAsync();
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Conflicting_durable_actual_is_never_overwritten_or_copied_to_other_row(bool conflictOnAttempt)
-    {
-        const decimal previous = 0.22m;
-        var (job, attempt) = await SeedAsync();
-        if (conflictOnAttempt)
-            await db.GenerationProviderAttempts.ExecuteUpdateAsync(update => update.SetProperty(row => row.ActualProviderCostKnown, true)
-                .SetProperty(row => row.ActualProviderCostUsd, previous));
-        else
-            await db.UsageTransactions.ExecuteUpdateAsync(update => update.SetProperty(row => row.ProviderCostKnown, true)
-                .SetProperty(row => row.CostBasis, UsageCostBasis.Actual).SetProperty(row => row.ProviderCostUsd, previous));
-
-        Assert.False(await RecordAsync(job, attempt, Report(Actual)));
-        var stored = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
-        var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync();
-        Assert.Equal(conflictOnAttempt, stored.ActualProviderCostKnown);
-        Assert.Equal(conflictOnAttempt ? previous : (decimal?)null, stored.ActualProviderCostUsd);
-        Assert.Equal(!conflictOnAttempt, ledger.ProviderCostKnown);
-        Assert.Equal(conflictOnAttempt ? 0m : previous, ledger.ProviderCostUsd);
-    }
-
-    [Theory]
-    [InlineData(GenerationProviderAttemptStatus.Failed, false)]
-    [InlineData(GenerationProviderAttemptStatus.Rejected, true)]
-    public async Task Only_sole_nonrejected_attempt_can_establish_the_total_on_the_reservation(
-        GenerationProviderAttemptStatus otherStatus, bool sole)
+    [Fact]
+    public async Task One_unverified_attempt_prevents_a_verified_receipt_from_settling_the_job_total()
     {
         var (job, attempt) = await SeedAsync();
-        var other = NewAttempt(job, 2, otherStatus);
-        db.GenerationProviderAttempts.Add(other);
+        var unknown = NewAttempt(job, 2, GenerationProviderAttemptStatus.SpendPending);
+        db.GenerationProviderAttempts.Add(unknown);
         await db.SaveChangesAsync();
-        Assert.True(await RecordAsync(job, attempt, Report(Actual)));
-        var rows = await db.GenerationProviderAttempts.AsNoTracking().OrderBy(a => a.AttemptNumber).ToListAsync();
-        Assert.True(rows[0].ActualProviderCostKnown);
-        Assert.Equal(Actual, rows[0].ActualProviderCostUsd);
-        Assert.False(rows[1].ActualProviderCostKnown);
-        Assert.Null(rows[1].ActualProviderCostUsd);
-        var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync();
-        Assert.Equal(sole, ledger.ProviderCostKnown);
-        Assert.Equal(sole ? Actual : 0m, ledger.ProviderCostUsd);
-        Assert.False(ledger.IsBillable);
-        Assert.Equal(0m, ledger.ChargedAmount);
+        var receipt = await PersistProofAsync(job, attempt, Actual, ProviderSpendReceiptKind.FinalCost);
+
+        Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, receipt, CancellationToken.None));
+        var unknownAttempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync(row => row.Id == unknown.Id);
+        Assert.False(unknownAttempt.ActualProviderCostKnown);
+        await AssertHeldAsync();
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Actual_replaces_an_estimate_without_erasing_the_original_estimate(bool separateEstimate)
+    [Fact]
+    public async Task A_conflicting_actual_ledger_amount_is_never_overwritten_by_a_receipt()
     {
+        const decimal conflictingAmount = 0.22m;
         var (job, attempt) = await SeedAsync();
         var ledger = await db.UsageTransactions.SingleAsync();
         ledger.ProviderCostKnown = true;
-        ledger.ProviderCostUsd = 0.52m;
-        ledger.CostBasis = UsageCostBasis.Estimated;
-        ledger.EstimatedProviderCostUsd = separateEstimate ? 0.46m : null;
+        ledger.ProviderCostUsd = conflictingAmount;
+        ledger.CostBasis = UsageCostBasis.Actual;
+        ledger.Status = UsageTransactionStatus.Failed;
         await db.SaveChangesAsync();
-        Assert.True(await RecordAsync(job, attempt, Report(Actual)));
+        var receipt = await PersistProofAsync(job, attempt, Actual, ProviderSpendReceiptKind.FinalCost);
+
+        Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, receipt, CancellationToken.None));
         var stored = await db.UsageTransactions.AsNoTracking().SingleAsync();
-        Assert.Equal(Actual, stored.ProviderCostUsd);
-        Assert.Equal(UsageCostBasis.Actual, stored.CostBasis);
-        Assert.Equal(separateEstimate ? 0.46m : 0.52m, stored.EstimatedProviderCostUsd);
-        Assert.False(stored.IsBillable);
-        Assert.Equal(0m, stored.ChargedAmount);
+        Assert.Equal(conflictingAmount, stored.ProviderCostUsd);
+        Assert.True(stored.ProviderCostKnown);
+        Assert.Equal(Actual, (await db.GenerationProviderAttempts.AsNoTracking().SingleAsync()).ActualProviderCostUsd);
     }
 
-    [Theory]
-    [InlineData("feature")]
-    [InlineData("workspace")]
-    [InlineData("user")]
-    [InlineData("request")]
-    [InlineData("completed")]
-    [InlineData("charged")]
-    [InlineData("missing")]
-    public async Task An_unassociated_or_ineligible_reservation_never_receives_an_attempts_actual(string mismatch)
-    {
-        var (job, attempt) = await SeedAsync();
-        var ledger = await db.UsageTransactions.SingleAsync();
-        switch (mismatch)
-        {
-            case "feature": ledger.Feature = UsageFeature.Research; break;
-            case "workspace":
-                var workspaceId = Guid.NewGuid();
-                db.Workspaces.Add(new Workspace { Id = workspaceId, Name = "Other", Slug = workspaceId.ToString("N"), Type = WorkspaceType.Personal });
-                ledger.WorkspaceId = workspaceId;
-                break;
-            case "user":
-                var userId = Guid.NewGuid();
-                db.Users.Add(new ApplicationUser { Id = userId, UserName = userId.ToString("N"), DisplayName = "Other" });
-                ledger.UserId = userId;
-                break;
-            case "request": ledger.RequestId = "unrelated-request"; break;
-            case "completed": ledger.Status = UsageTransactionStatus.Completed; break;
-            case "charged": ledger.IsBillable = true; ledger.ChargedAmount = 4m; break;
-            case "missing": db.UsageTransactions.Remove(ledger); break;
-            default: throw new ArgumentOutOfRangeException(nameof(mismatch));
-        }
-        await db.SaveChangesAsync();
-        Assert.True(await RecordAsync(job, attempt, Report(Actual)));
-        var original = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
-        Assert.True(original.ActualProviderCostKnown);
-        Assert.Equal(Actual, original.ActualProviderCostUsd);
-        if (mismatch == "missing")
-            Assert.False(await db.UsageTransactions.AnyAsync());
-        else
-        {
-            var unchanged = await db.UsageTransactions.AsNoTracking().SingleAsync();
-            Assert.False(unchanged.ProviderCostKnown);
-            Assert.Equal(0m, unchanged.ProviderCostUsd);
-            Assert.Equal(mismatch == "charged" ? 4m : 0m, unchanged.ChargedAmount);
-        }
-    }
-
-    private async Task AssertBothUnknownAsync()
+    private async Task AssertHeldAsync()
     {
         var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync();
-        var attempt = await db.GenerationProviderAttempts.AsNoTracking().SingleAsync();
-        Assert.False(attempt.ActualProviderCostKnown);
-        Assert.Null(attempt.ActualProviderCostUsd);
+        Assert.Equal(UsageTransactionStatus.Pending, ledger.Status);
         Assert.False(ledger.ProviderCostKnown);
         Assert.Equal(0m, ledger.ProviderCostUsd);
+        Assert.Equal(0.50m, ledger.EstimatedProviderCostUsd);
         Assert.Equal(0m, ledger.ChargedAmount);
         Assert.False(ledger.IsBillable);
     }
 
-    private Task<bool> RecordAsync(GenerationJob job, GenerationProviderAttempt attempt, AiUsageMetadata? usage) =>
-        ResearchSocialProviderReceipt.RecordAsync(db, job, attempt, usage, CancellationToken.None);
+    private async Task<VerifiedProviderSpendReceipt> PersistProofAsync(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        decimal amount,
+        ProviderSpendReceiptKind kind)
+    {
+        var receipt = CreateReceipt(job, attempt, amount, kind);
+        Assert.True(await Budget().FinalizeWithVerifiedProviderSpendReceiptAsync(
+            attempt, receipt,
+            job.Status == GenerationJobStatus.Cancelled ? GenerationProviderAttemptStatus.Cancelled : GenerationProviderAttemptStatus.Failed,
+            job.ErrorCode, CancellationToken.None));
+        return receipt;
+    }
 
-    private static AiUsageMetadata Report(decimal cost) => new("synthetic", "model",
-        null, null, null, 0.41m, cost, 210, "stop", false, Currency: "USD", CostBasis: UsageCostBasis.Actual);
+    private GenerationBudgetService Budget() => new(
+        db,
+        Options.Create(new GenerationBudgetOptions()),
+        NullLogger<GenerationBudgetService>.Instance);
+
+    private static VerifiedProviderSpendReceipt CreateReceipt(
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        decimal amount,
+        ProviderSpendReceiptKind kind) => new(
+        job.Id, attempt.Id, attempt.JobConcurrencyToken, attempt.Provider, attempt.ProviderAccountKey!,
+        attempt.ProviderExecutionId, $"synthetic-receipt:{attempt.Id:N}", UsageCurrencies.Usd, kind, amount,
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"synthetic-proof|{job.Id:N}|{attempt.Id:N}|{amount.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{kind}"))),
+        ProviderSpendReceiptSource.AuthenticatedProviderResponse);
 
     private async Task<(GenerationJob Job, GenerationProviderAttempt Attempt)> SeedAsync(
-        string capability = GenerationJobTypes.SocialGenerate, GenerationJobStatus terminal = GenerationJobStatus.Failed, bool webSources = false)
+        string capability = GenerationJobTypes.SocialGenerate,
+        GenerationJobStatus terminal = GenerationJobStatus.Failed)
     {
         var user = Guid.NewGuid();
         var workspace = Guid.NewGuid();
@@ -302,37 +196,45 @@ public sealed class ResearchSocialProviderReceiptTests : IAsyncLifetime
         db.Workspaces.Add(new Workspace { Id = workspace, Name = "Synthetic", Slug = workspace.ToString("N"), Type = WorkspaceType.Personal });
         var input = capability == GenerationJobTypes.ResearchGenerate
             ? ResearchGenerationContractMapper.SerializeInput(ResearchGenerationContractMapper.ToInput(new ResearchGenerationRequest
-                { WorkspaceId = workspace, Question = "Synthetic question", UseWebSources = webSources }))
+                { WorkspaceId = workspace, Question = "Synthetic question", UseWebSources = true }))
             : SocialGenerationContractMapper.SerializeInput(SocialGenerationContractMapper.ToInput(new SocialGenerationRequest
                 { WorkspaceId = workspace, Prompt = "Synthetic prompt" }));
-        var job = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = workspace, CreatedByUserId = user, JobType = capability,
-            ConcurrencyToken = Guid.NewGuid(), Status = GenerationJobStatus.Running, CreatedAt = DateTime.UtcNow.AddMinutes(-5), InputJson = input };
+        var job = new GenerationJob
+        {
+            Id = Guid.NewGuid(), WorkspaceId = workspace, CreatedByUserId = user, JobType = capability,
+            ConcurrencyToken = Guid.NewGuid(), Status = terminal, ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed,
+            FailedAt = terminal == GenerationJobStatus.Failed ? DateTime.UtcNow : null,
+            CancelledAt = terminal == GenerationJobStatus.Cancelled ? DateTime.UtcNow : null,
+            CreatedAt = DateTime.UtcNow.AddMinutes(-5), InputJson = input,
+        };
         db.GenerationJobs.Add(job);
-        var attempt = NewAttempt(job, 1, GenerationProviderAttemptStatus.Started);
+        var attempt = NewAttempt(job, 1, GenerationProviderAttemptStatus.SpendPending);
         db.GenerationProviderAttempts.Add(attempt);
-        db.UsageTransactions.Add(new UsageTransaction { Id = Guid.NewGuid(), GenerationJobId = job.Id, WorkspaceId = workspace,
-            UserId = user, RequestId = $"generation:{job.Id:N}", Provider = "synthetic", Model = "model",
+        db.UsageTransactions.Add(new UsageTransaction
+        {
+            Id = Guid.NewGuid(), GenerationJobId = job.Id, WorkspaceId = workspace, UserId = user,
+            RequestId = $"generation:{job.Id:N}",
             Feature = capability == GenerationJobTypes.ResearchGenerate ? UsageFeature.Research : UsageFeature.Social,
-            Status = terminal == GenerationJobStatus.Cancelled ? UsageTransactionStatus.Cancelled : UsageTransactionStatus.Failed,
-            Currency = "USD", CreatedAt = job.CreatedAt, ReservedAt = job.CreatedAt, CompletedAt = DateTime.UtcNow });
+            Provider = "synthetic", Model = "model", Status = UsageTransactionStatus.Pending,
+            Currency = UsageCurrencies.Usd, CostBasis = UsageCostBasis.Unknown,
+            EstimatedProviderCostUsd = 0.50m, ProviderCostKnown = false, ProviderCostUsd = 0m,
+            ChargedAmount = 0m, ReversedAmount = 0m, IsBillable = false,
+            CreatedAt = job.CreatedAt, ReservedAt = job.CreatedAt,
+        });
         await db.SaveChangesAsync();
-        db.ChangeTracker.Clear();
-
-        // The worker holds the dispatched job and tracked attempt while lease recovery commits a new token and terminal state.
-        var tracked = await db.GenerationProviderAttempts.SingleAsync();
-        var terminalToken = Guid.NewGuid();
-        await db.GenerationJobs.ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, terminal)
-            .SetProperty(row => row.ConcurrencyToken, terminalToken));
-        await db.GenerationProviderAttempts.ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, GenerationProviderAttemptStatus.Cancelled)
-            .SetProperty(row => row.ResultClassification, "Cancelled"));
-        return (job, tracked);
+        return (job, attempt);
     }
 
     private static GenerationProviderAttempt NewAttempt(GenerationJob job, int number, GenerationProviderAttemptStatus status)
     {
         var key = $"generation:{job.Id:N}:attempt:{number}";
-        return new GenerationProviderAttempt { Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = job.ConcurrencyToken,
-            IdempotencyKey = key, FinalizationKey = key, Capability = job.JobType, AttemptNumber = number, Provider = "synthetic",
-            Model = "model", Status = status, ResultClassification = status.ToString(), Currency = "USD", StartedAt = job.CreatedAt };
+        return new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(), GenerationJobId = job.Id, JobConcurrencyToken = job.ConcurrencyToken,
+            IdempotencyKey = key, FinalizationKey = key, Capability = job.JobType, AttemptNumber = number,
+            Provider = "synthetic", Model = "model", ProviderAccountKey = $"synthetic-account:{job.WorkspaceId:N}",
+            Status = status, ResultClassification = status.ToString(), Currency = UsageCurrencies.Usd,
+            EstimatedProviderCostUsd = 0.50m, EstimatedProviderCostKnown = true, StartedAt = job.CreatedAt,
+        };
     }
 }

@@ -3,134 +3,159 @@ using Taslim.Api.Ai;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Generation;
 
 internal static class ResearchSocialProviderReceipt
 {
-    // Called by the original worker after terminal settlement finishes. Never accept client usage here.
-    internal static async Task<bool> RecordAsync(TaslimDbContext db, GenerationJob job,
-        GenerationProviderAttempt attempt, AiUsageMetadata? usage, CancellationToken cancellationToken)
+    [Obsolete("Adapter usage metadata is not provider spend proof.")]
+    internal static Task<bool> RecordAsync(
+        TaslimDbContext db,
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        AiUsageMetadata? adapterUsage,
+        CancellationToken cancellationToken) => Task.FromResult(false);
+
+    // Reconcile only a receipt already persisted by GenerationBudgetService's authenticated
+    // verifier path. Adapter AiUsageMetadata is deliberately not accepted by this method.
+    internal static async Task<bool> RecordAsync(
+        TaslimDbContext db,
+        GenerationJob job,
+        GenerationProviderAttempt attempt,
+        VerifiedProviderSpendReceipt receipt,
+        CancellationToken cancellationToken)
     {
-        if (ReportedUsd(usage) is not decimal amount || attempt.GenerationJobId != job.Id
-            || attempt.JobConcurrencyToken != job.ConcurrencyToken || attempt.Capability != job.JobType)
+        var research = string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase);
+        var social = string.Equals(job.JobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase);
+        if ((!research && !social)
+            || attempt.GenerationJobId != job.Id
+            || !string.Equals(attempt.Capability, job.JobType, StringComparison.OrdinalIgnoreCase))
             return false;
 
-        var research = job.JobType == GenerationJobTypes.ResearchGenerate;
-        if (!research && job.JobType != GenerationJobTypes.SocialGenerate) return false;
         if (research && (!ResearchGenerationContractMapper.TryDeserializeInput(job.InputJson, out var input)
-                || input is null || input.WorkspaceId != job.WorkspaceId || input.ProjectId != job.ProjectId
-                || (input.UseWebSources && !IsOriginalWebResearchTotal(usage, job, amount))))
+                || input is null || input.WorkspaceId != job.WorkspaceId || input.ProjectId != job.ProjectId))
             return false;
 
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        // Serialize with lease recovery and reservation on this job. The terminal job has a new
-        // token. The worker token identifies its original attempt and must never match a new claim.
-        var locked = await db.GenerationJobs.Where(row => row.Id == job.Id && row.JobType == job.JobType
+        // Serialize late reconciliation with retry admission and lease recovery. The worker's
+        // original claim token is intentionally not compared to the terminal job token: the
+        // receipt is bound to its durable attempt row, which retains that original token.
+        var locked = await db.GenerationJobs
+            .Where(row => row.Id == job.Id && row.JobType == job.JobType
                 && row.WorkspaceId == job.WorkspaceId && row.CreatedByUserId == job.CreatedByUserId
                 && row.ProjectId == job.ProjectId && row.InputJson == job.InputJson
                 && (row.Status == GenerationJobStatus.Failed || row.Status == GenerationJobStatus.Cancelled))
             .ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, row => row.Status), cancellationToken);
         if (locked != 1) return false;
 
-        var attempts = db.GenerationProviderAttempts.Where(row => row.GenerationJobId == job.Id
-            && row.Status != GenerationProviderAttemptStatus.Rejected);
-        var original = attempts.Where(row => row.Id == attempt.Id && row.JobConcurrencyToken == job.ConcurrencyToken
-            && row.Capability == job.JobType);
-        var evidence = await original.AsNoTracking().Select(row => new
-        {
-            row.ActualProviderCostKnown, row.ActualProviderCostUsd, row.Currency,
-        }).SingleOrDefaultAsync(cancellationToken);
-        if (evidence is null || (evidence.ActualProviderCostKnown
-                && (evidence.ActualProviderCostUsd != amount || evidence.Currency != UsageCurrencies.Usd)))
+        var attempts = await db.GenerationProviderAttempts.AsNoTracking()
+            .Where(row => row.GenerationJobId == job.Id)
+            .OrderBy(row => row.AttemptNumber)
+            .ThenBy(row => row.Id)
+            .ToListAsync(cancellationToken);
+        var original = attempts.SingleOrDefault(row => row.Id == attempt.Id);
+        if (original is null
+            || !ProviderSpendReceiptValidation.PersistedReceiptMatches(original, receipt)
+            || ProviderSpendReceiptValidation.TryGetPersistedReceipt(original) is null)
             return false;
 
-        if (!evidence.ActualProviderCostKnown)
+        // Every possibly-dispatched attempt needs its own matching final receipt. One
+        // receipt cannot be used to collapse another unknown exposure into an actual.
+        if (attempts.Any(row => row.Status == GenerationProviderAttemptStatus.NotDispatched
+                && (row.ActualProviderCostKnown || row.ProviderSpendReceiptVerified
+                    || row.ProviderSpendReceiptId is not null))
+            || attempts.Where(row => row.Status != GenerationProviderAttemptStatus.NotDispatched)
+                .Any(row => !ProviderSpendReceiptValidation.IsPersistedAndValid(row)))
+            return false;
+
+        var dispatched = attempts.Where(row => row.Status != GenerationProviderAttemptStatus.NotDispatched).ToList();
+        if (dispatched.Count == 0
+            || dispatched.GroupBy(row => (row.Provider, row.ProviderAccountKey, row.ProviderSpendReceiptId))
+                .Any(group => group.Count() > 1))
+            return false;
+
+        var totalFinalCost = dispatched.Sum(row => string.Equals(row.ProviderSpendReceiptKind,
+                nameof(ProviderSpendReceiptKind.FinalCost), StringComparison.Ordinal)
+            ? row.ActualProviderCostUsd.GetValueOrDefault() : 0m);
+        var latest = dispatched[^1];
+        var durableJob = await db.GenerationJobs.AsNoTracking()
+            .Where(row => row.Id == job.Id && (row.Status == GenerationJobStatus.Failed || row.Status == GenerationJobStatus.Cancelled))
+            .Select(row => new { row.Status, row.ErrorCode })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (durableJob is null) return false;
+
+        var feature = research ? UsageFeature.Research : UsageFeature.Social;
+        var key = $"generation:{job.Id:N}";
+        var reservation = db.UsageTransactions.Where(row => row.GenerationJobId == job.Id
+            && row.RequestId == key && row.WorkspaceId == job.WorkspaceId && row.UserId == job.CreatedByUserId
+            && row.ProjectId == job.ProjectId && row.Feature == feature && !row.IsBillable
+            && row.ChargedAmount == 0m && row.ReversedAmount == 0m && row.BillableAt == null
+            && (row.Status == UsageTransactionStatus.Pending
+                || row.Status == UsageTransactionStatus.Failed
+                || row.Status == UsageTransactionStatus.Cancelled));
+        var ledger = await reservation.AsNoTracking().Select(row => new
         {
-            var updated = await original.Where(row => !row.ActualProviderCostKnown)
-                .ExecuteUpdateAsync(update => update
-                    .SetProperty(row => row.ActualProviderCostUsd, amount)
-                    .SetProperty(row => row.ActualProviderCostKnown, true)
-                    .SetProperty(row => row.Currency, UsageCurrencies.Usd), cancellationToken);
-            if (updated != 1 && !await original.AnyAsync(row => row.ActualProviderCostKnown
-                    && row.ActualProviderCostUsd == amount && row.Currency == UsageCurrencies.Usd, cancellationToken))
-                return false;
+            row.Id, row.Status, row.ProviderCostKnown, row.ProviderCostUsd, row.Currency, row.CostBasis,
+            row.EstimatedProviderCostUsd, row.ChargedAmount, row.ReversedAmount, row.IsBillable, row.BillableAt,
+        }).SingleOrDefaultAsync(cancellationToken);
+        if (ledger is null
+            || ledger.ChargedAmount != 0m || ledger.ReversedAmount != 0m || ledger.IsBillable || ledger.BillableAt.HasValue)
+            return false;
+
+        var wasEstimate = ledger.ProviderCostKnown && ledger.CostBasis == UsageCostBasis.Estimated
+            && ledger.Currency == UsageCurrencies.Usd && ledger.ProviderCostUsd >= 0m;
+        var wasMatchingActual = ledger.ProviderCostKnown && ledger.CostBasis == UsageCostBasis.Actual
+            && ledger.Currency == UsageCurrencies.Usd && ledger.ProviderCostUsd == totalFinalCost;
+        if (ledger.ProviderCostKnown && !wasEstimate && !wasMatchingActual) return false;
+
+        var targetStatus = durableJob.Status == GenerationJobStatus.Cancelled
+            ? UsageTransactionStatus.Cancelled : UsageTransactionStatus.Failed;
+        if (wasMatchingActual && ledger.Status == targetStatus)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return true;
         }
 
-        Guid? reservationId = null;
-        // A single worker receipt proves the job total only for a single non-rejected attempt.
-        if (!await attempts.AnyAsync(row => row.Id != attempt.Id, cancellationToken))
+        var now = DateTime.UtcNow;
+        var retainedEstimate = ledger.EstimatedProviderCostUsd ?? (wasEstimate ? ledger.ProviderCostUsd : (decimal?)null);
+        var updated = await reservation.Where(row => row.Id == ledger.Id
+                && (row.Status == UsageTransactionStatus.Pending
+                    || row.Status == UsageTransactionStatus.Failed
+                    || row.Status == UsageTransactionStatus.Cancelled)
+                && (!row.ProviderCostKnown
+                    || (wasEstimate && row.CostBasis == UsageCostBasis.Estimated
+                        && row.Currency == UsageCurrencies.Usd && row.ProviderCostUsd == ledger.ProviderCostUsd)
+                    || (wasMatchingActual && row.CostBasis == UsageCostBasis.Actual
+                        && row.Currency == UsageCurrencies.Usd && row.ProviderCostUsd == totalFinalCost)))
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(row => row.Status, targetStatus)
+                .SetProperty(row => row.EstimatedProviderCostUsd, row => row.EstimatedProviderCostUsd ?? retainedEstimate)
+                .SetProperty(row => row.ProviderCostUsd, totalFinalCost)
+                .SetProperty(row => row.ProviderCostKnown, true)
+                .SetProperty(row => row.Currency, UsageCurrencies.Usd)
+                .SetProperty(row => row.CostBasis, UsageCostBasis.Actual)
+                .SetProperty(row => row.Provider, latest.Provider)
+                .SetProperty(row => row.Model, row => latest.Model ?? row.Model)
+                .SetProperty(row => row.ActualRecordedAt, now)
+                .SetProperty(row => row.CompletedAt, (DateTime?)null)
+                .SetProperty(row => row.RefundedAt, (DateTime?)null)
+                .SetProperty(row => row.FailureCode, durableJob.ErrorCode), cancellationToken);
+        if (updated != 1)
         {
-            var feature = research ? UsageFeature.Research : UsageFeature.Social;
-            var key = $"generation:{job.Id:N}";
-            var reservation = db.UsageTransactions.Where(row => row.GenerationJobId == job.Id
-                && row.RequestId == key && row.WorkspaceId == job.WorkspaceId && row.UserId == job.CreatedByUserId
-                && row.ProjectId == job.ProjectId && row.Feature == feature && !row.IsBillable
-                && row.ChargedAmount == 0m && row.ReversedAmount == 0m && row.BillableAt == null
-                && (row.Status == UsageTransactionStatus.Failed || row.Status == UsageTransactionStatus.Cancelled));
-            var ledger = await reservation.AsNoTracking().Select(row => new
-            {
-                row.Id, row.ProviderCostKnown, row.ProviderCostUsd, row.Currency, row.CostBasis,
-                row.EstimatedProviderCostUsd,
-            }).SingleOrDefaultAsync(cancellationToken);
-            if (ledger is not null)
-            {
-                var wasEstimate = ledger.ProviderCostKnown && ledger.CostBasis == UsageCostBasis.Estimated
-                    && ledger.Currency == UsageCurrencies.Usd && ledger.ProviderCostUsd >= 0m;
-                if (ledger.ProviderCostKnown && !wasEstimate && (ledger.ProviderCostUsd != amount
-                    || ledger.Currency != UsageCurrencies.Usd || ledger.CostBasis != UsageCostBasis.Actual))
-                    return false;
-                if (!ledger.ProviderCostKnown || wasEstimate)
-                {
-                    var now = DateTime.UtcNow;
-                    var retainedEstimate = ledger.EstimatedProviderCostUsd ?? (wasEstimate ? ledger.ProviderCostUsd : (decimal?)null);
-                    var updated = await reservation.Where(row => row.Id == ledger.Id && (!row.ProviderCostKnown
-                            || (wasEstimate && row.CostBasis == UsageCostBasis.Estimated
-                                && row.Currency == UsageCurrencies.Usd && row.ProviderCostUsd == ledger.ProviderCostUsd)))
-                        .ExecuteUpdateAsync(update => update
-                            .SetProperty(row => row.EstimatedProviderCostUsd, row => row.EstimatedProviderCostUsd ?? retainedEstimate)
-                            .SetProperty(row => row.ProviderCostUsd, amount)
-                            .SetProperty(row => row.ProviderCostKnown, true)
-                            .SetProperty(row => row.CostBasis, UsageCostBasis.Actual)
-                            .SetProperty(row => row.Currency, UsageCurrencies.Usd)
-                            .SetProperty(row => row.ActualRecordedAt, now), cancellationToken);
-                    if (updated != 1 && !await reservation.AnyAsync(row => row.Id == ledger.Id
-                            && row.ProviderCostKnown && row.ProviderCostUsd == amount
-                            && row.Currency == UsageCurrencies.Usd && row.CostBasis == UsageCostBasis.Actual,
-                            cancellationToken))
-                        return false;
-                }
-                reservationId = ledger.Id;
-            }
+            var committed = await reservation.AsNoTracking().AnyAsync(row => row.Id == ledger.Id
+                && row.Status == targetStatus && row.ProviderCostKnown && row.ProviderCostUsd == totalFinalCost
+                && row.Currency == UsageCurrencies.Usd && row.CostBasis == UsageCostBasis.Actual
+                && !row.IsBillable && row.ChargedAmount == 0m && row.ReversedAmount == 0m && row.BillableAt == null,
+                cancellationToken);
+            if (!committed) return false;
         }
 
         await transaction.CommitAsync(cancellationToken);
-        // ExecuteUpdate bypasses EF tracking. A later SaveChanges from this worker must see the
-        // same terminal state and evidence as a fresh DbContext.
         var trackedAttempt = db.GenerationProviderAttempts.Local.FirstOrDefault(row => row.Id == attempt.Id);
         if (trackedAttempt is not null) await db.Entry(trackedAttempt).ReloadAsync(cancellationToken);
-        var trackedUsage = db.UsageTransactions.Local.FirstOrDefault(row => row.Id == reservationId);
+        var trackedUsage = db.UsageTransactions.Local.FirstOrDefault(row => row.Id == ledger.Id);
         if (trackedUsage is not null) await db.Entry(trackedUsage).ReloadAsync(cancellationToken);
         return true;
-    }
-
-    private static bool IsOriginalWebResearchTotal(AiUsageMetadata? usage, GenerationJob job, decimal amount) =>
-        usage is { VerifiedWebResearchCost: { } verified, CostBasis: UsageCostBasis.Actual, Currency: UsageCurrencies.Usd }
-        && verified.JobId == job.Id && verified.ClaimToken == job.ConcurrencyToken
-        && verified.AmountUsd == amount && usage.ActualCost == amount;
-
-    private static decimal? ReportedUsd(AiUsageMetadata? usage)
-    {
-        if (usage is null || usage.IsTestResponse) return null;
-        // Enrichment can label catalog pricing USD even when a vendor reported another currency.
-        var raw = usage.ProviderReport;
-        if (!raw.HasValue && !string.Equals(usage.CostBasis, UsageCostBasis.Actual, StringComparison.OrdinalIgnoreCase))
-            return null;
-        var amount = raw.HasValue ? raw.Value.Amount : usage.ActualCost;
-        var currency = raw.HasValue ? raw.Value.Currency : usage.Currency;
-        if (amount is not >= 0m || amount > 9_999_999_999.99999999m
-            || !string.Equals(currency?.Trim(), UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase))
-            return null;
-        return decimal.Round(amount.Value, 8) == amount ? amount : null;
     }
 }

@@ -15,12 +15,9 @@ using Taslim.Api.Usage;
 namespace Taslim.Api.Generation;
 
 /// <summary>
-/// Holds the normal Research/Social retry confirmation boundary. It deliberately
-/// fails closed after every possibly-dispatched provider attempt: the current
-/// ResearchSocialProviderReceipt path consumes adapter AiUsageMetadata and is not
-/// a provider-authenticated final-spend receipt. No such durable proof source is
-/// currently wired into the application, so customer confirmation alone cannot
-/// authorize a second paid dispatch.
+/// Holds the normal Research/Social retry confirmation boundary. It permits a retry
+/// after a possibly-dispatched attempt only when every such attempt has a matching,
+/// persisted #1077 verified receipt; durable NotDispatched attempts prove zero spend.
 /// </summary>
 public sealed class ResearchSocialRetryAdmissionService(
     IGenerationJobService jobs,
@@ -57,7 +54,7 @@ public sealed class ResearchSocialRetryAdmissionService(
         return ResearchSocialRetryAdmissionResult.FromQuote(new ResearchSocialRetryQuoteDto(
             current.Source.Id,
             current.ConfirmationRequired,
-            PriorVerifiedProviderSpendUsd: 0m,
+            PriorVerifiedProviderSpendUsd: current.PriorVerifiedProviderSpendUsd,
             current.Estimate!.AmountUsd,
             UsageCurrencies.Usd,
             token));
@@ -153,6 +150,7 @@ public sealed class ResearchSocialRetryAdmissionService(
                 InternalCostEstimate = estimate,
                 InternalCostEstimateJson = estimate.ToJson(),
                 ConfirmationAccepted = request.Confirmed,
+                InternalResearchSocialRetryProofValidated = true,
             }, cancellationToken, stableIdempotencyKey, requestId: null, retryOfJobId: current.Source.Id);
             return ResearchSocialRetryAdmissionResult.FromJob(job);
         }
@@ -190,8 +188,6 @@ public sealed class ResearchSocialRetryAdmissionService(
             return CurrentRetryEvaluation.Reject(StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
         if (source.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled))
             return CurrentRetryEvaluation.Reject(StatusCodes.Status409Conflict, "RETRY_SOURCE_NOT_TERMINAL", "Only failed or cancelled jobs can be retried.");
-        if (source.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed)
-            return ProviderProofRequired();
         if (!string.IsNullOrWhiteSpace(source.ResultJson)
             || source.Outputs.Count > 0
             || await db.GenerationJobOutputs.AsNoTracking().AnyAsync(output => output.GenerationJobId == source.Id, cancellationToken)
@@ -205,25 +201,52 @@ public sealed class ResearchSocialRetryAdmissionService(
             .OrderBy(attempt => attempt.AttemptNumber)
             .ThenBy(attempt => attempt.Id)
             .ToListAsync(cancellationToken);
+        if (source.ErrorCode == GenerationJobErrorCodes.ProviderOutcomeUnconfirmed && attempts.Count == 0)
+            return ProviderProofRequired();
+        if (attempts.Any(attempt => attempt.Status == GenerationProviderAttemptStatus.NotDispatched
+                && (attempt.ActualProviderCostKnown || attempt.ProviderSpendReceiptVerified
+                    || attempt.ProviderSpendReceiptId is not null)))
+            return ProviderProofRequired();
 
-        // There is no provider-authenticated final-spend receipt entity or source
-        // on this branch. In particular, ActualProviderCostKnown and matching
-        // adapter AiUsageMetadata written by ResearchSocialProviderReceipt are not
-        // sufficient proof. This branch also predates the explicit NotDispatched
-        // attempt state; therefore every persisted legacy attempt, including
-        // Rejected, remains held. No attempt row is necessary but not sufficient:
-        // usage must also be settled with no positive or unresolved exposure.
-        if (attempts.Count > 0) return ProviderProofRequired();
+        var verifiedReceipts = new List<(GenerationProviderAttempt Attempt, VerifiedProviderSpendReceipt Receipt)>();
+        foreach (var attempt in attempts.Where(item => item.Status != GenerationProviderAttemptStatus.NotDispatched))
+        {
+            var receipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(attempt);
+            if (receipt is null || !ProviderSpendReceiptValidation.PersistedReceiptMatches(attempt, receipt))
+                return ProviderProofRequired();
+            verifiedReceipts.Add((attempt, receipt));
+        }
+        if (verifiedReceipts.Select(item => item.Receipt.ReceiptId).Distinct(StringComparer.Ordinal).Count() != verifiedReceipts.Count)
+            return ProviderProofRequired();
+
+        var priorVerifiedSpend = verifiedReceipts.Sum(item => item.Receipt.Kind == ProviderSpendReceiptKind.FinalCost
+            ? item.Receipt.FinalCostUsd : 0m);
+        if (verifiedReceipts.Count > 0)
+        {
+            var latest = verifiedReceipts[^1];
+            if (!await ResearchSocialProviderReceipt.RecordAsync(
+                    db, source, latest.Attempt, latest.Receipt, cancellationToken))
+                return ProviderProofRequired();
+        }
 
         var feature = FeatureFor(expectedJobType);
         var usageRows = await db.UsageTransactions.AsNoTracking()
             .Where(row => row.GenerationJobId == source.Id)
             .OrderBy(row => row.CreatedAt)
             .ToListAsync(cancellationToken);
-        if (usageRows.Any(row => row.Status == UsageTransactionStatus.Pending
-                || row.ProviderCostKnown && row.ProviderCostUsd != 0m
-                || (row.Status is UsageTransactionStatus.Failed or UsageTransactionStatus.Completed or UsageTransactionStatus.Refunded)
-                    && !row.ProviderCostKnown))
+        if (usageRows.Count != 1) return ProviderProofRequired();
+        var usageRow = usageRows[0];
+        var terminalLedger = usageRow.Status is UsageTransactionStatus.Failed or UsageTransactionStatus.Cancelled;
+        var exactReservation = usageRow.WorkspaceId == source.WorkspaceId
+            && usageRow.UserId == source.CreatedByUserId
+            && usageRow.ProjectId == source.ProjectId
+            && usageRow.RequestId == $"generation:{source.Id:N}"
+            && usageRow.Feature == feature
+            && !usageRow.IsBillable && usageRow.ChargedAmount == 0m
+            && usageRow.ReversedAmount == 0m && usageRow.BillableAt is null;
+        if (!exactReservation || !terminalLedger || !usageRow.ProviderCostKnown
+            || usageRow.Currency != UsageCurrencies.Usd || usageRow.CostBasis != UsageCostBasis.Actual
+            || usageRow.ProviderCostUsd != priorVerifiedSpend)
             return ProviderProofRequired();
 
         var estimate = EstimateFor(expectedJobType);
@@ -241,26 +264,37 @@ public sealed class ResearchSocialRetryAdmissionService(
                 guardrail.RejectionMessage ?? "This generation exceeds a configured safety limit.");
 
         var attemptState = string.Join(";", attempts.Select(attempt => string.Join(",",
-            attempt.Id.ToString("N"), attempt.Status, attempt.Capability ?? "", attempt.JobConcurrencyToken.ToString("N"),
+            attempt.Id.ToString("N"), attempt.Status, attempt.Provider, attempt.ProviderAccountKey ?? "",
+            attempt.Capability ?? "", attempt.JobConcurrencyToken.ToString("N"), attempt.ProviderExecutionId ?? "",
+            attempt.ProviderSpendReceiptId ?? "", attempt.ProviderSpendReceiptDigest ?? "",
+            attempt.ProviderSpendReceiptKind ?? "", attempt.ProviderSpendReceiptSource ?? "",
+            attempt.ProviderSpendReceiptVerifiedAt?.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture) ?? "",
             attempt.ActualProviderCostKnown ? "1" : "0",
             attempt.ActualProviderCostUsd?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
             attempt.Currency ?? "")));
+        var usageState = string.Join(";", usageRows.Select(row => string.Join(",",
+            row.Id.ToString("N"), row.Status, row.ProviderCostKnown ? "1" : "0",
+            row.ProviderCostUsd.ToString(System.Globalization.CultureInfo.InvariantCulture), row.Currency,
+            row.CostBasis ?? "", row.EstimatedProviderCostUsd?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
+            row.IsBillable ? "1" : "0", row.ChargedAmount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            row.ReversedAmount.ToString(System.Globalization.CultureInfo.InvariantCulture))));
         var outputState = string.Join(";", source.Outputs.Select(output => output.Id.ToString("N")));
         var snapshotJson = JsonSerializer.Serialize(new RetrySnapshot(
             source.Id, userId, source.WorkspaceId, source.ProjectId, source.JobType,
             source.Status, source.ConcurrencyToken, source.RetryCount,
-            source.InputJson, source.ResultJson, outputState, attemptState,
+            source.InputJson, source.ResultJson, outputState, attemptState, usageState, priorVerifiedSpend,
             estimate.ToJson(), guardrail.WorkspaceCap, guardrail.UserCap, guardrail.ProjectCap), JsonOptions);
         var snapshot = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(snapshotJson)))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-        return CurrentRetryEvaluation.Allow(source, estimate, snapshot, guardrail.ConfirmationRequired);
+        return CurrentRetryEvaluation.Allow(source, estimate, snapshot,
+            priorVerifiedSpend > 0m || guardrail.ConfirmationRequired, priorVerifiedSpend);
     }
 
     private static CurrentRetryEvaluation ProviderProofRequired() => CurrentRetryEvaluation.Reject(
         StatusCodes.Status409Conflict,
         GenerationJobErrorCodes.ProviderOutcomeRetryBlocked,
-        "Prior provider exposure is unresolved. Adapter-reported usage is not an authenticated final-spend receipt, so no new paid attempt can be authorized until provider receipt reconciliation is available.");
+        "Prior provider exposure is unresolved. Every possibly dispatched attempt needs a unique matching persisted verified receipt, or durable proof that it was not dispatched; the reservation remains held.");
 
     private GenerationCostEstimate EstimateFor(string jobType)
     {
@@ -299,6 +333,8 @@ public sealed class ResearchSocialRetryAdmissionService(
         string? ResultJson,
         string OutputState,
         string AttemptState,
+        string UsageState,
+        decimal PriorVerifiedProviderSpendUsd,
         string CostEstimateJson,
         GenerationCostCapState? WorkspaceCap,
         GenerationCostCapState? UserCap,
@@ -312,11 +348,13 @@ public sealed class ResearchSocialRetryAdmissionService(
         GenerationJob? Source,
         GenerationCostEstimate? Estimate,
         string? Snapshot,
-        bool ConfirmationRequired)
+        bool ConfirmationRequired,
+        decimal PriorVerifiedProviderSpendUsd)
     {
         public ResearchSocialRetryAdmissionResult Result => ResearchSocialRetryAdmissionResult.Error(StatusCode, ErrorCode!, ErrorMessage!);
-        public static CurrentRetryEvaluation Reject(int statusCode, string code, string message) => new(false, statusCode, code, message, null, null, null, false);
-        public static CurrentRetryEvaluation Allow(GenerationJob source, GenerationCostEstimate estimate, string snapshot, bool confirmationRequired) => new(true, 200, null, null, source, estimate, snapshot, confirmationRequired);
+        public static CurrentRetryEvaluation Reject(int statusCode, string code, string message) => new(false, statusCode, code, message, null, null, null, false, 0m);
+        public static CurrentRetryEvaluation Allow(GenerationJob source, GenerationCostEstimate estimate, string snapshot, bool confirmationRequired, decimal priorVerifiedProviderSpendUsd) =>
+            new(true, 200, null, null, source, estimate, snapshot, confirmationRequired, priorVerifiedProviderSpendUsd);
     }
 }
 

@@ -39,9 +39,24 @@ public sealed class VoiceGenerationController(
             // Refuse a request the configured provider can never synthesise before the cost
             // guard, the durable job, or the usage reservation exist.
             VoiceGenerationAdmissionPolicy.ValidateProviderSupport(input, options.Value);
-            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Voice, null, cancellationToken);
+            var quote = VoiceGenerationCostEstimator.Estimate(input, options.Value);
+            if (!quote.IsKnown || quote.AmountUsd is not { } quotedAmount || quotedAmount <= 0m)
+                return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "VOICE_PRICING_UNAVAILABLE", "The configured voice provider has no valid USD cost estimate.");
+
+            var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Voice, quotedAmount, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
+
+            // Do not let an absent or rounded-down preflight echo weaken the quote saved on
+            // the job. A more conservative guard result, if any, remains the reservation.
+            var reservedAmount = preflight.EstimatedProviderCostUsd is { } preflightAmount
+                ? Math.Max(quotedAmount, preflightAmount)
+                : quotedAmount;
+            var persistedQuote = quote with
+            {
+                AmountUsd = reservedAmount,
+                Components = quote.Components.Select(component => component with { AmountUsd = reservedAmount }).ToArray(),
+            };
 
             var job = await jobs.CreateAsync(GetUserId(), new CreateGenerationJobRequest
             {
@@ -50,7 +65,9 @@ public sealed class VoiceGenerationController(
                 JobType = GenerationJobTypes.VoiceGenerate,
                 Title = request.Title,
                 InputJson = VoiceGenerationContractMapper.SerializeInput(input),
-                EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
+                EstimatedProviderCostUsd = reservedAmount,
+                InternalCostEstimate = persistedQuote,
+                InternalCostEstimateJson = persistedQuote.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateVoiceGenerationResponse(GenerationJobContractMapper.ToDto(job)));
         }

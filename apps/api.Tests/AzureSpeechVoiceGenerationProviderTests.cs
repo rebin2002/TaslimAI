@@ -46,6 +46,23 @@ public sealed class AzureSpeechVoiceGenerationProviderTests
     }
 
     [Fact]
+    public async Task Non_usd_pricing_is_refused_before_the_single_billable_post()
+    {
+        var handler = new StubHandler(_ => throw new InvalidOperationException("provider should not be called"));
+        var provider = CreateProvider(handler, new VoiceGenerationOptions
+        {
+            Enabled = true,
+            ProviderKey = "azure-speech",
+            PricingUsdPerMillionCharacters = 10m,
+            Currency = "EUR",
+            AzureSpeech = EnabledAzure(),
+        });
+
+        await Assert.ThrowsAsync<VoiceProviderConfigurationException>(() => provider.GenerateAsync(Input()));
+        Assert.Null(handler.Request);
+    }
+
+    [Fact]
     public async Task Missing_configuration_returns_safe_unavailable_without_calling_provider()
     {
         var handler = new StubHandler(_ => throw new InvalidOperationException("provider should not be called"));
@@ -212,8 +229,12 @@ public sealed class AzureSpeechVoiceGenerationProviderTests
         Assert.Null(handler.Request);
     }
 
-    private static AzureSpeechVoiceGenerationProvider CreateProvider(StubHandler handler, VoiceGenerationOptions settings) =>
-        new(new HttpClient(handler), Options.Create(settings), NullLogger<AzureSpeechVoiceGenerationProvider>.Instance);
+    private static AzureSpeechVoiceGenerationProvider CreateProvider(StubHandler handler, VoiceGenerationOptions settings)
+    {
+        // Test-only fixture price for adapter cases that are not testing pricing configuration.
+        settings.PricingUsdPerMillionCharacters ??= 10m;
+        return new(new HttpClient(handler), Options.Create(settings), NullLogger<AzureSpeechVoiceGenerationProvider>.Instance);
+    }
 
     private static AzureSpeechOptions EnabledAzure(int maxRetryAttempts = 0, int retryBaseDelayMilliseconds = 250) => new()
     {

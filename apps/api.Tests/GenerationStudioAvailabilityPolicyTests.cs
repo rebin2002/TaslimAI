@@ -639,12 +639,33 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
 
         using var verifyScope = factory.Services.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-        foreach (var (_, id) in jobIds)
+        foreach (var (jobType, id) in jobIds)
         {
             var usage = await verifyDb.UsageTransactions.AsNoTracking().SingleAsync(transaction => transaction.GenerationJobId == id);
-            Assert.Equal(UsageTransactionStatus.Completed, usage.Status);
+            Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
             Assert.Equal(0m, usage.ChargedAmount);
+            Assert.False(usage.IsBillable);
+            Assert.False(usage.ProviderCostKnown);
+            Assert.Equal(0m, usage.ProviderCostUsd);
+            Assert.Null(usage.ActualRecordedAt);
+            Assert.Null(usage.CompletedAt);
             Assert.True(await verifyDb.Assets.AsNoTracking().AnyAsync(asset => asset.SourceGenerationJobId == id));
+            var storedAttempts = await verifyDb.GenerationProviderAttempts.AsNoTracking()
+                .Where(item => item.GenerationJobId == id).ToListAsync();
+            if (jobType is GenerationJobTypes.ResearchGenerate or GenerationJobTypes.SocialGenerate)
+            {
+                // The first synthetic handler run may publish without a verifier, but
+                // its durable exposure remains held and the attempt is not represented
+                // as settled until authenticated provider proof is available.
+                var storedAttempt = Assert.Single(storedAttempts);
+                Assert.Equal(GenerationProviderAttemptStatus.SpendPending, storedAttempt.Status);
+                Assert.False(storedAttempt.ActualProviderCostKnown);
+                Assert.False(storedAttempt.ProviderSpendReceiptVerified);
+            }
+            else
+            {
+                Assert.Empty(storedAttempts);
+            }
         }
 
         var researchSocialIds = jobIds
@@ -656,7 +677,7 @@ public sealed class GenerationStudioEnabledWorkerTests : IClassFixture<EnabledGe
             .OrderBy(attempt => attempt.GenerationJobId)
             .ToListAsync();
         Assert.Equal(researchSocialIds.OrderBy(id => id), attempts.Select(attempt => attempt.GenerationJobId));
-        Assert.All(attempts, attempt => Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status));
+        Assert.All(attempts, attempt => Assert.Equal(GenerationProviderAttemptStatus.SpendPending, attempt.Status));
     }
 
     private static async Task<GenerationJobDto> WaitForTerminal(HttpClient client, Guid id)

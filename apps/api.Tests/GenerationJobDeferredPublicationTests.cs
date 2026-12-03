@@ -30,6 +30,7 @@ public sealed class GenerationJobDeferredPublicationFactory : GenerationJobsApiF
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IGenerationJobHandler>();
+            SyntheticProviderSpendReceiptTestRegistration.AddNullReceiptVerifierForUnknownProvider(services);
             services.AddSingleton<DeferredMovieDispatchProbe>();
             services.AddTransient<IGenerationJobHandler>(provider =>
             {
@@ -221,6 +222,8 @@ public sealed class GenerationJobDeferredPublicationTests : IClassFixture<Genera
             };
             db.AddRange(project, scene, shot, clip, job);
             await db.SaveChangesAsync();
+            await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>()
+                .BeginAsync(job, job.EstimatedProviderCostUsd);
         }
 
         var probe = factory.Services.GetRequiredService<DeferredMovieDispatchProbe>();

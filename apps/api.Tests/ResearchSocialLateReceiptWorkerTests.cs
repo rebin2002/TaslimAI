@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -12,6 +14,7 @@ using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
 using Taslim.Api.Research;
 using Taslim.Api.Social;
+using Taslim.Api.Usage;
 using Xunit;
 
 namespace Taslim.Api.Tests;
@@ -57,7 +60,7 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             {
                 var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
                 var ledger = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
-                Assert.Equal(UsageTransactionStatus.Failed, ledger.Status);
+                Assert.Equal(UsageTransactionStatus.Pending, ledger.Status);
                 Assert.False(ledger.ProviderCostKnown);
                 Assert.Equal(0m, ledger.ChargedAmount);
                 Assert.False(await db.GenerationProviderAttempts.AnyAsync(row => row.Id == attemptId && row.ActualProviderCostKnown));
@@ -135,12 +138,21 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             Assert.Equal(shouldRecord ? 0.10m : (decimal?)null, stored.ActualProviderCostUsd);
             Assert.Equal(shouldRecord, ledger.ProviderCostKnown);
             Assert.Equal(shouldRecord ? 0.10m : 0m, ledger.ProviderCostUsd);
-            Assert.Equal(UsageTransactionStatus.Failed, ledger.Status);
+            Assert.Equal(shouldRecord ? UsageTransactionStatus.Failed : UsageTransactionStatus.Pending, ledger.Status);
             Assert.False(ledger.IsBillable);
             Assert.Equal(0m, ledger.ChargedAmount);
             Assert.Equal(0m, ledger.ReversedAmount);
             Assert.Equal(0, await db.GenerationJobOutputs.CountAsync(row => row.GenerationJobId == jobId));
-            Assert.Equal(shouldRecord, await ResearchSocialProviderReceipt.RecordAsync(db, claim, attempt, receipt, timeout.Token));
+            var persistedReceipt = ProviderSpendReceiptValidation.TryGetPersistedReceipt(stored);
+            Assert.Equal(shouldRecord, persistedReceipt is not null);
+            if (persistedReceipt is not null)
+                Assert.True(await ResearchSocialProviderReceipt.RecordAsync(db, claim, stored, persistedReceipt, timeout.Token));
+            else
+            {
+#pragma warning disable CS0618
+                Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, claim, stored, receipt, timeout.Token));
+#pragma warning restore CS0618
+            }
             var replay = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == jobId);
             Assert.Equal(ledger.ActualRecordedAt, replay.ActualRecordedAt);
             Assert.Equal(ledger.ProviderCostUsd, replay.ProviderCostUsd);
@@ -177,6 +189,8 @@ public sealed class ResearchSocialLateReceiptWorkerTests
                 services.AddScoped<ResearchGenerationJobHandler>();
                 services.AddScoped<IGenerationJobHandler>(provider => new HoldCompletedResearchHandler(
                     provider.GetRequiredService<ResearchGenerationJobHandler>(), this, kind));
+                services.AddSingleton<IProviderAccountScopeResolver, SyntheticProviderAccountScopeResolver>();
+                services.AddSingleton<IProviderSpendReceiptVerifier>(new SyntheticSpendReceiptVerifier(0.10m, kind == WebReceiptCase.Complete));
             });
         }
     }
@@ -234,10 +248,11 @@ public sealed class ResearchSocialLateReceiptWorkerTests
                 { WorkspaceId = workspace, Prompt = "Synthetic prompt" }));
         var job = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = workspace, CreatedByUserId = user, JobType = capability,
             InputJson = input, Provider = "synthetic", ProviderModel = "model", Status = GenerationJobStatus.Queued,
+            EstimatedProviderCostUsd = 0.50m, EstimatedProviderCostKnown = true,
             CreatedAt = DateTime.UtcNow, QueuedAt = DateTime.UtcNow };
         db.GenerationJobs.Add(job);
         await db.SaveChangesAsync();
-        await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>().BeginAsync(job);
+        await scope.ServiceProvider.GetRequiredService<IGenerationJobUsageService>().BeginAsync(job, job.EstimatedProviderCostUsd);
         return job.Id;
     }
 
@@ -254,6 +269,9 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             {
                 services.RemoveAll<IGenerationJobHandler>();
                 services.AddSingleton<IGenerationJobHandler>(handler);
+                services.AddSingleton<IProviderAccountScopeResolver, SyntheticProviderAccountScopeResolver>();
+                services.AddSingleton<IProviderSpendReceiptVerifier>(
+                    new SyntheticSpendReceiptVerifier(HeldProviderHandler.ReceiptUsd, enabled: true));
             });
         }
     }
@@ -281,6 +299,40 @@ public sealed class ResearchSocialLateReceiptWorkerTests
             if (stageFailure)
                 throw new ResearchGenerationStageException(ResearchGenerationStages.StorageDocx, GenerationJobErrorCodes.ResearchStorageFailed, "Synthetic stage failure", receipt);
             return new GenerationHandlerResult("{}", [], receipt);
+        }
+    }
+
+    private sealed class SyntheticProviderAccountScopeResolver : IProviderAccountScopeResolver
+    {
+        public string? ResolveAccountScopeKey(string providerKey, Guid workspaceId) =>
+            providerKey == "synthetic" ? $"synthetic-account:{workspaceId:N}" : null;
+    }
+
+    private sealed class SyntheticSpendReceiptVerifier(decimal amountUsd, bool enabled) : IProviderSpendReceiptVerifier
+    {
+        public bool CanVerify(string providerKey) => providerKey == "synthetic";
+
+        public Task<VerifiedProviderSpendReceipt?> VerifyAsync(
+            ProviderSpendReceiptVerificationRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!enabled) return Task.FromResult<VerifiedProviderSpendReceipt?>(null);
+            var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                $"synthetic-worker-proof|{request.GenerationJobId:N}|{request.ProviderAttemptId:N}|{request.JobConcurrencyToken:N}|{amountUsd.ToString(System.Globalization.CultureInfo.InvariantCulture)}")));
+            return Task.FromResult<VerifiedProviderSpendReceipt?>(new VerifiedProviderSpendReceipt(
+                request.GenerationJobId,
+                request.ProviderAttemptId,
+                request.JobConcurrencyToken,
+                request.ProviderKey,
+                request.ProviderAccountKey ?? string.Empty,
+                request.ProviderExecutionId,
+                $"synthetic-worker-receipt:{request.ProviderAttemptId:N}",
+                UsageCurrencies.Usd,
+                ProviderSpendReceiptKind.FinalCost,
+                amountUsd,
+                digest,
+                ProviderSpendReceiptSource.AuthenticatedProviderResponse));
         }
     }
 }

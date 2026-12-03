@@ -101,19 +101,47 @@ public sealed class AdminOperationsService(
             throw new AdminOperationConflictException("JOB_NOT_STUCK", "The job does not have an expired worker lease.");
 
         var recoveryToken = Guid.NewGuid();
-        var updated = await db.GenerationJobs
+        // Serialize the privileged requeue with BeginAttemptAsync on the same durable
+        // claim row. If attempt start wins, its Started receipt is visible below; if
+        // recovery wins, rotating the token makes the stale worker fail its claim check.
+        var fenced = await db.GenerationJobs
             .Where(item => item.Id == jobId
                 && item.Status == GenerationJobStatus.Running
+                && item.ConcurrencyToken == source.ConcurrencyToken
                 && item.ClaimExpiresAt.HasValue
                 && item.ClaimExpiresAt < now)
             .ExecuteUpdateAsync(setters => setters
-                .SetProperty(item => item.Status, GenerationJobStatus.Queued)
-                .SetProperty(item => item.QueuedAt, now)
-                .SetProperty(item => item.StartedAt, (DateTime?)null)
-                .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
-                .SetProperty(item => item.CancellationRequested, false)
-                .SetProperty(item => item.RetryCount, item => item.RetryCount + 1)
-                .SetProperty(item => item.ConcurrencyToken, recoveryToken), cancellationToken);
+                .SetProperty(item => item.ConcurrencyToken, item => item.ConcurrencyToken), cancellationToken);
+        var updated = 0;
+        if (fenced > 0)
+        {
+            var hasUnresolvedProviderAttempt = await db.GenerationProviderAttempts.AsNoTracking()
+                .AnyAsync(item => item.GenerationJobId == jobId
+                    && item.Status != GenerationProviderAttemptStatus.NotDispatched,
+                    cancellationToken);
+            if (hasUnresolvedProviderAttempt)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new AdminOperationConflictException(
+                    "RECOVERY_PROVIDER_ATTEMPT_UNRESOLVED",
+                    "The job has an unresolved provider attempt and must remain held.");
+            }
+
+            updated = await db.GenerationJobs
+                .Where(item => item.Id == jobId
+                    && item.Status == GenerationJobStatus.Running
+                    && item.ConcurrencyToken == source.ConcurrencyToken
+                    && item.ClaimExpiresAt.HasValue
+                    && item.ClaimExpiresAt < now)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, GenerationJobStatus.Queued)
+                    .SetProperty(item => item.QueuedAt, now)
+                    .SetProperty(item => item.StartedAt, (DateTime?)null)
+                    .SetProperty(item => item.ClaimExpiresAt, (DateTime?)null)
+                    .SetProperty(item => item.CancellationRequested, false)
+                    .SetProperty(item => item.RetryCount, item => item.RetryCount + 1)
+                    .SetProperty(item => item.ConcurrencyToken, recoveryToken), cancellationToken);
+        }
         if (updated == 0)
         {
             // A concurrent request with the same idempotency key may have won

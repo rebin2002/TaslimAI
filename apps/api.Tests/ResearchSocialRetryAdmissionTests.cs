@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
@@ -9,6 +11,8 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
+using Taslim.Api.Research;
+using Taslim.Api.Social;
 using Taslim.Api.Usage;
 using Xunit;
 
@@ -138,6 +142,7 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
         var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.SocialGenerate);
         GenerationProviderAttempt attempt;
         GenerationJob source;
+        decimal? reservedEstimate;
         const decimal adapterReportedUsd = 0.23m;
 
         using (var scope = factory.Services.CreateScope())
@@ -168,6 +173,7 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
             };
             db.GenerationProviderAttempts.Add(attempt);
             var reservation = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == source.Id);
+            reservedEstimate = reservation.EstimatedProviderCostUsd;
             reservation.Status = UsageTransactionStatus.Failed;
             reservation.ProviderCostKnown = false;
             reservation.ProviderCostUsd = 0m;
@@ -177,9 +183,8 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
             reservation.BillableAt = null;
             await db.SaveChangesAsync();
 
-            // This is precisely the adapter AiUsageMetadata input consumed by
-            // ResearchSocialProviderReceipt.RecordAsync, not a provider-authenticated
-            // final receipt. The persisted amount must not release the hold.
+            // Adapter-only AiUsageMetadata is explicitly rejected and must not
+            // overwrite the attempt or release its reservation.
             var metadata = new AiUsageMetadata(
                 ProviderKey: "synthetic-adapter",
                 ModelKey: "synthetic-model",
@@ -193,7 +198,7 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
                 IsTestResponse: false,
                 Currency: UsageCurrencies.Usd,
                 CostBasis: UsageCostBasis.Actual);
-            Assert.True(await ResearchSocialProviderReceipt.RecordAsync(db, source, attempt, metadata, CancellationToken.None));
+            Assert.False(await ResearchSocialProviderReceipt.RecordAsync(db, source, attempt, metadata, CancellationToken.None));
         }
 
         using (var scope = factory.Services.CreateScope())
@@ -201,18 +206,18 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var storedAttempt = await db.GenerationProviderAttempts.SingleAsync(row => row.GenerationJobId == sourceId);
             var storedUsage = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == sourceId);
-            Assert.True(storedAttempt.ActualProviderCostKnown);
-            Assert.Equal(adapterReportedUsd, storedAttempt.ActualProviderCostUsd);
-            Assert.True(storedUsage.ProviderCostKnown);
-            Assert.Equal(adapterReportedUsd, storedUsage.ProviderCostUsd);
-            Assert.Equal(UsageCostBasis.Actual, storedUsage.CostBasis);
+            Assert.False(storedAttempt.ActualProviderCostKnown);
+            Assert.Null(storedAttempt.ActualProviderCostUsd);
+            Assert.False(storedUsage.ProviderCostKnown);
+            Assert.Equal(0m, storedUsage.ProviderCostUsd);
+            Assert.Equal(reservedEstimate, storedUsage.EstimatedProviderCostUsd);
         }
 
         using var quoteResponse = await client.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
         Assert.Equal(HttpStatusCode.Conflict, quoteResponse.StatusCode);
         var error = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
         Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
-        Assert.Contains("not an authenticated final-spend receipt", error?.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("matching persisted verified receipt", error?.Error.Message, StringComparison.OrdinalIgnoreCase);
         using var genericRetry = await PostAsync(client, $"/api/generation/jobs/{sourceId}/retry", "generic-retry");
         Assert.Equal(HttpStatusCode.BadRequest, genericRetry.StatusCode);
         var genericError = await genericRetry.Content.ReadFromJsonAsync<ErrorEnvelope>();
@@ -284,6 +289,124 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
         Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
     }
 
+    [Fact]
+    public async Task Verified_paid_retry_quotes_prior_cost_requires_confirmation_and_creates_only_one_child()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.ResearchGenerate);
+        await AddVerifiedAttemptAsync(sourceId, 0.40m, attemptNumber: 1);
+
+        using var quoteResponse = await client.GetAsync($"/api/research-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
+        Assert.NotNull(quote);
+        Assert.Equal(0.40m, quote.PriorVerifiedProviderSpendUsd);
+        Assert.True(quote.ConfirmationRequired);
+        Assert.Equal(0.06m, quote.EstimatedNextAttemptProviderCostUsd);
+
+        using var unconfirmed = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry", quote.ConfirmationToken,
+            confirmed: false, "verified-retry-unconfirmed");
+        Assert.Equal(HttpStatusCode.BadRequest, unconfirmed.StatusCode);
+        var unconfirmedError = await unconfirmed.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal("RESEARCH_SOCIAL_RETRY_CONFIRMATION_REQUIRED", unconfirmedError?.Error.Code);
+
+        using var confirmed = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry", quote.ConfirmationToken,
+            confirmed: true, "verified-retry-confirmed");
+        Assert.Equal(HttpStatusCode.Accepted, confirmed.StatusCode);
+        var firstChild = await confirmed.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.NotNull(firstChild);
+
+        using var replay = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry", quote.ConfirmationToken,
+            confirmed: true, "verified-retry-replay-different-key");
+        Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+        var replayedChild = await replay.Content.ReadFromJsonAsync<GenerationJobDto>();
+        Assert.Equal(firstChild.Id, replayedChild?.Id);
+
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal(1, await verifyDb.GenerationJobs.CountAsync(job => job.RetryOfJobId == sourceId));
+        var settled = await verifyDb.UsageTransactions.SingleAsync(row => row.GenerationJobId == sourceId);
+        Assert.Equal(UsageTransactionStatus.Failed, settled.Status);
+        Assert.True(settled.ProviderCostKnown);
+        Assert.Equal(0.40m, settled.ProviderCostUsd);
+        Assert.Equal(UsageCostBasis.Actual, settled.CostBasis);
+    }
+
+    [Fact]
+    public async Task Changed_verified_proof_after_quote_makes_confirmation_stale()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.ResearchGenerate);
+        await AddVerifiedAttemptAsync(sourceId, 0.40m, attemptNumber: 1);
+        using var quoteResponse = await client.GetAsync($"/api/research-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
+        var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
+        Assert.NotNull(quote);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await db.GenerationProviderAttempts.Where(attempt => attempt.GenerationJobId == sourceId)
+                .ExecuteUpdateAsync(update => update.SetProperty(attempt => attempt.ActualProviderCostUsd, 0.41m));
+            await db.UsageTransactions.Where(row => row.GenerationJobId == sourceId)
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.ProviderCostUsd, 0.41m));
+        }
+
+        using var response = await PostRetryAsync(client, $"/api/research-generation/jobs/{sourceId}/retry", quote.ConfirmationToken,
+            confirmed: true, "changed-proof-confirmation");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal("RESEARCH_SOCIAL_RETRY_CONFIRMATION_STALE", error?.Error.Code);
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+    }
+
+    [Fact]
+    public async Task Duplicate_receipt_id_across_attempts_remains_hold_only()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.SocialGenerate);
+        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 1, provider: "synthetic-provider-a",
+            account: "synthetic-account-a", receiptId: "duplicate-receipt-id");
+        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 2, provider: "synthetic-provider-b",
+            account: "synthetic-account-b", receiptId: "duplicate-receipt-id");
+
+        using var quoteResponse = await client.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.Conflict, quoteResponse.StatusCode);
+        var error = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+    }
+
+    [Fact]
+    public async Task Malformed_persisted_receipt_remains_hold_only()
+    {
+        using var client = factory.CreateClient();
+        var auth = await RegisterAsync(client);
+        var sourceId = await CreateGenericJobAsync(client, auth.PersonalWorkspace.Id, GenerationJobTypes.SocialGenerate);
+        await AddVerifiedAttemptAsync(sourceId, 0.20m, attemptNumber: 1);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            await db.GenerationProviderAttempts.Where(attempt => attempt.GenerationJobId == sourceId)
+                .ExecuteUpdateAsync(update => update.SetProperty(attempt => attempt.ProviderSpendReceiptDigest, "not-a-sha256"));
+        }
+
+        using var quoteResponse = await client.GetAsync($"/api/social-generation/jobs/{sourceId}/retry-quote");
+        Assert.Equal(HttpStatusCode.Conflict, quoteResponse.StatusCode);
+        var error = await quoteResponse.Content.ReadFromJsonAsync<ErrorEnvelope>();
+        Assert.Equal(GenerationJobErrorCodes.ProviderOutcomeRetryBlocked, error?.Error.Code);
+        using var verifyScope = factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await verifyDb.GenerationJobs.AnyAsync(job => job.RetryOfJobId == sourceId));
+    }
+
     private async Task<AuthResponse> RegisterAsync(HttpClient client)
     {
         using var response = await PostAsync(client, "/api/auth/register", "register", new
@@ -299,17 +422,73 @@ public sealed class ResearchSocialRetryAdmissionTests(ResearchSocialRetryAdmissi
 
     private static async Task<Guid> CreateGenericJobAsync(HttpClient client, Guid workspaceId, string jobType)
     {
+        var inputJson = string.Equals(jobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+            ? ResearchGenerationContractMapper.SerializeInput(ResearchGenerationContractMapper.ToInput(new ResearchGenerationRequest
+                { WorkspaceId = workspaceId, Question = "Synthetic retry question", UseWebSources = true }))
+            : string.Equals(jobType, GenerationJobTypes.SocialGenerate, StringComparison.OrdinalIgnoreCase)
+                ? SocialGenerationContractMapper.SerializeInput(SocialGenerationContractMapper.ToInput(new SocialGenerationRequest
+                    { WorkspaceId = workspaceId, Prompt = "Synthetic retry prompt" }))
+                : "{}";
         using var response = await PostAsync(client, "/api/generation/jobs", $"source-{Guid.NewGuid():N}", new
         {
             workspaceId,
             jobType,
-            inputJson = "{}",
+            inputJson,
             title = "Synthetic retry source",
         });
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         var job = await response.Content.ReadFromJsonAsync<GenerationJobDto>();
         Assert.NotNull(job);
         return job.Id;
+    }
+
+    private async Task AddVerifiedAttemptAsync(
+        Guid sourceId,
+        decimal amountUsd,
+        int attemptNumber,
+        string provider = "synthetic-retry-provider",
+        string? account = null,
+        string? receiptId = null)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
+        source.Status = GenerationJobStatus.Failed;
+        source.ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed;
+        source.FailedAt = DateTime.UtcNow;
+        source.ClaimExpiresAt = null;
+        var key = $"generation:{source.Id:N}:attempt:{attemptNumber}";
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(),
+            GenerationJobId = source.Id,
+            JobConcurrencyToken = source.ConcurrencyToken,
+            IdempotencyKey = key,
+            FinalizationKey = key,
+            Capability = source.JobType,
+            AttemptNumber = attemptNumber,
+            Provider = provider,
+            Model = "synthetic-model",
+            ProviderAccountKey = account ?? $"synthetic-account:{source.WorkspaceId:N}:{provider}",
+            Status = GenerationProviderAttemptStatus.SpendPending,
+            ResultClassification = GenerationProviderAttemptStatus.SpendPending.ToString(),
+            Currency = UsageCurrencies.Usd,
+            EstimatedProviderCostUsd = source.EstimatedProviderCostUsd,
+            EstimatedProviderCostKnown = source.EstimatedProviderCostKnown.GetValueOrDefault(),
+            StartedAt = DateTime.UtcNow.AddMinutes(-2),
+        };
+        db.GenerationProviderAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+        var receipt = new VerifiedProviderSpendReceipt(
+            source.Id, attempt.Id, attempt.JobConcurrencyToken, attempt.Provider, attempt.ProviderAccountKey!,
+            attempt.ProviderExecutionId, receiptId ?? $"synthetic-receipt:{attempt.Id:N}", UsageCurrencies.Usd,
+            ProviderSpendReceiptKind.FinalCost, amountUsd,
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                $"synthetic-retry-proof|{source.Id:N}|{attempt.Id:N}|{amountUsd.ToString(System.Globalization.CultureInfo.InvariantCulture)}"))),
+            ProviderSpendReceiptSource.AuthenticatedProviderResponse);
+        var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+        Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(
+            attempt, receipt, GenerationProviderAttemptStatus.Failed, source.ErrorCode, CancellationToken.None));
     }
 
     private async Task MarkFailedAsync(Guid sourceId)
@@ -446,7 +625,8 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
         {
             workspaceId = auth.PersonalWorkspace.Id,
             jobType = GenerationJobTypes.ResearchGenerate,
-            inputJson = "{}",
+            inputJson = ResearchGenerationContractMapper.SerializeInput(ResearchGenerationContractMapper.ToInput(new ResearchGenerationRequest
+                { WorkspaceId = auth.PersonalWorkspace.Id, Question = "Fresh cap retry question", UseWebSources = true })),
             title = "A current cost-cap test",
         });
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
@@ -458,22 +638,18 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
             source.Status = GenerationJobStatus.Failed;
-            source.ErrorCode = GenerationJobErrorCodes.Poisoned;
+            source.ErrorCode = GenerationJobErrorCodes.ProviderOutcomeUnconfirmed;
             source.FailedAt = DateTime.UtcNow;
-            var reservation = await db.UsageTransactions.SingleAsync(row => row.GenerationJobId == sourceId);
-            reservation.Status = UsageTransactionStatus.Failed;
-            reservation.ProviderCostKnown = true;
-            reservation.ProviderCostUsd = 0m;
-            reservation.CostBasis = UsageCostBasis.Actual;
-            reservation.Currency = UsageCurrencies.Usd;
             await db.SaveChangesAsync();
         }
+        await AddVerifiedAttemptAsync(factory, sourceId, 0.05m);
 
         using var quoteResponse = await client.GetAsync($"/api/research-generation/jobs/{sourceId}/retry-quote");
         Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
         var quote = await quoteResponse.Content.ReadFromJsonAsync<ResearchSocialRetryQuoteDto>();
         Assert.NotNull(quote);
-        Assert.False(quote.ConfirmationRequired);
+        Assert.True(quote.ConfirmationRequired);
+        Assert.Equal(0.05m, quote.PriorVerifiedProviderSpendUsd);
         Assert.Equal(0.06m, quote.EstimatedNextAttemptProviderCostUsd);
 
         using (var scope = factory.Services.CreateScope())
@@ -534,4 +710,32 @@ public sealed class ResearchSocialRetryCurrentCapTests(ResearchSocialRetryCapFac
 
     private static async Task<HttpResponseMessage> PostRetryAsync(HttpClient client, string path, string token, bool confirmed, string idempotencyKey) =>
         await PostAsync(client, path, idempotencyKey, new { confirmationToken = token, confirmed });
+
+    private static async Task AddVerifiedAttemptAsync(ResearchSocialRetryCapFactory factory, Guid sourceId, decimal amountUsd)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var source = await db.GenerationJobs.SingleAsync(job => job.Id == sourceId);
+        var key = $"generation:{source.Id:N}:attempt:1";
+        var attempt = new GenerationProviderAttempt
+        {
+            Id = Guid.NewGuid(), GenerationJobId = source.Id, JobConcurrencyToken = source.ConcurrencyToken,
+            IdempotencyKey = key, FinalizationKey = key, Capability = source.JobType, AttemptNumber = 1,
+            Provider = "synthetic-cap-provider", Model = "synthetic-model",
+            ProviderAccountKey = $"synthetic-cap-account:{source.WorkspaceId:N}",
+            Status = GenerationProviderAttemptStatus.SpendPending, ResultClassification = "SpendPending",
+            Currency = UsageCurrencies.Usd, EstimatedProviderCostUsd = 0.06m, EstimatedProviderCostKnown = true,
+            StartedAt = DateTime.UtcNow.AddMinutes(-1),
+        };
+        db.GenerationProviderAttempts.Add(attempt);
+        await db.SaveChangesAsync();
+        var receipt = new VerifiedProviderSpendReceipt(source.Id, attempt.Id, attempt.JobConcurrencyToken,
+            attempt.Provider, attempt.ProviderAccountKey!, attempt.ProviderExecutionId, "synthetic-cap-receipt",
+            UsageCurrencies.Usd, ProviderSpendReceiptKind.FinalCost, amountUsd,
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"synthetic-cap-proof|{source.Id:N}|{amountUsd}"))),
+            ProviderSpendReceiptSource.AuthenticatedProviderResponse);
+        var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
+        Assert.True(await budget.FinalizeWithVerifiedProviderSpendReceiptAsync(attempt, receipt,
+            GenerationProviderAttemptStatus.Failed, source.ErrorCode, CancellationToken.None));
+    }
 }

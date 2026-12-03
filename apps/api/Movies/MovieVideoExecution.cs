@@ -495,7 +495,7 @@ public sealed class MovieVideoGenerationJobHandler(
         var clip = await db.MovieClips.Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == input.MovieClipId && item.MovieProjectId == input.MovieProjectId, cancellationToken)
             ?? throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false, "The movie clip could not be found.");
         if (!provider.IsAvailable || !provider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
-            throw new MovieProviderUnavailableException();
+            throw new MovieProviderUnavailableException(wasDispatched: false);
 
         var request = new MovieVideoGenerationRequest(
             input.Operation,
