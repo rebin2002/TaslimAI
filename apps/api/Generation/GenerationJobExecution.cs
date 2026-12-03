@@ -377,6 +377,19 @@ public sealed class GenerationJobService(
     private bool SerializesUserBudgetAdmission => budget.Enabled
         && (budget.UserEstimatedCostCeilingUsd.HasValue || budget.UserInternalSafetyCeilingUsd.HasValue);
 
+    private async Task LockUserBudgetAdmissionAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        if (db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("A transaction is required before locking user budget admission.");
+
+        // The no-op UPDATE obtains the user-row write lock until the caller commits or rolls back.
+        var lockedUsers = await db.Users
+            .Where(user => user.Id == userId)
+            .ExecuteUpdateAsync(update => update.SetProperty(user => user.UpdatedAt, user => user.UpdatedAt), cancellationToken);
+        if (lockedUsers != 1)
+            throw new InvalidOperationException("The generation budget user could not be locked for admission.");
+    }
+
     public async Task<GenerationJob?> FindExistingSocialReplayAsync(
         Guid userId,
         CreateGenerationJobRequest request,
@@ -522,11 +535,7 @@ public sealed class GenerationJobService(
             : null;
         if (admissionTransaction is not null)
         {
-            var lockedUsers = await db.Users
-                .Where(user => user.Id == userId)
-                .ExecuteUpdateAsync(update => update.SetProperty(user => user.UpdatedAt, user => user.UpdatedAt), cancellationToken);
-            if (lockedUsers != 1)
-                throw new InvalidOperationException("The generation budget user could not be locked for admission.");
+            await LockUserBudgetAdmissionAsync(userId, cancellationToken);
 
             // Another request with the same key may have committed while this request waited
             // for the user lock. Replay it before applying a fresh-work cost check.
@@ -1491,6 +1500,15 @@ public sealed class GenerationJobService(
         var requestFingerprint = ComputePendingMovieProductionFingerprint(
             request, normalizedJobType, normalizedTitle, fingerprintInputJson);
 
+        // Keep Movie admission on the same transaction/lock order as CreateAsync: begin the
+        // transaction, lock the authenticated user's row, recheck idempotency, evaluate the
+        // shared cap, then persist the pending job and durable reservation before commit.
+        await using var admissionTransaction = SerializesUserBudgetAdmission
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        if (admissionTransaction is not null)
+            await LockUserBudgetAdmissionAsync(userId, cancellationToken);
+
         var existing = await db.GenerationJobs.AsNoTracking().FirstOrDefaultAsync(
             item => item.CreatedByUserId == userId && item.IdempotencyKey == normalizedKey,
             cancellationToken);
@@ -1505,6 +1523,8 @@ public sealed class GenerationJobService(
             if (!string.Equals(existing.RequestFingerprint, requestFingerprint, StringComparison.Ordinal)
                 || !existingMarker.HasMarker || !existingMarker.IsApprovedMovieProduction)
                 throw new GenerationJobValidationException("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different generation request.");
+            if (admissionTransaction is not null)
+                await admissionTransaction.CommitAsync(cancellationToken);
             return existing;
         }
 
@@ -1543,7 +1563,10 @@ public sealed class GenerationJobService(
         };
         db.GenerationJobs.Add(job);
 
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await using var creationTransaction = admissionTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        var transaction = admissionTransaction ?? creationTransaction!;
         try
         {
             await db.SaveChangesAsync(cancellationToken);
