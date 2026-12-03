@@ -16,6 +16,10 @@ export const localeTags: Record<Locale, string> = {
 
 export const translations: Record<Locale, Record<string, string>> = {
   en: {
+    "chat.spendingLimitError": "This reply would exceed your spending limit.",
+    "chat.priceUnavailableError": "Taslim couldn’t confirm a maximum price for this reply.",
+    "chat.pendingSpendError": "The cost of earlier work is still unconfirmed. Taslim can check your remaining budget once that cost is known.",
+    "chat.reservationRequiredError": "Taslim couldn’t reserve the budget needed for this reply.",
     "admin.center": "Admin Center",
     "auth.sessionChecking": "Checking your session…",
     "auth.sessionCheckUnavailable": "Unable to verify your session. Please try again.",
@@ -1148,6 +1152,10 @@ export const translations: Record<Locale, Record<string, string>> = {
   },
 
   ar: {
+    "chat.spendingLimitError": "ستتجاوز تكلفة هذا الرد حد الإنفاق المتاح لك.",
+    "chat.priceUnavailableError": "تعذّر على تسليم تأكيد الحد الأقصى لتكلفة هذا الرد.",
+    "chat.pendingSpendError": "لم تتأكد بعد تكلفة بعض الطلبات السابقة. عند تأكيدها، يمكن لتسليم حساب المبلغ المتبقي ضمن حد الإنفاق.",
+    "chat.reservationRequiredError": "تعذّر على تسليم حجز المبلغ اللازم لهذا الرد.",
     "admin.center": "مركز الإدارة",
     "auth.sessionChecking": "جارٍ التحقق من جلستك…",
     "auth.sessionCheckUnavailable": "تعذّر التحقق من جلستك. يرجى إعادة المحاولة.",
@@ -2114,6 +2122,10 @@ export const translations: Record<Locale, Record<string, string>> = {
   },
 
   ku: {
+    "chat.spendingLimitError": "تێچووی ئەم وەڵامە لە سنووری خەرجییەکەت تێدەپەڕێت.",
+    "chat.priceUnavailableError": "تەسلیم نەیتوانی زۆرترین تێچووی ئەم وەڵامە پشتڕاست بکاتەوە.",
+    "chat.pendingSpendError": "تێچووی هەندێک لە داواکارییەکانی پێشوو هێشتا پشتڕاست نەکراوەتەوە. دوای پشتڕاستکردنەوە، تەسلیم دەتوانێت بڕی ماوەی بودجەکەت دیاری بکات.",
+    "chat.reservationRequiredError": "تەسلیم نەیتوانی بڕی پێویست بۆ ئەم وەڵامە تەرخان بکات.",
     "admin.center": "ناوەندی بەڕێوەبردن",
     "auth.sessionChecking": "پشکنینی دانیشتنەکەت…",
     "auth.sessionCheckUnavailable": "پشکنینی دانیشتن سەرنەکەوت. تکایە دووبارە هەوڵ بدەرەوە.",
