@@ -158,4 +158,32 @@ describe("MusicOwnerAccountingAudit", () => {
     expect(container.textContent).toContain("Reference (unverified): synthetic-test-receipt:ui-fixture");
     expect(container.textContent).not.toContain("Merchant net revenue after fees: 0.00000000 USD");
   });
+
+  it("keeps expanded audit records through pagination and refresh, and displays sub-cent metrics", async () => {
+    const paged = {
+      ...report,
+      summary: { ...report.summary, recordedKnownProviderCostUsd: 0.00000001 },
+      attempts: { ...report.attempts, totalCount: 51, totalPages: 2 },
+    };
+    harness.api.musicOwnerAccountingAudit.mockResolvedValue(paged);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<MusicOwnerAccountingAudit />);
+    });
+    expect(container.querySelector("dl dd")?.textContent).toBe("$0.00000001");
+
+    const attempts = () => container.querySelector<HTMLDetailsElement>(".admin-audit-record");
+    await act(async () => {
+      attempts()?.querySelector("summary")?.click();
+      await new Promise(resolve => window.setTimeout(resolve, 0));
+    });
+    expect(attempts()?.open).toBe(true);
+    for (const [action, page] of [["Next", 2], ["Refresh audit", 2], ["Previous", 1]] as const) {
+      const button = Array.from(container.querySelectorAll("button")).find(element => element.textContent === action);
+      expect(button?.disabled).toBe(false);
+      await act(async () => button?.click());
+      expect(harness.api.musicOwnerAccountingAudit).toHaveBeenLastCalledWith(page, 50, expect.any(AbortSignal));
+      expect(attempts()?.open).toBe(true);
+    }
+  });
 });
