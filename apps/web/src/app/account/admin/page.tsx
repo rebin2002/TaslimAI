@@ -1,19 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { Activity, ArrowLeft, BarChart3 } from "lucide-react";
+import { Activity, ChartNoAxesColumnIncreasing, UserRound } from "lucide-react";
 import { AdminFinanceLink } from "@/components/AdminFinanceLink";
 import { AdminPage } from "@/components/AdminPage";
+import { AdminWorkspaceLink } from "@/components/AdminWorkspaceLink";
+import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
-
 import { MusicMarginSetting } from "@/components/MusicMarginSetting";
 import { MusicOwnerAccountingAudit } from "@/components/MusicOwnerAccountingAudit";
-import { useAuth } from "@/components/AuthProvider";
-
-const tools = [
-  { href: "/account/admin/usage", title: "admin.centerUsage", description: "admin.centerUsageDescription", icon: BarChart3 },
-  { href: "/account/admin/operations", title: "admin.centerOperations", description: "admin.centerOperationsDescription", icon: Activity },
-] as const;
+import "./admin-center.css";
 
 export default function AdminCenterPage() {
   const { t } = useLocale();
@@ -21,26 +17,29 @@ export default function AdminCenterPage() {
 
   return (
     <AdminPage>
-      <section className="account-page" aria-labelledby="admin-center-title">
-        <div className="account-header">
-          <div>
-            <Link className="back-link" href="/account">
-              <ArrowLeft size={14} aria-hidden="true" /> {t("admin.backAccount")}
+      <section className="admin-center" aria-labelledby="admin-center-title">
+        <header className="admin-center-header">
+          <div className="admin-center-heading">
+            <Link className="admin-center-return" href="/account">
+              <UserRound size={15} aria-hidden="true" />{t("admin.backAccount")}
             </Link>
             <h1 id="admin-center-title">{t("admin.center")}</h1>
+            <p>{t("admin.centerIntro")}</p>
           </div>
-        </div>
-        <nav className="account-resource-grid" aria-labelledby="admin-center-title">
-          {tools.map(({ href, title, description, icon: Icon }) => (
-            <div className="account-card usage-link-card" key={href}>
-              <p>{t(description)}</p>
-              <Link className="secondary-button" href={href}>
-                <Icon size={16} aria-hidden="true" /> {t(title)}
-              </Link>
-            </div>
-          ))}
-          {user?.isAdmin && <AdminFinanceLink key={user.id} />}
+          <div className="admin-center-orbits" aria-hidden="true" />
+        </header>
+
+        <nav className="admin-workspaces" aria-labelledby="admin-workspaces-title">
+          <h2 id="admin-workspaces-title">{t("admin.centerWorkspaces")}</h2>
+          <div className="admin-workspace-grid">
+            <AdminWorkspaceLink href="/account/admin/usage" icon={ChartNoAxesColumnIncreasing} tone="usage"
+              title={t("admin.centerUsage")} description={t("admin.centerUsageDescription")} />
+            <AdminWorkspaceLink href="/account/admin/operations" icon={Activity} tone="operations"
+              title={t("admin.centerOperations")} description={t("admin.centerOperationsDescription")} />
+            {user?.isAdmin && <AdminFinanceLink presentation="workspace" key={user.id} />}
+          </div>
         </nav>
+
         {user?.isAdmin && <>
           <MusicMarginSetting key={`margin-${user.id}`} />
           <MusicOwnerAccountingAudit key={`audit-${user.id}`} />

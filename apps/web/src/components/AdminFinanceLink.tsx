@@ -5,8 +5,9 @@ import Link from "next/link";
 import { Wallet } from "lucide-react";
 import { financeApi } from "@/lib/adminFinanceApi";
 import { useLocale } from "./LocaleProvider";
+import { AdminWorkspaceLink } from "./AdminWorkspaceLink";
 
-export function AdminFinanceLink() {
+export function AdminFinanceLink({ presentation = "account" }: { presentation?: "account" | "workspace" }) {
   const { t } = useLocale();
   const [canView, setCanView] = useState(false);
 
@@ -19,6 +20,10 @@ export function AdminFinanceLink() {
   }, []);
 
   if (!canView) return null;
+  if (presentation === "workspace") {
+    return <AdminWorkspaceLink href="/account/admin/finance" icon={Wallet} tone="finance"
+      title={t("finance.title")} description={t("admin.centerFinanceDescription")} />;
+  }
   return <div className="account-card usage-link-card">
     <p>{t("finance.description")}</p>
     <Link className="secondary-button" href="/account/admin/finance">
