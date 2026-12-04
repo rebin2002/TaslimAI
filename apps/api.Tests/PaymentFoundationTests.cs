@@ -555,6 +555,7 @@ public sealed class PaymentFoundationTests
         Assert.Equal("PAYMENT_REFUND_PENDING", pending.Code);
         Assert.Equal(PaymentEventStatus.Received, (await db.PaymentEvents.SingleAsync()).Status);
         Assert.Empty(await db.PaymentRefunds.ToListAsync());
+        Assert.Empty(await db.FinanceRefunds.ToListAsync());
         Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
 
         verifier.ResponseFactory = (_, _, current) => VerifiedRefund(current);
@@ -605,6 +606,17 @@ public sealed class PaymentFoundationTests
         Assert.True(sameRefundNewEventId.Accepted);
         Assert.Equal(1, await db.PaymentRefunds.CountAsync());
         Assert.Equal(4_000m, (await db.PaymentRefunds.SingleAsync()).Amount);
+        var receipt = await db.FinanceRefunds.AsNoTracking().SingleAsync();
+        Assert.Equal((await db.PaymentRefunds.SingleAsync()).Id, receipt.RefundId);
+        Assert.Equal(first.PaymentEventId, receipt.PaymentEventId);
+        Assert.Equal(attempt.Id, receipt.PaymentId);
+        Assert.Equal("wayl-refund-1", receipt.RefundReference);
+        Assert.Equal("wayl-link-partial", receipt.PaymentReference);
+        Assert.Equal(4_000m, receipt.AmountIqd);
+        var source = await db.PaymentEvents.AsNoTracking().SingleAsync(item => item.Id == receipt.PaymentEventId);
+        Assert.True(source.SignatureVerified);
+        Assert.Equal(PaymentEventStatus.Processed, source.Status);
+        Assert.InRange(receipt.VerifiedAt, source.ReceivedAt, source.ProcessedAt!.Value);
         Assert.Equal(PaymentAttemptStatus.PartiallyRefunded,
             (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
         Assert.Empty(await db.CreditLedgerEntries.Where(item => item.Type == CreditLedgerEntryType.Refund).ToListAsync());
@@ -617,6 +629,9 @@ public sealed class PaymentFoundationTests
         var refunds = await db.PaymentRefunds.AsNoTracking().ToListAsync();
         Assert.Equal(2, refunds.Count);
         Assert.Equal(10_000m, refunds.Sum(item => item.Amount));
+        var receipts = await db.FinanceRefunds.AsNoTracking().ToListAsync();
+        Assert.Equal(2, receipts.Count);
+        Assert.Equal(10_000m, receipts.Sum(item => item.AmountIqd));
         Assert.Equal(PaymentAttemptStatus.Refunded,
             (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
         var creditRefund = Assert.Single(await db.CreditLedgerEntries.AsNoTracking()
@@ -655,9 +670,65 @@ public sealed class PaymentFoundationTests
         Assert.Equal(PaymentEventStatus.Rejected,
             (await db.PaymentEvents.SingleAsync(item => item.ProviderEventReference == "refund-event-cap-2")).Status);
         Assert.Equal(7_000m, (await db.PaymentRefunds.Select(item => item.Amount).ToListAsync()).Sum());
+        Assert.Equal(7_000m, (await db.FinanceRefunds.SingleAsync()).AmountIqd);
         Assert.Equal(PaymentAttemptStatus.PartiallyRefunded,
             (await db.PaymentAttempts.SingleAsync(item => item.Id == attempt.Id)).Status);
         Assert.Empty(await db.CreditLedgerEntries.Where(item => item.Type == CreditLedgerEntryType.Refund).ToListAsync());
+    }
+
+    [Fact]
+    public async Task Finance_refund_receipt_failure_rolls_back_the_refund_until_signed_redelivery()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var workspace = NewWorkspace();
+        var attempt = NewRefundAttempt(workspace.Id, 10_000, "wayl-link-atomic");
+        db.AddRange(workspace, attempt);
+        await db.SaveChangesAsync();
+        var provider = new MutableRefundPaymentProvider(NewRefundEvent("refund-atomic", workspace.Id, attempt.Id,
+            "wayl-link-atomic", "wayl-order-atomic", "wayl-refund-atomic", 1_000));
+        var verifier = new FakePaymentRefundVerifier((_, _, current) => VerifiedRefund(current));
+        var service = NewRefundWebhookService(db, provider, verifier);
+        const string payload = """{"id":"refund-atomic"}""";
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER block_receipt BEFORE INSERT ON "FinanceRefunds"
+            BEGIN SELECT RAISE(ABORT, 'synthetic receipt write failure'); END;
+            """);
+        await Assert.ThrowsAsync<DbUpdateException>(() => service.ProcessAsync("wayl", payload, "valid"));
+        db.ChangeTracker.Clear();
+        Assert.Empty(await db.PaymentRefunds.ToListAsync());
+        Assert.Empty(await db.FinanceRefunds.ToListAsync());
+        Assert.Equal(PaymentAttemptStatus.Succeeded, (await db.PaymentAttempts.SingleAsync()).Status);
+        Assert.Equal(PaymentEventStatus.Received, (await db.PaymentEvents.SingleAsync()).Status);
+
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER block_receipt;");
+        Assert.True((await service.ProcessAsync("wayl", payload, "valid")).Accepted);
+        Assert.Equal(1_000m, (await db.FinanceRefunds.SingleAsync()).AmountIqd);
+        Assert.Equal(PaymentAttemptStatus.PartiallyRefunded, (await db.PaymentAttempts.SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Finance_refund_requires_independent_terminal_readback_even_if_local_refund_succeeded()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var workspace = NewWorkspace();
+        var attempt = NewRefundAttempt(workspace.Id, 10_000, "wayl-link-manual");
+        db.AddRange(workspace, attempt);
+        await db.SaveChangesAsync();
+        await NewLifecycle(db).RecordRefundAsync(workspace.Id, attempt.Id, "wayl", 1_000, "IQD", "manual-refund",
+            "Manually recorded refund", "manual-1");
+        Assert.Empty(await db.FinanceRefunds.ToListAsync());
+        var provider = new MutableRefundPaymentProvider(NewRefundEvent("contradictory-readback", workspace.Id, attempt.Id,
+            "wayl-link-manual", "wayl-order-manual", "unconfirmed-2", 2_000));
+        var verifier = new FakePaymentRefundVerifier((_, _, current) => VerifiedRefund(current) with { ProviderStatus = "Requested" });
+        var result = await NewRefundWebhookService(db, provider, verifier).ProcessAsync("wayl", """{"id":"contradictory"}""", "valid");
+        Assert.False(result.Accepted);
+        Assert.Equal(PaymentEventStatus.Rejected, (await db.PaymentEvents.SingleAsync()).Status);
+        Assert.Single(await db.PaymentRefunds.ToListAsync());
+        Assert.Empty(await db.FinanceRefunds.ToListAsync());
     }
 
     [Fact]

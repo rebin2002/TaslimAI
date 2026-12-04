@@ -73,6 +73,9 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         public DbSet<PaymentAttempt> PaymentAttempts => Set<PaymentAttempt>();
         public DbSet<PaymentEvent> PaymentEvents => Set<PaymentEvent>();
         public DbSet<FinancePayment> FinancePayments => Set<FinancePayment>();
+        public DbSet<FinanceRefund> FinanceRefunds => Set<FinanceRefund>();
+        public DbSet<WaylSettlement> WaylSettlements => Set<WaylSettlement>();
+        public DbSet<WaylSettlementLine> WaylSettlementLines => Set<WaylSettlementLine>();
         public DbSet<ProviderBill> ProviderBills => Set<ProviderBill>();
         public DbSet<ProviderWalletStatement> ProviderWalletStatements => Set<ProviderWalletStatement>();
         public DbSet<PaymentRefund> PaymentRefunds => Set<PaymentRefund>();
@@ -170,6 +173,9 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     {
         base.OnModelCreating(builder);
         builder.ApplyConfiguration(new FinancePaymentConfiguration());
+        builder.ApplyConfiguration(new FinanceRefundConfiguration());
+        builder.ApplyConfiguration(new WaylSettlementConfiguration());
+        builder.ApplyConfiguration(new WaylSettlementLineConfiguration());
         builder.ApplyConfiguration(new ProviderBillConfiguration());
         builder.ApplyConfiguration(new ProviderWalletStatementConfiguration());
 

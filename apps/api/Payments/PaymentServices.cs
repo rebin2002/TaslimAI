@@ -1153,7 +1153,7 @@ public sealed class PaymentWebhookService(
                             throw new InvalidOperationException("The refund was not confirmed by an authenticated provider readback.");
                         var refundReference = refundVerification.ProviderRefundReference!;
                         var refundIdempotencyKey = BuildProviderRefundIdempotencyKey(provider.Key, refundReference);
-                        await lifecycle.RecordRefundAsync(
+                        var refund = await lifecycle.RecordRefundAsync(
                             linkedAttempt.WorkspaceId,
                             linkedAttempt.Id,
                             provider.Key,
@@ -1163,6 +1163,8 @@ public sealed class PaymentWebhookService(
                             $"Provider refund {refundReference} confirmed as Refunded.",
                             refundReference,
                             cancellationToken);
+                        if (string.Equals(provider.Key, "wayl", StringComparison.OrdinalIgnoreCase))
+                            await CaptureWaylRefundAsync(refund, linkedAttempt, paymentEvent, refundVerification, cancellationToken);
                         break;
                 }
 
@@ -1215,8 +1217,7 @@ public sealed class PaymentWebhookService(
         }
         catch (Exception exception)
         {
-            var retryableDatabaseRace = IsRetryableDatabaseRace(
-                exception, parsed.Type == PaymentEventType.RenewalSucceeded);
+            var retryableDatabaseRace = IsRetryableDatabaseRace(exception, parsed.Type);
             if (!ownsTransition && retryableDatabaseRace)
             {
                 logger.LogWarning(exception,
@@ -1277,7 +1278,39 @@ public sealed class PaymentWebhookService(
         return new(true, true, "WEBHOOK_DUPLICATE", existing.Id, "The already-recorded payment event was not applied twice.");
     }
 
-    private static bool IsRetryableDatabaseRace(Exception exception, bool isRenewalEvent)
+    private async Task CaptureWaylRefundAsync(PaymentRefund refund, PaymentAttempt payment, PaymentEvent paymentEvent,
+        PaymentRefundVerification verified, CancellationToken ct)
+    {
+        if (!paymentEvent.SignatureVerified || paymentEvent.Type != PaymentEventType.RefundIssued
+            || !string.Equals(refund.Provider, "wayl", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(refund.Currency, "IQD", StringComparison.OrdinalIgnoreCase)
+            || refund.Status != PaymentRefundStatus.Succeeded || refund.PaymentAttemptId != payment.Id
+            || refund.WorkspaceId != payment.WorkspaceId || refund.Amount != verified.Amount
+            || refund.ProviderRefundReference != verified.ProviderRefundReference)
+            throw new InvalidOperationException("The recorded refund does not match the verified provider refund.");
+
+        var prior = await db.FinanceRefunds.AsNoTracking().SingleOrDefaultAsync(row => row.RefundId == refund.Id, ct);
+        if (prior is not null)
+        {
+            if (prior.PaymentId != payment.Id || prior.RefundReference != verified.ProviderRefundReference
+                || prior.PaymentReference != verified.ProviderPaymentReference || prior.AmountIqd != refund.Amount)
+                throw new InvalidOperationException("The confirmed refund differs from its recorded Finance receipt.");
+            return;
+        }
+
+        db.FinanceRefunds.Add(new FinanceRefund
+        {
+            RefundId = refund.Id,
+            PaymentId = payment.Id,
+            PaymentEventId = paymentEvent.Id,
+            RefundReference = verified.ProviderRefundReference!,
+            PaymentReference = verified.ProviderPaymentReference!,
+            AmountIqd = refund.Amount,
+            VerifiedAt = DateTime.UtcNow,
+        });
+    }
+
+    private static bool IsRetryableDatabaseRace(Exception exception, PaymentEventType eventType)
     {
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
@@ -1286,7 +1319,14 @@ public sealed class PaymentWebhookService(
                     || postgres.SqlState == PostgresErrorCodes.DeadlockDetected))
                 return true;
 
-            if (isRenewalEvent
+            if (eventType == PaymentEventType.RefundIssued && current is PostgresException refundConflict
+                && refundConflict.SqlState == PostgresErrorCodes.UniqueViolation
+                && refundConflict.ConstraintName is "IX_PaymentRefunds_Provider_ProviderRefundReference"
+                    or "IX_PaymentRefunds_WorkspaceId_IdempotencyKey" or "PK_FinanceRefunds"
+                    or "IX_FinanceRefunds_RefundReference")
+                return true;
+
+            if (eventType == PaymentEventType.RenewalSucceeded
                 && current is PostgresException uniqueViolation
                 && uniqueViolation.SqlState == "23505"
                 && (uniqueViolation.ConstraintName is "PK_BillingPeriods"
@@ -1422,6 +1462,12 @@ public sealed class PaymentWebhookService(
             || providerEvent.RefundAmount.HasValue && providerEvent.RefundAmount.Value != verification.Amount.Value
             || !string.Equals(verification.Currency, attempt.Currency, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(providerEvent.Currency, attempt.Currency, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (string.Equals(attempt.Provider, "wayl", StringComparison.OrdinalIgnoreCase)
+            && (!string.Equals(verification.ProviderStatus, "Refunded", StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(verification.Currency, "IQD", StringComparison.OrdinalIgnoreCase)
+                || decimal.Truncate(verification.Amount.Value) != verification.Amount.Value))
             return false;
 
         if (checkoutSession is not null

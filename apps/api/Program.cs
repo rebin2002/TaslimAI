@@ -257,6 +257,7 @@ builder.Services.AddScoped<IPaymentWebhookService, PaymentWebhookService>();
 builder.Services.AddScoped<IPaymentReconciliationService, PaymentReconciliationService>();
 builder.Services.AddSingleton<IPaymentProvider, UnconfiguredPaymentProvider>();
 builder.Services.AddScoped<PaymentFinanceService>();
+builder.Services.AddScoped<WaylSettlementService>();
 builder.Services.AddScoped<ProviderBillUsageService>();
 builder.Services.AddScoped<ProviderBillService>();
 builder.Services.AddScoped<ProviderWalletService>();
