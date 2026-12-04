@@ -419,6 +419,52 @@ public sealed class AuthController(
         return Ok(new { success = true });
     }
 
+    [HttpPost("admin-email/confirm")]
+    [Authorize]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.AccountSecurity)]
+    [Consumes("application/json")]
+    [RequestSizeLimit(16 * 1024)]
+    public async Task<IActionResult> ConfirmAdminEmail(
+        ConfirmAdminEmailRequest request,
+        [FromServices] AdminEmailConfirmationTokens tokens,
+        CancellationToken cancellationToken)
+    {
+        SetNoStoreHeaders();
+        var user = await userManager.GetUserAsync(User);
+        if (user is null || !user.IsActive) return Unauthorized();
+
+        if (user.EmailConfirmed || string.IsNullOrWhiteSpace(user.Email)
+            || !string.Equals(userManager.NormalizeEmail(user.Email), user.NormalizedEmail, StringComparison.Ordinal))
+            return InvalidAdminEmailConfirmation();
+
+        var identityToken = tokens.Unprotect(user, request.Token);
+        if (identityToken is null || !await userManager.IsInRoleAsync(user, AdminPolicies.Role))
+            return InvalidAdminEmailConfirmation();
+
+        // Existing sessions must never gain administrator access just because another
+        // browser proved mailbox ownership. Publish confirmation and revocation together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var confirmation = await userManager.ConfirmEmailAsync(user, identityToken);
+        if (!confirmation.Succeeded) return InvalidAdminEmailConfirmation();
+
+        var rotation = await userManager.UpdateSecurityStampAsync(user);
+        if (!rotation.Succeeded)
+        {
+            logger.LogError("Administrator email confirmation rolled back during session rotation. UserId={UserId}; TraceId={TraceId}", user.Id, HttpContext.TraceIdentifier);
+            return ApiResults.Error(this, StatusCodes.Status500InternalServerError, "ADMIN_EMAIL_CONFIRMATION_UNAVAILABLE", "Email confirmation is temporarily unavailable.");
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        logger.LogInformation("Administrator confirmed mailbox ownership. UserId={UserId}; TraceId={TraceId}", user.Id, HttpContext.TraceIdentifier);
+        await signInManager.RefreshSignInAsync(user);
+        ExpireCsrfCookie();
+        return Ok(new { success = true });
+    }
+
+    private IActionResult InvalidAdminEmailConfirmation() =>
+        ApiResults.Error(this, StatusCodes.Status400BadRequest, "ADMIN_EMAIL_CONFIRMATION_INVALID", "This confirmation link is invalid or has expired for this account.");
+
     [HttpPatch("profile")]
     [Authorize]
     [ValidateAntiForgeryToken]

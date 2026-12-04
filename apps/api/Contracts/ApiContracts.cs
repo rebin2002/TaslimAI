@@ -107,6 +107,12 @@ public sealed class ChangePasswordRequest
     public string NewPassword { get; set; } = string.Empty;
 }
 
+public sealed class ConfirmAdminEmailRequest
+{
+    [Required, StringLength(4096)]
+    public string Token { get; set; } = string.Empty;
+}
+
 public sealed class ForgotPasswordRequest
 {
     [Required, EmailAddress, StringLength(256)]
