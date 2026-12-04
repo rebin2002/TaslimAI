@@ -3,6 +3,8 @@
 .bill-tabs a { padding: .65rem .85rem; color: var(--ink); }
 .bill-tabs a[aria-current=page] { border-block-end: .2rem solid var(--blue); font-weight: 650; }
 .bill-register, .bill-details { display: grid; gap: 1rem; }
+.bill-details { grid-template-columns: minmax(0, 1fr); }
+.bill-details > * { min-width: 0; }
 .bill-register .finance-form { align-items: start; }
 .bill-register .finance-form label { flex: 1 1 13rem; }
 .bill-register select, .bill-details textarea { background: var(--surface, transparent); color: var(--ink); border: 1px solid var(--line); border-radius: .45rem; padding: .55rem .75rem; min-width: 0; }
