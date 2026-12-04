@@ -73,6 +73,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         public DbSet<PaymentAttempt> PaymentAttempts => Set<PaymentAttempt>();
         public DbSet<PaymentEvent> PaymentEvents => Set<PaymentEvent>();
         public DbSet<FinancePayment> FinancePayments => Set<FinancePayment>();
+        public DbSet<ProviderBill> ProviderBills => Set<ProviderBill>();
+        public DbSet<ProviderWalletStatement> ProviderWalletStatements => Set<ProviderWalletStatement>();
         public DbSet<PaymentRefund> PaymentRefunds => Set<PaymentRefund>();
         public DbSet<SubscriptionLifecycleEvent> SubscriptionLifecycleEvents => Set<SubscriptionLifecycleEvent>();
         public DbSet<PaymentReconciliationRecord> PaymentReconciliationRecords => Set<PaymentReconciliationRecord>();
@@ -168,6 +170,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     {
         base.OnModelCreating(builder);
         builder.ApplyConfiguration(new FinancePaymentConfiguration());
+        builder.ApplyConfiguration(new ProviderBillConfiguration());
+        builder.ApplyConfiguration(new ProviderWalletStatementConfiguration());
 
         builder.Entity<ApplicationUser>(entity =>
         {

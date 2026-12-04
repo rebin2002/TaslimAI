@@ -75,6 +75,9 @@ function FinanceWorkspace({ isAdmin }: { isAdmin: boolean }) {
       <p role="alert">{t(`finance.${failure}`)}</p>
       <button className="secondary-button" type="button" onClick={() => reload()}>{t("finance.refresh")}</button>
     </div> : !report ? <p role="status" className="account-card">{t("finance.loading")}</p> : <>
+      <nav className="finance-heading" aria-label={t("finance.title")}>
+        <Link className="secondary-button" href="/account/admin/finance/provider-bills">{t("bill.title")}</Link>
+      </nav>
       <section className="account-card" aria-labelledby="finance-payments-title">
         <div className="finance-heading">
           <h2 id="finance-payments-title">{t("finance.payments")}</h2>

@@ -17,6 +17,7 @@ public sealed class ErpNextFinanceOptions
     public string Company { get; set; } = "";
     public string ClearingAccount { get; set; } = "";
     public string CustomerCreditsAccount { get; set; } = "";
+    public Dictionary<string, string> ProviderBillSuppliers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed record ErpNextPaymentDraft(
@@ -29,7 +30,7 @@ public sealed class ErpNextDraftException(string code) : Exception(code)
 }
 
 /// <summary>Creates a draft for a verified, prepaid Wayl collection in TaslimAI's USD books.</summary>
-public sealed class ErpNextDraftClient(HttpClient http, IOptions<ErpNextFinanceOptions> options)
+public sealed partial class ErpNextDraftClient(HttpClient http, IOptions<ErpNextFinanceOptions> options)
 {
     private const string JournalPath = "api/v2/document/Journal%20Entry";
     private const string NamePrefix = "TASLIM-WAYL-";
@@ -98,11 +99,19 @@ public sealed class ErpNextDraftClient(HttpClient http, IOptions<ErpNextFinanceO
 
     private Uri ValidateSettings()
     {
-        if (!settings.Enabled) throw new ErpNextDraftException("erpnext_disabled");
-        if (TrustedSite() is not { } site || !IsToken(settings.ApiKey) || !IsToken(settings.ApiSecret)
-            || string.IsNullOrWhiteSpace(settings.Company) || string.IsNullOrWhiteSpace(settings.ClearingAccount)
+        var site = ValidateConnection();
+        if (string.IsNullOrWhiteSpace(settings.ClearingAccount)
             || string.IsNullOrWhiteSpace(settings.CustomerCreditsAccount)
             || settings.ClearingAccount == settings.CustomerCreditsAccount)
+            throw new ErpNextDraftException("erpnext_configuration");
+        return site;
+    }
+
+    private Uri ValidateConnection()
+    {
+        if (!settings.Enabled) throw new ErpNextDraftException("erpnext_disabled");
+        if (TrustedSite() is not { } site || !IsToken(settings.ApiKey) || !IsToken(settings.ApiSecret)
+            || string.IsNullOrWhiteSpace(settings.Company))
             throw new ErpNextDraftException("erpnext_configuration");
         return site;
     }
