@@ -68,7 +68,10 @@ export function ProviderBillInspector({ id, editable, close, revoked, updated }:
   const { bill, usage, currentUsage } = detail;
   const isOpen = bill.reviewStatus === "open";
   const recorded = bill.reviewStatus !== "void" && !isOpen;
-  const safeErpLink = bill.erpUrl && bill.erpInvoiceName && bill.erpUrl === "https://taslimai.frappe.cloud/desk/purchase-invoice/" + encodeURIComponent(bill.erpInvoiceName);
+  // Match the single escaped path segment returned by ERPNext verification (RFC 3986).
+  const documentSegment = bill.erpInvoiceName && encodeURIComponent(bill.erpInvoiceName)
+    .replace(/[!'()*]/g, char => "%" + char.charCodeAt(0).toString(16).toUpperCase());
+  const safeErpLink = documentSegment && bill.erpUrl === "https://taslimai.frappe.cloud/desk/purchase-invoice/" + documentSegment;
   function audit(e: FormEvent<HTMLFormElement>, action: "resolve" | "void") {
     e.preventDefault();
     const data = new FormData(e.currentTarget);

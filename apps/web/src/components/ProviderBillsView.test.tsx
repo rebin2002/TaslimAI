@@ -78,7 +78,7 @@ it("requires refresh of stale costs before review and sends the refreshed revisi
   await submit(f);expect(billApi.resolve).toHaveBeenCalledWith(bill.id,{revision:"r2",note:"Discount checked",evidenceReference:"Ref2"});expect(node.textContent).toContain("Discount checked");
 });
 it("marks the last ERP balance as historical after a failed verification and protects linked records from voiding",async()=>{
-  const name="PINV-1",url="https://taslimai.frappe.cloud/desk/purchase-invoice/"+name;
+  const name="PINV (1)",url="https://taslimai.frappe.cloud/desk/purchase-invoice/PINV%20%281%29";
   await render(true,{...detail,bill:{...bill,reviewStatus:"exceptionReviewed",erpInvoiceName:name,erpUrl:url,erpCheckedAt:"2026-12-02T00:00:00Z",
     erpOutstandingUsd:25,erpPaymentStatus:"partiallySettled"}});
   await click("INV-42");expect(node.querySelector('a[href="'+url+'"]')).not.toBeNull();
