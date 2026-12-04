@@ -34,6 +34,7 @@ using Taslim.Api.Music;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 using Taslim.Api.Files;
+using Taslim.Api.Finance;
 using Taslim.Api.Generation;
 using Taslim.Api.Movies;
 using Taslim.Api.Payments;
@@ -161,6 +162,7 @@ builder.Services.AddAuthorization(options =>
 });
 builder.Services.AddScoped<IAuthorizationHandler, AdminUsageAuthorizationHandler>();
 builder.Services.AddScoped<IAuthorizationHandler, ConfiguredPlatformOwnerAuthorizationHandler>();
+builder.Services.AddFinanceAccess();
 builder.Services.Configure<ConfiguredPlatformOwnerOptions>(options =>
     options.SubjectId = builder.Configuration["Security:PlatformOwnerSubjectId"]);
 builder.Services.AddRateLimiter(RateLimiting.Configure);
@@ -254,6 +256,10 @@ builder.Services.AddScoped<IPaymentLifecycleService, PaymentLifecycleService>();
 builder.Services.AddScoped<IPaymentWebhookService, PaymentWebhookService>();
 builder.Services.AddScoped<IPaymentReconciliationService, PaymentReconciliationService>();
 builder.Services.AddSingleton<IPaymentProvider, UnconfiguredPaymentProvider>();
+builder.Services.AddScoped<PaymentFinanceService>();
+builder.Services.Configure<ErpNextFinanceOptions>(builder.Configuration.GetSection(ErpNextFinanceOptions.SectionName));
+builder.Services.AddHttpClient<ErpNextDraftClient>(client => client.Timeout = TimeSpan.FromSeconds(15))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddScoped<IAssetService, AssetService>();
 builder.Services.AddScoped<IGeneratedAssetPublisher, GeneratedAssetPublisher>();
 // Music Studio reference selection (#708 criteria 3-4): read-only asset authorization evidence

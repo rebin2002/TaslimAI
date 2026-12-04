@@ -7,6 +7,7 @@ using Taslim.Api.AcademicIntegration.Persistence;
 using Taslim.Api.Autopilot;
 using Taslim.Api.Benchmarking;
 using Taslim.Api.Domain;
+using Taslim.Api.Finance;
 using Taslim.Api.Movies;
 using Taslim.Api.Notifications;
 using Taslim.Api.Operations;
@@ -71,6 +72,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         public DbSet<CheckoutSession> CheckoutSessions => Set<CheckoutSession>();
         public DbSet<PaymentAttempt> PaymentAttempts => Set<PaymentAttempt>();
         public DbSet<PaymentEvent> PaymentEvents => Set<PaymentEvent>();
+        public DbSet<FinancePayment> FinancePayments => Set<FinancePayment>();
         public DbSet<PaymentRefund> PaymentRefunds => Set<PaymentRefund>();
         public DbSet<SubscriptionLifecycleEvent> SubscriptionLifecycleEvents => Set<SubscriptionLifecycleEvent>();
         public DbSet<PaymentReconciliationRecord> PaymentReconciliationRecords => Set<PaymentReconciliationRecord>();
@@ -165,6 +167,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
+        builder.ApplyConfiguration(new FinancePaymentConfiguration());
 
         builder.Entity<ApplicationUser>(entity =>
         {

@@ -1,0 +1,40 @@
+.finance-page { display: grid; gap: 1rem; }
+.finance-page h2 { font-size: 1.15rem; font-weight: 650; }
+.finance-page .account-card { min-width: 0; }
+.finance-heading, .finance-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .75rem;
+  align-items: center;
+  justify-content: space-between;
+}
+.finance-pagination { margin-block-start: 1rem; justify-content: center; }
+.finance-table { margin-block-start: 1rem; }
+.finance-table th, .finance-table td { font-size: .875rem; }
+.finance-form {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: .8rem 1rem;
+  margin-block-start: 1rem;
+}
+fieldset.finance-form { padding-block-start: .7rem; border-block-start: 1px solid var(--line); }
+.finance-form legend { font-weight: 650; padding-inline-end: .65rem; }
+.finance-form label { display: grid; gap: .35rem; font-size: .875rem; }
+.finance-form input:not([type=checkbox]) {
+  min-width: 0;
+  width: 100%;
+  padding: .55rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+  color: var(--ink);
+  background: var(--surface, transparent);
+}
+.finance-form .finance-check { display: flex; align-items: center; min-height: 2.5rem; gap: .5rem; }
+.finance-page button:disabled { cursor: default; opacity: .55; }
+.finance-page button:focus-visible, .finance-page input:focus-visible, .finance-page [tabindex]:focus-visible {
+  outline: 2px solid var(--blue); outline-offset: 2px;
+}
+@media (max-width: 40rem) {
+  .finance-form > label:not(.finance-check) { flex-basis: 100%; }
+}

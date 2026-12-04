@@ -4654,6 +4654,88 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("WorkspaceMembers");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Finance.FinancePayment", b =>
+                {
+                    b.Property<Guid>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("DraftLinkedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DraftName")
+                        .HasMaxLength(140)
+                        .HasColumnType("character varying(140)");
+
+                    b.Property<DateTime?>("DraftRequestedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DraftRequestedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal?>("FeeIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<decimal>("GrossIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<decimal?>("GrossUsd")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<decimal?>("IqdPerUsd")
+                        .HasPrecision(18, 6)
+                        .HasColumnType("numeric(18,6)");
+
+                    b.Property<decimal?>("NetIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<Guid>("PaymentEventId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PaymentReference")
+                        .IsRequired()
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<DateOnly?>("PayoutDate")
+                        .HasColumnType("date");
+
+                    b.Property<DateTime?>("PayoutMatchedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("PayoutMatchedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PayoutReference")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<string>("RateSource")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<DateTime>("VerifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("PaymentId");
+
+                    b.HasIndex("PaymentEventId")
+                        .IsUnique();
+
+                    b.HasIndex("PaymentReference")
+                        .IsUnique();
+
+                    b.HasIndex("PayoutReference")
+                        .IsUnique();
+
+                    b.HasIndex("VerifiedAt", "PaymentId");
+
+                    b.ToTable("FinancePayments", (string)null);
+                });
+
             modelBuilder.Entity("Taslim.Api.Movies.DirectorAction", b =>
                 {
                     b.Property<Guid>("Id")
@@ -11100,6 +11182,21 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Navigation("User");
 
                     b.Navigation("Workspace");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Finance.FinancePayment", b =>
+                {
+                    b.HasOne("Taslim.Api.Domain.PaymentEvent", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentEventId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Taslim.Api.Domain.PaymentAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.DirectorAction", b =>

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { Activity, ArrowLeft, BarChart3 } from "lucide-react";
+import { AdminFinanceLink } from "@/components/AdminFinanceLink";
 import { AdminPage } from "@/components/AdminPage";
 import { useLocale } from "@/components/LocaleProvider";
 
@@ -38,6 +39,7 @@ export default function AdminCenterPage() {
               </Link>
             </div>
           ))}
+          {user?.isAdmin && <AdminFinanceLink key={user.id} />}
         </nav>
         {user?.isAdmin && <>
           <MusicMarginSetting key={`margin-${user.id}`} />

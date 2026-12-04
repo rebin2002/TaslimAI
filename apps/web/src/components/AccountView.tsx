@@ -19,6 +19,7 @@ import {
   UserRound,
   UsersRound,
 } from "lucide-react";
+import { AdminFinanceLink } from "@/components/AdminFinanceLink";
 import { useAuth } from "@/components/AuthProvider";
 import { localeNames, locales, useLocale } from "@/components/LocaleProvider";
 import { api, type PasswordPolicy } from "@/lib/api";
@@ -228,6 +229,7 @@ function AccountProfileForm() {
 
       <div className="account-section-heading"><div><p className="section-eyebrow">{t("account.resourcesEyebrow")}</p><h2>{t("account.resourcesTitle")}</h2></div></div>
       <div className="account-resource-grid">
+        {user && !user.isAdmin && <AdminFinanceLink key={user.id} />}
         <div className="account-card usage-link-card"><div><h2>{t("account.usageTitle")}</h2><p>{t("account.usageSubtitle")}</p></div><Link className="secondary-button" href="/account/usage"><BarChart3 size={15} /> {t("account.viewUsage")}</Link></div>
         <div className="account-card usage-link-card"><div><h2>{t("account.billingTitle")}</h2><p>{t("account.billingSubtitle")}</p></div><Link className="secondary-button" href="/account/billing"><CreditCard size={15} /> {t("account.viewBilling")}</Link></div>
         <div className="account-card privacy-card"><div className="card-title"><span className="card-title-icon teal"><FileKey2 size={17} /></span><div><h2>{t("account.privacyTitle")}</h2><p>{t("account.privacySubtitle")}</p></div></div><p>{t("account.privacyExplanation")}</p></div>

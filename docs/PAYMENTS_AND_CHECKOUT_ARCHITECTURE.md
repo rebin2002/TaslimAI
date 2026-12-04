@@ -56,3 +56,35 @@ The first production integration should create a provider customer reference, cr
 ## Validation
 
 The API test suite covers disabled checkout, idempotent payment attempts, failed-payment state, append-only refunds, signed webhook processing, and webhook replay protection. The web suite covers the existing regression set and the production build. EF Core migration generation and model validation must be run against the API project directly because the repository intentionally contains project files rather than a solution file.
+
+## Finance and ERPNext
+
+In **Account → Admin Center → Finance**, the configured platform owner can grant a confirmed TaslimAI account any combination of view access, payout reconciliation and ERPNext draft creation. Both write permissions require view access. Finance-only staff can open Finance from their Account page. The owner can revoke access from the same screen. The API checks stored permissions on each request.
+
+### From a collection to the books
+
+1. The payment service matches a signed Wayl payment event to its local attempt and independently verifies the provider reference, IQD amount, currency, completion time and availability of funds. The payment and its Finance receipt commit together. The Finance list starts with qualifying new collections. Public checkout activation is a separate integration step.
+2. Open the collection in Finance and enter the documented exchange rate in **IQD per USD** and its source. The draft uses the provider's completion date in UTC. Confirm this date against the accounting period during ERPNext review, especially for collections near local midnight. The draft debits the USD Wayl clearing asset and credits the USD customer-advances liability. This records money collected for future services. Service delivery and revenue recognition are separate events.
+3. The ERPNext document uses the same immutable payment identity on every retry. Taslim verifies the company, amounts and both journal lines before linking the draft. If a response is interrupted, retry with the original rate and source. A conflicting document requires investigation in ERPNext.
+4. On receipt of the Wayl settlement report, enter the matching statement line reference, payout date, net IQD and fee. Net plus fee must equal the gross collection. For a payout covering multiple payments, each payment needs its identifiable statement line. The match is recorded in TaslimAI. Review and submit the journal in ERPNext, where general ledger postings and financial statements are maintained. The payout match alone does not post bank movement or fees.
+
+### Configure the draft connector
+
+Use a dedicated ERPNext integration user on `taslimai.frappe.cloud`. Grant read access to the TaslimAI Company and the two mapped Account records, alongside read and create access to Journal Entry. Use an account scoped to the intended company and keep document submission with accounting staff. This adapter targets Frappe v16's document API.
+
+| API service setting | Value to supply |
+| --- | --- |
+| `Finance__ErpNext__Enabled` | Defaults to false. Enable after confirming the integration account and ledgers. |
+| `Finance__ErpNext__SiteUrl` | `https://taslimai.frappe.cloud` |
+| `Finance__ErpNext__Company` | Exact name of the TaslimAI Company with USD as its default currency |
+| `Finance__ErpNext__ClearingAccount` | Exact name of the active USD posting ledger for Wayl clearing under Assets |
+| `Finance__ErpNext__CustomerCreditsAccount` | Exact name of the active USD posting ledger for customer advances under Liabilities |
+| `Finance__ErpNext__ApiKey`, `Finance__ErpNext__ApiSecret` | Integration user's credentials, held in the API service's secret settings |
+
+The collection workflow can be rehearsed with the real TaslimAI API, a disposable database and local Wayl and Frappe test doubles:
+
+```sh
+dotnet test apps/api.Tests/Taslim.Api.Tests.csproj --filter FullyQualifiedName~FinancePaymentWorkflowIntegrationTests
+```
+
+The test checks a pending settlement, a verified payment, a replay, recovery after ERPNext saves a draft and loses its response, and a payout with a processing fee.

@@ -9,6 +9,7 @@ using Npgsql;
 using Taslim.Api.Authorization;
 using Taslim.Api.Billing;
 using Taslim.Api.Domain;
+using Taslim.Api.Finance;
 using Taslim.Api.Notifications;
 using Taslim.Api.Persistence;
 
@@ -834,6 +835,7 @@ public sealed class PaymentWebhookService(
         CheckoutSession? settlementCheckoutSession = null;
         IPaymentSettlementVerifier? settlementVerifier = null;
         var settlementVerified = false;
+        DateTime? providerCompletedAt = null;
         PaymentAttempt? refundAttempt = null;
         CheckoutSession? refundCheckoutSession = null;
         IPaymentRefundVerifier? refundVerifier = null;
@@ -948,6 +950,7 @@ public sealed class PaymentWebhookService(
                         return new(false, false, "PAYMENT_SETTLEMENT_UNVERIFIED", pendingEvent.Id,
                             verification.Reason ?? "The authenticated provider lookup did not confirm a matching completed payment with final funds available.");
                     }
+                    providerCompletedAt = verification.CompletedAt;
                     retryableSettlementVerificationFailure = false;
                 }
 
@@ -1161,6 +1164,21 @@ public sealed class PaymentWebhookService(
                             refundReference,
                             cancellationToken);
                         break;
+                }
+
+                if (parsed.Type == PaymentEventType.PaymentSucceeded && linkedAttempt is not null && providerCompletedAt is DateTime completed
+                    && string.Equals(provider.Key, "wayl", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(linkedAttempt.Currency, "IQD", StringComparison.OrdinalIgnoreCase)
+                    && linkedAttempt.Amount is > 0 and <= int.MaxValue && decimal.Truncate(linkedAttempt.Amount) == linkedAttempt.Amount)
+                {
+                    db.FinancePayments.Add(new FinancePayment
+                    {
+                        PaymentId = linkedAttempt.Id,
+                        PaymentEventId = paymentEvent.Id,
+                        PaymentReference = parsed.ProviderPaymentReference!.Trim(),
+                        VerifiedAt = completed.Kind == DateTimeKind.Local ? completed.ToUniversalTime() : DateTime.SpecifyKind(completed, DateTimeKind.Utc),
+                        GrossIqd = linkedAttempt.Amount,
+                    });
                 }
 
                 paymentEvent.WorkspaceId = parsed.WorkspaceId;
