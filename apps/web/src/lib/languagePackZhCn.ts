@@ -40,6 +40,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { code: "module-untranslated", scope: "module", module: "movieQc", note: "0 of 6 keys; served by the English fallback." },
     ],
     coverage: [
+      { namespace: "adminEmail", translated: 8, total: 8 },
       { namespace: "chat", translated: 4, total: 80 },
       { namespace: "movie", translated: 36, total: 151 },
       { namespace: "movieDeep", translated: 10, total: 92 },
@@ -52,6 +53,14 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     ],
   },
   translations: {
+    "adminEmail.title": "确认管理员邮箱",
+    "adminEmail.account": "请确认 {email} 是您在 Taslim 使用的管理员邮箱。",
+    "adminEmail.confirm": "确认邮箱",
+    "adminEmail.signInHint": "请使用收到邮件的账户登录，再在当前浏览器中重新打开邮件里的原始链接。",
+    "adminEmail.invalid": "此链接无法确认您的邮箱。请使用收到邮件的账户登录，再打开邮件里的原始链接。如果链接已过期，请联系 Taslim 团队获取新链接。",
+    "adminEmail.success": "邮箱已确认。您现在可以打开管理中心。",
+    "adminEmail.already": "您当前登录的账户（{email}）已拥有管理员权限。",
+    "adminEmail.open": "打开管理中心",
     "chat.spendingLimitError": "这条回复的费用将超出你的支出限额。",
     "chat.priceUnavailableError": "Taslim 暂时无法确认这条回复的最高费用。",
     "chat.pendingSpendError": "之前的部分费用尚未确认。费用确认后，Taslim 就能核算你的剩余预算。",

@@ -39,6 +39,7 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       { source: "/(.*)", headers: securityHeaders },
+      { source: "/account/confirm-admin-email", headers: [{ key: "Referrer-Policy", value: "no-referrer" }] },
       {
         source: "/reset-password",
         headers: [

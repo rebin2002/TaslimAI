@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
@@ -38,7 +38,8 @@ type OnboardingStep = "preferences" | "tour" | "workflow";
 
 export function OnboardingGate() {
   const { user } = useAuth();
-  const isOpen = Boolean(user && shouldShowOnboarding(user));
+  const pathname = usePathname();
+  const isOpen = pathname !== "/account/confirm-admin-email" && Boolean(user && shouldShowOnboarding(user));
   const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {

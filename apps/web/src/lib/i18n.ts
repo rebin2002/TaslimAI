@@ -16,6 +16,14 @@ export const localeTags: Record<Locale, string> = {
 
 export const translations: Record<Locale, Record<string, string>> = {
   en: {
+    "adminEmail.title": "Confirm your administrator email",
+    "adminEmail.account": "Confirm that {email} is the email address for your Taslim administrator account.",
+    "adminEmail.confirm": "Confirm email address",
+    "adminEmail.signInHint": "Sign in with the account that received the email, then open the original email link again in this browser.",
+    "adminEmail.invalid": "This link could not confirm your email. Open the original link while signed in to the account that received it. If it has expired, ask your Taslim operator for a new link.",
+    "adminEmail.success": "Email confirmed. You can now open the Admin Center.",
+    "adminEmail.already": "Your signed-in account ({email}) already has administrator access.",
+    "adminEmail.open": "Open Admin Center",
     "chat.spendingLimitError": "This reply would exceed your spending limit.",
     "chat.priceUnavailableError": "Taslim couldn’t confirm a maximum price for this reply.",
     "chat.pendingSpendError": "The cost of earlier work is still unconfirmed. Taslim can check your remaining budget once that cost is known.",
@@ -1219,6 +1227,14 @@ export const translations: Record<Locale, Record<string, string>> = {
   },
 
   ar: {
+    "adminEmail.title": "تأكيد البريد الإلكتروني لحساب المسؤول",
+    "adminEmail.account": "أكّد أن {email} هو البريد الإلكتروني لحساب المسؤول الخاص بك في تسليم.",
+    "adminEmail.confirm": "تأكيد البريد الإلكتروني",
+    "adminEmail.signInHint": "سجّل الدخول بالحساب الذي تلقّى الرسالة، ثم افتح الرابط الأصلي الوارد في الرسالة مرة أخرى في هذا المتصفح.",
+    "adminEmail.invalid": "تعذّر تأكيد بريدك الإلكتروني باستخدام هذا الرابط. افتح الرابط الأصلي وأنت مسجّل الدخول بالحساب الذي تلقّى الرسالة. إذا انتهت صلاحية الرابط، فاطلب رابطًا جديدًا من فريق تسليم.",
+    "adminEmail.success": "تم تأكيد بريدك الإلكتروني. يمكنك الآن فتح مركز الإدارة.",
+    "adminEmail.already": "يملك حسابك الحالي ({email}) صلاحية المسؤول بالفعل.",
+    "adminEmail.open": "فتح مركز الإدارة",
     "chat.spendingLimitError": "ستتجاوز تكلفة هذا الرد حد الإنفاق المتاح لك.",
     "chat.priceUnavailableError": "تعذّر على تسليم تأكيد الحد الأقصى لتكلفة هذا الرد.",
     "chat.pendingSpendError": "لم تتأكد بعد تكلفة بعض الطلبات السابقة. عند تأكيدها، يمكن لتسليم حساب المبلغ المتبقي ضمن حد الإنفاق.",
@@ -2256,6 +2272,14 @@ export const translations: Record<Locale, Record<string, string>> = {
   },
 
   ku: {
+    "adminEmail.title": "پشتڕاستکردنەوەی ئیمەیڵی بەڕێوەبەر",
+    "adminEmail.account": "پشتڕاستی بکەرەوە کە {email} ئیمەیڵی هەژماری بەڕێوەبەریتە لە تەسلیم.",
+    "adminEmail.confirm": "ئیمەیڵەکە پشتڕاست بکەرەوە",
+    "adminEmail.signInHint": "بەو هەژمارە بچۆ ژوورەوە کە ئیمەیڵەکەی بۆ نێردراوە، پاشان لە هەمان وێبگەڕدا دووبارە بەستەرە ڕەسەنەکەی ناو ئیمەیڵەکە بکەرەوە.",
+    "adminEmail.invalid": "بەم بەستەرە ئیمەیڵەکەت پشتڕاست نەکرایەوە. بەو هەژمارە بچۆ ژوورەوە کە ئیمەیڵەکەی بۆ نێردراوە و بەستەرە ڕەسەنەکە بکەرەوە. ئەگەر ماوەکەی بەسەرچووە، داوای بەستەرێکی نوێ لە تیمی تەسلیم بکە.",
+    "adminEmail.success": "ئیمەیڵەکەت پشتڕاست کرایەوە. ئێستا دەتوانیت ناوەندی بەڕێوەبردن بکەیتەوە.",
+    "adminEmail.already": "هەژمارەکەی ئێستات ({email}) پێشتر دەسەڵاتی بەڕێوەبەرێتی پێدراوە.",
+    "adminEmail.open": "ناوەندی بەڕێوەبردن بکەرەوە",
     "chat.spendingLimitError": "تێچووی ئەم وەڵامە لە سنووری خەرجییەکەت تێدەپەڕێت.",
     "chat.priceUnavailableError": "تەسلیم نەیتوانی زۆرترین تێچووی ئەم وەڵامە پشتڕاست بکاتەوە.",
     "chat.pendingSpendError": "تێچووی هەندێک لە داواکارییەکانی پێشوو هێشتا پشتڕاست نەکراوەتەوە. دوای پشتڕاستکردنەوە، تەسلیم دەتوانێت بڕی ماوەی بودجەکەت دیاری بکات.",

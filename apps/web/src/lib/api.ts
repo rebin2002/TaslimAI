@@ -1753,6 +1753,12 @@ export const api = {
     }, true),
   me: () => request<AuthResponse>("/api/auth/me"),
   passwordPolicy: () => request<PasswordPolicy>("/api/auth/password-policy"),
+  confirmAdminEmail: async (token: string) => {
+    const result = await request<{ success: boolean }>("/api/auth/admin-email/confirm", { method: "POST", body: JSON.stringify({ token }) }, true);
+    if (result?.success !== true) throw new ApiError(502, "Email confirmation could not be verified.");
+    csrfToken = null;
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(AUTH_SESSION_ROTATED_EVENT));
+  },
   requestPasswordReset: (input: PasswordResetRequestInput) => request<{ message: string }>("/api/auth/password/forgot", { method: "POST", body: JSON.stringify(input) }, true),
   resetPassword: (input: PasswordResetInput) => request<{ success: boolean }>("/api/auth/password/reset", { method: "POST", body: JSON.stringify(input) }, true),
   register: async (input: RegisterInput) => { const result = await request<AuthResponse>("/api/auth/register", { method: "POST", body: JSON.stringify(input) }, true); csrfToken = null; clearMovieWorkspaceRequests(); await csrf(true); return result; },

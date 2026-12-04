@@ -44,7 +44,16 @@ using Taslim.Api.Upscaling;
 using Taslim.Api.Video;
 using FileSettings = Taslim.Api.Files.FileOptions;
 
-var builder = WebApplication.CreateBuilder(args);
+var sendAdminConfirmation = args is ["send-admin-confirmation", ..];
+if (sendAdminConfirmation && (args.Length != 2 || string.IsNullOrWhiteSpace(args[1])))
+{
+    Console.Error.WriteLine("Usage: dotnet Taslim.Api.dll send-admin-confirmation <email>");
+    Environment.ExitCode = 2;
+    return;
+}
+
+var builder = WebApplication.CreateBuilder(sendAdminConfirmation ? Array.Empty<string>() : args);
+if (sendAdminConfirmation) builder.Logging.ClearProviders();
 var isProduction = builder.Environment.IsProduction();
 
 builder.Services.AddControllersWithViews(options =>
@@ -158,6 +167,8 @@ builder.Services.AddRateLimiter(RateLimiting.Configure);
 builder.Services.Configure<PasswordRecoveryOptions>(builder.Configuration.GetSection("PasswordRecovery"));
 builder.Services.Configure<SmtpEmailOptions>(builder.Configuration.GetSection("Email"));
 builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+builder.Services.AddSingleton<AdminEmailConfirmationTokens>();
+builder.Services.AddScoped<AdminEmailConfirmationSender>();
 builder.Services.AddSingleton<PasswordRecoveryAccountLimiter>();
 builder.Services.AddScoped<PasswordRecoveryAdmissionFilter>();
 builder.Services.AddScoped<PasswordResetOutboxService>();
@@ -646,6 +657,24 @@ builder.Services.AddSingleton<IFileStorageService>(services =>
 });
 var app = builder.Build();
 ProductionConfigurationValidator.Validate(app.Configuration, app.Environment);
+
+if (sendAdminConfirmation)
+{
+    try
+    {
+        await using var scope = app.Services.CreateAsyncScope();
+        var sender = scope.ServiceProvider.GetRequiredService<AdminEmailConfirmationSender>();
+        await sender.SendAsync(args[1], CancellationToken.None);
+        Console.WriteLine("SMTP accepted the administrator confirmation email.");
+    }
+    catch (Exception)
+    {
+        Console.Error.WriteLine("Could not verify SMTP acceptance for the administrator confirmation email.");
+        Environment.ExitCode = 1;
+    }
+    await app.DisposeAsync();
+    return;
+}
 
 // Must run before exception handling, CORS, authentication, and antiforgery
 // so Request.IsHttps reflects Railway's external HTTPS request.
