@@ -76,7 +76,8 @@ test("an expired link displays the next step without offering to submit it again
   const requests = await mockSession(page, true, false);
   await page.goto(path + "#token=" + token);
   await page.getByRole("button", { name: "Confirm email address" }).click();
-  await expect(page.getByRole("alert")).toContainText("ask your Taslim operator for a new link");
+  const panel = page.getByRole("region", { name: "Confirm your administrator email" });
+  await expect(panel.getByRole("alert")).toContainText("ask your Taslim operator for a new link");
   await expect(page.getByRole("button", { name: "Confirm email address" })).toHaveCount(0);
   expect(requests).toHaveLength(1);
 });
