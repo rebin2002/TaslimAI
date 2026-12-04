@@ -68,6 +68,17 @@ In **Account → Admin Center → Finance**, the configured platform owner can g
 3. The ERPNext document uses the same immutable payment identity on every retry. Taslim verifies the company, amounts and both journal lines before linking the draft. If a response is interrupted, retry with the original rate and source. A conflicting document requires investigation in ERPNext.
 4. On receipt of the Wayl settlement report, enter the matching statement line reference, payout date, net IQD and fee. Net plus fee must equal the gross collection. For a payout covering multiple payments, each payment needs its identifiable statement line. The match is recorded in TaslimAI. Review and submit the journal in ERPNext, where general ledger postings and financial statements are maintained. The payout match alone does not post bank movement or fees.
 
+### Match a Wayl statement to a bank entry
+
+Open **Finance → Wayl settlements**. Each batch supports up to 100 source lines and one bank entry. View access allows inspection. Reconciliation access allows recording a statement, matching bank evidence and voiding an incorrect entry.
+
+1. In Finance, match each verified collection to its individual Wayl statement line. Record the line reference, payout date, net and fee. Choose the same payout date when assembling the statement. A refund can appear on a later statement than its original collection.
+2. Enter the settlement statement reference, payout date and the net movement printed on the statement. Select the matched collections and verified refunds that the statement identifies. Finance displays **gross collections − collection fees − verified refunds** alongside the reported net. Refunds have their own provider references. Only a signed event confirmed by an authenticated Wayl refund readback supplies refund evidence. The verification time records when TaslimAI observed the refund.
+3. When the bank entry arrives, record its reference, date and signed net movement. Use whole IQD for each amount. A deposit is positive, a debit is negative and a zero-net statement is supported. For example, 150,000 IQD collected less 3,000 IQD in fees and 20,000 IQD in refunds gives 127,000 IQD. If the statement reports 127,000 IQD and the bank records 126,500 IQD, the bank difference is −500 IQD. An entry remains in review when either comparison differs.
+4. Finance records the operator and date for each action. A collection, refund or bank reference can belong to only one active batch. To correct a saved entry, void it with a reason and supporting reference, then enter the replacement. The original batch and its evidence remain visible.
+
+This register records statement and bank evidence in TaslimAI. Recording a match does not initiate a refund, move money, create an ERPNext journal, or enable public checkout. The register can be empty until eligible records arrive. Older refunds without a verified Finance receipt require separate review.
+
 ### Configure the draft connector
 
 Use a dedicated ERPNext integration user on `taslimai.frappe.cloud`. Grant read access to the TaslimAI Company and the two mapped Account records, alongside read and create access to Journal Entry. Use an account scoped to the intended company and keep document submission with accounting staff. This adapter targets Frappe v16's document API.

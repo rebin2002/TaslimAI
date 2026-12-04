@@ -4736,6 +4736,49 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("FinancePayments", (string)null);
                 });
 
+            modelBuilder.Entity("Taslim.Api.Finance.FinanceRefund", b =>
+                {
+                    b.Property<Guid>("RefundId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("AmountIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<Guid>("PaymentEventId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PaymentReference")
+                        .IsRequired()
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<string>("RefundReference")
+                        .IsRequired()
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<DateTime>("VerifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("RefundId");
+
+                    b.HasIndex("PaymentEventId")
+                        .IsUnique();
+
+                    b.HasIndex("PaymentId");
+
+                    b.HasIndex("RefundReference")
+                        .IsUnique();
+
+                    b.HasIndex("VerifiedAt", "RefundId");
+
+                    b.ToTable("FinanceRefunds", (string)null);
+                });
+
             modelBuilder.Entity("Taslim.Api.Finance.ProviderBill", b =>
                 {
                     b.Property<Guid>("Id")
@@ -4957,6 +5000,167 @@ namespace Taslim.Api.Persistence.Migrations
                         .IsUnique();
 
                     b.ToTable("ProviderWalletStatements", (string)null);
+                });
+
+            modelBuilder.Entity("Taslim.Api.Finance.WaylSettlement", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateOnly?>("BankDate")
+                        .HasColumnType("date");
+
+                    b.Property<string>("BankKey")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<DateTime?>("BankMatchedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("BankMatchedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal?>("BankNetIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<string>("BankReference")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("FeeIqd")
+                        .HasPrecision(20)
+                        .HasColumnType("numeric(20,0)");
+
+                    b.Property<decimal>("GrossIqd")
+                        .HasPrecision(20)
+                        .HasColumnType("numeric(20,0)");
+
+                    b.Property<DateOnly>("PayoutDate")
+                        .HasColumnType("date");
+
+                    b.Property<decimal>("RefundIqd")
+                        .HasPrecision(20)
+                        .HasColumnType("numeric(20,0)");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("StatementKey")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<decimal>("StatementNetIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<string>("StatementReference")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<string>("VoidEvidence")
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<string>("VoidReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<DateTime?>("VoidedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("VoidedBy")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BankKey")
+                        .IsUnique()
+                        .HasFilter("\"BankKey\" IS NOT NULL AND \"VoidedAt\" IS NULL");
+
+                    b.HasIndex("RequestId")
+                        .IsUnique();
+
+                    b.HasIndex("StatementKey")
+                        .IsUnique()
+                        .HasFilter("\"VoidedAt\" IS NULL");
+
+                    b.HasIndex("PayoutDate", "Id");
+
+                    b.ToTable("WaylSettlements", (string)null);
+                });
+
+            modelBuilder.Entity("Taslim.Api.Finance.WaylSettlementLine", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("AmountIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<Guid?>("CollectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<decimal>("FeeIqd")
+                        .HasPrecision(18)
+                        .HasColumnType("numeric(18,0)");
+
+                    b.Property<Guid>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PaymentReference")
+                        .IsRequired()
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.Property<Guid?>("RefundId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("ReleasedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("SettlementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("SourceReference")
+                        .IsRequired()
+                        .HasMaxLength(240)
+                        .HasColumnType("character varying(240)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CollectionId")
+                        .IsUnique()
+                        .HasFilter("\"CollectionId\" IS NOT NULL AND \"ReleasedAt\" IS NULL");
+
+                    b.HasIndex("RefundId")
+                        .IsUnique()
+                        .HasFilter("\"RefundId\" IS NOT NULL AND \"ReleasedAt\" IS NULL");
+
+                    b.HasIndex("SettlementId");
+
+                    b.ToTable("WaylSettlementLines", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_WaylSettlementLines_OneSource", "(\"CollectionId\" IS NULL AND \"RefundId\" IS NOT NULL) OR (\"CollectionId\" IS NOT NULL AND \"RefundId\" IS NULL)");
+                        });
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.DirectorAction", b =>
@@ -11422,6 +11626,46 @@ namespace Taslim.Api.Persistence.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("Taslim.Api.Finance.FinanceRefund", b =>
+                {
+                    b.HasOne("Taslim.Api.Domain.PaymentEvent", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentEventId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Taslim.Api.Domain.PaymentAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Taslim.Api.Domain.PaymentRefund", null)
+                        .WithMany()
+                        .HasForeignKey("RefundId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Taslim.Api.Finance.WaylSettlementLine", b =>
+                {
+                    b.HasOne("Taslim.Api.Finance.FinancePayment", null)
+                        .WithMany()
+                        .HasForeignKey("CollectionId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Taslim.Api.Finance.FinanceRefund", null)
+                        .WithMany()
+                        .HasForeignKey("RefundId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Taslim.Api.Finance.WaylSettlement", null)
+                        .WithMany("Lines")
+                        .HasForeignKey("SettlementId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Taslim.Api.Movies.DirectorAction", b =>
                 {
                     b.HasOne("Taslim.Api.Movies.DirectorProposal", "Proposal")
@@ -13825,6 +14069,11 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Navigation("Members");
 
                     b.Navigation("Projects");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Finance.WaylSettlement", b =>
+                {
+                    b.Navigation("Lines");
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.DirectorAction", b =>
