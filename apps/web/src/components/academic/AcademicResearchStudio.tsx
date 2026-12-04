@@ -71,38 +71,15 @@ function academicOwnerKey(principal: AcademicDraftPrincipal): string {
 }
 
 export function AcademicResearchStudio({ initialState, initialProjectId }: AcademicResearchStudioProps = {}) {
-  const { user, workspace, refresh } = useAuth();
+  const { user, workspace } = useAuth();
 
   const principal = useMemo(
     () => ({ userId: user?.id ?? null, workspaceId: workspace?.id ?? null }),
     [user?.id, workspace?.id],
   );
 
-  // A second tab signing in as another student replaces the shared cookie-backed
-  // session without touching this tab's in-memory tree. Revalidate on foreground
-  // so the identity-keyed remount below happens on the next render rather than
-  // only after a reload; the academic surface itself still makes no other call.
-  useEffect(() => {
-    let inFlight = false;
-    const revalidate = () => {
-      if (typeof document === "undefined" || document.visibilityState !== "visible" || inFlight) return;
-      inFlight = true;
-      void Promise.resolve().then(() => refresh()).finally(() => {
-        inFlight = false;
-      });
-    };
-    if (typeof document === "undefined") return;
-    document.addEventListener("visibilitychange", revalidate);
-    window.addEventListener("focus", revalidate);
-    return () => {
-      document.removeEventListener("visibilitychange", revalidate);
-      window.removeEventListener("focus", revalidate);
-    };
-  }, [refresh]);
-
-  // Identity-keyed subtree: the workspace state is not merely cleared, it is
-  // unmounted, so no child component keeps an input buffer of the previous
-  // student's private brief.
+  // AuthProvider revalidates the shared session when the tab returns. A confirmed
+  // owner change discards every input buffer belonging to the previous student.
   return <AcademicWorkspace key={JSON.stringify([academicOwnerKey(principal), initialProjectId])} principal={principal} initialState={initialState} initialProjectId={initialProjectId} />;
 }
 

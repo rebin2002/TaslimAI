@@ -47,7 +47,7 @@ function syntheticMemory(workspaceId: string, id: string, content: string) {
   }];
 }
 
-test("revalidates private memories after a cross-tab account switch", async ({ browser, testUser }) => {
+test("preserves an unsaved memory on tab return and clears it when the account changes", async ({ browser, testUser }) => {
   const context = await browser.newContext();
   let currentSession = sessionA;
 
@@ -88,6 +88,26 @@ test("revalidates private memories after a cross-tab account switch", async ({ b
     const page = await context.newPage();
     await page.goto("/account/memory");
     await expect(page.getByText("SYNTHETIC_USER_A_PRIVATE_MEMORY", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Edit memory" }).click();
+    const content = page.getByRole("textbox", { name: "What should Taslim remember?" });
+    await content.fill("Unsaved note for account A");
+    let finishCheck!: () => void;
+    const checkGate = new Promise<void>((resolve) => { finishCheck = resolve; });
+    await page.route("**/api/auth/me", async (route) => {
+      await checkGate;
+      await route.fulfill({ json: sessionA });
+    }, { times: 1 });
+    try {
+      const checking = page.waitForRequest("**/api/auth/me");
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await checking;
+      await expect(content).toBeHidden();
+      await page.keyboard.press("Escape");
+    } finally {
+      finishCheck();
+    }
+    await expect(content).toBeVisible();
+    await expect(content).toHaveValue("Unsaved note for account A");
 
     // A second same-origin tab can replace the shared cookie-backed session
     // without changing this tab's in-memory AuthProvider state. Model that
@@ -97,6 +117,7 @@ test("revalidates private memories after a cross-tab account switch", async ({ b
 
     await expect(page.getByText("SYNTHETIC_USER_A_PRIVATE_MEMORY", { exact: true })).toHaveCount(0);
     await expect(page.getByText("SYNTHETIC_USER_B_PRIVATE_MEMORY", { exact: true })).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
   } finally {
     await context.close();
   }

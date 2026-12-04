@@ -7,7 +7,7 @@
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AuthResponse, LoginInput } from "@/lib/api";
+import type { AuthResponse } from "@/lib/api";
 
 const harness = vi.hoisted(() => {
   class TestApiError extends Error {
@@ -47,6 +47,8 @@ vi.mock("@/components/LocaleProvider", () => ({ useLocale: () => localeHarness }
 vi.mock("next/navigation", () => ({ useRouter: () => routerHarness, usePathname: () => routerHarness.pathname }));
 
 import { AuthProvider, useAuth } from "./AuthProvider";
+import { ProtectedPage } from "./ProtectedPage";
+import { assertPrivateReadAllowed, trackSessionRead } from "@/lib/sessionReadLifecycle";
 
 type SessionListener = (event: MessageEvent) => void;
 const channelPeers = new Map<string, Set<SyntheticBroadcastChannel>>();
@@ -104,18 +106,27 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const probes = new Map<string, { signIn: (input: LoginInput) => Promise<void>; signOut: () => Promise<void>; refresh: () => Promise<void> }>();
+const probes = new Map<string, ReturnType<typeof useAuth>>();
 const readControllers: Array<{ userId: string | null; controller: AbortController }> = [];
+function DraftEditor() {
+  const [draft, setDraft] = useState("");
+  return <textarea aria-label="Draft" value={draft} onInput={(event) => setDraft(event.currentTarget.value)} />;
+}
+
 function PrivateProbe({ tab }: Readonly<{ tab: string }>) {
-  const { user, signIn, signOut, refresh } = useAuth();
+  const auth = useAuth();
+  const { user } = auth;
   const [privateMarker] = useState(() => user ? `PRIVATE_${user.id}` : "SIGNED_OUT");
   useEffect(() => {
     const controller = new AbortController();
     readControllers.push({ userId: user?.id ?? null, controller });
     return () => controller.abort();
   }, [user?.id]);
-  probes.set(tab, { signIn, signOut, refresh });
-  return <div data-testid={tab}>{user ? privateMarker : "SIGNED_OUT"}</div>;
+  probes.set(tab, auth);
+  return <>
+    <div data-testid={tab}>{user ? privateMarker : "SIGNED_OUT"}</div>
+    <ProtectedPage><DraftEditor /></ProtectedPage>
+  </>;
 }
 
 const roots: Root[] = [];
@@ -141,6 +152,18 @@ function tabText(tab: string) {
 
 function privateContentBoundary(tab: string) {
   return containers.get(tab)?.querySelector<HTMLElement>("[data-auth-private-content]") ?? null;
+}
+
+function draftEditor(tab: string) {
+  return containers.get(tab)?.querySelector("textarea");
+}
+
+function typeDraft(tab: string, text: string) {
+  const editor = draftEditor(tab)!;
+  act(() => {
+    editor.value = text;
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
 }
 
 beforeEach(() => {
@@ -224,19 +247,30 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-initial")).toBe("PRIVATE_account-a");
   });
 
-  it("hides private component state while focus revalidation is pending, then restores a still-valid session", async () => {
+  it("preserves an unsaved protected editor across a tab switch after confirming the same account", async () => {
     const validSessionProbe = deferred<AuthResponse>();
     await mountTab("tab-a");
-    expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    const originalSession = probes.get("tab-a")!;
+    typeDraft("tab-a", "Unsaved literature review");
+    const pendingRead = trackSessionRead();
     harness.me.mockReset().mockReturnValue(validSessionProbe.promise);
 
     await act(async () => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(harness.me).not.toHaveBeenCalled();
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
       window.dispatchEvent(new Event("focus"));
       await flushMicrotasks();
     });
 
-    expect(tabText("tab-a")).toBe("SIGNED_OUT");
-    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+    expect(harness.me).toHaveBeenCalledTimes(1);
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
+    expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
+    expect(pendingRead.signal.aborted).toBe(true);
+    expect(() => assertPrivateReadAllowed("/api/projects")).toThrow();
+    pendingRead.release();
 
     await act(async () => {
       validSessionProbe.resolve(authResponse("account-a"));
@@ -244,6 +278,60 @@ describe("AuthProvider session propagation", () => {
     });
 
     expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    expect(draftEditor("tab-a")?.value).toBe("Unsaved literature review");
+    expect(probes.get("tab-a")?.user).toBe(originalSession.user);
+    expect(probes.get("tab-a")?.workspace).toBe(originalSession.workspace);
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(false);
+    expect(() => assertPrivateReadAllowed("/api/projects")).not.toThrow();
+  });
+
+  it("discards an unsaved editor when returning to a tab under a different account", async () => {
+    await mountTab("tab-a");
+    typeDraft("tab-a", "Private account A draft");
+    harness.serverUserId = "account-b";
+
+    await act(async () => {
+      window.dispatchEvent(new Event("pageshow"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("PRIVATE_account-b");
+    expect(draftEditor("tab-a")?.value).toBe("");
+  });
+
+  it("discards the previous workspace's draft when the same account returns under another workspace", async () => {
+    await mountTab("tab-a");
+    typeDraft("tab-a", "Private workspace draft");
+    const session = authResponse("account-a");
+    session.user.personalWorkspaceId = "replacement-workspace";
+    session.personalWorkspace.id = "replacement-workspace";
+    harness.me.mockResolvedValueOnce(session);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(probes.get("tab-a")?.workspace?.id).toBe("replacement-workspace");
+    expect(draftEditor("tab-a")?.value).toBe("");
+  });
+
+  it("applies updated profile and role data without discarding a draft in the same workspace", async () => {
+    await mountTab("tab-a");
+    typeDraft("tab-a", "Draft before profile update");
+    const session = authResponse("account-a");
+    session.user.displayName = "Updated name";
+    session.personalWorkspace.role = "Member";
+    harness.me.mockResolvedValueOnce(session);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(probes.get("tab-a")?.user?.displayName).toBe("Updated name");
+    expect(probes.get("tab-a")?.workspace?.role).toBe("Member");
+    expect(draftEditor("tab-a")?.value).toBe("Draft before profile update");
   });
 
   it("clears both open private views when one tab observes a revoked server session", async () => {
@@ -267,6 +355,7 @@ describe("AuthProvider session propagation", () => {
     await mountTab("tab-b");
     expect(tabText("tab-a")).toBe("PRIVATE_account-a");
     expect(tabText("tab-b")).toBe("PRIVATE_account-a");
+    typeDraft("tab-b", "Private account A draft");
 
     await act(async () => {
       await probes.get("tab-a")!.signOut();
@@ -274,6 +363,7 @@ describe("AuthProvider session propagation", () => {
     });
     expect(tabText("tab-a")).toBe("SIGNED_OUT");
     expect(tabText("tab-b")).toBe("SIGNED_OUT");
+    expect(draftEditor("tab-b")).toBeNull();
     expect(readControllers.filter((read) => read.userId === "account-a").every((read) => read.controller.signal.aborted)).toBe(true);
 
     await act(async () => {
@@ -283,6 +373,7 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-a")).toBe("PRIVATE_account-b");
     expect(tabText("tab-b")).toBe("PRIVATE_account-b");
     expect(tabText("tab-b")).not.toContain("account-a");
+    expect(draftEditor("tab-b")?.value).toBe("");
   });
 
   it("accepts the legacy storage fallback from an older tab without BroadcastChannel", async () => {
@@ -403,8 +494,9 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-b")).toBe("PRIVATE_account-a");
   });
 
-  it("keeps private state neutral after a network failure until a successful session retry", async () => {
+  it("preserves a hidden draft through a temporary network failure and a successful retry", async () => {
     await mountTab("tab-a");
+    typeDraft("tab-a", "Unsaved during connection loss");
     harness.me.mockRejectedValueOnce(new harness.TestApiError(503, "NETWORK_ERROR"));
 
     await act(async () => {
@@ -412,17 +504,20 @@ describe("AuthProvider session propagation", () => {
       await flushMicrotasks();
     });
 
-    expect(tabText("tab-a")).toBe("SIGNED_OUT");
     expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
     expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
-    expect(readControllers.find((read) => read.userId === "account-a")?.controller.signal.aborted).toBe(true);
+    expect(() => assertPrivateReadAllowed("/api/projects")).toThrow();
 
     await act(async () => {
-      await probes.get("tab-a")!.refresh();
+      const retry = containers.get("tab-a")?.querySelector<HTMLButtonElement>("button");
+      expect(retry?.textContent).toBe("chat.retry");
+      retry!.click();
       await flushMicrotasks();
     });
 
     expect(tabText("tab-a")).toBe("PRIVATE_account-a");
+    expect(draftEditor("tab-a")?.value).toBe("Unsaved during connection loss");
+    expect(privateContentBoundary("tab-a")?.hidden).toBe(false);
   });
 
   it("clears the private view when a successful session response is unreadable", async () => {
@@ -435,5 +530,25 @@ describe("AuthProvider session propagation", () => {
     });
 
     expect(tabText("tab-a")).toBe("SIGNED_OUT");
+  });
+
+  it.each([
+    ["missing account", { personalWorkspace: authResponse("account-a").personalWorkspace }],
+    ["missing workspace", { user: authResponse("account-a").user }],
+    ["blank account ID", { ...authResponse("account-a"), user: { ...authResponse("account-a").user, id: "  " } }],
+    ["mismatched workspace", { user: authResponse("account-a").user, personalWorkspace: authResponse("account-b").personalWorkspace }],
+  ])("closes a previously valid editor after a foreground probe returns a %s", async (_case, response) => {
+    await mountTab("tab-a");
+    typeDraft("tab-a", "Private draft");
+    harness.me.mockResolvedValueOnce(response);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+    });
+
+    expect(tabText("tab-a")).toBe("SIGNED_OUT");
+    expect(draftEditor("tab-a")).toBeNull();
+    expect(() => assertPrivateReadAllowed("/api/projects")).toThrow();
   });
 });

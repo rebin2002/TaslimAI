@@ -105,7 +105,9 @@ export function raiseDialog(handle: DialogHandle): void {
 }
 
 export function isTopDialog(handle: DialogHandle): boolean {
-  return dialogStack[dialogStack.length - 1] === handle;
+  // A retained editor must release its document-level keyboard and focus
+  // handlers while its session boundary is hidden.
+  return dialogStack[dialogStack.length - 1] === handle && !handle.element?.closest?.("[inert], [hidden]");
 }
 
 export function dialogStackSize(): number {
@@ -265,7 +267,7 @@ export function useDialogAccessibility<T extends HTMLElement>(open: boolean, onC
     function handleKeyUp(event: KeyboardEvent) {
       if (event.key !== "Tab" || !trapConsumedTab) return;
       trapConsumedTab = false;
-      event.preventDefault();
+      if (isTopDialog(handle)) event.preventDefault();
     }
 
     document.addEventListener("focusin", handleFocusIn, true);
