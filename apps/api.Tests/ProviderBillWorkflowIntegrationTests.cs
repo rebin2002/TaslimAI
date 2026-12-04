@@ -44,6 +44,12 @@ public sealed class ProviderBillWorkflowIntegrationTests
         using (var denied = await other.GetAsync(Bills))
             Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
 
+        var rights = new { canView = true, canReconcile = true, canCreateDrafts = false,
+            expected = new { canView = false, canReconcile = false, canCreateDrafts = false } };
+        using (var grant = await MusicOwnerMarginApiIntegrationTests.SendWithCsrfAsync(ownerClient, HttpMethod.Put,
+            $"/api/admin/finance/access/{admin.User.Id}", rights))
+            Assert.Equal(HttpStatusCode.OK, grant.StatusCode);
+
         var entry = new { provider = "openai", accountKey, invoiceReference = "TEST-INV-001", invoiceDate = invoiceDay,
             periodStart = start, periodEnd = invoiceDay, evidenceReference = "Test statement 001", billedUsageUsd = 1020m,
             creditUsd = 5m, taxUsd = 20m, otherChargesUsd = 5m,
@@ -74,14 +80,14 @@ public sealed class ProviderBillWorkflowIntegrationTests
         factory.Books.InvoiceDate = invoiceDay;
         var erpPath = $"{Bills}/{id}/erpnext";
         var selection = new { documentName = "TEST-PINV-001" };
-        using (var mismatch = await MusicOwnerMarginApiIntegrationTests.SendWithCsrfAsync(ownerClient, HttpMethod.Post, erpPath, selection))
+        using (var mismatch = await MusicOwnerMarginApiIntegrationTests.SendWithCsrfAsync(other, HttpMethod.Post, erpPath, selection))
             Assert.Equal(HttpStatusCode.Conflict, mismatch.StatusCode);
         factory.Books.Supplier = "Example AI supplier";
-        var partial = await PostAsync(ownerClient, erpPath, selection);
+        var partial = await PostAsync(other, erpPath, selection);
         Assert.Equal(250m, partial.GetProperty("erpOutstandingUsd").GetDecimal());
         Assert.Equal("partiallySettled", partial.GetProperty("erpPaymentStatus").GetString());
         factory.Books.Outstanding = 0;
-        var settled = await PostAsync(ownerClient, erpPath, selection);
+        var settled = await PostAsync(other, erpPath, selection);
         Assert.Equal(0m, settled.GetProperty("erpOutstandingUsd").GetDecimal());
         Assert.Equal("settled", settled.GetProperty("erpPaymentStatus").GetString());
         using var correction = await MusicOwnerMarginApiIntegrationTests.SendWithCsrfAsync(ownerClient, HttpMethod.Post,

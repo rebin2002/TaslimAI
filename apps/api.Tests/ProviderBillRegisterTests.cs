@@ -1,6 +1,8 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Taslim.Api.Domain;
@@ -107,7 +109,8 @@ public sealed class ProviderBillRegisterTests
         {
             var scoped = new NpgsqlConnectionStringBuilder(connection) { SearchPath = schema, Pooling = false }.ConnectionString;
             var options = new DbContextOptionsBuilder<TaslimDbContext>().UseNpgsql(scoped);
-            await using (var init = new TaslimDbContext(options.Options)) await init.Database.EnsureCreatedAsync();
+            await using (var init = new TaslimDbContext(options.Options))
+                await init.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
             options.AddInterceptors(new SimultaneousInserts());
             async Task<string> Insert(string reference)
             {
