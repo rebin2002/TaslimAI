@@ -23,6 +23,7 @@ export function BillingView() {
 }
 
 function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceId: string }) {
+  const { revalidatingSession } = useAuth();
   const { t, locale } = useLocale();
   const [snapshot, setSnapshot] = useState<BillingSnapshot | null>(null);
   const [failedScope, setFailedScope] = useState<{ userId: string; workspaceId: string } | null>(null);
@@ -43,21 +44,13 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
     }
   }, [userId, workspaceId]);
   useEffect(() => {
-    // Initial remote balance load intentionally updates freshness state.
+    // Foreground session checks pause private reads. Fetch the balance when
+    // the current account is verified and its workspace reads have resumed.
+    if (revalidatingSession) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refresh();
     return () => { requestSequence.current += 1; };
-  }, [refresh]);
-  // A balance may change in another tab while this page is open. Revalidate
-  // when the browser tab becomes visible; do not poll in the background.
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const revalidateWhenVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
-    };
-    document.addEventListener("visibilitychange", revalidateWhenVisible);
-    return () => document.removeEventListener("visibilitychange", revalidateWhenVisible);
-  }, [refresh]);
+  }, [refresh, revalidatingSession]);
   // Resolve against the *current* auth/workspace identity during render. Waiting
   // for an effect to clear previous state can briefly expose the old workspace's
   // private credit ledger and transaction reasons after a same-tab switch.

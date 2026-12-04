@@ -315,7 +315,7 @@ it("revalidates on focus even if storage notifications are unavailable", async (
   });
   expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
   expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
-  expect(currentAccount).toBeNull();
+  expect(currentAccount).toBe("user/a");
   await act(async () => { finishMe(authResponse("user/b", "en")); await drain(); });
   expect(currentAccount).toBe("user/b");
 });
@@ -352,7 +352,7 @@ it("keeps the mounted form masked and intact during a transient session check fa
   expect(container.firstChild?.getAttribute("hidden")).not.toBeNull();
   expect(container.firstChild?.getAttribute("inert")).not.toBeNull();
   expect(currentUnsaved).toBe("unfinished text");
-  expect(currentAccount).toBeNull();
+  expect(currentAccount).toBe("user/a");
 
   meMock.mockResolvedValue(authResponse("user/a", "en"));
   await act(async () => {

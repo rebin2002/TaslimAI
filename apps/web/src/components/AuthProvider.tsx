@@ -36,6 +36,14 @@ function isTemporarySessionFailure(error: unknown): boolean {
     || ("status" in error && (error.status === 503 || error.status === 504));
 }
 
+// Session DTOs contain scalar JSON fields. Keep unchanged objects stable so
+// consumers do not reinitialize their forms after a routine /me response.
+function reuseUnchangedRecord<T extends Record<string, unknown>>(previous: T, next: T): T {
+  const keys = Object.keys(next);
+  return keys.length === Object.keys(previous).length && keys.every(key => previous[key] === next[key])
+    ? previous : next;
+}
+
 // #992 compatibility: the pack key represents every installed language, while
 // the legacy account key must still record explicit EN/AR/Sorani choices.
 function saveExplicitAccountLanguagePack(storage: Storage, userId: string, packId: string) {
@@ -70,12 +78,17 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const lastPeerSignal = useRef<string | null>(null);
   const authSessionChannel = useRef<BroadcastChannel | null>(null);
 
-  const commitSession = useCallback((next: AuthResponse | null) => {
+  const commitSession = useCallback((response: AuthResponse | null) => {
     setSessionCheckUnavailable(false);
-    const nextIdentity = next?.user?.id ?? null;
-    if (nextIdentity) {
-      if (lastDraftOwner.current && lastDraftOwner.current !== nextIdentity) purgeSocialDraftsOnAccountBoundary(lastDraftOwner.current);
-      lastDraftOwner.current = nextIdentity;
+    const workspaceId = response?.personalWorkspace?.id;
+    const next = typeof response?.user?.id === "string" && response.user.id.trim()
+      && typeof workspaceId === "string" && workspaceId.trim() && response.user.personalWorkspaceId === workspaceId
+      ? response : null;
+    const userId = next?.user.id;
+    const nextIdentity = next ? JSON.stringify([userId, workspaceId]) : null;
+    if (userId) {
+      if (lastDraftOwner.current && lastDraftOwner.current !== userId) purgeSocialDraftsOnAccountBoundary(lastDraftOwner.current);
+      lastDraftOwner.current = userId;
     }
     if (authSessionIdentity.current !== nextIdentity) {
       abortSessionReads();
@@ -88,7 +101,13 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     if (nextIdentity) resumePrivateReads();
     else pausePrivateReads();
     setSessionInvalidatedPathname(null);
-    setSession(next);
+    setSession(previous => {
+      if (!previous || !next) return next;
+      const user = reuseUnchangedRecord(previous.user, next.user);
+      const personalWorkspace = reuseUnchangedRecord(previous.personalWorkspace, next.personalWorkspace);
+      return user === previous.user && personalWorkspace === previous.personalWorkspace
+        ? previous : { user, personalWorkspace };
+    });
   }, []);
 
   const clearSession = useCallback(() => {
@@ -111,17 +130,21 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     }
   }, []);
 
-  const refresh = useCallback(async (hidePrivateView = false) => {
+  const refresh = useCallback(async (reason: "background" | "foreground" | "boundary" = "background") => {
     const request = ++authRequestGeneration.current;
-    if (hidePrivateView && authSessionIdentity.current !== null) {
+    if (reason !== "background" && authSessionIdentity.current !== null) {
       // Hide the private tree and pause its reads before asking whether a stale
       // browser session is still accepted. Keep the last-known identity until
       // the response settles so a 401 can still be announced to peer tabs.
       privateViewRevalidationRequired.current = true;
       setPrivateViewRevalidationPending(true);
       pausePrivateReads();
-      setSession(null);
-      setLoading(true);
+      // On tab return the hidden editor keeps its confirmed scope and draft.
+      // A navigation or explicit account-change signal starts with neutral UI.
+      if (reason === "boundary") {
+        setSession(null);
+        setLoading(true);
+      }
     }
     try {
       const next = await api.me();
@@ -131,13 +154,11 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       if (request !== authRequestGeneration.current) return;
       if (isTemporarySessionFailure(error) && authSessionIdentity.current !== null) {
         // An unavailable probe is not proof of continued authorization: keep
-        // private UI unmounted and reads paused until a successful probe. The
+        // the private view hidden and its reads paused until a successful probe. The
         // existing visible-tab interval and lifecycle events provide retries.
         privateViewRevalidationRequired.current = true;
         setPrivateViewRevalidationPending(true);
         pausePrivateReads();
-        setSession(null);
-        setLoading(true);
         setSessionCheckUnavailable(true);
         return;
       }
@@ -155,8 +176,8 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     if (typeof document === "undefined" || (!force && document.visibilityState !== "visible") || authSessionIdentity.current === null) {
       return Promise.resolve();
     }
-    if (lifecycleRefresh.current) return lifecycleRefresh.current;
-    const pending = refresh(true).finally(() => {
+    if (!force && lifecycleRefresh.current) return lifecycleRefresh.current;
+    const pending = refresh(force ? "boundary" : "foreground").finally(() => {
       if (lifecycleRefresh.current === pending) lifecycleRefresh.current = null;
     });
     lifecycleRefresh.current = pending;
@@ -165,7 +186,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
 
   const invalidateAndRefresh = useCallback(() => {
     // Supersede an older /me result before hiding and remounting private UI.
-    void refresh(true);
+    void refresh("boundary");
   }, [refresh]);
 
   // The refresh synchronizes React state with the server session after mount.
@@ -177,7 +198,10 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       void refreshForLifecycle();
     };
     const revalidateWhileVisible = () => {
-      if (document.visibilityState === "visible" && authSessionIdentity.current !== null) void refresh();
+      if (document.visibilityState === "visible" && authSessionIdentity.current !== null) {
+        lifecycleRefresh.current = null;
+        void refresh();
+      }
     };
     const onPeerSignal = (id?: string) => {
       if (id && lastPeerSignal.current === id) return;
@@ -324,9 +348,9 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     const request = ++authRequestGeneration.current;
     let next: AuthResponse;
     try { next = await api.login(input); }
-    catch (error) { announceSessionChange(); await refresh(true); throw error; }
+    catch (error) { announceSessionChange(); await refresh("boundary"); throw error; }
     announceSessionChange();
-    if (request !== authRequestGeneration.current) { void refresh(true); return; }
+    if (request !== authRequestGeneration.current) { void refresh("boundary"); return; }
     commitSession(next);
     if (redirectTo) router.replace(redirectTo);
     else router.push("/projects");
@@ -336,9 +360,9 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     const request = ++authRequestGeneration.current;
     let next: AuthResponse;
     try { next = await api.register(input); }
-    catch (error) { announceSessionChange(); await refresh(true); throw error; }
+    catch (error) { announceSessionChange(); await refresh("boundary"); throw error; }
     announceSessionChange();
-    if (request !== authRequestGeneration.current) { void refresh(true); return; }
+    if (request !== authRequestGeneration.current) { void refresh("boundary"); return; }
     commitSession(next);
     router.push("/projects");
   }, [announceSessionChange, commitSession, refresh, router]);
@@ -350,11 +374,11 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       await api.logout();
     } catch (error) {
       announceSessionChange();
-      await refresh(true);
+      await refresh("boundary");
       throw error;
     }
     announceSessionChange();
-    if (request !== authRequestGeneration.current) { void refresh(true); return; }
+    if (request !== authRequestGeneration.current) { void refresh("boundary"); return; }
     purgeSocialDraftsOnAccountBoundary(lastDraftOwner.current);
     lastDraftOwner.current = null;
     clearSession();
@@ -419,16 +443,15 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, revalidatingSession, sessionInvalidatedPathname, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, revalidatingSession, sessionInvalidatedPathname, signIn, signOut, updateProfile, visibleSession]);
   // A shared cookie can change outside this tab. Remount private client state
   // whenever the resolved identity changes, including the signed-out boundary.
-  // A same-user route probe temporarily hides and inerts the existing tree but
-  // keeps its identity key stable, avoiding focus loss on ordinary navigation.
-  // A changed or revoked identity still unmounts every private client state.
+  // Foreground probes hide the tree without discarding the current editor.
+  // An account or workspace change replaces it before private content returns.
   return <AuthContext.Provider value={value}>
     <div data-auth-private-content="true" hidden={privateContentUnavailable} inert={privateContentUnavailable} aria-hidden={privateContentUnavailable || undefined} style={{ display: privateContentUnavailable ? "none" : "contents" }}>
       <Fragment key={sessionIdentityForView ?? "signed-out"}>{children}</Fragment>
     </div>
     {sessionCheckUnavailable && <div className="loading-state" role="status" aria-live="polite">
       <p>{t("auth.sessionCheckUnavailable")}</p>
-      <button type="button" onClick={() => { void refresh(true); }}>{t("chat.retry")}</button>
+      <button type="button" onClick={() => { void refresh("foreground"); }}>{t("chat.retry")}</button>
     </div>}
   </AuthContext.Provider>;
 }

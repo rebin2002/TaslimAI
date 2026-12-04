@@ -784,6 +784,20 @@ test("a signed-in researcher writes, reopens and exports the same 20,006-word di
     for (let pos = 0; pos < chapterWords.length; pos += 65) paragraphs.push(chapterWords.slice(pos, pos + 65).join(" "));
     const body = paragraphs.join("\n\n");
     await field.fill(body);
+    if (index === 1) {
+      // Headless Chromium keeps background pages visible. Deliver the foreground
+      // events a browser sends when the researcher returns to this tab.
+      const sessionProbe = page.waitForResponse(r => new URL(r.url()).pathname === "/api/auth/me");
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new FocusEvent("focus"));
+      });
+      expect((await sessionProbe).status()).toBe(200);
+      await expect(step(page, "Chapters")).toHaveAttribute("aria-selected", "true");
+      await expect(chapterButton(chapter.heading)).toHaveAttribute("aria-current", "step");
+      await expect(field).toHaveValue(body);
+      await expect(button("Save chapter")).toBeEnabled();
+    }
     if (index === 0) {
       await field.press("ControlOrMeta+End");
       await button("Insert citation").click();

@@ -21,6 +21,7 @@ import {
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
 import { ApiError, api, type Asset, type GenerationJob, type Project, type StoredFile } from "@/lib/api";
+import { isAbortError } from "@/lib/requestLifecycle";
 import { DocumentReaderBlock } from "./DocumentReaderBlock";
 import {
   canCancelDocumentJob,
@@ -116,7 +117,7 @@ export function DocumentStudioListNotice({ status, copy, onRetry }: DocumentStud
 }
 
 export function DocumentStudioView() {
-  const { user, workspace } = useAuth();
+  const { user, workspace, revalidatingSession } = useAuth();
   const { locale, t } = useLocale();
   const searchParams = useSearchParams();
   const [projects, setProjects] = useState<Project[]>([]);
@@ -183,6 +184,11 @@ export function DocumentStudioView() {
       api.listAssets(workspaceId, { assetType: "document", sort: "recent", pageSize: 4 }),
     ]);
     if (observedWorkspaceId.current !== workspaceId || observedUserId.current !== userId || workspaceGeneration.current !== workspaceVersion) return;
+    // Returning to a tab cancels private reads until its owner is confirmed.
+    // Keep the selected sources until the resumed load can check them.
+    if ([projectsResult, archivedResult, filesResult, assetsResult].some(
+      result => result.status === "rejected" && isAbortError(result.reason),
+    )) return;
     if (projectsResult.status === "fulfilled" && archivedResult.status === "fulfilled") {
       const loadedProjects = [...projectsResult.value, ...archivedResult.value];
       setProjects(loadedProjects);
@@ -252,7 +258,7 @@ export function DocumentStudioView() {
 
   // Synchronize source documents, projects, and recent document assets when the authenticated workspace changes.
   // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { void loadSources(); }, [loadSources]);
+  useEffect(() => { if (!revalidatingSession) void loadSources(); }, [loadSources, revalidatingSession]);
 
   // A tab switch away from the document editor unmounts this view, and an
   // unsent brief only ever lived in component state: coming back showed an

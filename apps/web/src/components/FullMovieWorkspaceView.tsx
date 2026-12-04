@@ -426,6 +426,7 @@ function revisionToDraft(revision: MovieStoryRevision): MovieStoryRevisionInput 
 
 export function StoryModule({ projectId, guideLocked }: { projectId: string; guideLocked: boolean }) {
   const { t } = useLocale();
+  const { revalidatingSession } = useAuth();
   const [story, setStory] = useState<MovieStory | null>(null);
   const [draft, setDraft] = useState<MovieStoryRevisionInput>(emptyStoryDraft);
   const [selectedRevision, setSelectedRevision] = useState<MovieStoryRevision | null>(null);
@@ -505,13 +506,13 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
   }
 
   useEffect(() => {
-    if (!dirty || saving || !story?.canEdit || !draft.premise.trim() || !draft.logline.trim() || !draft.synopsis.trim() || !draft.treatment.trim()) return;
+    if (revalidatingSession || !dirty || saving || !story?.canEdit || !draft.premise.trim() || !draft.logline.trim() || !draft.synopsis.trim() || !draft.treatment.trim()) return;
     const timer = window.setTimeout(() => { void saveDraft(); }, 1800);
     return () => window.clearTimeout(timer);
     // The draft object is intentionally observed through the dirty flag to debounce editor input.
     // 'saving' is a dependency so an edit that arrived mid-flight re-arms the timer the moment
     // the in-flight save settles, giving the late keystrokes a follow-up save.
-  }, [dirty, saving, draft]);
+  }, [dirty, saving, draft, revalidatingSession]);
 
   function updateDraft(patch: Partial<MovieStoryRevisionInput>) {
     setDraft((current) => ({ ...current, ...patch }));

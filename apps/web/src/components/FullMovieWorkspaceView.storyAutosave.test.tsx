@@ -104,6 +104,7 @@ class TestDocument extends TestNode {
 }
 
 const harness = vi.hoisted(() => ({
+  revalidatingSession: false,
   t: (key: string) => key,
   api: {
     getMovieStory: vi.fn(),
@@ -113,6 +114,7 @@ const harness = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("@/components/AuthProvider", () => ({ useAuth: () => ({ revalidatingSession: harness.revalidatingSession }) }));
 vi.mock("@/components/LocaleProvider", () => ({ useLocale: () => ({ t: harness.t }) }));
 vi.mock("@/lib/api", () => ({ api: harness.api }));
 vi.mock("next/link", () => ({ default: ({ children }: { children?: unknown }) => children }));
@@ -249,6 +251,7 @@ let root: Root;
 let container: TestNode;
 
 beforeEach(() => {
+  harness.revalidatingSession = false;
   document = new TestDocument();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -354,6 +357,28 @@ function mount(module: ReactElement) {
 }
 
 describe("Movie Studio script autosave under slow networks", () => {
+  it("holds a dirty story until the returning tab's session is verified", async () => {
+    const storyA = story("project-a", [revision("project-a", "rev-a1", 1, [scene("SC-A", "Opening scene")])]);
+    harness.api.getMovieStory.mockResolvedValue(storyA);
+    harness.api.updateMovieStoryDraft.mockResolvedValue(storyA.currentRevision);
+    mount(<StoryModule projectId="project-a" guideLocked />);
+    await drain();
+    await click(addSceneButton());
+    await advance(1000);
+
+    harness.revalidatingSession = true;
+    act(() => root.render(<StoryModule projectId="project-a" guideLocked />));
+    await advance(4000);
+    expect(harness.api.updateMovieStoryDraft).not.toHaveBeenCalled();
+    expect(harness.api.createMovieStoryRevision).not.toHaveBeenCalled();
+
+    harness.revalidatingSession = false;
+    act(() => root.render(<StoryModule projectId="project-a" guideLocked />));
+    await advance(1800);
+    expect(harness.api.updateMovieStoryDraft).toHaveBeenCalledTimes(1);
+    expect(harness.api.updateMovieStoryDraft.mock.calls[0][2].scenes).toHaveLength(2);
+  });
+
   it("carries edits typed while a save is in flight into a follow-up autosave", async () => {
     const storyA = story("project-a", [revision("project-a", "rev-a1", 1, [scene("SC-OLD", "The frame is held.")])]);
     harness.api.getMovieStory.mockResolvedValue(storyA);

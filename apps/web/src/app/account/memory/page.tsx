@@ -9,8 +9,7 @@ export default async function MemoryPage({ searchParams }: { searchParams: Promi
   // fronts already returns the full location on an expired session; keep the
   // promised destination identical rather than narrowing it to the pathname.
   await requireAuthenticatedPage(internalReturnPath("/account/memory", query));
-  // Wrapper order matches the previous layout: session boundary outside
-  // ProtectedPage outside the view. See session-boundary.tsx for why the
-  // boundary cannot render above this gate.
+  // Keep the client boundary below the server gate so the renderer can return
+  // its sign-in redirect before mounting the memory view.
   return <MemorySessionBoundary><ProtectedPage><MemoryView /></ProtectedPage></MemorySessionBoundary>;
 }

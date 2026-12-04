@@ -134,7 +134,7 @@ class TestDocument extends TestNode {
 }
 
 const harness = vi.hoisted(() => ({
-  auth: { user: { id: "user-a" }, workspace: null as { id: string } | null },
+  auth: { user: { id: "user-a" }, workspace: null as { id: string } | null, revalidatingSession: false },
   api: {
     listProjects: vi.fn(),
     listFiles: vi.fn(),
@@ -146,7 +146,7 @@ const harness = vi.hoisted(() => ({
   },
   searchParams: new URLSearchParams(),
 }));
-vi.mock("@/components/AuthProvider", () => ({ useAuth: () => ({ user: harness.auth.user, workspace: harness.auth.workspace }) }));
+vi.mock("@/components/AuthProvider", () => ({ useAuth: () => harness.auth }));
 vi.mock("@/components/LocaleProvider", () => ({ useLocale: () => ({ locale: "en", t: (key: string) => key }) }));
 vi.mock("@/lib/api", () => ({
   ApiError: class ApiError extends Error {
@@ -291,6 +291,7 @@ describe("Document Studio unsaved draft across a tab switch", () => {
     draftWrites.length = 0;
     harness.auth.workspace = null;
     harness.auth.user = { id: "user-a" };
+    harness.auth.revalidatingSession = false;
     harness.api.listProjects.mockReset().mockResolvedValue([]);
     harness.api.listFiles.mockReset().mockResolvedValue([]);
     harness.api.listAssets.mockReset().mockResolvedValue({ items: [] });
@@ -303,6 +304,30 @@ describe("Document Studio unsaved draft across a tab switch", () => {
       root?.unmount();
       root = null;
     });
+  });
+
+  it("keeps a draft's selected source when a tab-return session check interrupts its file list", async () => {
+    const key = documentDraftStorageKey(harness.auth.user.id, workspaceA.id);
+    const source = { id: "source-1", originalFileName: "Source.txt", extension: ".txt", status: "Ready", textExtractionStatus: "Ready" };
+    stored.set(key, JSON.stringify({ prompt: briefText, selected: [source.id] }));
+    let abortFiles!: (error: Error) => void;
+    harness.api.listFiles.mockReturnValueOnce(new Promise((_, reject) => { abortFiles = reject; }))
+      .mockResolvedValue([source]);
+    await mountStudio(workspaceA);
+
+    harness.auth.revalidatingSession = true;
+    await act(async () => {
+      root!.render(<DocumentStudioView />);
+      abortFiles(new DOMException("Session recheck", "AbortError"));
+      await drain();
+    });
+    expect(JSON.parse(stored.get(key)!)).toMatchObject({ prompt: briefText, selected: [source.id] });
+    expect(harness.api.listFiles).toHaveBeenCalledTimes(1);
+
+    harness.auth.revalidatingSession = false;
+    await act(async () => { root!.render(<DocumentStudioView />); await drain(); });
+    expect(harness.api.listFiles).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(stored.get(key)!)).toMatchObject({ prompt: briefText, selected: [source.id] });
   });
 
   it("restores the unsaved brief when the editor is mounted again", async () => {

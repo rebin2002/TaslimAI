@@ -11,6 +11,7 @@ const harness = vi.hoisted(() => ({
     user: { id: "user-A" },
     workspace: { id: "workspace-A" },
     loading: false,
+    revalidatingSession: false,
   },
   locale: "en" as Locale,
   api: { getBillingAccount: vi.fn() },
@@ -95,7 +96,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-17T09:15:00Z"));
-  harness.auth = { user: { id: "user-A" }, workspace: { id: "workspace-A" }, loading: false };
+  harness.auth = { user: { id: "user-A" }, workspace: { id: "workspace-A" }, loading: false, revalidatingSession: false };
   harness.locale = "en";
   requests = [];
   harness.api.getBillingAccount.mockReset().mockImplementation(() => {
@@ -154,8 +155,12 @@ describe("BillingView freshness and request isolation", () => {
     expect(freshnessStatus().getAttribute("aria-busy")).toBe("true");
     expect(freshnessStatus().textContent).toContain("billing.refreshingWithLastUpdated");
 
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    harness.auth.revalidatingSession = true;
+    await rerender();
     await settle(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(requests).toHaveLength(3);
+    harness.auth.revalidatingSession = false;
+    await rerender();
     expect(requests).toHaveLength(4);
     await settle(() => requests[3]!.resolve(syntheticAccount(234, "Synthetic fresh response")));
     expect(displayedBalance()).toBe("234");
@@ -177,7 +182,7 @@ describe("BillingView freshness and request isolation", () => {
     await settle(() => refreshButton().click());
     expect(requests).toHaveLength(2);
 
-    harness.auth = { user: { id: "user-B" }, workspace: { id: "workspace-A" }, loading: false };
+    harness.auth = { ...harness.auth, user: { id: "user-B" } };
     await rerender();
     expect(requests).toHaveLength(3);
     expect(container.querySelector(".billing-credit-card")).toBeNull();
@@ -191,7 +196,7 @@ describe("BillingView freshness and request isolation", () => {
     expect(displayedBalance()).toBe("200");
     expect(container.textContent).not.toContain("Private synthetic late user A");
 
-    harness.auth = { user: { id: "user-B" }, workspace: { id: "workspace-B" }, loading: false };
+    harness.auth = { ...harness.auth, workspace: { id: "workspace-B" } };
     await rerender();
     expect(requests).toHaveLength(4);
     expect(container.querySelector(".billing-credit-card")).toBeNull();
