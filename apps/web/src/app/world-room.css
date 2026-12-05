@@ -1,6 +1,6 @@
-.movie-world-room { display: grid; gap: 16px; color: #eef5fb; }
+.movie-world-room { display: grid; gap: 16px; color: var(--ui-ink); }
 .movie-world-only-main { width: min(100%, 1370px); margin: 0 auto; }
-.movie-world-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding: 24px 26px; border: 1px solid rgba(85,209,193,.22); border-radius: 15px; background: radial-gradient(circle at 90% 0%, rgba(85,209,193,.12), transparent 35%), rgba(7,23,36,.68); }
+.movie-world-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding: 24px 26px; border: 1px solid rgba(85,209,193,.22); border-radius: 15px; background: var(--ui-hero); border-color: var(--ui-border); }
 .movie-world-hero h3 { max-width: 680px; margin: 8px 0 7px; color: #f3f8fb; font-size: clamp(25px, 3vw, 39px); line-height: .98; letter-spacing: -.065em; }
 .movie-world-hero p { max-width: 610px; margin: 0; color: #8ea8b9; font-size: 11px; line-height: 1.65; }
 .movie-world-signal { display: grid; grid-template-columns: auto auto; gap: 5px 10px; min-width: 145px; color: #66d6c7; font-size: 10px; }
@@ -8,16 +8,16 @@
 .movie-world-signal svg { grid-row: 1 / span 2; margin-top: 2px; }
 .movie-world-signal strong { grid-column: 2; color: #e2f1f3; font-size: 13px; }
 .movie-world-room-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.movie-world-room-nav button { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 13px 15px; color: #7894a9; border: 1px solid rgba(143,176,204,.15); border-radius: 10px; background: rgba(7,23,36,.48); text-align: start; transition: transform .16s ease, border-color .16s ease, background .16s ease; }
+.movie-world-room-nav button { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 13px 15px; color: var(--ui-muted); border: 1px solid rgba(143,176,204,.15); border-radius: 10px; background: var(--ui-panel); text-align: start; transition: transform .16s ease, border-color .16s ease, background .16s ease; border-color: var(--ui-border); }
 .movie-world-room-nav button:hover { transform: translateY(-1px); border-color: rgba(85,209,193,.35); }
-.movie-world-room-nav button.is-active { color: #eaf6f5; border-color: rgba(85,209,193,.45); background: rgba(38,87,91,.3); box-shadow: 0 10px 30px rgba(0,0,0,.16); }
+.movie-world-room-nav button.is-active { color: var(--ui-ink); border-color: var(--ui-accent); background: var(--ui-selected); box-shadow: 0 10px 30px rgba(0,0,0,.16); }
 .movie-world-room-nav svg { flex: 0 0 auto; color: #55d1c1; }
 .movie-world-room-nav span { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
 .movie-world-room-nav strong { font-size: 12px; }
 .movie-world-room-nav small { overflow: hidden; color: #6d899e; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .movie-world-room-nav em { color: #92b5bc; font-size: 11px; font-style: normal; }
 .movie-world-layout { display: grid; grid-template-columns: minmax(230px, .7fr) minmax(0, 1.7fr); gap: 16px; align-items: start; }
-.movie-world-collection, .movie-world-inspector, .movie-world-support-card { min-width: 0; padding: 19px; border: 1px solid rgba(143,176,204,.16); border-radius: 13px; background: rgba(7,23,36,.62); }
+.movie-world-collection, .movie-world-inspector, .movie-world-support-card { min-width: 0; padding: 19px; border: 1px solid rgba(143,176,204,.16); border-radius: 13px; background: var(--ui-panel); border-color: var(--ui-border); }
 .movie-world-section-head, .movie-world-inspector-head, .movie-world-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .movie-world-section-head h4, .movie-world-inspector-head h4, .movie-world-card-head h4 { margin: 6px 0 0; color: #eff7fa; font-size: 18px; letter-spacing: -.045em; }
 .movie-world-section-head { padding-bottom: 16px; border-bottom: 1px solid rgba(143,176,204,.13); }
@@ -50,7 +50,7 @@
 .movie-world-card-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .movie-world-reference-form { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(110px, .7fr) minmax(0, 1fr) auto; gap: 7px; margin-top: 15px; padding: 10px; border: 1px solid rgba(85,209,193,.18); border-radius: 8px; background: rgba(85,209,193,.05); }
 .movie-world-reference-form input, .movie-world-reference-form select { min-width: 0; padding: 8px; color: #dceef0; border: 1px solid rgba(143,176,204,.16); border-radius: 5px; outline: 0; background: rgba(0,0,0,.16); font-size: 9px; }
-.movie-world-reference-form select option { color: #172639; }
+.movie-world-reference-form select option { color: var(--ui-ink); background: var(--ui-input); }
 .movie-world-card-head > span { color: #7794a8; font-size: 9px; }
 .movie-world-inline-form { display: flex; gap: 5px; margin-top: 12px; }
 .movie-world-inline-form input { flex: 1; min-width: 0; padding: 8px; color: #e3f0f3; border: 1px solid rgba(143,176,204,.18); border-radius: 5px; outline: 0; background: rgba(0,0,0,.15); font-size: 10px; }

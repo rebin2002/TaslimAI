@@ -219,7 +219,7 @@ export function DevelopmentLearningGuide() {
 
   return (
     <main className={styles.page} aria-labelledby="development-learning-title">
-      <header className={styles.header}>
+      <header className={`ui-hero ${styles.header}`}>
         <Link href="/" className={styles.backLink}><ArrowLeft size={15} aria-hidden="true" /> {strings.home}</Link>
         <div className={styles.eyebrow}><Code2 size={14} aria-hidden="true" /> {strings.eyebrow}</div>
         <h1 id="development-learning-title">{strings.title}</h1>

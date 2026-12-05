@@ -334,7 +334,7 @@ export function AcademicWorkspace({ principal, initialState, initialProjectId }:
 
   return (
     <div className={`${shell.page} academic-studio-page`}>
-      <header className={`${shell.hero} ${project ? shell.projectHero : ""}`}>
+      <header className={`${shell.hero} ${project ? shell.projectHero : "ui-hero ui-hero--overview"}`}>
         <div className={shell.heroCopy}>
           <div className={shell.breadcrumb}>
             <Link href="/create" onNavigate={guardLink}>{copy.create}</Link><span aria-hidden="true" /><span aria-current="page">{ta("page.eyebrow")}</span>

@@ -1,0 +1,148 @@
+/* Shared TaslimAI interface palette, based on the Owner Capital workspace. */
+:root {
+  color-scheme: dark;
+  --ui-canvas: #111e2c;
+  --ui-panel: #192b3b;
+  --ui-raised: #23394a;
+  --ui-input: #142532;
+  --ui-ink: #eff5fb;
+  --ui-muted: #bdcedb;
+  --ui-border: #496073;
+  --ui-control-border: #7993a4;
+  --ui-accent: #ade1db;
+  --ui-on-accent: #12353a;
+  --ui-selected: #294b50;
+  --ui-focus: #9ce8e0;
+  --ui-danger: #ffb8ad;
+  --ui-warning: #f6ce8d;
+  --ui-success: #a5e6c4;
+  --ui-hero: linear-gradient(110deg, #172e44, #164e59);
+  --ui-radius: 1rem;
+  --ui-control-radius: .55rem;
+  --ui-page-width: 76rem;
+  --ui-panel-padding: clamp(1.1rem, 2.7vw, 2rem);
+  --canvas: var(--ui-canvas);
+  --ink: var(--ui-ink);
+  --muted: var(--ui-muted);
+  --line: var(--ui-border);
+  --surface: var(--ui-panel);
+  --surface-subtle: var(--ui-input);
+  --surface-raised: var(--ui-raised);
+  --border-subtle: var(--ui-border);
+  --border-strong: var(--ui-control-border);
+  --focus-ring: var(--ui-focus);
+}
+
+html, body, .app-shell {
+  background-color: var(--ui-canvas);
+  color: var(--ui-ink);
+}
+
+body { font-family: Arial, Helvetica, sans-serif; }
+input, select, textarea, button { font-family: inherit; }
+input, select, textarea { accent-color: var(--ui-accent); }
+:where(input, textarea)::placeholder { color: var(--ui-muted); opacity: .85; }
+:where(a, button, input, textarea, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: 3px;
+}
+::selection { background: var(--ui-accent); color: var(--ui-on-accent); }
+
+.ui-hero {
+  position: relative;
+  isolation: isolate;
+  min-inline-size: 0;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  padding: var(--ui-panel-padding);
+  color: var(--ui-ink);
+  background: var(--ui-hero);
+}
+.ui-hero--overview {
+  background: linear-gradient(110deg, #12283e, #183853 65%, #1a4a5b);
+}
+.ui-hero--overview::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: 43%;
+  border-radius: inherit;
+  background:
+    radial-gradient(ellipse 70% 90% at 80% 5%, transparent 98%, rgb(158 213 220 / 22%) 99%, transparent 100%),
+    radial-gradient(ellipse 75% 100% at 94% 125%, transparent 98%, rgb(158 213 220 / 22%) 99%, transparent 100%),
+    radial-gradient(circle, rgb(158 213 220 / 21%) .9px, transparent 1.1px) 0 0 / 14px 14px;
+  mask-image: linear-gradient(to right, transparent, black 48%);
+}
+[dir="rtl"] .ui-hero--overview::after { transform: scaleX(-1); }
+.ui-hero h1 {
+  margin-block: .55rem .35rem;
+  color: var(--ui-ink);
+  font-size: clamp(1.9rem, 4vw, 2.7rem);
+  font-weight: 700;
+  letter-spacing: -.035em;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+.ui-hero p { color: var(--ui-muted); }
+.ui-hero .back-link { color: var(--ui-accent); }
+.ui-panel, .account-card, .modal-card, .placeholder-panel {
+  background: var(--ui-panel);
+  color: var(--ui-ink);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+}
+.ui-panel { min-inline-size: 0; padding: var(--ui-panel-padding); }
+.primary-button, .secondary-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45rem;
+  min-block-size: 2.65rem;
+  border: 1px solid transparent;
+  border-radius: var(--ui-control-radius);
+  font-size: .875rem;
+  line-height: 1.3;
+  font-weight: 700;
+}
+.primary-button { color: var(--ui-on-accent); background: var(--ui-accent); }
+.primary-button:hover:where(:not(:disabled)) { background: color-mix(in srgb, var(--ui-accent) 85%, white); }
+.secondary-button { color: var(--ui-ink); background: var(--ui-raised); border-color: var(--ui-border); }
+.secondary-button:is(:hover, .is-active):where(:not(:disabled)) {
+  color: var(--ui-accent);
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
+}
+:is(.primary-button, .secondary-button):disabled { opacity: .6; cursor: not-allowed; }
+.back-link, .card-title-icon, .placeholder-symbol { color: var(--ui-accent); }
+.back-link:hover { color: var(--ui-ink); }
+.card-title-icon, .card-title-icon.teal, .placeholder-symbol { background: var(--ui-selected); }
+.card-title h2, .modal-heading h2, .placeholder-panel h1 { color: var(--ui-ink); }
+.card-title p, .field-hint { color: var(--ui-muted); }
+.form-success { color: var(--ui-success); border-color: var(--ui-border); background: var(--ui-selected); }
+.loading-spinner { border-color: var(--ui-border); border-block-start-color: var(--ui-accent); }
+
+@media print {
+  :root {
+    color-scheme: light;
+    --ui-canvas: white;
+    --ui-panel: white;
+    --ui-raised: #f0f4f5;
+    --ui-input: white;
+    --ui-ink: #142e44;
+    --ui-muted: #42596a;
+    --ui-border: #bdcbd4;
+    --ui-control-border: #687f8b;
+    --ui-accent: #176368;
+    --ui-on-accent: white;
+    --ui-selected: #e1f1ef;
+    --ui-danger: #902d32;
+    --ui-warning: #794600;
+    --ui-success: #175d43;
+    --ui-hero: white;
+  }
+  .ui-hero--overview { background: var(--ui-canvas); }
+  .ui-hero--overview::after { display: none; }
+}

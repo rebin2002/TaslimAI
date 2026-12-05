@@ -47,7 +47,7 @@ export function WaylSettlementNew({ close, created, revoked }: {
         refundIds: selection.filter(line => line.kind === "refund").map(line => line.sourceId), requestId: requestId.current }));
     });
   }
-  return <form className="settlement-panel settlement-compose" onSubmit={save} aria-busy={busy}>
+  return <form className="ui-panel finance-panel settlement-panel settlement-compose" onSubmit={save} aria-busy={busy}>
     <div className="settlement-heading"><h2 tabIndex={-1} ref={title}>{copy.newStatement}</h2>
       <button type="button" disabled={busy} className="text-button" onClick={close}>{copy.cancel}</button></div>
     <fieldset disabled={busy}>

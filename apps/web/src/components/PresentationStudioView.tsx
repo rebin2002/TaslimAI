@@ -529,7 +529,7 @@ function IdentityScopedPresentationStudioView({ userId }: { userId: string }) {
   const typeOptions = ["auto", "business", "company_profile", "sales", "investor", "proposal", "training", "project_update", "report", "educational", "general"] as PresentationType[];
 
   return <div className="presentation-studio-page">
-    <div className="presentation-studio-header">
+    <div className="presentation-studio-header ui-hero">
       <div>
         <p className="section-eyebrow">{t("presentation.eyebrow")}</p>
         <h1>{t("presentation.title")}</h1>

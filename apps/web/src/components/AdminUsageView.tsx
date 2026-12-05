@@ -1,9 +1,9 @@
 "use client";
 import { localeTag } from "@/lib/i18n";
 
-import Link from "next/link";
+import { AdminReportHeader, AdminReportPeriod } from "./AdminReportControls";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, BarChart3, CircleAlert, Coins, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { BarChart3, CircleAlert, Coins, Search, ShieldCheck } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
 import { api, type AdminUsageReport, type AdminUsageTransaction } from "@/lib/api";
 import { dailyCostMaximum, inspectAdminUsageTransaction, isAdminUsageRequestCurrent, presetRange, startAdminUsageRequest } from "@/lib/adminUsageState";
@@ -101,15 +101,13 @@ export function AdminUsageView() {
   const snapshot = readableJson(selected?.pricingSnapshotJson ?? null);
   const exactSelected = selected as ExactAmountTransaction | null;
 
-  return <div className="account-page admin-usage-page">
-    <div className="detail-header usage-header"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("admin.backAccount")}</Link><p className="section-eyebrow">{t("admin.eyebrow")}</p><h1>{t("admin.usageTitle")}</h1><p>{t("admin.usageSubtitle")}</p></div><div className="detail-icon"><ShieldCheck size={21} /></div></div>
-    <div className="usage-notice admin-usage-notice"><ShieldCheck size={16} /><span>{t("admin.usageSubtitle")}</span></div>
-    <div className="admin-range-controls">
-      <div className="admin-range-presets"><button className={preset === "today" ? "secondary-button is-active" : "secondary-button"} onClick={() => applyPreset("today")}>{t("admin.today")}</button><button className={preset === "sevenDays" ? "secondary-button is-active" : "secondary-button"} onClick={() => applyPreset("sevenDays")}>{t("admin.sevenDays")}</button><button className={preset === "thirtyDays" ? "secondary-button is-active" : "secondary-button"} onClick={() => applyPreset("thirtyDays")}>{t("admin.thirtyDays")}</button></div>
-      <div className="admin-custom-range"><label>{t("admin.from")}<input type="date" value={from} onChange={(event) => { setPreset("custom"); setFrom(event.target.value); }} /></label><label>{t("admin.to")}<input type="date" value={to} onChange={(event) => { setPreset("custom"); setTo(event.target.value); }} /></label><button className="primary-button" onClick={applyCustom}><RefreshCw size={15} /> {t("admin.apply")}</button></div>
-    </div>
-    {loading && <div className="account-card usage-loading">{t("admin.loading")}</div>}
-    {error && <div className="form-error">{t("admin.loadError")}</div>}
+  return <div className="account-page admin-report-page admin-usage-page">
+    <AdminReportHeader title={t("admin.usageTitle")} description={t("admin.usageSubtitle")} />
+    <AdminReportPeriod preset={preset} from={from} to={to} label={key => t(`admin.${key}`)}
+      onPreset={applyPreset} onApply={applyCustom} onFrom={value => { setPreset("custom"); setFrom(value); }}
+      onTo={value => { setPreset("custom"); setTo(value); }} />
+    {loading && <div className="account-card usage-loading" role="status">{t("admin.loading")}</div>}
+    {error && <div className="form-error" role="alert">{t("admin.loadError")}</div>}
     {!loading && !error && report && <>
       <div className="usage-stat-grid admin-kpi-grid"><div className="account-card usage-stat"><span><Search size={15} /> {t("admin.transactions")}</span><strong>{report.summary.transactionCount}</strong></div><div className="account-card usage-stat"><span><Coins size={15} /> {t("admin.providerCost")}</span><strong>{money(report.summary.totalProviderCostUsd, report.summary.currency)}</strong></div><div className="account-card usage-stat"><span><Coins size={15} /> {t("admin.customerCharges")}</span><strong>{money(report.summary.totalCustomerChargesUsd, report.summary.currency, report.summary.totalCustomerChargesUsdExact)}</strong></div><div className="account-card usage-stat"><span><CircleAlert size={15} /> {t("admin.overReversedTransactions")}</span><strong>{report.summary.overReversedTransactionCount}</strong><small>{t("admin.excessReversedAmount")}: {money(report.summary.excessReversedAmountUsd, report.summary.currency, report.summary.excessReversedAmountUsdExact)}</small></div><div className="account-card usage-stat"><span><CircleAlert size={15} /> {t("admin.anomaly")}</span><strong>{report.summary.anomalousCount}</strong></div></div>
       <div className="account-grid admin-usage-grid">

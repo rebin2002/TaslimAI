@@ -69,7 +69,7 @@ export function DevelopmentDebugGuide() {
 
   return (
     <div className={styles.page} aria-labelledby="development-debug-title" aria-busy={!isReady}>
-      <header className={styles.header}>
+      <header className={`ui-hero ${styles.header}`}>
         <div className={styles.headerCopy}>
           <p className="section-eyebrow">{t("debugGuide.eyebrow")}</p>
           <h1 id="development-debug-title">{t("debugGuide.title")}</h1>

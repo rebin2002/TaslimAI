@@ -377,7 +377,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
   // <p> mounted across the scope change: assistive technology announces a text
   // change in a live region it already owns, not a region born holding its text.
   const wizardHeader = (
-    <header className={styles.header}>
+    <header className={`ui-hero ${styles.header}`}>
       <p className={styles.eyebrow}>{copy.eyebrow}</p>
       <h1 id={`${id}-title`}>{copy.title}</h1>
       <p className={styles.intro}>{copy.intro}</p>
@@ -401,8 +401,8 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
   // test pins that exact form.
   if (shouldMaskProductAdDraft(key, hydratedKey)) return (
     <section className={styles.shell} lang={localeTag(locale)} dir={localeDirection(locale)} aria-labelledby={`${id}-title`}>
+      {wizardHeader}
       <div className={styles.formPanel}>
-        {wizardHeader}
         <p role="status">{copy.maskRestoring}</p>
       </div>
     </section>
@@ -410,8 +410,8 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
 
   return (
     <section className={styles.shell} lang={localeTag(locale)} dir={localeDirection(locale)} aria-labelledby={`${id}-title`}>
+      {wizardHeader}
       <div className={styles.formPanel}>
-        {wizardHeader}
 
         <form className={styles.form} onSubmit={createPreview}>
           <label className={styles.field} htmlFor={`${id}-product-name`}>

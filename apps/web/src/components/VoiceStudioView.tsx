@@ -360,7 +360,7 @@ export function VoiceStudioView() {
 
   return (
     <div className="voice-studio-page">
-      <header className="voice-studio-header">
+      <header className="voice-studio-header ui-hero">
         <div className="voice-studio-heading">
           <div className="voice-studio-title-row"><span className="voice-studio-header-icon"><Volume2 size={20} /></span><p className="section-eyebrow">{t("voice.eyebrow")}</p></div>
           <h1>{t("voice.title")}</h1>

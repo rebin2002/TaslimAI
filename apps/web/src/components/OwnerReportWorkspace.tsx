@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ComponentType, type FormEvent } from "react";
-import Link from "next/link";
-import { ArrowLeft, CalendarDays, FileText, RefreshCw } from "lucide-react";
+import { FinancePageHeader } from "./FinancePageHeader";
+import { CalendarDays, FileText, RefreshCw } from "lucide-react";
 import { financeApi } from "@/lib/adminFinanceApi";
 import { ApiError } from "@/lib/api";
 import type { ReportPeriod } from "@/lib/ownerFinancialReportsApi";
@@ -77,15 +77,12 @@ function OwnerWorkspace<R extends Report>(props: WorkspaceProps<R>) {
   const restricted = useCallback(() => setAccess("restricted"), []);
 
   return <section className="account-page finance-page owner-reports" aria-labelledby="owner-report-title">
-    <header className="owner-reports-header">
-      <Link className="back-link" href="/account/admin/finance"><ArrowLeft size={15} aria-hidden="true" />{t("finance.title")}</Link>
-      <h1 id="owner-report-title">{copy.title}</h1>
-      <p>{copy.intro}</p>
-    </header>
+    <FinancePageHeader titleId="owner-report-title" title={copy.title} intro={copy.intro}
+      backHref="/account/admin/finance" backLabel={t("finance.title")} />
     {access === "owner" && <ReportWorkspace {...props} restricted={restricted} />}
-    {access === "loading" && <p className="owner-reports-panel" role="status">{copy.loading}</p>}
-    {access === "restricted" && <p className="owner-reports-panel" role="alert">{copy.restricted}</p>}
-    {access === "error" && <div className="owner-reports-panel">
+    {access === "loading" && <p className="ui-panel finance-panel owner-reports-panel" role="status">{copy.loading}</p>}
+    {access === "restricted" && <p className="ui-panel finance-panel owner-reports-panel" role="alert">{copy.restricted}</p>}
+    {access === "error" && <div className="ui-panel finance-panel owner-reports-panel">
       <p role="alert">{t("finance.loadError")}</p>
       <button className="secondary-button" onClick={() => { setAccess("loading"); setAttempt(n => n + 1); }}>{copy.retry}</button>
     </div>}
@@ -131,7 +128,7 @@ function ReportWorkspace<R extends Report>({ copy, load, valid, Result, ErpLink,
   const errorKey = state.kind === "error" ? reportError(state.code) : "unavailable";
   const issue = state.kind === "error" && state.code ? extraErrors?.[state.code] : undefined;
   return <>
-    <section className="owner-reports-panel" aria-labelledby="owner-period-title">
+    <section className="ui-panel finance-panel owner-reports-panel" aria-labelledby="owner-period-title">
       <h2 id="owner-period-title"><CalendarDays aria-hidden="true" size={19}/>{copy.period}</h2>
       <div className="owner-period-presets">
         {(["monthToDate", "lastMonth", "yearToDate"] as const).map(preset => {
@@ -151,8 +148,8 @@ function ReportWorkspace<R extends Report>({ copy, load, valid, Result, ErpLink,
       {invalid && <p className="owner-period-error" id="owner-period-error" role="alert">{copy.invalidPeriod}</p>}
     </section>
     {state.kind === "ready" ? <Result report={state.report} /> :
-      state.kind === "loading" ? <p className="owner-reports-panel" role="status">{copy.loading}</p> :
-      <section className="owner-reports-panel owner-report-notice" aria-labelledby="owner-report-notice" role="alert">
+      state.kind === "loading" ? <p className="ui-panel finance-panel owner-reports-panel" role="status">{copy.loading}</p> :
+      <section className="ui-panel finance-panel owner-reports-panel owner-report-notice" aria-labelledby="owner-report-notice" role="alert">
         <FileText aria-hidden="true" size={24}/>
         <div><h2 id="owner-report-notice">{issue?.title ?? copy[`${errorKey}Title`]}</h2>
           <p>{issue?.body ?? copy[`${errorKey}Body`]}</p>

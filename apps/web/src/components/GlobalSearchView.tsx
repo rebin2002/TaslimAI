@@ -167,7 +167,7 @@ export function GlobalSearchView() {
   const announcement = searchStatusAnnouncement(status, submittedQuery, totalCount);
 
   return <div className="global-search-page" aria-busy={loading || loadingMore}>
-    <section className="global-search-hero">
+    <section className="global-search-hero ui-hero">
       <p className="section-eyebrow">{t("search.eyebrow")}</p>
       <h1>{t("search.title")}</h1>
       <p>{t("search.subtitle")}</p>

@@ -545,7 +545,7 @@ export function DocumentStudioView() {
   }
 
   return <div className="document-studio-page">
-    <header className="document-studio-header">
+    <header className="document-studio-header ui-hero">
       <div className="document-studio-heading">
         <p className="section-eyebrow">{t("document.eyebrow")}</p>
         <h1>{t("document.title")}</h1>

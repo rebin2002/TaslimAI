@@ -255,7 +255,7 @@ export function GenerationJobsView() {
   const surface = describeGenerationJobsSurface({ activeWorkspaceId: workspaceId, read, attemptEpoch, loading, alert: currentAlert });
   const canCancel = canCancelGenerationJob(activeJob);
   return <div className="account-page generation-jobs-page">
-    <div className="account-header">
+    <div className="account-header ui-hero">
       <div><p className="section-eyebrow">{t("jobs.eyebrow")}</p><h1>{t("jobs.title")}</h1><p>{t("jobs.subtitle")}</p></div>
       <Link className="secondary-button" href="/account">{t("jobs.backAccount")}</Link>
     </div>

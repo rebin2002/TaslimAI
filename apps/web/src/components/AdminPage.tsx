@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import styles from "@/components/AdminAccessNotice.module.css";
 import { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
@@ -30,10 +31,9 @@ export function AdminPage({ children }: Readonly<{ children: React.ReactNode }>)
   }
 
   if (access === "forbidden") {
-    return <section className="account-page admin-access-denied" aria-labelledby="admin-access-title">
-      <div className="account-card">
+    return <section className={styles.frame} aria-labelledby="admin-access-title">
+      <div className={`ui-panel ${styles.message}`}>
         <ShieldAlert size={24} aria-hidden="true" />
-        <p className="section-eyebrow">Restricted area</p>
         <h1 id="admin-access-title">Administrator access required</h1>
         <p>This internal operations area is available only to active Taslim administrators. No operations data has been loaded.</p>
         <Link className="primary-button" href="/account">Return to account</Link>

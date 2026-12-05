@@ -1,3 +1,4 @@
+import "../admin-reports.css";
 import { AdminOperationsView } from "@/components/AdminOperationsView";
 import { AdminPage } from "@/components/AdminPage";
 import { requireAuthenticatedPage } from "@/lib/serverAuth";

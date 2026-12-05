@@ -61,7 +61,7 @@ function CapitalResult({ report }: { report: OwnerCapitalReport }) {
   const format = (amount: string) => usd.format(amount as `${number}`);
   const negative = report.closingUsd.startsWith("-") && /[1-9]/.test(report.closingUsd);
   return <>
-    <section className="owner-reports-panel owner-report-result" aria-label={common.reportPeriod}>
+    <section className="ui-panel finance-panel owner-reports-panel owner-report-result" aria-label={common.reportPeriod}>
       <div className="owner-report-result-heading">
         <div><p>{common.reportPeriod}</p><h2>{day.formatRange(new Date(report.from), new Date(report.to))}</h2></div>
         <LedgerLink label={copy.openErp} period={report} report={report}/>
@@ -83,7 +83,7 @@ function CapitalResult({ report }: { report: OwnerCapitalReport }) {
       {!report.hasEntries && <p className="owner-capital-empty" role="status">{copy.noEntries}</p>}
       <p className="owner-capital-note">{copy.movementNote}</p>
     </section>
-    <section className="owner-reports-panel" aria-labelledby="owner-capital-accounts">
+    <section className="ui-panel finance-panel owner-reports-panel" aria-labelledby="owner-capital-accounts">
       <h2 id="owner-capital-accounts">{copy.mappedAccounts}</h2>
       <div className="owner-report-table owner-capital-table" role="region" tabIndex={0} aria-labelledby="owner-capital-accounts">
         <table><thead><tr><th scope="col">{copy.account}</th>

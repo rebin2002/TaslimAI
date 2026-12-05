@@ -37,11 +37,11 @@ export function ProviderBillWallet({ canReconcile, scopes }: { canReconcile: boo
   }, [scopes, refresh]);
   const available = scopes ?? choices;
   const current = available?.find(s => s.accountKey === selected) ?? available?.[0];
-  return <section className="account-card" aria-label={copy.title}>
+  return <section className="ui-panel finance-panel bill-wallet" aria-label={copy.title}>
     <h2>{copy.title}</h2>
-    {failure ? <p role="alert">{copy[failure]} <button type="button" onClick={() => setRefresh(refresh + 1)}>{copy.retry}</button></p>
-      : !available ? <p role="status">{copy.loading}</p> : !current ? <p>{copy.noAccounts}</p> : <>
-        <label>{copy.account} <select value={current.accountKey} onChange={e => setSelected(e.target.value)}>
+    {failure ? <p role="alert">{copy[failure]} <button className="text-button" type="button" onClick={() => setRefresh(refresh + 1)}>{copy.retry}</button></p>
+      : !available ? <p role="status">{copy.loading}</p> : !current ? <p className="usage-empty">{copy.noAccounts}</p> : <>
+        <label className="bill-wallet-account">{copy.account} <select value={current.accountKey} onChange={e => setSelected(e.target.value)}>
           {available.map(s => <option key={s.accountKey} value={s.accountKey}>{s.provider} · {s.accountKey.slice(-12)}</option>)}
         </select></label>
         <AccountStatements key={current.accountKey} scope={current} canReconcile={canReconcile} copy={copy} locale={languagePackTag(languagePackId)} />
@@ -67,19 +67,21 @@ function AccountStatements({ scope, canReconcile, copy, locale }: { scope: Scope
       .catch(e => { if (!abort.signal.aborted) { setData(null); setEditing(null); setError(denied(e) ? "forbidden" : "error"); } });
     return () => abort.abort();
   }, [provider, accountKey, page, version]);
-  if (error) return <p role="alert">{copy[error]} <button type="button" onClick={() => reload(page)}>{copy.retry}</button></p>;
+  if (error) return <p role="alert">{copy[error]} <button className="text-button" type="button" onClick={() => reload(page)}>{copy.retry}</button></p>;
   if (!data) return <p role="status">{copy.loading}</p>;
   return <>
     <div className="finance-heading">
       <p>{copy.basis}</p>
-      {!editing && <button type="button" className="secondary-button" onClick={() => reload(page)}>{copy.retry}</button>}
-      {canReconcile && !editing && <button type="button" className="secondary-button" onClick={() => setEditing("new")}>{copy.add}</button>}
+      {!editing && <div className="bill-actions">
+        <button type="button" className="secondary-button" onClick={() => reload(page)}>{copy.retry}</button>
+        {canReconcile && <button type="button" className="primary-button" onClick={() => setEditing("new")}>{copy.add}</button>}
+      </div>}
     </div>
     {editing && canReconcile && <WalletForm key={editing === "new" ? "new" : editing.id} scope={scope}
       row={editing === "new" ? null : editing} copy={copy} done={() => reload(1)} cancel={() => setEditing(null)} deny={deny} />}
-    {!data.statements.length && <p>{copy.empty}</p>}
+    {!data.statements.length && <p className="usage-empty">{copy.empty}</p>}
     {data.statements.map(({ statement: s, expectedClosingUsd, varianceUsd, openingDifferenceUsd }) =>
-      <details className="account-card" key={s.id}>
+      <details className="ui-panel finance-panel" key={s.id}>
         <summary><bdi>{s.statementReference}</bdi> · <bdi>{s.periodStart} – {s.periodEnd}</bdi> · {copy.closingUsd} <bdi>{usd.format(s.closingUsd)}</bdi> · {varianceUsd !== 0 || (openingDifferenceUsd ?? 0) !== 0 ? copy.review : copy.matched}</summary>
         <dl className="finance-details">
           {amounts.map(k => <div key={k}><dt>{copy[k]}</dt><dd><bdi>{usd.format(s[k])}</bdi></dd></div>)}
@@ -92,8 +94,8 @@ function AccountStatements({ scope, canReconcile, copy, locale }: { scope: Scope
         {canReconcile && !editing && <button type="button" className="secondary-button" onClick={() => setEditing(s)}>{copy.correct}</button>}
       </details>)}
     {(page > 1 || data.hasMore) && <div className="finance-pagination">
-      <button type="button" disabled={page === 1} onClick={() => reload(page - 1)}>{copy.newer}</button>
-      <button type="button" disabled={!data.hasMore} onClick={() => reload(page + 1)}>{copy.older}</button>
+      <button type="button" className="secondary-button" disabled={page === 1} onClick={() => reload(page - 1)}>{copy.newer}</button>
+      <button type="button" className="secondary-button" disabled={!data.hasMore} onClick={() => reload(page + 1)}>{copy.older}</button>
     </div>}
   </>;
 }

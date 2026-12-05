@@ -175,7 +175,7 @@ export function DevelopmentBuildChecklist() {
   const progressLabel = interpolate(strings.progress, { done: String(completedCount), total: String(strings.steps.length) });
   return (
     <main className={styles.page} aria-labelledby="development-build-title">
-      <header className={styles.header}>
+      <header className={`ui-hero ${styles.header}`}>
         <div className={styles.headerLinks}>
           <Link href="/development/learn" className={styles.backLink}><ArrowLeft size={15} aria-hidden="true" /> {strings.guide}</Link>
           <Link href="/" className={styles.homeLink}>{strings.home}</Link>

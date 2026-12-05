@@ -44,7 +44,7 @@ function FullStudioChooser() {
   );
   return (
     <section className="studio-chooser" aria-labelledby="studio-chooser-title">
-      <div className="studio-chooser-heading"><div><p className="section-eyebrow">{t("create.eyebrow")}</p><h1 id="studio-chooser-title">{t("create.title")}</h1><p>{t("create.subtitle")}</p></div><span className="studio-chooser-count">{studioCount}</span></div>
+      <div className="studio-chooser-heading ui-hero ui-hero--overview"><div><p className="section-eyebrow">{t("create.eyebrow")}</p><h1 id="studio-chooser-title">{t("create.title")}</h1><p>{t("create.subtitle")}</p></div><span className="studio-chooser-count">{studioCount}</span></div>
       <div className="studio-category-list">
         {studioCategories.map((category) => <StudioCategorySection key={category.id} category={category} />)}
         <section className="studio-category" aria-labelledby="studio-category-product-ad">

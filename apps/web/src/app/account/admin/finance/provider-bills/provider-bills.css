@@ -1,17 +1,27 @@
-.bill-tabs, .bill-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; }
-.bill-tabs { border-block-end: 1px solid var(--line); }
-.bill-tabs a { padding: .65rem .85rem; color: var(--ink); }
-.bill-tabs a[aria-current=page] { border-block-end: .2rem solid var(--blue); font-weight: 650; }
-.bill-register, .bill-details { display: grid; gap: 1rem; }
-.bill-details { grid-template-columns: minmax(0, 1fr); }
-.bill-details > * { min-width: 0; }
+.bill-tabs, .bill-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.bill-tabs {
+  width: fit-content;
+  max-width: 100%;
+  padding: .3rem;
+  border: 1px solid var(--ui-border);
+  border-radius: .75rem;
+  background: var(--ui-panel);
+}
+.bill-tabs a { padding: .65rem .9rem; border-radius: .5rem; color: var(--ui-muted); font-size: .9rem; font-weight: 650; }
+.bill-tabs a:hover { color: var(--ui-ink); }
+.bill-tabs a[aria-current=page] { background: var(--ui-selected); color: var(--ui-accent); }
+.bill-register, .bill-details, .bill-wallet { display: grid; gap: 1rem; }
+.bill-register .usage-empty, .bill-wallet .usage-empty { margin-block-start: 0; }
+.bill-details, .bill-wallet { grid-template-columns: minmax(0, 1fr); }
+.bill-details > *, .bill-wallet > * { min-width: 0; }
 .bill-register .finance-form { align-items: start; }
 .bill-register .finance-form label { flex: 1 1 13rem; }
-.bill-register select, .bill-details textarea { background: var(--surface, transparent); color: var(--ink); border: 1px solid var(--line); border-radius: .45rem; padding: .55rem .75rem; min-width: 0; }
+.bill-wallet-account { max-width: 24rem; }
 .bill-details dd { overflow-wrap: anywhere; }
-.bill-details summary { cursor: pointer; padding-block: .5rem; font-weight: 650; }
+.bill-details summary, .bill-wallet summary { cursor: pointer; padding-block: .5rem; font-weight: 650; }
+.bill-wallet details { padding: 1rem; }
 .bill-details th, .bill-details td { vertical-align: top; }
 .bill-ids bdi { display: block; font-family: monospace; font-size: .85rem; }
-.bill-metric-note { line-height: 1.5; }
-.bill-line-entry { flex-basis: 100%; }
+.bill-metric-note { line-height: 1.5; color: var(--ui-muted); }
+.bill-line-entry { flex-basis: 100%; min-width: 0; }
 .bill-line-entry fieldset { margin-block: .6rem; }

@@ -52,7 +52,7 @@ export function UsageView() {
   };
 
   return <div className="account-page usage-page">
-    <div className="detail-header usage-header"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("navigation.account")}</Link><p className="section-eyebrow">{t("usage.eyebrow")}</p><h1>{t("usage.title")}</h1><p>{t("usage.subtitle")}</p></div><div className="detail-icon"><BarChart3 size={21} /></div></div>
+    <div className="detail-header usage-header ui-hero"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("navigation.account")}</Link><p className="section-eyebrow">{t("usage.eyebrow")}</p><h1>{t("usage.title")}</h1><p>{t("usage.subtitle")}</p></div><div className="detail-icon"><BarChart3 size={21} /></div></div>
     <div className="usage-notice"><ReceiptText size={16} /><span>{t("usage.internalNotice")}</span></div>
     {loading && <div className="account-card usage-loading">{t("usage.loading")}</div>}
     {error && <div className="form-error" role="alert"><span>{t("usage.loadError")}</span><button type="button" className="secondary-button" onClick={retryLoad}>{t("error.retry")}</button></div>}

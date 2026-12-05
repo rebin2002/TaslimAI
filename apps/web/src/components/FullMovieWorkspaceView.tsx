@@ -132,7 +132,7 @@ export function FullMovieWorkspaceView({ projectId, module }: { projectId: strin
 
 function WorldOnlyWorkspace({ projectId }: { projectId: string }) {
   const { t } = useLocale();
-  return <div className="movie-studio-page movie-full-workspace"><header className="movie-workspace-header"><Link href={`/create/movie/${projectId}/overview`} className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link><div className="movie-workspace-heading"><div><span className="movie-workspace-kicker">{t("movieShell.worldEyebrow")}</span><h2>{t("movieShell.worldTitle")}</h2><p>{t("movieShell.worldText")}</p></div><div className="movie-workspace-meta"><span>{t("movieShell.worldMetaOne")}</span><span>{t("movieShell.worldMetaTwo")}</span></div></div></header><nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}><div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div><div className="movie-workspace-nav-links">{fullMovieModules.map((item) => <Link key={item.slug} href={`/create/movie/${projectId}/${item.slug}`} className={item.slug === "world" ? "is-active" : ""}>{t(`movieModule.${item.slug}.label`)}</Link>)}</div></nav><section className="movie-world-only-main movie-workspace-main"><MovieWorldWorkspace projectId={projectId} /></section></div>;
+  return <div className="movie-studio-page movie-full-workspace"><header className="movie-workspace-header ui-hero"><Link href={`/create/movie/${projectId}/overview`} className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link><div className="movie-workspace-heading"><div><span className="movie-workspace-kicker">{t("movieShell.worldEyebrow")}</span><h2>{t("movieShell.worldTitle")}</h2><p>{t("movieShell.worldText")}</p></div><div className="movie-workspace-meta"><span>{t("movieShell.worldMetaOne")}</span><span>{t("movieShell.worldMetaTwo")}</span></div></div></header><nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}><div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div><div className="movie-workspace-nav-links">{fullMovieModules.map((item) => <Link key={item.slug} href={`/create/movie/${projectId}/${item.slug}`} className={item.slug === "world" ? "is-active" : ""}>{t(`movieModule.${item.slug}.label`)}</Link>)}</div></nav><section className="movie-world-only-main movie-workspace-main"><MovieWorldWorkspace projectId={projectId} /></section></div>;
 }
 
 function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; module: string }) {
@@ -244,7 +244,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
 
   return (
     <div className="movie-studio-page movie-full-workspace">
-      <header className="movie-workspace-header">
+      <header className="movie-workspace-header ui-hero">
         <Link href="/create/movie" className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link>
         <div className="movie-workspace-heading">
           <div>

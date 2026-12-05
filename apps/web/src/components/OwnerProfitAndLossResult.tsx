@@ -38,7 +38,7 @@ export function OwnerProfitAndLossResult({ report }: { report: ProfitAndLossRepo
     { label: copy.net, value: report.netProfitUsd, Icon: { loss: TrendingDown, flat: Minus, profit: TrendingUp }[netTone], tone: netTone },
   ];
   return <>
-    <section className="owner-reports-panel owner-report-result" aria-label={copy.reportPeriod}>
+    <section className="ui-panel finance-panel owner-reports-panel owner-report-result" aria-label={copy.reportPeriod}>
       <div className="owner-report-result-heading">
         <div><p>{copy.reportPeriod}</p><h2>{day.formatRange(new Date(report.from), new Date(report.to))}</h2></div>
         <ErpReportLink label={copy.openErp} url={report.reportUrl} period={report}/>
@@ -55,7 +55,7 @@ export function OwnerProfitAndLossResult({ report }: { report: ProfitAndLossRepo
         <h3>{copy.emptyTitle}</h3><p>{copy.emptyBody}</p>
       </div>}
     </section>
-    {report.hasActivity && <section className="owner-reports-panel" aria-labelledby="owner-monthly-title">
+    {report.hasActivity && <section className="ui-panel finance-panel owner-reports-panel" aria-labelledby="owner-monthly-title">
       <h2 id="owner-monthly-title">{copy.monthlyBreakdown}</h2>
       <div className="owner-report-table" role="region" tabIndex={0} aria-labelledby="owner-monthly-title">
         <table><thead><tr>{[copy.month, copy.income, copy.expenses, copy.net].map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>

@@ -22,11 +22,11 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: clamp(20px, 3.4vw, 34px);
-  border: 1px solid #dbe5ee;
+  border: 1px solid var(--ui-border);
   border-radius: 22px;
-  background: #fff;
+  background: var(--ui-panel);
   box-shadow: 0 26px 76px rgba(7, 17, 31, 0.24);
-  color: #172639;
+  color: var(--ui-ink);
   text-align: start;
 }
 
@@ -43,7 +43,7 @@
   min-width: 0;
   align-items: center;
   gap: 10px;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 16px;
   font-weight: 800;
   letter-spacing: -0.035em;
@@ -55,10 +55,10 @@
   height: 34px;
   flex: 0 0 auto;
   place-items: center;
-  border: 1px solid #dbe8f8;
+  border: 1px solid var(--ui-border);
   border-radius: 11px;
-  background: #edf4ff;
-  color: #1f5fb8;
+  background: var(--ui-selected);
+  color: var(--ui-accent);
 }
 
 .onboarding-skip,
@@ -72,7 +72,7 @@
   border: 1px solid transparent;
   border-radius: 9px;
   background: transparent;
-  color: #526273;
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 750;
   text-align: center;
@@ -81,9 +81,9 @@
 
 .onboarding-skip:hover,
 .onboarding-back:hover {
-  border-color: #dbe5ee;
-  background: #f5f8fb;
-  color: #0b1829;
+  border-color: var(--ui-border);
+  background: var(--ui-raised);
+  color: var(--ui-ink);
 }
 
 .onboarding-skip:disabled,
@@ -103,11 +103,11 @@
   display: block;
   height: 4px;
   border-radius: 999px;
-  background: #e7edf3;
+  background: var(--ui-raised);
 }
 
 .onboarding-progress span.is-complete {
-  background: #1f5fb8;
+  background: var(--ui-accent);
 }
 
 .onboarding-body {
@@ -118,7 +118,7 @@
 
 .onboarding-body .section-eyebrow {
   margin: 0 0 9px;
-  color: #1f5fb8;
+  color: var(--ui-accent);
   font-size: 10px;
   letter-spacing: 0.14em;
   line-height: 1.4;
@@ -127,7 +127,7 @@
 .onboarding-body h1 {
   max-width: 100%;
   margin: 0;
-  color: #07111f;
+  color: var(--ui-ink);
   font-size: clamp(26px, 3.7vw, 38px);
   font-weight: 760;
   letter-spacing: -0.055em;
@@ -138,7 +138,7 @@
 .onboarding-description {
   max-width: 670px;
   margin: 11px 0 0;
-  color: #526273;
+  color: var(--ui-muted);
   font-size: 14px;
   line-height: 1.65;
   overflow-wrap: anywhere;
@@ -156,7 +156,7 @@
   min-width: 0;
   flex-direction: column;
   gap: 8px;
-  color: #526273;
+  color: var(--ui-muted);
 }
 
 .onboarding-fields label:first-child {
@@ -168,7 +168,7 @@
   min-height: 18px;
   align-items: center;
   gap: 7px;
-  color: #394b5e;
+  color: var(--ui-ink);
   font-size: 12px;
   font-weight: 750;
   line-height: 1.4;
@@ -180,23 +180,23 @@
   min-width: 0;
   min-height: 46px;
   padding: 10px 12px;
-  border: 1px solid #d8e2eb;
+  border: 1px solid var(--ui-control-border);
   border-radius: 10px;
   outline: 0;
-  background: #fff;
-  color: #172639;
+  background: var(--ui-input);
+  color: var(--ui-ink);
   font-size: 14px;
   line-height: 1.4;
 }
 
 .onboarding-fields input::placeholder {
-  color: #8795a3;
+  color: var(--ui-muted);
 }
 
 .onboarding-fields input:focus-visible,
 .onboarding-fields select:focus-visible {
-  border-color: #1f5fb8;
-  outline: 3px solid rgba(31, 95, 184, 0.2);
+  border-color: var(--ui-accent);
+  outline: 3px solid var(--ui-focus);
   outline-offset: 1px;
 }
 
@@ -213,9 +213,9 @@
   align-items: flex-start;
   gap: 12px;
   padding: 16px;
-  border: 1px solid #e3eaf1;
+  border: 1px solid var(--ui-border);
   border-radius: 13px;
-  background: #fff;
+  background: var(--ui-panel);
 }
 
 .onboarding-intro-icon {
@@ -225,18 +225,18 @@
   flex: 0 0 auto;
   place-items: center;
   border-radius: 11px;
-  background: #edf4ff;
-  color: #1f5fb8;
+  background: var(--ui-selected);
+  color: var(--ui-accent);
 }
 
 .onboarding-intro-icon.is-chat {
-  background: #e7f7f4;
-  color: #16877f;
+  background: var(--ui-selected);
+  color: var(--ui-success);
 }
 
 .onboarding-intro-icon.is-create {
-  background: #f1edff;
-  color: #725bbd;
+  background: var(--ui-raised);
+  color: var(--ui-accent);
 }
 
 .onboarding-intro-grid article > div {
@@ -245,7 +245,7 @@
 
 .onboarding-intro-grid h2 {
   margin: 1px 0 5px;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 14px;
   font-weight: 750;
   line-height: 1.35;
@@ -254,7 +254,7 @@
 
 .onboarding-intro-grid p {
   margin: 0;
-  color: #647486;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -277,18 +277,18 @@
   align-items: start;
   column-gap: 13px;
   padding: 16px;
-  border: 1px solid #dfe7ef;
+  border: 1px solid var(--ui-border);
   border-radius: 14px;
-  background: #fff;
-  color: #172639;
+  background: var(--ui-panel);
+  color: var(--ui-ink);
   text-align: start;
   transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
 }
 
 .onboarding-workflow:hover:not(:disabled) {
   transform: translateY(-2px);
-  border-color: #a9c6eb;
-  background: #fbfdff;
+  border-color: var(--ui-accent);
+  background: var(--ui-raised);
   box-shadow: 0 10px 24px rgba(18, 60, 112, 0.09);
 }
 
@@ -297,7 +297,7 @@
 }
 
 .onboarding-workflow:focus-visible {
-  outline: 3px solid rgba(31, 95, 184, 0.42);
+  outline: 3px solid var(--ui-focus);
   outline-offset: 3px;
 }
 
@@ -312,10 +312,10 @@
   height: 42px;
   flex: 0 0 auto;
   place-items: center;
-  border: 1px solid #e0ebfb;
+  border: 1px solid var(--ui-border);
   border-radius: 12px;
-  background: #edf4ff;
-  color: #1f5fb8;
+  background: var(--ui-selected);
+  color: var(--ui-accent);
 }
 
 .onboarding-workflow > span:nth-child(2) {
@@ -328,7 +328,7 @@
 
 .onboarding-workflow strong {
   display: block;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 14px;
   font-weight: 780;
   line-height: 1.35;
@@ -337,7 +337,7 @@
 
 .onboarding-workflow small {
   display: block;
-  color: #647486;
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 400;
   line-height: 1.55;
@@ -349,7 +349,7 @@
   height: 16px;
   justify-self: end;
   margin-top: 3px;
-  color: #526273;
+  color: var(--ui-muted);
 }
 
 .onboarding-actions {
@@ -364,7 +364,7 @@
 
 .onboarding-actions > span {
   flex: 1 1 190px;
-  color: #667789;
+  color: var(--ui-muted);
   font-size: 11px;
   line-height: 1.5;
   text-align: start;
@@ -380,14 +380,14 @@
   gap: 8px;
   padding: 11px 16px;
   border-radius: 10px;
-  background: #0b1829;
-  color: #fff;
+  background: var(--ui-accent);
+  color: var(--ui-on-accent);
   font-size: 12px;
   font-weight: 800;
 }
 
 .onboarding-actions .primary-button:hover:not(:disabled) {
-  background: #1f5fb8;
+  background: var(--ui-accent);
 }
 
 .onboarding-actions .primary-button:disabled {
@@ -398,10 +398,10 @@
 .onboarding-error {
   margin: 0;
   padding: 11px 13px;
-  border: 1px solid #f0d2d2;
+  border: 1px solid var(--ui-danger);
   border-radius: 10px;
-  background: #fff5f5;
-  color: #a63e3e;
+  background: var(--ui-input);
+  color: var(--ui-danger);
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -411,14 +411,14 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  color: #16877f;
+  color: var(--ui-success);
   font-size: 12px;
   font-weight: 700;
 }
 
 .onboarding-card button:focus-visible,
 .onboarding-card a:focus-visible {
-  outline: 3px solid rgba(31, 95, 184, 0.42);
+  outline: 3px solid var(--ui-focus);
   outline-offset: 3px;
 }
 
