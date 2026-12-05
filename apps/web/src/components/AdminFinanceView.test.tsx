@@ -57,6 +57,7 @@ describe("Finance workspace", () => {
     expect(container.querySelector("form")).toBeNull();
     expect(container.querySelector('a[href="/account"]')).not.toBeNull();
     expect(container.querySelector('a[href="/account/admin/finance/reports"]')).toBeNull();
+    expect(container.querySelector('a[href="/account/admin/finance/capital"]')).toBeNull();
   });
 
   it("shows the actual connector status and preserves the entered exchange-rate evidence for a retry", async () => {
@@ -94,6 +95,7 @@ describe("Finance workspace", () => {
   it("ties a finance-only grant update to the reviewed account and its original rights", async () => {
     await render({ ...viewOnly, canManageAccess: true }, []);
     expect(container.querySelector('a[href="/account/admin/finance/reports"]')?.textContent).toBe("Profit and loss");
+    expect(container.querySelector('a[href="/account/admin/finance/capital"]')?.textContent).toBe("Owner capital");
     const account: FinanceAccess = {
       email: "finance@example.test", userId: "42", isOwner: false, isEligible: true,
       canView: true, canReconcile: false, canCreateDrafts: false,
