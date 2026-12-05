@@ -235,6 +235,51 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
         Assert.Equal("MOVIE_WORLD_CONTINUITY_LOCKED", error.GetProperty("error").GetProperty("code").GetString());
     }
 
+    [Fact]
+    public async Task Existing_project_upload_can_be_chosen_for_new_and_saved_props_and_survives_reopen()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Prop Photo Editor");
+        var workspaceId = auth.PersonalWorkspace.Id;
+        var movie = (await CreateMovie(client, workspaceId, "Home commercial")).Project;
+        var otherMovie = (await CreateMovie(client, workspaceId, "Other campaign")).Project;
+        var image = Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAdQslqUtv+BiOh/AAA=");
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(movie.ProjectId!.Value.ToString()), "projectId");
+        var photo = new ByteArrayContent(image);
+        photo.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/webp");
+        form.Add(photo, "file", "SBS01.webp");
+        using var upload = new HttpRequestMessage(HttpMethod.Post, $"/api/workspaces/{workspaceId}/files") { Content = form };
+        upload.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
+        using var uploaded = await client.SendAsync(upload);
+        Assert.Equal(HttpStatusCode.Created, uploaded.StatusCode);
+        var fileId = (await uploaded.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var projectPath = $"/api/movie-studio/projects/{movie.Id}";
+        var candidates = await client.GetFromJsonAsync<MovieProjectPhotoDto[]>($"{projectPath}/props/project-photos");
+        Assert.Contains(candidates!, item => item.Id == fileId && item.Name == "SBS01.webp");
+        var otherCandidates = await client.GetFromJsonAsync<MovieProjectPhotoDto[]>($"/api/movie-studio/projects/{otherMovie.Id}/props/project-photos");
+        Assert.DoesNotContain(otherCandidates!, item => item.Id == fileId);
+
+        var input = new { name = "Side-by-side", description = "Two black doors", projectPhotoFileId = fileId };
+        var created = await SendJson<MoviePropDto>(client, HttpMethod.Post, $"{projectPath}/props", input);
+        var saved = await SendJson<MoviePropDto>(client, HttpMethod.Post, $"{projectPath}/props", new { name = "Second shot", description = "Front view" });
+        var updated = await SendJson<MoviePropDto>(client, HttpMethod.Patch, $"/api/movie-studio/props/{saved.Id}", input);
+        Assert.NotNull(created.ReferenceAssetId);
+        Assert.Equal(created.ReferenceAssetId, updated.ReferenceAssetId);
+        var world = await client.GetFromJsonAsync<MovieWorldWorkspaceDto>($"{projectPath}/world");
+        Assert.Contains(world!.World.Props, prop => prop.Id == saved.Id && prop.ReferenceAssetId == created.ReferenceAssetId);
+        Assert.Contains(world.Assets, asset => asset.Id == created.ReferenceAssetId && asset.CanPreview);
+        Assert.Equal(image, await client.GetByteArrayAsync($"/api/assets/{created.ReferenceAssetId}/download?inline=true"));
+
+        var rejected = await SendWithCsrf(client, HttpMethod.Post, $"/api/movie-studio/projects/{otherMovie.Id}/props", input);
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        await SendJson<MovieContinuityLockDto>(client, HttpMethod.Post, $"{projectPath}/continuity-locks",
+            new { entityType = "prop", entityId = saved.Id, fieldName = "referenceAssetId", lockedValue = created.ReferenceAssetId.ToString(), strength = "hard" });
+        var clearLocked = await SendWithCsrf(client, HttpMethod.Patch, $"/api/movie-studio/props/{saved.Id}", new { name = "Side-by-side", description = "Two black doors" });
+        Assert.Equal(HttpStatusCode.Conflict, clearLocked.StatusCode);
+    }
+
     private static async Task<AuthResponse> Register(HttpClient client, string displayName)
     {
         var response = await SendWithCsrf(client, HttpMethod.Post, "/api/auth/register", new { displayName, email = $"movie-world-{Guid.NewGuid():N}@example.com", password = "StrongPassword!123", preferredLanguage = "en" });

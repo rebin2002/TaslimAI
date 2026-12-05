@@ -131,6 +131,7 @@ const harness = vi.hoisted(() => ({
     updateMovieLocation: vi.fn(),
     addMovieSet: vi.fn(),
     updateMovieSet: vi.fn(),
+    listMoviePropPhotos: vi.fn(),
     addMovieProp: vi.fn(),
     updateMovieProp: vi.fn(),
     addMovieWorldReference: vi.fn(),
@@ -434,6 +435,33 @@ afterEach(() => {
 });
 
 describe("MovieWorldWorkspace project-switch continuation fence", () => {
+  it("opens an empty movie's prop editor, lists the uploaded photo and submits its file ID", async () => {
+    harness.api.listMoviePropPhotos.mockResolvedValue([{ id: "photo-a", name: "SBS01.webp" }]);
+    harness.api.addMovieProp.mockResolvedValue({ id: "prop-a", name: "GREEN", description: "Two doors", category: null, continuityNotes: null, referenceAssetId: "asset-a" });
+    await mountWorld(PROJECT_A);
+    const nav = requireNode(findByClass(container, "movie-world-room-nav")[0], "World rooms");
+    await click(requireNode(findByTag(nav, "BUTTON").find((node) => textOf(node).includes("movieBody.world.props")), "Props"));
+    await click(requireNode(findByClass(container, "movie-world-add")[0], "new prop"));
+    const editor = requireNode(findByClass(container, "movie-world-editor")[0], "editor");
+    expect(harness.api.listMoviePropPhotos).toHaveBeenCalledWith(PROJECT_A);
+    const selector = requireNode(findByTag(editor, "SELECT")[0], "reference assets");
+    expect(findByTag(selector, "OPTION").map(textOf)).toContain("SBS01.webp");
+    await typeText(requireNode(findByTag(editor, "INPUT")[0], "prop name"), "GREEN");
+    await typeText(requireNode(findByTag(editor, "TEXTAREA")[0], "description"), "Two doors");
+    await settle(() => {
+      selector.value = "file:photo-a";
+      selector.dispatchEvent({ type: "change", bubbles: true });
+    });
+    await click(editorSaveButton());
+    expect(harness.api.addMovieProp).toHaveBeenCalledWith(PROJECT_A, expect.objectContaining({ projectPhotoFileId: "photo-a", referenceAssetId: null }));
+    const refreshed = worldFor(PROJECT_A);
+    refreshed.world.props = [await harness.api.addMovieProp.mock.results[0].value];
+    refreshed.assets = [{ id: "asset-a", name: "SBS01.webp", assetType: "image", mimeType: "image/webp", hasFile: true, canPreview: true }];
+    await settle(() => loads.at(-1)!.deferred.resolve(refreshed));
+    expect(selectedListEntryName()).toContain("GREEN");
+    expect(textOf(container)).toContain("SBS01.webp");
+  });
+
   it("drops a create success that resolves after switching to another project", async () => {
     await mountWorld(PROJECT_A);
     await startCreateInA();

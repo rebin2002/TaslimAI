@@ -39,6 +39,8 @@ public interface IMovieStudioService
     Task<MovieSetDto?> AddSetAsync(Guid userId, Guid id, MovieStudioSetRequest request, CancellationToken cancellationToken);
     Task<MovieSetVariationDto?> AddSetVariationAsync(Guid userId, Guid setId, MovieStudioSetVariationRequest request, CancellationToken cancellationToken);
     Task<MoviePropDto?> AddPropAsync(Guid userId, Guid id, MovieStudioPropRequest request, CancellationToken cancellationToken);
+    Task<MoviePropDto?> UpdatePropAsync(Guid userId, Guid propId, MovieStudioPropRequest request, CancellationToken cancellationToken);
+    Task<MovieProjectPhotoDto[]?> ListPropPhotosAsync(Guid userId, Guid id, CancellationToken cancellationToken);
     Task<MovieWorldReferenceDto?> AddWorldReferenceAsync(Guid userId, Guid id, MovieStudioWorldReferenceRequest request, CancellationToken cancellationToken);
     Task<MovieContinuityFactDto?> AddContinuityFactAsync(Guid userId, Guid id, MovieStudioContinuityFactRequest request, CancellationToken cancellationToken);
     Task<MovieContinuityLockDto?> AddContinuityLockAsync(Guid userId, Guid id, MovieStudioContinuityLockRequest request, CancellationToken cancellationToken);
@@ -547,18 +549,109 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         return ToDto(item);
     }
 
+    public async Task<MovieProjectPhotoDto[]?> ListPropPhotosAsync(Guid userId, Guid id, CancellationToken cancellationToken)
+    {
+        var movie = await GetAuthorizedMovieAsync(userId, id, cancellationToken);
+        if (movie is null) return null;
+        return await EligibleProjectPhotos(movie).OrderBy(file => file.OriginalFileName).ThenBy(file => file.Id)
+            .Select(file => new MovieProjectPhotoDto(file.Id, file.OriginalFileName)).ToArrayAsync(cancellationToken);
+    }
+
+    private IQueryable<StoredFile> EligibleProjectPhotos(MovieProject movie) =>
+        db.StoredFiles.Where(file => movie.ProjectId != null && file.ProjectId == movie.ProjectId
+            && file.WorkspaceId == movie.WorkspaceId && file.Project != null && file.Project.WorkspaceId == movie.WorkspaceId
+            && file.ConversationId == null && file.DeletedAt == null && file.Status == StoredFileStatus.Ready
+            && (file.ContentType.ToLower() == "image/jpeg" || file.ContentType.ToLower() == "image/png" || file.ContentType.ToLower() == "image/webp")
+            && !file.GenerationJobOutputs.Any(output => output.GenerationJob.JobType == GenerationJobTypes.ResearchGenerate)
+            && (!file.Assets.Any() || file.Assets.Any(asset => asset.ProjectId == file.ProjectId
+                && asset.WorkspaceId == file.WorkspaceId && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active)));
+
     public async Task<MoviePropDto?> AddPropAsync(Guid userId, Guid id, MovieStudioPropRequest request, CancellationToken cancellationToken)
     {
         var movie = await GetAuthorizedMovieAsync(userId, id, cancellationToken);
         if (movie is null) return null;
+        var prop = new MovieProp { Id = Guid.NewGuid(), MovieProjectId = id, CreatedAt = DateTime.UtcNow };
+        return await SavePropAsync(userId, movie, prop, request, creating: true, cancellationToken);
+    }
+
+    public async Task<MoviePropDto?> UpdatePropAsync(Guid userId, Guid propId, MovieStudioPropRequest request, CancellationToken cancellationToken)
+    {
+        var prop = await db.MovieProps.Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == propId, cancellationToken);
+        if (prop is null || !await collaboration.HasPermissionAsync(userId, prop.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+        return await SavePropAsync(userId, prop.MovieProject, prop, request, creating: false, cancellationToken);
+    }
+
+    private async Task<MoviePropDto> SavePropAsync(Guid userId, MovieProject movie, MovieProp prop, MovieStudioPropRequest request, bool creating, CancellationToken cancellationToken)
+    {
         ValidateRequired(request.Name, request.Description, "Prop name and description are required.");
-        ValidateWorldText(request.Name, 160, "Prop name"); ValidateWorldText(request.Description, 8_000, "Prop description"); ValidateWorldText(request.Category, 80, "Prop category"); ValidateWorldText(request.ContinuityNotes, 4_000, "Prop continuity notes");
-        await EnsureMovieAssetAsync(request.ReferenceAssetId, movie.WorkspaceId, movie.ProjectId, cancellationToken);
-        var now = DateTime.UtcNow;
-        var item = new MovieProp { Id = Guid.NewGuid(), MovieProjectId = id, Name = request.Name.Trim(), Description = request.Description.Trim(), Category = MovieStudioHelpers.Clean(request.Category), ContinuityNotes = MovieStudioHelpers.Clean(request.ContinuityNotes), ReferenceAssetId = request.ReferenceAssetId, CreatedAt = now, UpdatedAt = now };
-        db.MovieProps.Add(item);
+        ValidateWorldText(request.Name, 160, "Prop name");
+        ValidateWorldText(request.Description, 8_000, "Prop description");
+        ValidateWorldText(request.Category, 80, "Prop category");
+        ValidateWorldText(request.ContinuityNotes, 4_000, "Prop continuity notes");
+        if (request.ProjectPhotoFileId.HasValue && request.ReferenceAssetId.HasValue)
+            throw new MovieStudioValidationException("Choose one reference image.");
+
+        await using var transaction = request.ProjectPhotoFileId.HasValue && db.Database.IsRelational()
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        var referenceAssetId = request.ReferenceAssetId;
+        if (request.ProjectPhotoFileId is Guid fileId)
+            referenceAssetId = await ResolvePropPhotoAsync(movie, fileId, cancellationToken);
+        else if (referenceAssetId.HasValue)
+        {
+            if (!await db.Assets.Where(Taslim.Api.Assets.AssetVisibility.ForWorkspaceMember(userId))
+                    .AnyAsync(asset => asset.Id == referenceAssetId && asset.WorkspaceId == movie.WorkspaceId, cancellationToken))
+                throw new MovieStudioValidationException("The reference asset is unavailable.");
+            await EnsureMovieAssetAsync(referenceAssetId, movie.WorkspaceId, movie.ProjectId, cancellationToken);
+        }
+
+        if (!creating)
+        {
+            await EnsureWorldLocksAllowAsync(movie.Id, MovieWorldEntityTypes.Prop, prop.Id, new Dictionary<string, string?>
+            {
+                ["name"] = request.Name.Trim(), ["description"] = request.Description.Trim(),
+                ["category"] = MovieStudioHelpers.Clean(request.Category), ["continuityNotes"] = MovieStudioHelpers.Clean(request.ContinuityNotes),
+                ["referenceAssetId"] = referenceAssetId?.ToString(),
+            }, cancellationToken);
+        }
+
+        prop.Name = request.Name.Trim();
+        prop.Description = request.Description.Trim();
+        prop.Category = MovieStudioHelpers.Clean(request.Category);
+        prop.ContinuityNotes = MovieStudioHelpers.Clean(request.ContinuityNotes);
+        prop.ReferenceAssetId = referenceAssetId;
+        prop.UpdatedAt = DateTime.UtcNow;
+        if (creating) db.MovieProps.Add(prop);
         await db.SaveChangesAsync(cancellationToken);
-        return ToDto(item);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        return ToDto(prop);
+    }
+
+    private async Task<Guid> ResolvePropPhotoAsync(MovieProject movie, Guid fileId, CancellationToken cancellationToken)
+    {
+        // Serialize first-time links from two props to the same upload. The asset and prop
+        // are committed together. A refused edit cannot leave an orphan in the library.
+        if (db.Database.IsNpgsql())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT 1 FROM \"StoredFiles\" WHERE \"Id\" = {fileId} AND \"WorkspaceId\" = {movie.WorkspaceId} AND \"ProjectId\" = {movie.ProjectId} FOR UPDATE",
+                cancellationToken);
+        }
+        var file = await EligibleProjectPhotos(movie).AsNoTracking().SingleOrDefaultAsync(file => file.Id == fileId, cancellationToken);
+        if (file is null) throw new MovieStudioValidationException("Choose a ready photo from this movie’s linked project.");
+        var existing = await db.Assets.Where(asset => asset.StoredFileId == fileId && asset.WorkspaceId == movie.WorkspaceId
+                && asset.ProjectId == movie.ProjectId && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active)
+            .OrderBy(asset => asset.CreatedAt).ThenBy(asset => asset.Id).Select(asset => (Guid?)asset.Id).FirstOrDefaultAsync(cancellationToken);
+        if (existing.HasValue) return existing.Value;
+
+        var now = DateTime.UtcNow;
+        var image = new Asset
+        {
+            Id = Guid.NewGuid(), WorkspaceId = file.WorkspaceId, ProjectId = file.ProjectId,
+            CreatedByUserId = file.UserId, StoredFileId = file.Id, Name = file.OriginalFileName,
+            AssetType = AssetTypes.Image, MimeType = file.ContentType, Status = AssetStatus.Active, CreatedAt = now, UpdatedAt = now,
+        };
+        db.Assets.Add(image);
+        return image.Id;
     }
 
     public async Task<MovieWorldReferenceDto?> AddWorldReferenceAsync(Guid userId, Guid id, MovieStudioWorldReferenceRequest request, CancellationToken cancellationToken)
