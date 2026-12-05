@@ -76,9 +76,8 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const returnPosition = useRef<{
     identity: string;
     href: string;
-    left: number;
-    top: number;
     focused: HTMLElement | null;
+    retryScroll?: { left: number; top: number };
   } | null>(null);
   const lifecycleRefresh = useRef<Promise<void> | null>(null);
   // Expiry clears the visible session; retain only this identifier to clean the
@@ -100,8 +99,6 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     returnPosition.current = {
       identity,
       href: window.location.href,
-      left: window.scrollX,
-      top: window.scrollY,
       focused: active instanceof window.HTMLElement && view.contains(active) ? active : null,
     };
   }, []);
@@ -197,6 +194,12 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         // the private view hidden and its reads paused until a successful probe. The
         // existing visible-tab interval and lifecycle events provide retries.
         rememberViewPosition();
+        const position = returnPosition.current;
+        if (position && !position.retryScroll) {
+          // The retry screen replaces the full-height page. Save the user's
+          // latest position, including scrolling during the pending check.
+          position.retryScroll = { left: window.scrollX, top: window.scrollY };
+        }
         privateViewRevalidationRequired.current = true;
         setPrivateViewRevalidationPending(true);
         pausePrivateReads();
@@ -487,15 +490,16 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     returnPosition.current = null;
     if (!position || position.identity !== sessionIdentityForView || position.href !== window.location.href) return;
 
-    // Hiding the shell can blur the editor and clamp document scroll to zero.
-    // The same mounted editor retains its native selection and inner scroll.
+    // Restore the editor without interrupting a native wheel or touch gesture.
+    // On an ordinary tab return the spacer already preserves document scroll.
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && active !== position.focused) return;
     if (position.focused && active !== position.focused && privateView.current?.contains(position.focused)) {
       position.focused.focus({ preventScroll: true });
     }
-    if (window.scrollX !== position.left || window.scrollY !== position.top) {
-      window.scrollTo({ left: position.left, top: position.top, behavior: "instant" });
+    const scroll = position.retryScroll;
+    if (scroll && (window.scrollX !== scroll.left || window.scrollY !== scroll.top)) {
+      window.scrollTo({ ...scroll, behavior: "instant" });
     }
   }, [privateContentUnavailable, sessionIdentityForView]);
   const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, revalidatingSession, sessionInvalidatedPathname, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, revalidatingSession, sessionInvalidatedPathname, signIn, signOut, updateProfile, visibleSession]);
@@ -508,7 +512,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       <Fragment key={sessionIdentityForView ?? "signed-out"}>{children}</Fragment>
     </div>
     {privateViewRevalidationPending && session && !navigationRevalidationPending && !sessionCheckUnavailable &&
-      <div aria-hidden="true" style={maskedPageSize} />}
+      <div aria-hidden="true" style={{ ...maskedPageSize, pointerEvents: "none" }} />}
     {sessionCheckUnavailable && <div className="loading-state" role="status" aria-live="polite">
       <p>{t("auth.sessionCheckUnavailable")}</p>
       <button type="button" onClick={() => { void refresh("foreground"); }}>{t("chat.retry")}</button>

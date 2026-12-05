@@ -530,10 +530,17 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-b")).toBe("PRIVATE_account-a");
   });
 
-  it("preserves a hidden draft through a temporary network failure and a successful retry", async () => {
+  it("preserves a hidden draft and the latest scroll position through a failed check and retry", async () => {
     await mountTab("tab-a");
     typeDraft("tab-a", "Unsaved during connection loss");
-    harness.me.mockRejectedValueOnce(new harness.TestApiError(503, "NETWORK_ERROR"));
+    const check = deferred<void>();
+    const scrollTo = vi.fn();
+    vi.stubGlobal("scrollTo", scrollTo);
+    vi.stubGlobal("scrollY", 720);
+    harness.me.mockImplementationOnce(async () => {
+      await check.promise;
+      throw new harness.TestApiError(503, "NETWORK_ERROR");
+    });
 
     await act(async () => {
       window.dispatchEvent(new Event("focus"));
@@ -544,6 +551,11 @@ describe("AuthProvider session propagation", () => {
     expect(privateContentBoundary("tab-a")?.hasAttribute("inert")).toBe(true);
     expect(() => assertPrivateReadAllowed("/api/projects")).toThrow();
 
+    // The reader scrolls while the check is pending. Displaying the shorter
+    // retry screen then resets the browser viewport to the top.
+    vi.stubGlobal("scrollY", 490);
+    await act(async () => { check.resolve(); await flushMicrotasks(); });
+    vi.stubGlobal("scrollY", 0);
     await act(async () => {
       const retry = containers.get("tab-a")?.querySelector<HTMLButtonElement>("button");
       expect(retry?.textContent).toBe("chat.retry");
@@ -554,6 +566,7 @@ describe("AuthProvider session propagation", () => {
     expect(tabText("tab-a")).toBe("PRIVATE_account-a");
     expect(draftEditor("tab-a")?.value).toBe("Unsaved during connection loss");
     expect(privateContentBoundary("tab-a")?.hidden).toBe(false);
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 490 }));
   });
 
   it("clears the private view when a successful session response is unreadable", async () => {

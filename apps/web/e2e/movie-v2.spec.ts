@@ -1,4 +1,15 @@
+import type { Page } from "@playwright/test";
 import { test, expect } from "./fixtures";
+
+async function holdNextSessionCheck(page: Page) {
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
+  await page.route("**/api/auth/me", async (route) => {
+    await gate;
+    await route.continue();
+  }, { times: 1 });
+  return resume;
+}
 
 test.describe("Movie Studio V2 browser smoke", () => {
   test("keeps the editing position in a Full Movie brief when returning to the browser tab", async ({ authenticatedPage: page }) => {
@@ -7,14 +18,10 @@ test.describe("Movie Studio V2 browser smoke", () => {
     const field = page.getByRole("textbox", { name: "Visual language" });
     const draft = "Soft light through the windows";
     await field.fill(draft);
+    await page.mouse.move(10, 240);
     // Deliver the foreground events used by real tabs and hold the session
     // response long enough to check the concealed page's actual layout.
-    let resume!: () => void;
-    const gate = new Promise<void>((resolve) => { resume = resolve; });
-    await page.route("**/api/auth/me", async (route) => {
-      await gate;
-      await route.continue();
-    }, { times: 1 });
+    const resume = await holdNextSessionCheck(page);
     let scrollBefore: number;
     try {
       const check = page.waitForRequest("**/api/auth/me");
@@ -47,8 +54,44 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await expect(field).toHaveValue(draft);
     expect(await field.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd, input.selectionDirection])).toEqual([5, 10, "backward"]);
     expect(Math.abs(await page.evaluate(() => window.scrollY) - scrollBefore)).toBeLessThanOrEqual(1);
+    await page.mouse.wheel(0, -160);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeLessThan(scrollBefore - 100);
     await page.keyboard.type("sun");
     await expect(field).toHaveValue("Soft sun through the windows");
+  });
+
+  test("accepts the first wheel gesture on tab return and keeps scrolling without a click", async ({ authenticatedPage: page }) => {
+    await page.goto("/create/movie");
+    await page.getByRole("tab", { name: /full movie/i }).first().click();
+    const field = page.getByRole("textbox", { name: "Visual language" });
+    await field.fill("Keep the evening light");
+    await field.evaluate((input) => input.scrollIntoView({ block: "center", behavior: "instant" }));
+    // Leave the pointer over the page gutter to isolate document scrolling
+    // from textarea scrolling. No pointer movement or click follows.
+    await page.mouse.move(10, 240);
+    const readScroll = () => page.evaluate(() => window.scrollY);
+    const resume = await holdNextSessionCheck(page);
+    let initialScroll: number;
+    try {
+      const check = page.waitForRequest("**/api/auth/me");
+      await page.evaluate(() => window.dispatchEvent(new FocusEvent("focus")));
+      await check;
+      await expect(field).toBeHidden();
+      initialScroll = await readScroll();
+      expect(initialScroll).toBeGreaterThan(320);
+      await page.mouse.wheel(0, -160);
+      await expect.poll(readScroll).toBeLessThan(initialScroll - 100);
+    } finally {
+      resume();
+    }
+
+    await expect(field).toBeVisible();
+    await expect(field).toBeFocused();
+    const restoredScroll = await readScroll();
+    expect(restoredScroll).toBeLessThan(initialScroll - 100);
+    await page.mouse.wheel(0, -160);
+    await expect.poll(readScroll).toBeLessThan(restoredScroll - 100);
+    await expect(field).toHaveValue("Keep the evening light");
   });
 
   test("creates a Full Movie project and navigates every production room without fake output", async ({ authenticatedPage: page }) => {
