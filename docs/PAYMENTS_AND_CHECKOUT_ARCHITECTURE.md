@@ -61,6 +61,14 @@ The API test suite covers disabled checkout, idempotent payment attempts, failed
 
 In **Account → Admin Center → Finance**, the configured platform owner can grant a confirmed TaslimAI account any combination of view access, payout reconciliation and ERPNext draft creation. Both write permissions require view access. Finance-only staff can open Finance from their Account page. The owner can revoke access from the same screen. The API checks stored permissions on each request.
 
+### Owner profit and loss
+
+Open **Admin Center → Finance → Profit and loss** and choose a period of up to 366 days, ending on or before today in UTC. The initial period is the current month to date. The report shows ERPNext income, expenses and net profit or loss in USD, with monthly figures for the selected dates. Open the statement in the dedicated TaslimAI ERPNext site to inspect its accounts. When ERPNext uses a ledger snapshot, its timestamp appears in ERPNext site time alongside the time TaslimAI checked the report. A successful response with no reportable balances has its own empty state. Missing access, missing configuration and an unreadable report produce separate messages.
+
+The API reads the standard **Profit and Loss Statement** for the configured TaslimAI Company on `taslimai.frappe.cloud` and verifies that its base currency is USD. To connect it, set `Finance__ErpNext__Enabled`, `Finance__ErpNext__Company`, `Finance__ErpNext__ApiKey` and `Finance__ErpNext__ApiSecret` in the API service. The integration user needs read access to that Company and permission to run the report across its income and expense accounts. A reporting-only integration can use read-only permissions. Clearing accounts and draft creation permissions are needed only for the separate posting workflow. The owner can also sign in to the ERPNext site directly.
+
+The P&L follows the books. Wayl settlements, customer credit balances and estimates of provider usage do not feed this report directly. Recording the associated accounting entries in ERPNext determines when amounts appear. Owner capital contributions are tracked separately from profit.
+
 ### From a collection to the books
 
 1. The payment service matches a signed Wayl payment event to its local attempt and independently verifies the provider reference, IQD amount, currency, completion time and availability of funds. The payment and its Finance receipt commit together. The Finance list starts with qualifying new collections. Public checkout activation is a separate integration step.
