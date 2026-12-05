@@ -1,6 +1,48 @@
 import { test, expect } from "./fixtures";
 
 test.describe("Movie Studio V2 browser smoke", () => {
+  test("keeps the editing position in a Full Movie brief when returning to the browser tab", async ({ authenticatedPage: page }) => {
+    await page.goto("/create/movie");
+    await page.getByRole("tab", { name: /full movie/i }).first().click();
+    const field = page.getByRole("textbox", { name: "Visual language" });
+    const draft = "Soft light through the windows";
+    await field.fill(draft);
+    const scrollBefore = await field.evaluate((input: HTMLInputElement) => {
+      input.scrollIntoView({ block: "center", behavior: "instant" });
+      input.setSelectionRange(5, 10, "backward");
+      return window.scrollY;
+    });
+    expect(scrollBefore).toBeGreaterThan(100);
+
+    // Deliver the foreground events used by real tabs and hold the session
+    // response long enough to check the concealed page's actual layout.
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    await page.route("**/api/auth/me", async (route) => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      const check = page.waitForRequest("**/api/auth/me");
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new FocusEvent("focus"));
+      });
+      await check;
+      await expect(field).toBeHidden();
+      expect(Math.abs(await page.evaluate(() => window.scrollY) - scrollBefore)).toBeLessThanOrEqual(1);
+    } finally {
+      resume();
+    }
+
+    await expect(field).toBeFocused();
+    await expect(field).toHaveValue(draft);
+    expect(await field.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd, input.selectionDirection])).toEqual([5, 10, "backward"]);
+    expect(Math.abs(await page.evaluate(() => window.scrollY) - scrollBefore)).toBeLessThanOrEqual(1);
+    await page.keyboard.type("sun");
+    await expect(field).toHaveValue("Soft sun through the windows");
+  });
+
   test("creates a Full Movie project and navigates every production room without fake output", async ({ authenticatedPage: page }) => {
     test.setTimeout(120_000);
     await page.goto("/create/movie");

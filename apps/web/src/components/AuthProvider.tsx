@@ -63,6 +63,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const [sessionIdentityForView, setSessionIdentityForView] = useState<string | null>(null);
   const [privateViewRevalidationPending, setPrivateViewRevalidationPending] = useState(false);
   const [sessionCheckUnavailable, setSessionCheckUnavailable] = useState(false);
+  const [maskedPageSize, setMaskedPageSize] = useState<{ width?: number; height: number }>();
   const { getLocaleSource, languagePackId, setLanguagePack, t } = useLocale();
   const router = useRouter();
   const pathname = usePathname();
@@ -71,12 +72,47 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const authRequestGeneration = useRef(0);
   const authSessionIdentity = useRef<string | null>(null);
   const privateViewRevalidationRequired = useRef(false);
+  const privateView = useRef<HTMLDivElement>(null);
+  const returnPosition = useRef<{
+    identity: string;
+    href: string;
+    left: number;
+    top: number;
+    focused: HTMLElement | null;
+  } | null>(null);
   const lifecycleRefresh = useRef<Promise<void> | null>(null);
   // Expiry clears the visible session; retain only this identifier to clean the
   // departing account's drafts if a different account subsequently signs in.
   const lastDraftOwner = useRef<string | null>(null);
   const lastPeerSignal = useRef<string | null>(null);
   const authSessionChannel = useRef<BroadcastChannel | null>(null);
+
+  const rememberViewPosition = useCallback(() => {
+    const view = privateView.current;
+    const identity = authSessionIdentity.current;
+    if (!view || view.hidden || !identity || privateViewRevalidationRequired.current) return;
+    const active = document.activeElement;
+    const root = document.documentElement;
+    setMaskedPageSize({
+      width: root.scrollWidth > root.clientWidth ? root.scrollWidth : undefined,
+      height: root.scrollHeight,
+    });
+    returnPosition.current = {
+      identity,
+      href: window.location.href,
+      left: window.scrollX,
+      top: window.scrollY,
+      focused: active instanceof window.HTMLElement && view.contains(active) ? active : null,
+    };
+  }, []);
+
+  const discardViewPosition = useCallback(() => {
+    const position = returnPosition.current;
+    returnPosition.current = null;
+    if (position && position.href === window.location.href && privateView.current?.hidden && (window.scrollX || window.scrollY)) {
+      window.scrollTo({ left: 0, top: 0, behavior: "instant" });
+    }
+  }, []);
 
   const commitSession = useCallback((response: AuthResponse | null) => {
     setSessionCheckUnavailable(false);
@@ -91,6 +127,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       lastDraftOwner.current = userId;
     }
     if (authSessionIdentity.current !== nextIdentity) {
+      discardViewPosition();
       abortSessionReads();
       authSessionIdentity.current = nextIdentity;
       setSessionIdentityForView(nextIdentity);
@@ -108,9 +145,10 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       return user === previous.user && personalWorkspace === previous.personalWorkspace
         ? previous : { user, personalWorkspace };
     });
-  }, []);
+  }, [discardViewPosition]);
 
   const clearSession = useCallback(() => {
+    discardViewPosition();
     setSessionCheckUnavailable(false);
     pausePrivateReads();
     authSessionIdentity.current = null;
@@ -120,7 +158,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     sessionLanguagePackInitialized.current = null;
     setSessionInvalidatedPathname(null);
     setSession(null);
-  }, []);
+  }, [discardViewPosition]);
 
   const announceSessionChange = useCallback(() => {
     const id = `${Date.now()}:${Math.random()}`;
@@ -136,6 +174,8 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
       // Hide the private tree and pause its reads before asking whether a stale
       // browser session is still accepted. Keep the last-known identity until
       // the response settles so a 401 can still be announced to peer tabs.
+      if (reason === "foreground") rememberViewPosition();
+      else returnPosition.current = null;
       privateViewRevalidationRequired.current = true;
       setPrivateViewRevalidationPending(true);
       pausePrivateReads();
@@ -156,6 +196,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
         // An unavailable probe is not proof of continued authorization: keep
         // the private view hidden and its reads paused until a successful probe. The
         // existing visible-tab interval and lifecycle events provide retries.
+        rememberViewPosition();
         privateViewRevalidationRequired.current = true;
         setPrivateViewRevalidationPending(true);
         pausePrivateReads();
@@ -170,7 +211,7 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
     } finally {
       if (request === authRequestGeneration.current && !privateViewRevalidationRequired.current) setLoading(false);
     }
-  }, [announceSessionChange, clearSession, commitSession]);
+  }, [announceSessionChange, clearSession, commitSession, rememberViewPosition]);
 
   const refreshForLifecycle = useCallback((force = false) => {
     if (typeof document === "undefined" || (!force && document.visibilityState !== "visible") || authSessionIdentity.current === null) {
@@ -440,15 +481,34 @@ export function AuthProvider({ children }: Readonly<{ children: React.ReactNode 
   const revalidatingSession = sessionIdentityForView !== null && (privateViewRevalidationPending || navigationRevalidationPending);
   const visibleSession = navigationRevalidationPending ? null : session;
   const privateContentUnavailable = loading || navigationRevalidationPending || privateViewRevalidationPending;
+  useLayoutEffect(() => {
+    if (privateContentUnavailable) return;
+    const position = returnPosition.current;
+    returnPosition.current = null;
+    if (!position || position.identity !== sessionIdentityForView || position.href !== window.location.href) return;
+
+    // Hiding the shell can blur the editor and clamp document scroll to zero.
+    // The same mounted editor retains its native selection and inner scroll.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && active !== position.focused) return;
+    if (position.focused && active !== position.focused && privateView.current?.contains(position.focused)) {
+      position.focused.focus({ preventScroll: true });
+    }
+    if (window.scrollX !== position.left || window.scrollY !== position.top) {
+      window.scrollTo({ left: position.left, top: position.top, behavior: "instant" });
+    }
+  }, [privateContentUnavailable, sessionIdentityForView]);
   const value = useMemo(() => ({ user: visibleSession?.user ?? null, workspace: visibleSession?.personalWorkspace ?? null, loading: loading || navigationRevalidationPending, revalidatingSession, sessionInvalidatedPathname, signIn, register, signOut, updateProfile, completeOnboarding, refresh }), [completeOnboarding, loading, navigationRevalidationPending, refresh, register, revalidatingSession, sessionInvalidatedPathname, signIn, signOut, updateProfile, visibleSession]);
   // A shared cookie can change outside this tab. Remount private client state
   // whenever the resolved identity changes, including the signed-out boundary.
   // Foreground probes hide the tree without discarding the current editor.
   // An account or workspace change replaces it before private content returns.
   return <AuthContext.Provider value={value}>
-    <div data-auth-private-content="true" hidden={privateContentUnavailable} inert={privateContentUnavailable} aria-hidden={privateContentUnavailable || undefined} style={{ display: privateContentUnavailable ? "none" : "contents" }}>
+    <div ref={privateView} data-auth-private-content="true" hidden={privateContentUnavailable} inert={privateContentUnavailable} aria-hidden={privateContentUnavailable || undefined} style={{ display: privateContentUnavailable ? "none" : "contents" }}>
       <Fragment key={sessionIdentityForView ?? "signed-out"}>{children}</Fragment>
     </div>
+    {privateViewRevalidationPending && session && !navigationRevalidationPending && !sessionCheckUnavailable &&
+      <div aria-hidden="true" style={maskedPageSize} />}
     {sessionCheckUnavailable && <div className="loading-state" role="status" aria-live="polite">
       <p>{t("auth.sessionCheckUnavailable")}</p>
       <button type="button" onClick={() => { void refresh("foreground"); }}>{t("chat.retry")}</button>

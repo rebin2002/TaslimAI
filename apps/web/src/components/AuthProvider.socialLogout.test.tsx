@@ -208,6 +208,7 @@ beforeEach(() => {
   vi.stubGlobal("document", document);
   const window = {
     document,
+    location: new URL("https://taslim.example/create/social"),
     localStorage: storage,
     sessionStorage: socialStorage,
     HTMLElement: TestNode,

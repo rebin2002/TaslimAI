@@ -299,6 +299,42 @@ describe("AuthProvider session propagation", () => {
     expect(draftEditor("tab-a")?.value).toBe("");
   });
 
+  it.each(["account switch", "same-page navigation"] as const)(
+    "does not restore the previous viewport or editor after %s during a pending check",
+    async (change) => {
+      await mountTab("tab-a");
+      const editor = draftEditor("tab-a")!;
+      const pending = deferred<AuthResponse>();
+      harness.me.mockReturnValueOnce(pending.promise);
+      const scrollTo = vi.fn();
+      vi.stubGlobal("scrollTo", scrollTo);
+      vi.stubGlobal("scrollY", 720);
+      editor.focus();
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      expect(privateContentBoundary("tab-a")?.hidden).toBe(true);
+
+      // jsdom has no layout. The spacer retains the old scroll offset, but an
+      // anchor navigation can move the viewport while the page is hidden.
+      editor.blur();
+      const originalUrl = window.location.href;
+      try {
+        if (change === "same-page navigation") {
+          vi.stubGlobal("scrollY", 0);
+          window.history.replaceState(null, "", "#another-section");
+        }
+        await act(async () => {
+          pending.resolve(authResponse(change === "account switch" ? "account-b" : "account-a"));
+        });
+        expect(privateContentBoundary("tab-a")?.hidden).toBe(false);
+        expect(document.activeElement).not.toBe(editor);
+        expect(scrollTo).not.toHaveBeenCalledWith(expect.objectContaining({ top: 720 }));
+        if (change === "account switch") expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+      } finally {
+        window.history.replaceState(null, "", originalUrl);
+      }
+    },
+  );
+
   it("discards the previous workspace's draft when the same account returns under another workspace", async () => {
     await mountTab("tab-a");
     typeDraft("tab-a", "Private workspace draft");
