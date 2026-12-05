@@ -1,6 +1,56 @@
 import { test, expect } from "./fixtures";
 
 test.describe("Movie Studio V2 browser smoke", () => {
+  test("keeps the editing position in a Full Movie brief when returning to the browser tab", async ({ authenticatedPage: page }) => {
+    await page.goto("/create/movie");
+    await page.getByRole("tab", { name: /full movie/i }).first().click();
+    const field = page.getByRole("textbox", { name: "Visual language" });
+    const draft = "Soft light through the windows";
+    await field.fill(draft);
+    // Deliver the foreground events used by real tabs and hold the session
+    // response long enough to check the concealed page's actual layout.
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    await page.route("**/api/auth/me", async (route) => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
+    let scrollBefore: number;
+    try {
+      const check = page.waitForRequest("**/api/auth/me");
+      scrollBefore = await field.evaluate(async (input: HTMLInputElement) => {
+        await document.fonts.ready;
+        input.setSelectionRange(5, 10, "backward");
+        input.scrollIntoView({ block: "center", behavior: "instant" });
+        // Let focus/selection scrolling settle. Read the position and signal
+        // the tab return in the same task so setup movement isn't attributed to it.
+        let position = window.scrollY;
+        for (let stableFrames = 0; stableFrames < 2;) {
+          await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+          stableFrames = window.scrollY === position ? stableFrames + 1 : 0;
+          position = window.scrollY;
+        }
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new FocusEvent("focus"));
+        return position;
+      });
+      expect(scrollBefore).toBeGreaterThan(100);
+      await check;
+      await expect(field).toBeHidden();
+      const scrollWhileHidden = await page.evaluate(() => window.scrollY);
+      expect(Math.abs(scrollWhileHidden - scrollBefore), `Before tab return: ${scrollBefore}, during check: ${scrollWhileHidden}`).toBeLessThanOrEqual(1);
+    } finally {
+      resume();
+    }
+
+    await expect(field).toBeFocused();
+    await expect(field).toHaveValue(draft);
+    expect(await field.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd, input.selectionDirection])).toEqual([5, 10, "backward"]);
+    expect(Math.abs(await page.evaluate(() => window.scrollY) - scrollBefore)).toBeLessThanOrEqual(1);
+    await page.keyboard.type("sun");
+    await expect(field).toHaveValue("Soft sun through the windows");
+  });
+
   test("creates a Full Movie project and navigates every production room without fake output", async ({ authenticatedPage: page }) => {
     test.setTimeout(120_000);
     await page.goto("/create/movie");
