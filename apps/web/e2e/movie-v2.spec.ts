@@ -7,13 +7,6 @@ test.describe("Movie Studio V2 browser smoke", () => {
     const field = page.getByRole("textbox", { name: "Visual language" });
     const draft = "Soft light through the windows";
     await field.fill(draft);
-    const scrollBefore = await field.evaluate((input: HTMLInputElement) => {
-      input.scrollIntoView({ block: "center", behavior: "instant" });
-      input.setSelectionRange(5, 10, "backward");
-      return window.scrollY;
-    });
-    expect(scrollBefore).toBeGreaterThan(100);
-
     // Deliver the foreground events used by real tabs and hold the session
     // response long enough to check the concealed page's actual layout.
     let resume!: () => void;
@@ -22,15 +15,30 @@ test.describe("Movie Studio V2 browser smoke", () => {
       await gate;
       await route.continue();
     }, { times: 1 });
+    let scrollBefore: number;
     try {
       const check = page.waitForRequest("**/api/auth/me");
-      await page.evaluate(() => {
+      scrollBefore = await field.evaluate(async (input: HTMLInputElement) => {
+        await document.fonts.ready;
+        input.setSelectionRange(5, 10, "backward");
+        input.scrollIntoView({ block: "center", behavior: "instant" });
+        // Let focus/selection scrolling settle. Read the position and signal
+        // the tab return in the same task so setup movement isn't attributed to it.
+        let position = window.scrollY;
+        for (let stableFrames = 0; stableFrames < 2;) {
+          await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+          stableFrames = window.scrollY === position ? stableFrames + 1 : 0;
+          position = window.scrollY;
+        }
         document.dispatchEvent(new Event("visibilitychange"));
         window.dispatchEvent(new FocusEvent("focus"));
+        return position;
       });
+      expect(scrollBefore).toBeGreaterThan(100);
       await check;
       await expect(field).toBeHidden();
-      expect(Math.abs(await page.evaluate(() => window.scrollY) - scrollBefore)).toBeLessThanOrEqual(1);
+      const scrollWhileHidden = await page.evaluate(() => window.scrollY);
+      expect(Math.abs(scrollWhileHidden - scrollBefore), `Before tab return: ${scrollBefore}, during check: ${scrollWhileHidden}`).toBeLessThanOrEqual(1);
     } finally {
       resume();
     }
