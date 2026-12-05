@@ -45,6 +45,7 @@ import {
 } from "lucide-react";
 import { api, confirmedMovieGenerationInputFromPreview, type Asset, type CinematographyPreset, type DirectorProposal, type DirectorStoryAction, type MovieBudgetDirectorEstimate, type MovieCast, type MovieCharacter, type MovieCharacterProductionSheetInput, type MovieCharacterState, type MovieOverview, type MovieProductionCheckpoint, type MovieProductionPreflight, type MovieProductionVersion, type MovieProject, type MovieTake, type MovieProjectShell, type MovieScene, type MovieSceneGenerationPreview, type MovieSceneShotPlan, type MovieSceneWorkspace, type MovieScenesWorkspace, type MovieScreenplayElementType, type MovieShot, type MovieShotPlanningInput, type MovieStoryboardCandidate, type MovieStoryboardProject, type MovieStoryboardScene, type MovieStoryboardShot, type MovieStory, type MovieStoryRevision, type MovieStoryRevisionInput } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
+import { StoryboardProductReferences } from "@/components/StoryboardProductReferences";
 import { MovieWorldWorkspace } from "@/components/MovieWorldWorkspace";
 import { ShotDesigner, type ShotDesignerDraft } from "@/components/ShotDesigner";
 import { MovieDirectorPanel } from "@/components/MovieDirectorPanel";
@@ -143,6 +144,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
   const [overview, setOverview] = useState<MovieOverview | null>(null);
   const [budgetEstimate, setBudgetEstimate] = useState<MovieBudgetDirectorEstimate | null>(null);
   const [projectShell, setProjectShell] = useState<MovieProjectShell | null>(null);
+  const storyboardRefreshId = useRef(0);
   const [storyboard, setStoryboard] = useState<MovieStoryboardProject | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -225,8 +227,9 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
   async function refreshProductionProject(): Promise<MovieProject> { const result = await api.getMovieProject(projectId); setProject(result); return result; }
 
   async function refreshStoryboard() {
+    const requestId = ++storyboardRefreshId.current;
     const next = await api.getMovieStoryboard(projectId);
-    setStoryboard(next);
+    if (requestId === storyboardRefreshId.current) setStoryboard(next);
   }
 
   async function generateScene(sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) {
@@ -277,7 +280,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {activeModule === "cast" && <CastModule projectId={workspace.id} />}
           {activeModule === "world" && <WorldModule projectId={fullProject.id} />}
           {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedScene?.id ?? null} selectedShotId={selectedShotId} onSelectScene={(sceneId) => { setSelectedSceneId(sceneId); setSelectedShotId(null); }} onSelectShot={setSelectedShotId} onGenerate={generateScene} onPlanChange={applyShotPlan} />}
-          {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule storyboard={storyboard} onRefresh={() => void refreshStoryboard()} onError={setError} />}
+          {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule storyboard={storyboard} onRefresh={refreshStoryboard} onError={setError} />}
           {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProductionProject} />}
           {activeModule === "selects" && <MovieSelectsWorkspace project={fullProject} />}
           {activeModule === "edit" && <EditModule project={fullProject} onRefresh={refreshProject} />}
@@ -1128,7 +1131,7 @@ function SceneShotDesigner({ scene, guide, presets, saving, onAddShot }: { scene
   return <ShotDesigner scene={scene} guide={guide} presets={presets} saving={saving} onAddShot={(draft) => onAddShot(scene.id, draft)} />;
 }
 
-function OperationalStoryboardModule({ storyboard, onRefresh, onError }: { storyboard: MovieStoryboardProject; onRefresh: () => void; onError: (message: string) => void }) {
+function OperationalStoryboardModule({ storyboard, onRefresh, onError }: { storyboard: MovieStoryboardProject; onRefresh: () => Promise<void>; onError: (message: string) => void }) {
   const { t } = useLocale();
   const shotCount = storyboard.scenes.reduce((count, scene) => count + scene.shots.length, 0);
   return <div className="movie-module-stack movie-storyboard-room">
@@ -1136,16 +1139,16 @@ function OperationalStoryboardModule({ storyboard, onRefresh, onError }: { story
       <div><span className="movie-workspace-kicker">{t("movieModule.storyboard.eyebrow")}</span><h3>{t("movieModule.storyboard.title")}</h3><p>{t("movieDeep.storyboardReview")}</p></div>
       <div className="movie-storyboard-summary-stats"><span><strong>{storyboard.scenes.length}</strong> scenes</span><span><strong>{shotCount}</strong> shots</span><span><strong>{storyboard.scenes.flatMap((scene) => scene.shots).filter((shot) => shot.approvalStatus === "Approved").length}</strong> approved</span></div>
     </section>
-    {!storyboard.scenes.length ? <section className="movie-workspace-section movie-storyboard-empty-state"><div className="movie-empty-orbit"><ListChecks size={23} /></div><h3>Start with the Shot Plan</h3><p>No scenes or shots have been planned yet. The storyboard room will show real candidates once a shot exists.</p><Link href={`/create/movie/${storyboard.id}/scenes`} className="movie-workspace-button is-primary"><Clapperboard size={14} /> Open Scenes</Link></section> : !shotCount ? <section className="movie-workspace-section movie-storyboard-empty-state"><div className="movie-empty-orbit"><ListChecks size={23} /></div><h3>Shot Plans are the next step</h3><p>{storyboard.scenes.length} scene{storyboard.scenes.length === 1 ? " is" : "s are"} saved, but no shots have been added. Add a shot plan before creating storyboard candidates.</p><Link href={`/create/movie/${storyboard.id}/scenes`} className="movie-workspace-button is-primary"><Clapperboard size={14} /> Add Shot Plan</Link></section> : storyboard.scenes.map((scene) => <StoryboardSceneCard key={scene.id} scene={scene} providerReady={storyboard.providerReady} onRefresh={onRefresh} onError={onError} />)}
+    {!storyboard.scenes.length ? <section className="movie-workspace-section movie-storyboard-empty-state"><div className="movie-empty-orbit"><ListChecks size={23} /></div><h3>Start with the Shot Plan</h3><p>No scenes or shots have been planned yet. The storyboard room will show real candidates once a shot exists.</p><Link href={`/create/movie/${storyboard.id}/scenes`} className="movie-workspace-button is-primary"><Clapperboard size={14} /> Open Scenes</Link></section> : !shotCount ? <section className="movie-workspace-section movie-storyboard-empty-state"><div className="movie-empty-orbit"><ListChecks size={23} /></div><h3>Shot Plans are the next step</h3><p>{storyboard.scenes.length} scene{storyboard.scenes.length === 1 ? " is" : "s are"} saved, but no shots have been added. Add a shot plan before creating storyboard candidates.</p><Link href={`/create/movie/${storyboard.id}/scenes`} className="movie-workspace-button is-primary"><Clapperboard size={14} /> Add Shot Plan</Link></section> : storyboard.scenes.map((scene) => <StoryboardSceneCard key={scene.id} scene={scene} storyboard={storyboard} providerReady={storyboard.providerReady} onRefresh={onRefresh} onError={onError} />)}
     <ModuleIntro icon={<Layers3 size={18} />} title="No artwork is invented here" text={storyboard.providerReady ? "Generation remains an explicit, provider-backed action. Only persisted Asset records are previewed in this room." : "Storyboard generation is unavailable because no provider is enabled. Shot plans and persisted candidate records remain reviewable."} />
   </div>;
 }
 
-function StoryboardSceneCard({ scene, providerReady, onRefresh, onError }: { scene: MovieStoryboardScene; providerReady: boolean; onRefresh: () => void; onError: (message: string) => void }) {
-  return <section className="movie-workspace-section movie-storyboard-scene"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Scene {String(scene.sequence).padStart(2, "0")}</span><h3>{scene.title}</h3><p className="movie-storyboard-scene-summary">{scene.summary}</p></div><span className="movie-section-count">{scene.shots.length} shots</span></div>{scene.continuityNotes && <div className="movie-storyboard-scene-continuity"><AlertTriangle size={14} /> {scene.continuityNotes}</div>}<div className="movie-storyboard-shot-list">{scene.shots.map((shot) => <StoryboardShotCard key={shot.id} shot={shot} providerReady={providerReady} onRefresh={onRefresh} onError={onError} />)}</div></section>;
+function StoryboardSceneCard({ scene, storyboard, providerReady, onRefresh, onError }: { scene: MovieStoryboardScene; storyboard: MovieStoryboardProject; providerReady: boolean; onRefresh: () => Promise<void>; onError: (message: string) => void }) {
+  return <section className="movie-workspace-section movie-storyboard-scene"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Scene {String(scene.sequence).padStart(2, "0")}</span><h3>{scene.title}</h3><p className="movie-storyboard-scene-summary">{scene.summary}</p></div><span className="movie-section-count">{scene.shots.length} shots</span></div>{scene.continuityNotes && <div className="movie-storyboard-scene-continuity"><AlertTriangle size={14} /> {scene.continuityNotes}</div>}<div className="movie-storyboard-shot-list">{scene.shots.map((shot) => <StoryboardShotCard key={shot.id} sceneId={scene.id} storyboard={storyboard} shot={shot} providerReady={providerReady} onRefresh={onRefresh} onError={onError} />)}</div></section>;
 }
 
-function StoryboardShotCard({ shot, providerReady, onRefresh, onError }: { shot: MovieStoryboardShot; providerReady: boolean; onRefresh: () => void; onError: (message: string) => void }) {
+function StoryboardShotCard({ sceneId, storyboard, shot, providerReady, onRefresh, onError }: { sceneId: string; storyboard: MovieStoryboardProject; shot: MovieStoryboardShot; providerReady: boolean; onRefresh: () => Promise<void>; onError: (message: string) => void }) {
   const [working, setWorking] = useState(false);
   const [reviewing, setReviewing] = useState<string | null>(null);
   const [reason, setReason] = useState("");
@@ -1156,7 +1159,7 @@ function StoryboardShotCard({ shot, providerReady, onRefresh, onError }: { shot:
     setWorking(true);
     try {
       await api.createMovieProductionVersion(shot.id, { stage: "StoryboardCandidate", label: `Shot ${String(shot.sequence).padStart(2, "0")} storyboard candidate`, compositionJson: JSON.stringify({ shotPlan: shot.description, cinematography: shot.cinematography }), stageProvenanceJson: JSON.stringify({ source: "shot-plan", workflow: "storyboard" }) });
-      onRefresh();
+      await onRefresh();
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "The storyboard candidate could not be created.");
     } finally {
@@ -1169,7 +1172,7 @@ function StoryboardShotCard({ shot, providerReady, onRefresh, onError }: { shot:
       await api.reviewMovieProductionVersion(candidate.id, { approve, reason: approve ? "Storyboard composition approved." : reason.trim() || "Revision requested." });
       setReviewing(null);
       setReason("");
-      onRefresh();
+      await onRefresh();
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "The storyboard review could not be saved.");
     } finally {
@@ -1178,6 +1181,7 @@ function StoryboardShotCard({ shot, providerReady, onRefresh, onError }: { shot:
   };
   return <article className="movie-storyboard-shot-card"><div className="movie-storyboard-shot-heading"><div><span className="movie-storyboard-shot-number">Shot {String(shot.sequence).padStart(2, "0")}</span><h4>{shot.description}</h4></div><span className={`movie-storyboard-approval is-${shot.approvalStatus.toLowerCase()}`}>{shot.approvalStatus === "Approved" ? <CheckCircle2 size={12} /> : shot.approvalStatus === "Rejected" ? <X size={12} /> : null}{shot.approvalStatus === "NotStarted" ? "Not started" : shot.approvalStatus}</span></div>
     <div className="movie-storyboard-shot-grid"><div><span className="movie-inspector-label">Shot Plan</span><strong>{shot.shotPlanStatus}</strong><small>{formatDuration(shot.durationSeconds)} · Current stage: {shot.currentStage}</small></div><div><span className="movie-inspector-label">Cinematography</span><p>{cinematographyText(shot)}</p></div><div><span className="movie-inspector-label">Continuity warnings</span>{shot.continuityWarnings.length ? <ul className="movie-storyboard-warnings">{shot.continuityWarnings.map((warning) => <li key={warning}><AlertTriangle size={12} />{warning}</li>)}</ul> : <p className="movie-storyboard-clear"><Check size={12} /> No recorded warnings</p>}</div></div>
+    {storyboard.propPhotos && <StoryboardProductReferences projectId={storyboard.id} sceneId={sceneId} shotId={shot.id} photos={storyboard.propPhotos} usages={shot.productUsages ?? []} canEdit={storyboard.canEditProductReferences === true} onRefresh={onRefresh} />}
     <div className="movie-storyboard-candidates"><div className="movie-storyboard-candidates-heading"><span className="movie-inspector-label">Storyboard candidates</span><span>{shot.candidates.length} version{shot.candidates.length === 1 ? "" : "s"}</span></div>{shot.candidates.length ? shot.candidates.map((candidate) => <StoryboardCandidateCard key={candidate.id} candidate={candidate} approved={candidate.id === approvedCandidate?.id} reviewing={reviewing === candidate.id} reason={reason} working={working} onReviewStart={() => setReviewing(candidate.id)} onReasonChange={setReason} onReviewCancel={() => { setReviewing(null); setReason(""); }} onReview={(approve) => void reviewCandidate(candidate, approve)} />) : <div className="movie-storyboard-no-candidates"><ImageOff size={16} /><span>No storyboard has been generated for this shot.</span><small>Create a persisted candidate record from the Shot Plan; no artwork is fabricated.</small></div>}</div>
     <div className="movie-storyboard-shot-actions"><button type="button" className="movie-workspace-button is-primary" onClick={() => void createCandidate()} disabled={working || hasPendingCandidate}>{working ? "Saving…" : latestCandidate?.status === "Rejected" ? "Create revision candidate" : "Create candidate from Shot Plan"}</button>{!providerReady && <span className="movie-storyboard-provider-note"><span className="movie-live-dot" /> Generation provider disabled; no paid workflow will run.</span>}</div>
   </article>;
@@ -1185,7 +1189,7 @@ function StoryboardShotCard({ shot, providerReady, onRefresh, onError }: { shot:
 
 function StoryboardCandidateCard({ candidate, approved, reviewing, reason, working, onReviewStart, onReasonChange, onReviewCancel, onReview }: { candidate: MovieStoryboardCandidate; approved: boolean; reviewing: boolean; reason: string; working: boolean; onReviewStart: () => void; onReasonChange: (value: string) => void; onReviewCancel: () => void; onReview: (approve: boolean) => void }) {
   const assetId = candidate.assetId ?? candidate.firstFrameAssetId;
-  return <div className={`movie-storyboard-candidate ${approved ? "is-approved" : ""} ${candidate.status === "Rejected" ? "is-rejected" : ""}`}><div className="movie-storyboard-candidate-preview">{assetId ? <img src={assetFileUrl(assetId, true)} alt={`Storyboard candidate ${candidate.versionNumber}`} /> : <div><ImageOff size={19} /><span>No Asset attached</span></div>}</div><div className="movie-storyboard-candidate-copy"><div className="movie-storyboard-candidate-topline"><strong>V{candidate.versionNumber} · {candidate.label || "Untitled candidate"}</strong><span>{approved ? "Approved storyboard" : candidate.status}</span></div>{candidate.rejectionReason && <p className="movie-storyboard-rejection"><X size={12} /> {candidate.rejectionReason}</p>}<div className="movie-storyboard-candidate-meta"><span>Recorded {new Date(candidate.createdAt).toLocaleDateString()}</span>{candidate.reviewedAt && <span>Reviewed {new Date(candidate.reviewedAt).toLocaleDateString()}</span>}</div>{reviewing ? <div className="movie-storyboard-review-form"><label><span>Revision reason</span><textarea value={reason} onChange={(event) => onReasonChange(event.target.value)} maxLength={2000} rows={2} placeholder="What needs another pass?" /></label><div><button type="button" className="movie-text-action" onClick={() => onReview(false)} disabled={working}>Request revision</button><button type="button" className="movie-text-action is-muted" onClick={onReviewCancel} disabled={working}>Cancel</button></div></div> : candidate.status === "PendingApproval" ? <div className="movie-storyboard-review-actions"><button type="button" className="movie-text-action" onClick={() => onReview(true)} disabled={working}><Check size={12} /> Approve</button><button type="button" className="movie-text-action is-reject" onClick={onReviewStart} disabled={working}><X size={12} /> Request revision</button></div> : null}</div></div>;
+  return <div className={`movie-storyboard-candidate ${approved ? "is-approved" : ""} ${candidate.status === "Rejected" ? "is-rejected" : ""}`}><div className="movie-storyboard-candidate-preview">{assetId ? <img src={assetFileUrl(assetId, true)} alt={`Storyboard candidate ${candidate.versionNumber}`} /> : <div><ImageOff size={19} /><span>No storyboard artwork attached</span></div>}</div><div className="movie-storyboard-candidate-copy"><div className="movie-storyboard-candidate-topline"><strong>V{candidate.versionNumber} · {candidate.label || "Untitled candidate"}</strong><span>{approved ? "Approved storyboard" : candidate.status}</span></div>{candidate.rejectionReason && <p className="movie-storyboard-rejection"><X size={12} /> {candidate.rejectionReason}</p>}<div className="movie-storyboard-candidate-meta"><span>Recorded {new Date(candidate.createdAt).toLocaleDateString()}</span>{candidate.reviewedAt && <span>Reviewed {new Date(candidate.reviewedAt).toLocaleDateString()}</span>}</div>{reviewing ? <div className="movie-storyboard-review-form"><label><span>Revision reason</span><textarea value={reason} onChange={(event) => onReasonChange(event.target.value)} maxLength={2000} rows={2} placeholder="What needs another pass?" /></label><div><button type="button" className="movie-text-action" onClick={() => onReview(false)} disabled={working}>Request revision</button><button type="button" className="movie-text-action is-muted" onClick={onReviewCancel} disabled={working}>Cancel</button></div></div> : candidate.status === "PendingApproval" ? <div className="movie-storyboard-review-actions"><button type="button" className="movie-text-action" onClick={() => onReview(true)} disabled={working}><Check size={12} /> Approve</button><button type="button" className="movie-text-action is-reject" onClick={onReviewStart} disabled={working}><X size={12} /> Request revision</button></div> : null}</div></div>;
 }
 
 function cinematographyText(shot: MovieStoryboardShot) {

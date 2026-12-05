@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Taslim.Api.Assets;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
@@ -45,6 +46,7 @@ public interface IMovieStudioService
     Task<MovieContinuityFactDto?> AddContinuityFactAsync(Guid userId, Guid id, MovieStudioContinuityFactRequest request, CancellationToken cancellationToken);
     Task<MovieContinuityLockDto?> AddContinuityLockAsync(Guid userId, Guid id, MovieStudioContinuityLockRequest request, CancellationToken cancellationToken);
     Task<MovieWorldUsageDto?> AddWorldUsageAsync(Guid userId, Guid sceneId, MovieStudioWorldUsageRequest request, CancellationToken cancellationToken);
+    Task<bool> RemoveStoryboardProductReferenceAsync(Guid userId, Guid shotId, Guid usageId, CancellationToken cancellationToken);
     Task<MovieShotDto?> AddShotAsync(Guid userId, Guid sceneId, MovieStudioShotRequest request, CancellationToken cancellationToken);
     Task<MovieStoryboardProjectDto?> GetStoryboardAsync(Guid userId, Guid movieProjectId, CancellationToken cancellationToken);
     Task<MovieSceneShotPlanDto?> GetSceneShotPlanAsync(Guid userId, Guid sceneId, CancellationToken cancellationToken);
@@ -703,6 +705,33 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         return ToDto(item);
     }
 
+    private const string StoryboardProductReferenceRole = "storyboard-product-reference";
+
+    private IQueryable<MovieStoryboardPropPhotoDto> StoryboardPropPhotos(Guid movieId, Guid workspaceId, Guid? projectId, Guid userId, Guid? propId = null)
+    {
+        var images = db.Assets.AsNoTracking().Where(AssetVisibility.ForWorkspaceMember(userId))
+            .Where(asset => asset.WorkspaceId == workspaceId && (asset.ProjectId == null || asset.ProjectId == projectId)
+                && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active
+                && asset.StoredFile != null && asset.StoredFile.Status == StoredFileStatus.Ready && asset.StoredFile.ContentType.ToLower().StartsWith("image/")
+                && asset.StoredFile.WorkspaceId == workspaceId
+                && (asset.StoredFile.UserId == userId || (asset.StoredFile.ProjectId != null && asset.StoredFile.ConversationId == null
+                    && asset.StoredFile.Project != null && asset.StoredFile.Project.WorkspaceId == workspaceId)));
+        return from prop in db.MovieProps.AsNoTracking()
+               join image in images on prop.ReferenceAssetId equals (Guid?)image.Id
+               where prop.MovieProjectId == movieId && (propId == null || prop.Id == propId)
+               orderby prop.Name, prop.Id
+               select new MovieStoryboardPropPhotoDto(prop.Id, prop.Name, image.Id, image.StoredFile!.OriginalFileName);
+    }
+
+    public async Task<bool> RemoveStoryboardProductReferenceAsync(Guid userId, Guid shotId, Guid usageId, CancellationToken cancellationToken)
+    {
+        var movieId = await db.MovieShots.Where(shot => shot.Id == shotId).Select(shot => (Guid?)shot.Scene.MovieProjectId).SingleOrDefaultAsync(cancellationToken);
+        if (movieId is null || !await collaboration.HasPermissionAsync(userId, movieId.Value, MoviePermissions.Edit, cancellationToken)) return false;
+        await db.MovieWorldUsages.Where(usage => usage.Id == usageId && usage.MovieShotId == shotId && usage.MovieProjectId == movieId
+            && usage.EntityType == MovieWorldEntityTypes.Prop && usage.Role == StoryboardProductReferenceRole).ExecuteDeleteAsync(cancellationToken);
+        return true;
+    }
+
     public async Task<MovieWorldUsageDto?> AddWorldUsageAsync(Guid userId, Guid sceneId, MovieStudioWorldUsageRequest request, CancellationToken cancellationToken)
     {
         var scene = await db.MovieScenes.Include(item => item.MovieProject).FirstOrDefaultAsync(item => item.Id == sceneId, cancellationToken);
@@ -712,11 +741,24 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         ValidateWorldText(request.Role, 120, "World usage role");
         if (!await WorldEntityBelongsToProjectAsync(entityType, request.EntityId, scene.MovieProjectId, cancellationToken)) throw new MovieStudioValidationException("The reusable world entity must belong to this movie project.");
         if (request.MovieShotId.HasValue && !await db.MovieShots.AnyAsync(item => item.Id == request.MovieShotId && item.MovieSceneId == sceneId, cancellationToken)) throw new MovieStudioValidationException("The world usage shot must belong to this scene.");
-        var existing = await db.MovieWorldUsages.FirstOrDefaultAsync(item => item.MovieSceneId == sceneId && item.MovieShotId == request.MovieShotId && item.EntityType == entityType && item.EntityId == request.EntityId, cancellationToken);
+        var isProductReference = request.Role?.Trim() == StoryboardProductReferenceRole;
+        if (isProductReference && (!request.MovieShotId.HasValue || entityType != MovieWorldEntityTypes.Prop ||
+            !await StoryboardPropPhotos(scene.MovieProjectId, scene.MovieProject.WorkspaceId, scene.MovieProject.ProjectId, userId, request.EntityId)
+                .AnyAsync(cancellationToken)))
+            throw new MovieStudioValidationException("Choose a prop with an available photo for this shot.");
+        var matchingUsages = db.MovieWorldUsages.Where(item => item.MovieSceneId == sceneId && item.MovieShotId == request.MovieShotId && item.EntityType == entityType && item.EntityId == request.EntityId);
+        var existing = await matchingUsages.FirstOrDefaultAsync(cancellationToken);
         if (existing is not null) return ToDto(existing);
         var item = new MovieWorldUsage { Id = Guid.NewGuid(), MovieProjectId = scene.MovieProjectId, MovieSceneId = sceneId, MovieShotId = request.MovieShotId, EntityType = entityType, EntityId = request.EntityId, Role = MovieStudioHelpers.Clean(request.Role), CreatedAt = DateTime.UtcNow };
         db.MovieWorldUsages.Add(item);
-        await db.SaveChangesAsync(cancellationToken);
+        try { await db.SaveChangesAsync(cancellationToken); }
+        catch (DbUpdateException) when (isProductReference)
+        {
+            db.Entry(item).State = EntityState.Detached;
+            var winner = await matchingUsages.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+            if (winner is null) throw;
+            return ToDto(winner);
+        }
         return ToDto(item);
     }
 
@@ -859,6 +901,13 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             .FirstOrDefaultAsync(item => item.Id == movieProjectId, cancellationToken);
         if (movie is null || !await collaboration.HasPermissionAsync(userId, movieProjectId, MoviePermissions.View, cancellationToken)) return null;
 
+        var photos = await StoryboardPropPhotos(movie.Id, movie.WorkspaceId, movie.ProjectId, userId).ToArrayAsync(cancellationToken);
+        var propIds = photos.Select(photo => photo.PropId).ToArray();
+        var usages = await db.MovieWorldUsages.AsNoTracking().Where(usage => usage.MovieProjectId == movieProjectId
+            && usage.MovieShotId != null && usage.EntityType == MovieWorldEntityTypes.Prop && propIds.Contains(usage.EntityId))
+            .OrderBy(usage => usage.CreatedAt).ToArrayAsync(cancellationToken);
+        var usagesByShot = usages.Select(ToDto).ToLookup(usage => usage.MovieShotId!.Value);
+
         return new MovieStoryboardProjectDto(
             movie.Id,
             movie.WorkspaceId,
@@ -878,7 +927,11 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 scene.Summary,
                 scene.DurationSeconds,
                 scene.ContinuityNotes,
-                scene.Shots.OrderBy(shot => shot.Sequence).Select(ToStoryboardShot).ToArray())).ToArray());
+                scene.Shots.OrderBy(shot => shot.Sequence).Select(shot => ToStoryboardShot(shot) with { ProductUsages = usagesByShot[shot.Id].ToArray() }).ToArray())).ToArray())
+        {
+            PropPhotos = photos,
+            CanEditProductReferences = await collaboration.HasPermissionAsync(userId, movieProjectId, MoviePermissions.Edit, cancellationToken),
+        };
     }
 
     public async Task<MovieShotProductionDto?> GetShotProductionAsync(Guid userId, Guid shotId, CancellationToken cancellationToken)

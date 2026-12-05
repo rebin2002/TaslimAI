@@ -1,0 +1,9 @@
+.section { display: grid; gap: .65rem; padding-block: .9rem; margin-top: .75rem; border-top: 1px solid rgba(143,176,204,.18); }
+.section h5, .section p { margin: 0; }
+.section > a, .section small { font-size: .8rem; }
+.section p[role="alert"] { color: #f0aaa0; }
+.picker, .reference { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.picker select { max-width: 100%; min-width: 0; padding: .55rem; border-radius: .35rem; color: inherit; background: var(--movie-panel, #132737); border: 1px solid rgba(143,176,204,.35); }
+.reference img { display: block; object-fit: contain; border-radius: .3rem; background: #0c1e2b; }
+.reference div { display: grid; gap: .25rem; overflow-wrap: anywhere; }
+.reference small { opacity: .8; }
