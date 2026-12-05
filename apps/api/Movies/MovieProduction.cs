@@ -294,7 +294,12 @@ public sealed record MovieStoryboardShotDto(
     MovieCinematographySummaryDto Cinematography,
     IReadOnlyList<MovieStoryboardCandidateDto> Candidates,
     Guid? ApprovedCandidateId,
-    string ApprovalStatus);
+    string ApprovalStatus)
+{
+    public IReadOnlyList<MovieWorldUsageDto> ProductUsages { get; init; } = [];
+}
+
+public sealed record MovieStoryboardPropPhotoDto(Guid PropId, string PropName, Guid AssetId, string FileName);
 
 public sealed record MovieStoryboardSceneDto(
     Guid Id,
@@ -317,7 +322,11 @@ public sealed record MovieStoryboardProjectDto(
     string Language,
     MovieGuideDto Guide,
     bool ProviderReady,
-    IReadOnlyList<MovieStoryboardSceneDto> Scenes);
+    IReadOnlyList<MovieStoryboardSceneDto> Scenes)
+{
+    public IReadOnlyList<MovieStoryboardPropPhotoDto> PropPhotos { get; init; } = [];
+    public bool CanEditProductReferences { get; init; }
+}
 
 public sealed record MovieProductionProviderAttemptDto(
     int AttemptNumber,

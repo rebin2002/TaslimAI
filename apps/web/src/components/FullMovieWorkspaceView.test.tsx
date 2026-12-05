@@ -161,7 +161,7 @@ describe("Full Movie workspace foundation", () => {
     expect(workspaceSource).toContain("Storyboard candidates");
     expect(workspaceSource).toContain("Create candidate from Shot Plan");
     expect(workspaceSource).toContain("No storyboard has been generated for this shot.");
-    expect(workspaceSource).toContain("No Asset attached");
+    expect(workspaceSource).toContain("No storyboard artwork attached");
     expect(workspaceSource).toContain("Request revision");
     expect(workspaceSource).toContain("Storyboard composition approved.");
   });

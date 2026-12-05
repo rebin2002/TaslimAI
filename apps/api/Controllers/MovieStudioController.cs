@@ -928,6 +928,15 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
         catch (MovieStudioValidationException exception) { return ApiResults.Error(this, 400, "MOVIE_WORLD_USAGE_INVALID", exception.Message); }
     }
 
+    [HttpDelete("shots/{shotId:guid}/product-references/{usageId:guid}")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> RemoveStoryboardProductReference(Guid shotId, Guid usageId, CancellationToken cancellationToken)
+    {
+        if (!await movies.RemoveStoryboardProductReferenceAsync(GetUserId(), shotId, usageId, cancellationToken))
+            return ApiResults.Error(this, 404, "MOVIE_SHOT_NOT_FOUND", "Movie shot not found.");
+        return NoContent();
+    }
+
     [HttpGet("projects/{movieProjectId:guid}/world-continuity")]
     public async Task<IActionResult> GetWorldContinuity(Guid movieProjectId, CancellationToken cancellationToken)
     {

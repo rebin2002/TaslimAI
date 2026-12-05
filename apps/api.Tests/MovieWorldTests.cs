@@ -244,17 +244,7 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
         var movie = (await CreateMovie(client, workspaceId, "Home commercial")).Project;
         var otherMovie = (await CreateMovie(client, workspaceId, "Other campaign")).Project;
         var image = Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAdQslqUtv+BiOh/AAA=");
-        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
-        using var form = new MultipartFormDataContent();
-        form.Add(new StringContent(movie.ProjectId!.Value.ToString()), "projectId");
-        var photo = new ByteArrayContent(image);
-        photo.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/webp");
-        form.Add(photo, "file", "SBS01.webp");
-        using var upload = new HttpRequestMessage(HttpMethod.Post, $"/api/workspaces/{workspaceId}/files") { Content = form };
-        upload.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
-        using var uploaded = await client.SendAsync(upload);
-        Assert.Equal(HttpStatusCode.Created, uploaded.StatusCode);
-        var fileId = (await uploaded.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var fileId = await UploadPropPhoto(client, movie, image);
         var projectPath = $"/api/movie-studio/projects/{movie.Id}";
         var candidates = await client.GetFromJsonAsync<MovieProjectPhotoDto[]>($"{projectPath}/props/project-photos");
         Assert.Contains(candidates!, item => item.Id == fileId && item.Name == "SBS01.webp");
@@ -278,6 +268,65 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
             new { entityType = "prop", entityId = saved.Id, fieldName = "referenceAssetId", lockedValue = created.ReferenceAssetId.ToString(), strength = "hard" });
         var clearLocked = await SendWithCsrf(client, HttpMethod.Patch, $"/api/movie-studio/props/{saved.Id}", new { name = "Side-by-side", description = "Two black doors" });
         Assert.Equal(HttpStatusCode.Conflict, clearLocked.StatusCode);
+    }
+
+    [Fact]
+    public async Task Storyboard_can_attach_and_remove_a_ready_prop_photo_on_an_existing_pending_shot()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Storyboard Editor");
+        var movie = (await CreateMovie(client, auth.PersonalWorkspace.Id, "Product film")).Project;
+        var path = $"/api/movie-studio/projects/{movie.Id}";
+        var bytes = Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAdQslqUtv+BiOh/AAA=");
+        var fileId = await UploadPropPhoto(client, movie, bytes);
+        var prop = await SendJson<MoviePropDto>(client, HttpMethod.Post, $"{path}/props", new { name = "Black side-by-side", description = "Closed doors", projectPhotoFileId = fileId });
+        var scene = await SendJson<MovieSceneDto>(client, HttpMethod.Post, $"{path}/scenes", new { title = "Setting the table", summary = "A host prepares dinner." });
+        var scenes = $"/api/movie-studio/scenes/{scene.Id}";
+        var sibling = await SendJson<MovieShotDto>(client, HttpMethod.Post, $"{scenes}/shots", new { description = "The table" });
+        var shot = await SendJson<MovieShotDto>(client, HttpMethod.Post, $"{scenes}/shots", new { description = "The closed refrigerator" });
+        var version = await SendJson<MovieProductionVersionDto>(client, HttpMethod.Post, $"/api/movie-studio/shots/{shot.Id}/production/versions", new { stage = MovieProductionStages.StoryboardCandidate, compositionJson = "{}" });
+
+        var link = new { entityType = "prop", entityId = prop.Id, movieShotId = shot.Id, role = "storyboard-product-reference" };
+        var usage = await SendJson<MovieWorldUsageDto>(client, HttpMethod.Post, $"{scenes}/world-usage", link);
+        Assert.Equal(usage.Id, (await SendJson<MovieWorldUsageDto>(client, HttpMethod.Post, $"{scenes}/world-usage", link)).Id);
+
+        var remove = $"/api/movie-studio/shots/{shot.Id}/product-references/{usage.Id}";
+        using var outsider = factory.CreateClient();
+        await Register(outsider, "Other Movie Owner");
+        Assert.Equal(HttpStatusCode.NotFound, (await SendWithCsrf(outsider, HttpMethod.Delete, remove, null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await SendWithCsrf(client, HttpMethod.Delete, $"/api/movie-studio/shots/{sibling.Id}/product-references/{usage.Id}", null)).StatusCode);
+        var board = (await client.GetFromJsonAsync<MovieStoryboardProjectDto>($"{path}/storyboard"))!;
+        var photo = Assert.Single(board.PropPhotos);
+        Assert.Equal("SBS01.webp", photo.FileName);
+        Assert.Equal(prop.ReferenceAssetId, photo.AssetId);
+        Assert.Equal(bytes, await client.GetByteArrayAsync($"/api/assets/{photo.AssetId}/download?inline=true"));
+        var shots = board.Scenes.Single(item => item.Id == scene.Id).Shots;
+        var card = shots.Single(item => item.Id == shot.Id);
+        Assert.Equal(usage.Id, Assert.Single(card.ProductUsages).Id);
+        Assert.Empty(shots.Single(item => item.Id == sibling.Id).ProductUsages);
+        var candidate = Assert.Single(card.Candidates);
+        Assert.Equal(version.Id, candidate.Id);
+        Assert.Equal(MovieProductionVersionStatuses.PendingApproval, candidate.Status);
+        Assert.Null(candidate.AssetId);
+        Assert.Equal(HttpStatusCode.NoContent, (await SendWithCsrf(client, HttpMethod.Delete, remove, null)).StatusCode);
+        var reopened = (await client.GetFromJsonAsync<MovieStoryboardProjectDto>($"{path}/storyboard"))!;
+        Assert.Empty(reopened.Scenes.SelectMany(item => item.Shots).Single(item => item.Id == shot.Id).ProductUsages);
+        Assert.Single(reopened.PropPhotos);
+    }
+
+    private static async Task<Guid> UploadPropPhoto(HttpClient client, MovieStudioProjectDto movie, byte[] image)
+    {
+        var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(movie.ProjectId!.Value.ToString()), "projectId");
+        var photo = new ByteArrayContent(image);
+        photo.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/webp");
+        form.Add(photo, "file", "SBS01.webp");
+        using var upload = new HttpRequestMessage(HttpMethod.Post, $"/api/workspaces/{movie.WorkspaceId}/files") { Content = form };
+        upload.Headers.Add("X-CSRF-TOKEN", csrf.GetProperty("token").GetString());
+        using var uploaded = await client.SendAsync(upload);
+        Assert.Equal(HttpStatusCode.Created, uploaded.StatusCode);
+        return (await uploaded.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
     }
 
     private static async Task<AuthResponse> Register(HttpClient client, string displayName)
