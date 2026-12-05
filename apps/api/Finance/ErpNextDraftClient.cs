@@ -17,6 +17,7 @@ public sealed class ErpNextFinanceOptions
     public string Company { get; set; } = "";
     public string ClearingAccount { get; set; } = "";
     public string CustomerCreditsAccount { get; set; } = "";
+    public string[] OwnerCapitalAccounts { get; set; } = [];
     public Dictionary<string, string> ProviderBillSuppliers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 

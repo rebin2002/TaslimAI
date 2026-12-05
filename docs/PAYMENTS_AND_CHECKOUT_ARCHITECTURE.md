@@ -69,6 +69,16 @@ The API reads the standard **Profit and Loss Statement** for the configured Tasl
 
 The P&L follows the books. Wayl settlements, customer credit balances and estimates of provider usage do not feed this report directly. Recording the associated accounting entries in ERPNext determines when amounts appear. Owner capital contributions are tracked separately from profit.
 
+### Owner capital
+
+Open **Admin Center → Finance → Owner capital** to see how the balance in the selected owner equity accounts changed during a period. The closing balance is cumulative through the selected end date. Review the opening balance, ordinary credits and debits, signed adjustments, net change and closing balance for each account and for the accounts combined. The reporting period may be up to 366 days. For example, an opening credit balance of USD 10,000, ordinary credits of USD 5,000 and debits of USD 1,000 produce a closing credit balance of USD 14,000 when there are no adjustments.
+
+Configure the existing TaslimAI ERPNext connection and grant the integration user permission to read the Company, the mapped Account documents and the General Ledger with visibility of every posting on those accounts. Cost-center or other row restrictions can limit the balances ERPNext returns to the integration user. Set `Finance__ErpNext__OwnerCapitalAccounts__0` to the exact ERPNext name of a TaslimAI USD equity posting account. Add further names at consecutive indexes (`__1`, `__2`). Choose accounts dedicated to owner contributions and withdrawals. Omit retained earnings, lender accounts and equity accounts of other projects. A missing mapping produces a setup message. An account with no verified postings shows a zero balance only after ERPNext returns a complete report.
+
+The report uses credit-positive signs. It shows opening entries and period-closing voucher movements dated inside the selected period under adjustments. Credits and debits can include corrections, transfers between owner accounts and noncash contributions. Inspect the vouchers in the native General Ledger to identify cash paid in or withdrawn. Owner loans and project expenses paid personally require their own accounting treatment in ERPNext. The report reads existing postings and does not create them.
+
+The adapter checks the complete history of the mapped accounts through the end date so the opening balance includes prior periods. If the native report exceeds 8 MiB or its totals cannot be verified, open the General Ledger in ERPNext to review the accounts. The Taslim page withholds partial figures.
+
 ### From a collection to the books
 
 1. The payment service matches a signed Wayl payment event to its local attempt and independently verifies the provider reference, IQD amount, currency, completion time and availability of funds. The payment and its Finance receipt commit together. The Finance list starts with qualifying new collections. Public checkout activation is a separate integration step.

@@ -50,7 +50,8 @@ public sealed partial class ErpNextDraftClient
         ["show_zero_values"] = 0,
     };
 
-    private async Task<JsonDocument> GetReportDocument(Uri site, string path, bool companyLookup, CancellationToken ct)
+    private async Task<JsonDocument> GetReportDocument(Uri site, string path, bool companyLookup, CancellationToken ct,
+        bool capitalHistory = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(http.Timeout);
@@ -64,10 +65,17 @@ public sealed partial class ErpNextDraftClient
                 throw new ErpNextDraftException("erpnext_configuration");
             if (!response.IsSuccessStatusCode) throw new ErpNextDraftException("erpnext_unavailable");
 
-            // Reports include every account row even though only the owner's totals leave this adapter.
+            if (capitalHistory && response.Content.Headers.ContentLength > 8 * 1024 * 1024)
+                throw new ErpNextDraftException("erpnext_capital_history_limit");
+
+            // Reports include source rows even though only summaries leave this adapter.
             await response.Content.LoadIntoBufferAsync(8 * 1024 * 1024).WaitAsync(timeout.Token);
             using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
             return await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+        }
+        catch (HttpRequestException ex) when (capitalHistory && ex.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
+        {
+            throw new ErpNextDraftException("erpnext_capital_history_limit");
         }
         catch (JsonException) { throw InvalidReport(); }
         catch (Exception ex) when (IsTransportFailure(ex, ct)) { throw new ErpNextDraftException("erpnext_unavailable"); }
