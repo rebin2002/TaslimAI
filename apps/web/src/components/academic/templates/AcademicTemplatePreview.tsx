@@ -223,7 +223,6 @@ export function AcademicTemplatePreview({
                         border: `1px solid ${spec.textColorHex}`,
                         padding: `${pt(2)} ${pt(4)}`,
                         fontWeight: rowIndex === 0 ? 700 : 400,
-                        backgroundColor: rowIndex === 0 ? spec.accentColorHex : undefined,
                       }}
                     >
                       {cell}

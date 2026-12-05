@@ -41,7 +41,7 @@
 .academic-template-card { min-width: 0; overflow: hidden; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); color: var(--ui-ink); background: var(--ui-panel); }
 .academic-template-card:has(.academic-template-card-select[aria-pressed="true"]) { border-color: var(--ui-accent); }
 .academic-template-card-preview { max-height: 20rem; overflow: hidden; border-block-end: 1px solid var(--ui-border); }
-.academic-template-card-meta { padding: 1rem; overflow-wrap: anywhere; }
+.academic-template-card-meta { padding: 1rem; overflow-wrap: anywhere; color: var(--ui-ink); background: var(--ui-panel); }
 .academic-template-card-meta h3 { margin: 0; font-size: 1rem; font-weight: 650; }
 .academic-template-card-variants { display: flex; flex-wrap: wrap; gap: .25rem; margin-block: .5rem; }
 .academic-variant-chip { padding: .125rem .5rem; border-radius: 1rem; font-size: .75rem; color: var(--ui-muted); background: var(--ui-raised); }
