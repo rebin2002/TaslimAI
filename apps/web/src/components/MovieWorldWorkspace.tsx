@@ -1,10 +1,12 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
+import { assetFileUrl } from "@/lib/apiBase";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Check, Compass, DoorOpen, Image as ImageIcon, LockKeyhole, MapPin, Package, Pencil, Plus, Route, Save, ShieldCheck, Sparkles, Sun, Theater } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
-import { api, type MovieLocation, type MovieLocationGeographyEntry, type MovieLocationGeographyOpening, type MovieLocationGeographyPath, type MovieLocationGeographySheet, type MovieProp, type MovieSet, type MovieWorldAsset, type MovieWorldReference, type MovieWorldWorkspace as WorldData } from "@/lib/api";
+import { api, type MovieLocation, type MovieLocationGeographyEntry, type MovieLocationGeographyOpening, type MovieLocationGeographyPath, type MovieLocationGeographySheet, type MovieProp, type MovieProjectPhoto, type MovieSet, type MovieWorldAsset, type MovieWorldReference, type MovieWorldWorkspace as WorldData } from "@/lib/api";
 import { translateMovieWorld } from "@/lib/movieWorldI18n";
 
 // Kept local to the room so the rest of the Movie project does not need the complete graph.
@@ -133,13 +135,15 @@ function MovieWorldProjectWorkspace({ projectId }: { projectId: string }) {
     const stale = () => worldLoadRef.current !== origin;
     setSaving(true); setError("");
     try {
-      const referenceAssetId = form.referenceAssetId.trim() || null;
+      const projectPhotoFileId = room === "props" && form.referenceAssetId.startsWith("file:") ? form.referenceAssetId.slice(5) : null;
+      const referenceAssetId = projectPhotoFileId ? null : form.referenceAssetId.trim() || null;
+      const propInput = { name: form.name, description: form.description, category: form.category || null, continuityNotes: form.continuityNotes || null, referenceAssetId, projectPhotoFileId };
       if (creating) {
         const created = room === "locations"
           ? await api.addMovieLocation(projectId, { name: form.name, description: form.description, visualContinuityNotes: form.visualContinuityNotes || null, referenceAssetId })
           : room === "sets"
             ? await api.addMovieSet(projectId, { name: form.name, description: form.description, environmentType: form.environmentType, movieLocationId: form.movieLocationId || null, visualDescription: form.visualDescription || null, timeOfDay: form.timeOfDay || null, weather: form.weather || null, continuityNotes: form.continuityNotes || null, referenceAssetId })
-            : await api.addMovieProp(projectId, { name: form.name, description: form.description, category: form.category || null, continuityNotes: form.continuityNotes || null, referenceAssetId });
+            : await api.addMovieProp(projectId, propInput);
         // The create was answered after the user moved to another project: the durable write
         // already happened server-side under the originating project, but appending its record
         // (or stealing the selection/edit state) into whatever data is loaded now is the wrong
@@ -152,10 +156,14 @@ function MovieWorldProjectWorkspace({ projectId }: { projectId: string }) {
           ? await api.updateMovieLocation(selected.id, { name: form.name, description: form.description, visualContinuityNotes: form.visualContinuityNotes || null, referenceAssetId })
           : room === "sets"
             ? await api.updateMovieSet(selected.id, { name: form.name, description: form.description, environmentType: form.environmentType, movieLocationId: form.movieLocationId || null, visualDescription: form.visualDescription || null, timeOfDay: form.timeOfDay || null, weather: form.weather || null, continuityNotes: form.continuityNotes || null, referenceAssetId })
-            : await api.updateMovieProp(selected.id, { name: form.name, description: form.description, category: form.category || null, continuityNotes: form.continuityNotes || null, referenceAssetId });
+            : await api.updateMovieProp(selected.id, propInput);
         if (stale()) return; // see the create arm above: never rewrites the newly loaded project
         setData((current) => current ? { ...current, world: { ...current.world, [room]: (current.world[room] as Entity[]).map((item) => item.id === updated.id ? updated : item) } } : current);
         setEditing(false);
+      }
+      if (projectPhotoFileId) {
+        const refreshed = await api.getMovieWorld(projectId);
+        if (!stale()) setData(refreshed);
       }
     } catch (cause) {
       // A failure of the old project's request must not paint an error onto the new project.
@@ -200,7 +208,7 @@ function MovieWorldProjectWorkspace({ projectId }: { projectId: string }) {
         {records.length ? <div className="movie-world-list">{records.map((item) => { const refAsset = assetLabel("referenceAssetId" in item ? item.referenceAssetId : null, data.assets); const locked = data.world.locks.some((lock) => lock.entityId === item.id); return <button type="button" key={item.id} className={`movie-world-list-item ${selected?.id === item.id ? "is-selected" : ""}`} onClick={() => { setSelectedId(item.id); setForm(formFor(room, item)); setEditing(false); }}><span className="movie-world-list-image">{refAsset?.canPreview ? <ImageIcon size={16} aria-hidden="true" /> : room === "locations" ? <MapPin size={16} /> : room === "sets" ? <Theater size={16} /> : <Package size={16} />}</span><span><strong>{item.name}</strong><small>{"category" in item ? item.category || "Continuity prop" : "environmentType" in item ? item.environmentType : "Physical location"}</small></span>{locked && <LockKeyhole size={13} className="is-locked" />}</button>; })}</div> : <div className="movie-world-empty"><MapPin size={19} /><strong>{t("movieBody.noRecords")}</strong><p>{t("movieBody.world.addFirst")}</p><button type="button" className="movie-world-add" onClick={startCreate}><Plus size={14} /> {t("movieBody.new")}</button></div>}
       </section>
       <section className="movie-world-inspector">
-        {editing ? <WorldEditor room={room} form={form} locations={data.world.locations} assets={data.assets} onChange={setField} onCancel={() => { setEditing(false); setCreating(false); }} onSave={() => void save()} saving={saving} /> : selected ? <><div className="movie-world-inspector-head"><div><span className="movie-workspace-kicker">{room.slice(0, -1)} identity</span><h3>{selected.name}</h3></div><button type="button" className="movie-world-edit" onClick={startEdit}><Pencil size={13} /> {t("movieBody.edit")}</button></div><p className="movie-world-description">{selected.description}</p><div className="movie-world-note-grid">{room === "locations" ? <Note label="Production / visual notes" value={(selected as MovieLocation).visualContinuityNotes} /> : room === "sets" ? <><Note label="Environment" value={(selected as MovieSet).environmentType} /><Note label="Visual direction" value={(selected as MovieSet).visualDescription} /><Note label="Time / weather" value={[(selected as MovieSet).timeOfDay, (selected as MovieSet).weather].filter(Boolean).join(" · ")} /><Note label="Continuity" value={(selected as MovieSet).continuityNotes} /></> : <><Note label="Ownership / usage context" value={(selected as MovieProp).category} /><Note label="Continuity" value={(selected as MovieProp).continuityNotes} /></>}</div>{selectedAsset && <AssetChip asset={selectedAsset} />}{room === "locations" && <GeographySheetPanel key={`${selected.id}:${(selected as MovieLocation).geographySheet?.updatedAt ?? "empty"}`} location={selected as MovieLocation} assets={data.assets} onSaved={(sheet) => { if (worldLoadRef.current !== renderedWorldLoad) return; setData((current) => current ? { ...current, world: { ...current.world, locations: current.world.locations.map((item) => item.id === selected.id ? { ...item, geographySheet: sheet } : item) } } : current); }} />}{selectedSet && <VariationRail set={selectedSet} onChange={(updated) => { if (worldLoadRef.current !== renderedWorldLoad) return; setData((current) => current ? { ...current, world: { ...current.world, sets: current.world.sets.map((item) => item.id === updated.id ? updated : item) } } : current); }} />}</> : <div className="movie-world-empty"><Sparkles size={20} /><strong>{t("movieBody.world.chooseRecord")}</strong><p>{t("movieBody.productionIdentity")}</p></div>}
+        {editing ? <WorldEditor projectId={projectId} room={room} form={form} locations={data.world.locations} assets={data.assets} onChange={setField} onCancel={() => { setEditing(false); setCreating(false); }} onSave={() => void save()} saving={saving} /> : selected ? <><div className="movie-world-inspector-head"><div><span className="movie-workspace-kicker">{room.slice(0, -1)} identity</span><h3>{selected.name}</h3></div><button type="button" className="movie-world-edit" onClick={startEdit}><Pencil size={13} /> {t("movieBody.edit")}</button></div><p className="movie-world-description">{selected.description}</p><div className="movie-world-note-grid">{room === "locations" ? <Note label="Production / visual notes" value={(selected as MovieLocation).visualContinuityNotes} /> : room === "sets" ? <><Note label="Environment" value={(selected as MovieSet).environmentType} /><Note label="Visual direction" value={(selected as MovieSet).visualDescription} /><Note label="Time / weather" value={[(selected as MovieSet).timeOfDay, (selected as MovieSet).weather].filter(Boolean).join(" · ")} /><Note label="Continuity" value={(selected as MovieSet).continuityNotes} /></> : <><Note label="Ownership / usage context" value={(selected as MovieProp).category} /><Note label="Continuity" value={(selected as MovieProp).continuityNotes} /></>}</div>{selectedAsset && <AssetChip asset={selectedAsset} showPhoto={room === "props"} />}{room === "locations" && <GeographySheetPanel key={`${selected.id}:${(selected as MovieLocation).geographySheet?.updatedAt ?? "empty"}`} location={selected as MovieLocation} assets={data.assets} onSaved={(sheet) => { if (worldLoadRef.current !== renderedWorldLoad) return; setData((current) => current ? { ...current, world: { ...current.world, locations: current.world.locations.map((item) => item.id === selected.id ? { ...item, geographySheet: sheet } : item) } } : current); }} />}{selectedSet && <VariationRail set={selectedSet} onChange={(updated) => { if (worldLoadRef.current !== renderedWorldLoad) return; setData((current) => current ? { ...current, world: { ...current.world, sets: current.world.sets.map((item) => item.id === updated.id ? updated : item) } } : current); }} />}</> : <div className="movie-world-empty"><Sparkles size={20} /><strong>{t("movieBody.world.chooseRecord")}</strong><p>{t("movieBody.productionIdentity")}</p></div>}
         {selected && <UsageRail usages={usages} />}
       </section>
     </div>
@@ -210,10 +218,29 @@ function MovieWorldProjectWorkspace({ projectId }: { projectId: string }) {
 }
 
 function WorldEditor({
-  room, form, locations, assets, onChange, onCancel, onSave, saving }: { room: Room; form: FormState; locations: MovieLocation[]; assets: MovieWorldAsset[]; onChange: (key: keyof FormState, value: string) => void; onCancel: () => void; onSave: () => void; saving: boolean }) {
+  projectId, room, form, locations, assets, onChange, onCancel, onSave, saving }: { projectId: string; room: Room; form: FormState; locations: MovieLocation[]; assets: MovieWorldAsset[]; onChange: (key: keyof FormState, value: string) => void; onCancel: () => void; onSave: () => void; saving: boolean }) {
   const { t } = useLocale();
   const type = room === "locations" ? "location" : room === "sets" ? "set" : "prop";
-  return <div className="movie-world-editor"><div className="movie-world-inspector-head"><div><span className="movie-workspace-kicker">{type} editor</span><h4>{t("movieDeep.productionIdentity")}</h4></div><span className="movie-world-editor-badge"><ShieldCheck size={12} /> {t("movieDeep.lockedFacts")}</span></div><label><span>{t("movieDeep.name")}</span><input value={form.name} onChange={(event) => onChange("name", event.target.value)} placeholder={`${type} name`} /></label><label><span>{t("movieDeep.description")}</span><textarea value={form.description} onChange={(event) => onChange("description", event.target.value)} placeholder="What production needs to know" /></label>{room === "locations" && <label><span>{t("movieDeep.productionNotes")}</span><textarea value={form.visualContinuityNotes} onChange={(event) => onChange("visualContinuityNotes", event.target.value)} placeholder="Light, texture, geography, visual rules" /></label>}{room === "sets" && <><div className="movie-world-field-grid"><label><span>{t("movieDeep.environment")}</span><input value={form.environmentType} onChange={(event) => onChange("environmentType", event.target.value)} /></label><label><span>{t("movieDeep.locationRelationship")}</span><select value={form.movieLocationId} onChange={(event) => onChange("movieLocationId", event.target.value)}><option value="">{t("movieDeep.independentSet")}</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label><label><span>{t("movieDeep.timeOfDay")}</span><input value={form.timeOfDay} onChange={(event) => onChange("timeOfDay", event.target.value)} /></label><label><span>{t("movieDeep.weather")}</span><input value={form.weather} onChange={(event) => onChange("weather", event.target.value)} /></label></div><label><span>{t("movieDeep.visualDirection")}</span><textarea value={form.visualDescription} onChange={(event) => onChange("visualDescription", event.target.value)} /></label><label><span>{t("movieDeep.continuityNotes")}</span><textarea value={form.continuityNotes} onChange={(event) => onChange("continuityNotes", event.target.value)} /></label></>}{room === "props" && <><label><span>{t("movieDeep.usageContext")}</span><input value={form.category} onChange={(event) => onChange("category", event.target.value)} placeholder="Hero prop, set dressing, practical…" /></label><label><span>{t("movieDeep.continuityInformation")}</span><textarea value={form.continuityNotes} onChange={(event) => onChange("continuityNotes", event.target.value)} /></label></>}<label><span>{t("movieBody.world.referenceAsset")} <small>{t("movieDeep.assetLibraryReuse")}</small></span><select value={form.referenceAssetId} onChange={(event) => onChange("referenceAssetId", event.target.value)}><option value="">{t("movieBody.world.noReference")}</option>{assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name} · {asset.assetType}</option>)}</select></label><div className="movie-world-editor-actions"><button type="button" className="movie-world-cancel" onClick={onCancel}>{t("movieBody.cancel")}</button><button type="button" className="movie-world-save" onClick={onSave} disabled={saving || !form.name.trim() || !form.description.trim()}><Save size={14} />{saving ? t("movieBody.loading") : t("movieBody.world.saveIdentity")}</button></div></div>;
+  return <div className="movie-world-editor"><div className="movie-world-inspector-head"><div><span className="movie-workspace-kicker">{type} editor</span><h4>{t("movieDeep.productionIdentity")}</h4></div><span className="movie-world-editor-badge"><ShieldCheck size={12} /> {t("movieDeep.lockedFacts")}</span></div><label><span>{t("movieDeep.name")}</span><input value={form.name} onChange={(event) => onChange("name", event.target.value)} placeholder={`${type} name`} /></label><label><span>{t("movieDeep.description")}</span><textarea value={form.description} onChange={(event) => onChange("description", event.target.value)} placeholder="What production needs to know" /></label>{room === "locations" && <label><span>{t("movieDeep.productionNotes")}</span><textarea value={form.visualContinuityNotes} onChange={(event) => onChange("visualContinuityNotes", event.target.value)} placeholder="Light, texture, geography, visual rules" /></label>}{room === "sets" && <><div className="movie-world-field-grid"><label><span>{t("movieDeep.environment")}</span><input value={form.environmentType} onChange={(event) => onChange("environmentType", event.target.value)} /></label><label><span>{t("movieDeep.locationRelationship")}</span><select value={form.movieLocationId} onChange={(event) => onChange("movieLocationId", event.target.value)}><option value="">{t("movieDeep.independentSet")}</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label><label><span>{t("movieDeep.timeOfDay")}</span><input value={form.timeOfDay} onChange={(event) => onChange("timeOfDay", event.target.value)} /></label><label><span>{t("movieDeep.weather")}</span><input value={form.weather} onChange={(event) => onChange("weather", event.target.value)} /></label></div><label><span>{t("movieDeep.visualDirection")}</span><textarea value={form.visualDescription} onChange={(event) => onChange("visualDescription", event.target.value)} /></label><label><span>{t("movieDeep.continuityNotes")}</span><textarea value={form.continuityNotes} onChange={(event) => onChange("continuityNotes", event.target.value)} /></label></>}{room === "props" && <><label><span>{t("movieDeep.usageContext")}</span><input value={form.category} onChange={(event) => onChange("category", event.target.value)} placeholder="Hero prop, set dressing, practical…" /></label><label><span>{t("movieDeep.continuityInformation")}</span><textarea value={form.continuityNotes} onChange={(event) => onChange("continuityNotes", event.target.value)} /></label></>}<label><span>{t("movieBody.world.referenceAsset")} <small>{t("movieDeep.assetLibraryReuse")}</small></span><select value={form.referenceAssetId} onChange={(event) => onChange("referenceAssetId", event.target.value)}><option value="">{t("movieBody.world.noReference")}</option>{assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name} · {asset.assetType}</option>)}{room === "props" && <ProjectPhotoOptions key={projectId} projectId={projectId} />}</select></label><div className="movie-world-editor-actions"><button type="button" className="movie-world-cancel" onClick={onCancel}>{t("movieBody.cancel")}</button><button type="button" className="movie-world-save" onClick={onSave} disabled={saving || !form.name.trim() || !form.description.trim()}><Save size={14} />{saving ? t("movieBody.loading") : t("movieBody.world.saveIdentity")}</button></div></div>;
+}
+
+function ProjectPhotoOptions({ projectId }: { projectId: string }) {
+  const { t } = useLocale();
+  const [photos, setPhotos] = useState<MovieProjectPhoto[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void api.listMoviePropPhotos(projectId).then(
+      (items) => { if (active) setPhotos(items); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [projectId]);
+
+  return <optgroup label={t("projects.filesTitle")}>
+    {photos?.map((photo) => <option key={photo.id} value={`file:${photo.id}`}>{photo.name}</option>)}
+    {photos === null && <option disabled>{t(failed ? "assets.loadError" : "movieBody.loading")}</option>}
+  </optgroup>;
 }
 
 function VariationRail({
@@ -318,8 +345,16 @@ function GeographyField({
 function Note({
   label, value }: { label: string; value?: string | null }) { const { t } = useLocale(); return <div><span>{label}</span><p>{value || t("movie.notSet")}</p></div>; }
 function AssetChip({
-  asset,
-}: { asset: MovieWorldAsset }) { return <div className="movie-world-asset-chip"><ImageIcon size={14} aria-hidden="true" /><span><small>Reference asset</small><strong>{asset.name}</strong></span><Link href={`/assets?search=${encodeURIComponent(asset.name)}`}><ArrowUpRight size={13} /></Link></div>; }
+  asset, showPhoto = false,
+}: { asset: MovieWorldAsset; showPhoto?: boolean }) {
+  return <div className="movie-world-asset-chip">
+    {showPhoto && asset.canPreview && asset.assetType === "image"
+      ? <Image unoptimized src={assetFileUrl(asset.id, true)} alt={asset.name} width={64} height={64} style={{ objectFit: "contain" }} />
+      : <ImageIcon size={14} aria-hidden="true" />}
+    <span><small>Reference asset</small><strong>{asset.name}</strong></span>
+    <Link href={`/assets?assetId=${encodeURIComponent(asset.id)}`} aria-label={asset.name}><ArrowUpRight size={13} /></Link>
+  </div>;
+}
 function ReferenceCard({
   reference, assets }: { reference: MovieWorldReference; assets: MovieWorldAsset[] }) { const asset = assetLabel(reference.assetId, assets); return <Link href={asset ? `/assets?search=${encodeURIComponent(asset.name)}` : "#"} className="movie-world-reference"><span className="movie-world-reference-mark"><ImageIcon size={16} aria-hidden="true" /></span><span><strong>{reference.name}</strong><small>{reference.kind}{asset ? ` · ${asset.name}` : " · No Asset linked"}</small></span><ArrowUpRight size={13} /></Link>; }
 function XCircleIcon() { return <span className="movie-error-icon" aria-hidden="true">!</span>; }

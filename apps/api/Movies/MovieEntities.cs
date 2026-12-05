@@ -1067,7 +1067,8 @@ public sealed class MovieCharacterContinuityLockRequest
 public sealed record MovieStudioLocationRequest(string Name, string Description, string? VisualContinuityNotes, Guid? ReferenceAssetId);
 public sealed record MovieStudioSetRequest(string Name, string Description, string? EnvironmentType, Guid? MovieLocationId, string? VisualDescription, string? TimeOfDay, string? Weather, string? ContinuityNotes, Guid? ReferenceAssetId);
 public sealed record MovieStudioSetVariationRequest(string Name, string? VisualDescription, string? TimeOfDay, string? Weather, string? Lighting, string? ContinuityNotes, Guid? ReferenceAssetId, bool IsDefault = false);
-public sealed record MovieStudioPropRequest(string Name, string Description, string? Category, string? ContinuityNotes, Guid? ReferenceAssetId);
+public sealed record MovieProjectPhotoDto(Guid Id, string Name);
+public sealed record MovieStudioPropRequest(string Name, string Description, string? Category, string? ContinuityNotes, Guid? ReferenceAssetId, Guid? ProjectPhotoFileId = null);
 public sealed record MovieStudioWorldReferenceRequest(string Name, string Kind, string? Description, string? TagsJson, Guid? AssetId);
 public sealed record MovieStudioWorldUsageRequest(string EntityType, Guid EntityId, Guid? MovieShotId, string? Role);
 public sealed record MovieStudioContinuityFactRequest(string ScopeType, Guid? ScopeId, string FactKey, string FactValue, string? Notes);

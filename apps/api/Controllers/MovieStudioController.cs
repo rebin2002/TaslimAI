@@ -655,6 +655,26 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
         catch (MovieStudioValidationException exception) { return ApiResults.Error(this, 400, "MOVIE_PROP_INVALID", exception.Message); }
     }
 
+    [HttpGet("projects/{id:guid}/props/project-photos")]
+    public async Task<IActionResult> ListPropPhotos(Guid id, CancellationToken cancellationToken)
+    {
+        var photos = await movies.ListPropPhotosAsync(GetUserId(), id, cancellationToken);
+        return photos is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(photos);
+    }
+
+    [HttpPatch("props/{propId:guid}")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> UpdateProp(Guid propId, MovieStudioPropRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var prop = await movies.UpdatePropAsync(GetUserId(), propId, request, cancellationToken);
+            return prop is null ? ApiResults.Error(this, 404, "MOVIE_PROP_NOT_FOUND", "Movie prop not found.") : Ok(prop);
+        }
+        catch (MovieStudioContinuityLockException exception) { return ApiResults.Error(this, 409, "MOVIE_WORLD_CONTINUITY_LOCKED", exception.Message); }
+        catch (MovieStudioValidationException exception) { return ApiResults.Error(this, 400, "MOVIE_PROP_INVALID", exception.Message); }
+    }
+
     [HttpGet("projects/{id:guid}/prop-bible")]
     public async Task<IActionResult> GetPropBible(Guid id, CancellationToken cancellationToken)
     {
