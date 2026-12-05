@@ -9,6 +9,7 @@ import { languagePackTag } from "@/lib/languagePackRegistry";
 import { AdminFinanceAccess } from "./AdminFinanceAccess";
 import { useAuth } from "./AuthProvider";
 import { useLocale } from "./LocaleProvider";
+import { ownerFinancialReportsCopy } from "./ownerFinancialReportsCopy";
 import { settlementCopy } from "./waylSettlementCopy";
 
 const pageSize = 25;
@@ -77,6 +78,7 @@ function FinanceWorkspace({ isAdmin }: { isAdmin: boolean }) {
       <button className="secondary-button" type="button" onClick={() => reload()}>{t("finance.refresh")}</button>
     </div> : !report ? <p role="status" className="account-card">{t("finance.loading")}</p> : <>
       <nav className="finance-heading" aria-label={t("finance.title")}>
+        {report.capabilities.canManageAccess && <Link className="secondary-button" href="/account/admin/finance/reports">{ownerFinancialReportsCopy(languagePackId).title}</Link>}
         <Link className="secondary-button" href="/account/admin/finance/settlements">{settlementCopy(languagePackId).title}</Link>
         <Link className="secondary-button" href="/account/admin/finance/provider-bills">{t("bill.title")}</Link>
       </nav>
