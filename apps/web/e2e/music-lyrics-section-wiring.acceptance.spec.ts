@@ -474,9 +474,9 @@ test.describe("Music Studio structured-lyrics composer wiring", () => {
     expect(invalidFieldStyle.borderTopWidth).toBe("1px");
     expect(invalidFieldStyle.minHeight).toBe("112px");
     expect(invalidFieldStyle.resize).toBe("vertical");
-    // --music-text (#f4f8f8) on a dark field, so the lyric is legible: the default
-    // black-on-white box was the visible defect.
-    expect(invalidFieldStyle.color).toBe("rgb(244, 248, 248)");
+    // Lyric text uses the shared workspace foreground, including on an invalid row.
+    const workspaceForeground = await page.locator("body").evaluate((el) => getComputedStyle(el).color);
+    expect(invalidFieldStyle.color).toBe(workspaceForeground);
     expect(invalidFieldStyle.backgroundColor).toContain("7, 14, 21");
     expect(invalidFieldStyle.borderColor).toContain("222, 119, 119");
 
