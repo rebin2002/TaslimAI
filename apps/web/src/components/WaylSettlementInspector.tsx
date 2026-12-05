@@ -12,7 +12,7 @@ export function WaylSettlementInspector({ id, initial, canEdit, close, revoked }
   const load = useCallback((signal: AbortSignal) =>
     latest ? Promise.resolve(latest) : settlementApi.detail(id, signal), [id, latest]);
   const { data, failed, retry } = useSettlementQuery(load, revoked);
-  if (!data) return <section className="settlement-panel"><SettlementPending failed={failed} retry={retry} />
+  if (!data) return <section className="ui-panel finance-panel settlement-panel"><SettlementPending failed={failed} retry={retry} />
     <button type="button" onClick={close} className="text-button">{copy.close}</button></section>;
   return <Record key={data.batch.revision} detail={data} close={close} revoked={revoked} canEdit={canEdit} updated={setLatest} />;
 }
@@ -45,7 +45,7 @@ function Record({ detail, canEdit, close, revoked, updated }: {
     }
   }
 
-  return <section className="settlement-panel" aria-labelledby="settlement-detail-title">
+  return <section className="ui-panel finance-panel settlement-panel" aria-labelledby="settlement-detail-title">
     <div className="settlement-heading"><div><h2 id="settlement-detail-title" tabIndex={-1} ref={title}><bdi>{batch.statementReference}</bdi></h2>
       <p><time dateTime={batch.payoutDate}>{day(batch.payoutDate)}</time> · <SettlementStatusLabel status={batch.status} /></p></div>
       <button className="secondary-button" type="button" disabled={busy} onClick={close}>{copy.close}</button>

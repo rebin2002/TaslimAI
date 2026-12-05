@@ -175,7 +175,7 @@ function HomeDashboard() {
 
   return (
     <div className="home-dashboard">
-      <section className="home-greeting" aria-labelledby="home-title">
+      <section className="home-greeting ui-hero ui-hero--overview" aria-labelledby="home-title">
         <p className="home-greeting-line">{t("home.greeting", { name: user?.displayName ?? "" })}</p>
         <h1 id="home-title">{t("home.mainQuestion")}</h1>
       </section>

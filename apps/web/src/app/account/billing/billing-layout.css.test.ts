@@ -82,7 +82,7 @@ describe("Billing route stylesheet scoping (PR #732)", () => {
   });
 
   it("keeps a visible keyboard-focus outline on scoped billing links and buttons", () => {
-    expect(billingStyles).toContain(".billing-page button:focus-visible,\n.billing-page a:focus-visible {\n  outline: 3px solid rgba(31, 95, 184, 0.42);\n  outline-offset: 3px;\n}");
+    expect(billingStyles).toContain(".billing-page button:focus-visible,\n.billing-page a:focus-visible {\n  outline: 3px solid var(--ui-focus);\n  outline-offset: 3px;\n}");
   });
 
   it("visually marks disabled checkout controls without changing behavior", () => {

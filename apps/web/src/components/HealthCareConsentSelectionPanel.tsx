@@ -78,7 +78,7 @@ export function ConsentSelectionView({ state, strings, store }: ConsentSelection
         <h2 id="health-consent-selection-title">{strings.optInTitle}</h2>
         <p>{strings.optInBody}</p>
         {ui.consentLabel === "withdrawn" ? <p role="status">{strings.withdrawnNotice}</p> : null}
-        <button type="button" onClick={() => store.grantConsent(state.documents)}>
+        <button className="primary-button" type="button" onClick={() => store.grantConsent(state.documents)}>
           {strings.grantLabel}
         </button>
       </section>
@@ -92,6 +92,7 @@ export function ConsentSelectionView({ state, strings, store }: ConsentSelection
         {ui.rows.map((row) => (
           <li key={row.documentId}>
             <button
+              className="secondary-button"
               type="button"
               aria-pressed={row.selected}
               onClick={() => store.toggleDocumentSelection(row.documentId)}
@@ -99,6 +100,7 @@ export function ConsentSelectionView({ state, strings, store }: ConsentSelection
               {labels.get(row.documentId) ?? row.documentId}
             </button>
             <button
+              className="secondary-button"
               type="button"
               disabled={!row.previewEnabled}
               onClick={() => store.requestPreview(row.documentId)}
@@ -108,7 +110,7 @@ export function ConsentSelectionView({ state, strings, store }: ConsentSelection
           </li>
         ))}
       </ul>
-      <button type="button" onClick={() => store.revokeConsent()}>
+      <button className="secondary-button" type="button" onClick={() => store.revokeConsent()}>
         {strings.revokeLabel}
       </button>
     </section>

@@ -1,8 +1,8 @@
 "use client";
 
-import Link from "next/link";
+import { AdminReportHeader, AdminReportPeriod } from "./AdminReportControls";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Activity, AlertTriangle, ArrowLeft, Boxes, CheckCircle2, CircleDollarSign, Clock3, Database, FileStack, Gauge, RefreshCw, ServerCog, ShieldCheck, UsersRound, Workflow, XCircle } from "lucide-react";
+import { Activity, AlertTriangle, Boxes, CheckCircle2, CircleDollarSign, Clock3, Database, FileStack, Gauge, ServerCog, UsersRound, Workflow, XCircle } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
 import { api, type AdminCountBreakdown, type AdminOperationsDashboard, type AdminProviderHealth } from "@/lib/api";
 import { presetRange } from "@/lib/adminUsageState";
@@ -88,10 +88,11 @@ export function AdminOperationsView() {
   const bool = (value: boolean) => t(value ? "yes" : "no");
   const heading = (eyebrow: string, title: string, note: string, id: string) => <div className="operations-section-heading"><div><p className="section-eyebrow">{eyebrow}</p><h2 id={id}>{title}</h2></div><span>{note}</span></div>;
 
-  return <div className="account-page admin-operations-page" aria-busy={loading}>
-    <div className="detail-header usage-header"><div><Link className="back-link" href="/account"><ArrowLeft size={14} aria-hidden="true" /> {t("backAccount")}</Link><p className="section-eyebrow">{t("eyebrow")}</p><h1>{t("title")}</h1><p>{t("subtitle")}</p></div><div className="detail-icon" aria-hidden="true"><ShieldCheck size={21} /></div></div>
+  return <div className="account-page admin-report-page admin-operations-page" aria-busy={loading}>
+    <AdminReportHeader title={t("title")} description={t("subtitle")} />
     <div className="usage-notice admin-usage-notice"><Activity size={16} aria-hidden="true" /><span>{t("notice")}</span></div>
-    <div className="admin-range-controls"><div className="admin-range-presets" role="group" aria-label={t("readOnly")}><button type="button" className={preset === "today" ? "secondary-button is-active" : "secondary-button"} onClick={() => applyPreset("today")}>{t("today")}</button><button type="button" className={preset === "sevenDays" ? "secondary-button is-active" : "secondary-button"} onClick={() => applyPreset("sevenDays")}>{t("sevenDays")}</button><button type="button" className={preset === "thirtyDays" ? "secondary-button is-active" : "secondary-button"} onClick={() => applyPreset("thirtyDays")}>{t("thirtyDays")}</button></div><div className="admin-custom-range"><label>{t("from")}<input type="date" value={from} onChange={(event) => { setPreset("custom"); setFrom(event.target.value); }} /></label><label>{t("to")}<input type="date" value={to} onChange={(event) => { setPreset("custom"); setTo(event.target.value); }} /></label><button type="button" className="primary-button" onClick={applyCustom}><RefreshCw size={15} aria-hidden="true" /> {t("apply")}</button></div></div>
+    <AdminReportPeriod preset={preset} from={from} to={to} label={t} onPreset={applyPreset} onApply={applyCustom}
+      onFrom={value => { setPreset("custom"); setFrom(value); }} onTo={value => { setPreset("custom"); setTo(value); }} />
     {loading && <div className="account-card usage-loading" role="status" aria-live="polite">{t("loading")}</div>}
     {error && <div className="form-error" role="alert">{error}</div>}
     {!loading && !error && dashboard && <>

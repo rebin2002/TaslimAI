@@ -2,6 +2,8 @@
  * Keep these selectors close to the Chat surface so markup additions cannot silently
  * fall back to browser defaults when the global foundation is refactored.
  */
+.chat-sidebar-header .section-eyebrow { color: var(--ui-accent); }
+
 .chat-context-bar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -15,14 +17,14 @@
   flex-direction: column;
   gap: 5px;
   padding: 10px 12px;
-  border: 1px solid #e5edf3;
+  border: 1px solid var(--ui-border);
   border-radius: 9px;
-  background: #fbfcfd;
+  background: var(--ui-panel);
 }
 
 .chat-context-item small {
   overflow: hidden;
-  color: #8998a6;
+  color: var(--ui-muted);
   font-size: 9px;
   font-weight: 800;
   letter-spacing: .08em;
@@ -33,7 +35,7 @@
 
 .chat-context-item strong {
   overflow: hidden;
-  color: #526273;
+  color: var(--ui-muted);
   font-size: 10px;
   font-weight: 700;
   line-height: 1.35;
@@ -42,17 +44,17 @@
 }
 
 .chat-context-item.is-active {
-  border-color: #bfe6df;
-  background: #f3fbf9;
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
 }
 
 .chat-context-item.is-active small,
 .chat-context-item.is-active strong {
-  color: var(--teal);
+  color: var(--ui-accent);
 }
 
 .chat-context-item.is-active strong {
-  color: #2b806f;
+  color: var(--ui-success);
 }
 
 .chat-project-selector {
@@ -62,13 +64,13 @@
   align-items: center;
   margin: 10px 25px 0;
   padding: 10px 12px;
-  border: 1px solid #e3ebf1;
+  border: 1px solid var(--ui-border);
   border-radius: 9px;
-  background: #f8fafc;
+  background: var(--ui-raised);
 }
 
 .chat-project-selector label {
-  color: #657688;
+  color: var(--ui-muted);
   font-size: 10px;
   font-weight: 800;
 }
@@ -76,22 +78,22 @@
 .chat-project-selector select {
   min-width: 0;
   padding: 5px 8px;
-  border: 1px solid #d9e3ec;
+  border: 1px solid var(--ui-border);
   border-radius: 6px;
   outline: 0;
-  color: var(--navy-900);
-  background: white;
+  color: var(--ui-ink);
+  background: var(--ui-input);
   font-size: 10px;
 }
 
 .chat-project-selector select:focus {
-  border-color: #a9c5ed;
+  border-color: var(--ui-focus);
   box-shadow: 0 0 0 3px rgba(51,124,246,.08);
 }
 
 .chat-project-selector small {
   grid-column: 2;
-  color: #94a1ad;
+  color: var(--ui-muted);
   font-size: 9px;
   line-height: 1.35;
 }
@@ -116,18 +118,18 @@
   align-items: center;
   gap: 5px;
   padding: 5px 7px;
-  color: #81909f;
-  border: 1px solid #e1e8ee;
+  color: var(--ui-muted);
+  border: 1px solid var(--ui-border);
   border-radius: 6px;
-  background: #fbfcfd;
+  background: var(--ui-panel);
   font-size: 9px;
   font-weight: 800;
 }
 
 .chat-message-tools button:hover {
-  color: var(--blue);
-  border-color: #cbdcf2;
-  background: #f4f8ff;
+  color: var(--ui-accent);
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
 }
 
 .chat-message-tools button:focus-visible,
@@ -162,14 +164,14 @@
   width: 24px;
   height: 24px;
   place-items: center;
-  color: #a36c6c;
+  color: var(--ui-danger);
   border-radius: 6px;
   background: transparent;
 }
 
 .chat-inline-dismiss:hover {
-  color: #8e3636;
-  background: #ffeceb;
+  color: var(--ui-danger);
+  background: var(--ui-selected);
 }
 
 .chat-creator-handoff {
@@ -179,14 +181,14 @@
   gap: 12px;
   margin: 0 clamp(20px, 8vw, 105px) 10px;
   padding: 9px 11px;
-  border: 1px solid #e4ebf1;
+  border: 1px solid var(--ui-border);
   border-radius: 10px;
-  background: #fbfcfd;
+  background: var(--ui-panel);
 }
 
 .chat-creator-handoff > span {
   flex: 0 0 auto;
-  color: #82919f;
+  color: var(--ui-muted);
   font-size: 9px;
   font-weight: 800;
   letter-spacing: .02em;
@@ -207,10 +209,10 @@
   gap: 5px;
   min-height: 29px;
   padding: 5px 8px;
-  color: #657688;
-  border: 1px solid #dfe7ed;
+  color: var(--ui-muted);
+  border: 1px solid var(--ui-border);
   border-radius: 7px;
-  background: white;
+  background: var(--ui-panel);
   font-size: 9px;
   font-weight: 800;
   white-space: nowrap;
@@ -218,10 +220,9 @@
 
 .chat-creator-handoff button:hover,
 .chat-creator-handoff button:focus-visible {
-  color: var(--blue);
-  border-color: #cbdcf2;
-  background: #f4f8ff;
-  outline: 0;
+  color: var(--ui-accent);
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
 }
 
 .chat-attachment-heading {
@@ -231,7 +232,7 @@
   gap: 8px;
   width: 100%;
   margin-bottom: 5px;
-  color: #81909f;
+  color: var(--ui-muted);
   font-size: 9px;
   font-weight: 800;
   text-transform: uppercase;
@@ -239,13 +240,13 @@
 }
 
 .chat-attachment-heading button {
-  color: #668092;
+  color: var(--ui-muted);
   font-size: 9px;
   font-weight: 800;
 }
 
 .chat-attachment-heading button:hover {
-  color: #a14d4d;
+  color: var(--ui-danger);
 }
 
 .chat-attachment-chip > span {
@@ -264,7 +265,7 @@
 }
 
 .chat-attachment-chip > span small {
-  color: #7892a0;
+  color: var(--ui-muted);
   font-size: 8px;
 }
 
@@ -272,7 +273,7 @@
   display: grid;
   gap: 5px;
   margin-bottom: 8px;
-  color: #7892a0;
+  color: var(--ui-muted);
   font-size: 9px;
 }
 
@@ -281,14 +282,14 @@
   height: 5px;
   overflow: hidden;
   border-radius: 99px;
-  background: #e7eff3;
+  background: var(--ui-raised);
 }
 
 .chat-upload-progress b {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--blue), var(--teal));
+  background: var(--ui-panel);
 }
 
 .chat-stop-button {
@@ -298,18 +299,18 @@
   gap: 5px;
   min-height: 31px;
   padding: 0 9px;
-  color: #b34a4a;
-  border: 1px solid #f0d2d0;
+  color: var(--ui-danger);
+  border: 1px solid var(--ui-border);
   border-radius: 8px;
-  background: #fff7f6;
+  background: color-mix(in srgb, var(--ui-danger) 12%, var(--ui-panel));
   font-size: 9px;
   font-weight: 800;
 }
 
 .chat-stop-button:hover {
-  color: #8e3636;
-  border-color: #eab7b2;
-  background: #fff0ee;
+  color: var(--ui-danger);
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
 }
 
 .chat-delete-dialog {
@@ -318,14 +319,14 @@
 
 .chat-delete-dialog > p {
   margin: 0;
-  color: #68798a;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.6;
 }
 
 .chat-delete-confirm-button {
   padding: 9px 12px;
-  color: white;
+  color: #fff;
   border-radius: 7px;
   background: #b34a4a;
   font-size: 11px;

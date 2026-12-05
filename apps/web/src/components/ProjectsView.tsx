@@ -123,7 +123,7 @@ export function ProjectsView() {
   }
 
   return <div className="projects-page">
-    <div className="projects-header projects-index-header">
+    <div className="projects-header projects-index-header ui-hero ui-hero--overview">
       <div>
         <p className="section-eyebrow">{t("projects.eyebrow")}</p>
         <h1>{t("projects.title")}</h1>

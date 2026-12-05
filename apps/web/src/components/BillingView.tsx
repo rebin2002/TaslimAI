@@ -83,7 +83,7 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
   // flags are not a substitute for wired, CSRF-protected checkout/cancel flows;
   // keep these visible placeholders disabled even if server policy changes.
   return <div className="account-page billing-page">
-    <div className="detail-header usage-header"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("navigation.account")}</Link><p className="section-eyebrow">{t("billing.eyebrow")}</p><h1>{t("billing.title")}</h1><p>{t("billing.subtitle")}</p></div><div className="detail-icon"><CreditCard size={21} /></div></div>
+    <div className="detail-header usage-header ui-hero"><div><Link className="back-link" href="/account"><ArrowLeft size={14} /> {t("navigation.account")}</Link><p className="section-eyebrow">{t("billing.eyebrow")}</p><h1>{t("billing.title")}</h1><p>{t("billing.subtitle")}</p></div><div className="detail-icon"><CreditCard size={21} /></div></div>
     <div className="billing-notice"><CheckCircle2 size={16} /><span>{t("billing.transparentNotice")}</span></div>
     {error && <div className="form-error" role="alert" aria-live="assertive">{t("billing.loadError")}</div>}
     <div className="button-row billing-refresh-controls">

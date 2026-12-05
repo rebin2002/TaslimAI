@@ -1,3 +1,4 @@
+import "./search.css";
 import { GlobalSearchView } from "@/components/GlobalSearchView";
 import { ProtectedPage } from "@/components/ProtectedPage";
 import { requireAuthenticatedPage } from "@/lib/serverAuth";

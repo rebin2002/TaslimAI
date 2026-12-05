@@ -2,16 +2,16 @@
 /* Account → Plan & credits */
 .account-page.billing-page {
   width: 100%;
-  max-width: 1120px;
+  max-width: var(--ui-page-width);
   min-width: 0;
   margin-inline: auto;
   padding: clamp(28px, 4vw, 50px) 0 72px;
-  color: #172639;
+  color: var(--ui-ink);
 }
 
 .billing-page button:focus-visible,
 .billing-page a:focus-visible {
-  outline: 3px solid rgba(31, 95, 184, 0.42);
+  outline: 3px solid var(--ui-focus);
   outline-offset: 3px;
 }
 
@@ -19,8 +19,7 @@
   align-items: center;
   gap: 24px;
   margin: 0 0 22px;
-  padding: 0 0 24px;
-  border-bottom: 1px solid #e8edf2;
+  padding: var(--ui-panel-padding);
 }
 
 /* #700: the "Account" back link above the page title is the only enabled keyboard control on
@@ -45,7 +44,7 @@
 .billing-page .usage-header h1 {
   max-width: 100%;
   margin: 9px 0 8px;
-  color: #07111f;
+  color: var(--ui-ink);
   font-size: clamp(30px, 4vw, 46px);
   font-weight: 760;
   letter-spacing: -0.06em;
@@ -56,7 +55,7 @@
 .billing-page .usage-header p:not(.section-eyebrow) {
   max-width: 650px;
   margin: 0;
-  color: #526273;
+  color: var(--ui-muted);
   font-size: 14px;
   line-height: 1.65;
   overflow-wrap: anywhere;
@@ -64,7 +63,7 @@
 
 .billing-page .usage-header .section-eyebrow {
   margin: 0;
-  color: #1f5fb8;
+  color: var(--ui-accent);
   font-size: 10px;
   letter-spacing: 0.14em;
   line-height: 1.4;
@@ -73,9 +72,9 @@
 .billing-page .account-card {
   min-width: 0;
   padding: clamp(18px, 2.2vw, 24px);
-  border: 1px solid #e3eaf1;
+  border: 1px solid var(--ui-border);
   border-radius: 16px;
-  background: #fff;
+  background: var(--ui-panel);
   box-shadow: 0 8px 24px rgba(23, 38, 57, 0.045);
   text-align: start;
 }
@@ -93,7 +92,7 @@
 
 .billing-page .card-title h2 {
   margin: 0 0 4px;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 16px;
   font-weight: 760;
   letter-spacing: -0.025em;
@@ -103,7 +102,7 @@
 
 .billing-page .card-title p {
   margin: 0;
-  color: #5f7183;
+  color: var(--ui-muted);
   font-size: 11px;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -123,10 +122,10 @@
   gap: 10px;
   margin: 0 0 18px;
   padding: 13px 15px;
-  border: 1px solid #d9e8f1;
+  border: 1px solid var(--ui-border);
   border-radius: 12px;
-  background: #f4f9fc;
-  color: #526d84;
+  background: var(--ui-raised);
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.6;
 }
@@ -134,7 +133,7 @@
 .billing-page .billing-notice svg {
   flex: 0 0 auto;
   margin-top: 1px;
-  color: #16877f;
+  color: var(--ui-ink);
 }
 
 .billing-page .billing-notice span {
@@ -165,7 +164,7 @@
   display: block;
   min-width: 0;
   margin-top: auto;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: clamp(21px, 2.4vw, 28px);
   font-weight: 780;
   letter-spacing: -0.04em;
@@ -180,7 +179,7 @@
 
 .billing-page .billing-summary-grid .account-card > span {
   display: block;
-  color: #5f7183;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -207,10 +206,10 @@
   align-items: center;
   justify-self: end;
   padding: 7px 11px;
-  border: 1px solid #dbe7f2;
+  border: 1px solid var(--ui-border);
   border-radius: 999px;
-  background: #f4f8fc;
-  color: #243e58;
+  background: var(--ui-raised);
+  color: var(--ui-ink);
   font-size: 12px;
   font-weight: 800;
   line-height: 1.35;
@@ -222,7 +221,7 @@
   display: block;
   grid-column: 1 / -1;
   margin: 0;
-  color: #667789;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -259,18 +258,18 @@
   align-items: stretch;
   gap: 11px;
   padding: 18px;
-  border: 1px solid #e0e7ee;
+  border: 1px solid var(--ui-border);
   border-radius: 14px;
-  background: #fff;
-  color: #172639;
+  background: var(--ui-raised);
+  color: var(--ui-ink);
   text-align: start;
   transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
 }
 
 .billing-page .billing-plan-option.current {
-  border-color: #91b8e8;
-  background: linear-gradient(180deg, #f7faff 0%, #fff 72%);
-  box-shadow: inset 0 0 0 1px rgba(31, 95, 184, 0.08);
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
+  box-shadow: inset 0 0 0 1px var(--ui-border);
 }
 
 .billing-page .billing-plan-option > div:first-child {
@@ -284,7 +283,7 @@
 
 .billing-page .billing-plan-option > div:first-child > strong {
   min-width: 0;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 16px;
   font-weight: 800;
   line-height: 1.35;
@@ -298,10 +297,10 @@
   align-items: center;
   justify-content: center;
   padding: 4px 8px;
-  border: 1px solid #cfe0f5;
+  border: 1px solid var(--ui-border);
   border-radius: 999px;
-  background: #eaf2ff;
-  color: #1f5fb8;
+  background: var(--ui-selected);
+  color: var(--ui-accent);
   font-size: 10px;
   font-weight: 800;
   line-height: 1.2;
@@ -310,7 +309,7 @@
 .billing-page .billing-plan-option > b {
   display: block;
   min-width: 0;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 25px;
   font-weight: 800;
   letter-spacing: -0.045em;
@@ -321,7 +320,7 @@
 .billing-page .billing-plan-option > span:not(.billing-current-badge) {
   display: block;
   min-width: 0;
-  color: #667789;
+  color: var(--ui-accent);
   font-size: 12px;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -336,10 +335,10 @@
   gap: 8px;
   margin-top: auto;
   padding: 10px 12px;
-  border: 1px solid #dce5ed;
+  border: 1px solid var(--ui-border);
   border-radius: 9px;
-  background: #f5f7f9;
-  color: #5c6d7e;
+  background: var(--ui-raised);
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   line-height: 1.35;
@@ -390,10 +389,10 @@
   align-items: center;
   justify-content: center;
   padding: 10px 13px;
-  border: 1px solid #dce5ed;
+  border: 1px solid var(--ui-border);
   border-radius: 9px;
-  background: #f5f7f9;
-  color: #5c6d7e;
+  background: var(--ui-raised);
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   line-height: 1.35;
@@ -408,10 +407,10 @@
   justify-content: center;
   margin-top: auto;
   padding: 10px 15px;
-  border: 1px solid #dce5ed;
+  border: 1px solid var(--ui-border);
   border-radius: 9px;
-  background: #f5f7f9;
-  color: #5c6d7e;
+  background: var(--ui-panel);
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   line-height: 1.35;
@@ -437,7 +436,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 12px 0;
-  border-bottom: 1px solid #edf1f5;
+  border-bottom: 1px solid var(--ui-border);
   font-size: 13px;
   line-height: 1.5;
 }
@@ -449,14 +448,14 @@
 
 .billing-page .billing-definition-list dt {
   min-width: 0;
-  color: #667789;
+  color: var(--ui-muted);
   overflow-wrap: anywhere;
 }
 
 .billing-page .billing-definition-list dd {
   min-width: 0;
   margin: 0;
-  color: #0b1829;
+  color: var(--ui-ink);
   font-weight: 780;
   text-align: end;
   overflow-wrap: anywhere;
@@ -474,7 +473,7 @@
   max-width: 100%;
   overflow-x: auto;
   overscroll-behavior-x: contain;
-  border: 1px solid #e5ebf1;
+  border: 1px solid var(--ui-border);
   border-radius: 12px;
   scrollbar-width: thin;
 }
@@ -484,7 +483,7 @@
   min-width: 680px;
   border-collapse: separate;
   border-spacing: 0;
-  color: #394b5e;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -492,14 +491,14 @@
 .billing-page .billing-table th,
 .billing-page .billing-table td {
   padding: 12px 14px;
-  border-bottom: 1px solid #edf1f5;
+  border-bottom: 1px solid var(--ui-border);
   text-align: start;
   vertical-align: top;
 }
 
 .billing-page .billing-table th {
-  background: #f7f9fb;
-  color: #5f7183;
+  background: var(--ui-raised);
+  color: var(--ui-ink);
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.04em;
@@ -515,7 +514,7 @@
 }
 
 .billing-page .billing-table td strong {
-  color: #0b1829;
+  color: var(--ui-ink);
   font-size: 12px;
 }
 
@@ -531,19 +530,19 @@
 }
 
 .billing-page .billing-positive {
-  color: #177d67;
+  color: var(--ui-success);
   font-weight: 800;
 }
 
 .billing-page .billing-negative {
-  color: #aa4e4e;
+  color: var(--ui-danger);
   font-weight: 800;
 }
 
 .billing-page .billing-history .usage-empty {
   margin: 0;
   padding: 22px 0 4px;
-  color: #5f7183;
+  color: var(--ui-muted);
   font-size: 13px;
   line-height: 1.6;
 }
@@ -582,7 +581,7 @@
   .billing-page .usage-header {
     gap: 14px;
     margin-bottom: 18px;
-    padding-bottom: 20px;
+    padding: var(--ui-panel-padding);
   }
 
   .billing-page .usage-header h1 {

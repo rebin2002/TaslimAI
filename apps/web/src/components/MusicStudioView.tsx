@@ -654,7 +654,7 @@ function WorkspaceMusicStudio({ workspace }: { workspace: ReturnType<typeof useA
   const failureCopy = musicStudioFailureCopy(current, t);
 
   return <div className="music-studio-page">
-    <section className="music-studio-hero">
+    <section className="music-studio-hero ui-hero">
       <div className="music-studio-hero-copy">{preflightCopy ? <div className="music-live-mark"><span /> {t(preflightCopy.eyebrowKey)}</div> : null}<p className="music-overline">{t("music.eyebrow")}</p><h1>{t("music.title")}</h1><p className="music-studio-subtitle">{t("music.subtitle")}</p></div>
       <MusicArtwork large />
     </section>

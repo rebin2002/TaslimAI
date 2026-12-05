@@ -180,7 +180,7 @@ export function ProjectDetailView() {
   return <div className="project-detail-page">
     <Link href="/projects" className="back-link"><ArrowLeft size={15} /> {t("projects.backToProjects")}</Link>
 
-    <header className="detail-header project-detail-hero">
+    <header className="detail-header project-detail-hero ui-hero">
       <div className="project-hero-copy">
         <div className="project-hero-label"><span className="detail-icon"><FolderOpen size={22} /></span><span className="project-type-pill">{type}</span></div>
         <p className="section-eyebrow">{t("projects.overviewEyebrow")}</p>

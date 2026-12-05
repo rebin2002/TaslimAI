@@ -85,7 +85,7 @@ export function MemoryView() {
 
   return (
     <div className="account-page memory-page">
-      <div className="account-header">
+      <div className="account-header ui-hero">
         <div>
           <p className="section-eyebrow">{t("memory.eyebrow")}</p>
           <h1>{t("memory.title")}</h1>

@@ -137,7 +137,7 @@ export function NotificationCenterView() {
 
   const items = result?.items ?? [];
   return <div className="notification-page" aria-labelledby="notifications-page-title">
-    <section className="notification-hero" aria-labelledby="notifications-page-title">
+    <section className="notification-hero ui-hero" aria-labelledby="notifications-page-title">
       <div className="section-heading"><div><p className="section-eyebrow">{t("notification.eyebrow")}</p><h1 id="notifications-page-title">{t("notification.title")}</h1><p>{t("notification.subtitle")}</p></div><span className="notification-hero-icon" aria-hidden="true"><Bell size={24} /></span></div>
       <div className="notification-center-links"><Link href="/activity" className="secondary-button">{t("notification.viewActivity")} <ExternalLink size={14} aria-hidden="true" /></Link><button type="button" className="secondary-button" onClick={() => void markAllRead()} disabled={!result?.unreadCount || workingId === "all"} aria-busy={workingId === "all"}><CheckCheck size={15} aria-hidden="true" /> {t("notification.markAllRead")}{result?.unreadCount ? <span className="activity-count" aria-hidden="true">{result.unreadCount}</span> : null}</button></div>
     </section>

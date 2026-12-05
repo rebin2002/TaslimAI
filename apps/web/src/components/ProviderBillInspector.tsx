@@ -63,7 +63,7 @@ export function ProviderBillInspector({ id, editable, close, revoked, updated }:
   }
 
   const reload = () => { setDetail(null); setProblem(""); setLoad(v => v + 1); };
-  if (!detail) return <section className="account-card">{problem ? <><p role="alert">{t(problem)}</p>
+  if (!detail) return <section className="ui-panel finance-panel">{problem ? <><p role="alert">{t(problem)}</p>
     <button type="button" className="secondary-button" onClick={reload}>{t("bill.reload")}</button></> : <p role="status">{t("finance.loading")}</p>}</section>;
   const { bill, usage, currentUsage } = detail;
   const isOpen = bill.reviewStatus === "open";
@@ -84,7 +84,7 @@ export function ProviderBillInspector({ id, editable, close, revoked, updated }:
     void change(async () => ({ ...detail!, bill: { ...bill, ...await billApi.match(id, documentName) } }), true);
   }
 
-  return <section className="account-card bill-details" aria-labelledby="bill-detail-heading">
+  return <section className="ui-panel finance-panel bill-details" aria-labelledby="bill-detail-heading">
     <div className="finance-heading"><h2 id="bill-detail-heading" tabIndex={-1} ref={heading}>{t("bill.details")} · <bdi>{bill.invoiceReference}</bdi></h2>
       <button type="button" className="text-button" onClick={close}>{t("finance.close")}</button></div>
     <Facts entries={[[t("bill.scope"), bill.provider + " · " + bill.accountKey.slice(-12)], [t("bill.invoiceDate"), date(bill.invoiceDate)],

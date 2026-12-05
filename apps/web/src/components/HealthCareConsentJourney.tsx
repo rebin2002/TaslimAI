@@ -37,6 +37,7 @@ import {
 } from "@/lib/healthCareConsentJourneyI18n";
 import { healthCareDirection, healthCareLanguageTag } from "@/lib/healthCareI18n";
 import type { Locale } from "@/lib/i18n";
+import styles from "./HealthCarePage.module.css";
 
 export type HealthCareConsentJourneyProps = Readonly<{
   /** Overrides the active UI locale; used by deterministic tests only. */
@@ -81,7 +82,7 @@ export function HealthCareConsentJourney({ locale: localeOverride }: HealthCareC
 
   return (
     <section
-      className="health-consent-journey"
+      className={`health-consent-journey ui-panel ${styles.consent}`}
       dir={healthCareDirection(journeyLocale)}
       lang={healthCareLanguageTag(journeyLocale)}
       aria-labelledby="health-consent-journey-title"

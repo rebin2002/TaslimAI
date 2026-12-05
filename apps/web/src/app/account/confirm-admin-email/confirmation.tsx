@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import styles from "@/components/AdminAccessNotice.module.css";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
@@ -53,8 +54,8 @@ export function AdminEmailConfirmation() {
   const confirmed = stage === "done" || user?.isAdmin === true;
 
   return (
-    <section className="account-page" aria-labelledby="confirm-admin-email-heading">
-      <div className="account-card">
+    <section className={styles.frame} aria-labelledby="confirm-admin-email-heading">
+      <div className={`ui-panel ${styles.message}`}>
         <h1 id="confirm-admin-email-heading">{t("adminEmail.title")}</h1>
         {!ready || loading ? (
           <p role="status">{t("auth.sessionChecking")}</p>

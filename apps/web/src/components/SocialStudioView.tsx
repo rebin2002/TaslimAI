@@ -568,12 +568,12 @@ export function SocialStudioView() {
             : t("jobs.progressAnnouncement", { title: visibleCurrent.title || t("social.title"), status: statusLabel, progress: String(progress) });
   if (!activeDraftScopeToken || !draftIsHydratedForActiveScope) {
     return <div className="social-studio-page">
-      <div className="social-studio-header"><div><p className="section-eyebrow">{t("social.eyebrow")}</p><h1>{t("social.title")}</h1><p>{t("social.subtitle")}</p></div><div className="social-studio-header-tools"><span className="social-draft-badge"><ShieldCheck size={14} /> {copy.draftOnly}</span></div></div>
+      <div className="social-studio-header ui-hero"><div><p className="section-eyebrow">{t("social.eyebrow")}</p><h1>{t("social.title")}</h1><p>{t("social.subtitle")}</p></div><div className="social-studio-header-tools"><span className="social-draft-badge"><ShieldCheck size={14} /> {copy.draftOnly}</span></div></div>
       <div className="social-guardrail-card"><p className="section-eyebrow">{copy.preview}</p><div className="social-guardrail-list"><span><CheckCircle2 size={14} /> {copy.noPublish}</span><span><CheckCircle2 size={14} /> {copy.noSchedule}</span><span><CheckCircle2 size={14} /> {copy.noCredentials}</span></div></div>
     </div>;
   }
   return <div className="social-studio-page">
-    <div className="social-studio-header">
+    <div className="social-studio-header ui-hero">
       <div><p className="section-eyebrow">{t("social.eyebrow")}</p><h1>{t("social.title")}</h1><p>{t("social.subtitle")}</p></div>
       <div className="social-studio-header-tools"><span className="social-draft-badge"><ShieldCheck size={14} /> {copy.draftOnly}</span><span className="social-studio-header-icon"><Share2 size={26} /></span></div>
     </div>

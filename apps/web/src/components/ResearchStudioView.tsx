@@ -528,7 +528,7 @@ export function ResearchStudioView() {
   const statusKey = current?.status ?? "Queued";
   return (
     <div className="research-studio-page">
-      <header className="research-studio-header">
+      <header className="research-studio-header ui-hero">
         <div>
           <p className="section-eyebrow">{t("research.eyebrow")}</p>
           <h1>{t("research.title")}</h1>

@@ -122,7 +122,7 @@ export function ActivityCenterView() {
 
   const items = result?.items ?? [];
   return <div className="activity-page">
-    <section className="activity-hero">
+    <section className="activity-hero ui-hero">
       <div className="section-heading"><div><p className="section-eyebrow">{t("activity.eyebrow")}</p><h1>{t("activity.title")}</h1><p>{t("activity.subtitle")}</p></div><span className="activity-hero-icon"><Activity size={24} /></span></div>
     </section>
     <div className="activity-toolbar">

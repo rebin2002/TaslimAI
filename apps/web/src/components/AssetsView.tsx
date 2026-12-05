@@ -150,7 +150,7 @@ export function AssetsView({ initialAssetId, initialProjectId, initialSearch, in
 
   const activeFilters = [category !== "", projectId !== "", sort !== "recent", search.trim() !== ""].filter(Boolean).length;
   return <div className="assets-page">
-    <section className="assets-hero">
+    <section className="assets-hero ui-hero ui-hero--overview">
       <div className="assets-hero-copy"><div className="assets-hero-kicker"><span className="assets-live-dot" />{t("assets.eyebrow")}</div><h1>{t("assets.title")}</h1><p>{t("assets.subtitle")}</p></div>
       <div className="assets-hero-mark"><LibraryBig size={23} /><span>{result?.totalCount ?? "—"}</span></div>
     </section>

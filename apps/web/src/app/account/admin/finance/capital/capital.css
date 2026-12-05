@@ -1,10 +1,6 @@
-.owner-capital-totals > .owner-capital-closing { background: #dfeeed; }
-.owner-capital-totals > .owner-capital-closing :is(dt, dd) { color: #164d50; }
+.owner-capital-totals > .owner-capital-closing { background: var(--ui-selected); }
+.owner-capital-totals > .owner-capital-closing :is(dt, dd) { color: var(--ui-accent); }
 .owner-capital-table th:first-child { white-space: normal; min-width: 11rem; overflow-wrap: anywhere; }
 .owner-capital-table thead th { white-space: normal; }
-.owner-capital-note, .owner-capital-empty { margin: 1rem 0 0; color: var(--report-muted); font-size: .9rem; line-height: 1.5; }
-.owner-capital-empty { padding-inline-start: .75rem; border-inline-start: 3px solid var(--report-line); }
-@media (prefers-color-scheme: dark) {
-  .owner-capital-totals > .owner-capital-closing { background: #214044; }
-  .owner-capital-totals > .owner-capital-closing :is(dt, dd) { color: #caeae7; }
-}
+.owner-capital-note, .owner-capital-empty { margin: 1rem 0 0; color: var(--ui-muted); font-size: .9rem; line-height: 1.5; }
+.owner-capital-empty { padding-inline-start: .75rem; border-inline-start: 3px solid var(--ui-border); }

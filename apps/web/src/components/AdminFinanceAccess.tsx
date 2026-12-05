@@ -62,7 +62,7 @@ export function AdminFinanceAccess({ recheck }: { recheck: () => void }) {
     setSaved(false);
   }
 
-  return <section className="account-card" aria-labelledby="finance-access-title">
+  return <section className="ui-panel finance-panel" aria-labelledby="finance-access-title">
     <h2 id="finance-access-title">{t("finance.access")}</h2>
     <form onSubmit={lookup} className="finance-form">
       <label>{t("finance.accountEmail")}<input type="email" value={email} disabled={busy} required onChange={event => {

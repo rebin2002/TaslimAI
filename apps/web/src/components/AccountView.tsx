@@ -158,7 +158,7 @@ function AccountProfileForm() {
 
   return (
     <div className="account-page account-settings-page">
-      <div className="account-header account-settings-hero">
+      <div className="account-header account-settings-hero ui-hero ui-hero--overview">
         <div>
           <p className="section-eyebrow">{t("account.eyebrow")}</p>
           <h1>{t("account.title")}</h1>

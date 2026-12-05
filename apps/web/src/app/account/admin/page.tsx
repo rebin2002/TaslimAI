@@ -18,7 +18,7 @@ export default function AdminCenterPage() {
   return (
     <AdminPage>
       <section className="admin-center" aria-labelledby="admin-center-title">
-        <header className="admin-center-header">
+        <header className="ui-hero ui-hero--overview admin-center-header">
           <div className="admin-center-heading">
             <Link className="admin-center-return" href="/account">
               <UserRound size={15} aria-hidden="true" />{t("admin.backAccount")}
@@ -26,7 +26,6 @@ export default function AdminCenterPage() {
             <h1 id="admin-center-title">{t("admin.center")}</h1>
             <p>{t("admin.centerIntro")}</p>
           </div>
-          <div className="admin-center-orbits" aria-hidden="true" />
         </header>
 
         <nav className="admin-workspaces" aria-labelledby="admin-workspaces-title">

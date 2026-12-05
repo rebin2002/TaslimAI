@@ -16,13 +16,12 @@ export function DevelopmentHub() {
   return (
     <section className={styles.page} aria-labelledby="development-hub-title">
       <div className={styles.container}>
-        <Link href="/" className={styles.backLink}>
-          <ArrowLeft size={15} aria-hidden="true" />
-          {strings.backHome}
-        </Link>
-
-        <header className={styles.header}>
+        <header className={`ui-hero ui-hero--overview ${styles.header}`}>
           <div>
+            <Link href="/" className={styles.backLink}>
+              <ArrowLeft size={15} aria-hidden="true" />
+              {strings.backHome}
+            </Link>
             <p className={styles.eyebrow}><Code2 size={14} aria-hidden="true" /> {strings.eyebrow}</p>
             <h1 id="development-hub-title">{t("department.development")}</h1>
             <p className={styles.description}>{strings.description}</p>

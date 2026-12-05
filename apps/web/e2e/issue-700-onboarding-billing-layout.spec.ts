@@ -6,6 +6,7 @@ import { translate } from "../src/lib/i18n";
 import { studioRoutes } from "../src/lib/navigation";
 import type { BillingAccount } from "../src/lib/api";
 
+const designSystemStyles = resolve(__dirname, "../src/app/design-system.css");
 const onboardingStyles = resolve(__dirname, "../src/app/onboarding-first-login.css");
 const billingStyles = resolve(__dirname, "../src/app/account/billing/billing-layout.css");
 const screenshotDir = resolve(process.cwd(), "test-results");
@@ -101,7 +102,7 @@ function billingFixture(language = "en", direction = "ltr") {
       <body>
         <main class="page-content">
           <div class="account-page billing-page">
-            <div class="detail-header usage-header">
+            <div class="detail-header usage-header ui-hero">
               <div><a class="back-link" href="#account">Account</a><p class="section-eyebrow">Account overview</p><h1>Plan &amp; credits</h1><p>Review your current plan, included credits, and account history.</p></div>
               <div class="detail-icon" aria-hidden="true">◈</div>
             </div>
@@ -243,6 +244,7 @@ async function assertNoSeriousOrCriticalAxeViolations(page: Page, includeSelecto
 
 async function loadFixture(page: Page, html: string) {
   await page.setContent(html);
+  await page.addStyleTag({ path: designSystemStyles });
   await page.addStyleTag({ path: onboardingStyles });
   await page.addStyleTag({ path: billingStyles });
 }

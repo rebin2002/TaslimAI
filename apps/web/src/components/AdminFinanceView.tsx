@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { ArrowLeft } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, Landmark, ReceiptText, Wallet } from "lucide-react";
+import { FinancePageHeader } from "./FinancePageHeader";
 import { ApiError } from "@/lib/api";
 import { financeApi, type FinanceCapabilities, type FinancePayment, type FinancePayments } from "@/lib/adminFinanceApi";
 import { languagePackTag } from "@/lib/languagePackRegistry";
@@ -66,27 +67,26 @@ function FinanceWorkspace({ isAdmin }: { isAdmin: boolean }) {
   }
 
   return <section className="account-page finance-page" aria-labelledby="finance-title">
-    <header className="account-header">
-      <div>
-        <Link href={isAdmin ? "/account/admin" : "/account"} className="back-link">
-          <ArrowLeft size={14} aria-hidden="true" /> {t(isAdmin ? "admin.center" : "admin.backAccount")}
-        </Link>
-        <h1 id="finance-title">{t("finance.title")}</h1>
-      </div>
-    </header>
-    {failure ? <div className="account-card">
+    <FinancePageHeader titleId="finance-title" title={t("finance.title")} intro={t("finance.description")}
+      backHref={isAdmin ? "/account/admin" : "/account"} backLabel={t(isAdmin ? "admin.center" : "admin.backAccount")} overview />
+    {failure ? <div className="ui-panel finance-panel">
       <p role="alert">{t(`finance.${failure}`)}</p>
       <button className="secondary-button" type="button" onClick={() => reload()}>{t("finance.refresh")}</button>
-    </div> : !report ? <p role="status" className="account-card">{t("finance.loading")}</p> : <>
-      <nav className="finance-heading" aria-label={t("finance.title")}>
-        {report.capabilities.canManageAccess && <>
-          <Link className="secondary-button" href="/account/admin/finance/reports">{ownerFinancialReportsCopy(languagePackId).title}</Link>
-          <Link className="secondary-button" href="/account/admin/finance/capital">{ownerCapitalCopy(languagePackId).title}</Link>
-        </>}
-        <Link className="secondary-button" href="/account/admin/finance/settlements">{settlementCopy(languagePackId).title}</Link>
-        <Link className="secondary-button" href="/account/admin/finance/provider-bills">{t("bill.title")}</Link>
+    </div> : !report ? <p role="status" className="ui-panel finance-panel">{t("finance.loading")}</p> : <>
+      <nav className="finance-destinations" aria-label={t("finance.title")}>
+        {[
+          ...(report.capabilities.canManageAccess ? [
+            { href: "/account/admin/finance/reports", label: ownerFinancialReportsCopy(languagePackId).title, Icon: ChartNoAxesCombined },
+            { href: "/account/admin/finance/capital", label: ownerCapitalCopy(languagePackId).title, Icon: Wallet },
+          ] : []),
+          { href: "/account/admin/finance/settlements", label: settlementCopy(languagePackId).title, Icon: Landmark },
+          { href: "/account/admin/finance/provider-bills", label: t("bill.title"), Icon: ReceiptText },
+        ].map(({ href, label, Icon }) => <Link key={href} href={href}>
+          <span className="finance-destination-icon"><Icon size={21} aria-hidden="true" /></span>
+          <span>{label}</span><ArrowUpRight className="finance-destination-arrow" size={16} aria-hidden="true" />
+        </Link>)}
       </nav>
-      <section className="account-card" aria-labelledby="finance-payments-title">
+      <section className="ui-panel finance-panel" aria-labelledby="finance-payments-title">
         <div className="finance-heading">
           <h2 id="finance-payments-title">{t("finance.payments")}</h2>
           <button className="secondary-button" type="button" onClick={() => reload()}>{t("finance.refresh")}</button>
@@ -171,7 +171,7 @@ function PaymentDetail({ row, capabilities, updated, recheck, close, money, form
   const draftLink = row.draftName && row.draftUrl === `https://taslimai.frappe.cloud/desk/journal-entry/${encodeURIComponent(row.draftName)}`
     ? row.draftUrl : null;
 
-  return <section className="account-card" id="finance-payment-detail" aria-labelledby="finance-payment-title">
+  return <section className="ui-panel finance-panel" id="finance-payment-detail" aria-labelledby="finance-payment-title">
     <div className="finance-heading">
       <h2 id="finance-payment-title" tabIndex={-1} ref={heading}>{t("finance.payment")} <bdi>{row.paymentReference}</bdi></h2>
       <button className="text-button" type="button" onClick={close}>{t("finance.close")}</button>

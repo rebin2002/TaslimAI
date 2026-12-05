@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { ArrowLeft } from "lucide-react";
+import { FinancePageHeader } from "./FinancePageHeader";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { financeApi, type FinanceCapabilities } from "@/lib/adminFinanceApi";
 import { billApi, billError, type BillDetail, type BillList, type BillScope } from "@/lib/providerBillApi";
@@ -64,19 +64,16 @@ function BillWorkspace({ wallets }: { wallets: boolean }) {
   }
 
   return <section className="account-page finance-page" aria-labelledby="bills-title">
-    <header className="account-header"><div>
-      <Link href="/account/admin/finance" className="back-link"><ArrowLeft size={14} aria-hidden="true" /> {t("finance.title")}</Link>
-      <h1 id="bills-title">{t("bill.title")}</h1>
-    </div></header>
-    {problem ? <section className="account-card"><p role="alert">{t(problem)}</p>
+    <FinancePageHeader titleId="bills-title" title={t("bill.title")} backHref="/account/admin/finance" backLabel={t("finance.title")} />
+    {problem ? <section className="ui-panel finance-panel"><p role="alert">{t(problem)}</p>
       <button type="button" className="secondary-button" onClick={() => reloadRows()}>{t("finance.refresh")}</button></section>
-      : !rights ? <p className="account-card" role="status">{t("finance.loading")}</p> : <>
+      : !rights ? <p className="ui-panel finance-panel" role="status">{t("finance.loading")}</p> : <>
       <nav className="bill-tabs" aria-label={t("bill.title")}>
         <Link aria-current={!wallets ? "page" : undefined} href={base}>{t("bill.invoices")}</Link>
         <Link aria-current={wallets ? "page" : undefined} href={base + "/wallets"}>{t("bill.wallets")}</Link>
       </nav>
       {wallets ? <ProviderBillWallet canReconcile={rights.canReconcile} /> : rows && <>
-        <section className="account-card bill-register" aria-labelledby="bill-register-heading">
+        <section className="ui-panel finance-panel bill-register" aria-labelledby="bill-register-heading">
           <div className="finance-heading"><h2 id="bill-register-heading">{t("bill.invoices")}</h2>
             <div className="bill-actions">
               <button type="button" className="secondary-button" onClick={() => { setSelected(null); setCreating(false); reloadRows(); }}>{t("finance.refresh")}</button>

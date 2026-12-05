@@ -1,11 +1,11 @@
 .admin-center {
-  --ac-ink: #15283f;
-  --ac-muted: #4d6178;
-  --ac-line: #d6e0e9;
-  --ac-panel: #fff;
-  --ac-soft: #f4f7fa;
-  --ac-accent: #2458a1;
-  --ac-tint: #e9f1ff;
+  --ac-ink: var(--ui-ink);
+  --ac-muted: var(--ui-muted);
+  --ac-line: var(--ui-border);
+  --ac-panel: var(--ui-panel);
+  --ac-soft: var(--ui-raised);
+  --ac-accent: var(--ui-accent);
+  --ac-tint: var(--ui-selected);
   width: min(100%, 77rem);
   margin-inline: auto;
   padding-block: clamp(1.25rem, 3vw, 2.75rem) 1.5rem;
@@ -13,15 +13,6 @@
   grid-template-columns: minmax(0, 1fr);
   gap: clamp(1.1rem, 2vw, 1.75rem);
   color: var(--ac-ink);
-}
-.admin-center-header {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  padding: clamp(1.35rem, 3vw, 2.35rem);
-  border-radius: 1.15rem;
-  color: white;
-  background: linear-gradient(110deg, #10243b, #183958 65%, #1c4a62);
 }
 .admin-center-heading { position: relative; z-index: 1; }
 .admin-center-return {
@@ -31,56 +22,26 @@
   gap: .48rem;
   margin-block-end: .65rem;
   padding-block: .25rem;
-  color: #d0e2f2;
+  color: var(--ui-muted);
   font-size: .875rem;
   font-weight: 600;
   line-height: 1.35;
 }
-.admin-center-return:hover { color: white; text-decoration: underline; }
+.admin-center-return:hover { color: var(--ui-ink); text-decoration: underline; }
 .admin-center-header h1 {
   margin: 0;
   font-size: clamp(2.1rem, 3.4vw, 3rem);
   font-weight: 650;
   letter-spacing: -.045em;
   line-height: 1.13;
-  color: white;
+  color: var(--ui-ink);
 }
 .admin-center-header p {
   margin: .62rem 0 0;
   max-inline-size: 39rem;
-  color: #d0e2f2;
+  color: var(--ui-muted);
   font-size: 1rem;
   line-height: 1.55;
-}
-.admin-center-orbits {
-  position: absolute;
-  z-index: -1;
-  inset-block: 0;
-  inset-inline-end: 0;
-  inline-size: 43%;
-  pointer-events: none;
-  background-image: radial-gradient(circle, rgba(143, 206, 226, .25) 1px, transparent 1.25px);
-  background-size: 14px 14px;
-  mask-image: linear-gradient(90deg, transparent, #000 43%);
-}
-.admin-center-orbits::before, .admin-center-orbits::after {
-  content: "";
-  position: absolute;
-  width: 25rem;
-  height: 12rem;
-  inset-block-start: -1.3rem;
-  inset-inline-end: -3.1rem;
-  border: 1px solid rgba(154, 216, 233, .38);
-  border-radius: 50%;
-  transform: rotate(-29deg);
-}
-.admin-center-orbits::after {
-  width: 22rem;
-  height: 10rem;
-  inset-block-start: 3rem;
-  inset-inline-end: -.6rem;
-  transform: rotate(27deg);
-  border-color: rgba(135, 209, 196, .36);
 }
 .admin-workspaces { min-width: 0; }
 .admin-workspaces h2 {
@@ -97,8 +58,8 @@
   gap: .85rem;
 }
 .admin-workspace-link {
-  --ac-module-color: var(--ac-accent);
-  --ac-module-tint: var(--ac-tint);
+  --ac-module-color: #215ba2;
+  --ac-module-tint: #e9f1ff;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-content: start;
@@ -107,8 +68,8 @@
   padding: clamp(1.05rem, 1.6vw, 1.4rem);
   border: 1px solid var(--ac-line);
   border-radius: .95rem;
-  background: var(--ac-panel);
-  color: var(--ac-ink);
+  background: #f7fafc;
+  color: #172e44;
   box-shadow: 0 2px 4px rgb(20 42 68 / 4%);
   text-decoration: none;
 }
@@ -125,14 +86,14 @@
 }
 .admin-workspace-copy h3 {
   margin: .05rem 0 .35rem;
-  color: var(--ac-ink);
+  color: inherit;
   font-size: 1.09rem;
   font-weight: 700;
   line-height: 1.4;
 }
 .admin-workspace-copy p {
   margin: 0;
-  color: var(--ac-muted);
+  color: #41596d;
   font-size: .93rem;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -140,49 +101,8 @@
 .admin-workspace-link:is(:hover, :focus-visible) { border-color: var(--ac-module-color); }
 .admin-workspace-link:is(:hover, :focus-visible) h3 { color: var(--ac-module-color); text-decoration: underline; text-underline-offset: .17em; }
 .admin-center :where(a, button, input, summary):focus-visible { outline: 3px solid var(--ac-accent); outline-offset: 3px; }
-.admin-center-return:focus-visible { outline-color: #a9d5ff; }
-[dir="rtl"] .admin-center-orbits { mask-image: linear-gradient(270deg, transparent, #000 43%); }
+.admin-center-return:focus-visible { outline-color: var(--ui-focus); }
 [dir="rtl"] .admin-center :is(h1, h2, h3) { letter-spacing: normal; }
 @media (max-width: 36rem) {
-  .admin-center-header { border-radius: .95rem; }
-  .admin-center-orbits { inline-size: 28%; opacity: .48; }
   .admin-workspace-grid { gap: .6rem; }
-}
-@media (prefers-color-scheme: dark) {
-  .app-shell:has(.admin-center) {
-    background: #111e2c;
-    --ac-ink: #eff5fb;
-    --ac-muted: #b7c7d8;
-    --ac-line: #3b5064;
-    --ac-panel: #1a2b3a;
-    --ac-soft: #213545;
-    --ac-accent: #9bc7ff;
-    --ac-tint: #244263;
-  }
-  .app-shell:has(.admin-center) :is(.app-header, .mobile-bottom-nav) {
-    color-scheme: dark;
-    background: var(--ac-panel);
-    border-color: var(--ac-line);
-  }
-  .app-shell:has(.admin-center) .app-header :is(.top-link, .icon-button, .language-select, .language-select select, .profile-chip) {
-    color: var(--ac-muted);
-    border-color: var(--ac-line);
-  }
-  .app-shell:has(.admin-center) .app-header :is(.brand-wordmark, .brand-symbol-core) { color: var(--ac-ink); }
-  .app-shell:has(.admin-center) .app-header :is(.brand-wordmark span, .profile-avatar) { color: var(--ac-accent); }
-  .app-shell:has(.admin-center) .app-header .profile-avatar { background: var(--ac-tint); }
-  .app-shell:has(.admin-center) .mobile-nav-link { color: var(--ac-muted); }
-  .app-shell:has(.admin-center) :is(.top-link, .icon-button, .mobile-nav-link):is(:hover, :focus-visible, .is-active) {
-    background: var(--ac-soft);
-    color: var(--ac-accent);
-  }
-  .app-shell:has(.admin-center) .mobile-nav-link.is-active .mobile-nav-icon { color: var(--ac-accent); }
-  .app-shell:has(.admin-center) .mobile-nav-create .mobile-nav-icon {
-    background: var(--ac-tint);
-    color: var(--ac-accent);
-    border-color: var(--ac-panel);
-  }
-  .admin-center-header { border: 1px solid var(--ac-line); }
-  .admin-workspace-link--operations { --ac-module-color: #93ddd0; --ac-module-tint: #20473f; }
-  .admin-workspace-link--finance { --ac-module-color: #d5b9f6; --ac-module-tint: #3b3150; }
 }

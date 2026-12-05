@@ -1,0 +1,122 @@
+.admin-report-page {
+  --navy-900: var(--ui-ink);
+  --blue: var(--ui-accent);
+  --teal: var(--ui-accent);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  width: 100%;
+  max-width: var(--ui-page-width);
+  margin-inline: auto;
+  padding-block-start: clamp(1.3rem, 3.5vw, 3rem);
+  color: var(--ui-ink);
+}
+
+.admin-report-header .back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  min-height: 2rem;
+  color: var(--ui-muted);
+  font-size: .875rem;
+}
+.admin-report-header .back-link:hover { color: var(--ui-ink); text-decoration: underline; }
+[dir="rtl"] .admin-report-header .back-link svg { transform: rotate(180deg); }
+
+.admin-report-page .admin-range-controls {
+  display: grid;
+  justify-content: start;
+  gap: .85rem;
+  margin: 0;
+}
+.admin-range-controls h2 { margin: 0; color: var(--ui-ink); font-size: 1.18rem; font-weight: 700; }
+.admin-report-page .admin-range-presets { gap: .5rem; }
+.admin-report-page .admin-custom-range { gap: .75rem; }
+.admin-report-page .admin-custom-range label { min-width: 0; font-size: .875rem; font-weight: 650; color: var(--ui-muted); }
+.admin-report-page .admin-custom-range input {
+  min-height: 2.65rem;
+  min-width: 0;
+  max-width: 100%;
+  padding-inline: .75rem;
+  color: var(--ui-ink);
+  border: 1px solid var(--ui-control-border);
+  border-radius: .5rem;
+  background: var(--ui-input);
+  font: inherit;
+}
+.admin-range-presets .secondary-button[aria-pressed="true"] {
+  border: 1px solid var(--ui-accent);
+  background: var(--ui-selected);
+  color: var(--ui-accent);
+}
+.admin-report-page .admin-usage-notice {
+  margin: 0;
+  background: var(--ui-panel);
+  color: var(--ui-muted);
+  border-color: var(--ui-border);
+  font-size: .875rem;
+}
+.admin-report-page .admin-kpi-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr));
+  margin: 0;
+}
+.admin-report-page .account-card {
+  min-width: 0;
+  padding: clamp(1rem, 1.7vw, 1.5rem);
+  border: 1px solid var(--ui-border);
+  border-radius: 1rem;
+  background: var(--ui-panel);
+  color: var(--ui-ink);
+}
+.admin-report-page .usage-stat strong {
+  color: var(--ui-ink);
+  font-size: clamp(1.1rem, 1.7vw, 1.45rem);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.admin-report-page .usage-stat span, .admin-report-page .card-title p,
+.admin-report-page .operations-metric-grid dt, .admin-report-page .operations-section-heading > span,
+.admin-report-page .usage-empty, .admin-report-page .operations-empty {
+  color: var(--ui-muted);
+  font-size: .85rem;
+}
+.admin-report-page .admin-inspector { margin: 0; }
+.admin-report-page :is(.admin-json-inspector, .operations-detail-list > div) {
+  border-color: var(--ui-border);
+  background: var(--ui-input);
+  color: var(--ui-muted);
+}
+.admin-report-page .operations-section { min-width: 0; margin-block-start: .65rem; }
+.operations-section > .operations-card:not(:first-child) { margin-block-start: .85rem; }
+.admin-report-page .operations-section-heading h2 { color: var(--ui-ink); font-size: 1.25rem; }
+.admin-report-page .provider-status {
+  max-width: 100%;
+  white-space: normal;
+  color: var(--ui-muted);
+  border-color: var(--ui-border);
+  background: var(--ui-raised);
+}
+.admin-report-page .provider-status svg { flex: none; }
+.admin-report-page .provider-status-operational { color: var(--ui-success); }
+.admin-report-page .provider-status-recent_operational_failure { color: var(--ui-warning); }
+.admin-report-page .usage-table th, .admin-report-page .operations-table th {
+  border-color: var(--ui-border);
+  color: var(--ui-muted);
+  background: var(--ui-raised);
+  font-size: .8125rem;
+}
+.admin-report-page .usage-table td, .admin-report-page .operations-table td {
+  border-color: var(--ui-border);
+  color: var(--ui-ink);
+  font-size: .875rem;
+}
+.admin-report-page .usage-status { color: var(--ui-muted); font-size: .8125rem; }
+.admin-report-page .usage-status.is-completed { color: var(--ui-success); }
+.admin-report-page .usage-status.is-failed { color: var(--ui-danger); }
+
+@media (max-width: 38rem) {
+  .admin-report-page .admin-range-controls { justify-content: stretch; }
+  .admin-report-page .admin-custom-range label { flex: 1 1 9rem; }
+  .admin-report-page .admin-range-presets button { flex-grow: 1; }
+  [dir="rtl"] .admin-report-page :is(.operations-section-heading, .provider-health-heading, .operations-detail-list > div) { flex-direction: column; }
+}

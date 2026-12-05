@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useState } from "react";
-import Link from "next/link";
-import { Landmark, Plus, RefreshCw } from "lucide-react";
+import { FinancePageHeader } from "./FinancePageHeader";
+import { Plus, RefreshCw } from "lucide-react";
 import { financeApi } from "@/lib/adminFinanceApi";
 import { settlementApi, type SettlementDetail } from "@/lib/waylSettlementApi";
 import { useAuth } from "./AuthProvider";
@@ -30,13 +30,10 @@ function Workspace() {
     setPage(1); setView({ kind: "detail", id: detail.batch.id, initial: detail });
   }
   return <section className="account-page finance-page settlement-page" aria-labelledby="settlement-title">
-    <header className="settlement-header">
-      <Link href="/account/admin/finance" className="back-link">{t("finance.title")}</Link>
-      <div><Landmark aria-hidden="true" size={26} /><h1 id="settlement-title">{copy.title}</h1></div>
-      <p>{copy.intro}</p>
-    </header>
-    {restricted || capabilities?.canView === false ? <section className="settlement-panel">
-      <p role="alert">{t("finance.restricted")}</p></section> : !capabilities ? <section className="settlement-panel">
+    <FinancePageHeader titleId="settlement-title" title={copy.title} intro={copy.intro}
+      backHref="/account/admin/finance" backLabel={t("finance.title")} />
+    {restricted || capabilities?.canView === false ? <section className="ui-panel finance-panel settlement-panel">
+      <p role="alert">{t("finance.restricted")}</p></section> : !capabilities ? <section className="ui-panel finance-panel settlement-panel">
       <SettlementPending failed={failed} retry={retry} /></section>
       : view.kind === "detail" ? <WaylSettlementInspector key={view.id} id={view.id} initial={view.initial}
         canEdit={capabilities.canReconcile} revoked={revoke} close={close} />
@@ -52,7 +49,7 @@ function Register({ canEdit, page, setPage, open, create, revoked }: {
   const { copy, day, money } = useSettlementLabels();
   const load = useCallback((signal: AbortSignal) => settlementApi.list(page, listSize, signal), [page]);
   const { data, failed, retry } = useSettlementQuery(load, revoked);
-  return <section className="settlement-panel" aria-labelledby="settlement-register">
+  return <section className="ui-panel finance-panel settlement-panel" aria-labelledby="settlement-register">
     <div className="settlement-heading"><h2 id="settlement-register">{copy.register}</h2>
       <div className="settlement-actions"><button type="button" className="secondary-button" onClick={retry}><RefreshCw size={15} aria-hidden="true" />{copy.refresh}</button>
         {canEdit && <button type="button" className="primary-button" onClick={create}><Plus size={16} aria-hidden="true" />{copy.newStatement}</button>}</div>

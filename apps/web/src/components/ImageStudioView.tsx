@@ -455,7 +455,7 @@ function ImageStudioContent() {
   }), [selectedAsset, t]);
 
   return <div className="image-studio-page">
-    <header className="image-studio-header">
+    <header className="image-studio-header ui-hero">
       <div className="image-studio-header-copy">
         <div className="image-studio-breadcrumb"><span className="image-studio-mark"><Palette size={15} /></span><span>{t("image.workspaceLabel")}</span><span className="image-studio-slash">/</span><strong>{t("image.title")}</strong></div>
         <p className="section-eyebrow">{t("image.eyebrow")}</p>
