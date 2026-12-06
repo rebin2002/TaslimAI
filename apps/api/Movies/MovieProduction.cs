@@ -426,6 +426,7 @@ public static class MovieProductionProjection
 
 public sealed class MovieProductionVersionRequest
 {
+    public Guid? ProjectPhotoFileId { get; set; }
     [JsonIgnore, BindNever]
     public Guid? VersionId { get; set; }
     public string Stage { get; set; } = MovieProductionStages.StoryboardCandidate;

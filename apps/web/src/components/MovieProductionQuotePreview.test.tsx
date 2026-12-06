@@ -800,3 +800,23 @@ describe("Movie production quote confirmation", () => {
     dispose(root, container);
   });
 });
+
+it("offers both source image paths on an already approved planning frame", async () => {
+  const project = { ...projectWithApprovedMotion(false), projectId: "linked-project" };
+  const generate = vi.spyOn(api, "generateMovieKeyframe").mockResolvedValue({} as Awaited<ReturnType<typeof api.generateMovieKeyframe>>);
+  vi.spyOn(api, "listMoviePropPhotos").mockResolvedValue([{ id: "photo", name: "Green Jawda.jpg" }]);
+  const attach = vi.spyOn(api, "createMovieProductionVersion").mockResolvedValue({} as Awaited<ReturnType<typeof api.createMovieProductionVersion>>);
+  const { container } = mount(<MovieProductionWorkspace project={project} completionPercent={0} onRefresh={async () => project} />);
+  await act(async () => buttonWithText(container, "Generate source image").click());
+  const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("may use credits");
+  expect(generate).not.toHaveBeenCalled();
+  await act(async () => buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.continue")).click());
+  expect(generate).toHaveBeenCalledWith("shot-1", expect.objectContaining({ sourceStoryboardVersionId: "storyboard-1" }), "shot-1/keyframe-1");
+  await act(async () => buttonWithText(container, "Choose from project files").click());
+  const select = container.querySelector<HTMLSelectElement>(".movie-source-frame-controls select")!;
+  await act(async () => { select.value = "photo"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await act(async () => buttonWithText(container, "Use as source frame").click());
+  expect(attach).toHaveBeenCalledWith("shot-1", expect.objectContaining({ stage: "ProductionKeyframe", projectPhotoFileId: "photo", sourceVersionId: "storyboard-1" }));
+  expect(generate).toHaveBeenCalledTimes(1);
+});

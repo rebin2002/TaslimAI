@@ -112,8 +112,8 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
   const takes = [...(shot.takes ?? [])].sort((left, right) => right.versionNumber - left.versionNumber);
   const storyboard = latestVersion(versions, (version) => ["ApprovedStoryboard", "StoryboardCandidate"].includes(version.stage) && version.status === "Approved");
   const keyframe = latestVersion(versions, (version) => ["ApprovedKeyframe", "ProductionKeyframe"].includes(version.stage) && version.status === "Approved");
-  const pendingKeyframe = latestVersion(versions, (version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval");
-  const motion = latestVersion(versions, (version) => version.stage === "MotionPreview");
+  const pendingKeyframe = latestVersion(versions, (version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval" && version.versionNumber > (keyframe?.versionNumber ?? 0));
+  const motion = latestVersion(versions, (version) => version.stage === "MotionPreview" && (!keyframe || version.sourceVersionId === keyframe.id));
   const render = latestVersion(versions, (version) => version.stage === "ProductionRender");
   const selectedTake = takes.find((take) => Boolean(take.selectedAt)) ?? null;
   const finalTake = takes.find((take) => Boolean(take.finalizedAt)) ?? null;
@@ -143,14 +143,14 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
     readiness = "needs-review";
     readinessLabel = "Motion check needs review";
     nextAction = "Review the motion check";
-  } else if (keyframe) {
-    readiness = "in-progress";
-    readinessLabel = "Source frame approved";
-    nextAction = "Prepare a motion check";
   } else if (pendingKeyframe) {
     readiness = "needs-review";
     readinessLabel = "Source frame needs review";
     nextAction = "Review the source frame";
+  } else if (keyframe) {
+    readiness = "in-progress";
+    readinessLabel = "Source frame approved";
+    nextAction = motion?.status === "Approved" ? "Prepare a master pass" : "Prepare a motion check";
   } else if (storyboard) {
     readiness = "in-progress";
     readinessLabel = "Visual plan approved";
@@ -242,7 +242,7 @@ export function matchesProductionFilter(item: ProductionWorkspaceShot, filter: P
 }
 
 export type MovieProductionWorkspaceAdapter = {
-  createKeyframe: (shotId: string, sourceVersionId: string, compositionJson: string) => Promise<unknown>;
+  createKeyframe: (shotId: string, sourceVersionId: string, compositionJson: string, operationKey?: string) => Promise<unknown>;
   reviewVersion: (versionId: string, input: MovieProductionReviewInput) => Promise<unknown>;
   createMotionPreview: (shotId: string, sourceVersionId: string) => Promise<unknown>;
   queueRender: (shotId: string, sourceVersionId: string, retry: boolean, intent: MovieRenderIntent, priceIntent: MovieProductionPriceIntent, idempotencyKey: string) => Promise<unknown>;

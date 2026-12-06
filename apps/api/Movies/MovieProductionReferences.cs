@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Authorization;
+using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Movies;
@@ -236,16 +237,27 @@ public sealed class MovieProductionReferencePackageService(
             .ThenByDescending(item => item.UpdatedAt)
             .FirstOrDefaultAsync(cancellationToken);
         if (version is null) return null;
+        var assetId = version.AssetId;
+        if (assetId is null && version.GenerationJobId is Guid imageJobId)
+        {
+            var movie = shot.Scene.MovieProject;
+            assetId = await db.Assets.AsNoTracking()
+                .Where(asset => asset.SourceGenerationJobId == imageJobId && asset.WorkspaceId == movie.WorkspaceId
+                    && asset.ProjectId == movie.ProjectId && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active
+                    && asset.SourceGenerationJob!.Status == GenerationJobStatus.Succeeded && asset.StoredFile!.Status == StoredFileStatus.Ready)
+                .OrderByDescending(asset => asset.CreatedAt).ThenBy(asset => asset.Id)
+                .Select(asset => (Guid?)asset.Id).FirstOrDefaultAsync(cancellationToken);
+        }
         var composition = Bounded(version.CompositionJson, 20_000)!;
         var contentHash = Hash(new
         {
             version.Id, version.VersionNumber, version.Stage, version.Status, version.Label, composition,
-            version.AssetId, version.FirstFrameAssetId, version.LastFrameAssetId, version.ContinuitySnapshotHash,
+            AssetId = assetId, version.FirstFrameAssetId, version.LastFrameAssetId, version.ContinuitySnapshotHash,
             assets = version.AssetReferences.OrderBy(item => item.Role).ThenBy(item => item.AssetId).Select(item => new { item.AssetId, item.Role }),
         });
         return new MovieProductionKeyframeReferenceDto(
             version.Id, version.VersionNumber, version.Stage, version.Status, Bounded(version.Label), composition,
-            version.AssetId, version.FirstFrameAssetId, version.LastFrameAssetId, version.ContinuitySnapshotHash, contentHash,
+            assetId, version.FirstFrameAssetId, version.LastFrameAssetId, version.ContinuitySnapshotHash, contentHash,
             Provenance("approved_keyframe", version.Id, version.VersionNumber, contentHash, "approved_production_version", version.UpdatedAt));
     }
 
