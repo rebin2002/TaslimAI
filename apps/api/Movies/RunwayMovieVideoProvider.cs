@@ -66,7 +66,9 @@ public sealed class RunwayMovieVideoProvider(
     // Mirrors the existing BuildPayload duration gate; no new provider API claim.
     public MovieClipDurationRange? SceneClipDurationRange => new(2, 10);
     // Must remain equal to the BuildPrompt limit below.
-    public int? SceneClipPromptMaxCharacters => 1000;
+    private const int PromptCharacterLimit = 1000;
+    public int? SceneClipPromptMaxCharacters => PromptCharacterLimit;
+    public bool SupportsProductionShotPrompt => true;
     // BuildPrompt adds five optional field labels (91 characters total) and
     // at most six newlines. Reserve all 97 characters during early admission
     // so a near-limit prompt is rejected before usage can be reserved.
@@ -356,6 +358,14 @@ public sealed class RunwayMovieVideoProvider(
 
     private string BuildPrompt(MovieVideoGenerationRequest request)
     {
+        if (request.ProductionShotPrompt is { } prepared)
+        {
+            if (request.Operation != MovieStudioOperations.SceneClip || string.IsNullOrWhiteSpace(prepared)
+                || prepared.Length > PromptCharacterLimit)
+                throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
+            return prepared;
+        }
+
         var visualDirection = new List<string>
         {
             request.Description,
@@ -371,7 +381,7 @@ public sealed class RunwayMovieVideoProvider(
         // Silently truncating a paid generation prompt can drop continuity and
         // creative directions while preserving their original priced/idempotent
         // identity. Reject it before resolving image hosts or posting to Runway.
-        if (prompt.Length > 1000)
+        if (prompt.Length > PromptCharacterLimit)
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         return prompt;
     }

@@ -340,15 +340,18 @@ public sealed class MovieProductionPreflightService(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        var totalPromptCharacters = minimumPromptCharacters + continuityPreview.SnapshotJson.Trim().Length;
-        var promptFits = provider.SceneClipPromptMaxCharacters is not { } promptLimit
-            || totalPromptCharacters <= promptLimit;
+        var (promptFits, providerText) = MovieProductionPrompt.Prepare(provider, shot,
+            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview);
+        var promptLimitMessage = provider.SupportsProductionShotPrompt
+            ? $"The shot action and locked character details must fit within {provider.SceneClipPromptMaxCharacters} characters for this provider."
+            : "Shorten creative directions or character continuity to fit the video adapter.";
         checks.Add(new MovieProductionPreflightCheckDto(
             MovieProductionPreflightCheckKeys.PromptCapacity,
             "Creative text capacity", promptFits, true,
-            promptFits
-                ? "The current creative directions and continuity context fit the selected adapter's declared limit."
-                : "Shorten the project, shot or character-continuity directions before rendering."));
+            providerText is not null && promptFits
+                ? "Taslim prepared a concise shot prompt for the selected adapter. The full plan is saved."
+                : promptFits ? "The current creative directions and continuity context fit the selected adapter's declared limit."
+                : promptLimitMessage));
 
         // Preserve the source duration when valid; any invalid value is a
         // read-only estimate placeholder and cannot authorize an actual render.
@@ -414,7 +417,7 @@ public sealed class MovieProductionPreflightService(
         if (!promptFits)
             recommendations = recommendations.Concat([
                 new MovieProductionPreflightRecommendationDto("shorten_production_prompt",
-                    "Shorten production directions", "The video adapter cannot fit the current creative and continuity context.")]).ToArray();
+                    "Review shot directions", promptLimitMessage)]).ToArray();
         var requiredChecksPassed = checks.Where(item => item.Required).All(item => item.Satisfied);
         // An unavailable or incompatible video adapter is a hard production
         // blocker even when reference work is incomplete. Report the actionable
@@ -447,7 +450,7 @@ public sealed class MovieProductionPreflightService(
             : decision == MovieProductionPreflightDecisionCodes.ClipDurationUnsupported
                 ? "Create shorter shots or use validated segmentation before production."
                 : decision == MovieProductionPreflightDecisionCodes.PromptCapacityUnsupported
-                    ? "Shorten creative directions or character continuity to fit the video adapter."
+                    ? promptLimitMessage
                 : decision == MovieProductionPreflightDecisionCodes.ReferenceWorkRequired
                     ? "Complete the recommended reference work before starting this expensive production pass."
                     : decision == MovieProductionPreflightDecisionCodes.PriceQuoteStale

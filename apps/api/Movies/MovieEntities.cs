@@ -768,7 +768,8 @@ public sealed record MovieVideoGenerationRequest(
     string? SelectedProviderKey = null,
     string? SelectedProviderModelKey = null,
     MovieGenerationCostRequest? ExpectedPriceIntent = null,
-    string? QuoteFingerprint = null);
+    string? QuoteFingerprint = null,
+    string? ProductionShotPrompt = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -825,6 +826,7 @@ public interface IMovieVideoProvider
     // Account for adapter-inserted section labels and newlines before queueing
     // potentially billable work. Unknown adapters default to zero overhead.
     int SceneClipPromptFormattingOverheadCharacters => 0;
+    bool SupportsProductionShotPrompt => false;
     // Some adapters include the full world-continuity snapshot in the paid
     // prompt. Opt in only when the adapter actually sends that field so
     // admission and worker checks use the same conservative prompt budget.
@@ -948,7 +950,8 @@ public sealed record MovieGenerationInput(
     string? SelectedProviderQuoteFingerprint = null,
     // Scene clips retain the exact priced intent and quote that admitted the job.
     MovieGenerationCostRequest? ExpectedPriceIntent = null,
-    string? QuoteFingerprint = null);
+    string? QuoteFingerprint = null,
+    string? ProductionShotPrompt = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
