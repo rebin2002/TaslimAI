@@ -473,6 +473,60 @@ public sealed class RunwayMovieVideoProviderTests
     }
 
     [Fact]
+    public async Task Approved_production_uses_the_same_compact_prompt_in_preview_queue_and_Runway_payload()
+    {
+        var handler = new RecordingHandler(_ => JsonResponse(JsonSerializer.Serialize(new { id = TaskId })));
+        var provider = CreateProvider(handler, EnabledOptions());
+        const string action = "The painter opens a sketchbook. Hold on the blue binding.";
+        var movie = new MovieProject { Title = "Studio study", AdditionalInstructions = new string('a', 1200) };
+        var shot = new MovieShot
+        {
+            Description = action, Subjects = "رسام", CameraAndFraming = "Locked overhead.",
+            Scene = new MovieScene { MovieProject = movie }, LocationSet = "Atelier."
+        };
+        var locked = new MovieCharacterContinuityLockFactDto(Guid.NewGuid(), null, "wardrobe", "green cuffs", DateTime.UtcNow);
+        var painter = new MovieCharacterContinuityCharacterDto(Guid.NewGuid(), "Painter", null, "Painter",
+            null, null, null, null, null, null, null, [], null, [locked], []);
+        var continuity = new MovieCharacterContinuitySnapshotDto(null, Guid.NewGuid(), null, null,
+            null, "hash", JsonSerializer.Serialize(new { characters = new[] { painter } }), [painter], [], DateTime.UtcNow);
+        var raw = MovieProductionGenerationOrchestrator.BuildProductionPromptPayloads(shot, movie.Title, provider);
+        var preview = MovieProductionPrompt.Prepare(provider, shot, movie.Title, raw.MinimumCharacters, continuity);
+        Assert.True(preview.Fits);
+        var text = Assert.IsType<string>(preview.Text);
+        Assert.Contains("opens a sketchbook", text);
+        Assert.Contains("blue binding", text);
+        Assert.Contains("green cuffs", text);
+        Assert.Contains(shot.CameraAndFraming, text);
+        Assert.Contains("رسام", text);
+        Assert.DoesNotContain(locked.Id.ToString(), text);
+        Assert.InRange(text.Length, 1, 1000);
+
+        var input = new MovieGenerationInput(MovieStudioOperations.SceneClip, movie.Id, Guid.NewGuid(),
+            shot.Scene.Id, shot.Id, movie.Title, 4, "16:9", movie.Style, "en", movie.AdditionalInstructions,
+            raw.GuideJson, raw.SceneJson, raw.ShotJson, SourceProductionVersionId: Guid.NewGuid(),
+            CharacterContinuityJson: continuity.SnapshotJson, ProductionShotPrompt: text);
+        var saved = JsonSerializer.Deserialize<MovieGenerationInput>(JsonSerializer.Serialize(input))!;
+        Assert.Equal(input.AdditionalInstructions, saved.AdditionalInstructions);
+        Assert.Equal(continuity.SnapshotJson, saved.CharacterContinuityJson);
+        Assert.True(MovieProductionPrompt.FitsExecution(provider, saved));
+        Assert.False(MovieProductionPrompt.FitsExecution(provider, saved with { ProductionShotPrompt = null }));
+        Assert.False(MovieProductionPrompt.FitsExecution(provider, saved with { ProductionShotPrompt = new string('x', 1001) }));
+
+        await provider.SubmitAsync(BoundSceneClipRequest(durationSeconds: 4) with
+        {
+            AdditionalInstructions = saved.AdditionalInstructions, CharacterContinuityJson = saved.CharacterContinuityJson,
+            ProductionShotPrompt = saved.ProductionShotPrompt,
+        }, CancellationToken.None);
+        using var payload = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
+        Assert.Equal(text, payload.RootElement.GetProperty("promptText").GetString());
+
+        shot.Description = new string('x', 1000);
+        Assert.False(MovieProductionPrompt.Prepare(provider, shot, movie.Title, raw.MinimumCharacters, continuity).Fits);
+        var emptyContinuity = continuity with { Characters = [] };
+        Assert.Equal(shot.Description, MovieProductionPrompt.Prepare(provider, shot, movie.Title, raw.MinimumCharacters, emptyContinuity).Text);
+    }
+
+    [Fact]
     public async Task Oversized_Runway_prompt_rejects_before_image_host_lookup_or_provider_submission()
     {
         // The old adapter truncated to 997 characters plus an ellipsis,

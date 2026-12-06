@@ -764,18 +764,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 // an apparently short description may still carry structured
                 // direction too large to send. Reject before recording or
                 // attempting an irreversible potentially billable submission.
-                || (executionProvider.SceneClipPromptMaxCharacters is { } promptCapacity
-                    && (long)(input.Description?.Trim().Length ?? 0)
-                        + (input.Style?.Trim().Length ?? 0)
-                        + (input.AdditionalInstructions?.Trim().Length ?? 0)
-                        + (input.ContinuityGuideJson?.Trim().Length ?? 0)
-                        + (input.CharacterContinuityJson?.Trim().Length ?? 0)
-                        + (input.SceneJson?.Trim().Length ?? 0)
-                        + (input.ShotJson?.Trim().Length ?? 0)
-                        + (executionProvider.SceneClipWorldContextInPrompt
-                            ? (input.WorldContextJson?.Trim().Length ?? 0) : 0)
-                        + Math.Max(0, executionProvider.SceneClipPromptFormattingOverheadCharacters)
-                        > promptCapacity)
+                || !MovieProductionPrompt.FitsExecution(executionProvider, input)
                 // The neutral request carries a separate master output tier, but
                 // no scene-clip adapter declares a verified mastering step.
                 // Never silently drop an older queued job's mastering intent.
@@ -840,7 +829,8 @@ public sealed class MovieVideoGenerationJobHandler(
             SelectedProviderKey: input.SelectedProviderKey,
             SelectedProviderModelKey: input.SelectedProviderModelKey,
             ExpectedPriceIntent: input.ExpectedPriceIntent,
-            QuoteFingerprint: input.QuoteFingerprint);
+            QuoteFingerprint: input.QuoteFingerprint,
+            ProductionShotPrompt: input.ProductionShotPrompt);
         var execution = await executions.GetOrCreateAsync(job, clip.Id, executionProvider.Key, cancellationToken);
         // A persisted provider id belongs to the original adapter. After a
         // configuration change, polling or cancelling it through another adapter

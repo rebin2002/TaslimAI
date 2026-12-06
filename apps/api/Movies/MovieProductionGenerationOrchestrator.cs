@@ -192,23 +192,16 @@ public sealed class MovieProductionGenerationOrchestrator(
             ? shot.Scene.MovieProject.Title : request.Title.Trim();
         var promptPayload = BuildProductionPromptPayloads(shot, renderDescription, provider);
         var minimumCreativePromptLength = promptPayload.MinimumCharacters;
-        if (provider.SceneClipPromptMaxCharacters is { } promptCapacity
-            && minimumCreativePromptLength > promptCapacity)
+        if (!provider.SupportsProductionShotPrompt && provider.SceneClipPromptMaxCharacters is { } limit
+            && minimumCreativePromptLength > limit)
             throw new MovieProductionValidationException(
-                "MOVIE_CLIP_PROMPT_UNSUPPORTED",
-                "The shot description exceeds this provider's prompt limit. Shorten it before rendering.");
-
-        // Approved production sends the character-continuity snapshot as well
-        // as the scene/shot direction. Preview without writing the snapshot so
-        // an oversized character card cannot reach pricing or usage admission.
+                "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot description exceeds this provider's prompt limit. Shorten it before rendering.");
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        if (provider.SceneClipPromptMaxCharacters is { } continuityPromptCapacity
-            && minimumCreativePromptLength + continuityPreview.SnapshotJson.Trim().Length > continuityPromptCapacity)
+        if (!MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview).Fits)
             throw new MovieProductionValidationException(
-                "MOVIE_CLIP_PROMPT_UNSUPPORTED",
-                "The character-continuity context exceeds this provider's prompt limit. Shorten it before rendering.");
+                "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot directions and required continuity exceed this provider's prompt limit.");
 
         var preflightResult = await productionPreflight.EvaluateAsync(
             userId,
@@ -303,7 +296,8 @@ public sealed class MovieProductionGenerationOrchestrator(
                 preflight.RejectionCode ?? "GENERATION_CONFIRMATION_REQUIRED",
                 preflight.RejectionMessage ?? "Confirm the generation cost before queueing this production request.");
 
-        var maximumContinuityPromptCharacters = provider.SceneClipPromptMaxCharacters is { } currentPromptLimit
+        var maximumContinuityPromptCharacters = !provider.SupportsProductionShotPrompt
+            && provider.SceneClipPromptMaxCharacters is { } currentPromptLimit
             ? (int)Math.Max(0L, (long)currentPromptLimit - minimumCreativePromptLength)
             : (int?)null;
         var snapshotProjection = await continuity.BuildSnapshotForTargetAsync(
@@ -313,11 +307,11 @@ public sealed class MovieProductionGenerationOrchestrator(
             persist: false,
             cancellationToken: cancellationToken,
             maximumPromptCharacters: maximumContinuityPromptCharacters);
-        if (provider.SceneClipPromptMaxCharacters is { } snapshotPromptLimit
-            && minimumCreativePromptLength + snapshotProjection.SnapshotJson.Trim().Length > snapshotPromptLimit)
+        var providerPrompt = MovieProductionPrompt.Prepare(provider, shot, renderDescription,
+            minimumCreativePromptLength, snapshotProjection);
+        if (!providerPrompt.Fits)
             throw new MovieProductionValidationException(
-                "MOVIE_CLIP_PROMPT_UNSUPPORTED",
-                "The character-continuity context exceeds this provider's prompt limit. Shorten it before rendering.");
+                "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot directions and required continuity exceed this provider's prompt limit.");
         var now = DateTime.UtcNow;
         var snapshotEntity = new MovieCharacterContinuitySnapshot
         {
@@ -389,7 +383,8 @@ public sealed class MovieProductionGenerationOrchestrator(
             SelectedProviderModelKey: providerModelKey,
             SelectedProviderQuoteFingerprint: priceIntent.QuoteFingerprint,
             ExpectedPriceIntent: costRequest,
-            QuoteFingerprint: quoteFingerprint);
+            QuoteFingerprint: quoteFingerprint,
+            ProductionShotPrompt: providerPrompt.Text);
 
         // Preallocate the canonical job ID so every durable link can be staged in
         // the same transaction that creates the unpublished, not-yet-queued job.
@@ -824,7 +819,11 @@ public sealed class MovieProductionGenerationOrchestrator(
         {
             var currentContinuity = await continuity.BuildSnapshotForTargetAsync(
                 shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id, persist: false, cancellationToken);
-            if (!string.Equals(input.CharacterContinuityJson, currentContinuity.SnapshotJson, StringComparison.Ordinal))
+            if (!string.Equals(input.CharacterContinuityJson, currentContinuity.SnapshotJson, StringComparison.Ordinal)
+                || (input.ProductionShotPrompt is not null && !string.Equals(input.ProductionShotPrompt,
+                    MovieProductionPrompt.Prepare(provider, shot, input.Description,
+                        BuildProductionPromptPayloads(shot, input.Description, provider).MinimumCharacters, currentContinuity).Text,
+                    StringComparison.Ordinal)))
                 throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED",
                     "This idempotency key was already used for a different production request.");
         }
