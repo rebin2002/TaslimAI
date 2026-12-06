@@ -1,0 +1,95 @@
+/* Keep the working scene and its shots in view below the project identity. */
+:global(.movie-full-workspace) .compactHeader {
+  padding: 1rem clamp(1rem, 2vw, 2rem);
+  margin-block-end: 1rem;
+}
+.compactHeader :global(.movie-workspace-heading) { margin-top: .5rem; }
+.compactHeader :global(.movie-workspace-heading) h1 { font-size: clamp(1.6rem, 3vw, 2.6rem); }
+:global(.movie-scenes-room) .command {
+  align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 1rem; padding: .4rem 0 1rem; border: none; border-bottom: 1px solid var(--movie-line);
+  border-radius: 0; background: transparent;
+}
+.command h2 { margin: 0; font-size: clamp(1.4rem, 2.6vw, 2.1rem); font-weight: 650; }
+.command p { max-width: 62ch; }
+.warningCount { display: inline-flex; align-items: center; gap: .2rem; margin-inline-start: .5rem; color: #ffce80; }
+.roomGroups, .roomGroup { display: grid; gap: .25rem; min-width: 0; }
+.roomGroups { gap: 1.1rem; }
+.roomGroup > strong {
+  padding-inline: .6rem;
+  color: var(--movie-muted, #b4c9d4);
+  font-size: .72rem;
+  line-height: 1.5;
+}
+:global(.movie-full-workspace) .sceneShell { grid-template-columns: 10.5rem minmax(0, 1fr); }
+:global(.movie-full-workspace) .sceneColumns {
+  grid-template-columns: minmax(13rem, .35fr) minmax(0, 1fr);
+  gap: clamp(1rem, 2vw, 2rem);
+}
+.sceneColumns > * { min-width: 0; }
+.brief { margin-block-start: .65rem; color: #d4e6eb; }
+.brief summary, .drawer summary, .shotFacts summary { cursor: pointer; }
+.drawer {
+  border-block-start: 1px solid var(--movie-line);
+  padding-block: .85rem;
+  min-width: 0;
+}
+.drawer > summary, .shotFacts > summary {
+  color: var(--movie-muted, #b4c9d4);
+  font-size: .85rem;
+  font-weight: 600;
+}
+.drawer > summary svg { display: inline; margin-inline-end: .4rem; vertical-align: middle; }
+.drawer[open] > summary { margin-block-end: .85rem; color: var(--movie-teal); }
+.drawer :global(.movie-director-panel) { width: auto; padding: .75rem; border-inline-start: 0; }
+.sceneColumns :global(.movie-scenes-inspector-heading) h3 { font-size: clamp(1.35rem, 2.6vw, 2.15rem); }
+.sceneColumns :global(.movie-shot-plan-list) { margin-block-start: .75rem; gap: .65rem; }
+.sceneColumns :global(.movie-shot-plan-card) { padding: .85rem 1rem; }
+.sceneColumns :global(.movie-shot-plan-card-select) { display: flex; width: 100%; align-items: center; gap: .65rem; }
+.sceneColumns :global(.movie-shot-plan-card-copy) { flex: 1; min-width: 0; }
+.sceneColumns :global(.movie-shot-plan-card-copy) strong {
+  color: var(--movie-ink, #e8f2f5);
+  font-size: 1rem;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sceneColumns :global(.movie-shot-plan-card-copy) small, .sceneColumns :global(.movie-shot-missing),
+.sceneColumns :global(.movie-shot-plan-summary) small, .sceneColumns :global(.movie-shot-plan-facts) span { font-size: .8rem; line-height: 1.45; }
+.shotFacts { margin-block-start: .5rem; }
+.sceneColumns :global(.movie-shot-card-actions) { flex-wrap: wrap; gap: .55rem; }
+.sceneColumns :global(.movie-shot-card-actions) button { min-height: 2rem; font-size: .8rem; }
+.editor { padding: clamp(1rem, 2.5vw, 2rem); }
+.editor fieldset { display: grid; gap: 1rem; min-width: 0; border: 0; margin: 0; padding: 0; }
+.editor legend { padding: 0; font-size: clamp(1.35rem, 2.6vw, 1.85rem); font-weight: 700; }
+.editor fieldset > p { margin: 0; color: var(--movie-muted, #b4c9d4); }
+.editor :global(.movie-shot-core-grid) { grid-template-columns: minmax(7rem, .4fr) minmax(0, 1fr); }
+.editor :global(.movie-shot-advanced-sections) summary { font-size: .95rem; list-style: disclosure-closed; display: list-item; }
+.editor :global(.movie-shot-advanced-sections) details[open] > summary { list-style-type: disclosure-open; }
+.editor label > span, .editor :global(.movie-shot-form-grid) label > span, .editor :global(.movie-shot-core-grid) label > span { font-size: .85rem; letter-spacing: normal; text-transform: none; color: var(--movie-ink, #e8f2f5); }
+.editor :global(.movie-shot-core-grid) :is(input, textarea, select), .editor :global(.movie-shot-form-grid) :is(input, textarea) {
+  min-width: 0; max-width: 100%; width: 100%; padding: .65rem .8rem; border: 1px solid var(--movie-line); border-radius: .5rem;
+  background: var(--movie-panel, #152935); color: inherit; font-size: 1rem; line-height: 1.5;
+}
+.thumbnail, .sceneRefs img { width: 4rem; height: 3rem; border-radius: .35rem; object-fit: contain; background: #0c1e2b; }
+.sceneRefs, .sceneRefs span { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+@media (max-width: 1050px) {
+  :global(.movie-full-workspace) .sceneShell { grid-template-columns: 1fr; }
+  .sceneShell > nav { position: static; }
+  .sceneShell .roomGroups { display: flex; overflow-x: auto; gap: 1.2rem; }
+  .sceneShell .roomGroup { flex-shrink: 0; grid-auto-flow: column; grid-template-rows: auto auto; }
+  .sceneShell .roomGroup > strong { grid-row: 1; grid-column: 1 / -1; }
+  .sceneShell .roomGroup > a { grid-row: 2; }
+  .sceneShell :global(.movie-workspace-nav-foot) { display: none; }
+}
+@media (max-width: 720px) {
+  :global(.movie-full-workspace) .sceneColumns { grid-template-columns: minmax(0, 1fr); }
+  .sceneColumns :global(.movie-scene-inspector) { order: initial; }
+  .sceneColumns :global(.movie-scene-list-panel) { max-height: 18rem; overflow-y: auto; }
+  .roomGroups { display: flex; overflow-x: auto; gap: 1rem; }
+  .roomGroup { flex-shrink: 0; grid-auto-flow: column; grid-template-rows: auto auto; }
+  .roomGroup > strong { grid-row: 1; grid-column: 1 / -1; }
+  .roomGroup a { grid-row: 2; }
+  .editor :global(.movie-shot-form-grid), .editor :global(.movie-shot-core-grid) { grid-template-columns: minmax(0, 1fr); }
+  .sceneColumns :global(.movie-shot-plan-card-select) { flex-wrap: wrap; }
+}

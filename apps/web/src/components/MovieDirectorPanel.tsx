@@ -166,7 +166,10 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
   const completionPercent = Math.min(100, Math.round(((project.scenes.length ? project.clips.filter((clip) => Boolean(clip.assetId) && ["Completed", "Succeeded", "Ready"].includes(clip.status)).length : 0) / Math.max(project.scenes.length, 1)) * 100));
   const roomPlan = useMemo(() => directorRoomPlan(room, project, selectedScene, selectedShot), [room, project, selectedScene, selectedShot]);
   const [roomAction, setRoomAction] = useState<string>("");
-  const activeRoomAction = roomPlan.validActions.includes(roomAction as DirectorRoomAction) ? roomAction : roomPlan.validActions[0] ?? "";
+  const defaultRoomAction = selectedShot && roomPlan.validActions.includes("shot_planning")
+    ? "shot_planning"
+    : roomPlan.validActions[0] ?? "";
+  const activeRoomAction = roomPlan.validActions.includes(roomAction as DirectorRoomAction) ? roomAction : defaultRoomAction;
   const signals = useMemo(() => getSignals(locale, room, project, selectedScene, selectedShot, roomPlan, proposal?.proposal ?? null, completionPercent, translatePack), [locale, room, project, selectedScene, selectedShot, roomPlan, proposal, completionPercent, translatePack]);
   const proposalAction = actionForProposal(proposal?.proposal ?? null);
   const planItem = proposal?.proposal.plan[0] ?? null;
