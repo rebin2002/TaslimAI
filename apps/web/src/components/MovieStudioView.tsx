@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Check, Clapperboard, Download, Film, Sparkles, WandSparkles, XCircle } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
+import { SavedMovies } from "@/components/SavedMovies";
 import { useLocale } from "@/components/LocaleProvider";
 import { ApiError, api, type GenerationJob, type MovieProject, type MovieProviderReadiness, type Project } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
@@ -64,6 +65,41 @@ function readyAsset(project: MovieProject | null) {
 }
 
 export function MovieStudioView() {
+  const { user, workspace } = useAuth();
+  const quickMovieId = useSearchParams().get("quickMovieId");
+  const scope = `${user?.id}:${workspace?.id}`;
+  if (quickMovieId && workspace) {
+    return <ReopenedQuickMovie key={`${scope}:${quickMovieId}`} id={quickMovieId} workspaceId={workspace.id} />;
+  }
+  return <MovieBriefForm key={scope} />;
+}
+
+function ReopenedQuickMovie({ id, workspaceId }: { id: string; workspaceId: string }) {
+  const { t } = useLocale();
+  const router = useRouter();
+  const [movie, setMovie] = useState<MovieProject | null>(null);
+  const [provider, setProvider] = useState<MovieProviderReadiness | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void api.getMovieProject(id).then((project) => {
+      if (!active) return;
+      if (project.workspaceId === workspaceId && project.mode === "Quick") setMovie(project);
+      else setFailed(true);
+    }).catch(() => { if (active) setFailed(true); });
+    void api.getMovieProvider().then((response) => {
+      if (active) setProvider(response.provider);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [id, workspaceId]);
+
+  if (failed) return <section role="alert"><p>{t("movieLibrary.openError")}</p><Link href="/create/movie">{t("movieLibrary.saved")}</Link></section>;
+  if (!movie) return <p role="status">{t("movieLibrary.loading")}</p>;
+  return <QuickMovieResult project={movie} job={null} provider={provider} t={t} onReset={() => router.push("/create/movie#movie-new-brief")} />;
+}
+
+function MovieBriefForm() {
   const { t } = useLocale();
   const { workspace } = useAuth();
   const router = useRouter();
@@ -228,10 +264,11 @@ export function MovieStudioView() {
 
   return <div className="movie-studio-page movie-create-page">
     <header className="movie-studio-header ui-hero"><div className="movie-studio-header-copy"><div className="movie-breadcrumb"><span>01</span><span className="movie-breadcrumb-line" />{t("movie.eyebrow")}</div><h1>{t("movie.title")}</h1><p>{t("movie.subtitle")}</p></div><div className="movie-header-emblem" aria-hidden="true"><Film size={23} /><span>STORY / MOTION</span></div></header>
+    {workspace && <SavedMovies workspaceId={workspace.id} />}
     <form className="movie-creation-layout" onSubmit={createMovie}>
-      <section className="movie-brief-card" id="movie-brief-panel" role="tabpanel" aria-labelledby={`movie-mode-tab-${mode.toLowerCase()}`}><div className="movie-card-topline"><span>{t("movie.workspaceEyebrow")}</span><Link href="/projects">{t("movieBody.openProjects")}</Link></div><div className="movie-mode-switch" role="tablist" aria-label={t("movie.workflowLabel")}><button id="movie-mode-tab-quick" type="button" role="tab" aria-selected={mode === "Quick"} aria-controls="movie-brief-panel" tabIndex={mode === "Quick" ? 0 : -1} ref={(element) => { modeTabRefs.current.Quick = element; }} className={mode === "Quick" ? "is-active" : ""} onClick={() => setMode("Quick")} onKeyDown={(event) => handleModeKeyDown(event, "Quick")}><WandSparkles size={17} /><span><strong>{t("movie.quick")}</strong><small>{t("movieBody.quick.oneBrief")}</small></span><Check size={14} className="movie-mode-check" /></button><button id="movie-mode-tab-full" type="button" role="tab" aria-selected={mode === "Full"} aria-controls="movie-brief-panel" tabIndex={mode === "Full" ? 0 : -1} ref={(element) => { modeTabRefs.current.Full = element; }} className={mode === "Full" ? "is-active" : ""} onClick={() => setMode("Full")} onKeyDown={(event) => handleModeKeyDown(event, "Full")}><Clapperboard size={17} /><span><strong>{t("movie.full")}</strong><small>{t("movieBody.quick.planProduction")}</small></span><Check size={14} className="movie-mode-check" /></button></div>
+      <section className="movie-brief-card" id="movie-brief-panel" role="tabpanel" aria-labelledby={`movie-mode-tab-${mode.toLowerCase()}`}><div className="movie-card-topline"><span>{t("movie.workspaceEyebrow")}</span><a href="#saved-movies-heading">{t("movieLibrary.saved")}</a></div><div className="movie-mode-switch" role="tablist" aria-label={t("movie.workflowLabel")}><button id="movie-mode-tab-quick" type="button" role="tab" aria-selected={mode === "Quick"} aria-controls="movie-brief-panel" tabIndex={mode === "Quick" ? 0 : -1} ref={(element) => { modeTabRefs.current.Quick = element; }} className={mode === "Quick" ? "is-active" : ""} onClick={() => setMode("Quick")} onKeyDown={(event) => handleModeKeyDown(event, "Quick")}><WandSparkles size={17} /><span><strong>{t("movie.quick")}</strong><small>{t("movieBody.quick.oneBrief")}</small></span><Check size={14} className="movie-mode-check" /></button><button id="movie-mode-tab-full" type="button" role="tab" aria-selected={mode === "Full"} aria-controls="movie-brief-panel" tabIndex={mode === "Full" ? 0 : -1} ref={(element) => { modeTabRefs.current.Full = element; }} className={mode === "Full" ? "is-active" : ""} onClick={() => setMode("Full")} onKeyDown={(event) => handleModeKeyDown(event, "Full")}><Clapperboard size={17} /><span><strong>{t("movie.full")}</strong><small>{t("movieBody.quick.planProduction")}</small></span><Check size={14} className="movie-mode-check" /></button></div>
         <div className="movie-section-heading"><span className="movie-step-index">01</span><div><p className="section-eyebrow">{t("movie.briefEyebrow")}</p><h2>{mode === "Quick" ? t("movieBody.quick.focused") : t("movieBody.quick.startPlan")}</h2></div></div>
-        <label className="movie-field"><span>{t("movie.titleLabel")}</span><input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
+        <label className="movie-field"><span>{t("movie.titleLabel")}</span><input id="movie-new-brief" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
         <label className="movie-field movie-field-large"><span>{t("movie.descriptionLabel")}</span><textarea value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder={t("movie.descriptionPlaceholder")} rows={6} maxLength={8000} required /><small>{form.description.length}/8000</small></label>
         <div className="movie-control-grid"><label className="movie-field"><span>{t("movie.duration")}</span><div className="movie-input-with-suffix"><input type="number" min={1} max={movieModeDurationLimit(mode)} value={durationByMode[mode]} onChange={(event) => setDurationByMode((current) => ({ ...current, [mode]: Number(event.target.value) }))} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
         <label className="movie-field"><span>{t("movie.project")}</span><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}><option value="">{t("movie.noProject")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><small>{t("movie.projectHint")}</small></label>

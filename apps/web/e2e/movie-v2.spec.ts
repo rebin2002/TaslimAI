@@ -173,6 +173,12 @@ test.describe("Movie Studio V2 browser smoke", () => {
     expect(payload.job).toBeNull();
     await expect(page.getByText("Brief saved", { exact: true })).toBeVisible();
     await expect(page.locator("video")).toHaveCount(0);
+
+    await page.goto("/create/movie");
+    const saved = page.getByRole("link", { name: /Provider-free Quick Movie brief.*Continue/ });
+    await expect(saved).toHaveAttribute("href", `/create/movie?quickMovieId=${payload.project.id}`);
+    await saved.click();
+    await expect(page.getByRole("heading", { name: "Provider-free Quick Movie brief" })).toBeVisible();
     await expect(page).not.toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
   });
 
@@ -241,6 +247,17 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await page.reload();
     await expect(page.getByRole("heading", { name: "E2E Two Hour Movie Timeline", level: 1 })).toBeVisible();
     await expect(page.getByText("No generated footage yet")).toBeVisible();
+
+    await page.goto("/assets");
+    await page.goto("/create/movie");
+    const resume = page.getByRole("link", { name: /E2E Two Hour Movie Timeline.*Continue/ });
+    await expect(resume).toHaveAttribute("href", `/create/movie/${projectId}/overview`);
+    await resume.click();
+    await expect(page.getByRole("heading", { name: "E2E Two Hour Movie Timeline", level: 1 })).toBeVisible();
+    await page.goto("/create/movie");
+    await page.getByRole("link", { name: "Start a new movie" }).click();
+    await expect(page.getByLabel("Movie title")).toBeFocused();
+    await expect(page.getByLabel("Movie title")).toHaveValue("");
   });
 
   test("creates an empty Story Director proposal for the same MovieProject after the guide is locked", async ({ authenticatedPage: page }) => {

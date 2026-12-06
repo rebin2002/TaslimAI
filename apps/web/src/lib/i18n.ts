@@ -16,6 +16,15 @@ export const localeTags: Record<Locale, string> = {
 
 export const translations: Record<Locale, Record<string, string>> = {
   en: {
+    "movieLibrary.saved": "Saved movies",
+    "movieLibrary.new": "Start a new movie",
+    "movieLibrary.resume": "Continue",
+    "movieLibrary.empty": "Your saved movies will appear here.",
+    "movieLibrary.loading": "Loading movies…",
+    "movieLibrary.error": "Your movies could not be loaded.",
+    "movieLibrary.openError": "This movie could not be opened.",
+    "movieLibrary.retry": "Try again",
+    "movieLibrary.more": "Show more movies",
     "bill.tax": "Tax (USD)",
     "bill.otherCharges": "Other charges (USD)",
     "bill.current": "Current evidence (updated since review)",
@@ -1388,6 +1397,15 @@ export const translations: Record<Locale, Record<string, string>> = {
   },
 
   ar: {
+    "movieLibrary.saved": "الأفلام المحفوظة",
+    "movieLibrary.new": "ابدأ فيلماً جديداً",
+    "movieLibrary.resume": "متابعة",
+    "movieLibrary.empty": "ستظهر أفلامك المحفوظة هنا.",
+    "movieLibrary.loading": "جارٍ تحميل الأفلام…",
+    "movieLibrary.error": "تعذّر تحميل أفلامك.",
+    "movieLibrary.openError": "تعذّر فتح هذا الفيلم.",
+    "movieLibrary.retry": "حاول مرة أخرى",
+    "movieLibrary.more": "عرض المزيد من الأفلام",
     "bill.tax": "الضريبة (USD)",
     "bill.otherCharges": "رسوم أخرى (USD)",
     "bill.current": "الأدلة الحالية (تغيّرت منذ المراجعة)",
@@ -2594,6 +2612,15 @@ export const translations: Record<Locale, Record<string, string>> = {
   },
 
   ku: {
+    "movieLibrary.saved": "فیلمە پاشەکەوتکراوەکان",
+    "movieLibrary.new": "فیلمێکی نوێ دەست پێ بکە",
+    "movieLibrary.resume": "بەردەوام بە",
+    "movieLibrary.empty": "فیلمە پاشەکەوتکراوەکانت لێرە دەردەکەون.",
+    "movieLibrary.loading": "فیلمەکان بار دەکرێن…",
+    "movieLibrary.error": "فیلمەکانت بار نەکران.",
+    "movieLibrary.openError": "ئەم فیلمە نەکرایەوە.",
+    "movieLibrary.retry": "دووبارە هەوڵ بدەوە",
+    "movieLibrary.more": "فیلمی زیاتر پیشان بدە",
     "bill.tax": "باج (USD)",
     "bill.otherCharges": "کرێکانی تر (USD)",
     "bill.current": "بەڵگەی ئێستا (دوای پێداچوونەوە گۆڕاوە)",

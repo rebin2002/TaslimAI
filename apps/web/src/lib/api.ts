@@ -530,6 +530,7 @@ export type MoviePropInput = { name: string; description: string; category?: str
 export type MovieWorldAsset = { id: string; name: string; assetType: AssetType; mimeType: string | null; hasFile: boolean; canPreview: boolean };
 export type MovieWorldUsageDetail = MovieWorldUsage & { sceneSequence: number; sceneTitle: string; shotSequence: number | null; shotDescription: string | null; entityName: string };
 export type MovieWorldWorkspace = { movieProjectId: string; workspaceId: string; projectId: string | null; status: string; title: string; description: string; durationSeconds: number; aspectRatio: string; style: string; language: string; world: MovieWorld; usageDetails: MovieWorldUsageDetail[]; assets: MovieWorldAsset[] };
+export type SavedMovie = Pick<MovieProject, "id" | "title" | "mode" | "durationSeconds">;
 export type MovieProject = { id: string; workspaceId: string; projectId: string | null; mode: "Quick" | "Full"; status: string; title: string; description: string; durationSeconds: number; aspectRatio: string; style: string; language: string; additionalInstructions: string | null; createdAt: string; updatedAt: string; guide: MovieGuide; scenes: MovieScene[]; characters: MovieCharacter[]; locations: MovieLocation[]; clips: MovieClip[]; assemblies: MovieAssembly[]; world: MovieWorld };
 export type MovieOverviewProject = Pick<MovieProject, "id" | "workspaceId" | "title" | "description" | "status" | "durationSeconds" | "aspectRatio" | "style" | "language" | "createdAt" | "updatedAt"> & { productionStatus: string; qualityLevel: string; autoDirectorEnabled: boolean };
 export type MovieOverviewStage = { status: string; total: number; completed: number; percent: number | null; started: boolean };
@@ -1873,6 +1874,7 @@ export const api = {
       headers: expectedUserId ? { "X-Taslim-Expected-User": expectedUserId } : undefined,
       body: JSON.stringify(input),
     }, idempotencyKey), true).then((response) => response.job),
+  listSavedMovies: (workspaceId: string, signal?: AbortSignal) => request<SavedMovie[]>(`/api/workspaces/${workspaceId}/movies`, { signal }),
   getMovieProvider: () => request<{ provider: MovieProviderReadiness }>("/api/movie-studio/provider"),
   getCinematographyPresets: () => request<CinematographyPreset[]>("/api/movie-studio/cinematography/presets"),
   getCinematographyPlanningValues: () => request<{ shotSizes: string[]; framings: string[]; cameraAngles: string[]; cameraPositions: string[]; cameraMovements: string[]; compositionIntents: string[]; lensLookIntents: string[]; focalLengthIntents: string[]; depths: string[]; focusIntents: string[]; lightingIntents: string[]; subjectEmphases: string[]; visualTransitionIntents: string[]; exposureLooks: string[] }>("/api/movie-studio/cinematography/planning-values"),

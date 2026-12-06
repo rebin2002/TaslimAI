@@ -1,0 +1,25 @@
+.library {
+  width: min(100%, 1370px);
+  margin: 0 auto 1.25rem;
+  padding: clamp(1rem, 3vw, 2rem);
+  border: 1px solid var(--movie-line);
+  border-radius: 18px;
+  background: var(--ui-panel);
+}
+
+.header, .row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .75rem;
+}
+
+.header h2 { margin: 0; }
+.library p, .row small { color: var(--movie-muted); }
+.list { list-style: none; padding: 0; margin: 1rem 0 0; }
+.row { border-top: 1px solid var(--movie-line); padding: .85rem 0; color: inherit; }
+.row strong, .row small { display: block; overflow-wrap: anywhere; }
+.row small { margin-top: .2rem; }
+.resume { color: var(--movie-teal); font-weight: 600; }
+.row:hover strong, .row:focus-visible strong { text-decoration: underline; }
