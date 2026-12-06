@@ -1,4 +1,4 @@
-export type MovieResolutionTier = "Draft" | "Upgrade" | "Master";
+export type MovieResolutionTier = "Draft" | "720p Standard" | "Upgrade" | "Master";
 export type MovieRenderIntent = { targetResolution: "480p" | "720p" | "1080p" | "1440p" | "2160p"; qualityTier: "Fast" | "Standard" | "Cinematic" | "Studio" };
 
 export type MovieResolutionPlanInput = {
@@ -37,6 +37,12 @@ const tierDetails: Record<MovieResolutionTier, Omit<MovieResolutionTierPlan, "es
     summary: "Check rhythm and framing first.",
     detail: "A lightweight working pass for creative decisions before you commit to a master.",
   },
+  "720p Standard": {
+    id: "720p Standard",
+    title: "720p Standard",
+    summary: "Render at native 720p.",
+    detail: "Review the price for each shot before queuing it.",
+  },
   Upgrade: {
     id: "Upgrade",
     title: "Upgrade",
@@ -51,12 +57,13 @@ const tierDetails: Record<MovieResolutionTier, Omit<MovieResolutionTierPlan, "es
   },
 };
 
-export const movieResolutionTiers: MovieResolutionTier[] = ["Draft", "Upgrade", "Master"];
+export const movieResolutionTiers: MovieResolutionTier[] = ["Draft", "720p Standard", "Upgrade", "Master"];
 /** UI intent mapped to the server-side adaptive-resolution contract. */
 export function productionIntentForTier(tier: MovieResolutionTier): MovieRenderIntent {
   switch (tier) {
     case "Master": return { targetResolution: "2160p", qualityTier: "Studio" };
     case "Upgrade": return { targetResolution: "1080p", qualityTier: "Cinematic" };
+    case "720p Standard": return { targetResolution: "720p", qualityTier: "Standard" };
     default: return { targetResolution: "480p", qualityTier: "Fast" };
   }
 }
@@ -97,11 +104,15 @@ export function buildMovieResolutionPlan(input: MovieResolutionPlanInput): Movie
     qcDetail,
     escalationLabel,
     escalationDetail,
-    tiers: movieResolutionTiers.map((tier) => ({
-      ...tierDetails[tier],
-      estimate: estimateAvailable ? estimateFor(tier, input) : "Estimate pending",
-      estimateDetail: estimateAvailable ? "Based on this source and finish" : "Available when a render path is connected",
-    })),
+    tiers: movieResolutionTiers.map((tier) => {
+      const hasEstimate = estimateAvailable && tier !== "720p Standard";
+      return {
+        ...tierDetails[tier],
+        estimate: hasEstimate ? estimateFor(tier, input) : "Estimate pending",
+        estimateDetail: hasEstimate ? "Based on this source and finish"
+          : tier === "720p Standard" ? "Timing depends on the shot" : "Available when a render path is connected",
+      };
+    }),
   };
 }
 

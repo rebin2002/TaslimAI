@@ -206,7 +206,7 @@ function projectWithFailedProductionRender(project: MovieProject, renderId: stri
   return result;
 }
 
-function quotePreflight(): MovieProductionPreflight {
+function quotePreflight(intent = renderIntent): MovieProductionPreflight {
   return {
     schemaVersion: 1,
     movieShotId: "shot-1",
@@ -218,10 +218,10 @@ function quotePreflight(): MovieProductionPreflight {
     checks: [],
     recommendations: [],
     adaptiveResolution: {
-      sourceResolution: "480p",
-      targetResolution: renderIntent.targetResolution,
+      sourceResolution: intent.targetResolution,
+      targetResolution: intent.targetResolution,
       processingPath: "native",
-      qualityTier: renderIntent.qualityTier,
+      qualityTier: intent.qualityTier,
       qualityConfidence: 1,
       minimumQualityConfidence: 0,
       qcEscalationRequired: false,
@@ -256,6 +256,37 @@ function checkpoint(): MovieProductionCheckpoint {
 }
 
 describe("Movie production quote confirmation", () => {
+  it("quotes and queues the selected native 720p Standard pass only after confirmation", async () => {
+    localeHarness.packId = "en";
+    const intent = { targetResolution: "720p", qualityTier: "Standard" } as const;
+    const getPreflight = vi.spyOn(api, "getMovieProductionPreflight").mockResolvedValue(quotePreflight(intent));
+    const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({
+      job: { id: "job" }, clipId: "clip", version: { id: "version" },
+    } as never);
+    vi.spyOn(api, "getMovieProductionCheckpoint").mockResolvedValue(checkpoint());
+    const project = projectWithApprovedMotion(false);
+    const { container } = mount(createElement(MovieProductionWorkspace, {
+      project, completionPercent: 0, onRefresh: async () => project,
+    }));
+
+    const tier = buttonWithText(container, "720p Standard");
+    await act(async () => { tier.click(); });
+    expect(tier.getAttribute("aria-pressed")).toBe("true");
+    expect(getPreflight).not.toHaveBeenCalled();
+    await act(async () => { buttonWithText(container, "Create master pass").click(); });
+    expect(getPreflight).toHaveBeenCalledWith("shot-1", { sourceVersionId: "motion-1", ...intent });
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(translateLanguagePack("en", "movieBody.production.renderQuoteDetail", {
+      resolution: intent.targetResolution, quality: intent.qualityTier,
+    }));
+    expect(queueRender).not.toHaveBeenCalled();
+    await act(async () => { buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.confirmAndQueue")).click(); });
+    expect(queueRender).toHaveBeenCalledWith("shot-1", expect.objectContaining({
+      ...intent, sourceVersionId: "motion-1", confirmationAccepted: true,
+      expectedMaximumAmountUsd: quoteAmount, expectedQuoteFingerprint: quoteFingerprint,
+    }), expect.any(String));
+  });
+
   it.each(["en", "ar", "ku", "zh-CN"] as LanguagePackId[])("renders localized quote and pending behavior for %s on Create and Retry", async (packId) => {
     expect(languagePackIds).toEqual(["en", "ar", "ku", "zh-CN"]);
     localeHarness.packId = packId;

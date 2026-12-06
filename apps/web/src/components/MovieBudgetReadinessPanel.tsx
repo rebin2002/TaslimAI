@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Check, CircleAlert, CircleDollarSign, Film, Flag, LockKeyhole, ShieldCheck, Sparkles } from "lucide-react";
+import { AlertTriangle, Check, CircleAlert, CircleDollarSign, Film, Flag, LockKeyhole, ShieldCheck, Sparkles, Video } from "lucide-react";
 import type { MovieOverviewCost, MovieProject } from "@/lib/api";
 import { buildMovieBudgetReadiness, formatMovieBudgetAmount } from "@/lib/movieBudgetReadiness";
 import type { ProductionWorkspaceModel } from "@/lib/movieProductionWorkspace";
@@ -15,10 +15,11 @@ type MovieBudgetReadinessPanelProps = {
   onTierChange: (tier: MovieResolutionTier) => void;
 };
 
-const tiers: Array<{ id: MovieResolutionTier; summary: string; detail: string }> = [
-  { id: "Draft", summary: "Check rhythm and framing", detail: "Keep the next decision reversible." },
-  { id: "Upgrade", summary: "Review a working cut", detail: "Carry forward only what holds up." },
-  { id: "Master", summary: "Prepare selected material", detail: "Reserve for locked take decisions." },
+const tiers: Array<{ id: MovieResolutionTier; summary: string; detail: string; icon: typeof Film }> = [
+  { id: "Draft", summary: "Check rhythm and framing", detail: "Keep the next decision reversible.", icon: Film },
+  { id: "720p Standard", summary: "Render at native 720p", detail: "Review the price for each shot before queuing it.", icon: Video },
+  { id: "Upgrade", summary: "Review a working cut", detail: "Carry forward only what holds up.", icon: Sparkles },
+  { id: "Master", summary: "Prepare selected material", detail: "Reserve for locked take decisions.", icon: Flag },
 ];
 
 export function MovieBudgetReadinessPanel({ project, workspace, cost, selectedTier, interactionLocked, onTierChange }: MovieBudgetReadinessPanelProps) {
@@ -41,7 +42,7 @@ export function MovieBudgetReadinessPanel({ project, workspace, cost, selectedTi
           const recommended = tier.id === plan.recommendedTier;
           return (
             <button key={tier.id} type="button" className={`movie-budget-tier ${selected ? "is-selected" : ""}`} aria-pressed={selected} disabled={interactionLocked} onClick={() => onTierChange(tier.id)}>
-              <span className="movie-budget-tier-icon">{tier.id === "Draft" ? <Film size={15} /> : tier.id === "Upgrade" ? <Sparkles size={15} /> : <Flag size={15} />}</span>
+              <span className="movie-budget-tier-icon"><tier.icon size={15} /></span>
               <span className="movie-budget-tier-copy"><strong>{tier.id}</strong><small>{tier.summary}</small><em>{tier.detail}</em></span>
               {recommended && <span className="movie-budget-recommended">Next sensible step</span>}
               {selected && <Check className="movie-budget-tier-check" size={14} aria-hidden="true" />}

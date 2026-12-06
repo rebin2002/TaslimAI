@@ -4,6 +4,7 @@ import { buildMovieResolutionPlan, displayProductionStage, displayProductionStat
 describe("movie production resolution planning", () => {
   it("maps finish intent to the provider-neutral render contract", () => {
     expect(productionIntentForTier("Draft")).toEqual({ targetResolution: "480p", qualityTier: "Fast" });
+    expect(productionIntentForTier("720p Standard")).toEqual({ targetResolution: "720p", qualityTier: "Standard" });
     expect(productionIntentForTier("Upgrade")).toEqual({ targetResolution: "1080p", qualityTier: "Cinematic" });
     expect(productionIntentForTier("Master")).toEqual({ targetResolution: "2160p", qualityTier: "Studio" });
   });

@@ -42,7 +42,7 @@ export type BuildMovieBudgetReadinessInput = {
   cost?: MovieOverviewCost | null;
 };
 
-const tierFactors: Record<MovieResolutionTier, number> = {
+const tierFactors: Record<Exclude<MovieResolutionTier, "720p Standard">, number> = {
   Draft: 0.45,
   Upgrade: 0.72,
   Master: 1,
@@ -122,6 +122,10 @@ function buildEstimate(workspace: ProductionWorkspaceModel, selectedTier: MovieR
     savingsPercent: null,
     detail,
   });
+
+  if (selectedTier === "720p Standard") {
+    return unavailable("Use Create master pass on a shot to see its current 720p Standard price.");
+  }
 
   const recorded = cost?.recordedProviderCostUsd ?? null;
   const remaining = cost?.estimatedRemainingProviderCostUsd ?? null;
