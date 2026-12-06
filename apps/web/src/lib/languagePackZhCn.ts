@@ -40,6 +40,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { code: "module-untranslated", scope: "module", module: "movieQc", note: "0 of 6 keys; served by the English fallback." },
     ],
     coverage: [
+      { namespace: "movieLibrary", translated: 9, total: 9 },
       { namespace: "admin", translated: 63, total: 123 },
       { namespace: "bill", translated: 100, total: 100 },
       { namespace: "finance", translated: 54, total: 54 },
@@ -56,6 +57,15 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     ],
   },
   translations: {
+    "movieLibrary.saved": "已保存的电影",
+    "movieLibrary.new": "开始新电影",
+    "movieLibrary.resume": "继续",
+    "movieLibrary.empty": "已保存的电影会显示在这里。",
+    "movieLibrary.loading": "正在加载电影…",
+    "movieLibrary.error": "无法加载你的电影。",
+    "movieLibrary.openError": "无法打开这部电影。",
+    "movieLibrary.retry": "重试",
+    "movieLibrary.more": "显示更多电影",
     "admin.center": "管理中心",
     "admin.centerUsage": "用量与成本",
     "admin.centerUsageDescription": "按功能或工作区查看供应商成本、客户费用和用量。",

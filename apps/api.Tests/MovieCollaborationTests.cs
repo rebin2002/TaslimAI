@@ -23,6 +23,38 @@ public sealed class MovieCollaborationTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task Saved_movies_use_movie_ids_and_require_workspace_membership_and_movie_view()
+    {
+        using var owner = factory.CreateClient();
+        var ownerAuth = await Register(owner, "Library Owner");
+        var workspaceId = ownerAuth.PersonalWorkspace.Id;
+        var visible = await CreateMovie(owner, workspaceId, "My production");
+        var hidden = await CreateMovie(owner, workspaceId, "Private production");
+        var path = $"/api/workspaces/{workspaceId}/movies";
+
+        using var viewer = factory.CreateClient();
+        var viewerAuth = await Register(viewer, "Library Viewer");
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync(path)).StatusCode);
+        await AddWorkspaceMember(workspaceId, viewerAuth.User.Id);
+        Assert.Empty((await viewer.GetFromJsonAsync<JsonElement>(path)).EnumerateArray());
+
+        await SendWithCsrf<MovieTeamMemberDto>(owner, HttpMethod.Post, $"/api/movie-studio/projects/{visible.Project.Id}/collaboration/team", new
+        {
+            userId = viewerAuth.User.Id, role = MovieTeamRoles.Writer,
+        });
+        await SendWithCsrf<MovieTeamMemberDto>(owner, HttpMethod.Post, $"/api/movie-studio/projects/{hidden.Project.Id}/collaboration/team", new
+        {
+            userId = viewerAuth.User.Id, role = MovieTeamRoles.Writer,
+            permissionOverrides = new[] { new { permission = MoviePermissions.View, granted = false } },
+        });
+
+        var item = Assert.Single((await viewer.GetFromJsonAsync<JsonElement>(path)).EnumerateArray());
+        Assert.Equal(visible.Project.Id, item.GetProperty("id").GetGuid());
+        Assert.Equal("My production", item.GetProperty("title").GetString());
+        Assert.Equal(2, (await owner.GetFromJsonAsync<JsonElement>(path)).GetArrayLength());
+    }
+
+    [Fact]
     public async Task Full_movie_creates_human_owner_and_exposes_collaboration_foundation()
     {
         using var owner = factory.CreateClient();
