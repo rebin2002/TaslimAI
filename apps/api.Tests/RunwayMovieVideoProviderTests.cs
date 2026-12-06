@@ -472,6 +472,36 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.Empty(handler.Requests);
     }
 
+    [Theory]
+    [InlineData("16:9", "832:480")]
+    [InlineData("9:16", "480:832")]
+    public async Task Production_draft_submits_the_quoted_native_480p_model(string aspect, string ratio)
+    {
+        var handler = new RecordingHandler(_ => JsonResponse(JsonSerializer.Serialize(new { id = TaskId })));
+        var standard = CreateProvider(handler, EnabledOptions());
+        var draft = standard.ForProductionProfile("480p", "Fast");
+        Assert.Equal("wan3", draft.SceneClipPricingModelKey);
+        Assert.Equal("gen4.5", standard.SceneClipPricingModelKey);
+        Assert.True(draft.SupportsSceneClipCostIntent("480p", "480p", "Fast", "native", 4, aspect));
+        Assert.False(standard.SupportsSceneClipCostIntent("480p", "480p", "Fast", "native", 4, aspect));
+
+        var request = BoundSceneClipRequest(durationSeconds: 4, aspectRatio: aspect) with
+        {
+            SourceResolution = "480p", TargetResolution = "480p", QualityTier = "Fast",
+            SelectedProviderModelKey = "wan3"
+        };
+        await Assert.ThrowsAsync<MovieVideoProviderException>(() =>
+            draft.SubmitAsync(request with { SelectedProviderModelKey = "gen4.5" }, CancellationToken.None));
+        Assert.Empty(handler.Requests);
+        await draft.SubmitAsync(request, CancellationToken.None);
+        using var payload = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
+        Assert.Equal("wan3", payload.RootElement.GetProperty("model").GetString());
+        Assert.Equal(ratio, payload.RootElement.GetProperty("ratio").GetString());
+        Assert.Equal(4, payload.RootElement.GetProperty("duration").GetInt32());
+        Assert.False(payload.RootElement.GetProperty("audio").GetBoolean());
+        Assert.False(payload.RootElement.TryGetProperty("outputFormat", out _));
+    }
+
     [Fact]
     public async Task Approved_production_uses_the_same_compact_prompt_in_preview_queue_and_Runway_payload()
     {

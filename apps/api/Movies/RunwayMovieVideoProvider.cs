@@ -32,9 +32,16 @@ public sealed class RunwayMovieVideoProvider(
     private readonly MovieVideoOptions settings = options.Value;
 
     public string Key => "runway";
-    // Price against the same configured key serialized into the actual request.
-    // Only the verified Gen-4.5 native 720p baseline is represented in the payload.
-    public string? SceneClipPricingModelKey => string.IsNullOrWhiteSpace(settings.Model) ? null : settings.Model.Trim();
+    private bool Is480pDraft { get; init; }
+    private string Model => Is480pDraft ? "wan3" : settings.Model.Trim();
+    private string Resolution => Is480pDraft ? "480p" : "720p";
+    public string? SceneClipPricingModelKey => Is480pDraft ? Model : MovieStudioHelpers.Clean(settings.Model);
+    public IMovieVideoProvider ForProductionProfile(string? resolution, string? quality) =>
+        string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(resolution?.Trim(), "480p", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(quality?.Trim(), DirectorQualityLevels.Fast, StringComparison.OrdinalIgnoreCase)
+            ? new RunwayMovieVideoProvider(httpClient, Options.Create(settings), logger, urlPolicy) { Is480pDraft = true }
+            : this;
     public bool SupportsSceneClipCostIntent(
         string sourceResolution,
         string targetResolution,
@@ -42,9 +49,9 @@ public sealed class RunwayMovieVideoProvider(
         string processingPath,
         string aspectRatio) =>
         string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(sourceResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(targetResolution.Trim(), "720p", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(qualityTier.Trim(), DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(sourceResolution.Trim(), Resolution, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(targetResolution.Trim(), Resolution, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(qualityTier.Trim(), Is480pDraft ? DirectorQualityLevels.Fast : DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
         && string.Equals(processingPath.Trim(), "native", StringComparison.OrdinalIgnoreCase)
         && (string.Equals(aspectRatio.Trim(), "16:9", StringComparison.OrdinalIgnoreCase)
             || string.Equals(aspectRatio.Trim(), "9:16", StringComparison.OrdinalIgnoreCase));
@@ -74,9 +81,7 @@ public sealed class RunwayMovieVideoProvider(
     // so a near-limit prompt is rejected before usage can be reserved.
     public int SceneClipPromptFormattingOverheadCharacters => 97;
 
-    // Current BuildPayload sends fixed 1280:720 or 720:1280 and does not
-    // translate paid quality/upscale tiers. Permit only the unenhanced 720p
-    // baseline, never imply a higher resolution or quality instruction.
+    // Draft and Standard both generate native footage. Final assembly handles scaling.
     // This priced scene-clip contract does not carry a source-image capability.
     // Image-to-video remains a separate mode until its price intent is verified.
     public bool SupportsSceneClipSourceImageCostIntent => false;
@@ -221,7 +226,7 @@ public sealed class RunwayMovieVideoProvider(
             status.Currency ?? "USD",
             status.CostBasis ?? UsageCostBasis.Estimated,
             status.SafeMetadataJson,
-            settings.Model.Trim());
+            Model);
     }
 
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) =>
@@ -256,7 +261,9 @@ public sealed class RunwayMovieVideoProvider(
         // Quick Movie's image path historically skipped the Scene Clip model gate.
         // Until each configured model has a verified payload/quote contract,
         // reject other models before DNS or a potentially billable POST.
-        if (!string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
+            || (Is480pDraft && (request.Operation != MovieStudioOperations.SceneClip
+                || !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request))))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         if (string.Equals(request.Operation, MovieStudioOperations.SceneClip, StringComparison.OrdinalIgnoreCase)
             && MovieClipPricedIntent.IsNonDefaultPricedIntent(request)
@@ -297,7 +304,7 @@ public sealed class RunwayMovieVideoProvider(
         // Never submit a provider task for a profile this adapter cannot enact.
         if (request.Operation == MovieStudioOperations.SceneClip
             && (request.UpscalingRequested
-                // Runway's current payload has only a fixed 720p output ratio;
+                // Each selected production model has one explicitly priced native output;
                 // MasterResolution would otherwise be accepted then discarded.
                 || !string.IsNullOrWhiteSpace(request.MasterResolution)
                 || (MovieClipPricedIntent.HasSelectedPricingProvider(request)
@@ -325,19 +332,22 @@ public sealed class RunwayMovieVideoProvider(
 
         var ratio = request.AspectRatio.Trim() switch
         {
-            "16:9" => "1280:720",
-            "9:16" => "720:1280",
+            "16:9" => Is480pDraft ? "832:480" : "1280:720",
+            "9:16" => Is480pDraft ? "480:832" : "720:1280",
             _ => throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false),
         };
         var prompt = BuildPrompt(request);
         var common = new Dictionary<string, object?>
         {
-            ["model"] = settings.Model.Trim(),
+            ["model"] = Model,
             ["promptText"] = prompt,
             ["ratio"] = ratio,
             ["duration"] = request.DurationSeconds,
-            ["outputFormat"] = "mp4",
         };
+        if (Is480pDraft)
+            common["audio"] = false;
+        else
+            common["outputFormat"] = "mp4";
 
         if (!string.IsNullOrWhiteSpace(request.SourceImageUri))
         {

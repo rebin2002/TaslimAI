@@ -16,7 +16,7 @@ type MovieBudgetReadinessPanelProps = {
 };
 
 const tiers: Array<{ id: MovieResolutionTier; summary: string; detail: string; icon: typeof Film }> = [
-  { id: "Draft", summary: "Check rhythm and framing", detail: "Keep the next decision reversible.", icon: Film },
+  { id: "Draft", summary: "Generate at native 480p", detail: "Select a take, then scale it to 1080p in Exports.", icon: Film },
   { id: "720p Standard", summary: "Render at native 720p", detail: "Review the price for each shot before queuing it.", icon: Video },
   { id: "Upgrade", summary: "Review a working cut", detail: "Carry forward only what holds up.", icon: Sparkles },
   { id: "Master", summary: "Prepare selected material", detail: "Reserve for locked take decisions.", icon: Flag },
@@ -43,7 +43,7 @@ export function MovieBudgetReadinessPanel({ project, workspace, cost, selectedTi
           return (
             <button key={tier.id} type="button" className={`movie-budget-tier ${selected ? "is-selected" : ""}`} aria-pressed={selected} disabled={interactionLocked} onClick={() => onTierChange(tier.id)}>
               <span className="movie-budget-tier-icon"><tier.icon size={15} /></span>
-              <span className="movie-budget-tier-copy"><strong>{tier.id}</strong><small>{tier.summary}</small><em>{tier.detail}</em></span>
+              <span className="movie-budget-tier-copy"><strong>{tier.id === "Draft" ? "480p Draft" : tier.id}</strong><small>{tier.summary}</small><em>{tier.detail}</em></span>
               {recommended && <span className="movie-budget-recommended">Next sensible step</span>}
               {selected && <Check className="movie-budget-tier-check" size={14} aria-hidden="true" />}
             </button>

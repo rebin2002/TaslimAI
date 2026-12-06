@@ -814,6 +814,9 @@ public interface IMovieVideoProvider
     // Exact adapter model used for priced SceneClip requests. Unknown providers
     // remain unpriceable by default; callers must not fan out across model rows.
     string? SceneClipPricingModelKey => null;
+    // Production can select a distinct model for a draft. Legacy operations
+    // and providers without priced variants keep their configured adapter.
+    IMovieVideoProvider ForProductionProfile(string? resolution, string? quality) => this;
     bool IsAvailable { get; }
     IReadOnlyCollection<string> SupportedOperations { get; }
     // Unknown adapters fail closed at legacy scene/shot admission. Implementations
