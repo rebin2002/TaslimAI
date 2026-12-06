@@ -117,7 +117,7 @@ public sealed class MovieProductionGenerationOrchestrator(
     MovieCollaborationAccess collaboration,
     IGenerationJobService jobs,
     IMovieCharacterContinuityService continuity,
-    IMovieVideoProvider provider,
+    IMovieVideoProvider configuredProvider,
     IMovieGenerationCostEstimator costEstimator,
     IGenerationCostGuardrailService costGuardrails,
     IMovieProductionPreflightService productionPreflight,
@@ -178,6 +178,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         // not the total movie duration. Fail before cost preflight, continuity
         // persistence, clip/job creation or any usage reservation.
         var plan = BuildPlan(shot, request);
+        var provider = configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier);
         ValidateProductionClipAdmission(provider, durationSeconds, plan.SourceResolution,
             plan.TargetResolution, plan.QualityTier, plan.ProcessingPath,
             shot.Scene.MovieProject.AspectRatio);
@@ -801,6 +802,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         MovieGenerationInput? input = null;
         try { input = JsonSerializer.Deserialize<MovieGenerationInput>(existingJob.InputJson); } catch (JsonException) { }
         var expectedQuoteFingerprint = request.ExpectedQuoteFingerprint?.Trim();
+        var provider = configuredProvider.ForProductionProfile(request.TargetResolution, request.QualityTier);
         var currentProviderModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
         // One key cannot adopt a different creative request, amount, adapter, model, or retry source.
         if (input is null || !MatchesProductionReplay(input, shot, request)

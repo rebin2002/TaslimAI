@@ -243,7 +243,7 @@ public sealed class MovieProductionPreflightService(
     MovieCollaborationAccess collaboration,
     IMovieProductionReferencePackageService references,
     IMovieCharacterContinuityService continuity,
-    IMovieVideoProvider provider,
+    IMovieVideoProvider configuredProvider,
     IMovieGenerationCostEstimator costEstimator,
     IGenerationCostGuardrailService costGuardrails) : IMovieProductionPreflightService
 {
@@ -261,6 +261,7 @@ public sealed class MovieProductionPreflightService(
             return null;
 
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, request.TargetResolution, request.QualityTier);
+        var provider = configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier);
         var package = await references.GetForShotAsync(userId, shotId, cancellationToken);
         var readiness = MovieShotReadiness.Evaluate(shot);
         var versions = shot.ProductionVersions;

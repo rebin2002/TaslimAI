@@ -668,6 +668,12 @@ public sealed class MovieVideoGenerationJobHandler(
                     "The original video provider is unavailable for read-only recovery.");
             executionProvider = originalProvider;
         }
+        // Recreate the approved shot's model-specific adapter for both submission
+        // and polling. The pinned provider/model and cost intent are checked below.
+        if (input.SourceProductionVersionId.HasValue && input.SelectedProviderModelKey is not null
+            && input.Operation == MovieStudioOperations.SceneClip)
+            executionProvider = executionProvider.ForProductionProfile(input.TargetResolution, input.QualityTier);
+
         // Provider availability is an independent service condition, not a price
         // intent failure. Preserve the stable provider-disabled error before
         // requiring trusted quote fields for fresh submissions.

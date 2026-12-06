@@ -256,9 +256,12 @@ function checkpoint(): MovieProductionCheckpoint {
 }
 
 describe("Movie production quote confirmation", () => {
-  it("quotes and queues the selected native 720p Standard pass only after confirmation", async () => {
+  it.each([
+    ["480p Draft", "480p", "Fast"],
+    ["720p Standard", "720p", "Standard"],
+  ] as const)("quotes and queues the selected %s pass only after confirmation", async (label, targetResolution, qualityTier) => {
     localeHarness.packId = "en";
-    const intent = { targetResolution: "720p", qualityTier: "Standard" } as const;
+    const intent = { targetResolution, qualityTier };
     const getPreflight = vi.spyOn(api, "getMovieProductionPreflight").mockResolvedValue(quotePreflight(intent));
     const queueRender = vi.spyOn(api, "queueMovieProductionRender").mockResolvedValue({
       job: { id: "job" }, clipId: "clip", version: { id: "version" },
@@ -269,7 +272,7 @@ describe("Movie production quote confirmation", () => {
       project, completionPercent: 0, onRefresh: async () => project,
     }));
 
-    const tier = buttonWithText(container, "720p Standard");
+    const tier = buttonWithText(container, label);
     await act(async () => { tier.click(); });
     expect(tier.getAttribute("aria-pressed")).toBe("true");
     expect(getPreflight).not.toHaveBeenCalled();

@@ -33,9 +33,9 @@ export type MovieResolutionPlan = {
 const tierDetails: Record<MovieResolutionTier, Omit<MovieResolutionTierPlan, "estimate" | "estimateDetail">> = {
   Draft: {
     id: "Draft",
-    title: "Draft",
-    summary: "Check rhythm and framing first.",
-    detail: "A lightweight working pass for creative decisions before you commit to a master.",
+    title: "480p Draft",
+    summary: "Generate a native 480p take.",
+    detail: "Select the take you want to keep, then scale it to 1080p in Exports.",
   },
   "720p Standard": {
     id: "720p Standard",
