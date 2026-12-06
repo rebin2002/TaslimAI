@@ -314,6 +314,68 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
         Assert.Single(reopened.PropPhotos);
     }
 
+    [Fact]
+    public async Task Approved_planning_frame_can_be_replaced_with_a_reviewed_image_from_the_linked_project()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, "Source Frame Editor");
+        var movie = (await CreateMovie(client, auth.PersonalWorkspace.Id, "Source film")).Project;
+        var other = (await CreateMovie(client, auth.PersonalWorkspace.Id, "Other film")).Project;
+        var image = Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAdQslqUtv+BiOh/AAA=");
+        var file = await UploadPropPhoto(client, movie, image);
+        var foreign = await UploadPropPhoto(client, other, image);
+        var scene = await SendJson<MovieSceneDto>(client, HttpMethod.Post, $"/api/movie-studio/projects/{movie.Id}/scenes", new { title = "Welcome", summary = "Close on the brand." });
+        var shot = await SendJson<MovieShotDto>(client, HttpMethod.Post, $"/api/movie-studio/scenes/{scene.Id}/shots", new { description = "Brand end card" });
+        var path = $"/api/movie-studio/shots/{shot.Id}/production/versions";
+        var board = await SendJson<MovieProductionVersionDto>(client, HttpMethod.Post, path, new { stage = "StoryboardCandidate" });
+        async Task Approve(Guid id)
+        {
+            await SendJson<MovieProductionVersionDto>(client, HttpMethod.Post,
+                $"/api/movie-studio/production/versions/{id}/review", new { approve = true });
+        }
+        await Approve(board.Id);
+        var original = await SendJson<MovieProductionVersionDto>(client, HttpMethod.Post, path, new { stage = "ProductionKeyframe", sourceVersionId = board.Id });
+        await Approve(original.Id);
+        object Photo(Guid id) => new { stage = "ProductionKeyframe", sourceVersionId = board.Id, projectPhotoFileId = id };
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrf(client, HttpMethod.Post, path, Photo(foreign))).StatusCode);
+        var frame = await SendJson<MovieProductionVersionDto>(client, HttpMethod.Post, path, Photo(file));
+        Assert.NotNull(frame.AssetId);
+        Assert.Null(frame.GenerationJobId);
+        Assert.Equal("PendingApproval", frame.Status);
+        Assert.Equal(frame.Id, (await SendJson<MovieProductionVersionDto>(client, HttpMethod.Post, path, Photo(file))).Id);
+        await Approve(frame.Id);
+        var package = await client.GetFromJsonAsync<MovieProductionReferencePackageDto>($"/api/movie-studio/shots/{shot.Id}/production-references");
+        Assert.Equal(frame.AssetId, package!.Keyframe!.AssetId);
+        Assert.DoesNotContain(package.Warnings, warning => warning.Code == "approved_keyframe_blocking_asset_missing");
+        var saved = await client.GetFromJsonAsync<MovieShotProductionDto>($"/api/movie-studio/shots/{shot.Id}/production");
+        Assert.Contains(saved!.Versions, item => item.Id == original.Id && item.IsLocked);
+
+        var generationPath = $"/api/movie-studio/shots/{shot.Id}/production/keyframe";
+        client.DefaultRequestHeaders.Add("Idempotency-Key", "source-image-retry");
+        var input = new { sourceStoryboardVersionId = board.Id, label = "Reviewed generated image" };
+        var generated = await SendJson<MovieKeyframeGenerationResponse>(client, HttpMethod.Post, generationPath, input);
+        var replay = await SendJson<MovieKeyframeGenerationResponse>(client, HttpMethod.Post, generationPath, input);
+        Assert.Equal(generated.Version.Id, replay.Version.Id);
+        Assert.Equal(generated.Job.Id, replay.Job.Id);
+        Guid imageAssetId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var job = await db.GenerationJobs.SingleAsync(item => item.Id == generated.Job.Id);
+            job.Status = GenerationJobStatus.Succeeded;
+            var output = new Asset { Id = Guid.NewGuid(), WorkspaceId = movie.WorkspaceId, ProjectId = movie.ProjectId,
+                CreatedByUserId = job.CreatedByUserId, StoredFileId = file, SourceGenerationJobId = job.Id,
+                AssetType = AssetTypes.Image, Status = AssetStatus.Active, Name = "Synthetic test output", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
+            db.Assets.Add(output);
+            await db.SaveChangesAsync();
+            imageAssetId = output.Id;
+        }
+        await Approve(generated.Version.Id);
+        var generatedPackage = await client.GetFromJsonAsync<MovieProductionReferencePackageDto>($"/api/movie-studio/shots/{shot.Id}/production-references");
+        Assert.Equal(imageAssetId, generatedPackage!.Keyframe!.AssetId);
+        Assert.DoesNotContain(generatedPackage.Warnings, warning => warning.Code == "approved_keyframe_blocking_asset_missing");
+    }
+
     private static async Task<Guid> UploadPropPhoto(HttpClient client, MovieStudioProjectDto movie, byte[] image)
     {
         var csrf = await client.GetFromJsonAsync<JsonElement>("/api/auth/csrf");

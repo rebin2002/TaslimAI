@@ -57,7 +57,7 @@ public interface IMovieStudioService
     Task<MovieSceneShotPlanDto?> ArchiveShotAsync(Guid userId, Guid shotId, CancellationToken cancellationToken);
     Task<MovieShotProductionDto?> GetShotProductionAsync(Guid userId, Guid shotId, CancellationToken cancellationToken);
     Task<MovieProductionVersionDto?> CreateProductionVersionAsync(Guid userId, Guid shotId, MovieProductionVersionRequest request, CancellationToken cancellationToken);
-    Task<MovieKeyframeGenerationResponse?> QueueKeyframeGenerationAsync(Guid userId, Guid shotId, MovieKeyframeGenerationRequest request, CancellationToken cancellationToken);
+    Task<MovieKeyframeGenerationResponse?> QueueKeyframeGenerationAsync(Guid userId, Guid shotId, MovieKeyframeGenerationRequest request, CancellationToken cancellationToken, string? idempotencyKey = null);
     Task<MovieProductionVersionDto?> SelectKeyframeAsync(Guid userId, Guid versionId, CancellationToken cancellationToken);
     Task<MovieProductionVersionDto?> ReviewProductionVersionAsync(Guid userId, Guid versionId, MovieProductionReviewRequest request, CancellationToken cancellationToken);
     Task<MovieSelectiveRegenerationResponse?> CreateRegenerationRequestAsync(Guid userId, Guid shotId, MovieRegenerationRequestInput request, CancellationToken cancellationToken, string? idempotencyKey = null);
@@ -597,7 +597,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         var referenceAssetId = request.ReferenceAssetId;
         if (request.ProjectPhotoFileId is Guid fileId)
-            referenceAssetId = await ResolvePropPhotoAsync(movie, fileId, cancellationToken);
+            referenceAssetId = await ResolveProjectPhotoAsync(movie, fileId, cancellationToken);
         else if (referenceAssetId.HasValue)
         {
             if (!await db.Assets.Where(Taslim.Api.Assets.AssetVisibility.ForWorkspaceMember(userId))
@@ -628,7 +628,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         return ToDto(prop);
     }
 
-    private async Task<Guid> ResolvePropPhotoAsync(MovieProject movie, Guid fileId, CancellationToken cancellationToken)
+    private async Task<Guid> ResolveProjectPhotoAsync(MovieProject movie, Guid fileId, CancellationToken cancellationToken)
     {
         // Serialize first-time links from two props to the same upload. The asset and prop
         // are committed together. A refused edit cannot leave an orphan in the library.
@@ -972,6 +972,32 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var stage = request.Stage?.Trim() ?? string.Empty;
         var workflowError = MovieProductionWorkflow.ValidateVersionCreation(stage, source);
         if (workflowError is not null) throw new MovieProductionValidationException("PRODUCTION_STAGE_INVALID", workflowError);
+        await using var photoTransaction = request.ProjectPhotoFileId.HasValue && db.Database.IsRelational()
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        if (request.ProjectPhotoFileId is Guid projectPhotoId)
+        {
+            if (stage != MovieProductionStages.ProductionKeyframe || request.AssetId.HasValue
+                || request.GenerationJobId.HasValue || request.FirstFrameAssetId.HasValue || request.LastFrameAssetId.HasValue)
+                throw new MovieProductionValidationException("SOURCE_FRAME_FILE_INVALID", "Choose one project image for the source frame.");
+            await MovieShotPlanningWriteCoordination.LockAsync(db, [shotId], cancellationToken);
+            try
+            {
+                request.AssetId = await ResolveProjectPhotoAsync(shot.Scene.MovieProject, projectPhotoId, cancellationToken);
+            }
+            catch (MovieStudioValidationException exception)
+            {
+                throw new MovieProductionValidationException("SOURCE_FRAME_FILE_UNAVAILABLE", exception.Message);
+            }
+            // The normal version validation reads this asset from the database.
+            // A later validation failure rolls the new link back with the version.
+            await db.SaveChangesAsync(cancellationToken);
+            var latestFrame = await db.MovieProductionVersions.AsNoTracking()
+                .Where(item => item.MovieShotId == shotId && item.Stage == MovieProductionStages.ProductionKeyframe)
+                .OrderByDescending(item => item.VersionNumber).FirstOrDefaultAsync(cancellationToken);
+            if (latestFrame is not null && latestFrame.AssetId == request.AssetId && latestFrame.SourceVersionId == source?.Id
+                && latestFrame.Status == MovieProductionVersionStatuses.PendingApproval && latestFrame.CompositionJson == request.CompositionJson.Trim())
+                return ToDto(latestFrame);
+        }
         var assetIds = new Dictionary<Guid, string>();
         if (request.AssetReferences is { Count: > 64 })
             throw new MovieProductionValidationException("PRODUCTION_ASSET_REFERENCES_TOO_MANY", "A production version can contain at most 64 asset references.");
@@ -1031,7 +1057,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var now = DateTime.UtcNow;
         var version = new MovieProductionVersion
         {
-            Id = request.VersionId ?? Guid.NewGuid(), MovieShotId = shotId, VersionNumber = shot.ProductionVersions.Count == 0 ? 1 : shot.ProductionVersions.Max(item => item.VersionNumber) + 1,
+            Id = request.VersionId ?? Guid.NewGuid(), MovieShotId = shotId, VersionNumber = (await db.MovieProductionVersions.Where(item => item.MovieShotId == shotId).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1,
             Stage = stage, Status = MovieProductionVersionStatuses.PendingApproval, Label = CleanBounded(request.Label, 160), CompositionJson = request.CompositionJson.Trim(),
             RegenerationMetadataJson = request.RegenerationMetadataJson?.Trim(), StageProvenanceJson = request.StageProvenanceJson?.Trim(), ContinuitySnapshotReferenceJson = continuityReference, CinematographyReferenceJson = cinematographyReference, SourceVersionId = source?.Id,
             GenerationJobId = request.GenerationJobId, AssetId = request.AssetId, FirstFrameAssetId = request.FirstFrameAssetId, LastFrameAssetId = request.LastFrameAssetId,
@@ -1051,10 +1077,11 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             shot.ProductionStage = stage;
         shot.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
+        if (photoTransaction is not null) await photoTransaction.CommitAsync(cancellationToken);
         return ToDto(version);
     }
 
-    public async Task<MovieKeyframeGenerationResponse?> QueueKeyframeGenerationAsync(Guid userId, Guid shotId, MovieKeyframeGenerationRequest request, CancellationToken cancellationToken)
+    public async Task<MovieKeyframeGenerationResponse?> QueueKeyframeGenerationAsync(Guid userId, Guid shotId, MovieKeyframeGenerationRequest request, CancellationToken cancellationToken, string? idempotencyKey = null)
     {
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject)
@@ -1074,7 +1101,24 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         if (request.RegenerationMetadataJson is { Length: > 8_000 } || request.RegenerationMetadataJson is not null && !MovieProductionWorkflow.IsJsonObject(request.RegenerationMetadataJson))
             throw new MovieProductionValidationException("PRODUCTION_REGENERATION_METADATA_INVALID", "RegenerationMetadataJson must be a JSON object of 8,000 characters or fewer.");
 
-        var versionId = Guid.NewGuid();
+        var key = MovieStudioClipIdempotency.NormalizeKey(idempotencyKey);
+        var versionId = key is null ? Guid.NewGuid() : new Guid(SHA256.HashData(
+            Encoding.UTF8.GetBytes($"movie.source-frame:{userId:N}:{key}")).AsSpan(0, 16));
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+        await MovieShotPlanningWriteCoordination.LockAsync(db, [shotId], cancellationToken);
+        if (key is not null)
+        {
+            var existing = await db.MovieProductionVersions.AsNoTracking().Include(item => item.GenerationJob)
+                .SingleOrDefaultAsync(item => item.Id == versionId, cancellationToken);
+            if (existing is not null)
+            {
+                if (existing.MovieShotId != shotId || existing.SourceVersionId != source.Id
+                    || existing.CompositionJson != composition || existing.Label != CleanBounded(request.Label, 160)
+                    || existing.RegenerationMetadataJson != request.RegenerationMetadataJson?.Trim() || existing.GenerationJob is null)
+                    throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED", "This request already belongs to another source image.");
+                return new MovieKeyframeGenerationResponse(ToDto(existing), GenerationJobContractMapper.ToMovieDto(existing.GenerationJob));
+            }
+        }
         var description = $"Shot {shot.Sequence}: {shot.Description}. Composition: {composition}";
         if (description.Length > 4_000) description = description[..4_000];
         var imageInput = new ImageGenerationInput(
@@ -1102,7 +1146,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             RegenerationMetadataJson = request.RegenerationMetadataJson,
             StageProvenanceJson = JsonSerializer.Serialize(new { schemaVersion = 1, workflow = "storyboard_to_keyframe", sourceVersionId = source.Id, generationJobId = job.Id }),
         }, cancellationToken);
-        return version is null ? null : new MovieKeyframeGenerationResponse(version, GenerationJobContractMapper.ToMovieDto(job));
+        if (version is null) return null;
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        return new MovieKeyframeGenerationResponse(version, GenerationJobContractMapper.ToMovieDto(job));
     }
 
     public async Task<MovieProductionVersionDto?> SelectKeyframeAsync(Guid userId, Guid versionId, CancellationToken cancellationToken)
@@ -2842,6 +2888,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     }
 
     private IQueryable<MovieProject> Query() => db.MovieProjects.AsNoTracking().AsSplitQuery()
+        .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.ProductionVersions)
+            .ThenInclude(version => version.GenerationJob).ThenInclude(job => job!.Assets)
         .Include(item => item.Guide)
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.ProductionComplexityAssessments)
