@@ -34,6 +34,36 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
     }
 
     [Fact]
+    public async Task Saving_a_completed_pass_twice_returns_one_playable_take_in_the_reopened_project()
+    {
+        using var client = factory.CreateClient();
+        var movie = await MovieOperationalFixtures.CreateFullMovieAsync(client);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var project = await db.MovieProjects.SingleAsync(row => row.Id == movie.Project.Project.Id);
+        var job = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = project.WorkspaceId, ProjectId = project.ProjectId,
+            CreatedByUserId = movie.Owner.User.Id, JobType = GenerationJobTypes.MovieClipGenerate, Status = GenerationJobStatus.Succeeded };
+        var asset = new Asset { Id = Guid.NewGuid(), WorkspaceId = project.WorkspaceId, ProjectId = project.ProjectId,
+            CreatedByUserId = movie.Owner.User.Id, SourceGenerationJobId = job.Id, Name = "Completed pass", AssetType = AssetTypes.Video };
+        var version = new MovieProductionVersion { Id = Guid.NewGuid(), MovieShotId = movie.Shot.Id,
+            Stage = MovieProductionStages.ProductionRender, CreatedByUserId = movie.Owner.User.Id, GenerationJobId = job.Id,
+            AssetId = asset.Id, VersionNumber = 1, Status = MovieProductionVersionStatuses.PendingApproval };
+        db.AddRange(job, asset, version);
+        await db.SaveChangesAsync();
+
+        var route = $"/api/movie-studio/production/versions/{version.Id}/take";
+        var first = await MovieOperationalFixtures.PostAsync<MovieV2TakeDto>(client, route, new { label = "Master take" });
+        var second = await MovieOperationalFixtures.PostAsync<MovieV2TakeDto>(client, route, new { label = "Master take" });
+        Assert.Equal(first.Id, second.Id);
+        var reopened = await client.GetFromJsonAsync<MovieStudioProjectDto>($"/api/movie-studio/projects/{project.Id}");
+        var shot = Assert.Single(reopened!.Scenes.SelectMany(scene => scene.Shots), row => row.Id == movie.Shot.Id);
+        var saved = Assert.Single(shot.Takes, row => row.GenerationJobId == job.Id);
+        Assert.Equal(first.Id, saved.Id);
+        Assert.Equal(asset.Id, saved.AssetId);
+        Assert.Equal(MovieTakeStatuses.Succeeded, saved.Status);
+    }
+
+    [Fact]
     public async Task Storyboard_first_flow_persists_provenance_and_does_not_create_a_video_job()
     {
         using var client = factory.CreateClient();

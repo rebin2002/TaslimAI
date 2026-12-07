@@ -6,6 +6,7 @@ import type {
   MovieProject,
   MovieTake,
 } from "@/lib/api";
+import { translate } from "@/lib/i18n";
 import type { MovieRenderIntent } from "@/lib/movieProductionResolution";
 
 export type ProductionWorkspaceFilter = "all" | "needs-review" | "ready" | "blocked";
@@ -99,17 +100,21 @@ function latestVersion(versions: MovieProductionVersion[], predicate: (version: 
   return [...versions].filter(predicate).sort((left, right) => right.versionNumber - left.versionNumber)[0] ?? null;
 }
 
+export function playableShotTakes(shot: ProductionWorkspaceShot["shot"]) {
+  return (shot.takes ?? []).filter(take => Boolean(take.assetId));
+}
+
 function isReadyTake(take: MovieTake | null) {
-  return Boolean(take && take.assetId && ["Ready", "Approved", "Selected"].includes(take.status));
+  return Boolean(take && take.assetId && ["Ready", "Succeeded", "Approved", "Selected"].includes(take.status));
 }
 
 function shotPlanReady(shot: ProductionWorkspaceShot["shot"]) {
   return shot.readiness.ready || ["ReadyForStoryboard", "Storyboard", "Production"].includes(shot.planState);
 }
 
-function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorkspaceShot["shot"]): ProductionWorkspaceShot {
+function buildShot(t: (key: string) => string, scene: MovieProject["scenes"][number], shot: ProductionWorkspaceShot["shot"]): ProductionWorkspaceShot {
   const versions = [...(shot.productionVersions ?? [])].sort((left, right) => right.versionNumber - left.versionNumber);
-  const takes = [...(shot.takes ?? [])].sort((left, right) => right.versionNumber - left.versionNumber);
+  const takes = playableShotTakes(shot).sort((left, right) => right.versionNumber - left.versionNumber);
   const storyboard = latestVersion(versions, (version) => ["ApprovedStoryboard", "StoryboardCandidate"].includes(version.stage) && version.status === "Approved");
   const keyframe = latestVersion(versions, (version) => ["ApprovedKeyframe", "ProductionKeyframe"].includes(version.stage) && version.status === "Approved");
   const pendingKeyframe = latestVersion(versions, (version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval" && version.versionNumber > (keyframe?.versionNumber ?? 0));
@@ -117,7 +122,9 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
   const render = latestVersion(versions, (version) => version.stage === "ProductionRender");
   const selectedTake = takes.find((take) => Boolean(take.selectedAt)) ?? null;
   const finalTake = takes.find((take) => Boolean(take.finalizedAt)) ?? null;
-  const recoveredTake = takes.find(take => take.assetId && take.generationJobId && take.generationJobId === render?.generationJobId && render.execution?.status === "Failed");
+  const savedRenderTake = takes.find(take => take.generationJobId && take.generationJobId === render?.generationJobId);
+  const recoveredTake = savedRenderTake && render?.execution?.status === "Failed";
+  const renderPhase = activeRenderPhase(render?.execution);
   const failedRender = render?.execution?.status === "Failed" && !recoveredTake;
   const cancelledRender = render?.execution?.status === "Cancelled";
 
@@ -139,7 +146,11 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
   } else if (render?.execution?.status === "Succeeded") {
     readiness = "needs-review";
     readinessLabel = "Take needs review";
-    nextAction = "Save the render as a candidate take";
+    nextAction = savedRenderTake ? t("movieRender.reviewSaved") : "Save the render as a candidate take";
+  } else if (renderPhase) {
+    readiness = "in-progress";
+    readinessLabel = t(`movieRender.${renderPhase}`);
+    nextAction = t("movieRender.autoUpdate");
   } else if (cancelledRender) {
     readiness = "needs-review";
     readinessLabel = "Pass was cancelled";
@@ -186,9 +197,15 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
   };
 }
 
-export function buildMovieProductionWorkspaceModel(project: MovieProject): ProductionWorkspaceModel {
+export function activeRenderPhase(execution: MovieProductionVersion["execution"] | undefined) {
+  if (execution?.status === "Queued" || execution?.status === "Pending") return "queued";
+  if (execution?.status === "Running") return "rendering";
+  return null;
+}
+
+export function buildMovieProductionWorkspaceModel(project: MovieProject, t = (key: string) => translate("en", key)): ProductionWorkspaceModel {
   const shots = project.scenes
-    .flatMap((scene) => scene.shots.map((shot) => buildShot(scene, shot)))
+    .flatMap((scene) => scene.shots.map((shot) => buildShot(t, scene, shot)))
     .sort((left, right) => left.sceneSequence - right.sceneSequence || left.shot.sequence - right.shot.sequence);
   const timeline = project.scenes.map((scene) => {
     const sceneShots = shots.filter((item) => item.sceneId === scene.id);

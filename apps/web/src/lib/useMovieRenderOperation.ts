@@ -46,7 +46,7 @@ function matchesTarget(value: unknown, target: RenderTarget): value is Operation
     && typeof input.expectedQuoteFingerprint === "string" && Boolean(input.expectedQuoteFingerprint.trim());
 }
 
-function receiptVersionId(receipt: unknown) {
+export function receiptVersionId(receipt: unknown) {
   if (!receipt || typeof receipt !== "object") return null;
   const version = (receipt as { version?: unknown }).version;
   if (!version || typeof version !== "object") return null;
