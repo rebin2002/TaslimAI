@@ -557,6 +557,7 @@ public sealed class MovieClipDurationAdmissionTests : IClassFixture<MovieClipDur
         Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
         var preflight = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
         var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(preflight.PriceIntent);
+        provider.SupportsProductionShotPrompt = false; // Exercise the legacy structured-prompt capacity at submission.
         var countBefore = await db.UsageTransactions.CountAsync();
         var versionCountBefore = await db.MovieProductionVersions.CountAsync();
 
