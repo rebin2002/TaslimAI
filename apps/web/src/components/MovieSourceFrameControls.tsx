@@ -25,6 +25,8 @@ export function MovieSourceFrameControls({ movie, item, disabled, onAction, adap
   const frame = item.pendingKeyframe ?? item.keyframe;
   const assetId = frame?.assetId ?? frame?.firstFrameAssetId ?? frame?.lastFrameAssetId ?? frame?.execution?.assetId;
   const status = frame?.execution?.status;
+  const approvedPhoto = item.keyframe?.assetId && !item.keyframe.generationJobId
+    && item.keyframe.sourceVersionId === storyboard?.id ? item.keyframe : null;
   const generating = Boolean(frame?.generationJobId && !assetId && !["Failed", "Cancelled", "Succeeded"].includes(status ?? ""));
   const canReview = Boolean(assetId && item.pendingKeyframe && (!frame?.generationJobId || status === "Succeeded"));
 
@@ -54,6 +56,13 @@ export function MovieSourceFrameControls({ movie, item, disabled, onAction, adap
       frame.execution?.errorCode === "GENERATION_RESERVATION_REQUIRED" ? "movieFrame.reservationFailed" : "movieFrame.missing",
     )}</p>}
     <div className="movie-source-frame-actions">
+      {approvedPhoto && (!item.pendingKeyframe || status === "Failed" || status === "Cancelled") &&
+        <button type="button" className="movie-workspace-button is-primary" disabled={disabled || generating}
+          onClick={() => void onAction(item.shot.id + ":keyframe-reference", () => adapter.createKeyframe(
+            item.shot.id, storyboard.id, storyboard.compositionJson,
+            item.shot.id + "/" + (frame?.id ?? approvedPhoto.id) + "/ref", approvedPhoto.id))}>
+          <WandSparkles size={14} /> {t("movieFrame.generateFromPhoto")}
+        </button>}
       <button type="button" className="movie-workspace-button is-secondary" disabled={disabled || generating}
         onClick={() => void onAction(item.shot.id + ":keyframe", () => adapter.createKeyframe(
           item.shot.id, storyboard.id, storyboard.compositionJson, item.shot.id + "/" + (frame?.id ?? storyboard.id)))}>

@@ -42,7 +42,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     coverage: [
       { namespace: "boardNav", translated: 13, total: 13 },
       { namespace: "movieNav", translated: 19, total: 19 },
-      { namespace: "movieFrame", translated: 16, total: 16 },
+      { namespace: "movieFrame", translated: 17, total: 17 },
       { namespace: "movieRender", translated: 9, total: 9 },
       { namespace: "movieLibrary", translated: 9, total: 9 },
       { namespace: "admin", translated: 63, total: 123 },
@@ -82,6 +82,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     "movieNav.timeline": "时间线就绪情况",
     "movieFrame.source": "源图像",
     "movieFrame.generate": "生成源图像",
+    "movieFrame.generateFromPhoto": "用已批准的照片生成场景",
     "movieFrame.choose": "从项目文件中选择",
     "movieFrame.approve": "批准源帧",
     "movieFrame.generating": "正在生成源图像…",

@@ -57,7 +57,9 @@ const stageOrder = stageRail.map((item) => item.id);
 
 function createApiAdapter(): MovieProductionWorkspaceAdapter {
   return {
-    createKeyframe: (shotId, sourceVersionId, compositionJson, operationKey) => api.generateMovieKeyframe(shotId, { sourceStoryboardVersionId: sourceVersionId, compositionJson, label: "Source frame" }, operationKey),
+    createKeyframe: (shotId, sourceVersionId, compositionJson, operationKey, referenceFrameVersionId) =>
+      api.generateMovieKeyframe(shotId, { sourceStoryboardVersionId: sourceVersionId, compositionJson, label: "Source frame",
+        ...(referenceFrameVersionId ? { referenceFrameVersionId } : {}) }, operationKey),
     reviewVersion: (versionId, input) => api.reviewMovieProductionVersion(versionId, input),
     createMotionPreview: (shotId, sourceVersionId) => api.createMovieMotionPreview(shotId, { sourceVersionId, label: "Motion check" }),
     queueRender: (shotId, sourceVersionId, retry, intent, priceIntent, idempotencyKey) => {

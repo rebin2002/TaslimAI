@@ -10,6 +10,7 @@ public sealed class ImageGenerationOptions
     public int ProviderTimeoutSeconds { get; set; } = 150;
     public int MaxPromptCharacters { get; set; } = 4_000;
     public int MaxTitleCharacters { get; set; } = 160;
+    public int EstimatedReferenceImageTokens { get; set; } = 4096;
     public int MaxImagesPerJob { get; set; } = 1;
     public int MaxOutputBytes { get; set; } = 10 * 1_048_576;
 public int MaxImageDimension { get; set; } = 16_384;

@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -279,6 +280,38 @@ public sealed class ImageGenerationUnitTests
         {
             CallCount++;
             throw new InvalidOperationException("The provider must not be called for an invalid persisted request.");
+        }
+    }
+
+    [Fact]
+    public async Task Approved_photo_is_posted_as_the_edit_image_with_the_shot_directions()
+    {
+        using var http = new HttpClient(new PhotoEditHandler());
+        var provider = CreateProvider(http);
+        var input = new ImageGenerationInput("Place the refrigerator beside the kitchen island.", "product", "landscape", "standard",
+            null, null, null, null, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())
+            { ReferenceImage = new ImageReferenceContent(Png, "image/png", "png") };
+        var result = await provider.GenerateAsync(input, new TaslimImagePromptBuilder().Build(input));
+        Assert.Equal(Png, result.Content.ToArray());
+        Assert.DoesNotContain(Convert.ToBase64String(Png), System.Text.Json.JsonSerializer.Serialize(input));
+    }
+
+    private sealed class PhotoEditHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/v1/images/edits", request.RequestUri!.AbsolutePath);
+            var parts = Assert.IsType<MultipartFormDataContent>(request.Content)
+                .ToDictionary(part => part.Headers.ContentDisposition!.Name!.Trim('"'));
+            Assert.Equal(Png, await parts["image"].ReadAsByteArrayAsync(token));
+            Assert.Equal("image/png", parts["image"].Headers.ContentType!.MediaType);
+            Assert.Contains("refrigerator beside the kitchen island", await parts["prompt"].ReadAsStringAsync(token));
+            Assert.Equal("1536x1024", await parts["size"].ReadAsStringAsync(token));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { data = new[] { new { b64_json = Convert.ToBase64String(Png) } } }),
+            };
         }
     }
 

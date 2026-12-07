@@ -267,7 +267,7 @@ export function matchesProductionFilter(item: ProductionWorkspaceShot, filter: P
 }
 
 export type MovieProductionWorkspaceAdapter = {
-  createKeyframe: (shotId: string, sourceVersionId: string, compositionJson: string, operationKey?: string) => Promise<unknown>;
+  createKeyframe: (shotId: string, sourceVersionId: string, compositionJson: string, operationKey?: string, referenceFrameVersionId?: string) => Promise<unknown>;
   reviewVersion: (versionId: string, input: MovieProductionReviewInput) => Promise<unknown>;
   createMotionPreview: (shotId: string, sourceVersionId: string) => Promise<unknown>;
   queueRender: (shotId: string, sourceVersionId: string, retry: boolean, intent: MovieRenderIntent, priceIntent: MovieProductionPriceIntent, idempotencyKey: string) => Promise<unknown>;
