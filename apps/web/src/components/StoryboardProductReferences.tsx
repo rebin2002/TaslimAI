@@ -13,12 +13,17 @@ type Props = {
   usages: MovieWorldUsage[];
   canEdit: boolean;
   showPicker?: boolean;
+  picker?: { selected: string; saving: boolean; onSelect: (value: string) => void; onSaving: (value: boolean) => void };
   onRefresh: () => Promise<void>;
 };
 
-export function StoryboardProductReferences({ projectId, sceneId, shotId, photos, usages, canEdit, onRefresh, showPicker = true }: Props) {
-  const [selected, setSelected] = useState("");
-  const [saving, setSaving] = useState(false);
+export function StoryboardProductReferences({ projectId, sceneId, shotId, photos, usages, canEdit, onRefresh, picker, showPicker = true }: Props) {
+  const [localSelected, setLocalSelected] = useState("");
+  const [localSaving, setLocalSaving] = useState(false);
+  const selected = picker?.selected ?? localSelected;
+  const saving = picker?.saving ?? localSaving;
+  const setSelected = picker?.onSelect ?? setLocalSelected;
+  const setSaving = picker?.onSaving ?? setLocalSaving;
   const [error, setError] = useState("");
   const linkedIds = new Set(usages.map((usage) => usage.entityId));
   const choices = photos.filter((photo) => !linkedIds.has(photo.propId));
