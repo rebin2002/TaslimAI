@@ -236,7 +236,7 @@ public static class MovieShotProductionContractProjection
             approval);
     }
 
-    private static MovieShotQualityRequirements? ReadQualityRequirements(string? json)
+    internal static MovieShotQualityRequirements? ReadQualityRequirements(string? json)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
         try

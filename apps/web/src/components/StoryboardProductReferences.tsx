@@ -12,10 +12,11 @@ type Props = {
   photos: MovieStoryboardPropPhoto[];
   usages: MovieWorldUsage[];
   canEdit: boolean;
+  showPicker?: boolean;
   onRefresh: () => Promise<void>;
 };
 
-export function StoryboardProductReferences({ projectId, sceneId, shotId, photos, usages, canEdit, onRefresh }: Props) {
+export function StoryboardProductReferences({ projectId, sceneId, shotId, photos, usages, canEdit, onRefresh, showPicker = true }: Props) {
   const [selected, setSelected] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -56,7 +57,7 @@ export function StoryboardProductReferences({ projectId, sceneId, shotId, photos
           </div>
         );
       })}
-      {canEdit && choices.length > 0 && (
+      {showPicker && canEdit && choices.length > 0 && (
         <div className={styles.picker}>
           <select aria-label="Choose a prop photo" value={selected} disabled={saving} onChange={(event) => setSelected(event.target.value)}>
             <option value="">Choose a prop photo</option>
@@ -66,7 +67,7 @@ export function StoryboardProductReferences({ projectId, sceneId, shotId, photos
             onClick={() => void save(() => api.linkStoryboardProp(sceneId, shotId, selected))}>Attach reference</button>
         </div>
       )}
-      {!photos.length && canEdit ? <Link href={`/create/movie/${projectId}/world`}>Add a photo to a prop in World</Link>
+      {showPicker && !photos.length && canEdit ? <Link href={`/create/movie/${projectId}/world`}>Add a photo to a prop in World</Link>
         : !usages.length && !canEdit ? <small>No product reference linked.</small> : null}
       {error && <p role="alert">{error}</p>}
     </section>

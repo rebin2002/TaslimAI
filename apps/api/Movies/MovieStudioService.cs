@@ -850,19 +850,25 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var now = DateTime.UtcNow;
         shot.Description = request.Description.Trim(); shot.Purpose = ShotText(request.Purpose, 2_000); shot.Subjects = ShotText(request.Subjects, 4_000);
         shot.SubjectCharacterIdsJson = MovieShotReadiness.SerializeSubjectCharacterIds(request.SubjectCharacterIds); shot.LocationSet = ShotText(request.LocationSet, 2_000);
-        shot.NarrativeImportance = MovieShotProductionContractSerialization.NormalizeChoice(request.NarrativeImportance);
-        shot.ProductionComplexityJson = MovieShotProductionContractSerialization.ToJson(request.ProductionComplexity);
-        shot.QualityRequirementsJson = MovieShotProductionContractSerialization.ToJson(request.QualityRequirements);
-        shot.ContinuitySensitivity = MovieShotProductionContractSerialization.NormalizeChoice(request.ContinuitySensitivity);
-        shot.UpscaleSuitability = MovieShotProductionContractSerialization.NormalizeChoice(request.UpscaleSuitability);
-        shot.TargetOutputRequirementsJson = MovieShotProductionContractSerialization.ToJson(request.TargetOutputRequirements);
+        var qualityRequirements = request.PreserveAdvancedPlan
+            ? MovieShotProductionContractProjection.ReadQualityRequirements(shot.QualityRequirementsJson)
+            : request.QualityRequirements;
+        if (!request.PreserveAdvancedPlan)
+        {
+            shot.NarrativeImportance = MovieShotProductionContractSerialization.NormalizeChoice(request.NarrativeImportance);
+            shot.ProductionComplexityJson = MovieShotProductionContractSerialization.ToJson(request.ProductionComplexity);
+            shot.ContinuitySensitivity = MovieShotProductionContractSerialization.NormalizeChoice(request.ContinuitySensitivity);
+            shot.UpscaleSuitability = MovieShotProductionContractSerialization.NormalizeChoice(request.UpscaleSuitability);
+            shot.TargetOutputRequirementsJson = MovieShotProductionContractSerialization.ToJson(request.TargetOutputRequirements);
+            shot.ScreenDirectionJson = MovieScreenDirectionPlanCodec.ToJson(request.ScreenDirection);
+            shot.CinematographyJson = CinematographyIntentValidator.ToJson(request.Cinematography);
+        }
         shot.DurationSeconds = request.DurationSeconds; shot.ProductionRequirements = ShotText(request.ProductionRequirements, 4_000); shot.ContinuityReferences = ShotText(request.ContinuityReferences, 4_000);
         shot.CameraAndFraming = MovieStudioHelpers.Clean(request.CameraAndFraming); shot.CameraMotion = MovieStudioHelpers.Clean(request.CameraMotion);
-        shot.ScreenDirectionJson = MovieScreenDirectionPlanCodec.ToJson(request.ScreenDirection);
-        shot.CinematographyJson = CinematographyIntentValidator.ToJson(request.Cinematography); shot.Narration = MovieStudioHelpers.Clean(request.Narration);
+        shot.Narration = MovieStudioHelpers.Clean(request.Narration);
         shot.Dialogue = MovieStudioHelpers.Clean(request.Dialogue); shot.VisualContinuityNotes = MovieStudioHelpers.Clean(request.VisualContinuityNotes);
         if (!string.IsNullOrWhiteSpace(request.Status)) { shot.Status = request.Status.Trim(); shot.ArchivedAt = shot.Status == MovieShotStatuses.Archived ? now : null; }
-        shot.QualityRequirementsJson = SerializeQualityProfile(shot, QualityPlanningContext(shot.Scene.MovieProject, shot.Scene, shot), request.QualityRequirements);
+        shot.QualityRequirementsJson = SerializeQualityProfile(shot, QualityPlanningContext(shot.Scene.MovieProject, shot.Scene, shot), qualityRequirements);
         shot.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);

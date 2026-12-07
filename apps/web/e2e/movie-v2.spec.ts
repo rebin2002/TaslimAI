@@ -116,18 +116,35 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await page.getByPlaceholder("Scene title").fill("Morning street");
     await page.getByPlaceholder("One-line scene intent").fill("Establish the street before Mara arrives.");
     await page.getByRole("button", { name: "Add scene", exact: true }).click();
-    await expect(page.getByText("Add shot to scene")).toBeVisible();
-    await page.getByLabel("Shot purpose").fill("Establish the quiet morning mood.");
-    await page.getByLabel("Shot description").fill("Mara crosses into the morning light.");
-    await page.getByLabel("Subjects / characters").fill("Mara");
-    await page.getByLabel("Location / set").fill("Old city street set");
-    await page.getByLabel("Expected duration").fill("6");
-    await page.getByLabel("Production requirements").fill("Canvas bag and restrained crossing performance.");
-    await page.getByLabel("Camera / framing").fill("Medium-wide, eye level");
-    await page.getByLabel("Continuity references").fill("Cool dawn palette; follows the empty street.");
-    await page.getByRole("button", { name: "Add planned shot", exact: true }).click();
+    await page.getByRole("button", { name: "Add shot", exact: true }).click();
+    const editor = page.locator(".movie-shot-editor");
+    await expect(editor.getByRole("textbox", { name: "Shot description", exact: true })).toBeFocused();
+    await editor.getByText("Story and setting", { exact: true }).click();
+    await editor.getByLabel("Shot purpose").fill("Establish the quiet morning mood.");
+    await editor.getByLabel("Shot description").fill("Mara crosses into the morning light.");
+    await editor.getByLabel("Subjects / characters").fill("Mara");
+    await editor.getByLabel("Location / set").fill("Old city street set");
+    await editor.getByLabel("Expected duration").fill("6");
+    await editor.locator("summary").filter({ hasText: "Quality & production" }).click();
+    await editor.getByLabel("Production requirements").fill("Canvas bag and restrained crossing performance.");
+    await editor.locator("summary").filter({ hasText: "Cinematography" }).click();
+    await editor.getByLabel("Camera / framing").fill("Medium-wide, eye level");
+    await editor.locator("summary").filter({ hasText: /^Continuity$/ }).click();
+    await editor.getByLabel("Continuity references").fill("Cool dawn palette; follows the empty street.");
+    await editor.getByRole("button", { name: "Add planned shot", exact: true }).click();
     await expect(page.getByText("1/1 ready for Storyboard")).toBeVisible();
     await expect(page.getByText("creating a shot never starts generation")).toBeVisible();
+
+    await page.getByRole("button", { name: "Create manually" }).click();
+    await page.getByPlaceholder("Scene title").fill("Second scene");
+    await page.getByPlaceholder("One-line scene intent").fill("A quieter closing beat.");
+    await page.getByRole("button", { name: "Add scene", exact: true }).click();
+    const inspector = page.locator(".movie-scene-inspector");
+    await expect(inspector.getByRole("heading", { name: "Second scene", exact: true })).toBeVisible();
+    await page.locator(".movie-scene-list-main").filter({ hasText: "Morning street" }).click();
+    await expect(inspector.getByRole("heading", { name: "Morning street", exact: true })).toBeVisible();
+    await expect(inspector.locator(".movie-inspector-content")).toHaveCount(1);
+    await expect(inspector.locator(".movie-shot-plan")).toHaveCount(1);
 
     for (const room of ["Story", "Cast", "World", "Scenes", "Storyboard", "Production", "Team"]) {
       await page.getByRole("link", { name: room, exact: true }).click();

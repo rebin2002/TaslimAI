@@ -175,7 +175,7 @@ test.describe("Full Movie draft runtime browser acceptance", () => {
       "Begin the feature-length story without generating footage.",
     );
     await page.getByRole("button", { name: "Add scene", exact: true }).click();
-    await expect(page.getByText("Add shot to scene")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add shot", exact: true })).toBeVisible();
     await page.getByRole("link", { name: "Overview", exact: true }).click();
     await expect(page.getByText(/The runtime is locked after scene planning/i))
       .toBeVisible();

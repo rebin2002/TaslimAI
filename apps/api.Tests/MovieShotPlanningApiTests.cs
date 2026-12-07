@@ -77,6 +77,8 @@ public sealed class MovieShotPlanningApiTests : IClassFixture<GenerationJobsNoWo
             description = "The lead holds on the doorway.",
             durationSeconds = 12,
             narrativeImportance = "critical",
+            cinematography = new { intent = "Intimate", presetId = "intimate-naturalism" },
+            screenDirection = new { axis = "hallway-a", orientation = "side_a", exitDirection = "screen_right", spatialAnchor = "door" },
             productionComplexity = new { level = "high", drivers = new[] { "continuity", "performance" }, notes = "Protect the blocking." },
             qualityRequirements = new { minimumLevel = MovieQualityLevels.Cinematic, acceptanceCriteria = new[] { "Readable expression" } },
             continuitySensitivity = "locked",
@@ -84,6 +86,21 @@ public sealed class MovieShotPlanningApiTests : IClassFixture<GenerationJobsNoWo
             targetOutputRequirements = new { aspectRatio = "16:9", resolutionIntent = "uhd", frameRateIntent = "24 fps" },
         });
 
+        var revised = await SendWithCsrf<MovieShotDto>(client, HttpMethod.Patch, $"/api/movie-studio/shots/{shot.Id}", new
+        {
+            description = "The lead pauses at the second knock.",
+            durationSeconds = 12,
+            preserveAdvancedPlan = true,
+        });
+        Assert.Equal("The lead pauses at the second knock.", revised.Description);
+        Assert.Equal(shot.CinematographyJson, revised.CinematographyJson);
+        Assert.Equal(shot.ScreenDirection, revised.ScreenDirection);
+        Assert.Equal(shot.ProductionContract!.NarrativeImportance, revised.ProductionContract!.NarrativeImportance);
+        Assert.Equal(JsonSerializer.Serialize(shot.ProductionContract.ProductionComplexity), JsonSerializer.Serialize(revised.ProductionContract.ProductionComplexity));
+        Assert.Equal(JsonSerializer.Serialize(shot.ProductionContract.QualityRequirements), JsonSerializer.Serialize(revised.ProductionContract.QualityRequirements));
+        Assert.Equal(shot.ProductionContract.TargetOutputRequirements, revised.ProductionContract.TargetOutputRequirements);
+        Assert.Equal(shot.ProductionContract.ContinuitySensitivity, revised.ProductionContract.ContinuitySensitivity);
+        Assert.Equal(shot.ProductionContract.UpscaleSuitability, revised.ProductionContract.UpscaleSuitability);
         Assert.NotNull(shot.ProductionContract);
         Assert.Equal(12, shot.ProductionContract!.DurationSeconds);
         Assert.Equal(MovieShotNarrativeImportance.Critical, shot.ProductionContract.NarrativeImportance);

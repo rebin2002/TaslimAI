@@ -3,6 +3,8 @@
 /* eslint-disable react-hooks/exhaustive-deps -- loader callbacks intentionally follow module/project identity. */
 
 import Link from "next/link";
+import { readShotNotes, writeShotNotes, type ShotNotes } from "@/lib/movieShotNotes";
+import layout from "./MovieScenesWorkspace.module.css";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlertCircle,
@@ -104,6 +106,36 @@ type ModuleSlug = (typeof fullMovieModules)[number]["slug"];
 
 
 
+const roomGroups = [
+  { title: "plan", rooms: ["overview", "production-kit", "story", "cast", "world", "team"] },
+  { title: "scenes", rooms: ["scenes", "storyboard"] },
+  { title: "produce", rooms: ["production", "selects"] },
+  { title: "finish", rooms: ["edit", "audio", "qc", "exports"] },
+] as const satisfies ReadonlyArray<{ title: string; rooms: readonly ModuleSlug[] }>;
+
+function ProjectNavigation({ workspace, activeModule }: { workspace: { id: string }; activeModule: ModuleSlug }) {
+  const { t } = useLocale();
+  return <nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}>
+    <div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div>
+    <div className={layout.roomGroups}>{roomGroups.map((group) => (
+      <div key={group.title} className={layout.roomGroup} role="group" aria-label={t(`movieBody.group.${group.title}`)}>
+        <strong>{t(`movieBody.group.${group.title}`)}</strong>
+        {group.rooms.map((slug) => {
+          const item = fullMovieModules.find((room) => room.slug === slug)!;
+          const Icon = item.icon;
+          return <Link key={slug} href={`/create/movie/${workspace.id}/${item.slug}`}
+            aria-label={t(`movieModule.${item.slug}.label`)}
+            className={`movie-workspace-nav-item ${activeModule === slug ? "is-active" : ""}`}
+            aria-current={activeModule === slug ? "page" : undefined} data-module-state="operational">
+            <Icon size={15} /><span>{t(`movieModule.${item.slug}.label`)}</span>
+          </Link>;
+        })}
+      </div>
+    ))}</div>
+    <div className="movie-workspace-nav-foot"><span className="movie-live-dot" /> {t("movieShell.planSaved")}</div>
+  </nav>;
+}
+
 function moduleFromSlug(slug: string | undefined): ModuleSlug {
   return fullMovieModules.some((item) => item.slug === slug) ? slug as ModuleSlug : "overview";
 }
@@ -133,7 +165,7 @@ export function FullMovieWorkspaceView({ projectId, module }: { projectId: strin
 
 function WorldOnlyWorkspace({ projectId }: { projectId: string }) {
   const { t } = useLocale();
-  return <div className="movie-studio-page movie-full-workspace"><header className="movie-workspace-header ui-hero"><Link href={`/create/movie/${projectId}/overview`} className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link><div className="movie-workspace-heading"><div><span className="movie-workspace-kicker">{t("movieShell.worldEyebrow")}</span><h2>{t("movieShell.worldTitle")}</h2><p>{t("movieShell.worldText")}</p></div><div className="movie-workspace-meta"><span>{t("movieShell.worldMetaOne")}</span><span>{t("movieShell.worldMetaTwo")}</span></div></div></header><nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}><div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div><div className="movie-workspace-nav-links">{fullMovieModules.map((item) => <Link key={item.slug} href={`/create/movie/${projectId}/${item.slug}`} className={item.slug === "world" ? "is-active" : ""}>{t(`movieModule.${item.slug}.label`)}</Link>)}</div></nav><section className="movie-world-only-main movie-workspace-main"><MovieWorldWorkspace projectId={projectId} /></section></div>;
+  return <div className="movie-studio-page movie-full-workspace"><header className="movie-workspace-header ui-hero"><Link href={`/create/movie/${projectId}/overview`} className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link><div className="movie-workspace-heading"><div><span className="movie-workspace-kicker">{t("movieShell.worldEyebrow")}</span><h2>{t("movieShell.worldTitle")}</h2><p>{t("movieShell.worldText")}</p></div><div className="movie-workspace-meta"><span>{t("movieShell.worldMetaOne")}</span><span>{t("movieShell.worldMetaTwo")}</span></div></div></header><div className={`movie-workspace-layout ${layout.sceneShell}`}><ProjectNavigation workspace={{ id: projectId }} activeModule="world" /><section className="movie-world-only-main movie-workspace-main"><MovieWorldWorkspace projectId={projectId} /></section></div></div>;
 }
 
 function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; module: string }) {
@@ -171,7 +203,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
         const fullProject = result as MovieProject;
         setProject(fullProject);
         setSelectedSceneId(fullProject.scenes[0]?.id ?? null);
-        setSelectedShotId(fullProject.scenes[0]?.shots[0]?.id ?? null);
+        setSelectedShotId(activeModule === "scenes" ? null : fullProject.scenes[0]?.shots[0]?.id ?? null);
       }
     }).catch((cause) => {
       if (mounted) setError(cause instanceof Error ? cause.message : "This movie project could not be loaded.");
@@ -196,8 +228,8 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
     return () => { mounted = false; };
   }, [activeModule, projectId]);
 
-  const selectedScene = useMemo(() => project?.scenes.find((scene) => scene.id === selectedSceneId) ?? project?.scenes[0] ?? null, [project, selectedSceneId]);
-  const selectedShot = useMemo(() => selectedScene?.shots.find((shot) => shot.id === selectedShotId) ?? selectedScene?.shots[0] ?? null, [selectedScene, selectedShotId]);
+  const selectedScene = useMemo(() => project?.scenes.find((scene) => scene.id === selectedSceneId) ?? (activeModule === "scenes" ? null : project?.scenes[0] ?? null), [project, selectedSceneId, activeModule]);
+  const selectedShot = useMemo(() => selectedScene?.shots.find((shot) => shot.id === selectedShotId) ?? (activeModule === "scenes" ? null : selectedScene?.shots[0] ?? null), [selectedScene, selectedShotId, activeModule]);
   const readyClips = project?.clips.filter((clip) => hasReadyAsset(clip.status, clip.assetId)) ?? [];
   const outputAssetId = overview?.latestOutputAssetId ?? project?.assemblies.find((assembly) => hasReadyAsset(assembly.status, assembly.assetId))?.assetId ?? readyClips[0]?.assetId ?? null;
   const completionPercent = overview?.progress.production.percent ?? (project ? Math.min(100, Math.round(((project.scenes.length ? readyClips.length : 0) / Math.max(project.scenes.length, 1)) * 100)) : 0);
@@ -220,7 +252,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
 
   function applyShotPlan(plan: MovieSceneShotPlan) {
     setProject((current) => current ? { ...current, scenes: current.scenes.map((scene) => scene.id === plan.sceneId ? { ...scene, shots: plan.shots } : scene) } : current);
-    setSelectedShotId((current) => plan.shots.some((shot) => shot.id === current) ? current : plan.shots[0]?.id ?? null);
+
   }
 
   async function refreshProject() { const result = await api.getMovieProject(projectId); setProject(result); }
@@ -247,39 +279,32 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
 
   return (
     <div className="movie-studio-page movie-full-workspace">
-      <header className="movie-workspace-header ui-hero">
+      <header className={`movie-workspace-header ui-hero ${activeModule === "scenes" ? layout.compactHeader : ""}`}>
         <Link href="/create/movie" className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link>
         <div className="movie-workspace-heading">
           <div>
-            <span className="movie-workspace-kicker">{t("movieModule.overview.label")} · {workspace.status}</span>
+            <span className="movie-workspace-kicker">{t(`movieModule.${activeModule}.label`)} · {workspace.status}</span>
             <h1>{workspace.title}</h1>
-            <p>{workspace.description}</p>
+            {activeModule === "scenes" ? <details className={layout.brief}><summary>{t("movieBody.projectBrief")}</summary><p>{workspace.description}</p></details> : <p>{workspace.description}</p>}
           </div>
           <div className="movie-workspace-meta"><span>{workspace.aspectRatio}</span><span>{formatDuration(workspace.durationSeconds)}</span><span>{workspace.style}</span></div>
         </div>
       </header>
 
-      <div className={`movie-workspace-layout ${activeModule === "story" ? "is-story-layout" : ""}`}>
-        <nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}>
-          <div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div>
-          <div className="movie-workspace-nav-list">
-            {fullMovieModules.map((item) => {
-              const Icon = item.icon;
-              const href = `/create/movie/${workspace.id}/${item.slug}`;
-              return <Link key={item.slug} href={href} aria-label={t(`movieModule.${item.slug}.label`)} className={`movie-workspace-nav-item ${activeModule === item.slug ? "is-active" : ""}`} aria-current={activeModule === item.slug ? "page" : undefined} data-module-state="operational"><Icon size={15} /><span>{t(`movieModule.${item.slug}.label`)}</span>{activeModule === item.slug && <ChevronRight size={13} />}</Link>;
-            })}
-          </div>
-          <div className="movie-workspace-nav-foot"><span className="movie-live-dot" /> <span>{t("movieShell.planSaved")}</span></div>
-        </nav>
+      <div className={`movie-workspace-layout ${activeModule === "story" ? "is-story-layout" : ""} ${activeModule === "scenes" ? layout.sceneShell : ""}`}>
+        <ProjectNavigation workspace={workspace} activeModule={activeModule} />
 
         <section className="movie-workspace-main">
-          <div className="movie-module-heading"><div><span className="movie-workspace-kicker">{copy.eyebrow}</span><h2>{copy.title}</h2><p>{copy.description}</p></div><span className="movie-module-index">{String(fullMovieModules.findIndex((item) => item.slug === activeModule) + 1).padStart(2, "0")} / {fullMovieModules.length}</span></div>
+          {activeModule !== "scenes" && <div className="movie-module-heading"><div><span className="movie-workspace-kicker">{copy.eyebrow}</span><h2>{copy.title}</h2><p>{copy.description}</p></div><span className="movie-module-index">{String(fullMovieModules.findIndex((item) => item.slug === activeModule) + 1).padStart(2, "0")} / {fullMovieModules.length}</span></div>}
           {activeModule === "overview" && overview && <OverviewModule overview={overview} budgetEstimate={budgetEstimate} outputAssetId={outputAssetId} onRefresh={() => api.getMovieOverview(projectId).then(setOverview)} />}
           {activeModule === "production-kit" && <ProductionKitWorkspace projectId={fullProject.id} />}
           {activeModule === "story" && <StoryModule projectId={workspace.id} guideLocked={projectShell?.lockedGuideRevisionNumber != null} />}
           {activeModule === "cast" && <CastModule projectId={workspace.id} />}
           {activeModule === "world" && <WorldModule projectId={fullProject.id} />}
-          {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedScene?.id ?? null} selectedShotId={selectedShotId} onSelectScene={(sceneId) => { setSelectedSceneId(sceneId); setSelectedShotId(null); }} onSelectShot={setSelectedShotId} onGenerate={generateScene} onPlanChange={applyShotPlan} />}
+          {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedSceneId} selectedShotId={selectedShotId} onSelectScene={(sceneId) => { setSelectedSceneId(sceneId); setSelectedShotId(null); }} onSelectShot={setSelectedShotId} onGenerate={generateScene} onPlanChange={applyShotPlan} onProjectRefresh={refreshProject}
+            director={<details className={layout.drawer}><summary><Sparkles size={16} />{t("movieDeep.directorAssistance")}{selectedShot ? ` · ${t("movieBody.shotLabel")} ${selectedShot.sequence}` : selectedScene ? ` · ${selectedScene.title}` : ""}</summary>
+              <MovieDirectorPanel project={fullProject} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} />
+            </details>} />}
           {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule storyboard={storyboard} onRefresh={refreshStoryboard} onError={setError} />}
           {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProductionProject} />}
           {activeModule === "selects" && <MovieSelectsWorkspace project={fullProject} />}
@@ -291,7 +316,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {error && <div className="movie-workspace-error-inline" role="alert"><AlertCircle size={15} aria-hidden="true" /><span>{error}</span><button type="button" onClick={() => void loadProject()}><RefreshCw size={12} /> Retry</button></div>}
         </section>
 
-        {activeModule !== "story" && (project ? <MovieDirectorPanel project={project} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} /> : <aside className="movie-director-panel"><div className="movie-director-heading"><span className="movie-workspace-kicker">Director / Inspector</span><SlidersHorizontal size={16} /></div><div className="movie-director-section"><span className="movie-inspector-label">Current module</span><strong>{copy.title}</strong><p>Load the full project room to enable grounded Director proposals.</p></div><div className="movie-director-note"><Sparkles size={14} /><p>Director actions remain scoped to persisted movie project records.</p></div></aside>)}
+        {activeModule !== "story" && activeModule !== "scenes" && (project ? <MovieDirectorPanel project={project} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} /> : <aside className="movie-director-panel"><div className="movie-director-heading"><span className="movie-workspace-kicker">Director / Inspector</span><SlidersHorizontal size={16} /></div><div className="movie-director-section"><span className="movie-inspector-label">Current module</span><strong>{copy.title}</strong><p>Load the full project room to enable grounded Director proposals.</p></div><div className="movie-director-note"><Sparkles size={14} /><p>Director actions remain scoped to persisted movie project records.</p></div></aside>)}
       </div>
     </div>
   );
@@ -893,7 +918,7 @@ function SceneProvenanceBadges({ scene, compact = false }: { scene: MovieSceneWo
   return <span className={`movie-scene-provenance-badges ${compact ? "is-compact" : ""}`}>{badges.length ? badges.map((badge) => <span key={badge.label} className={`movie-scene-provenance is-${badge.tone}`}>{badge.label}</span>) : <span className="movie-scene-provenance is-neutral">Current plan</span>}</span>;
 }
 
-function ScenesModule({ projectId, project, presets, savingShot, onAddShot, selectedSceneId, selectedShotId, onSelectScene, onSelectShot, onGenerate, onPlanChange }: { projectId: string; project: MovieProject; presets: CinematographyPreset[]; savingShot: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean>; selectedSceneId: string | null; selectedShotId: string | null; onSelectScene: (sceneId: string) => void; onSelectShot: (shotId: string | null) => void; onGenerate: (sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) => Promise<void>; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
+function ScenesModule({ projectId, project, presets, savingShot, onAddShot, selectedSceneId, selectedShotId, onSelectScene, onSelectShot, onGenerate, onPlanChange, onProjectRefresh, director }: { onProjectRefresh: () => Promise<void>; director: ReactNode; projectId: string; project: MovieProject; presets: CinematographyPreset[]; savingShot: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean>; selectedSceneId: string | null; selectedShotId: string | null; onSelectScene: (sceneId: string) => void; onSelectShot: (shotId: string | null) => void; onGenerate: (sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) => Promise<void>; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
   const { languagePackId, t } = useLocale();
   const [workspace, setWorkspace] = useState<MovieScenesWorkspace | null>(null);
   const [loading, setLoading] = useState(true);
@@ -901,7 +926,24 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
   const [breakdownBusy, setBreakdownBusy] = useState(false);
   const [newScene, setNewScene] = useState({ title: "", summary: "", sequenceId: "" });
   const [addingScene, setAddingScene] = useState(false);
+  const [designerRevision, setDesignerRevision] = useState(0);
   const [manualComposerOpen, setManualComposerOpen] = useState(false);
+  const [referenceBoard, setReferenceBoard] = useState<MovieStoryboardProject | null>(null);
+  const [referenceError, setReferenceError] = useState(false);
+  const referenceRead = useRef(0);
+  const refreshReferences = useCallback(async () => {
+    const request = ++referenceRead.current;
+    try {
+      const result = await api.getMovieStoryboard(projectId);
+      if (request === referenceRead.current) { setReferenceBoard(result); setReferenceError(false); }
+    } catch {
+      if (request === referenceRead.current) setReferenceError(true);
+    }
+  }, [projectId]);
+  useEffect(() => {
+    void Promise.resolve().then(refreshReferences);
+    return () => { referenceRead.current++; };
+  }, [refreshReferences]);
   const [filter, setFilter] = useState<SceneFilter>("all");
   const [editingSceneId, setEditingSceneId] = useState<string | null>(null);
   const [savingScene, setSavingScene] = useState(false);
@@ -914,10 +956,10 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
     : null;
   const generationPreviewLock = useRef(false);
   const manualComposerRef = useRef<HTMLFormElement>(null);
-  const selectedScene = useMemo(() => workspace?.acts.flatMap((act) => act.sequences.flatMap((sequence) => sequence.scenes)).find((scene) => scene.id === selectedSceneId) ?? workspace?.acts[0]?.sequences[0]?.scenes[0] ?? null, [workspace, selectedSceneId]);
   const sequences = workspace?.acts.flatMap((act) => act.sequences) ?? [];
   const allScenes = workspace?.acts.flatMap((act) => act.sequences.flatMap((sequence) => sequence.scenes)) ?? [];
   const visibleScenes = useMemo(() => allScenes.filter((scene) => sceneMatchesFilter(scene, filter)), [allScenes, filter]);
+  const selectedScene = visibleScenes.find((scene) => scene.id === selectedSceneId) ?? visibleScenes[0] ?? null;
   const hasScenes = allScenes.length > 0;
   const sceneShotCount = selectedScene?.shotCount ?? 0;
 
@@ -961,7 +1003,7 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
     try { setWorkspace(await api.getMovieScenesWorkspace(projectId)); } catch (cause) { setError(cause instanceof Error ? cause.message : "The Scenes room could not be loaded."); } finally { setLoading(false); }
   };
   useEffect(() => { void Promise.resolve().then(() => refresh()); }, [projectId]);
-  useEffect(() => { if (!selectedSceneId && selectedScene) onSelectScene(selectedScene.id); }, [selectedScene, selectedSceneId, onSelectScene]);
+  useEffect(() => { if (selectedScene && selectedSceneId !== selectedScene.id) onSelectScene(selectedScene.id); }, [selectedScene, selectedSceneId, onSelectScene]);
   useEffect(() => { if (manualComposerOpen) window.setTimeout(() => manualComposerRef.current?.querySelector<HTMLInputElement>('input[name="scene-title"]')?.focus(), 0); }, [manualComposerOpen]);
 
   function openManualComposer() {
@@ -975,7 +1017,7 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
       return;
     }
     setBreakdownBusy(true); setError("");
-    try { const result = await api.breakDownMovieScreenplay(projectId); setWorkspace(result.workspace); const first = result.workspace.acts[0]?.sequences[0]?.scenes[0]; if (first) onSelectScene(first.id); }
+    try { const result = await api.breakDownMovieScreenplay(projectId); setWorkspace(result.workspace); void onProjectRefresh().catch(() => setError("Scenes saved. Refresh to load them in the Director.")); const first = result.workspace.acts[0]?.sequences[0]?.scenes[0]; if (first) onSelectScene(first.id); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "The approved screenplay could not be broken down."); }
     finally { setBreakdownBusy(false); }
   }
@@ -997,7 +1039,7 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
         sequenceId = sequence.id;
       }
       const scene = await api.addMovieV2Scene(sequenceId, { title: newScene.title.trim(), summary: newScene.summary.trim() });
-      await refresh(); onSelectScene(scene.id); setNewScene({ title: "", summary: "", sequenceId }); setManualComposerOpen(false); setFilter("all");
+      await refresh(); onSelectScene(scene.id); void onProjectRefresh().catch(() => setError("Scene saved. Refresh to load it in the Director.")); setNewScene({ title: "", summary: "", sequenceId }); setManualComposerOpen(false); setFilter("all");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "The production scene could not be saved."); }
     finally { setAddingScene(false); }
   }
@@ -1009,16 +1051,22 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
     finally { setSavingScene(false); }
   }
 
-  if (loading) return <section className="movie-workspace-section"><div className="movie-workspace-loading"><span className="loading-spinner" /><p>Loading the scene map…</p></div></section>;
+  if (loading && !workspace) return <section className="movie-workspace-section"><div className="movie-workspace-loading"><span className="loading-spinner" /><p>Loading the scene map…</p></div></section>;
   if (!workspace) return <EmptyModule title="Scenes workspace unavailable" text={error || "The production hierarchy could not be loaded."} />;
   return <div className="movie-module-stack movie-scenes-room">
-    <section className={`movie-scene-command-bar ${hasScenes ? "has-scenes" : "is-empty"}`}><div><span className="movie-workspace-kicker">{t("movieModule.scenes.eyebrow")}</span><h3>{hasScenes ? t("movieModule.scenes.title") : t("movieBody.scenes.sceneMap")}</h3><p>{hasScenes ? "Review the current plan, inspect its source, then move one scene forward at a time." : <>{t("movieDeep.sceneReview")} Existing scenes and shots are never silently replaced.</>}</p></div>{hasScenes ? <div className="movie-scene-command-actions"><button type="button" className="movie-workspace-button is-secondary" onClick={openManualComposer}><Plus size={14} /> Create manually</button><button type="button" className="movie-workspace-button is-primary" onClick={() => void breakDown()} disabled={breakdownBusy}>{breakdownBusy ? t("movieBody.loading") : t("movieBody.scenes.planScenes")}</button></div> : <div className="movie-scene-empty-actions"><button type="button" className="movie-workspace-button is-primary" onClick={() => void breakDown()} disabled={breakdownBusy}>{breakdownBusy ? t("movieBody.loading") : <><Sparkles size={14} /> {t("movieBody.scenes.planScenes")}</>}</button><button type="button" className="movie-workspace-button is-secondary" onClick={openManualComposer}><PencilRuler size={14} /> Create manually</button></div>}</section>
+    <section className={`movie-scene-command-bar ${layout.command} ${hasScenes ? "has-scenes" : "is-empty"}`}>
+      <div><h2>{t("movieModule.scenes.title")}</h2><p>{hasScenes ? t("movieModule.scenes.description") : <>{t("movieDeep.sceneReview")} Existing scenes and shots are never silently replaced.</>}</p></div>{hasScenes ? <div className="movie-scene-command-actions"><button type="button" className="movie-workspace-button is-secondary" onClick={openManualComposer}><Plus size={14} /> Create manually</button><button type="button" className="movie-workspace-button is-primary" onClick={() => void breakDown()} disabled={breakdownBusy}>{breakdownBusy ? t("movieBody.loading") : t("movieBody.scenes.planScenes")}</button></div> : <div className="movie-scene-empty-actions"><button type="button" className="movie-workspace-button is-primary" onClick={() => void breakDown()} disabled={breakdownBusy}>{breakdownBusy ? t("movieBody.loading") : <><Sparkles size={14} /> {t("movieBody.scenes.planScenes")}</>}</button><button type="button" className="movie-workspace-button is-secondary" onClick={openManualComposer}><PencilRuler size={14} /> Create manually</button></div>}</section>
     {!hasScenes && <section className="movie-scenes-empty-state" aria-labelledby="scenes-empty-title"><div className="movie-empty-orbit"><Clapperboard size={24} /></div><div><span className="movie-workspace-kicker">A calm first step</span><h3 id="scenes-empty-title">Your scene plan is still open.</h3><p>{workspace.screenplayApprovalState === "Approved" ? "Plan my scenes will map the approved screenplay into editable production records. You can review the result before planning shots." : "An approved screenplay is not available yet. Create a manual scene now, or return to Story to approve the source first."}</p></div><div className="movie-scenes-empty-source"><BookOpen size={14} /><span>{workspace.screenplayApprovalState === "Approved" ? `Approved screenplay${workspace.approvedRevisionNumber ? ` · revision ${workspace.approvedRevisionNumber}` : ""}` : "No approved screenplay linked"}</span></div></section>}
-    <div className="movie-scenes-summary"><Metric label="Acts" value={workspace.acts.length} /><Metric label="Sequences" value={sequences.length} /><Metric label="Scenes" value={workspace.sceneCount} /><Metric label="Shots planned" value={workspace.shotCount} /></div>
+    <details className={layout.drawer}><summary>{t("movieBody.planDetails")}</summary><div className="movie-scenes-summary"><Metric label="Acts" value={workspace.acts.length} /><Metric label="Sequences" value={sequences.length} /><Metric label="Scenes" value={workspace.sceneCount} /><Metric label="Shots planned" value={workspace.shotCount} /></div>
     {workspace.screenplayApprovalState !== "Approved" && <div className="movie-scenes-callout"><BookOpen size={15} /><span>{workspace.screenplayApprovalState === "NotAvailable" ? "No approved screenplay is linked yet. Manual production scene creation remains available." : `Screenplay status: ${workspace.screenplayApprovalState}. Approve a revision before mapping it.`}</span></div>}
     {hasScenes && <section className="movie-scene-legend" aria-label="Scene status legend"><div><span className="movie-workspace-kicker">Read the plan</span><strong>Provenance stays visible</strong></div><p>Badges are derived from persisted screenplay links and scene status. AI-suggested appears only when the API records that provenance.</p><div className="movie-scene-legend-items"><span className="movie-scene-provenance is-proposed">Proposed</span><span className="movie-scene-provenance is-approved">Approved</span><span className="movie-scene-provenance is-applied">Applied / current</span><span className="movie-scene-provenance is-manual">Manually edited</span></div></section>}
+    </details>
     {hasScenes && <div className="movie-scene-filter-bar" role="toolbar" aria-label="Filter scenes"><span className="movie-inspector-label">Show</span>{([['all', 'All scenes'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['applied', 'Applied / current'], ['manual', 'Manual']] as Array<[SceneFilter, string]>).map(([value, label]) => <button type="button" key={value} className={filter === value ? "is-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}<span>{value === "all" ? allScenes.length : allScenes.filter((scene) => sceneMatchesFilter(scene, value)).length}</span></button>)}</div>}
-    <div className="movie-scene-workspace movie-scenes-hierarchy-layout" data-scene-shot-count={sceneShotCount}><section className="movie-workspace-section movie-scene-list-panel"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Canonical hierarchy</span><h3>{filter === "all" ? "Acts, sequences, scenes" : `${filter[0].toUpperCase()}${filter.slice(1)} scenes`}</h3></div><span className="movie-section-count">{visibleScenes.length} shown</span></div>{workspace.acts.length && visibleScenes.length ? workspace.acts.map((act) => <SceneAct key={act.id} act={act} selectedSceneId={selectedScene?.id ?? null} visibleSceneIds={new Set(visibleScenes.map((scene) => scene.id))} onSelect={onSelectScene} onGenerate={previewSceneGeneration} onReorder={reorderScene} />) : <EmptyModule title={hasScenes ? "No scenes match this view" : "No production hierarchy yet"} text={hasScenes ? "Try another provenance filter." : "Plan from an approved screenplay or create a scene below."} />}</section><section className="movie-workspace-section movie-scene-inspector"><span className="movie-workspace-kicker">Scene inspector</span>{selectedScene ? <><ScenesInspector key={selectedScene.id} scene={selectedScene} editing={editingSceneId === selectedScene.id} saving={savingScene} onEdit={() => setEditingSceneId(selectedScene.id)} onCancel={() => setEditingSceneId(null)} onSave={(input) => updateScene(selectedScene.id, input)} /><ShotPlanBoard key={selectedScene.id} scene={selectedScene} selectedShotId={selectedShotId} onSelectShot={onSelectShot} onPlanChange={onPlanChange} />{project.scenes.find((item) => item.id === selectedScene.id) && <SceneShotDesigner scene={project.scenes.find((item) => item.id === selectedScene.id)!} guide={project.guide} presets={presets} saving={savingShot} onAddShot={onAddShot} />}</> : <EmptyModule title="Select a scene" text="The inspector will show screenplay source, continuity, world records, and shot readiness." />}</section></div>
+    <div className={`movie-scene-workspace movie-scenes-hierarchy-layout ${layout.sceneColumns}`} data-scene-shot-count={sceneShotCount}><section className="movie-workspace-section movie-scene-list-panel"><div className="movie-section-head"><div><h3>{filter === "all" ? "Acts, sequences, scenes" : `${filter[0].toUpperCase()}${filter.slice(1)} scenes`}</h3></div><span className="movie-section-count">{visibleScenes.length} shown</span></div>{workspace.acts.length && visibleScenes.length ? workspace.acts.map((act) => <SceneAct key={act.id} act={act} selectedSceneId={selectedScene?.id ?? null} visibleSceneIds={new Set(visibleScenes.map((scene) => scene.id))} onSelect={onSelectScene} onGenerate={previewSceneGeneration} onReorder={reorderScene} />) : <EmptyModule title={hasScenes ? "No scenes match this view" : "No production hierarchy yet"} text={hasScenes ? "Try another provenance filter." : "Plan from an approved screenplay or create a scene below."} />}</section><section className="movie-workspace-section movie-scene-inspector">{selectedScene ? <div key={selectedScene.id}><ScenesInspector scene={selectedScene} editing={editingSceneId === selectedScene.id} saving={savingScene} onEdit={() => setEditingSceneId(selectedScene.id)} onCancel={() => setEditingSceneId(null)} onSave={(input) => updateScene(selectedScene.id, input)} />{director}<ShotPlanBoard project={project} designerRevision={designerRevision} referenceBoard={referenceBoard} referenceError={referenceError} refreshReferences={refreshReferences} scene={selectedScene} selectedShotId={selectedShotId} onSelectShot={onSelectShot} onPlanChange={(next) => { onPlanChange(next); void refresh(); }} />{project.scenes.find((item) => item.id === selectedScene.id) && <details className={layout.drawer}><summary>{t("movieBody.shotDesigner")}</summary><SceneShotDesigner scene={project.scenes.find((item) => item.id === selectedScene.id)!} guide={project.guide} presets={presets} saving={savingShot} onAddShot={async (sceneId, draft) => {
+        const saved = await onAddShot(sceneId, draft);
+        if (saved) { setDesignerRevision((revision) => revision + 1); void refresh(); }
+        return saved;
+      }} /></details>}</div> : <EmptyModule title="Select a scene" text="The inspector will show screenplay source, continuity, world records, and shot readiness." />}</section></div>
     {previewingSceneId && <p role="status">Checking provider capability and current price for this clip…</p>}
     {generationReview && <section className="movie-command-section movie-clip-cost-review" aria-labelledby="movie-clip-cost-review-title"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Before queueing</span><h3 id="movie-clip-cost-review-title">Review short-form profile and price</h3></div><span>{formatDuration(generationReview.preview.durationSeconds)}</span></div><p><strong>Profile:</strong> source {generationReview.preview.sourceResolution} · output {generationReview.preview.targetResolution} · {generationReview.preview.qualityTier} · {generationReview.preview.processingPath}</p>{generationReview.preview.executionProfileVerified ? <><p>The active provider verified this execution profile for the selected aspect ratio. The same settings are queued unchanged; provider, duration, prompt limits and cost guardrails are rechecked before any clip, job or reservation is created.</p>{quotedMaximum !== null && <div className="movie-cost-readout"><div><span>Estimated provider cost (maximum)</span><strong>{quotedMaximum}</strong></div></div>}{!generationReview.preview.canConfirmCost && <p role="alert">{generationReview.preview.rejectionMessage ?? "A safe price is unavailable for this profile; generation remains blocked."}</p>}</> : <p role="alert">{generationReview.preview.rejectionMessage ?? "The active provider has not verified this profile; generation remains blocked."}</p>}<div className="movie-scenes-form-actions">{generationReview.preview.canConfirmCost && <button type="button" className="movie-workspace-button is-primary" onClick={() => void confirmSceneGeneration()} disabled={queueingScene}>{queueingScene ? "Queueing…" : "Confirm estimate and queue"}</button>}<button type="button" className="movie-workspace-button is-quiet" onClick={() => setGenerationReview(null)} disabled={queueingScene}>Cancel</button></div></section>}
     {(!hasScenes || manualComposerOpen) && <form ref={manualComposerRef} className="movie-add-scene-modern movie-scenes-add-form" onSubmit={(event) => { event.preventDefault(); void addScene(); }}><div><span className="movie-workspace-kicker">Manual production scene</span><h3>{hasScenes ? "Add a scene to the current plan" : "Create your first scene"}</h3><p>Manual scenes stay clearly marked and can be edited later when the scene workflow API is connected.</p></div><label><span className="sr-only">Scene title</span><input name="scene-title" value={newScene.title} onChange={(event) => setNewScene({ ...newScene, title: event.target.value })} placeholder="Scene title" /></label><label><span className="sr-only">Scene purpose</span><input value={newScene.summary} onChange={(event) => setNewScene({ ...newScene, summary: event.target.value })} placeholder="One-line scene intent" /></label><label><span className="sr-only">Sequence</span><select value={newScene.sequenceId} onChange={(event) => setNewScene({ ...newScene, sequenceId: event.target.value })}><option value="">First sequence</option>{sequences.map((sequence) => <option key={sequence.id} value={sequence.id}>{sequence.sequence}. {sequence.title}</option>)}</select></label><div className="movie-scenes-form-actions"><button className="movie-workspace-button is-primary" type="submit" disabled={addingScene || !newScene.title.trim() || !newScene.summary.trim()}>{addingScene ? "Saving…" : <><Save size={13} /> Add scene</>}</button>{hasScenes && <button type="button" className="movie-workspace-button is-quiet" onClick={() => setManualComposerOpen(false)}>Close</button>}</div></form>}
@@ -1036,50 +1084,35 @@ function SceneWorkspaceItem({ scene, isSelected, canMoveUp, canMoveDown, onSelec
 function ScenesInspector({ scene, editing, saving, onEdit, onCancel, onSave }: { scene: MovieSceneWorkspace; editing: boolean; saving: boolean; onEdit: () => void; onCancel: () => void; onSave: (input: SceneEditInput) => Promise<void> }) {
   const [draft, setDraft] = useState<SceneEditInput>({ title: scene.title, summary: scene.description, durationSeconds: scene.durationSeconds, continuityNotes: scene.continuityWarnings.join("\n") });
   const provenance = sceneProvenance(scene);
-  return <div className="movie-inspector-content">{editing ? <form className="movie-scene-edit-form" onSubmit={(event) => { event.preventDefault(); void onSave({ ...draft, title: draft.title.trim(), summary: draft.summary.trim() }); }}><label><span>Scene title</span><input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label><label><span>Scene intent / summary</span><textarea value={draft.summary} onChange={(event) => setDraft({ ...draft, summary: event.target.value })} /></label><label><span>Continuity notes</span><textarea value={draft.continuityNotes ?? ""} onChange={(event) => setDraft({ ...draft, continuityNotes: event.target.value })} /></label><div className="movie-scene-edit-actions"><button type="submit" className="movie-workspace-button is-primary" disabled={saving || !draft.title.trim() || !draft.summary.trim()}>{saving ? "Saving…" : <><Save size={13} /> Save edit</>}</button><button type="button" className="movie-workspace-button is-quiet" onClick={onCancel}>Cancel</button></div><p className="movie-scene-edit-note">This saves through the scene update contract when available. No local-only scene record is created.</p></form> : <><div className="movie-scenes-inspector-topline"><SceneProvenanceBadges scene={scene} /><span className="movie-scene-state">{scene.productionStatus}</span></div><div className="movie-scenes-inspector-heading"><div><h3>{scene.title}</h3><p>{scene.description}</p></div><button type="button" className="movie-text-action" onClick={onEdit}><PencilRuler size={12} /> Edit</button></div><div className="movie-inspector-facts"><span><strong>{scene.shotCount ?? 0}</strong> shots</span><span><strong>{scene.storyPosition}</strong> position</span></div><div className="movie-scenes-detail-grid"><RecordLine label="Slug / source" value={scene.slug} /><RecordLine label="Purpose" value={scene.purpose} /><RecordLine label="Characters" value={scene.characters.join(", ") || null} /><RecordLine label="Location" value={scene.locations.map((item) => item.name).join(", ") || null} /><RecordLine label="Set" value={scene.sets.map((item) => item.name).join(", ") || null} /><RecordLine label="Screenplay" value={scene.screenplaySource ? `${scene.screenplaySource}${scene.screenplayRevisionNumber ? ` · revision ${scene.screenplayRevisionNumber}` : ""}` : null} /></div>{scene.screenplaySynopsis && <div className="movie-scenes-source-note"><BookOpen size={14} /><p>{scene.screenplaySynopsis}</p></div>}{scene.continuityWarnings.length ? <div className="movie-scenes-warning-list"><span className="movie-inspector-label">Continuity warnings</span>{scene.continuityWarnings.map((warning) => <p key={warning}>{warning}</p>)}</div> : <div className="movie-scenes-clear-signal"><ShieldCheck size={14} /> No persisted continuity warnings</div>}<div className="movie-scenes-review-boundary"><Sparkles size={14} /><div><strong>{provenance.isApplied ? "Applied to the current production map" : "Scene proposal boundary"}</strong><p>Use the Director panel for a grounded proposal. Review it, approve or reject it, then execute explicitly; this room never silently applies AI changes.</p></div></div></>}</div>;
+  const { t } = useLocale();
+  return <div className="movie-inspector-content">{editing ? <form className="movie-scene-edit-form" onSubmit={(event) => { event.preventDefault(); void onSave({ ...draft, title: draft.title.trim(), summary: draft.summary.trim() }); }}><label><span>Scene title</span><input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label><label><span>Scene intent / summary</span><textarea value={draft.summary} onChange={(event) => setDraft({ ...draft, summary: event.target.value })} /></label><label><span>Continuity notes</span><textarea value={draft.continuityNotes ?? ""} onChange={(event) => setDraft({ ...draft, continuityNotes: event.target.value })} /></label><div className="movie-scene-edit-actions"><button type="submit" className="movie-workspace-button is-primary" disabled={saving || !draft.title.trim() || !draft.summary.trim()}>{saving ? "Saving…" : <><Save size={13} /> Save edit</>}</button><button type="button" className="movie-workspace-button is-quiet" onClick={onCancel}>Cancel</button></div><p className="movie-scene-edit-note">This saves through the scene update contract when available. No local-only scene record is created.</p></form> : <><div className="movie-scenes-inspector-topline"><SceneProvenanceBadges scene={scene} /><span className="movie-scene-state">{scene.productionStatus}</span></div><div className="movie-scenes-inspector-heading"><div><h3>{scene.title}</h3><p>{scene.description}</p></div><button type="button" className="movie-text-action" onClick={onEdit}><PencilRuler size={12} /> Edit</button></div><details className={layout.drawer}><summary>{t("movieBody.sceneDetails")}{scene.continuityWarnings.length > 0 && <span className={layout.warningCount}><AlertTriangle size={13} /> {scene.continuityWarnings.length}</span>}</summary><div className="movie-inspector-facts"><span><strong>{scene.shotCount ?? 0}</strong> shots</span><span><strong>{scene.storyPosition}</strong> position</span></div><div className="movie-scenes-detail-grid"><RecordLine label="Slug / source" value={scene.slug} /><RecordLine label="Purpose" value={scene.purpose} /><RecordLine label="Characters" value={scene.characters.join(", ") || null} /><RecordLine label="Location" value={scene.locations.map((item) => item.name).join(", ") || null} /><RecordLine label="Set" value={scene.sets.map((item) => item.name).join(", ") || null} /><RecordLine label="Screenplay" value={scene.screenplaySource ? `${scene.screenplaySource}${scene.screenplayRevisionNumber ? ` · revision ${scene.screenplayRevisionNumber}` : ""}` : null} /></div>{scene.screenplaySynopsis && <div className="movie-scenes-source-note"><BookOpen size={14} /><p>{scene.screenplaySynopsis}</p></div>}{scene.continuityWarnings.length ? <div className="movie-scenes-warning-list"><span className="movie-inspector-label">Continuity warnings</span>{scene.continuityWarnings.map((warning) => <p key={warning}>{warning}</p>)}</div> : <div className="movie-scenes-clear-signal"><ShieldCheck size={14} /> No persisted continuity warnings</div>}<div className="movie-scenes-review-boundary"><Sparkles size={14} /><div><strong>{provenance.isApplied ? "Applied to the current production map" : "Scene proposal boundary"}</strong><p>Use the Director panel for a grounded proposal. Review it, approve or reject it, then execute explicitly; this room never silently applies AI changes.</p></div></div></details></>}</div>;
 }
-type ShotDraft = MovieShotPlanningInput & { status?: string | null };
-type ShotEditorDraft = ShotDraft & {
-  qualityRequirements: string;
-  productionComplexity: string;
-  audioDependency: string;
-  vfxRequirements: string;
-  productionNotes: string;
-};
-
-const blankShot: ShotEditorDraft = { description: "", purpose: "", subjects: "", locationSet: "", durationSeconds: null, productionRequirements: "", continuityReferences: "", cameraAndFraming: "", cameraMotion: "", narration: "", dialogue: "", visualContinuityNotes: "", subjectCharacterIds: [], qualityRequirements: "", productionComplexity: "", audioDependency: "", vfxRequirements: "", productionNotes: "" };
-
-const advancedShotLabels = [
-  ["Production complexity", "productionComplexity"],
-  ["Audio / dialogue dependency", "audioDependency"],
-  ["VFX requirements", "vfxRequirements"],
-  ["Production notes", "productionNotes"],
-] as const;
-
-function readShotEditorNotes(value: string | null): Pick<ShotEditorDraft, "qualityRequirements" | "productionComplexity" | "audioDependency" | "vfxRequirements" | "productionNotes"> {
-  const parsed = { qualityRequirements: "", productionComplexity: "", audioDependency: "", vfxRequirements: "", productionNotes: "" };
-  if (!value?.trim()) return parsed;
-  const entries: Array<[keyof typeof parsed, string]> = [["qualityRequirements", "Quality requirements"], ["productionComplexity", "Production complexity"], ["audioDependency", "Audio / dialogue dependency"], ["vfxRequirements", "VFX requirements"], ["productionNotes", "Production notes"]];
-  const found = entries.some(([, label]) => value.includes(`${label}:`));
-  if (!found) return { ...parsed, qualityRequirements: value };
-  for (const [key, label] of entries) {
-    const match = value.match(new RegExp(`${label}:\\s*([^\\n]*)`, "i"));
-    parsed[key] = match?.[1]?.trim() ?? "";
-  }
-  return parsed;
-}
-
-function writeShotEditorNotes(draft: ShotEditorDraft) {
-  const values: Array<[string, string]> = [["Production requirements", draft.productionRequirements ?? ""], ["Quality requirements", draft.qualityRequirements], ...advancedShotLabels.map(([label, key]) => [label, draft[key]] as [string, string])];
-  const filled = values.filter(([, value]) => value.trim());
-  return filled.length ? filled.map(([label, value]) => `${label}: ${value.trim()}`).join("\n") : null;
-}
+type ShotEditorDraft = MovieShotPlanningInput & ShotNotes;
+const blankShot: ShotEditorDraft = { description: "", purpose: "", subjects: "", locationSet: "", durationSeconds: null, continuityReferences: "", cameraAndFraming: "", cameraMotion: "", narration: "", dialogue: "", visualContinuityNotes: "", subjectCharacterIds: [], ...readShotNotes(null) };
 
 function draftFromShot(shot: MovieShot): ShotEditorDraft {
-  return { ...blankShot, description: shot.description, purpose: shot.purpose, subjects: shot.subjects, locationSet: shot.locationSet, durationSeconds: shot.durationSeconds, productionRequirements: shot.productionRequirements, continuityReferences: shot.continuityReferences, cameraAndFraming: shot.cameraAndFraming, cameraMotion: shot.cameraMotion, narration: shot.narration, dialogue: shot.dialogue, visualContinuityNotes: shot.visualContinuityNotes, subjectCharacterIds: shot.subjectCharacterIds, status: shot.status, ...readShotEditorNotes(shot.productionRequirements) };
+  return { ...blankShot, description: shot.description, purpose: shot.purpose, subjects: shot.subjects, locationSet: shot.locationSet, durationSeconds: shot.durationSeconds, continuityReferences: shot.continuityReferences, cameraAndFraming: shot.cameraAndFraming, cameraMotion: shot.cameraMotion, narration: shot.narration, dialogue: shot.dialogue, visualContinuityNotes: shot.visualContinuityNotes, subjectCharacterIds: shot.subjectCharacterIds, ...readShotNotes(shot.productionRequirements) };
 }
 
-function ShotPlanBoard({ scene, selectedShotId, onSelectShot, onPlanChange }: { scene: { id: string; durationSeconds: number | null }; selectedShotId: string | null; onSelectShot: (shotId: string | null) => void; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
+function ShotPlanBoard({ project, scene, designerRevision, selectedShotId, onSelectShot, onPlanChange, referenceBoard, referenceError, refreshReferences }: {
+  project: MovieProject;
+  scene: MovieSceneWorkspace;
+  designerRevision: number;
+  selectedShotId: string | null;
+  onSelectShot: (shotId: string | null) => void;
+  onPlanChange: (plan: MovieSceneShotPlan) => void;
+  referenceBoard: MovieStoryboardProject | null;
+  referenceError: boolean;
+  refreshReferences: () => Promise<void>;
+}) {
+  const { t } = useLocale();
+  const [editing, setEditing] = useState(false);
+  const [photoId, setPhotoId] = useState("");
+  const [originalNotes, setOriginalNotes] = useState<string | null>(null);
+  const [readAttempt, setReadAttempt] = useState(0);
+  const editorField = useRef<HTMLTextAreaElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
   const [plan, setPlan] = useState<MovieSceneShotPlan | null>(null);
   const [draft, setDraft] = useState<ShotEditorDraft>(blankShot);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -1087,23 +1120,72 @@ function ShotPlanBoard({ scene, selectedShotId, onSelectShot, onPlanChange }: { 
   const [error, setError] = useState("");
 
   useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
     let active = true;
     void api.getMovieSceneShotPlan(scene.id).then((result) => { if (active) setPlan(result); }).catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : "Shot plan could not be loaded."); });
     return () => { active = false; };
-  }, [scene.id]);
+  }, [scene.id, readAttempt, designerRevision]);
+  useEffect(() => { if (editing) editorField.current?.focus(); }, [editing]);
 
+  const photos = referenceBoard?.propPhotos ?? [];
+  const boardScene = referenceBoard?.scenes.find((item) => item.id === scene.id);
+  const scenePropIds = new Set(project.world?.usages.filter((use) => use.movieSceneId === scene.id && !use.movieShotId && use.entityType === "prop").map((use) => use.entityId));
+  const scenePhotos = photos.filter((photo) => scenePropIds.has(photo.propId));
+  const editingUsages = boardScene?.shots.find((item) => item.id === editingId)?.productUsages ?? [];
+  const availablePhotos = photos.filter((photo) => !editingUsages.some((usage) => usage.entityId === photo.propId));
+  const chosenPhoto = photos.find((photo) => photo.propId === photoId);
+
+  function openEditor(shot?: MovieShot) {
+    setEditingId(shot?.id ?? null);
+    setDraft(shot ? draftFromShot(shot) : blankShot);
+    setOriginalNotes(shot?.productionRequirements ?? null);
+    setPhotoId("");
+    setError("");
+    setEditing(true);
+    onSelectShot(shot?.id ?? null);
+  }
+  function closeEditor() {
+    setEditing(false);
+    requestAnimationFrame(() => addButton.current?.focus({ preventScroll: true }));
+  }
   async function saveShot(event: FormEvent) {
     event.preventDefault();
-    if (!draft.description?.trim()) return;
+    if (saving || !draft.description.trim()) return;
     setSaving(true); setError("");
     try {
-      const input = { description: draft.description.trim(), purpose: draft.purpose, subjects: draft.subjects, subjectCharacterIds: draft.subjectCharacterIds, locationSet: draft.locationSet, durationSeconds: draft.durationSeconds ? Number(draft.durationSeconds) : null, productionRequirements: writeShotEditorNotes(draft), continuityReferences: draft.continuityReferences, cameraAndFraming: draft.cameraAndFraming, cameraMotion: draft.cameraMotion, narration: draft.narration, dialogue: draft.dialogue, visualContinuityNotes: draft.visualContinuityNotes, status: draft.status };
-      if (editingId) await api.updateMovieShot(editingId, input);
-      else await api.addMovieShot(scene.id, input);
-      const nextPlan = await api.getMovieSceneShotPlan(scene.id);
-      setPlan(nextPlan); onPlanChange(nextPlan); setDraft(blankShot); setEditingId(null); onSelectShot(editingId ?? nextPlan.shots.at(-1)?.id ?? null);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "The shot could not be saved."); }
-    finally { setSaving(false); }
+      const input = { description: draft.description.trim(), purpose: draft.purpose, subjects: draft.subjects, subjectCharacterIds: draft.subjectCharacterIds, locationSet: draft.locationSet, durationSeconds: draft.durationSeconds ?? null, productionRequirements: writeShotNotes(draft, originalNotes), continuityReferences: draft.continuityReferences, cameraAndFraming: draft.cameraAndFraming, cameraMotion: draft.cameraMotion, narration: draft.narration, dialogue: draft.dialogue, visualContinuityNotes: draft.visualContinuityNotes };
+      const saved = editingId
+        ? await api.updateMovieShot(editingId, { ...input, preserveAdvancedPlan: true })
+        : await api.addMovieShot(scene.id, input);
+      // The shot is durable now. A photo or read-back failure must never create it again.
+      if (mounted.current) {
+        setEditingId(saved.id);
+        setOriginalNotes(saved.productionRequirements);
+        onSelectShot(saved.id);
+      }
+      let photoFailed = false;
+      if (photoId) {
+        try { await api.linkStoryboardProp(scene.id, saved.id, photoId); }
+        catch { photoFailed = true; }
+      }
+      void refreshReferences();
+      if (!mounted.current) return;
+      if (!photoFailed) { setPhotoId(""); closeEditor(); }
+      try {
+        const nextPlan = await api.getMovieSceneShotPlan(scene.id);
+        if (mounted.current) { setPlan(nextPlan); onPlanChange(nextPlan); }
+      } catch {
+        if (mounted.current) setError("Shot saved. Refresh the shot list to see the latest plan.");
+      }
+      if (photoFailed && mounted.current) setError("Shot saved. The photo could not be attached. Save again to retry, or clear the photo selection.");
+    } catch (cause) {
+      if (mounted.current) setError(cause instanceof Error ? cause.message : "The shot could not be saved.");
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
   }
 
   async function reorder(shotId: string, sequence: number) {
@@ -1118,13 +1200,83 @@ function ShotPlanBoard({ scene, selectedShotId, onSelectShot, onPlanChange }: { 
     catch (cause) { setError(cause instanceof Error ? cause.message : "The shot could not be archived."); }
   }
 
-  if (!plan) return <div className="movie-shot-plan-loading"><span className="loading-spinner" /> Loading shot plan…</div>;
-  return <div className="movie-shot-plan"><div className="movie-shot-plan-summary"><div><span className="movie-inspector-label">Shot Plan state</span><strong>{plan.readyShotCount}/{plan.activeShotCount} ready for Storyboard</strong></div><div className="movie-shot-coverage"><span>{plan.coveragePercent}% duration coverage</span><div className="movie-inspector-meter"><span style={{ width: `${plan.coveragePercent}%` }} /></div></div><small>{plan.totalDurationSeconds}s of {scene.durationSeconds ?? "unset"}s planned · creating a shot never starts generation</small></div>{error && <div className="movie-workspace-error-inline"><XCircleIcon /> {error}</div>}<div className="movie-shot-plan-list">{plan.shots.map((shot, index) => <ShotPlanCard key={shot.id} shot={shot} index={index} count={plan.shots.length} selected={shot.id === selectedShotId} onSelect={() => onSelectShot(shot.id)} onEdit={() => { onSelectShot(shot.id); setEditingId(shot.id); setDraft(draftFromShot(shot)); }} onMove={(sequence) => void reorder(shot.id, sequence)} onArchive={() => void archive(shot.id)} />)}</div><form className="movie-shot-editor" onSubmit={(event) => void saveShot(event)}><div className="movie-shot-editor-heading"><div><span className="movie-workspace-kicker">{editingId ? "Manual edit" : "Shot planning"}</span><h4>{editingId ? "Edit this shot" : "Add shot to scene"}</h4><p>Start with the story action, then add detail only when the shot needs it.</p></div><span className="movie-shot-editor-status">{editingId ? "Editing saved plan" : "New plan"}</span></div><div className="movie-shot-core-grid"><label><span>What must this shot communicate?</span><input aria-label="Shot purpose" placeholder="Purpose or story beat" value={draft.purpose ?? ""} onChange={(event) => setDraft({ ...draft, purpose: event.target.value })} /></label><label><span>Duration</span><div className="movie-shot-input-with-suffix"><input aria-label="Expected duration" type="number" min="1" max="3600" placeholder="—" value={draft.durationSeconds ?? ""} onChange={(event) => setDraft({ ...draft, durationSeconds: event.target.value ? Number(event.target.value) : null })} /><em>sec</em></div></label><label><span>Who / what appears</span><input aria-label="Subjects / characters" placeholder="Characters, props, or subject" value={draft.subjects ?? ""} onChange={(event) => setDraft({ ...draft, subjects: event.target.value })} /></label><label><span>Location / set</span><input aria-label="Location / set" placeholder="Where the shot takes place" value={draft.locationSet ?? ""} onChange={(event) => setDraft({ ...draft, locationSet: event.target.value })} /></label><label className="movie-shot-core-wide"><span>What happens</span><textarea aria-label="Shot description" placeholder="Describe the visible action in plain language." rows={3} value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label><label><span>Production requirements</span><textarea aria-label="Production requirements" rows={2} value={draft.productionRequirements ?? ""} onChange={(event) => setDraft({ ...draft, productionRequirements: event.target.value })} /></label><label><span>Continuity references</span><textarea aria-label="Continuity references" rows={2} value={draft.continuityReferences ?? ""} onChange={(event) => setDraft({ ...draft, continuityReferences: event.target.value })} /></label><label><span>Camera intention</span><input aria-label="Camera / framing" placeholder="For example: medium-wide, eye level" value={draft.cameraAndFraming ?? ""} onChange={(event) => setDraft({ ...draft, cameraAndFraming: event.target.value })} /></label><label><span>Camera movement</span><input aria-label="Camera movement" placeholder="For example: locked, slow push" value={draft.cameraMotion ?? ""} onChange={(event) => setDraft({ ...draft, cameraMotion: event.target.value })} /></label></div><div className="movie-shot-advanced-sections"><details><summary><span><strong>Cinematography</strong><small>Framing and movement beyond the basic intention</small></span><ChevronRight size={15} /></summary><div className="movie-shot-form-grid"><label><span>Cinematography framing detail</span><input value={draft.cameraAndFraming ?? ""} onChange={(event) => setDraft({ ...draft, cameraAndFraming: event.target.value })} /></label><label><span>Movement</span><input value={draft.cameraMotion ?? ""} onChange={(event) => setDraft({ ...draft, cameraMotion: event.target.value })} /></label></div><p className="movie-shot-editor-hint">Use production language, not a prompt. This remains shot intent and does not promise a physical camera control.</p></details><details><summary><span><strong>Continuity</strong><small>References that keep this shot aligned with the scene</small></span><ChevronRight size={15} /></summary><div className="movie-shot-form-grid"><label><span>Continuity references</span><textarea aria-label="Continuity detail" rows={2} value={draft.continuityReferences ?? ""} onChange={(event) => setDraft({ ...draft, continuityReferences: event.target.value })} /></label><label><span>Visual continuity notes</span><textarea rows={2} value={draft.visualContinuityNotes ?? ""} onChange={(event) => setDraft({ ...draft, visualContinuityNotes: event.target.value })} /></label></div></details><details><summary><span><strong>Quality & production</strong><small>Requirements, complexity, VFX, and handoff notes</small></span><ChevronRight size={15} /></summary><div className="movie-shot-form-grid"><label><span>Quality requirements</span><textarea rows={2} value={draft.qualityRequirements} onChange={(event) => setDraft({ ...draft, qualityRequirements: event.target.value })} /></label>{advancedShotLabels.filter(([label]) => label !== "Audio / dialogue dependency").map(([label, key]) => <label key={key}><span>{label}</span><textarea rows={2} value={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} /></label>)}</div><p className="movie-shot-editor-hint">These notes are saved with the shot’s production requirements. Director quality and finish direction are selected in Production and applied to the next render pass.</p></details><details><summary><span><strong>Audio & dialogue</strong><small>What the picture depends on hearing or saying</small></span><ChevronRight size={15} /></summary><div className="movie-shot-form-grid"><label><span>Audio / dialogue dependency</span><textarea rows={2} value={draft.audioDependency} onChange={(event) => setDraft({ ...draft, audioDependency: event.target.value })} /></label><label><span>Narration</span><textarea rows={2} value={draft.narration ?? ""} onChange={(event) => setDraft({ ...draft, narration: event.target.value })} /></label><label className="movie-shot-wide"><span>Dialogue</span><textarea rows={2} value={draft.dialogue ?? ""} onChange={(event) => setDraft({ ...draft, dialogue: event.target.value })} /></label></div></details></div><div className="movie-shot-form-actions"><button className="movie-workspace-button is-primary" type="submit" disabled={saving || !draft.description.trim()}>{saving ? "Saving…" : <><Save size={13} /> {editingId ? "Save shot changes" : "Add planned shot"}</>}</button>{editingId && <button className="movie-workspace-button" type="button" onClick={() => { setEditingId(null); setDraft(blankShot); }}>Cancel</button>}</div></form></div>;
+  const retryPlan = () => { setError(""); setReadAttempt((attempt) => attempt + 1); };
+  if (!plan) return error
+    ? <p role="alert">{error} <button type="button" onClick={retryPlan}>{t("movieShell.tryAgain")}</button></p>
+    : <div className="movie-shot-plan-loading"><span className="loading-spinner" /> Loading shot plan…</div>;
+  return <div className="movie-shot-plan">
+    {error && <div className="movie-workspace-error-inline" role="alert">{error} <button type="button" onClick={retryPlan}>Refresh shot list</button></div>}
+    {referenceError && <p role="status">Reference photos could not be loaded. <button type="button" onClick={() => void refreshReferences()}>{t("movieShell.tryAgain")}</button></p>}
+    <div hidden={editing}>
+      <div className="movie-section-head"><h3>{t("movieBody.shotList")}</h3><button type="button" ref={addButton} onClick={() => openEditor()} className="movie-workspace-button is-primary"><Plus size={15} />{t("movieBody.addShotHere")}</button></div>
+      <div className="movie-shot-plan-summary"><div><strong>{plan.readyShotCount}/{plan.activeShotCount} ready for Storyboard</strong><span>{plan.coveragePercent}% duration coverage</span></div>
+        <div className="movie-inspector-meter"><span style={{ width: `${plan.coveragePercent}%` }} /></div>
+        <small>{plan.totalDurationSeconds}s of {scene.durationSeconds ?? "unset"}s planned · creating a shot never starts generation</small></div>
+      <div className="movie-shot-plan-list">{plan.shots.map((shot, index) => {
+        const frame = boardScene?.shots.find((item) => item.id === shot.id);
+        const candidate = frame?.candidates.find((item) => item.id === frame.approvedCandidateId) ?? frame?.candidates.find((item) => item.assetId);
+        const photo = photos.find((item) => frame?.productUsages?.some((usage) => usage.entityId === item.propId));
+        return <ShotPlanCard key={shot.id} shot={shot} index={index} count={plan.shots.length} selected={shot.id === selectedShotId}
+          thumbnail={candidate?.assetId ?? photo?.assetId} thumbnailLabel={candidate?.assetId ? "Storyboard" : photo?.propName}
+          onSelect={() => onSelectShot(shot.id)} onEdit={() => openEditor(shot)}
+          onMove={(sequence) => void reorder(shot.id, sequence)} onArchive={() => void archive(shot.id)} />;
+      })}</div>
+    </div>
+    {editing && <form className={`movie-shot-editor ${layout.editor}`} onSubmit={(event) => void saveShot(event)}>
+      <fieldset disabled={saving}><legend>{editingId ? "Edit this shot" : "Add shot to scene"}</legend><p>{scene.title}</p>
+          <div className="movie-shot-core-grid">
+            <label className="movie-shot-core-wide"><span>What happens in this shot?</span><textarea ref={editorField} required aria-label="Shot description" placeholder="Describe the visible action in plain language." rows={3} value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
+            <label><span>Duration</span><div className="movie-shot-input-with-suffix"><input aria-label="Expected duration" type="number" min="1" max="3600" placeholder="—" value={draft.durationSeconds ?? ""} onChange={(event) => setDraft({ ...draft, durationSeconds: event.target.value ? Number(event.target.value) : null })} /><em>sec</em></div></label>
+            <div>{referenceBoard?.canEditProductReferences && availablePhotos.length > 0 && <label><span>Product photo</span>
+              <select value={photoId} onChange={(event) => setPhotoId(event.target.value)} aria-label="Product photo">
+                <option value="">Choose a prop photo (optional)</option>
+                {availablePhotos.map((photo) => <option key={photo.propId} value={photo.propId}>{photo.propName} · {photo.fileName}</option>)}
+              </select></label>}
+              {chosenPhoto && <img className={layout.thumbnail} src={assetFileUrl(chosenPhoto.assetId, true)} alt={chosenPhoto.propName} />}
+            </div>
+          </div>
+          {scenePhotos.length > 0 && <div className={layout.sceneRefs}><strong>Scene references</strong>{scenePhotos.map((photo) => <span key={photo.propId}><img src={assetFileUrl(photo.assetId, true)} alt="" />{photo.propName}</span>)}</div>}
+          {editingId && editingUsages.length > 0 && referenceBoard?.propPhotos && <StoryboardProductReferences projectId={project.id} sceneId={scene.id} shotId={editingId}
+            photos={photos} usages={editingUsages}
+            canEdit={referenceBoard.canEditProductReferences === true} onRefresh={refreshReferences} showPicker={false} />}
+          {!photos.length && referenceBoard?.canEditProductReferences && <Link href={`/create/movie/${project.id}/world`}>Add a photo to a prop in World</Link>}
+          <div className="movie-shot-advanced-sections">
+            <details><summary>Story and setting</summary><div className="movie-shot-form-grid">
+              <label><span>What must this shot communicate?</span><input aria-label="Shot purpose" placeholder="Purpose or story beat" value={draft.purpose ?? ""} onChange={(event) => setDraft({ ...draft, purpose: event.target.value })} /></label>
+              <label><span>Who / what appears</span><input aria-label="Subjects / characters" placeholder="Characters, props, or subject" value={draft.subjects ?? ""} onChange={(event) => setDraft({ ...draft, subjects: event.target.value })} /></label>
+              <label><span>Location / set</span><input aria-label="Location / set" placeholder="Where the shot takes place" value={draft.locationSet ?? ""} onChange={(event) => setDraft({ ...draft, locationSet: event.target.value })} /></label>
+            </div></details>
+            <details><summary>Cinematography</summary><div className="movie-shot-form-grid">
+              <label><span>Camera intention</span><input aria-label="Camera / framing" placeholder="For example: medium-wide, eye level" value={draft.cameraAndFraming ?? ""} onChange={(event) => setDraft({ ...draft, cameraAndFraming: event.target.value })} /></label>
+              <label><span>Camera movement</span><input aria-label="Camera movement" placeholder="For example: locked, slow push" value={draft.cameraMotion ?? ""} onChange={(event) => setDraft({ ...draft, cameraMotion: event.target.value })} /></label>
+            </div></details>
+            <details><summary>Continuity</summary><div className="movie-shot-form-grid">
+              <label><span>Continuity references</span><textarea aria-label="Continuity references" rows={2} value={draft.continuityReferences ?? ""} onChange={(event) => setDraft({ ...draft, continuityReferences: event.target.value })} /></label>
+              <label><span>Visual continuity notes</span><textarea rows={3} value={draft.visualContinuityNotes ?? ""} onChange={(event) => setDraft({ ...draft, visualContinuityNotes: event.target.value })} /></label>
+            </div></details>
+            <details><summary>Quality &amp; production</summary><div className="movie-shot-form-grid">
+              <label><span>Production requirements</span><textarea aria-label="Production requirements" rows={2} value={draft.productionRequirements ?? ""} onChange={(event) => setDraft({ ...draft, productionRequirements: event.target.value })} /></label>
+              <label><span>Quality requirements</span><textarea rows={3} value={draft.qualityRequirements ?? ""} onChange={(event) => setDraft({ ...draft, qualityRequirements: event.target.value })} /></label>
+              <label><span>Production complexity</span><textarea rows={3} value={draft.productionComplexity ?? ""} onChange={(event) => setDraft({ ...draft, productionComplexity: event.target.value })} /></label>
+              <label><span>VFX requirements</span><textarea rows={3} value={draft.vfxRequirements ?? ""} onChange={(event) => setDraft({ ...draft, vfxRequirements: event.target.value })} /></label>
+              <label><span>Production notes</span><textarea rows={3} value={draft.productionNotes ?? ""} onChange={(event) => setDraft({ ...draft, productionNotes: event.target.value })} /></label>
+            </div></details>
+            <details><summary>Audio &amp; dialogue</summary><div className="movie-shot-form-grid">
+              <label><span>Audio / dialogue dependency</span><textarea rows={3} value={draft.audioDependency ?? ""} onChange={(event) => setDraft({ ...draft, audioDependency: event.target.value })} /></label>
+              <label><span>Narration</span><textarea rows={3} value={draft.narration ?? ""} onChange={(event) => setDraft({ ...draft, narration: event.target.value })} /></label>
+              <label><span>Dialogue</span><textarea rows={3} value={draft.dialogue ?? ""} onChange={(event) => setDraft({ ...draft, dialogue: event.target.value })} /></label>
+            </div></details>
+          </div>
+          <div className="movie-shot-form-actions"><button className="movie-workspace-button is-primary" type="submit" disabled={saving || !draft.description.trim()}><Save size={14} />{saving ? "Saving…" : editingId ? "Save shot changes" : "Add planned shot"}</button>
+            <button className="movie-workspace-button" type="button" onClick={closeEditor}>Cancel</button></div>
+      </fieldset>
+    </form>}
+  </div>;
 }
 
-function ShotPlanCard({ shot, index, count, selected, onSelect, onEdit, onMove, onArchive }: { shot: MovieShot; index: number; count: number; selected: boolean; onSelect: () => void; onEdit: () => void; onMove: (sequence: number) => void; onArchive: () => void }) {
+function ShotPlanCard({ shot, index, count, selected, thumbnail, thumbnailLabel, onSelect, onEdit, onMove, onArchive }: { shot: MovieShot; index: number; count: number; selected: boolean; thumbnail?: string; thumbnailLabel?: string; onSelect: () => void; onEdit: () => void; onMove: (sequence: number) => void; onArchive: () => void }) {
   const archived = shot.status === "Archived";
-  return <article className={`movie-shot-plan-card ${archived ? "is-archived" : ""} ${selected ? "is-selected" : ""}`}><button type="button" className="movie-shot-plan-card-select" onClick={onSelect} aria-pressed={selected}><span className="movie-scene-sequence">{String(shot.sequence).padStart(2, "0")}</span><span className="movie-shot-plan-card-copy"><strong>{shot.description}</strong><small>{shot.planState} · {shot.durationSeconds ? `${shot.durationSeconds}s` : "duration unset"}</small></span><span className={`movie-shot-readiness ${shot.readiness.ready ? "is-ready" : ""}`}>{shot.readiness.ready ? <><Check size={12} /> Ready</> : "Needs detail"}</span></button><div className="movie-shot-plan-facts"><span><b>Purpose</b>{shot.purpose || "Not set"}</span><span><b>Who / what</b>{shot.subjects || "Not set"}</span><span><b>Camera</b>{[shot.cameraAndFraming, shot.cameraMotion].filter(Boolean).join(" · ") || "Not set"}</span><span><b>Set</b>{shot.locationSet || "Not set"}</span></div>{!shot.readiness.ready && <p className="movie-shot-missing">{shot.readiness.summary}</p>}<div className="movie-shot-card-actions"><button type="button" className="movie-text-action" onClick={onEdit} disabled={archived}><PencilRuler size={12} /> Edit</button><button type="button" className="movie-text-action" onClick={() => onMove(shot.sequence - 1)} disabled={index === 0 || archived}><ArrowUp size={12} /> Up</button><button type="button" className="movie-text-action" onClick={() => onMove(shot.sequence + 1)} disabled={index === count - 1 || archived}><ArrowDown size={12} /> Down</button><button type="button" className="movie-text-action is-danger" onClick={onArchive} disabled={archived}><Archive size={12} /> {archived ? "Archived" : "Archive"}</button></div></article>;
+  return <article className={`movie-shot-plan-card ${archived ? "is-archived" : ""} ${selected ? "is-selected" : ""}`}><button type="button" className="movie-shot-plan-card-select" onClick={onSelect} aria-pressed={selected}>{thumbnail && <img className={layout.thumbnail} src={assetFileUrl(thumbnail, true)} alt={thumbnailLabel} />}<span className="movie-scene-sequence">{String(shot.sequence).padStart(2, "0")}</span><span className="movie-shot-plan-card-copy"><strong>{shot.description}</strong><small>{shot.planState} · {shot.durationSeconds ? `${shot.durationSeconds}s` : "duration unset"}</small></span><span className={`movie-shot-readiness ${shot.readiness.ready ? "is-ready" : ""}`}>{shot.readiness.ready ? <><Check size={12} /> Ready</> : "Needs detail"}</span></button><details className={layout.shotFacts}><summary>Shot details</summary><div className="movie-shot-plan-facts"><span><b>Purpose</b>{shot.purpose || "Not set"}</span><span><b>Who / what</b>{shot.subjects || "Not set"}</span><span><b>Camera</b>{[shot.cameraAndFraming, shot.cameraMotion].filter(Boolean).join(" · ") || "Not set"}</span><span><b>Set</b>{shot.locationSet || "Not set"}</span></div></details>{!shot.readiness.ready && <p className="movie-shot-missing">{shot.readiness.summary}</p>}<div className="movie-shot-card-actions"><button type="button" className="movie-text-action" onClick={onEdit} disabled={archived}><PencilRuler size={12} /> Edit</button><button type="button" className="movie-text-action" onClick={() => onMove(shot.sequence - 1)} disabled={index === 0 || archived}><ArrowUp size={12} /> Up</button><button type="button" className="movie-text-action" onClick={() => onMove(shot.sequence + 1)} disabled={index === count - 1 || archived}><ArrowDown size={12} /> Down</button><button type="button" className="movie-text-action is-danger" onClick={onArchive} disabled={archived}><Archive size={12} /> {archived ? "Archived" : "Archive"}</button></div></article>;
 }
 
 function SceneShotDesigner({ scene, guide, presets, saving, onAddShot }: { scene: MovieScene; guide: MovieProject["guide"]; presets: CinematographyPreset[]; saving: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean> }) {
