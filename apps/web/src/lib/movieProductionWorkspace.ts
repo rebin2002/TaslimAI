@@ -117,7 +117,8 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
   const render = latestVersion(versions, (version) => version.stage === "ProductionRender");
   const selectedTake = takes.find((take) => Boolean(take.selectedAt)) ?? null;
   const finalTake = takes.find((take) => Boolean(take.finalizedAt)) ?? null;
-  const failedRender = render?.execution?.status === "Failed";
+  const recoveredTake = takes.find(take => take.assetId && take.generationJobId && take.generationJobId === render?.generationJobId && render.execution?.status === "Failed");
+  const failedRender = render?.execution?.status === "Failed" && !recoveredTake;
   const cancelledRender = render?.execution?.status === "Cancelled";
 
   let readiness: ProductionReadiness = "blocked";
@@ -131,6 +132,10 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
     readiness = "ready";
     readinessLabel = "Ready for timeline";
     nextAction = "Review the selected take or record a master hand-off";
+  } else if (recoveredTake) {
+    readiness = "needs-review";
+    readinessLabel = "Take needs review";
+    nextAction = "Review the recovered video under Candidate takes";
   } else if (render?.execution?.status === "Succeeded") {
     readiness = "needs-review";
     readinessLabel = "Take needs review";

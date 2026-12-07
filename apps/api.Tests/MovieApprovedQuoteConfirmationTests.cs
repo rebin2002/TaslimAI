@@ -28,6 +28,7 @@ public sealed class MovieApprovedQuoteConfirmationTests
         using var scope = factory.Services.CreateScope();
         var services = scope.ServiceProvider;
         var db = services.GetRequiredService<TaslimDbContext>();
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id);
         var provider = Assert.IsType<FakeMovieVideoProvider>(services.GetRequiredService<IMovieVideoProvider>());
         var modelKey = Assert.IsType<string>(provider.SceneClipPricingModelKey);
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, modelKey);

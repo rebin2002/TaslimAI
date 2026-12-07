@@ -426,6 +426,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     "movieBody.production.confirmRetry": "确认重试此制作任务",
     "movieBody.production.maximumEstimatedPrice": "您的最高预估价格",
     "movieBody.production.reviewCurrentQuote": "查看当前报价",
+    "movieBody.production.recoverClip": '找回已有视频',
     "movieBody.production.unownedRender": "有一项渲染请求保存于记录账户信息之前。请先查看制作历史，再确认新报价。",
     "movieBody.production.renderQuoteDetail": "{resolution} · {quality}。请在加入队列前核对此镜头的价格。",
     "movieBody.production.checkingQuote": "正在核对报价…",

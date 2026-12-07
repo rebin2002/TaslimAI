@@ -9,11 +9,9 @@ internal static class MovieProductionPrompt
     public static (bool Fits, string? Text) Prepare(IMovieVideoProvider provider, MovieShot shot,
         string renderTitle, long structuredLength, MovieCharacterContinuitySnapshotDto snapshot)
     {
-        if (provider.SceneClipPromptMaxCharacters is not { } limit
-            || structuredLength + snapshot.SnapshotJson.Trim().Length <= limit)
-            return (true, null);
         if (!provider.SupportsProductionShotPrompt)
-            return (false, null);
+            return (provider.SceneClipPromptMaxCharacters is not { } maximum || structuredLength + snapshot.SnapshotJson.Trim().Length <= maximum, null);
+        var limit = provider.SceneClipPromptMaxCharacters ?? int.MaxValue;
 
         var parts = new List<string>();
         var included = new HashSet<string>(StringComparer.Ordinal);
@@ -33,10 +31,16 @@ internal static class MovieProductionPrompt
 
         // Keep the shot action and relevant character locks intact. When they
         // alone exceed capacity, fail in preview before a job can be queued.
-        foreach (var sentence in Sentences(string.IsNullOrWhiteSpace(shot.Description) ? renderTitle : shot.Description))
+        if (string.IsNullOrWhiteSpace(shot.Description)) return (false, null);
+        foreach (var sentence in Sentences(shot.Description))
             if (!Add(sentence)) return (false, null);
 
-        foreach (var character in snapshot.Characters)
+        var linkedCharacters = MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson);
+        var characters = snapshot.Characters.Where(c => linkedCharacters.Contains(c.Id) ||
+            (!string.IsNullOrWhiteSpace(c.Name) && Regex.IsMatch(
+                $"{shot.Subjects} {shot.Description}", $@"(?<![\p{{L}}\p{{N}}]){Regex.Escape(c.Name)}(?![\p{{L}}\p{{N}}])",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))).ToArray();
+        foreach (var character in characters)
         {
             foreach (var fact in character.Locks.Where(fact => fact.CharacterStateId is null
                 || fact.CharacterStateId == character.RelevantState?.Id))
@@ -49,28 +53,20 @@ internal static class MovieProductionPrompt
                 Add(sentence);
         }
 
-        var movie = shot.Scene.MovieProject;
         AddDetails(shot.Subjects);
         AddDetails(shot.CameraAndFraming);
         AddDetails(shot.CameraMotion);
         AddDetails(shot.LocationSet);
         AddDetails(shot.VisualContinuityNotes);
-        foreach (var character in snapshot.Characters)
+        foreach (var character in characters)
         {
             var state = character.RelevantState;
             var look = string.Join(", ", new[] { state?.Appearance ?? character.Appearance,
                 state?.Wardrobe ?? character.Wardrobe, state?.AgeOrTimeState }.Where(v => !string.IsNullOrWhiteSpace(v)));
             Add(string.IsNullOrWhiteSpace(look) ? character.Name : $"{character.Name}: {look}");
         }
-        AddDetails(movie.AdditionalInstructions);
-        AddDetails(movie.Guide?.ContinuityRules);
+        Add("One continuous shot. Match the approved first frame.");
         AddDetails(shot.Purpose);
-        AddDetails(movie.Style);
-        AddDetails(movie.Guide?.VisualLanguage);
-        AddDetails(movie.Guide?.ColorAndLighting);
-        AddDetails(movie.Guide?.CameraLanguage);
-        AddDetails(shot.Scene.Summary);
-        AddDetails(renderTitle);
         return (parts.Count > 0, string.Join("\n", parts));
     }
 
@@ -82,8 +78,7 @@ internal static class MovieProductionPrompt
     {
         if (input.ProductionShotPrompt is { } prompt)
             return provider.SupportsProductionShotPrompt && input.SourceProductionVersionId.HasValue
-                && !string.IsNullOrWhiteSpace(prompt) && provider.SceneClipPromptMaxCharacters is { } maximum
-                && prompt.Length <= maximum;
+                && !string.IsNullOrWhiteSpace(prompt) && prompt.Length <= (provider.SceneClipPromptMaxCharacters ?? int.MaxValue);
 
         if (provider.SceneClipPromptMaxCharacters is not { } limit) return true;
         var length = (long)(input.Description?.Trim().Length ?? 0) + (input.Style?.Trim().Length ?? 0)

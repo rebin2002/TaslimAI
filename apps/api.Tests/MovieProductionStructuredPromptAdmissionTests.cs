@@ -321,6 +321,7 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
         Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
         var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
         var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
+        quoteProvider.SupportsProductionShotPrompt = false; // Simulate an adapter limited to the original structured payload.
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .SingleAsync(item => item.Id == shotId);
@@ -425,6 +426,7 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
         Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
         var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
         var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
+        quoteProvider.SupportsProductionShotPrompt = false; // Simulate an adapter limited to the original structured payload.
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject)
             .SingleAsync(item => item.Id == shotId);
@@ -508,6 +510,7 @@ public sealed class MovieProductionStructuredPromptAdmissionTests
         Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
         var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
         var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
+        quoteProvider.SupportsProductionShotPrompt = false; // Simulate an adapter limited to the original structured payload.
         var shot = await db.MovieShots
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .SingleAsync(item => item.Id == shotId);

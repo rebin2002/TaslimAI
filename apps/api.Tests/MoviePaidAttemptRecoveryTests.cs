@@ -52,7 +52,8 @@ public class MoviePaidAttemptRecoveryTests
             accountScope.ResolveAccountScopeKey(provider.Key, movie.Owner.PersonalWorkspace.Id));
         Assert.IsType<SyntheticFakeGenerationSpendReceiptVerifier>(Assert.Single(
             scope.ServiceProvider.GetServices<IProviderSpendReceiptVerifier>().Where(item => item.CanVerify(provider.Key))));
-        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id);
+        await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id,
+                storage: scope.ServiceProvider.GetRequiredService<Taslim.Api.Files.IFileStorageService>());
         await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, model);
         var path = $"/api/movie-studio/shots/{movie.Shot.Id}/production";
         var preview = await MovieOperationalFixtures.GetAsync<MovieProductionPreflightDto>(client,
@@ -322,6 +323,12 @@ public class MoviePaidAttemptRecoveryTests
                 Assert.NotNull(attempt.ProviderSpendReceiptVerifiedAt);
                 Assert.Equal(GenerationProviderAttemptStatus.Succeeded, attempt.Status);
                 var submitted = Assert.Single(provider.CapturedRequests);
+                if (prior is StoredSubmission.None or StoredSubmission.ReservedOnly or StoredSubmission.EmptyExecution)
+                {
+                    Assert.StartsWith("data:image/png;base64,iVBOR", submitted.SourceImageUri);
+                    Assert.Equal(input.ProductionShotPrompt, submitted.ProductionShotPrompt);
+                    Assert.NotNull(submitted.ApprovedFrameAssetId);
+                }
                 Assert.Equal(job.Id, submitted.GenerationJobId);
                 Assert.Equal(accepted.ClipId, submitted.MovieClipId);
                 Assert.Equal(provider.Key, submitted.SelectedProviderKey);

@@ -71,7 +71,8 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
             var movie = await MovieOperationalFixtures.CreateFullMovieAsync(client, sceneDurationSeconds: 5);
             var source = await MovieOperationalFixtures.CreateApprovedMotionPreviewAsync(client, movie.Shot.Id);
             var provider = Assert.IsType<FakeMovieVideoProvider>(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
-            await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id);
+            await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(db, movie.Shot.Id, movie.Owner.User.Id,
+                storage: scope.ServiceProvider.GetRequiredService<Taslim.Api.Files.IFileStorageService>());
             await MovieOperationalFixtures.AddMoviePricingRouteAsync(db, provider.Key, provider.SceneClipPricingModelKey!);
             var route = $"/api/movie-studio/shots/{movie.Shot.Id}/production";
             var preview = await MovieOperationalFixtures.GetAsync<MovieProductionPreflightDto>(client,

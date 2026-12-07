@@ -616,7 +616,8 @@ public sealed class MovieVideoGenerationJobHandler(
     MovieVideoExecutionStore executions,
     IOptions<MovieVideoOptions> options,
     ILogger<MovieVideoGenerationJobHandler> logger,
-    IMovieVideoProviderRegistry? providerRegistry = null) : IGenerationJobHandler
+    IMovieVideoProviderRegistry? providerRegistry = null, IAssetService? frameAssets = null,
+    Taslim.Api.Files.IFileStorageService? frameStorage = null) : IGenerationJobHandler
 {
     private readonly MovieVideoOptions settings = options.Value;
 
@@ -836,7 +837,7 @@ public sealed class MovieVideoGenerationJobHandler(
             SelectedProviderModelKey: input.SelectedProviderModelKey,
             ExpectedPriceIntent: input.ExpectedPriceIntent,
             QuoteFingerprint: input.QuoteFingerprint,
-            ProductionShotPrompt: input.ProductionShotPrompt);
+            ProductionShotPrompt: input.ProductionShotPrompt, ApprovedFrameAssetId: input.ApprovedFrameAssetId);
         var execution = await executions.GetOrCreateAsync(job, clip.Id, executionProvider.Key, cancellationToken);
         // A persisted provider id belongs to the original adapter. After a
         // configuration change, polling or cancelling it through another adapter
@@ -863,6 +864,19 @@ public sealed class MovieVideoGenerationJobHandler(
         {
             if (string.IsNullOrWhiteSpace(execution.ProviderJobId))
             {
+                var approvedProduction = GenerationJobPublicationContract.ReadMarker(job.InputJson).IsApprovedMovieProduction;
+                if (input.ApprovedFrameAssetId.HasValue && !approvedProduction)
+                    throw MovieApprovedRenderFrame.Missing();
+                if (approvedProduction)
+                {
+                    if (input.ApprovedFrameAssetId is not Guid approvedId || input.MovieShotId is not Guid shotId
+                        || !executionProvider.SupportsApprovedProductionFrame || string.IsNullOrWhiteSpace(input.ProductionShotPrompt)
+                        || frameAssets is null || frameStorage is null
+                        || await MovieApprovedRenderFrame.ResolveAsync(db, clip.MovieProject, shotId, input.SourceProductionVersionId, cancellationToken) != approvedId)
+                        throw MovieApprovedRenderFrame.Missing();
+                    var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken);
+                    request = request with { SourceImageUri = image };
+                }
                 // Persist the irreversible submit attempt before any outbound call.
                 // A fresh worker can poll a known provider id but cannot safely
                 // re-submit after an ambiguous crash or lost HTTP response.
@@ -945,7 +959,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 assetType = AssetTypes.Video,
                 contentType = output.ContentType,
                 durationSeconds = output.DurationSeconds,
-                referenceImageApplied = !string.IsNullOrWhiteSpace(input.SourceImageUri),
+                referenceImageApplied = input.ApprovedFrameAssetId.HasValue || !string.IsNullOrWhiteSpace(input.SourceImageUri),
                 unsupportedFeatures = new[] { "continuation" },
             });
             var artifact = new GeneratedStreamFileArtifact(

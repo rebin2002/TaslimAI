@@ -232,6 +232,8 @@ public sealed class FakeMovieVideoProvider(
     private readonly ConcurrentQueue<MovieVideoGenerationRequest> capturedRequests = new();
     private readonly ConcurrentQueue<string> cancelledProviderJobIds = new();
     public string Key => "fake-movie";
+    public bool SupportsApprovedProductionFrame => true;
+    public bool SupportsProductionShotPrompt { get; set; } = true;
     public string? SceneClipPricingModelKey { get; set; } = "fake-model";
     public bool IsAvailable => Scenarios[FakeProviderKind.Movie] != FakeProviderScenario.AllProvidersUnavailable;
     // Test-only capability override: simulate a ready adapter advertising only Quick Movie,

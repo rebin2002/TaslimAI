@@ -139,7 +139,7 @@ public static class MovieProductionQuoteFingerprint
         string? modelKey,
         MovieProductionAdaptivePlan plan,
         MovieGenerationCostEstimate estimate,
-        bool legacyProviderQuote = false)
+        bool legacyProviderQuote = false, Guid? approvedFrameId = null, string? shotPrompt = null)
     {
         if (string.IsNullOrWhiteSpace(providerKey)
             || string.IsNullOrWhiteSpace(modelKey)
@@ -186,6 +186,8 @@ public static class MovieProductionQuoteFingerprint
         });
         var providerFingerprint = Convert.ToHexString(SHA256.HashData(canonicalQuote)).ToLowerInvariant();
         // Existing admitted jobs retain their original provider-only confirmation during recovery.
+        if (approvedFrameId.HasValue)
+            providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { providerFingerprint, approvedFrameId, shotPrompt }))).ToLowerInvariant();
         if (legacyProviderQuote)
             return new MovieProductionPriceIntentDto(maximumAmountUsd, UsageCurrencies.Usd, providerFingerprint);
 
@@ -282,8 +284,6 @@ public sealed class MovieProductionPreflightService(
         var versions = shot.ProductionVersions;
         var approvedStoryboard = versions.Any(item =>
             item.Stage == MovieProductionStages.ApprovedStoryboard && item.Status == MovieProductionVersionStatuses.Approved);
-        var approvedKeyframe = versions.Any(item =>
-            item.Stage == MovieProductionStages.ApprovedKeyframe && item.Status == MovieProductionVersionStatuses.Approved);
         var source = request.SourceProductionVersionId.HasValue
             ? versions.FirstOrDefault(item => item.Id == request.SourceProductionVersionId.Value)
             : null;
@@ -291,6 +291,7 @@ public sealed class MovieProductionPreflightService(
             && source.Stage == MovieProductionStages.MotionPreview
             && source.Status == MovieProductionVersionStatuses.Approved;
 
+        var approvedFrameId = await MovieApprovedRenderFrame.ResolveAsync(db, shot.Scene.MovieProject, shotId, source?.Id, cancellationToken);
         var packageWarnings = package?.Warnings ?? [];
         var blockingPackageWarnings = packageWarnings.Where(IsBlockingReferenceWarning).ToArray();
         var checks = new List<MovieProductionPreflightCheckDto>
@@ -299,8 +300,8 @@ public sealed class MovieProductionPreflightService(
                 readiness.Ready ? "The shot plan is complete." : readiness.Summary),
             new(MovieProductionPreflightCheckKeys.Storyboard, "Approved storyboard", approvedStoryboard, true,
                 approvedStoryboard ? "An approved storyboard is available." : "Create and approve a storyboard before motion work."),
-            new(MovieProductionPreflightCheckKeys.Keyframe, "Approved source keyframe", approvedKeyframe, true,
-                approvedKeyframe ? "An approved keyframe is available for continuity." : "Generate and approve a keyframe before production video."),
+            new(MovieProductionPreflightCheckKeys.Keyframe, "Approved source keyframe", approvedFrameId.HasValue, true,
+                approvedFrameId.HasValue ? "The approved source image is available." : "Choose and approve a source image for this motion check."),
             new(MovieProductionPreflightCheckKeys.MotionPreview, "Approved motion preview", approvedMotionPreview, true,
                 approvedMotionPreview ? "The selected motion preview is approved." : "Create and approve a motion preview before the production render."),
             BuildReferencePackageCheck(package, blockingPackageWarnings),
@@ -329,6 +330,8 @@ public sealed class MovieProductionPreflightService(
             : new MovieProductionValidationException(
                 "MOVIE_CLIP_DURATION_UNSUPPORTED",
                 "The selected shot or scene duration cannot be rendered as one clip. Create shorter shots or use a validated segmentation workflow.");
+        if (admissionError is null && (!provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt))
+            admissionError = new MovieProductionValidationException("MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED", "Choose a video profile that supports the approved image and shot directions.");
         // Duration support is independent of provider availability. An unavailable
         // adapter with no declared duration range must not be advertised as
         // supporting this clip merely because availability was checked first.
@@ -365,7 +368,7 @@ public sealed class MovieProductionPreflightService(
             MovieProductionPreflightCheckKeys.PromptCapacity,
             "Creative text capacity", promptFits, true,
             providerText is not null && promptFits
-                ? "Taslim prepared a concise shot prompt for the selected adapter. The full plan is saved."
+                ? "The selected profile will use the approved image and this shot’s directions."
                 : promptFits ? "The current creative directions and continuity context fit the selected adapter's declared limit."
                 : promptLimitMessage));
 
@@ -385,7 +388,7 @@ public sealed class MovieProductionPreflightService(
         var priceIntent = admissionError is null && clipDurationAccepted
             ? MovieProductionQuoteFingerprint.Create(
                 shot.Id, request.SourceProductionVersionId, shot.Scene.MovieProject.AspectRatio,
-                selectedDuration, provider.Key, providerModelKey, plan, estimate)
+                selectedDuration, provider.Key, providerModelKey, plan, estimate, approvedFrameId: approvedFrameId, shotPrompt: providerText)
             : null;
         var quoteWasProvided = request.ExpectedMaximumAmountUsd.HasValue
             || !string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint);
@@ -421,7 +424,7 @@ public sealed class MovieProductionPreflightService(
                     : "The request has no exact model-specific USD quote and cannot be queued."
                 : guardrail.RejectionMessage ?? "Review the server-side cost safety decision before continuing."));
 
-        var recommendations = BuildRecommendations(readiness, approvedStoryboard, approvedKeyframe, approvedMotionPreview, source, package, blockingPackageWarnings, plan, guardrail, request.ConfirmationAccepted, priceIntent, quoteMatches);
+        var recommendations = BuildRecommendations(readiness, approvedStoryboard, approvedFrameId.HasValue, approvedMotionPreview, source, package, blockingPackageWarnings, plan, guardrail, request.ConfirmationAccepted, priceIntent, quoteMatches);
         if (!clipDurationAccepted && admissionError?.Code == "MOVIE_CLIP_DURATION_UNSUPPORTED")
             recommendations = recommendations.Concat([
                 new MovieProductionPreflightRecommendationDto("shorten_production_shot",
@@ -447,6 +450,8 @@ public sealed class MovieProductionPreflightService(
                     ? MovieProductionPreflightDecisionCodes.ClipDurationUnsupported
                     : admissionError?.Code == "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED"
                         ? MovieProductionPreflightDecisionCodes.ExecutionIntentUnsupported
+                        : approvedMotionPreview && !approvedFrameId.HasValue
+                            ? MovieProductionPreflightDecisionCodes.ReferenceWorkRequired
                         : quoteWasProvided && !quoteMatches
                             ? MovieProductionPreflightDecisionCodes.PriceQuoteStale
                         : !promptFits

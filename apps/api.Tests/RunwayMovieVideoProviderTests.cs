@@ -502,6 +502,35 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.False(payload.RootElement.TryGetProperty("outputFormat", out _));
     }
 
+    [Theory]
+    [InlineData("480p", "Fast", "wan3")]
+    [InlineData("720p", "Standard", "gen4.5")]
+    public async Task Production_frame_is_sent_as_first_image_with_only_this_shots_directions(string resolution, string tier, string model)
+    {
+        var handler = new RecordingHandler(_ => JsonResponse(JsonSerializer.Serialize(new { id = TaskId })));
+        var provider = CreateProvider(handler, EnabledOptions()).ForProductionProfile(resolution, tier);
+        const string frame = "data:image/png;base64,iVBORw0KGgo=";
+        var shot = new MovieShot { Description = "A child places the fourth plate.", CameraAndFraming = "Locked overhead.",
+            Scene = new MovieScene { Summary = "Next comes a refrigerator.", MovieProject = new MovieProject { AdditionalInstructions = "Finish with the GREEN end card." } } };
+        var snapshot = new MovieCharacterContinuitySnapshotDto(null, Guid.NewGuid(), null, null, null, "hash", "{}", [], [], DateTime.UtcNow);
+        var prompt = MovieProductionPrompt.Prepare(provider, shot, "Whole film", 30, snapshot);
+        var request = BoundSceneClipRequest(durationSeconds: 4, sourceImageUri: frame) with
+        {
+            SelectedProviderModelKey = model, SourceResolution = resolution, TargetResolution = resolution, QualityTier = tier,
+            ApprovedFrameAssetId = Guid.NewGuid(), ProductionShotPrompt = prompt.Text,
+        };
+        await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(request with { SourceImageUri = null }, CancellationToken.None));
+        await provider.SubmitAsync(request, CancellationToken.None);
+        Assert.EndsWith("/image_to_video", Assert.Single(handler.Requests).RequestUri!.AbsoluteUri);
+        using var body = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
+        Assert.Equal(frame, body.RootElement.GetProperty("promptImage").GetString());
+        var sent = body.RootElement.GetProperty("promptText").GetString()!;
+        Assert.Contains(shot.Description, sent);
+        Assert.Contains("Locked overhead.", sent);
+        Assert.DoesNotContain("refrigerator", sent);
+        Assert.DoesNotContain("end card", sent);
+    }
+
     [Fact]
     public async Task Approved_production_uses_the_same_compact_prompt_in_preview_queue_and_Runway_payload()
     {
@@ -838,6 +867,21 @@ public sealed class RunwayMovieVideoProviderTests
     }
 
     [Fact]
+    public async Task Url_only_completion_measures_the_existing_video_without_submitting()
+    {
+        var bytes = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "four-seconds.mp4"));
+        var handler = new RecordingHandler(request => request.RequestUri!.Host == "cdn.example.test"
+            ? BinaryResponse(bytes, "video/mp4")
+            : JsonResponse($$"""{"id":"{{TaskId}}","status":"SUCCEEDED","output":["https://cdn.example.test/clip.mp4"]}"""));
+        var provider = CreateProvider(handler, EnabledOptions());
+        var status = await provider.GetStatusAsync(TaskId.ToString(), CancellationToken.None);
+        var output = await provider.RetrieveAsync(TaskId.ToString(), status, CancellationToken.None);
+
+        Assert.Equal(4, output.DurationSeconds);
+        Assert.DoesNotContain(handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Fact]
     public async Task Malformed_output_is_rejected_and_private_provider_errors_are_sanitized()
     {
         var handler = new RecordingHandler(request => request.Method == HttpMethod.Get && request.RequestUri!.Host == "cdn.example.test"
@@ -845,9 +889,7 @@ public sealed class RunwayMovieVideoProviderTests
             : JsonResponse($"{{\"id\":\"{TaskId}\",\"status\":\"SUCCEEDED\",\"output\":[\"https://cdn.example.test/clip.mp4\"],\"outputMetadata\":{{\"contentType\":\"video/mp4\",\"fileName\":\"clip.mp4\",\"sizeBytes\":4}}}}"));
         var provider = CreateProvider(handler, EnabledOptions());
         var status = await provider.GetStatusAsync(TaskId.ToString(), CancellationToken.None);
-        var output = await provider.RetrieveAsync(TaskId.ToString(), status, CancellationToken.None);
-
-        await Assert.ThrowsAsync<MovieVideoProviderOutputException>(() => output.OpenReadAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<MovieVideoProviderOutputException>(() => provider.RetrieveAsync(TaskId.ToString(), status, CancellationToken.None));
 
         handler.ResponseFactory = _ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
         {

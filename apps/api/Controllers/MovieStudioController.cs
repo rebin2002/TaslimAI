@@ -1181,6 +1181,22 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
         catch (GenerationJobValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
     }
 
+    [HttpPost("production/versions/{versionId:guid}/recover-output")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> RecoverExistingOutput(Guid versionId, [FromServices] MovieProductionOutputRecovery recovery, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var takeId = await recovery.RecoverAsync(GetUserId(), versionId, cancellationToken);
+            return takeId.HasValue ? Ok(new { takeId }) : NotFound();
+        }
+        catch (MovieProductionValidationException ex) { return ApiResults.Error(this, 409, ex.Code, ex.Message); }
+        catch (Exception ex) when (ex is MovieVideoProviderException or MovieVideoProviderTimeoutException or MovieVideoProviderOutputException)
+        {
+            return ApiResults.Error(this, 409, "MOVIE_OUTPUT_RECOVERY_UNAVAILABLE", "The existing video could not be retrieved from the provider.");
+        }
+    }
+
     [HttpPost("production/versions/{versionId:guid}/take")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> CreateProductionTake(Guid versionId, MovieProductionTakeRequest request, CancellationToken cancellationToken)
