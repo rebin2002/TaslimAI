@@ -93,6 +93,7 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
   });
 
   await page.goto(`/create/movie/${projectId}/production`);
+  await page.locator("[data-production-budget] > summary").click();
   const tierGroup = page.getByRole("group", { name: "Choose finish level" });
   const upgradeTier = tierGroup.getByRole("button", { name: /Upgrade/ });
   await upgradeTier.click();

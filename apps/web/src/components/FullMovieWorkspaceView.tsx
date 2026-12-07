@@ -172,6 +172,12 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
   const [presets, setPresets] = useState<CinematographyPreset[]>([]);
   const [savingShot, setSavingShot] = useState(false);
 
+  const compactRoom = activeModule === "scenes" || activeModule === "production";
+  const selectProductionTarget = useCallback((sceneId: string | null, shotId: string | null) => {
+    setSelectedSceneId(sceneId);
+    setSelectedShotId(shotId);
+  }, []);
+
   const loadProject = useCallback(() => {
     setLoading(true); setError("");
     let mounted = true;
@@ -189,8 +195,8 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
       else {
         const fullProject = result as MovieProject;
         setProject(fullProject);
-        setSelectedSceneId(fullProject.scenes[0]?.id ?? null);
-        setSelectedShotId(activeModule === "scenes" ? null : fullProject.scenes[0]?.shots[0]?.id ?? null);
+        setSelectedSceneId(activeModule === "production" ? null : fullProject.scenes[0]?.id ?? null);
+        setSelectedShotId(compactRoom ? null : fullProject.scenes[0]?.shots[0]?.id ?? null);
       }
     }).catch((cause) => {
       if (mounted) setError(cause instanceof Error ? cause.message : "This movie project could not be loaded.");
@@ -213,10 +219,10 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
       void api.getMovieOverview(projectId).then((result) => { if (mounted) setOverview(result); }).catch(() => undefined);
     }
     return () => { mounted = false; };
-  }, [activeModule, projectId]);
+  }, [activeModule, projectId, compactRoom]);
 
-  const selectedScene = useMemo(() => project?.scenes.find((scene) => scene.id === selectedSceneId) ?? (activeModule === "scenes" ? null : project?.scenes[0] ?? null), [project, selectedSceneId, activeModule]);
-  const selectedShot = useMemo(() => selectedScene?.shots.find((shot) => shot.id === selectedShotId) ?? (activeModule === "scenes" ? null : selectedScene?.shots[0] ?? null), [selectedScene, selectedShotId, activeModule]);
+  const selectedScene = useMemo(() => project?.scenes.find((scene) => scene.id === selectedSceneId) ?? (compactRoom ? null : project?.scenes[0] ?? null), [project, selectedSceneId, compactRoom]);
+  const selectedShot = useMemo(() => selectedScene?.shots.find((shot) => shot.id === selectedShotId) ?? (compactRoom ? null : selectedScene?.shots[0] ?? null), [selectedScene, selectedShotId, compactRoom]);
   const readyClips = project?.clips.filter((clip) => hasReadyAsset(clip.status, clip.assetId)) ?? [];
   const outputAssetId = overview?.latestOutputAssetId ?? project?.assemblies.find((assembly) => hasReadyAsset(assembly.status, assembly.assetId))?.assetId ?? readyClips[0]?.assetId ?? null;
   const completionPercent = overview?.progress.production.percent ?? (project ? Math.min(100, Math.round(((project.scenes.length ? readyClips.length : 0) / Math.max(project.scenes.length, 1)) * 100)) : 0);
@@ -272,13 +278,13 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
 
   return (
     <div className="movie-studio-page movie-full-workspace">
-      <header className={`movie-workspace-header ui-hero ${activeModule === "scenes" ? layout.compactHeader : ""}`}>
+      <header className={`movie-workspace-header ui-hero ${compactRoom ? layout.compactHeader : ""}`}>
         <Link href="/create/movie" className="movie-workspace-back"><ArrowLeft size={14} /> {t("movieShell.back")}</Link>
         <div className="movie-workspace-heading">
           <div>
             <span className="movie-workspace-kicker">{t(`movieModule.${activeModule}.label`)} · {workspace.status}</span>
             <h1>{workspace.title}</h1>
-            {activeModule === "scenes" ? <details className={layout.brief}><summary>{t("movieBody.projectBrief")}</summary><p>{workspace.description}</p></details> : <p>{workspace.description}</p>}
+            {compactRoom ? <details className={layout.brief}><summary>{t("movieBody.projectBrief")}</summary><p>{workspace.description}</p></details> : <p>{workspace.description}</p>}
           </div>
           <div className="movie-workspace-meta"><span>{workspace.aspectRatio}</span><span>{formatDuration(workspace.durationSeconds)}</span><span>{workspace.style}</span></div>
         </div>
@@ -288,7 +294,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
         <ProjectNavigation workspace={workspace} activeModule={activeModule} />
 
         <section className="movie-workspace-main">
-          {activeModule !== "scenes" && <div className="movie-module-heading"><div><span className="movie-workspace-kicker">{copy.eyebrow}</span><h2>{copy.title}</h2><p>{copy.description}</p></div><span className="movie-module-index">{String(fullMovieModules.findIndex((item) => item.slug === activeModule) + 1).padStart(2, "0")} / {fullMovieModules.length}</span></div>}
+          {!compactRoom && <div className="movie-module-heading"><div><span className="movie-workspace-kicker">{copy.eyebrow}</span><h2>{copy.title}</h2><p>{copy.description}</p></div><span className="movie-module-index">{String(fullMovieModules.findIndex((item) => item.slug === activeModule) + 1).padStart(2, "0")} / {fullMovieModules.length}</span></div>}
           {activeModule === "overview" && overview && <OverviewModule overview={overview} budgetEstimate={budgetEstimate} outputAssetId={outputAssetId} onRefresh={() => api.getMovieOverview(projectId).then(setOverview)} />}
           {activeModule === "production-kit" && <ProductionKitWorkspace projectId={fullProject.id} />}
           {activeModule === "story" && <StoryModule projectId={workspace.id} guideLocked={projectShell?.lockedGuideRevisionNumber != null} />}
@@ -299,7 +305,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
               <MovieDirectorPanel project={fullProject} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} />
             </details>} />}
           {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule storyboard={storyboard} onRefresh={refreshStoryboard} onError={setError} />}
-          {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProductionProject} />}
+          {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onTarget={selectProductionTarget} onRefresh={refreshProductionProject} />}
           {activeModule === "selects" && <MovieSelectsWorkspace project={fullProject} />}
           {activeModule === "edit" && <EditModule project={fullProject} onRefresh={refreshProject} />}
           {activeModule === "audio" && <MovieAudioWorkspace project={fullProject} />}

@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 import type { MovieScene, MovieScenesAct, MovieSceneWorkspace, MovieShot } from "@/lib/api";
+import { enumerateMovieScenes, movieShotAddress, normalizeMovieSearch } from "@/lib/movieSceneSelection";
 import { useLocale } from "./LocaleProvider";
 import styles from "./MovieScenesWorkspace.module.css";
 
@@ -11,10 +12,8 @@ type Match = { entry: SceneEntry; shot?: MovieShot };
 type Branch = { actId?: string; sequenceId?: string; sceneId?: string };
 
 function searchOutline(entries: SceneEntry[], query: string): Match[] {
-  const normalized = query.trim().toLowerCase()
-    .replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0) - 1632))
-    .replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 1776));
-  const address = /^(?:s(?:cene)?\s*)?(\d+)\s*(?:[./-]|\s+shot\s+)\s*(\d+)$/.exec(normalized);
+  const normalized = normalizeMovieSearch(query);
+  const address = movieShotAddress(normalized);
   const terms = normalized.split(/\s+/);
   const matches = (fields: (string | null)[]) => {
     const text = fields.join(" ").toLowerCase();
@@ -78,11 +77,7 @@ export function MovieSceneOutline({ acts, projectScenes, visibleIds, selectedSce
   const [override, setOverride] = useState<{ forScene: string | null; branch: Branch } | null>(null);
   const entries = useMemo(() => {
     const byId = new Map(projectScenes.map(scene => [scene.id, scene.shots]));
-    // Scene.sequence is scoped to its screenplay sequence. Number the full outline before filtering.
-    let number = 0;
-    return acts.flatMap(act => act.sequences.flatMap(seq => seq.scenes.map(scene => ({
-      number: ++number, actId: act.id, sequenceId: seq.id, scene, shots: byId.get(scene.id) ?? [],
-    }))));
+    return enumerateMovieScenes(acts).map(entry => ({ ...entry, shots: byId.get(entry.scene.id) ?? [] }));
   }, [acts, projectScenes]);
   const byScene = useMemo(() => new Map(entries.map(entry => [entry.scene.id, entry])), [entries]);
   const selection = selectedSceneId ? byScene.get(selectedSceneId) : undefined;
