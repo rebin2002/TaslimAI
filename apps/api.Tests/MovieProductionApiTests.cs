@@ -4,7 +4,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Contracts;
+using Taslim.Api.Images;
 using Taslim.Api.Domain;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
@@ -134,6 +136,16 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         {
             var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
             var imageJob = await db.GenerationJobs.SingleAsync(item => item.Id == first.Job.Id);
+            var input = JsonSerializer.Deserialize<ImageGenerationInput>(imageJob.InputJson)!;
+            var prompt = scope.ServiceProvider.GetRequiredService<IImagePromptBuilder>().Build(input);
+            var pricing = scope.ServiceProvider.GetRequiredService<IOptions<ImageGenerationOptions>>().Value.Pricing;
+            var expectedCost = ImageGenerationCostEstimator.Estimate(prompt, pricing);
+            var reservation = await db.UsageTransactions.SingleAsync(item => item.GenerationJobId == imageJob.Id);
+            Assert.True(expectedCost > 0m);
+            Assert.Equal(expectedCost, imageJob.EstimatedProviderCostUsd);
+            Assert.Equal(expectedCost, reservation.EstimatedProviderCostUsd);
+            Assert.Equal(UsageTransactionStatus.Pending, reservation.Status);
+            Assert.NotNull(reservation.ReservedAt);
             Assert.Contains("ProductionVersionId", imageJob.InputJson);
             Assert.DoesNotContain("provider", imageJob.InputJson, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("model", imageJob.InputJson, StringComparison.OrdinalIgnoreCase);
