@@ -840,3 +840,50 @@ it("explains a failed source-image reservation and waits for a confirmed retry",
   await act(async () => buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.continue")).click());
   expect(generate).toHaveBeenCalledWith(shot.id, expect.anything(), "shot-1/failed-frame");
 });
+
+it("navigates a feature-length shot plan and restores the selected shot without queuing a render", async () => {
+  const project = projectWithApprovedMotion(false);
+  const seed = project.scenes[0];
+  project.scenes = Array.from({ length: 60 }, (_, scene) => ({
+    ...seed, id: "scene-" + (scene + 1), sequence: scene + 1, title: "Platform " + (scene + 1),
+    shots: Array.from({ length: 20 }, (_, shot) => ({
+      ...seed.shots[0], id: `shot-${scene + 1}-${shot + 1}`, sequence: shot + 1,
+      description: scene === 41 && shot === 6 ? "Conductor closes the door" : "Train at the platform",
+    })),
+  }));
+  const queue = vi.spyOn(api, "queueMovieProductionRender");
+  const onTarget = vi.fn();
+  const view = (accountId: string) => <MovieProductionWorkspace accountId={accountId} project={project} completionPercent={0} onTarget={onTarget} onRefresh={async () => project} />;
+  const { root, container } = mount(view("film-editor"));
+  const scenes = 'button[aria-controls^="production-scene-"]';
+  const shots = 'button[aria-controls^="production-detail-"]';
+  expect(container.querySelectorAll(scenes)).toHaveLength(5);
+  expect(container.querySelectorAll(".movie-production-shot-card")).toHaveLength(0);
+  await act(async () => container.querySelector<HTMLButtonElement>(scenes)!.click());
+  expect(container.querySelectorAll(shots)).toHaveLength(5);
+  await act(async () => container.querySelector<HTMLButtonElement>(shots)!.click());
+  expect(container.querySelectorAll(".movie-production-shot-card")).toHaveLength(1);
+  const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+  async function search(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  await search("S42.07");
+  expect(onTarget).toHaveBeenLastCalledWith("scene-42", "shot-42-7");
+  expect(container.querySelector(".movie-production-shot-card")?.textContent).toContain("Conductor closes the door");
+  await search("missing shot");
+  expect(container.querySelectorAll(scenes)).toHaveLength(0);
+  await search("conductor");
+  expect(container.querySelectorAll(shots)).toHaveLength(1);
+  dispose(root, container);
+  const restored = mount(view("film-editor"));
+  expect(restored.container.querySelector('[aria-controls="production-detail-shot-42-7"]')?.getAttribute("aria-expanded")).toBe("true");
+  expect(restored.container.querySelectorAll(scenes)).toHaveLength(5);
+  expect(restored.container.querySelectorAll(shots)).toHaveLength(5);
+  const other = mount(view("another-editor"));
+  expect(other.container.querySelectorAll(".movie-production-shot-card")).toHaveLength(0);
+  expect(queue).not.toHaveBeenCalled();
+  window.localStorage.removeItem('taslim:movie:production:navigation:["film-editor","workspace-1","movie-1"]');
+});
