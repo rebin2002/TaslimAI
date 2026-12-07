@@ -1,0 +1,27 @@
+.navigator, .inside { display: grid; gap: .8rem; min-width: 0; }
+.search, .scene { border: 1px solid var(--movie-line); border-radius: .65rem; background: var(--movie-panel, #152935); min-width: 0; }
+.search { display: flex; align-items: center; padding-inline: .8rem; gap: .5rem; color: var(--movie-muted); }
+.search input { color: var(--movie-ink); background: transparent; padding: .75rem 0; min-width: 0; width: 100%; }
+.sceneRow, .tile { color: var(--movie-ink); text-align: start; cursor: pointer; }
+.sceneRow { width: 100%; display: flex; align-items: center; gap: .75rem; padding: .85rem 1rem; }
+.name { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.name small, .tile strong { color: var(--movie-teal); font-size: .8rem; }
+.meta, .tile small { font-size: .8rem; color: var(--movie-muted); }
+.inside { padding: .2rem 1rem 1rem; overflow-wrap: anywhere; }
+.strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(9rem, 100%), 1fr)); gap: .6rem; }
+.tile { display: grid; grid-template-rows: auto auto 1fr auto; align-content: start; gap: .25rem; padding: .5rem; border: 1px solid var(--movie-line); border-radius: .5rem; min-width: 0; }
+.tile:hover, .tile[aria-expanded="true"] { border-color: var(--movie-teal); }
+.frame { display: grid; place-items: center; aspect-ratio: 16/9; border-radius: .3rem; background: var(--movie-bg, #0c1c28); color: var(--movie-muted); }
+.frame img { width: 100%; height: 100%; object-fit: contain; }
+.description { font-size: .85rem; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.pager { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; padding-block: .4rem; }
+.pager > :first-child { margin-inline-end: auto; }
+.pager button { border: 1px solid var(--movie-line); border-radius: .35rem; padding: .4rem .6rem; cursor: pointer; }
+.pager button:disabled { opacity: .5; cursor: default; }
+.navigator :is(button,input):focus-visible { outline: 2px solid var(--movie-teal); outline-offset: 2px; }
+@media (max-width: 580px) {
+  .sceneRow { flex-wrap: wrap; }
+  .sceneRow .meta { flex-basis: 100%; padding-inline-start: 1.75rem; }
+  .inside { padding-inline: .6rem; }
+  .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
