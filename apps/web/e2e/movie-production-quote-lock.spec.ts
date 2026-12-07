@@ -1,7 +1,7 @@
 import { test, expect } from "./fixtures";
 import { apiJson } from "./fixtures";
 import { seedMovieOperationalRecords } from "./movie-v2-operational-fixtures";
-import type { MovieProductionVersion, MovieProject } from "../src/lib/api";
+import type { MovieProductionVersion, MovieProject, MovieTake } from "../src/lib/api";
 import { languagePackIds, legacyLocaleForLanguagePack, translateLanguagePack } from "../src/lib/languagePackRegistry";
 import type { LanguagePackId } from "../src/lib/languagePackTypes";
 
@@ -73,10 +73,23 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
     });
   });
 
+  const allowSubmit = deferred();
+  const render: MovieProductionVersion = {
+    ...motion, id: "a0000000-0000-0000-0000-000000000002", versionNumber: motion.versionNumber + 1,
+    stage: "ProductionRender", label: "Master pass", sourceVersionId: motion.id, generationJobId: "job-render",
+    execution: { generationJobId: "job-render", jobType: "movie.clip.generate", status: "Queued", progressPercent: 0,
+      retryCount: 0, attemptCount: 0, qualityControlStatus: "Pending", errorCode: null, errorMessage: null,
+      assetId: null, assetType: null, attempts: [] },
+  };
+  let renderPosts = 0;
   let queuedInput: Record<string, unknown> | null = null;
   await page.route(`**/api/movie-studio/shots/${fixture.shotId}/production/render`, async (route) => {
     queuedInput = route.request().postDataJSON() as Record<string, unknown>;
-    await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ accepted: true }) });
+    renderPosts++;
+    await allowSubmit.promise;
+    await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({
+      version: render, job: { id: render.generationJobId }, clipId: "completed-clip",
+    }) });
   });
 
   await page.goto(`/create/movie/${projectId}/production`);
@@ -132,4 +145,37 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
     expectedMaximumAmountUsd: 0.26,
     expectedQuoteFingerprint: "provider-free-e2e-quote",
   });
+
+  const progress = page.getByRole("region", { name: "Render progress" });
+  await expect(progress.getByRole("status")).toHaveText("Submitting render request…");
+  allowSubmit.resolve();
+  await expect(progress.getByRole("status")).toHaveText("Render accepted. Checking status…");
+  shot!.productionVersions.push(render);
+  await expect(progress.getByRole("status")).toHaveText("Render queued");
+  render.execution!.status = "Running";
+  render.execution!.progressPercent = 45;
+  await expect(progress.getByRole("progressbar")).toHaveJSProperty("value", 45);
+  await expect(progress.getByRole("timer")).toContainText("Elapsed");
+  await page.reload();
+  await expect(progress.getByRole("status")).toHaveText("Rendering video");
+  render.execution!.status = "Succeeded";
+  render.execution!.progressPercent = 100;
+  render.execution!.assetId = "finished-video";
+  await expect(progress).toHaveCount(0);
+  await expect(page.getByLabel("Completed shot preview")).toHaveAttribute("src", /finished-video/);
+  const take: MovieTake = {
+    id: "saved-take", movieShotId: shot!.id, versionNumber: 1, label: "Master take", status: "Succeeded",
+    assetId: "finished-video", generationJobId: render.generationJobId, movieClipId: "completed-clip",
+    qualityLevel: "Standard", autoDirectorEnabled: false, notes: null, selectedAt: null, finalizedAt: null,
+    createdAt: now, updatedAt: now, approvals: [], execution: render.execution,
+  };
+  await page.route(`**/api/movie-studio/production/versions/${render.id}/take`, async route => {
+    shot!.takes.push(take);
+    await route.fulfill({ json: take });
+  });
+  await page.getByRole("button", { name: "Save as take" }).click();
+  await expect(page.getByLabel("Master take preview")).toHaveAttribute("src", /finished-video/);
+  await expect(page.getByRole("button", { name: "Select", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Save as take" })).toHaveCount(0);
+  expect(renderPosts).toBe(1);
 });

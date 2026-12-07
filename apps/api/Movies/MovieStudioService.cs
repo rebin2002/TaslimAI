@@ -186,10 +186,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
 
     public async Task<MovieStudioProjectDto?> GetAsync(Guid userId, Guid id, CancellationToken cancellationToken)
     {
-        var movie = await Query().FirstOrDefaultAsync(item => item.Id == id, cancellationToken);
-        if (movie is null || !await collaboration.HasPermissionAsync(userId, id, MoviePermissions.View, cancellationToken)) return null;
+        if (!await collaboration.HasPermissionAsync(userId, id, MoviePermissions.View, cancellationToken)) return null;
         await ReconcilePendingSpeculativeClipCleanupAsync(id, cancellationToken);
-        movie = await Query().FirstOrDefaultAsync(item => item.Id == id, cancellationToken);
+        var movie = await Query().FirstOrDefaultAsync(item => item.Id == id, cancellationToken);
         return movie is null ? null : ToDto(movie);
     }
 
@@ -2903,6 +2902,15 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     private IQueryable<MovieProject> Query() => db.MovieProjects.AsNoTracking().AsSplitQuery()
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.ProductionVersions)
             .ThenInclude(version => version.GenerationJob).ThenInclude(job => job!.Assets)
+        .Include(item => item.Scenes).ThenInclude(scene => scene.Shots)
+            .ThenInclude(shot => shot.Takes.Where(take => take.GenerationJobId != null || take.MovieClipId == null
+                || !db.MovieClips.Any(clip => clip.Id == take.MovieClipId && clip.Status == SpeculativeCleanupPendingStatus))).ThenInclude(take => take.Approvals)
+        .Include(item => item.Scenes).ThenInclude(scene => scene.Shots)
+            .ThenInclude(shot => shot.Takes.Where(take => take.GenerationJobId != null || take.MovieClipId == null
+                || !db.MovieClips.Any(clip => clip.Id == take.MovieClipId && clip.Status == SpeculativeCleanupPendingStatus))).ThenInclude(take => take.GenerationJob).ThenInclude(job => job!.ProviderAttempts)
+        .Include(item => item.Scenes).ThenInclude(scene => scene.Shots)
+            .ThenInclude(shot => shot.Takes.Where(take => take.GenerationJobId != null || take.MovieClipId == null
+                || !db.MovieClips.Any(clip => clip.Id == take.MovieClipId && clip.Status == SpeculativeCleanupPendingStatus))).ThenInclude(take => take.GenerationJob).ThenInclude(job => job!.Assets)
         .Include(item => item.Guide)
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.Clips.Where(clip => clip.Status != SpeculativeCleanupPendingStatus || clip.GenerationJobId != null))
         .Include(item => item.Scenes).ThenInclude(scene => scene.Shots).ThenInclude(shot => shot.ProductionComplexityAssessments)

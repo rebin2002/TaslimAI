@@ -58,6 +58,10 @@ public sealed class MovieCompletedClipRecoveryTests
         var take = await db.MovieTakes.SingleAsync(t => t.GenerationJobId == job.Id && t.MovieShotId == movie.Shot.Id);
         Assert.Equal(MovieTakeStatuses.Ready, take.Status);
         Assert.NotNull(take.AssetId);
+        var reopened = await client.GetFromJsonAsync<MovieStudioProjectDto>($"/api/movie-studio/projects/{project.Id}");
+        var shot = Assert.Single(reopened!.Scenes.SelectMany(scene => scene.Shots), candidate => candidate.Id == movie.Shot.Id);
+        var visible = Assert.Single(shot.Takes, candidate => candidate.Id == take.Id);
+        Assert.Equal(take.AssetId, visible.AssetId);
         Assert.Null(take.SelectedAt);
         Assert.Empty(provider.CapturedRequests);
         Assert.Equal(usageCount, await db.UsageTransactions.CountAsync());

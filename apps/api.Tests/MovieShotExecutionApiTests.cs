@@ -517,6 +517,8 @@ public sealed class MovieShotExecutionApiTests : IClassFixture<MovieShotExecutio
             .Select(item => item.Id)
             .ToArray();
         Assert.Equal(new[] { winningClipId }, visibleClipIds);
+        var reopenedShot = Assert.Single(projectRead!.Scenes.SelectMany(scene => scene.Shots), row => row.Id == shot.Id);
+        Assert.Equal(new[] { winningTakeId }, reopenedShot.Takes.Select(row => row.Id));
 
         var productionRead = await client.GetFromJsonAsync<MovieShotProductionDto>(
             $"/api/movie-studio/shots/{shot.Id}/production");
