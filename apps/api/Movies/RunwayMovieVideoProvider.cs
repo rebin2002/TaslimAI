@@ -19,7 +19,8 @@ public sealed class RunwayMovieVideoProvider(
     HttpClient httpClient,
     IOptions<MovieVideoOptions> options,
     ILogger<RunwayMovieVideoProvider> logger,
-    IProviderUrlPolicy urlPolicy) : IMovieVideoProvider
+    IProviderUrlPolicy urlPolicy,
+    IOptions<MovieFinalAssemblyOptions>? mediaTools = null) : IMovieVideoProvider
 {
     private const string RunwayVersion = "2024-11-06";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -40,7 +41,7 @@ public sealed class RunwayMovieVideoProvider(
         string.Equals(settings.Model?.Trim(), "gen4.5", StringComparison.OrdinalIgnoreCase)
         && string.Equals(resolution?.Trim(), "480p", StringComparison.OrdinalIgnoreCase)
         && string.Equals(quality?.Trim(), DirectorQualityLevels.Fast, StringComparison.OrdinalIgnoreCase)
-            ? new RunwayMovieVideoProvider(httpClient, Options.Create(settings), logger, urlPolicy) { Is480pDraft = true }
+            ? new RunwayMovieVideoProvider(httpClient, Options.Create(settings), logger, urlPolicy, mediaTools) { Is480pDraft = true }
             : this;
     public bool SupportsSceneClipCostIntent(
         string sourceResolution,
@@ -82,8 +83,8 @@ public sealed class RunwayMovieVideoProvider(
     public int SceneClipPromptFormattingOverheadCharacters => 97;
 
     // Draft and Standard both generate native footage. Final assembly handles scaling.
-    // This priced scene-clip contract does not carry a source-image capability.
-    // Image-to-video remains a separate mode until its price intent is verified.
+    // Approved renders bind a private frame to the quote. Other source-image intents are priced separately.
+    public bool SupportsApprovedProductionFrame => true;
     public bool SupportsSceneClipSourceImageCostIntent => false;
     public bool SupportsReferencePackageCostIntent => false;
 
@@ -209,17 +210,32 @@ public sealed class RunwayMovieVideoProvider(
             return new ResponseOwnedStream(stream, response);
         }
 
+        var duration = status.DurationSeconds;
+        if (duration is null)
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(settings.ProviderTimeoutSeconds, 1, 120)));
+            try
+            {
+                await using var media = await OpenReadAsync(budget.Token);
+                duration = await MeasureOutputDurationAsync(media, sizeBytes, budget.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new MovieVideoProviderTimeoutException();
+            }
+        }
         return new MovieVideoProviderOutput(
             contentType,
             fileName,
             sizeBytes,
             OpenReadAsync,
-            status.DurationSeconds,
+            duration,
             JsonSerializer.Serialize(new
             {
                 assetType = AssetTypes.Video,
                 contentType,
-                durationSeconds = status.DurationSeconds,
+                durationSeconds = duration,
             }, JsonOptions),
             status.EstimatedCostUsd,
             status.ActualCostUsd,
@@ -227,6 +243,42 @@ public sealed class RunwayMovieVideoProvider(
             status.CostBasis ?? UsageCostBasis.Estimated,
             status.SafeMetadataJson,
             Model);
+    }
+
+    private async Task<int> MeasureOutputDurationAsync(Stream source, long expectedBytes, CancellationToken token)
+    {
+        // Runway may return only an output URL. Measure the actual clip before publishing it.
+        var path = Path.Combine(Path.GetTempPath(), $"taslim-runway-{Guid.NewGuid():N}.mp4");
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.Read | FileShare.Delete,
+            Options = System.IO.FileOptions.Asynchronous | System.IO.FileOptions.DeleteOnClose,
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        await using var file = new FileStream(path, options);
+        var buffer = new byte[65536];
+        long remaining = expectedBytes;
+        while (remaining > 0)
+        {
+            var count = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), token);
+            if (count == 0) throw new MovieVideoProviderOutputException();
+            await file.WriteAsync(buffer.AsMemory(0, count), token);
+            remaining -= count;
+        }
+        if (await source.ReadAsync(buffer.AsMemory(0, 1), token) != 0) throw new MovieVideoProviderOutputException();
+        await file.FlushAsync(token);
+        try
+        {
+            var probe = await FfmpegMovieFinalAssemblyExecutor.ProbeVideoSourceAsync(
+                mediaTools?.Value.FfprobePath ?? "ffprobe", path, token, movOnly: true);
+            if (probe.DurationSeconds > 3600m) throw new MovieVideoProviderOutputException();
+            return (int)decimal.Ceiling(probe.DurationSeconds);
+        }
+        catch (Exception ex) when (ex is MovieFinalAssemblyExecutionException or System.ComponentModel.Win32Exception)
+        {
+            throw new MovieVideoProviderOutputException();
+        }
     }
 
     public Task CancelAsync(string providerJobId, CancellationToken cancellationToken) =>
@@ -315,7 +367,7 @@ public sealed class RunwayMovieVideoProvider(
                         request.ProcessingPath ?? string.Empty,
                         request.AspectRatio))
                 || (!string.IsNullOrWhiteSpace(request.SourceImageUri)
-                    && !SupportsSceneClipSourceImageCostIntent)))
+                    && !SupportsSceneClipSourceImageCostIntent && request.ApprovedFrameAssetId is null)))
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
 
         // Quick Movie also uses this provider's fixed output payload. It cannot
@@ -336,6 +388,11 @@ public sealed class RunwayMovieVideoProvider(
             "9:16" => Is480pDraft ? "480:832" : "720:1280",
             _ => throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false),
         };
+        if (request.ApprovedFrameAssetId.HasValue && (request.Operation != MovieStudioOperations.SceneClip
+            || string.IsNullOrWhiteSpace(request.ProductionShotPrompt)
+            || request.SourceImageUri?.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase) != true
+            || !MovieClipPricedIntent.HasCompleteSelectedPricingProvider(request)))
+            throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false);
         var prompt = BuildPrompt(request);
         var common = new Dictionary<string, object?>
         {

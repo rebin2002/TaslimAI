@@ -769,7 +769,8 @@ public sealed record MovieVideoGenerationRequest(
     string? SelectedProviderModelKey = null,
     MovieGenerationCostRequest? ExpectedPriceIntent = null,
     string? QuoteFingerprint = null,
-    string? ProductionShotPrompt = null);
+    string? ProductionShotPrompt = null,
+    Guid? ApprovedFrameAssetId = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -830,6 +831,7 @@ public interface IMovieVideoProvider
     // potentially billable work. Unknown adapters default to zero overhead.
     int SceneClipPromptFormattingOverheadCharacters => 0;
     bool SupportsProductionShotPrompt => false;
+    bool SupportsApprovedProductionFrame => false;
     // Some adapters include the full world-continuity snapshot in the paid
     // prompt. Opt in only when the adapter actually sends that field so
     // admission and worker checks use the same conservative prompt budget.
@@ -956,7 +958,9 @@ public sealed record MovieGenerationInput(
     string? QuoteFingerprint = null,
     string? ProductionShotPrompt = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    decimal? ConfirmedCustomerMaximumUsd = null);
+    decimal? ConfirmedCustomerMaximumUsd = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    Guid? ApprovedFrameAssetId = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 

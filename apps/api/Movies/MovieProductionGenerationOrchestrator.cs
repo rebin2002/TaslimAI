@@ -256,6 +256,10 @@ public sealed class MovieProductionGenerationOrchestrator(
             throw new MovieProductionValidationException(
                 "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
                 "The selected provider model cannot honor this production profile and clip duration.");
+        var approvedFrameId = await MovieApprovedRenderFrame.ResolveAsync(db, shot.Scene.MovieProject, shot.Id, source!.Id, cancellationToken);
+        if (approvedFrameId is null || !provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt)
+            throw new MovieProductionValidationException("MOVIE_SOURCE_IMAGE_REQUIRED", "Approve a source image and choose a profile that supports image-to-video.");
+        var quotedPrompt = MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview).Text;
         var costRequest = new MovieGenerationCostRequest(
             durationSeconds,
             plan.SourceResolution,
@@ -275,7 +279,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             provider.Key,
             providerModelKey,
             plan,
-            estimate);
+            estimate, approvedFrameId: approvedFrameId, shotPrompt: quotedPrompt);
         if (priceIntent is null || !MovieProductionQuoteFingerprint.Matches(
                 priceIntent, request.ExpectedMaximumAmountUsd, request.ExpectedQuoteFingerprint))
             throw new MovieProductionValidationException(
@@ -310,7 +314,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             maximumPromptCharacters: maximumContinuityPromptCharacters);
         var providerPrompt = MovieProductionPrompt.Prepare(provider, shot, renderDescription,
             minimumCreativePromptLength, snapshotProjection);
-        if (!providerPrompt.Fits)
+        if (!providerPrompt.Fits || providerPrompt.Text != quotedPrompt)
             throw new MovieProductionValidationException(
                 "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot directions and required continuity exceed this provider's prompt limit.");
         var now = DateTime.UtcNow;
@@ -385,6 +389,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             SelectedProviderQuoteFingerprint: priceIntent.QuoteFingerprint,
             ExpectedPriceIntent: costRequest,
             QuoteFingerprint: quoteFingerprint,
+            ApprovedFrameAssetId: approvedFrameId,
             ProductionShotPrompt: providerPrompt.Text,
             ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd);
 
@@ -823,7 +828,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             var currentContinuity = await continuity.BuildSnapshotForTargetAsync(
                 shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id, persist: false, cancellationToken);
             if (!string.Equals(input.CharacterContinuityJson, currentContinuity.SnapshotJson, StringComparison.Ordinal)
-                || (input.ProductionShotPrompt is not null && !string.Equals(input.ProductionShotPrompt,
+                || (input.ApprovedFrameAssetId.HasValue && input.ProductionShotPrompt is not null && !string.Equals(input.ProductionShotPrompt,
                     MovieProductionPrompt.Prepare(provider, shot, input.Description,
                         BuildProductionPromptPayloads(shot, input.Description, provider).MinimumCharacters, currentContinuity).Text,
                     StringComparison.Ordinal)))

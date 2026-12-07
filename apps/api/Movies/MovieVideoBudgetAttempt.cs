@@ -191,7 +191,7 @@ internal static class MovieVideoBudgetAttempt
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, intent.TargetResolution, intent.QualityTier);
         var quote = MovieProductionQuoteFingerprint.Create(shot.Id, input.SourceProductionVersionId,
             shot.Scene.MovieProject.AspectRatio, input.DurationSeconds, input.SelectedProviderKey, input.SelectedProviderModelKey, plan, current,
-            legacyProviderQuote: input.ConfirmedCustomerMaximumUsd is null);
+            legacyProviderQuote: input.ConfirmedCustomerMaximumUsd is null, approvedFrameId: input.ApprovedFrameAssetId, shotPrompt: input.ProductionShotPrompt);
         return input.QuoteFingerprint == input.SelectedProviderQuoteFingerprint
             && MovieProductionQuoteFingerprint.Matches(quote, input.ConfirmedCustomerMaximumUsd ?? job.EstimatedProviderCostUsd, input.QuoteFingerprint);
     }

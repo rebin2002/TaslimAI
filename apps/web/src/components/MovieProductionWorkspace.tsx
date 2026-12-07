@@ -70,6 +70,7 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
       const input = confirmedMovieRenderInput({ sourceVersionId, ...intent }, retry, priceIntent);
       return queueMovieRenderWithReceipt(shotId, input, idempotencyKey);
     },
+    recoverOutput: (versionId) => api.recoverMovieProductionOutput(versionId),
     createTake: (versionId) => api.createMovieTakeFromProduction(versionId, { label: "Master take" }),
     approveTake: (takeId) => api.approveMovieTake(takeId, { decision: "Approved", comment: "Take approved in Production." }),
     selectTake: (takeId) => api.selectMovieTake(takeId),
@@ -347,7 +348,8 @@ function ProductionShotCard({ movie, item, busyKey, checkingQuote, selectedTier,
   const { shot } = item;
   const sourceStoryboard = item.storyboard;
   const isBusy = (action: string) => busyKey === `${shot.id}:${action}`;
-  const renderFailed = item.render?.execution?.status === "Failed";
+  const recoveredTake = item.render?.execution?.status === "Failed" && item.takes.some(take => take.assetId && take.generationJobId && take.generationJobId === item.render?.generationJobId);
+  const renderFailed = item.render?.execution?.status === "Failed" && !recoveredTake;
   const renderCancelled = item.render?.execution?.status === "Cancelled";
   const renderReady = item.render?.execution?.status === "Succeeded";
   const canCreateTake = Boolean(item.render && renderReady && !item.takes.some((take) => take.generationJobId === item.render?.generationJobId));
@@ -372,9 +374,11 @@ function ProductionShotCard({ movie, item, busyKey, checkingQuote, selectedTier,
     <div className="movie-production-shot-actions" aria-label={`Actions for shot ${shot.sequence}`}>
       {!item.pendingKeyframe && item.keyframe && !item.motion && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:motion`, () => adapter.createMotionPreview(shot.id, item.keyframe!.id))}><Play size={14} /> Create motion check</button>}
       {!item.pendingKeyframe && item.motion?.status === "PendingApproval" && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-motion`, () => adapter.reviewVersion(item.motion!.id, { approve: true, reason: "Motion check approved in Production." }))}>{isBusy("approve-motion") ? "Saving…" : "Approve motion check"}</button>}
-      {!item.pendingKeyframe && item.motion?.status === "Approved" && (!item.render || renderFailed || renderCancelled) && <>{savedRender === "unowned" && <span className="movie-production-inline-recovery" role="status">{t("movieBody.production.unownedRender")}</span>}<button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => savedRender === "pending" || savedRender === "unavailable" ? void onRetryRender(shot.id, renderTarget) : void onPrepareRender(shot.id, item.motion!.id, item.render?.id ?? null, renderIntent)}><WandSparkles size={14} /> {checkingQuote ? checkingQuoteLabel : savedRender === "pending" || savedRender === "unavailable" || renderFailed || renderCancelled ? "Retry master pass" : savedRender === "unowned" ? t("movieBody.production.reviewCurrentQuote") : "Create master pass"}</button></>}
+      {!item.pendingKeyframe && item.motion?.status === "Approved" && (!item.render || renderFailed || recoveredTake || renderCancelled) && <>{savedRender === "unowned" && <span className="movie-production-inline-recovery" role="status">{t("movieBody.production.unownedRender")}</span>}<button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => savedRender === "pending" || savedRender === "unavailable" ? void onRetryRender(shot.id, renderTarget) : void onPrepareRender(shot.id, item.motion!.id, item.render?.id ?? null, renderIntent)}><WandSparkles size={14} /> {checkingQuote ? checkingQuoteLabel : savedRender === "pending" || savedRender === "unavailable" || renderFailed || renderCancelled ? "Retry master pass" : savedRender === "unowned" ? t("movieBody.production.reviewCurrentQuote") : "Create master pass"}</button></>}
       {canCreateTake && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:take`, () => adapter.createTake(item.render!.id))}><CheckCircle2 size={14} /> Save as take</button>}
       {selectedTier === "Master" && item.selectedTake && <button type="button" className="movie-workspace-button is-finish" disabled={Boolean(busyKey) || !masterAllowed} onClick={() => void onAction(`${shot.id}:master`, () => adapter.requestMaster(item.selectedTake!.id))}><Flag size={14} /> Record master hand-off</button>}
+      {renderFailed && item.render?.execution?.errorCode === "MOVIE_OUTPUT_INVALID" &&
+        <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:recover-output`, () => adapter.recoverOutput(item.render!.id))}>{t("movieBody.production.recoverClip")}</button>}
       {renderFailed && <><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:regenerate`, onRegenerate)}><RefreshCw size={14} /> Regenerate failed pass</button><span className="movie-production-inline-recovery"><AlertTriangle size={13} /> Review the pass note before retrying.</span></>}
     </div>
     {item.versions.length > 0 && <details className="movie-production-history"><summary><TimerReset size={14} /> Show saved pass history <span>{item.versions.length}</span></summary><div>{item.versions.map((version) => <ProductionHistoryRow key={version.id} version={version} />)}</div></details>}

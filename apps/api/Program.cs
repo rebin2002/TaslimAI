@@ -407,6 +407,7 @@ builder.Services.AddScoped<IMovieDurationBudgetService, MovieDurationBudgetServi
 builder.Services.AddScoped<IMovieCinematographyPlanningService, MovieCinematographyPlanningService>();
 builder.Services.AddScoped<IMovieProductionGenerationOrchestrator, MovieProductionGenerationOrchestrator>();
 builder.Services.AddScoped<IMovieSoundService, MovieSoundService>();
+builder.Services.AddScoped<MovieProductionOutputRecovery>();
 builder.Services.AddScoped<IMovieProductionCheckpointService, MovieProductionCheckpointService>();
 builder.Services.AddScoped<IMovieStoryCastService, MovieStoryCastService>();
     builder.Services.AddScoped<IMovieCharacterContinuityService, MovieCharacterContinuityService>();

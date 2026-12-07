@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="QuestPDF" Version="2026.9.0" />
+    <None Update="Fixtures/four-seconds.mp4" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../api/Taslim.Api.csproj" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="8.0.11" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="8.0.11" />

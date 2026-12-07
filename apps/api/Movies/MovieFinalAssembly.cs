@@ -1418,7 +1418,7 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
                 if (probes.ContainsKey(item.AssetId)) continue;
                 if (!request.SourcePaths.TryGetValue(item.AssetId, out var sourcePath) || !File.Exists(sourcePath))
                     throw new MovieFinalAssemblyExecutionException("ASSEMBLY_SOURCE_PATH_MISSING");
-                probes.Add(item.AssetId, await ProbeVideoSourceAsync(sourcePath, budget.Token));
+                probes.Add(item.AssetId, await ProbeVideoSourceAsync(settings.FfprobePath, sourcePath, budget.Token));
             }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -1428,16 +1428,23 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
         return probes;
     }
 
-    private async Task<MovieFinalAssemblyVideoProbe> ProbeVideoSourceAsync(string path, CancellationToken cancellationToken)
+    internal static async Task<MovieFinalAssemblyVideoProbe> ProbeVideoSourceAsync(
+        string ffprobePath, string path, CancellationToken cancellationToken, bool movOnly = false)
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = settings.FfprobePath,
+            FileName = ffprobePath,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
+        if (movOnly)
+        {
+            // Provider downloads must be self-contained MP4/MOV files. Restrict demuxing to the staged file.
+            foreach (var argument in new[] { "-protocol_whitelist", "file", "-f", "mov" })
+                startInfo.ArgumentList.Add(argument);
+        }
         foreach (var argument in new[] { "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", path })
             startInfo.ArgumentList.Add(argument);
 

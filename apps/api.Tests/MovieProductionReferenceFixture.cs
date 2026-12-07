@@ -1,13 +1,13 @@
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Domain;
+using Taslim.Api.Files;
 using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Tests;
 
 /// <summary>
-/// Creates only database-backed synthetic evidence required by production-reference
-/// preflight. It does not create a physical file or invoke a provider.
+/// Adds an approved frame for preflight, with an optional real file for worker tests.
 /// </summary>
 internal static class MovieProductionReferenceFixture
 {
@@ -15,7 +15,7 @@ internal static class MovieProductionReferenceFixture
         TaslimDbContext db,
         Guid shotId,
         Guid userId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, IFileStorageService? storage = null)
     {
         var shot = await db.MovieShots
             .Include(item => item.Scene)
@@ -31,6 +31,13 @@ internal static class MovieProductionReferenceFixture
         var now = DateTime.UtcNow;
         var storedFileId = Guid.NewGuid();
         var assetId = Guid.NewGuid();
+        var storageKey = $"movie-test/{storedFileId:N}.png";
+        var image = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6okAAAAASUVORK5CYII=");
+        if (storage is not null)
+        {
+            using var stream = new MemoryStream(image);
+            await storage.StoreAsync(storageKey, stream, cancellationToken);
+        }
         db.StoredFiles.Add(new StoredFile
         {
             Id = storedFileId,
@@ -41,9 +48,9 @@ internal static class MovieProductionReferenceFixture
             StoredFileName = $"{storedFileId:N}.png",
             ContentType = "image/png",
             Extension = ".png",
-            SizeBytes = 1,
+            SizeBytes = image.Length,
             StorageProvider = FileStorageProviders.Local,
-            StorageKey = $"movie-test/{storedFileId:N}.png",
+            StorageKey = storageKey,
             Status = StoredFileStatus.Ready,
             CreatedAt = now,
             ProcessedAt = now,

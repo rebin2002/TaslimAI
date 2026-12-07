@@ -117,7 +117,8 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
   const render = latestVersion(versions, (version) => version.stage === "ProductionRender");
   const selectedTake = takes.find((take) => Boolean(take.selectedAt)) ?? null;
   const finalTake = takes.find((take) => Boolean(take.finalizedAt)) ?? null;
-  const failedRender = render?.execution?.status === "Failed";
+  const recoveredTake = takes.find(take => take.assetId && take.generationJobId && take.generationJobId === render?.generationJobId && render.execution?.status === "Failed");
+  const failedRender = render?.execution?.status === "Failed" && !recoveredTake;
   const cancelledRender = render?.execution?.status === "Cancelled";
 
   let readiness: ProductionReadiness = "blocked";
@@ -131,6 +132,10 @@ function buildShot(scene: MovieProject["scenes"][number], shot: ProductionWorksp
     readiness = "ready";
     readinessLabel = "Ready for timeline";
     nextAction = "Review the selected take or record a master hand-off";
+  } else if (recoveredTake) {
+    readiness = "needs-review";
+    readinessLabel = "Take needs review";
+    nextAction = "Review the recovered video under Candidate takes";
   } else if (render?.execution?.status === "Succeeded") {
     readiness = "needs-review";
     readinessLabel = "Take needs review";
@@ -246,6 +251,7 @@ export type MovieProductionWorkspaceAdapter = {
   reviewVersion: (versionId: string, input: MovieProductionReviewInput) => Promise<unknown>;
   createMotionPreview: (shotId: string, sourceVersionId: string) => Promise<unknown>;
   queueRender: (shotId: string, sourceVersionId: string, retry: boolean, intent: MovieRenderIntent, priceIntent: MovieProductionPriceIntent, idempotencyKey: string) => Promise<unknown>;
+  recoverOutput: (versionId: string) => Promise<unknown>;
   createTake: (versionId: string) => Promise<unknown>;
   approveTake: (takeId: string) => Promise<unknown>;
   selectTake: (takeId: string) => Promise<unknown>;
@@ -265,6 +271,7 @@ export function createFakeMovieProductionWorkspaceAdapter(): MovieProductionWork
     reviewVersion: (versionId) => record(`review:${versionId}`),
     createMotionPreview: (shotId) => record(`motion:${shotId}`),
     queueRender: (shotId, _sourceVersionId, retry) => record(`${retry ? "retry" : "render"}:${shotId}`),
+    recoverOutput: (versionId) => record(`recover-output:${versionId}`),
     createTake: (versionId) => record(`take:${versionId}`),
     approveTake: (takeId) => record(`approve-take:${takeId}`),
     selectTake: (takeId) => record(`select-take:${takeId}`),
