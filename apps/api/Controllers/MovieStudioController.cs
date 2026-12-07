@@ -6,6 +6,7 @@ using Taslim.Api.Contracts;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Movies;
 using Taslim.Api.Generation;
+using Taslim.Api.Usage;
 
 namespace Taslim.Api.Controllers;
 
@@ -1090,6 +1091,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
         }
         catch (MovieCollaborationForbiddenException) { return Forbid(); }
         catch (GenerationJobForbiddenException) { return Forbid(); }
+        catch (UsageGuardrailRejectedException exception) { return ApiResults.Error(this, 429, exception.Code, exception.Message); }
         catch (GenerationJobValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
         catch (MovieProductionValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
     }

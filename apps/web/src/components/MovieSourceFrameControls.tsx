@@ -50,7 +50,9 @@ export function MovieSourceFrameControls({ movie, item, disabled, onAction, adap
   return <section className="movie-source-frame-controls" aria-label={t("movieFrame.source")}>
     {assetId && <img className="movie-source-frame-image" src={assetFileUrl(assetId, true)} alt={t("movieFrame.source")} />}
     {generating && <p role="status">{t("movieFrame.generating")}</p>}
-    {frame && !assetId && !generating && <p role="status">{t("movieFrame.missing")}</p>}
+    {frame && !assetId && !generating && <p role="status">{t(
+      frame.execution?.errorCode === "GENERATION_RESERVATION_REQUIRED" ? "movieFrame.reservationFailed" : "movieFrame.missing",
+    )}</p>}
     <div className="movie-source-frame-actions">
       <button type="button" className="movie-workspace-button is-secondary" disabled={disabled || generating}
         onClick={() => void onAction(item.shot.id + ":keyframe", () => adapter.createKeyframe(

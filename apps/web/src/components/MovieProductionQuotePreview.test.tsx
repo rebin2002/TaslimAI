@@ -820,3 +820,23 @@ it("offers both source image paths on an already approved planning frame", async
   expect(attach).toHaveBeenCalledWith("shot-1", expect.objectContaining({ stage: "ProductionKeyframe", projectPhotoFileId: "photo", sourceVersionId: "storyboard-1" }));
   expect(generate).toHaveBeenCalledTimes(1);
 });
+
+it("explains a failed source-image reservation and waits for a confirmed retry", async () => {
+  const project = projectWithApprovedMotion(false);
+  const shot = project.scenes[0].shots[0];
+  shot.productionVersions!.push(version({
+    id: "failed-frame", versionNumber: 4, stage: "ProductionKeyframe", status: "PendingApproval",
+    sourceVersionId: "storyboard-1", generationJobId: "failed-job",
+    execution: { ...execution("Failed"), errorCode: "GENERATION_RESERVATION_REQUIRED" },
+  }));
+  const generate = vi.spyOn(api, "generateMovieKeyframe").mockResolvedValue({} as Awaited<ReturnType<typeof api.generateMovieKeyframe>>);
+  const { container } = mount(<MovieProductionWorkspace project={project} completionPercent={0} onRefresh={async () => project} />);
+  expect(container.textContent).toContain("Image generation failed");
+  expect(container.textContent).toContain("could not reserve");
+  expect(container.textContent).not.toContain("Awaiting source image review");
+  await act(async () => buttonWithText(container, "Generate source image").click());
+  expect(generate).not.toHaveBeenCalled();
+  const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+  await act(async () => buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.continue")).click());
+  expect(generate).toHaveBeenCalledWith(shot.id, expect.anything(), "shot-1/failed-frame");
+});

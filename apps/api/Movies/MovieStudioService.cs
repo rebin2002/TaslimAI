@@ -4,11 +4,13 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Taslim.Api.Assets;
 using Taslim.Api.Authorization;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Images;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 
@@ -92,7 +94,7 @@ internal static class MovieShotPlanningWriteCoordination
     }
 }
 
-public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger) : IMovieStudioService
+public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger, IImagePromptBuilder imagePromptBuilder, IOptions<ImageGenerationOptions> imageOptions) : IMovieStudioService
 {
     // Persisted only while best-effort deletion is pending; all MovieStudio read DTOs exclude it.
     internal const string SpeculativeCleanupPendingStatus = "CleanupPending";
@@ -1133,6 +1135,10 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             shot.Scene.MovieProject.AspectRatio.Contains("9:16", StringComparison.OrdinalIgnoreCase) ? ImageGenerationValues.Portrait : shot.Scene.MovieProject.AspectRatio.Contains("1:1", StringComparison.OrdinalIgnoreCase) ? ImageGenerationValues.Square : ImageGenerationValues.Landscape,
             ImageGenerationValues.Standard,
             CleanBounded(request.Label, 120), null, null, null, shot.Scene.MovieProject.ProjectId, null, null, versionId);
+        var settings = imageOptions.Value;
+        var estimate = ImageGenerationCostEstimator.Estimate(imagePromptBuilder.Build(imageInput), settings.Pricing);
+        if (!string.Equals(settings.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase) || !estimate.HasValue)
+            throw new MovieProductionValidationException("SOURCE_IMAGE_PRICING_UNAVAILABLE", "Source image generation needs a configured USD price. You can choose an image from project files.");
         var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
         {
             WorkspaceId = shot.Scene.MovieProject.WorkspaceId,
@@ -1140,6 +1146,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             JobType = GenerationJobTypes.ImageGenerate,
             Title = CleanBounded(request.Label, 160) ?? $"Shot {shot.Sequence} keyframe",
             InputJson = JsonSerializer.Serialize(imageInput),
+            EstimatedProviderCostUsd = estimate.Value,
         }, cancellationToken);
         var version = await CreateProductionVersionAsync(userId, shotId, new MovieProductionVersionRequest
         {

@@ -1426,7 +1426,7 @@ public sealed class MovieMissingInsertDecisionTests : IAsyncLifetime
     {
         var workspaceAccess = new WorkspaceAccessService(db);
         var collaboration = new MovieCollaborationAccess(db, workspaceAccess);
-        return new MovieStudioService(db, workspaceAccess, collaboration, null!, null!, null!, null!, null!, null!, null!, null!, null!);
+        return new MovieStudioService(db, workspaceAccess, collaboration, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!);
     }
 
     private static MovieStudioShotUpdateRequest ChangedAnchorRequest() => new()

@@ -40,7 +40,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { code: "module-untranslated", scope: "module", module: "movieQc", note: "0 of 6 keys; served by the English fallback." },
     ],
     coverage: [
-      { namespace: "movieFrame", translated: 13, total: 13 },
+      { namespace: "movieFrame", translated: 16, total: 16 },
       { namespace: "movieLibrary", translated: 9, total: 9 },
       { namespace: "admin", translated: 63, total: 123 },
       { namespace: "bill", translated: 100, total: 100 },
@@ -63,6 +63,9 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     "movieFrame.choose": "从项目文件中选择",
     "movieFrame.approve": "批准源帧",
     "movieFrame.generating": "正在生成源图像…",
+    "movieFrame.failed": "图像生成失败",
+    "movieFrame.retryOrChoose": "生成新图像或选择项目文件",
+    "movieFrame.reservationFailed": "Taslim 未能预留图像生成费用。你可以确认重试，也可以选择项目文件。",
     "movieFrame.missing": "此源帧尚无图像。请生成图像或选择项目文件。",
     "movieFrame.noProject": "请先关联项目，再选择其中的文件。",
     "movieFrame.loadFailed": "无法加载图像。请关闭并重新打开选择器以重试。",

@@ -317,7 +317,10 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
     [Fact]
     public async Task Approved_planning_frame_can_be_replaced_with_a_reviewed_image_from_the_linked_project()
     {
-        using var client = factory.CreateClient();
+        using var images = new ImageGenerationApiFactory();
+        using (var setup = images.Services.CreateScope())
+            await setup.ServiceProvider.GetRequiredService<TaslimDbContext>().Database.EnsureCreatedAsync();
+        using var client = images.CreateClient();
         var auth = await Register(client, "Source Frame Editor");
         var movie = (await CreateMovie(client, auth.PersonalWorkspace.Id, "Source film")).Project;
         var other = (await CreateMovie(client, auth.PersonalWorkspace.Id, "Other film")).Project;
@@ -357,19 +360,15 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
         var replay = await SendJson<MovieKeyframeGenerationResponse>(client, HttpMethod.Post, generationPath, input);
         Assert.Equal(generated.Version.Id, replay.Version.Id);
         Assert.Equal(generated.Job.Id, replay.Job.Id);
-        Guid imageAssetId;
-        using (var scope = factory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
-            var job = await db.GenerationJobs.SingleAsync(item => item.Id == generated.Job.Id);
-            job.Status = GenerationJobStatus.Succeeded;
-            var output = new Asset { Id = Guid.NewGuid(), WorkspaceId = movie.WorkspaceId, ProjectId = movie.ProjectId,
-                CreatedByUserId = job.CreatedByUserId, StoredFileId = file, SourceGenerationJobId = job.Id,
-                AssetType = AssetTypes.Image, Status = AssetStatus.Active, Name = "Synthetic test output", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
-            db.Assets.Add(output);
-            await db.SaveChangesAsync();
-            imageAssetId = output.Id;
-        }
+        var terminal = await MovieDurationTestHelpers.WaitForTerminalAsync(client, generated.Job.Id);
+        Assert.Equal("Succeeded", terminal.Status);
+        using var scope = images.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var reservation = await db.UsageTransactions.SingleAsync(item => item.GenerationJobId == generated.Job.Id);
+        Assert.NotNull(reservation.ReservedAt);
+        Assert.True(reservation.EstimatedProviderCostUsd > 0m);
+        var imageAssetId = await db.Assets.Where(item => item.SourceGenerationJobId == generated.Job.Id)
+            .Select(item => item.Id).SingleAsync();
         await Approve(generated.Version.Id);
         var generatedPackage = await client.GetFromJsonAsync<MovieProductionReferencePackageDto>($"/api/movie-studio/shots/{shot.Id}/production-references");
         Assert.Equal(imageAssetId, generatedPackage!.Keyframe!.AssetId);
