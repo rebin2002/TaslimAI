@@ -4,6 +4,8 @@
 
 import Link from "next/link";
 import { readShotNotes, writeShotNotes, type ShotNotes } from "@/lib/movieShotNotes";
+import { MovieSceneOutline } from "./MovieSceneOutline";
+import { movieNavigationKey, readMovieSceneSelection, saveMovieSceneSelection } from "@/lib/movieSceneSelection";
 import layout from "./MovieScenesWorkspace.module.css";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
@@ -224,13 +226,19 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
     description: t(`movieModule.${activeModule}.description`),
   };
 
+  function selectScenesTarget(sceneId: string, shotId: string | null = null) {
+    setSelectedSceneId(sceneId);
+    setSelectedShotId(shotId);
+    if (project) saveMovieSceneSelection(movieNavigationKey(user?.id, project), sceneId, shotId);
+  }
+
   async function addShot(sceneId: string, draft: ShotDesignerDraft): Promise<boolean> {
     if (!project) return false;
     setSavingShot(true); setError("");
     try {
       const shot = await api.addMovieShot(sceneId, { description: draft.description, durationSeconds: draft.durationSeconds, cameraAndFraming: [draft.cinematography.shotSize, draft.cinematography.focalLength, draft.cinematography.cameraAngle].filter(Boolean).join(" · ") || null, cameraMotion: draft.cinematography.cameraMovement ?? null, visualContinuityNotes: draft.cinematography.compositionNotes ?? null, cinematography: draft.cinematography });
       setProject((current) => current ? { ...current, scenes: current.scenes.map((scene) => scene.id === sceneId ? { ...scene, shots: [...scene.shots, shot] } : scene) } : current);
-      setSelectedShotId(shot.id);
+      selectScenesTarget(sceneId, shot.id);
       return true;
     } catch (cause) { setError(cause instanceof Error ? cause.message : "The shot could not be saved."); return false; } finally { setSavingShot(false); }
   }
@@ -286,7 +294,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {activeModule === "story" && <StoryModule projectId={workspace.id} guideLocked={projectShell?.lockedGuideRevisionNumber != null} />}
           {activeModule === "cast" && <CastModule projectId={workspace.id} />}
           {activeModule === "world" && <WorldModule projectId={fullProject.id} />}
-          {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedSceneId} selectedShotId={selectedShotId} onSelectScene={(sceneId) => { setSelectedSceneId(sceneId); setSelectedShotId(null); }} onSelectShot={setSelectedShotId} onGenerate={generateScene} onPlanChange={applyShotPlan} onProjectRefresh={refreshProject}
+          {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedSceneId} selectedShotId={selectedShotId} storageKey={movieNavigationKey(user?.id, fullProject)} onSelectScene={selectScenesTarget} onSelectShot={(shotId) => { if (selectedSceneId) selectScenesTarget(selectedSceneId, shotId); }} onGenerate={generateScene} onPlanChange={applyShotPlan} onProjectRefresh={refreshProject}
             director={<details className={layout.drawer}><summary><Sparkles size={16} />{t("movieDeep.directorAssistance")}{selectedShot ? ` · ${t("movieBody.shotLabel")} ${selectedShot.sequence}` : selectedScene ? ` · ${selectedScene.title}` : ""}</summary>
               <MovieDirectorPanel project={fullProject} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} />
             </details>} />}
@@ -903,7 +911,7 @@ function SceneProvenanceBadges({ scene, compact = false }: { scene: MovieSceneWo
   return <span className={`movie-scene-provenance-badges ${compact ? "is-compact" : ""}`}>{badges.length ? badges.map((badge) => <span key={badge.label} className={`movie-scene-provenance is-${badge.tone}`}>{badge.label}</span>) : <span className="movie-scene-provenance is-neutral">Current plan</span>}</span>;
 }
 
-function ScenesModule({ projectId, project, presets, savingShot, onAddShot, selectedSceneId, selectedShotId, onSelectScene, onSelectShot, onGenerate, onPlanChange, onProjectRefresh, director }: { onProjectRefresh: () => Promise<void>; director: ReactNode; projectId: string; project: MovieProject; presets: CinematographyPreset[]; savingShot: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean>; selectedSceneId: string | null; selectedShotId: string | null; onSelectScene: (sceneId: string) => void; onSelectShot: (shotId: string | null) => void; onGenerate: (sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) => Promise<void>; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
+function ScenesModule({ storageKey, projectId, project, presets, savingShot, onAddShot, selectedSceneId, selectedShotId, onSelectScene, onSelectShot, onGenerate, onPlanChange, onProjectRefresh, director }: { storageKey: string | null; onProjectRefresh: () => Promise<void>; director: ReactNode; projectId: string; project: MovieProject; presets: CinematographyPreset[]; savingShot: boolean; onAddShot: (sceneId: string, draft: ShotDesignerDraft) => Promise<boolean>; selectedSceneId: string | null; selectedShotId: string | null; onSelectScene: (sceneId: string, shotId?: string | null) => void; onSelectShot: (shotId: string | null) => void; onGenerate: (sceneId: string, idempotencyKey: string, preview: MovieSceneGenerationPreview) => Promise<void>; onPlanChange: (plan: MovieSceneShotPlan) => void }) {
   const { languagePackId, t } = useLocale();
   const [workspace, setWorkspace] = useState<MovieScenesWorkspace | null>(null);
   const [loading, setLoading] = useState(true);
@@ -942,9 +950,13 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
   const generationPreviewLock = useRef(false);
   const manualComposerRef = useRef<HTMLFormElement>(null);
   const sequences = workspace?.acts.flatMap((act) => act.sequences) ?? [];
-  const allScenes = workspace?.acts.flatMap((act) => act.sequences.flatMap((sequence) => sequence.scenes)) ?? [];
+  const allScenes = useMemo(() => workspace?.acts.flatMap((act) => act.sequences.flatMap((sequence) => sequence.scenes)) ?? [], [workspace]);
   const visibleScenes = useMemo(() => allScenes.filter((scene) => sceneMatchesFilter(scene, filter)), [allScenes, filter]);
   const selectedScene = visibleScenes.find((scene) => scene.id === selectedSceneId) ?? visibleScenes[0] ?? null;
+  const visibleIds = useMemo(() => new Set(visibleScenes.map(scene => scene.id)), [visibleScenes]);
+  const siblings = sequences.find(seq => seq.scenes.some(scene => scene.id === selectedScene?.id))?.scenes ?? [];
+  const sceneIndex = siblings.findIndex(scene => scene.id === selectedScene?.id);
+  const restoredKey = useRef<string | null>(null);
   const hasScenes = allScenes.length > 0;
   const sceneShotCount = selectedScene?.shotCount ?? 0;
 
@@ -988,7 +1000,18 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
     try { setWorkspace(await api.getMovieScenesWorkspace(projectId)); } catch (cause) { setError(cause instanceof Error ? cause.message : "The Scenes room could not be loaded."); } finally { setLoading(false); }
   };
   useEffect(() => { void Promise.resolve().then(() => refresh()); }, [projectId]);
-  useEffect(() => { if (selectedScene && selectedSceneId !== selectedScene.id) onSelectScene(selectedScene.id); }, [selectedScene, selectedSceneId, onSelectScene]);
+  useEffect(() => {
+    if (!workspace) return;
+    if (storageKey && restoredKey.current !== storageKey) {
+      restoredKey.current = storageKey;
+      const saved = readMovieSceneSelection(storageKey, project.scenes);
+      if (saved && visibleIds.has(saved.sceneId)) {
+        onSelectScene(saved.sceneId, saved.shotId);
+        return;
+      }
+    }
+    if (selectedScene && selectedSceneId !== selectedScene.id) onSelectScene(selectedScene.id);
+  }, [workspace, storageKey, project.scenes, visibleIds, selectedScene, selectedSceneId, onSelectScene]);
   useEffect(() => { if (manualComposerOpen) window.setTimeout(() => manualComposerRef.current?.querySelector<HTMLInputElement>('input[name="scene-title"]')?.focus(), 0); }, [manualComposerOpen]);
 
   function openManualComposer() {
@@ -1047,24 +1070,26 @@ function ScenesModule({ projectId, project, presets, savingShot, onAddShot, sele
     {hasScenes && <section className="movie-scene-legend" aria-label="Scene status legend"><div><span className="movie-workspace-kicker">Read the plan</span><strong>Provenance stays visible</strong></div><p>Badges are derived from persisted screenplay links and scene status. AI-suggested appears only when the API records that provenance.</p><div className="movie-scene-legend-items"><span className="movie-scene-provenance is-proposed">Proposed</span><span className="movie-scene-provenance is-approved">Approved</span><span className="movie-scene-provenance is-applied">Applied / current</span><span className="movie-scene-provenance is-manual">Manually edited</span></div></section>}
     </details>
     {hasScenes && <div className="movie-scene-filter-bar" role="toolbar" aria-label="Filter scenes"><span className="movie-inspector-label">Show</span>{([['all', 'All scenes'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['applied', 'Applied / current'], ['manual', 'Manual']] as Array<[SceneFilter, string]>).map(([value, label]) => <button type="button" key={value} className={filter === value ? "is-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}<span>{value === "all" ? allScenes.length : allScenes.filter((scene) => sceneMatchesFilter(scene, value)).length}</span></button>)}</div>}
-    <div className={`movie-scene-workspace movie-scenes-hierarchy-layout ${layout.sceneColumns}`} data-scene-shot-count={sceneShotCount}><section className="movie-workspace-section movie-scene-list-panel"><div className="movie-section-head"><div><h3>{filter === "all" ? "Acts, sequences, scenes" : `${filter[0].toUpperCase()}${filter.slice(1)} scenes`}</h3></div><span className="movie-section-count">{visibleScenes.length} shown</span></div>{workspace.acts.length && visibleScenes.length ? workspace.acts.map((act) => <SceneAct key={act.id} act={act} selectedSceneId={selectedScene?.id ?? null} visibleSceneIds={new Set(visibleScenes.map((scene) => scene.id))} onSelect={onSelectScene} onGenerate={previewSceneGeneration} onReorder={reorderScene} />) : <EmptyModule title={hasScenes ? "No scenes match this view" : "No production hierarchy yet"} text={hasScenes ? "Try another provenance filter." : "Plan from an approved screenplay or create a scene below."} />}</section><section className="movie-workspace-section movie-scene-inspector">{selectedScene ? <div key={selectedScene.id}><ScenesInspector scene={selectedScene} editing={editingSceneId === selectedScene.id} saving={savingScene} onEdit={() => setEditingSceneId(selectedScene.id)} onCancel={() => setEditingSceneId(null)} onSave={(input) => updateScene(selectedScene.id, input)} />{director}<ShotPlanBoard project={project} designerRevision={designerRevision} referenceBoard={referenceBoard} referenceError={referenceError} refreshReferences={refreshReferences} scene={selectedScene} selectedShotId={selectedShotId} onSelectShot={onSelectShot} onPlanChange={(next) => { onPlanChange(next); void refresh(); }} />{project.scenes.find((item) => item.id === selectedScene.id) && <details className={layout.drawer}><summary>{t("movieBody.shotDesigner")}</summary><SceneShotDesigner scene={project.scenes.find((item) => item.id === selectedScene.id)!} guide={project.guide} presets={presets} saving={savingShot} onAddShot={async (sceneId, draft) => {
+    <div className={`movie-scene-workspace movie-scenes-hierarchy-layout ${layout.sceneColumns}`} data-scene-shot-count={sceneShotCount}><section className="movie-workspace-section movie-scene-list-panel">{hasScenes && <MovieSceneOutline acts={workspace.acts} projectScenes={project.scenes} visibleIds={visibleIds}
+      selectedSceneId={selectedScene?.id ?? null} selectedShotId={selectedShotId} onSelect={(sceneId, shotId) => {
+        if (!visibleIds.has(sceneId)) setFilter("all");
+        onSelectScene(sceneId, shotId);
+      }} />}
+      {!visibleScenes.length && <EmptyModule title={hasScenes ? "No scenes match this view" : "No production hierarchy yet"} text={hasScenes ? "Try another provenance filter." : "Plan from an approved screenplay or create a scene below."} />}</section><section className="movie-workspace-section movie-scene-inspector">{selectedScene ? <div key={selectedScene.id}><ScenesInspector scene={selectedScene} editing={editingSceneId === selectedScene.id} saving={savingScene} onEdit={() => setEditingSceneId(selectedScene.id)} onCancel={() => setEditingSceneId(null)} onSave={(input) => updateScene(selectedScene.id, input)} />
+      <div className={layout.sceneActions}>
+        <button type="button" className="movie-text-action" aria-label={`Move ${selectedScene.title} up`} disabled={sceneIndex <= 0} onClick={() => void reorderScene(selectedScene, -1)}><ArrowUp size={13} /> Up</button>
+        <button type="button" className="movie-text-action" aria-label={`Move ${selectedScene.title} down`} disabled={sceneIndex < 0 || sceneIndex >= siblings.length - 1} onClick={() => void reorderScene(selectedScene, 1)}><ArrowDown size={13} /> Down</button>
+        <button type="button" className="movie-text-action" onClick={() => void previewSceneGeneration(selectedScene.id)}><Sparkles size={13} /> Preview price &amp; generate</button>
+      </div>{director}<ShotPlanBoard project={project} designerRevision={designerRevision} referenceBoard={referenceBoard} referenceError={referenceError} refreshReferences={refreshReferences} scene={selectedScene} selectedShotId={selectedShotId} onSelectShot={onSelectShot} onPlanChange={(next) => { onPlanChange(next); void refresh(); }} />{project.scenes.find((item) => item.id === selectedScene.id) && <details className={layout.drawer}><summary>{t("movieBody.shotDesigner")}</summary><SceneShotDesigner scene={project.scenes.find((item) => item.id === selectedScene.id)!} guide={project.guide} presets={presets} saving={savingShot} onAddShot={async (sceneId, draft) => {
         const saved = await onAddShot(sceneId, draft);
         if (saved) { setDesignerRevision((revision) => revision + 1); void refresh(); }
         return saved;
       }} /></details>}</div> : <EmptyModule title="Select a scene" text="The inspector will show screenplay source, continuity, world records, and shot readiness." />}</section></div>
     {previewingSceneId && <p role="status">Checking provider capability and current price for this clip…</p>}
-    {generationReview && <section className="movie-command-section movie-clip-cost-review" aria-labelledby="movie-clip-cost-review-title"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Before queueing</span><h3 id="movie-clip-cost-review-title">Review short-form profile and price</h3></div><span>{formatDuration(generationReview.preview.durationSeconds)}</span></div><p><strong>Profile:</strong> source {generationReview.preview.sourceResolution} · output {generationReview.preview.targetResolution} · {generationReview.preview.qualityTier} · {generationReview.preview.processingPath}</p>{generationReview.preview.executionProfileVerified ? <><p>The active provider verified this execution profile for the selected aspect ratio. The same settings are queued unchanged; provider, duration, prompt limits and cost guardrails are rechecked before any clip, job or reservation is created.</p>{quotedMaximum !== null && <div className="movie-cost-readout"><div><span>Estimated provider cost (maximum)</span><strong>{quotedMaximum}</strong></div></div>}{!generationReview.preview.canConfirmCost && <p role="alert">{generationReview.preview.rejectionMessage ?? "A safe price is unavailable for this profile; generation remains blocked."}</p>}</> : <p role="alert">{generationReview.preview.rejectionMessage ?? "The active provider has not verified this profile; generation remains blocked."}</p>}<div className="movie-scenes-form-actions">{generationReview.preview.canConfirmCost && <button type="button" className="movie-workspace-button is-primary" onClick={() => void confirmSceneGeneration()} disabled={queueingScene}>{queueingScene ? "Queueing…" : "Confirm estimate and queue"}</button>}<button type="button" className="movie-workspace-button is-quiet" onClick={() => setGenerationReview(null)} disabled={queueingScene}>Cancel</button></div></section>}
+    {generationReview && <section className="movie-command-section movie-clip-cost-review" aria-labelledby="movie-clip-cost-review-title"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Before queueing</span><h3 id="movie-clip-cost-review-title">Review short-form profile and price</h3><p>{allScenes.find(scene => scene.id === generationReview.sceneId)?.title}</p></div><span>{formatDuration(generationReview.preview.durationSeconds)}</span></div><p><strong>Profile:</strong> source {generationReview.preview.sourceResolution} · output {generationReview.preview.targetResolution} · {generationReview.preview.qualityTier} · {generationReview.preview.processingPath}</p>{generationReview.preview.executionProfileVerified ? <><p>The active provider verified this execution profile for the selected aspect ratio. The same settings are queued unchanged; provider, duration, prompt limits and cost guardrails are rechecked before any clip, job or reservation is created.</p>{quotedMaximum !== null && <div className="movie-cost-readout"><div><span>Estimated provider cost (maximum)</span><strong>{quotedMaximum}</strong></div></div>}{!generationReview.preview.canConfirmCost && <p role="alert">{generationReview.preview.rejectionMessage ?? "A safe price is unavailable for this profile; generation remains blocked."}</p>}</> : <p role="alert">{generationReview.preview.rejectionMessage ?? "The active provider has not verified this profile; generation remains blocked."}</p>}<div className="movie-scenes-form-actions">{generationReview.preview.canConfirmCost && <button type="button" className="movie-workspace-button is-primary" onClick={() => void confirmSceneGeneration()} disabled={queueingScene}>{queueingScene ? "Queueing…" : "Confirm estimate and queue"}</button>}<button type="button" className="movie-workspace-button is-quiet" onClick={() => setGenerationReview(null)} disabled={queueingScene}>Cancel</button></div></section>}
     {(!hasScenes || manualComposerOpen) && <form ref={manualComposerRef} className="movie-add-scene-modern movie-scenes-add-form" onSubmit={(event) => { event.preventDefault(); void addScene(); }}><div><span className="movie-workspace-kicker">Manual production scene</span><h3>{hasScenes ? "Add a scene to the current plan" : "Create your first scene"}</h3><p>Manual scenes stay clearly marked and can be edited later when the scene workflow API is connected.</p></div><label><span className="sr-only">Scene title</span><input name="scene-title" value={newScene.title} onChange={(event) => setNewScene({ ...newScene, title: event.target.value })} placeholder="Scene title" /></label><label><span className="sr-only">Scene purpose</span><input value={newScene.summary} onChange={(event) => setNewScene({ ...newScene, summary: event.target.value })} placeholder="One-line scene intent" /></label><label><span className="sr-only">Sequence</span><select value={newScene.sequenceId} onChange={(event) => setNewScene({ ...newScene, sequenceId: event.target.value })}><option value="">First sequence</option>{sequences.map((sequence) => <option key={sequence.id} value={sequence.id}>{sequence.sequence}. {sequence.title}</option>)}</select></label><div className="movie-scenes-form-actions"><button className="movie-workspace-button is-primary" type="submit" disabled={addingScene || !newScene.title.trim() || !newScene.summary.trim()}>{addingScene ? "Saving…" : <><Save size={13} /> Add scene</>}</button>{hasScenes && <button type="button" className="movie-workspace-button is-quiet" onClick={() => setManualComposerOpen(false)}>Close</button>}</div></form>}
     {error && <div className="movie-workspace-error-inline" role="alert"><XCircleIcon /> <span>{error}</span><button type="button" onClick={() => setError("")}><X size={12} /> Dismiss</button></div>}
   </div>;
-}
-function SceneAct({ act, selectedSceneId, visibleSceneIds, onSelect, onGenerate, onReorder }: { act: import("@/lib/api").MovieScenesAct; selectedSceneId: string | null; visibleSceneIds: Set<string>; onSelect: (id: string) => void; onGenerate: (id: string) => Promise<void>; onReorder: (scene: MovieSceneWorkspace, delta: number) => Promise<void> }) {
-  const sequences = act.sequences.map((sequence) => ({ ...sequence, scenes: sequence.scenes.filter((scene) => visibleSceneIds.has(scene.id)) })).filter((sequence) => sequence.scenes.length);
-  if (!sequences.length) return null;
-  return <div className="movie-hierarchy-act"><div className="movie-hierarchy-label"><span>ACT {String(act.sequence).padStart(2, "0")}</span><strong>{act.title}</strong><small className={`movie-hierarchy-status is-${act.status.toLowerCase()}`}>{act.status}</small></div>{sequences.map((sequence) => <div className="movie-hierarchy-sequence" key={sequence.id}><div className="movie-hierarchy-sequence-head"><span>SEQ {String(sequence.sequence).padStart(2, "0")}</span><strong>{sequence.title}</strong><small>{sequence.scenes.length} scenes</small></div>{sequence.scenes.map((scene, index) => <SceneWorkspaceItem key={scene.id} scene={scene} isSelected={scene.id === selectedSceneId} canMoveUp={index > 0} canMoveDown={index < sequence.scenes.length - 1} onSelect={() => onSelect(scene.id)} onGenerate={() => void onGenerate(scene.id)} onReorder={(delta) => void onReorder(scene, delta)} />)}</div>)}</div>;
-}
-function SceneWorkspaceItem({ scene, isSelected, canMoveUp, canMoveDown, onSelect, onGenerate, onReorder }: { scene: MovieSceneWorkspace; isSelected: boolean; canMoveUp: boolean; canMoveDown: boolean; onSelect: () => void; onGenerate: () => void; onReorder: (delta: number) => void }) {
-  return <article className={`movie-scene-list-item ${isSelected ? "is-selected" : ""}`}><button type="button" className="movie-scene-list-main" onClick={onSelect} aria-pressed={isSelected}><span className="movie-scene-sequence">{String(scene.sequence).padStart(2, "0")}</span><span><strong>{scene.title}</strong><small>{scene.slug}</small><SceneProvenanceBadges scene={scene} compact /></span><ChevronRight size={14} /></button><div className="movie-scene-list-actions"><span className="movie-scene-shot-count">{scene.shotCount} shots</span><span className="movie-scene-order-actions"><button type="button" aria-label={`Move ${scene.title} up`} onClick={() => onReorder(-1)} disabled={!canMoveUp}><ArrowUp size={11} /></button><button type="button" aria-label={`Move ${scene.title} down`} onClick={() => onReorder(1)} disabled={!canMoveDown}><ArrowDown size={11} /></button></span><button type="button" className="movie-text-action" onClick={onGenerate}><Sparkles size={12} /> Preview price &amp; generate</button></div></article>;
 }
 function ScenesInspector({ scene, editing, saving, onEdit, onCancel, onSave }: { scene: MovieSceneWorkspace; editing: boolean; saving: boolean; onEdit: () => void; onCancel: () => void; onSave: (input: SceneEditInput) => Promise<void> }) {
   const [draft, setDraft] = useState<SceneEditInput>({ title: scene.title, summary: scene.description, durationSeconds: scene.durationSeconds, continuityNotes: scene.continuityWarnings.join("\n") });
@@ -1189,25 +1214,26 @@ function ShotPlanBoard({ project, scene, designerRevision, selectedShotId, onSel
   if (!plan) return error
     ? <p role="alert">{error} <button type="button" onClick={retryPlan}>{t("movieShell.tryAgain")}</button></p>
     : <div className="movie-shot-plan-loading"><span className="loading-spinner" /> Loading shot plan…</div>;
+  const showingEditor = editing && editingId === selectedShotId;
+  const selectedIndex = plan.shots.findIndex(shot => shot.id === selectedShotId);
+  const shot = plan.shots[selectedIndex];
+  const frame = shot && boardScene?.shots.find(item => item.id === shot.id);
+  const candidate = frame?.candidates.find(item => item.id === frame.approvedCandidateId) ?? frame?.candidates.find(item => item.assetId);
+  const photo = frame && photos.find(item => frame.productUsages?.some(usage => usage.entityId === item.propId));
   return <div className="movie-shot-plan">
     {error && <div className="movie-workspace-error-inline" role="alert">{error} <button type="button" onClick={retryPlan}>Refresh shot list</button></div>}
     {referenceError && <p role="status">Reference photos could not be loaded. <button type="button" onClick={() => void refreshReferences()}>{t("movieShell.tryAgain")}</button></p>}
-    <div hidden={editing}>
+    <div hidden={showingEditor}>
       <div className="movie-section-head"><h3>{t("movieBody.shotList")}</h3><button type="button" ref={addButton} onClick={() => openEditor()} className="movie-workspace-button is-primary"><Plus size={15} />{t("movieBody.addShotHere")}</button></div>
       <div className="movie-shot-plan-summary"><div><strong>{plan.readyShotCount}/{plan.activeShotCount} ready for Storyboard</strong><span>{plan.coveragePercent}% duration coverage</span></div>
         <div className="movie-inspector-meter"><span style={{ width: `${plan.coveragePercent}%` }} /></div>
         <small>{plan.totalDurationSeconds}s of {scene.durationSeconds ?? "unset"}s planned · creating a shot never starts generation</small></div>
-      <div className="movie-shot-plan-list">{plan.shots.map((shot, index) => {
-        const frame = boardScene?.shots.find((item) => item.id === shot.id);
-        const candidate = frame?.candidates.find((item) => item.id === frame.approvedCandidateId) ?? frame?.candidates.find((item) => item.assetId);
-        const photo = photos.find((item) => frame?.productUsages?.some((usage) => usage.entityId === item.propId));
-        return <ShotPlanCard key={shot.id} shot={shot} index={index} count={plan.shots.length} selected={shot.id === selectedShotId}
+      <div className="movie-shot-plan-list">{shot ? <ShotPlanCard key={shot.id} shot={shot} index={selectedIndex} count={plan.shots.length} selected
           thumbnail={candidate?.assetId ?? photo?.assetId} thumbnailLabel={candidate?.assetId ? "Storyboard" : photo?.propName}
-          onSelect={() => onSelectShot(shot.id)} onEdit={() => openEditor(shot)}
-          onMove={(sequence) => void reorder(shot.id, sequence)} onArchive={() => void archive(shot.id)} />;
-      })}</div>
+          onSelect={() => onSelectShot(null)} onEdit={() => openEditor(shot)}
+          onMove={(sequence) => void reorder(shot.id, sequence)} onArchive={() => void archive(shot.id)} /> : plan.shots.length > 0 && <p>{t("sceneOutline.selectShot")}</p>}</div>
     </div>
-    {editing && <form className={`movie-shot-editor ${layout.editor}`} onSubmit={(event) => void saveShot(event)}>
+    {showingEditor && <form className={`movie-shot-editor ${layout.editor}`} onSubmit={(event) => void saveShot(event)}>
       <fieldset disabled={saving}><legend>{editingId ? "Edit this shot" : "Add shot to scene"}</legend><p>{scene.title}</p>
           <div className="movie-shot-core-grid">
             <label className="movie-shot-core-wide"><span>What happens in this shot?</span><textarea ref={editorField} required aria-label="Shot description" placeholder="Describe the visible action in plain language." rows={3} value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>

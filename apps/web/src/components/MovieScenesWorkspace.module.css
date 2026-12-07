@@ -93,3 +93,36 @@
   .editor :global(.movie-shot-form-grid), .editor :global(.movie-shot-core-grid) { grid-template-columns: minmax(0, 1fr); }
   .sceneColumns :global(.movie-shot-plan-card-select) { flex-wrap: wrap; }
 }
+
+.outline { display: grid; gap: .65rem; min-width: 0; }
+.outlineSearch, .outlineHead, .outlinePager { display: flex; gap: .55rem; align-items: center; }
+.outlineSearch { border: 1px solid var(--movie-line); border-radius: .5rem; padding-inline: .65rem; }
+.outlineSearch input { border: 0; background: transparent; color: inherit; padding-block: .7rem; min-width: 0; width: 100%; font: inherit; }
+.outlineHead, .outlinePager { justify-content: space-between; font-size: .85rem; }
+.outline button { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; }
+.outlineHead button, .outlinePager button { color: var(--movie-teal); padding: .35rem; }
+.outlineScroll { max-block-size: min(66vh, 40rem); overflow-y: auto; }
+.outlineBranch { margin-inline-start: .3rem; padding-inline-start: .4rem; border-inline-start: 1px solid var(--movie-line); }
+.outline .outlineRow, .outlineShot, .result { display: flex; align-items: center; gap: .4rem; padding: .5rem .3rem; width: 100%; min-width: 0; text-align: start; border-radius: .35rem; }
+.outlineRow svg { flex: none; }
+.outlineRow span, .outlineShot span, .result span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.outlineRow small { margin-inline-start: auto; flex-shrink: 0; }
+.outlineRow small, .outlineShot bdi, .result small { color: var(--movie-muted); font-size: .78rem; }
+.outlineRow:hover, .outlineShot:hover, .result:hover { background: var(--movie-panel); }
+.outlineShot[aria-pressed="true"], .outlineRow[aria-expanded="true"] { color: var(--movie-teal); }
+.outlineShot[aria-pressed="true"] { background: var(--movie-panel); box-shadow: inset 0 0 0 1px var(--movie-line); }
+.outline .result { display: grid; gap: .15rem; border-block-end: 1px solid var(--movie-line); }
+.outlinePager button { display: grid; place-items: center; }
+.outlinePager button:disabled { opacity: .45; }
+:global([dir="rtl"]) .outlinePager svg, :global([dir="rtl"]) .outlineRow[aria-expanded="false"] svg { transform: scaleX(-1); }
+.sceneActions { display: flex; flex-wrap: wrap; gap: .75rem; }
+@media (min-width: 721px) {
+  :global(.movie-full-workspace) .sceneColumns { grid-template-columns: minmax(15rem, .55fr) minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  .sceneColumns :global(.movie-scene-list-panel) { max-height: none; overflow: visible; }
+  .outlineScroll { max-block-size: 17rem; }
+}
+@media (pointer: coarse) {
+  .outline button { min-height: 44px; }
+}
