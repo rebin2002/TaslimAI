@@ -503,9 +503,12 @@ public sealed class RunwayMovieVideoProviderTests
     }
 
     [Theory]
-    [InlineData("480p", "Fast", "wan3")]
-    [InlineData("720p", "Standard", "gen4.5")]
-    public async Task Production_frame_is_sent_as_first_image_with_only_this_shots_directions(string resolution, string tier, string model)
+    [InlineData("480p", "Fast", "wan3", "16:9", "auto_480p")]
+    [InlineData("480p", "Fast", "wan3", "9:16", "auto_480p")]
+    [InlineData("720p", "Standard", "gen4.5", "16:9", "1280:720")]
+    [InlineData("720p", "Standard", "gen4.5", "9:16", "720:1280")]
+    public async Task Production_frame_is_sent_as_first_image_with_only_this_shots_directions(
+        string resolution, string tier, string model, string aspect, string expectedRatio)
     {
         var handler = new RecordingHandler(_ => JsonResponse(JsonSerializer.Serialize(new { id = TaskId })));
         var provider = CreateProvider(handler, EnabledOptions()).ForProductionProfile(resolution, tier);
@@ -516,7 +519,7 @@ public sealed class RunwayMovieVideoProviderTests
             "silver hair", null, null, null, null, null, null, [], null, [], []);
         var snapshot = new MovieCharacterContinuitySnapshotDto(null, Guid.NewGuid(), null, null, null, "hash", "{}", [laterCharacter], [], DateTime.UtcNow);
         var prompt = MovieProductionPrompt.Prepare(provider, shot, "Whole film", 30, snapshot);
-        var request = BoundSceneClipRequest(durationSeconds: 4, sourceImageUri: frame) with
+        var request = BoundSceneClipRequest(durationSeconds: 4, aspectRatio: aspect, sourceImageUri: frame) with
         {
             SelectedProviderModelKey = model, SourceResolution = resolution, TargetResolution = resolution, QualityTier = tier,
             ApprovedFrameAssetId = Guid.NewGuid(), ProductionShotPrompt = prompt.Text,
@@ -526,6 +529,7 @@ public sealed class RunwayMovieVideoProviderTests
         Assert.EndsWith("/image_to_video", Assert.Single(handler.Requests).RequestUri!.AbsoluteUri);
         using var body = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
         Assert.Equal(frame, body.RootElement.GetProperty("promptImage").GetString());
+        Assert.Equal(expectedRatio, body.RootElement.GetProperty("ratio").GetString());
         var sent = body.RootElement.GetProperty("promptText").GetString()!;
         Assert.Contains(shot.Description, sent);
         Assert.Contains("Locked overhead.", sent);

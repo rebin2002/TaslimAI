@@ -384,6 +384,8 @@ public sealed class RunwayMovieVideoProvider(
 
         var ratio = request.AspectRatio.Trim() switch
         {
+            // Wan keyframes inherit their shape from the approved image at the selected resolution.
+            "16:9" or "9:16" when Is480pDraft && request.ApprovedFrameAssetId.HasValue => "auto_480p",
             "16:9" => Is480pDraft ? "832:480" : "1280:720",
             "9:16" => Is480pDraft ? "480:832" : "720:1280",
             _ => throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieProviderUnsupportedRequest, false),
