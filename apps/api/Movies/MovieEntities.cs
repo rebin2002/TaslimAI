@@ -954,7 +954,9 @@ public sealed record MovieGenerationInput(
     // Scene clips retain the exact priced intent and quote that admitted the job.
     MovieGenerationCostRequest? ExpectedPriceIntent = null,
     string? QuoteFingerprint = null,
-    string? ProductionShotPrompt = null);
+    string? ProductionShotPrompt = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    decimal? ConfirmedCustomerMaximumUsd = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 

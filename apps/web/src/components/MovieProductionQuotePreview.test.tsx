@@ -31,7 +31,7 @@ vi.mock("@/components/LocaleProvider", async (importOriginal) => {
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
-const quoteAmount = 0.375;
+const quoteAmount = 0.26;
 const quoteFingerprint = "synthetic-current-quote-fingerprint";
 const renderIntent = productionIntentForTier("Draft");
 
@@ -208,7 +208,7 @@ function projectWithFailedProductionRender(project: MovieProject, renderId: stri
 
 function quotePreflight(intent = renderIntent): MovieProductionPreflight {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     movieShotId: "shot-1",
     sourceProductionVersionId: "motion-1",
     isExpensiveProduction: true,
@@ -228,7 +228,7 @@ function quotePreflight(intent = renderIntent): MovieProductionPreflight {
       escalateToSourceResolution: null,
       reasonCodes: [],
     },
-    costGuardrails: { estimatedProviderCostUsd: quoteAmount, estimatedProviderCostKnown: true, currency: "USD" } as unknown as MovieProductionPreflight["costGuardrails"],
+    costGuardrails: { estimatedProviderCostUsd: 0.20, estimatedProviderCostKnown: true, currency: "USD" } as unknown as MovieProductionPreflight["costGuardrails"],
     rejectionCode: "GENERATION_CONFIRMATION_REQUIRED",
     rejectionMessage: "The exact maximum quote needs confirmation.",
     priceIntent: { expectedMaximumAmountUsd: quoteAmount, currency: "USD", quoteFingerprint },
@@ -333,7 +333,7 @@ describe("Movie production quote confirmation", () => {
       expect(dialog?.querySelector("p")?.textContent).toContain(expectedDetail);
       expect(dialog?.querySelector(".movie-production-confirmation-preview > span")?.textContent)
         .toBe(translateLanguagePack(packId, "movieBody.production.maximumEstimatedPrice"));
-      const formattedAmount = formatMovieProductionRenderQuote({ quoteFingerprint, estimatedProviderCostUsd: quoteAmount, currency: "USD" }, legacyLocaleForLanguagePack(packId));
+      const formattedAmount = formatMovieProductionRenderQuote({ quoteFingerprint, expectedMaximumAmountUsd: quoteAmount, currency: "USD" }, legacyLocaleForLanguagePack(packId));
       expect(dialog?.textContent).toContain(formattedAmount);
       const confirmLabel = translateLanguagePack(packId, "movieBody.production.confirmAndQueue");
       expect(buttonWithText(container, confirmLabel)).toBeDefined();
@@ -524,7 +524,7 @@ describe("Movie production quote confirmation", () => {
     const prompt = confirm.mock.calls[0][0];
     expect(prompt).toContain(translateLanguagePack("zh-CN", "movieBody.production.confirmPass"));
     expect(prompt).toContain(translateLanguagePack("zh-CN", "movieBody.production.maximumEstimatedPrice"));
-    expect(prompt).toContain(formatMovieProductionRenderQuote({ quoteFingerprint, estimatedProviderCostUsd: quoteAmount, currency: "USD" }, "en"));
+    expect(prompt).toContain(formatMovieProductionRenderQuote({ quoteFingerprint, expectedMaximumAmountUsd: quoteAmount, currency: "USD" }, "en"));
     expect(prompt).toContain(translateLanguagePack("zh-CN", "movieBody.production.renderQuoteDetail", {
       resolution: renderIntent.targetResolution,
       quality: renderIntent.qualityTier,

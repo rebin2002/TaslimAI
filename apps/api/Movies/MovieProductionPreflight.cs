@@ -138,7 +138,8 @@ public static class MovieProductionQuoteFingerprint
         string? providerKey,
         string? modelKey,
         MovieProductionAdaptivePlan plan,
-        MovieGenerationCostEstimate estimate)
+        MovieGenerationCostEstimate estimate,
+        bool legacyProviderQuote = false)
     {
         if (string.IsNullOrWhiteSpace(providerKey)
             || string.IsNullOrWhiteSpace(modelKey)
@@ -183,8 +184,22 @@ public static class MovieProductionQuoteFingerprint
                 })
                 .ToArray(),
         });
-        var fingerprint = Convert.ToHexString(SHA256.HashData(canonicalQuote)).ToLowerInvariant();
-        return new MovieProductionPriceIntentDto(maximumAmountUsd, UsageCurrencies.Usd, fingerprint);
+        var providerFingerprint = Convert.ToHexString(SHA256.HashData(canonicalQuote)).ToLowerInvariant();
+        // Existing admitted jobs retain their original provider-only confirmation during recovery.
+        if (legacyProviderQuote)
+            return new MovieProductionPriceIntentDto(maximumAmountUsd, UsageCurrencies.Usd, providerFingerprint);
+
+        const decimal markupPercent = 30m;
+        var customerMaximum = decimal.Round(maximumAmountUsd * (1m + markupPercent / 100m), 8, MidpointRounding.AwayFromZero);
+        var customerQuote = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            version = "movie-customer-render-quote-v1",
+            providerFingerprint,
+            markupPercent,
+            customerMaximum,
+        });
+        var fingerprint = Convert.ToHexString(SHA256.HashData(customerQuote)).ToLowerInvariant();
+        return new MovieProductionPriceIntentDto(customerMaximum, UsageCurrencies.Usd, fingerprint);
     }
 
     public static bool Matches(
@@ -480,7 +495,7 @@ public sealed class MovieProductionPreflightService(
         var rejectionMessage = canProceed ? null : summary;
 
         return new MovieProductionPreflightDto(
-            1,
+            2,
             shot.Id,
             request.SourceProductionVersionId,
             true,

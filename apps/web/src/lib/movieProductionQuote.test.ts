@@ -8,13 +8,15 @@ import {
 
 function preflight(overrides: Partial<MovieProductionPreflight> = {}): MovieProductionPreflight {
   return {
+    schemaVersion: 2,
     canProceed: true,
+    priceIntent: { expectedMaximumAmountUsd: 0.26, quoteFingerprint: "current-price-bound-fingerprint", currency: "USD" },
     summary: "Ready",
     rejectionCode: null,
     rejectionMessage: null,
     quoteFingerprint: "current-price-bound-fingerprint",
     costGuardrails: {
-      estimatedProviderCostUsd: 0.125,
+      estimatedProviderCostUsd: 0.20,
       estimatedProviderCostKnown: true,
       currency: "USD",
     },
@@ -31,10 +33,10 @@ describe("movie production quote binding", () => {
 
     expect(quote).toEqual({
       quoteFingerprint: "current-price-bound-fingerprint",
-      estimatedProviderCostUsd: 0.125,
+      expectedMaximumAmountUsd: 0.26,
       currency: "USD",
     });
-    expect(formatMovieProductionRenderQuote(quote, "en-US")).toContain("0.125");
+    expect(formatMovieProductionRenderQuote(quote, "en-US")).toBe("$0.26");
     expect(bindMovieProductionRenderQuote({ sourceVersionId: "motion-1" }, quote)).toEqual({
       sourceVersionId: "motion-1",
       confirmationAccepted: true,
@@ -42,10 +44,9 @@ describe("movie production quote binding", () => {
     });
   });
 
-  it.each([null, undefined, "", "   ", "IQD"])("rejects a legacy maximum with currency %s", (currency) => {
-    const preview = preflight();
-    Object.assign(preview.costGuardrails, { currency });
-    expect(() => readMovieProductionRenderQuote(preview)).toThrow(/complete current production quote/i);
+  it("requires an explicit customer price even when an older preflight has a provider estimate", () => {
+    expect(() => readMovieProductionRenderQuote(preflight({ schemaVersion: 1 }))).toThrow(/complete current production quote/i);
+    expect(() => readMovieProductionRenderQuote(preflight({ priceIntent: null }))).toThrow(/complete current production quote/i);
   });
 
   it.each([null, undefined, "", "IQD"])("rejects a structured maximum with currency %s even if guardrails say USD", (currency) => {
@@ -63,12 +64,12 @@ describe("movie production quote binding", () => {
     preview.costGuardrails.currency = "IQD";
 
     const quote = readMovieProductionRenderQuote(preview);
-    expect(quote).toEqual({ estimatedProviderCostUsd: 0.00001234, currency: "USD", quoteFingerprint: "structured" });
+    expect(quote).toEqual({ expectedMaximumAmountUsd: 0.00001234, currency: "USD", quoteFingerprint: "structured" });
     expect(formatMovieProductionRenderQuote(quote, "en-US")).toBe("$0.00001234");
   });
 
   it("does not make an unavailable or unsupported preflight quote actionable", () => {
-    expect(() => readMovieProductionRenderQuote(preflight({ quoteFingerprint: null })))
+    expect(() => readMovieProductionRenderQuote(preflight({ priceIntent: null })))
       .toThrow(/complete current production quote/i);
     expect(() => readMovieProductionRenderQuote(preflight({
       canProceed: false,
@@ -76,12 +77,4 @@ describe("movie production quote binding", () => {
     }))).toThrow(/ready/i);
   });
 
-  it.each(["EUR", "", undefined])("rejects a quote with currency %s before it can be confirmed", (currency) => {
-    expect(() => readMovieProductionRenderQuote(preflight({
-      costGuardrails: {
-        ...preflight().costGuardrails,
-        currency: currency as string,
-      },
-    }))).toThrow(/denominated in USD/i);
-  });
 });

@@ -77,6 +77,7 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
             var preview = await MovieOperationalFixtures.GetAsync<MovieProductionPreflightDto>(client,
                 $"{route}/preflight?sourceVersionId={source.Id}&targetResolution=1080p&qualityTier=Standard");
             var quote = Assert.IsType<MovieProductionPriceIntentDto>(preview.PriceIntent);
+            var providerMaximum = quote.ExpectedMaximumAmountUsd / 1.30m;
             var render = await MovieOperationalFixtures.PostAsync<MovieProductionRenderResponse>(client, $"{route}/render", new
             {
                 sourceVersionId = source.Id, targetResolution = "1080p", qualityTier = "Standard",
@@ -117,7 +118,7 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
                         var ledgerHeld = await durable.UsageTransactions.AnyAsync(row =>
                             row.RequestId == $"generation:{jobId:N}" && row.Status == UsageTransactionStatus.Pending
                                 && !row.ProviderCostKnown && row.ChargedAmount == 0m
-                                && row.EstimatedProviderCostUsd == quote.ExpectedMaximumAmountUsd);
+                                && row.EstimatedProviderCostUsd == providerMaximum);
                         committedBeforeRemote.TrySetResult(jobSettled && attemptHeld && ledgerHeld);
                         if (outcome == Outcome.ExpiredCancellation)
                             throw new HttpRequestException("Synthetic cancellation endpoint unavailable");
@@ -179,7 +180,7 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
                 Assert.Equal(GenerationProviderAttemptStatus.SpendPending, completed.Status);
                 Assert.False(completed.ActualProviderCostKnown);
                 Assert.Null(completed.ActualProviderCostUsd);
-                Assert.Equal(quote.ExpectedMaximumAmountUsd, completed.EstimatedProviderCostUsd);
+                Assert.Equal(providerMaximum, completed.EstimatedProviderCostUsd);
                 Assert.Equal(providerJobId, completed.ProviderExecutionId);
                 Assert.Equal(1, provider.SubmitCalls);
                 if (succeeded) Assert.Empty(provider.CancelledProviderJobIds);
@@ -193,7 +194,7 @@ public sealed class MoviePaidAttemptTakeoverPostgresTests
                 Assert.Equal(0m, usage.ChargedAmount);
                 Assert.Equal(UsageTransactionStatus.Pending, usage.Status);
                 Assert.False(usage.ProviderCostKnown);
-                Assert.Equal(quote.ExpectedMaximumAmountUsd, usage.EstimatedProviderCostUsd);
+                Assert.Equal(providerMaximum, usage.EstimatedProviderCostUsd);
                 if (outcome == Outcome.ExpiredCancellation)
                 {
                     var executions = db.MovieVideoProviderExecutions.AsNoTracking().Where(row => row.GenerationJobId == jobId);

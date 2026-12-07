@@ -385,7 +385,8 @@ public sealed class MovieProductionGenerationOrchestrator(
             SelectedProviderQuoteFingerprint: priceIntent.QuoteFingerprint,
             ExpectedPriceIntent: costRequest,
             QuoteFingerprint: quoteFingerprint,
-            ProductionShotPrompt: providerPrompt.Text);
+            ProductionShotPrompt: providerPrompt.Text,
+            ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd);
 
         // Preallocate the canonical job ID so every durable link can be staged in
         // the same transaction that creates the unpublished, not-yet-queued job.
@@ -450,7 +451,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             JobType = GenerationJobTypes.MovieClipGenerate,
             Title = string.IsNullOrWhiteSpace(request.Title) ? shot.Scene.MovieProject.Title : request.Title.Trim(),
             InputJson = JsonSerializer.Serialize(input),
-            EstimatedProviderCostUsd = priceIntent.ExpectedMaximumAmountUsd,
+            EstimatedProviderCostUsd = estimate.MaximumAmountUsd,
             InternalCostEstimate = estimate.ToGenerationCostEstimate(),
             InternalCostEstimateJson = estimate.ToJson(),
             ConfirmationAccepted = request.ConfirmationAccepted,
@@ -610,7 +611,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             input.QualityTier ?? DirectorQualityLevels.Standard,
             ConfirmationAccepted: false,
             IdempotencyKey: idempotencyKey,
-            ExpectedMaximumAmountUsd: sourceJob.EstimatedProviderCostUsd,
+            ExpectedMaximumAmountUsd: input.ConfirmedCustomerMaximumUsd ?? sourceJob.EstimatedProviderCostUsd,
             ExpectedQuoteFingerprint: input.QuoteFingerprint,
             RetryOfJobId: sourceJob.Id), cancellationToken);
         return retry?.Job;
@@ -810,7 +811,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             || existingJob.RetryOfJobId != request.RetryOfJobId
             || !string.Equals(input.SelectedProviderQuoteFingerprint, expectedQuoteFingerprint, StringComparison.Ordinal)
             || !string.Equals(input.QuoteFingerprint, expectedQuoteFingerprint, StringComparison.Ordinal)
-            || existingJob.EstimatedProviderCostUsd != request.ExpectedMaximumAmountUsd
+            || (input.ConfirmedCustomerMaximumUsd ?? existingJob.EstimatedProviderCostUsd) != request.ExpectedMaximumAmountUsd
             || (!string.IsNullOrWhiteSpace(input.SelectedProviderKey)
                 && !string.Equals(input.SelectedProviderKey, provider.Key, StringComparison.OrdinalIgnoreCase))
             || (!string.IsNullOrWhiteSpace(input.SelectedProviderModelKey)

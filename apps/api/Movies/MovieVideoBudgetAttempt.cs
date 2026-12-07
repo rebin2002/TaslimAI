@@ -190,9 +190,10 @@ internal static class MovieVideoBudgetAttempt
         if (shot is null) return false;
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, intent.TargetResolution, intent.QualityTier);
         var quote = MovieProductionQuoteFingerprint.Create(shot.Id, input.SourceProductionVersionId,
-            shot.Scene.MovieProject.AspectRatio, input.DurationSeconds, input.SelectedProviderKey, input.SelectedProviderModelKey, plan, current);
+            shot.Scene.MovieProject.AspectRatio, input.DurationSeconds, input.SelectedProviderKey, input.SelectedProviderModelKey, plan, current,
+            legacyProviderQuote: input.ConfirmedCustomerMaximumUsd is null);
         return input.QuoteFingerprint == input.SelectedProviderQuoteFingerprint
-            && MovieProductionQuoteFingerprint.Matches(quote, job.EstimatedProviderCostUsd, input.QuoteFingerprint);
+            && MovieProductionQuoteFingerprint.Matches(quote, input.ConfirmedCustomerMaximumUsd ?? job.EstimatedProviderCostUsd, input.QuoteFingerprint);
     }
 
     private static async Task<bool> MatchesSubmittedOperationAsync(TaslimDbContext db, GenerationJob job,

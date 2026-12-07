@@ -45,7 +45,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { api, confirmedMovieGenerationInputFromPreview, type Asset, type CinematographyPreset, type DirectorProposal, type DirectorStoryAction, type MovieBudgetDirectorEstimate, type MovieCast, type MovieCharacter, type MovieCharacterProductionSheetInput, type MovieCharacterState, type MovieOverview, type MovieProductionCheckpoint, type MovieProductionPreflight, type MovieProductionVersion, type MovieProject, type MovieTake, type MovieProjectShell, type MovieScene, type MovieSceneGenerationPreview, type MovieSceneShotPlan, type MovieSceneWorkspace, type MovieScenesWorkspace, type MovieScreenplayElementType, type MovieShot, type MovieShotPlanningInput, type MovieStoryboardCandidate, type MovieStoryboardProject, type MovieStoryboardScene, type MovieStoryboardShot, type MovieStory, type MovieStoryRevision, type MovieStoryRevisionInput } from "@/lib/api";
+import { api, confirmedMovieGenerationInputFromPreview, type Asset, type CinematographyPreset, type DirectorProposal, type DirectorStoryAction, type MovieBudgetDirectorEstimate, type MovieCast, type MovieCharacter, type MovieCharacterProductionSheetInput, type MovieCharacterState, type MovieOverview, type MovieProductionCheckpoint, type MovieProductionVersion, type MovieProject, type MovieTake, type MovieProjectShell, type MovieScene, type MovieSceneGenerationPreview, type MovieSceneShotPlan, type MovieSceneWorkspace, type MovieScenesWorkspace, type MovieScreenplayElementType, type MovieShot, type MovieShotPlanningInput, type MovieStoryboardCandidate, type MovieStoryboardProject, type MovieStoryboardScene, type MovieStoryboardShot, type MovieStory, type MovieStoryRevision, type MovieStoryRevisionInput } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
 import { StoryboardProductReferences } from "@/components/StoryboardProductReferences";
 import { MovieWorldWorkspace } from "@/components/MovieWorldWorkspace";
@@ -69,21 +69,6 @@ import { useLocale } from "@/components/LocaleProvider";
 import { languagePackTag } from "@/lib/languagePackRegistry";
 import { buildMovieEditModel, clampMovieEditPlayhead, moveMovieEditSelection } from "@/lib/movieEditState";
 import { formatMovieTimecode } from "@/lib/movieSalvage";
-
-function readProductionRenderQuote(preflight: MovieProductionPreflight) {
-  const priceIntent = preflight.priceIntent;
-  return readMovieProductionRenderQuote({
-    ...preflight,
-    quoteFingerprint: priceIntent?.quoteFingerprint ?? preflight.quoteFingerprint ?? null,
-    rejectionCode: preflight.rejectionCode ?? (preflight.decision === "cost_confirmation_required" ? "GENERATION_CONFIRMATION_REQUIRED" : null),
-    costGuardrails: priceIntent ? {
-      ...preflight.costGuardrails,
-      estimatedProviderCostUsd: priceIntent.expectedMaximumAmountUsd,
-      estimatedProviderCostKnown: true,
-      currency: priceIntent.currency,
-  } : preflight.costGuardrails,
-  });
-}
 
 export const fullMovieModules = [
   { slug: "overview", icon: Gauge },
@@ -1460,13 +1445,12 @@ function ProductionShotGroup({ submitRender, sceneTitle, sceneSequence, shot, bu
       targetResolution: intent.targetResolution,
       qualityTier: intent.qualityTier,
     });
-    const quote = readProductionRenderQuote(preflight);
-    const priceIntent = preflight.priceIntent ?? { expectedMaximumAmountUsd: quote.estimatedProviderCostUsd, currency: quote.currency, quoteFingerprint: quote.quoteFingerprint };
+    const quote = readMovieProductionRenderQuote(preflight);
     const amount = formatMovieProductionRenderQuote(quote, locale);
     const retry = Boolean(render);
     const prompt = `${t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass")}\n${t("movieBody.production.maximumEstimatedPrice")}: ${amount}\n${t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier })}`;
     if (!window.confirm(prompt)) return;
-    return submitRender.submit(target, priceIntent, dispatch, true);
+    return submitRender.submit(target, quote, dispatch, true);
   }
 
   return <article className="movie-production-group">

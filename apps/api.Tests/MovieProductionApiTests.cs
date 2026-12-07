@@ -600,7 +600,8 @@ public sealed class MovieProductionApiTests : IClassFixture<GenerationJobsNoWork
         Assert.Equal(scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>().SceneClipPricingModelKey,
             queuedInput.SelectedProviderModelKey);
         Assert.Equal(priceIntent.QuoteFingerprint, queuedInput.SelectedProviderQuoteFingerprint);
-        Assert.Equal(priceIntent.ExpectedMaximumAmountUsd, queuedJob.EstimatedProviderCostUsd);
+        Assert.Equal(priceIntent.ExpectedMaximumAmountUsd, queuedInput.ConfirmedCustomerMaximumUsd);
+        Assert.Equal(queuedJob.EstimatedProviderCostUsd!.Value * 1.30m, priceIntent.ExpectedMaximumAmountUsd);
         // The previously captured character bible must travel with the job,
         // not merely live on the clip record where the provider cannot see it.
         var queuedClip = await db.MovieClips.AsNoTracking()

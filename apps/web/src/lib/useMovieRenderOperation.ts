@@ -30,7 +30,7 @@ export function confirmedMovieRenderInput(target: Pick<RenderTarget, "sourceVers
     ...bindMovieProductionRenderQuote({
       sourceVersionId: target.sourceVersionId, targetResolution: target.targetResolution,
       qualityTier: target.qualityTier, label: retry ? "Master retry" : "Master pass",
-    }, { quoteFingerprint: price.quoteFingerprint, estimatedProviderCostUsd: price.expectedMaximumAmountUsd, currency: price.currency }),
+    }, price),
     expectedMaximumAmountUsd: price.expectedMaximumAmountUsd,
   };
 }
