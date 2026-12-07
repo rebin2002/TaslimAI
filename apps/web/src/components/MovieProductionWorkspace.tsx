@@ -10,7 +10,6 @@ import {
   Clapperboard,
   Film,
   Flag,
-  Layers3,
   LoaderCircle,
   LockKeyhole,
   Play,
@@ -24,12 +23,13 @@ import { receiptVersionId, confirmedMovieRenderInput, queueMovieRenderWithReceip
 import { useLocale } from "@/components/LocaleProvider";
 import { api, type MovieOverviewCost, type MovieProductionPriceIntent, type MovieProductionVersion, type MovieProject, type MovieSelectiveRegenerationResponse, type MovieTake } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
+import { MovieProductionNavigator } from "./MovieProductionNavigator";
+import styles from "./MovieProductionNavigator.module.css";
 import { MovieSourceFrameControls } from "@/components/MovieSourceFrameControls";
 import { MovieBudgetReadinessPanel } from "@/components/MovieBudgetReadinessPanel";
 import {
   activeRenderPhase,
   buildMovieProductionWorkspaceModel,
-  matchesProductionFilter,
   movieProductionExecutionState,
   movieProductionProgressPercent,
   type MovieProductionWorkspaceAdapter,
@@ -42,13 +42,6 @@ import { hasActiveMovieProductionExecution, nextMovieProductionPollDelay } from 
 import { productionIntentForTier, type MovieResolutionTier } from "@/lib/movieProductionResolution";
 import { formatMovieProductionRenderQuote, readMovieProductionRenderQuote, type MovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 import { buildMovieRegenerationConfirmation, confirmMovieRegenerationIfAllowed, formatMovieRegenerationCost, isDefinitiveMovieRegenerationRefusal, movieRegenerationAttemptIsCurrent, newMovieRegenerationKeys, retireMovieRegenerationAttempt, type MovieRegenerationAttempt, type MovieRegenerationConfirmationState } from "@/lib/movieRegenerationConfirmation";
-
-const filters: Array<{ id: ProductionWorkspaceFilter; label: string }> = [
-  { id: "all", label: "All shots" },
-  { id: "needs-review", label: "Needs review" },
-  { id: "ready", label: "Ready" },
-  { id: "blocked", label: "Blocked" },
-];
 
 const stageRail: Array<{ id: ProductionWorkspaceStage; label: string; detail: string }> = [
   { id: "shot-plan", label: "Shot plan", detail: "Approved intent" },
@@ -96,7 +89,7 @@ function confirmationCopy(key: string, t: (key: string) => string) {
   return { title: t("movieBody.production.confirmMotion"), detail: t("movieBody.production.confirmMotionDetail") };
 }
 
-export function MovieProductionWorkspace({ project, accountId, completionPercent, onRefresh, cost = null, adapter = createApiAdapter() }: { accountId?: string; project: MovieProject; completionPercent: number; onRefresh: () => Promise<MovieProject | void>; cost?: MovieOverviewCost | null; adapter?: MovieProductionWorkspaceAdapter }) {
+export function MovieProductionWorkspace({ project, accountId, completionPercent, onRefresh, onTarget, cost = null, adapter = createApiAdapter() }: { onTarget?: (sceneId: string | null, shotId: string | null) => void; accountId?: string; project: MovieProject; completionPercent: number; onRefresh: () => Promise<MovieProject | void>; cost?: MovieOverviewCost | null; adapter?: MovieProductionWorkspaceAdapter }) {
   const { locale, t } = useLocale();
   const submitRender = useMovieRenderOperation(accountId, project);
   const model = useMemo(() => buildMovieProductionWorkspaceModel(project, t), [project, t]);
@@ -118,7 +111,8 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
   const interactionLocked = Boolean(busyKey) || Boolean(confirmation);
   const actionBusyKey = interactionLocked ? "__movie_production_interaction_locked__" : busyKey;
   const refreshRef = useRef(onRefresh);
-  const visibleShots = model.shots.filter((item) => matchesProductionFilter(item, filter));
+  const confirmationHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { if (confirmation) confirmationHeading.current?.focus(); }, [confirmation]);
 
   useEffect(() => { refreshRef.current = onRefresh; }, [onRefresh]);
   useEffect(() => {
@@ -314,37 +308,46 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
   }
 
   return <div className="movie-production-workspace" data-testid="movie-production-workspace">
-    <section className="movie-production-command" aria-labelledby="production-command-title">
-      <div className="movie-production-command-copy">
-        <div className="movie-production-command-eyebrow"><span className="movie-workspace-kicker">{t("movieModule.production.eyebrow")}</span><span className="movie-production-private"><LockKeyhole size={12} /> Private plan</span></div>
-        <h3 id="production-command-title">From approved shot plan to a timeline-ready cut.</h3>
-        <p>Work one shot at a time. Source frames, candidate takes, review decisions, and finish intent stay connected to the approved plan.</p>
-      </div>
-      <div className="movie-production-command-progress" role="status" aria-label={`${displayProgress}% production progress`}><span>{displayProgress}%</span><small>workflow progress</small><div className="movie-production-progress-track"><span style={{ width: `${displayProgress}%` }} /></div></div>
-    </section>
-
-    <ProductionStageRail currentStage={model.currentStage} counts={model.counts} />
-
-    <MovieBudgetReadinessPanel project={project} workspace={model} cost={cost} selectedTier={selectedTier} interactionLocked={interactionLocked} onTierChange={(tier) => { if (!interactionLocked) setSelectedTier(tier); }} />
-    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {confirmation.key.endsWith(":keyframe") ? null : t("movieBody.production.nothingCharged")}</p>{confirmation.renderQuote && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.maximumEstimatedPrice")}</span><strong>{formatMovieProductionRenderQuote(confirmation.renderQuote, locale)}</strong><small>{t("movieBody.production.costEstimate")}</small></div>}{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm, pending.priceIntent, pending, pending.afterRefresh); }}>{confirmation.renderQuote ? t("movieBody.production.confirmAndQueue") : t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
-
-    <div className="movie-production-summary-grid" aria-label="Production summary">
-      <SummaryMetric label="Shot plan" value={`${model.counts.shotPlanReady}/${model.counts.shots}`} detail="approved intent" />
-      <SummaryMetric label="Keyframes" value={`${model.counts.keyframesReady}/${model.counts.shots}`} detail="source frames" />
-      <SummaryMetric label="Candidate takes" value={String(model.counts.takes)} detail="reviewable history" />
-      <SummaryMetric label="Timeline ready" value={`${model.counts.readyForTimeline}/${model.counts.shots}`} detail="selected takes" />
-    </div>
+    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 ref={confirmationHeading} tabIndex={-1} id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {confirmation.key.endsWith(":keyframe") ? null : t("movieBody.production.nothingCharged")}</p>{confirmation.renderQuote && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.maximumEstimatedPrice")}</span><strong>{formatMovieProductionRenderQuote(confirmation.renderQuote, locale)}</strong><small>{t("movieBody.production.costEstimate")}</small></div>}{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm, pending.priceIntent, pending, pending.afterRefresh); }}>{confirmation.renderQuote ? t("movieBody.production.confirmAndQueue") : t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
 
     {error && <div className="movie-production-recovery" role="alert"><CircleAlert size={16} /><div><strong>We kept your plan safe.</strong><span>{error}</span></div><div className="movie-production-recovery-actions">{lastAction && <button type="button" onClick={() => void lastAction()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Retry last action</button>}<button type="button" onClick={() => void onRefresh()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Reload workspace</button></div></div>}
     {refreshError && <div className="movie-production-recovery" role="status"><RefreshCw size={16} /><div><strong>Live status is temporarily unavailable.</strong><span>{refreshError}</span></div><div className="movie-production-recovery-actions"><button type="button" onClick={() => void onRefresh()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Reload workspace</button></div></div>}
 
-    <section className="movie-production-shot-workspace" aria-labelledby="production-shot-list-title">
-      <div className="movie-production-section-heading"><div><span className="movie-workspace-kicker">Shot review</span><h3 id="production-shot-list-title">{t("movieModule.production.title")}</h3><p>Implementation details stay behind the stage labels; you only see what needs your review next.</p></div><span className="movie-production-filter-count">{visibleShots.length} of {model.counts.shots} shots</span></div>
-      <div className="movie-production-filters" role="tablist" aria-label="Filter shots">{filters.map((item) => <button key={item.id} type="button" role="tab" aria-selected={filter === item.id} className={filter === item.id ? "is-active" : ""} onClick={() => setFilter(item.id)}>{item.label}{item.id === "needs-review" && model.counts.needsReview > 0 && <span>{model.counts.needsReview}</span>}{item.id === "ready" && model.counts.readyForTimeline > 0 && <span>{model.counts.readyForTimeline}</span>}</button>)}</div>
-      {visibleShots.length ? <div className="movie-production-shot-list">{visibleShots.map((item) => <ProductionShotCard key={item.shot.id} movie={project} item={item} busyKey={actionBusyKey} submitting={busyKey === `${item.shot.id}:submit-render`} awaitingStatus={awaitingStatus(item)} checkingQuote={busyKey === `${item.shot.id}:render`} selectedTier={selectedTier} adapter={adapter} submitRender={submitRender} onAction={runAction} onPrepareRender={prepareRender} onRetryRender={retryPendingRender} checkingQuoteLabel={t("movieBody.production.checkingQuote")} onRegenerate={regenerateShot(item)} />)}</div> : <ProductionEmptyState filter={filter} hasShots={model.counts.shots > 0} />}
-    </section>
+    <MovieProductionNavigator model={model} locked={interactionLocked} filter={filter} onFilter={setFilter} onTarget={onTarget}
+      storageKey={accountId ? "taslim:movie:production:navigation:" + JSON.stringify([accountId, project.workspaceId, project.id]) : null}
+      empty={<ProductionEmptyState filter={filter} hasShots={model.counts.shots > 0} />}
+      budget={<details className={styles.disclosure} data-production-budget>
+        <summary>{t("movieNav.budget")} <small>· {selectedTier === "Draft" ? "480p Draft" : selectedTier}</small></summary>
+        <MovieBudgetReadinessPanel project={project} workspace={model} cost={cost} selectedTier={selectedTier} interactionLocked={interactionLocked} onTierChange={(tier) => { if (!interactionLocked) setSelectedTier(tier); }} />
+      </details>}
+      renderShot={item => <ProductionShotCard key={item.shot.id} movie={project} item={item} busyKey={actionBusyKey} submitting={busyKey === `${item.shot.id}:submit-render`} awaitingStatus={awaitingStatus(item)} checkingQuote={busyKey === `${item.shot.id}:render`} selectedTier={selectedTier} adapter={adapter} submitRender={submitRender} onAction={runAction} onPrepareRender={prepareRender} onRetryRender={retryPendingRender} checkingQuoteLabel={t("movieBody.production.checkingQuote")} onRegenerate={regenerateShot(item)} />}
+    />
 
-    <TimelineReadiness model={model} />
+    <details className={styles.disclosure}>
+      <summary>{t("movieNav.overview")} <small>· {displayProgress}%</small></summary>
+      <div className={styles.overview}>
+        <section className="movie-production-command" aria-labelledby="production-command-title">
+          <div className="movie-production-command-copy">
+            <div className="movie-production-command-eyebrow"><span className="movie-workspace-kicker">{t("movieModule.production.eyebrow")}</span><span className="movie-production-private"><LockKeyhole size={12} /> Private plan</span></div>
+            <h3 id="production-command-title">From approved shot plan to a timeline-ready cut.</h3>
+            <p>Work one shot at a time. Source frames, candidate takes, review decisions, and finish intent stay connected to the approved plan.</p>
+          </div>
+          <div className="movie-production-command-progress" role="status" aria-label={`${displayProgress}% production progress`}><span>{displayProgress}%</span><small>workflow progress</small><div className="movie-production-progress-track"><span style={{ width: `${displayProgress}%` }} /></div></div>
+        </section>
+
+        <ProductionStageRail currentStage={model.currentStage} counts={model.counts} />
+        <div className="movie-production-summary-grid" aria-label="Production summary">
+          <SummaryMetric label="Shot plan" value={`${model.counts.shotPlanReady}/${model.counts.shots}`} detail="approved intent" />
+          <SummaryMetric label="Keyframes" value={`${model.counts.keyframesReady}/${model.counts.shots}`} detail="source frames" />
+          <SummaryMetric label="Candidate takes" value={String(model.counts.takes)} detail="reviewable history" />
+          <SummaryMetric label="Timeline ready" value={`${model.counts.readyForTimeline}/${model.counts.shots}`} detail="selected takes" />
+        </div>
+      </div>
+    </details>
+    <details className={styles.disclosure}>
+      <summary>{t("movieNav.timeline")} <small>· {model.counts.readyForTimeline}/{model.counts.shots}</small></summary>
+      <TimelineReadiness model={model} />
+    </details>
     <div className="movie-production-safety-note"><ShieldCheck size={17} /><div><strong>Only persisted work appears here.</strong><span>A failed or unavailable pass stays visible as a review state. No placeholder footage, provider names, or billing details are shown.</span></div></div>
   </div>;
 }
