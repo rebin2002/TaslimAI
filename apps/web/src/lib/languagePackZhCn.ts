@@ -49,7 +49,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { namespace: "chat", translated: 4, total: 80 },
       { namespace: "movie", translated: 36, total: 151 },
       { namespace: "movieDeep", translated: 10, total: 92 },
-      { namespace: "movieBody", translated: 19, total: 172 },
+      { namespace: "movieBody", translated: 20, total: 173 },
       { namespace: "account", translated: 20, total: 80 },
       { namespace: "auth", translated: 22, total: 48 },
       { namespace: "navigation", translated: 11, total: 21 },

@@ -251,6 +251,7 @@ export type MovieProductionWorkspaceAdapter = {
   reviewVersion: (versionId: string, input: MovieProductionReviewInput) => Promise<unknown>;
   createMotionPreview: (shotId: string, sourceVersionId: string) => Promise<unknown>;
   queueRender: (shotId: string, sourceVersionId: string, retry: boolean, intent: MovieRenderIntent, priceIntent: MovieProductionPriceIntent, idempotencyKey: string) => Promise<unknown>;
+  recoverOutput: (versionId: string) => Promise<unknown>;
   createTake: (versionId: string) => Promise<unknown>;
   approveTake: (takeId: string) => Promise<unknown>;
   selectTake: (takeId: string) => Promise<unknown>;
@@ -270,6 +271,7 @@ export function createFakeMovieProductionWorkspaceAdapter(): MovieProductionWork
     reviewVersion: (versionId) => record(`review:${versionId}`),
     createMotionPreview: (shotId) => record(`motion:${shotId}`),
     queueRender: (shotId, _sourceVersionId, retry) => record(`${retry ? "retry" : "render"}:${shotId}`),
+    recoverOutput: (versionId) => record(`recover-output:${versionId}`),
     createTake: (versionId) => record(`take:${versionId}`),
     approveTake: (takeId) => record(`approve-take:${takeId}`),
     selectTake: (takeId) => record(`select-take:${takeId}`),

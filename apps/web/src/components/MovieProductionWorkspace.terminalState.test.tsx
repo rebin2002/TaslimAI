@@ -191,6 +191,21 @@ describe("Movie production workspace terminal progress", () => {
     expect(html).not.toContain("<strong>Cancelled</strong>");
   });
 
+  it("offers recovery for an import failure and plays the recovered take while allowing a fresh quote", () => {
+    const project = projectWithRenderPass(execution({ status: "Failed", errorCode: "MOVIE_OUTPUT_INVALID" }));
+    expect(workspace(project, 50)).toContain("movieBody.production.recoverClip");
+    project.scenes[0].shots[0].takes.push({
+      id: "recovered-take", movieShotId: "shot-1", versionNumber: 1, label: "Recovered master pass",
+      status: "Ready", qualityLevel: "Standard", autoDirectorEnabled: false, movieClipId: "clip-1",
+      generationJobId: "job-render-1", assetId: "asset-1", notes: null, selectedAt: null, finalizedAt: null,
+      createdAt: "", updatedAt: "", approvals: [], execution: null,
+    });
+    const html = workspace(project, 50);
+    expect(html).toContain("<video");
+    expect(html).toContain("Review the recovered video");
+    expect(html).toContain("Create master pass");
+    expect(html).not.toContain("movieBody.production.recoverClip");
+  });
   it("keeps a succeeded render on the take-review family with Ready wording in history", () => {
     const html = workspace(projectWithRenderPass(execution({ status: "Succeeded", progressPercent: 100 })), 50);
     expect(html).toContain("<strong>Ready</strong>");

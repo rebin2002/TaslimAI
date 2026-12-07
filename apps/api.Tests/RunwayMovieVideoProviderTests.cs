@@ -512,7 +512,9 @@ public sealed class RunwayMovieVideoProviderTests
         const string frame = "data:image/png;base64,iVBORw0KGgo=";
         var shot = new MovieShot { Description = "A child places the fourth plate.", CameraAndFraming = "Locked overhead.",
             Scene = new MovieScene { Summary = "Next comes a refrigerator.", MovieProject = new MovieProject { AdditionalInstructions = "Finish with the GREEN end card." } } };
-        var snapshot = new MovieCharacterContinuitySnapshotDto(null, Guid.NewGuid(), null, null, null, "hash", "{}", [], [], DateTime.UtcNow);
+        var laterCharacter = new MovieCharacterContinuityCharacterDto(Guid.NewGuid(), "Grandmother", null, "Arrives in the final scene",
+            "silver hair", null, null, null, null, null, null, [], null, [], []);
+        var snapshot = new MovieCharacterContinuitySnapshotDto(null, Guid.NewGuid(), null, null, null, "hash", "{}", [laterCharacter], [], DateTime.UtcNow);
         var prompt = MovieProductionPrompt.Prepare(provider, shot, "Whole film", 30, snapshot);
         var request = BoundSceneClipRequest(durationSeconds: 4, sourceImageUri: frame) with
         {
@@ -527,6 +529,7 @@ public sealed class RunwayMovieVideoProviderTests
         var sent = body.RootElement.GetProperty("promptText").GetString()!;
         Assert.Contains(shot.Description, sent);
         Assert.Contains("Locked overhead.", sent);
+        Assert.DoesNotContain("Grandmother", sent);
         Assert.DoesNotContain("refrigerator", sent);
         Assert.DoesNotContain("end card", sent);
     }
@@ -579,6 +582,7 @@ public sealed class RunwayMovieVideoProviderTests
         using var payload = JsonDocument.Parse(Assert.Single(handler.RequestBodies));
         Assert.Equal(text, payload.RootElement.GetProperty("promptText").GetString());
 
+        shot.SubjectCharacterIdsJson = JsonSerializer.Serialize(new[] { painter.Id });
         shot.Description = new string('x', 1000);
         Assert.False(MovieProductionPrompt.Prepare(provider, shot, movie.Title, raw.MinimumCharacters, continuity).Fits);
         var emptyContinuity = continuity with { Characters = [] };
