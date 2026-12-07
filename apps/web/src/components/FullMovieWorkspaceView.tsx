@@ -171,8 +171,8 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
   const [presets, setPresets] = useState<CinematographyPreset[]>([]);
   const [savingShot, setSavingShot] = useState(false);
 
-  const compactRoom = activeModule === "scenes" || activeModule === "storyboard";
-  const selectStoryboardTarget = useCallback((sceneId: string | null, shotId: string | null) => {
+  const compactRoom = activeModule === "scenes" || activeModule === "production" || activeModule === "storyboard";
+  const selectMovieTarget = useCallback((sceneId: string | null, shotId: string | null) => {
     setSelectedSceneId(sceneId);
     setSelectedShotId(shotId);
   }, []);
@@ -194,8 +194,8 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
       else {
         const fullProject = result as MovieProject;
         setProject(fullProject);
-        setSelectedSceneId(fullProject.scenes[0]?.id ?? null);
-        setSelectedShotId(activeModule === "scenes" ? null : fullProject.scenes[0]?.shots[0]?.id ?? null);
+        setSelectedSceneId(activeModule === "production" ? null : fullProject.scenes[0]?.id ?? null);
+        setSelectedShotId(compactRoom ? null : fullProject.scenes[0]?.shots[0]?.id ?? null);
       }
     }).catch((cause) => {
       if (mounted) setError(cause instanceof Error ? cause.message : "This movie project could not be loaded.");
@@ -216,7 +216,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
       void api.getMovieOverview(projectId).then((result) => { if (mounted) setOverview(result); }).catch(() => undefined);
     }
     return () => { mounted = false; };
-  }, [activeModule, projectId]);
+  }, [activeModule, projectId, compactRoom]);
 
   const selectedScene = useMemo(() => project?.scenes.find((scene) => scene.id === selectedSceneId) ?? (compactRoom ? null : project?.scenes[0] ?? null), [project, selectedSceneId, compactRoom]);
   const selectedShot = useMemo(() => selectedScene?.shots.find((shot) => shot.id === selectedShotId) ?? (compactRoom ? null : selectedScene?.shots[0] ?? null), [selectedScene, selectedShotId, compactRoom]);
@@ -295,8 +295,8 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
             director={<details className={layout.drawer}><summary><Sparkles size={16} />{t("movieDeep.directorAssistance")}{selectedShot ? ` · ${t("movieBody.shotLabel")} ${selectedShot.sequence}` : selectedScene ? ` · ${selectedScene.title}` : ""}</summary>
               <MovieDirectorPanel project={fullProject} activeModule={activeModule} selectedScene={selectedScene} selectedShot={selectedShot} onProjectRefresh={refreshProject} />
             </details>} />}
-          {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule key={JSON.stringify([user?.id, storyboard.workspaceId, storyboard.id])} accountId={user?.id} onTarget={selectStoryboardTarget} storyboard={storyboard} onRefresh={refreshStoryboard} onError={setError} />}
-          {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onRefresh={refreshProductionProject} />}
+          {activeModule === "storyboard" && storyboard && <OperationalStoryboardModule key={JSON.stringify([user?.id, storyboard.workspaceId, storyboard.id])} accountId={user?.id} onTarget={selectMovieTarget} storyboard={storyboard} onRefresh={refreshStoryboard} onError={setError} />}
+          {activeModule === "production" && <MovieProductionWorkspace key={JSON.stringify([user?.id, fullProject.workspaceId, fullProject.id])} accountId={user?.id} project={fullProject} completionPercent={completionPercent} cost={overview?.cost} onTarget={selectMovieTarget} onRefresh={refreshProductionProject} />}
           {activeModule === "selects" && <MovieSelectsWorkspace project={fullProject} />}
           {activeModule === "edit" && <EditModule project={fullProject} onRefresh={refreshProject} />}
           {activeModule === "audio" && <MovieAudioWorkspace project={fullProject} />}

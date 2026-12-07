@@ -9,7 +9,7 @@ import type {
 import { translate } from "@/lib/i18n";
 import type { MovieRenderIntent } from "@/lib/movieProductionResolution";
 
-export type ProductionWorkspaceFilter = "all" | "needs-review" | "ready" | "blocked";
+export type ProductionWorkspaceFilter = "all" | "rendering" | "needs-review" | "ready" | "blocked";
 export type ProductionReadiness = "blocked" | "needs-review" | "in-progress" | "ready";
 export type ProductionWorkspaceStage = "shot-plan" | "keyframe" | "candidates" | "review" | "select" | "finish" | "timeline";
 
@@ -204,11 +204,13 @@ export function activeRenderPhase(execution: MovieProductionVersion["execution"]
 }
 
 export function buildMovieProductionWorkspaceModel(project: MovieProject, t = (key: string) => translate("en", key)): ProductionWorkspaceModel {
-  const shots = project.scenes
-    .flatMap((scene) => scene.shots.map((shot) => buildShot(t, scene, shot)))
+  const groups = project.scenes.map(scene => ({
+    scene,
+    sceneShots: scene.shots.map(shot => buildShot(t, scene, shot)),
+  }));
+  const shots = groups.flatMap(group => group.sceneShots)
     .sort((left, right) => left.sceneSequence - right.sceneSequence || left.shot.sequence - right.shot.sequence);
-  const timeline = project.scenes.map((scene) => {
-    const sceneShots = shots.filter((item) => item.sceneId === scene.id);
+  const timeline = groups.map(({ scene, sceneShots }) => {
     const readyShotCount = sceneShots.filter((item) => item.readiness === "ready").length;
     const readiness: ProductionReadiness = sceneShots.length === 0 ? "blocked" : readyShotCount === sceneShots.length ? "ready" : sceneShots.some((item) => item.readiness === "needs-review") ? "needs-review" : "in-progress";
     return {
@@ -258,6 +260,7 @@ export function buildMovieProductionWorkspaceModel(project: MovieProject, t = (k
 
 export function matchesProductionFilter(item: ProductionWorkspaceShot, filter: ProductionWorkspaceFilter) {
   if (filter === "all") return true;
+  if (filter === "rendering") return Boolean(activeRenderPhase(item.render?.execution));
   if (filter === "needs-review") return item.readiness === "needs-review";
   if (filter === "ready") return item.readiness === "ready";
   return item.readiness === "blocked";
