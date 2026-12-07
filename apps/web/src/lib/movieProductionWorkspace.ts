@@ -100,6 +100,10 @@ function latestVersion(versions: MovieProductionVersion[], predicate: (version: 
   return [...versions].filter(predicate).sort((left, right) => right.versionNumber - left.versionNumber)[0] ?? null;
 }
 
+export function playableShotTakes(shot: ProductionWorkspaceShot["shot"]) {
+  return (shot.takes ?? []).filter(take => Boolean(take.assetId));
+}
+
 function isReadyTake(take: MovieTake | null) {
   return Boolean(take && take.assetId && ["Ready", "Succeeded", "Approved", "Selected"].includes(take.status));
 }
@@ -110,7 +114,7 @@ function shotPlanReady(shot: ProductionWorkspaceShot["shot"]) {
 
 function buildShot(t: (key: string) => string, scene: MovieProject["scenes"][number], shot: ProductionWorkspaceShot["shot"]): ProductionWorkspaceShot {
   const versions = [...(shot.productionVersions ?? [])].sort((left, right) => right.versionNumber - left.versionNumber);
-  const takes = (shot.takes ?? []).filter(take => take.assetId).sort((left, right) => right.versionNumber - left.versionNumber);
+  const takes = playableShotTakes(shot).sort((left, right) => right.versionNumber - left.versionNumber);
   const storyboard = latestVersion(versions, (version) => ["ApprovedStoryboard", "StoryboardCandidate"].includes(version.stage) && version.status === "Approved");
   const keyframe = latestVersion(versions, (version) => ["ApprovedKeyframe", "ProductionKeyframe"].includes(version.stage) && version.status === "Approved");
   const pendingKeyframe = latestVersion(versions, (version) => version.stage === "ProductionKeyframe" && version.status === "PendingApproval" && version.versionNumber > (keyframe?.versionNumber ?? 0));

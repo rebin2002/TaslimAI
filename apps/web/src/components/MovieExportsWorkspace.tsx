@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api, type MovieFinalAssembly, type MovieProject } from "@/lib/api";
+import { playableShotTakes } from "@/lib/movieProductionWorkspace";
 import { useLocale } from "@/components/LocaleProvider";
 import {
   formatMovieDeliveryDate,
@@ -56,7 +57,7 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
     [project],
   );
   const takes = useMemo(
-    () => shots.flatMap((shot) => shot.takes ?? []),
+    () => shots.flatMap(playableShotTakes),
     [shots],
   );
   const finalized = useMemo(

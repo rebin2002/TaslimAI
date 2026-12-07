@@ -17,6 +17,7 @@ import {
   type MovieProductionContinuityReview,
   type MovieProject,
 } from "@/lib/api";
+import { playableShotTakes } from "@/lib/movieProductionWorkspace";
 import { useLocale } from "@/components/LocaleProvider";
 import {
   formatMovieDeliveryDate,
@@ -50,7 +51,7 @@ export function MovieQualityWorkspace({ project }: { project: MovieProject }) {
     [project],
   );
   const takes = useMemo(
-    () => shots.flatMap((shot) => shot.takes ?? []),
+    () => shots.flatMap(playableShotTakes),
     [shots],
   );
 
@@ -89,7 +90,7 @@ export function MovieQualityWorkspace({ project }: { project: MovieProject }) {
   const unselectedShots = useMemo(
     () =>
       shots.filter(
-        (shot) => !(shot.takes ?? []).some((take) => take.selectedAt),
+        (shot) => !playableShotTakes(shot).some((take) => take.selectedAt),
       ),
     [shots],
   );
@@ -466,7 +467,7 @@ export function MovieQualityWorkspace({ project }: { project: MovieProject }) {
         ) : (
           <div className="movie-qc-shot-list">
             {shots.slice(0, 24).map((shot) => {
-              const shotTakes = shot.takes ?? [];
+              const shotTakes = playableShotTakes(shot);
               const chosen = shotTakes.find((take) => take.selectedAt) ?? null;
               return (
                 <div key={shot.id} className="movie-qc-shot-row">
