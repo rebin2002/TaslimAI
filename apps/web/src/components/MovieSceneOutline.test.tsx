@@ -11,7 +11,7 @@ vi.mock("./LocaleProvider", () => ({ useLocale: () => ({ t: (key: string, values
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 const scenes = Array.from({ length: 96 }, (_, i) => ({
-  id: "s" + (i + 1), sequence: i + 1, title: "Scene " + (i + 1), slug: "", description: "",
+  id: "s" + (i + 1), sequence: i % 32 + 1, title: "Scene " + (i + 1), slug: "", description: "",
   shotCount: 12, shots: Array.from({ length: 12 }, (_, j) => ({
     id: (i + 1) + "." + (j + 1), sequence: j + 1, description: i === 41 && j === 10 ? "GREEN refrigerator" : "Wide shot",
   })),

@@ -6,7 +6,7 @@ import styles from "./MovieScenesWorkspace.module.css";
 
 const pageSize = 8;
 const pad = (n: number) => String(n).padStart(2, "0");
-type SceneEntry = { actId: string; sequenceId: string; scene: MovieSceneWorkspace; shots: MovieShot[] };
+type SceneEntry = { number: number; actId: string; sequenceId: string; scene: MovieSceneWorkspace; shots: MovieShot[] };
 type Match = { entry: SceneEntry; shot?: MovieShot };
 type Branch = { actId?: string; sequenceId?: string; sceneId?: string };
 
@@ -24,13 +24,13 @@ function searchOutline(entries: SceneEntry[], query: string): Match[] {
   for (const entry of entries) {
     const { scene, shots } = entry;
     if (address) {
-      if (scene.sequence === Number(address[1])) {
+      if (entry.number === Number(address[1])) {
         const shot = shots.find(item => item.sequence === Number(address[2]));
         if (shot) results.push({ entry, shot });
       }
       continue;
     }
-    const sceneLabel = "scene " + pad(scene.sequence) + " scene " + scene.sequence;
+    const sceneLabel = "scene " + pad(entry.number) + " scene " + entry.number;
     if (matches([sceneLabel, scene.title, scene.description, scene.slug, scene.purpose])) results.push({ entry });
     for (const shot of shots) {
       if (matches([sceneLabel, scene.title, "shot " + pad(shot.sequence), "shot " + shot.sequence,
@@ -78,8 +78,10 @@ export function MovieSceneOutline({ acts, projectScenes, visibleIds, selectedSce
   const [override, setOverride] = useState<{ forScene: string | null; branch: Branch } | null>(null);
   const entries = useMemo(() => {
     const byId = new Map(projectScenes.map(scene => [scene.id, scene.shots]));
+    // Scene.sequence is scoped to its screenplay sequence. Number the full outline before filtering.
+    let number = 0;
     return acts.flatMap(act => act.sequences.flatMap(seq => seq.scenes.map(scene => ({
-      actId: act.id, sequenceId: seq.id, scene, shots: byId.get(scene.id) ?? [],
+      number: ++number, actId: act.id, sequenceId: seq.id, scene, shots: byId.get(scene.id) ?? [],
     }))));
   }, [acts, projectScenes]);
   const byScene = useMemo(() => new Map(entries.map(entry => [entry.scene.id, entry])), [entries]);
@@ -106,7 +108,7 @@ export function MovieSceneOutline({ acts, projectScenes, visibleIds, selectedSce
     {searching ? <div className={styles.outlineScroll}>
       <OutlinePage key={query} items={hits}>{({ entry, shot }) => <button type="button" className={styles.result}
         key={shot?.id ?? entry.scene.id} onClick={() => choose(entry, shot?.id ?? null)}>
-        <small><bdi>S{pad(entry.scene.sequence)}{shot && "." + pad(shot.sequence)}</bdi> · {entry.scene.title}</small>
+        <small><bdi>S{pad(entry.number)}{shot && "." + pad(shot.sequence)}</bdi> · {entry.scene.title}</small>
         <span>{shot ? shot.description : entry.scene.slug || entry.scene.title}</span>
       </button>}</OutlinePage>{hits.length === 0 && <p role="status">{t("sceneOutline.noResults")}</p>}
     </div> : <div className={styles.outlineScroll}>
@@ -127,7 +129,7 @@ export function MovieSceneOutline({ acts, projectScenes, visibleIds, selectedSce
                   const entry = byScene.get(scene.id)!;
                   const open = branch.sceneId === scene.id;
                   return <div key={scene.id}>
-                    <BranchRow scene label={pad(scene.sequence) + "  " + scene.title} meta={t("sceneOutline.shots", { count: String(scene.shotCount) })}
+                    <BranchRow scene label={pad(entry.number) + "  " + scene.title} meta={t("sceneOutline.shots", { count: String(scene.shotCount) })}
                       open={open} onClick={() => open ? toggle({ actId: act.id, sequenceId: seq.id }) : choose(entry, null)} />
                     {open && <div className={styles.outlineBranch}>
                       <OutlinePage key={selectedShotId} items={entry.shots} selectedIndex={entry.shots.findIndex(s => s.id === selectedShotId)}>{shot =>
