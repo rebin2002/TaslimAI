@@ -1,42 +1,20 @@
-import type { MovieProductionPreflight } from "@/lib/api";
+import type { MovieProductionPreflight, MovieProductionPriceIntent } from "@/lib/api";
 
-export type MovieProductionRenderQuote = {
-  quoteFingerprint: string;
-  estimatedProviderCostUsd: number;
-  currency: string;
-};
+export type MovieProductionRenderQuote = MovieProductionPriceIntent;
 
-/**
- * Turn the read-only preflight into an actionable quote only when the server
- * supplied a price-bound fingerprint and no non-confirmation admission blocker.
- * A cost-confirmation-required result is expected here: the UI will present the
- * quoted amount before setting confirmationAccepted on the render request.
- */
 export function readMovieProductionRenderQuote(preflight: MovieProductionPreflight): MovieProductionRenderQuote {
-  const { priceIntent, costGuardrails } = preflight;
-  // The structured quote binds its currency, maximum and fingerprint as one unit.
-  // Older preflights provided the corresponding USD estimate and top-level fingerprint.
-  const amount = priceIntent ? priceIntent.expectedMaximumAmountUsd : costGuardrails.estimatedProviderCostUsd;
-  const currency = priceIntent ? priceIntent.currency : costGuardrails.currency;
-  const quoteFingerprint = priceIntent ? priceIntent.quoteFingerprint : preflight.quoteFingerprint;
-  if (!quoteFingerprint
-    || (!priceIntent && !costGuardrails.estimatedProviderCostKnown)
-    || typeof amount !== "number"
-    || !Number.isFinite(amount)
-    || amount < 0) {
-    throw new Error("A complete current production quote is unavailable. Refresh preflight before continuing.");
-  }
-  if (!preflight.canProceed && preflight.rejectionCode !== "GENERATION_CONFIRMATION_REQUIRED") {
+  const requiresConfirmation = preflight.rejectionCode === "GENERATION_CONFIRMATION_REQUIRED"
+    || preflight.decision === "cost_confirmation_required";
+  if (!preflight.canProceed && !requiresConfirmation) {
     throw new Error(preflight.rejectionMessage || preflight.summary || "Production preflight is not ready.");
   }
-  if (typeof currency !== "string" || currency.trim().toUpperCase() !== "USD") {
-    throw new Error("A complete current production quote is unavailable. The quote must be denominated in USD before confirmation.");
+  const quote = preflight.priceIntent;
+  if (preflight.schemaVersion !== 2 || !quote?.quoteFingerprint
+    || !Number.isFinite(quote.expectedMaximumAmountUsd) || quote.expectedMaximumAmountUsd < 0
+    || typeof quote.currency !== "string" || quote.currency.trim().toUpperCase() !== "USD") {
+    throw new Error("A complete current production quote is unavailable. Refresh the price before continuing.");
   }
-  return {
-    quoteFingerprint,
-    estimatedProviderCostUsd: amount,
-    currency: "USD",
-  };
+  return { ...quote, currency: "USD" };
 }
 
 /** Bind the exact preview fingerprint to the user's explicit render confirmation. */
@@ -52,7 +30,7 @@ export function bindMovieProductionRenderQuote<T extends object>(
 }
 
 export function formatMovieProductionRenderQuote(quote: MovieProductionRenderQuote, locale: string): string {
-  return formatMovieQuoteAmount(quote.estimatedProviderCostUsd, quote.currency, locale);
+  return formatMovieQuoteAmount(quote.expectedMaximumAmountUsd, quote.currency, locale);
 }
 
 export function formatMovieQuoteAmount(amount: number, currency: string, locale: string): string {

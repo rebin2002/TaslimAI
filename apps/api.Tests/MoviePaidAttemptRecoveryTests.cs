@@ -58,12 +58,13 @@ public class MoviePaidAttemptRecoveryTests
         var preview = await MovieOperationalFixtures.GetAsync<MovieProductionPreflightDto>(client,
             $"{path}/preflight?sourceVersionId={source.Id}&targetResolution=1080p&qualityTier=Standard");
         var quote = Assert.IsType<MovieProductionPriceIntentDto>(preview.PriceIntent);
-        Assert.True(quote.ExpectedMaximumAmountUsd > 0.01m);
+        var providerMaximum = quote.ExpectedMaximumAmountUsd / 1.30m;
+        Assert.True(providerMaximum > 0.01m);
         var limits = scope.ServiceProvider.GetRequiredService<IOptions<GenerationBudgetOptions>>().Value;
         limits.Enabled = true;
         limits.RejectUnknownEstimates = true;
         const decimal competingMusicQuote = 0.005m;
-        var cap = quote.ExpectedMaximumAmountUsd * (extraHeadroom ? 3 : 1)
+        var cap = providerMaximum * (extraHeadroom ? 3 : 1)
             + (prior == StoredSubmission.ReservationOverrun ? competingMusicQuote : 0m);
         limits.WorkspaceInternalSafetyCeilingUsd = cap;
         limits.UserEstimatedCostCeilingUsd = limits.WorkspaceInternalSafetyCeilingUsd;
@@ -80,7 +81,7 @@ public class MoviePaidAttemptRecoveryTests
         Assert.Equal(accepted.Version.Id, replay.Version.Id);
         var job = await db.GenerationJobs.AsNoTracking().SingleAsync(row => row.Id == accepted.Job.Id);
         Assert.True(job.EstimatedProviderCostKnown);
-        Assert.Equal(quote.ExpectedMaximumAmountUsd, job.EstimatedProviderCostUsd);
+        Assert.Equal(providerMaximum, job.EstimatedProviderCostUsd);
         var input = Assert.IsType<MovieGenerationInput>(JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson));
         Assert.Equal(quote.QuoteFingerprint, input.SelectedProviderQuoteFingerprint);
         Assert.Equal(provider.Key, input.SelectedProviderKey);
@@ -105,7 +106,7 @@ public class MoviePaidAttemptRecoveryTests
                 .SetProperty(row => row.ClaimExpiresAt, DateTime.UtcNow.AddMinutes(1)));
             var budget = scope.ServiceProvider.GetRequiredService<IGenerationBudgetService>();
             var originalAttempt = await budget.BeginAttemptAsync(job, provider.Key, model,
-                new GenerationCostEstimate(true, quote.ExpectedMaximumAmountUsd, UsageCurrencies.Usd, null, null, null, []));
+                new GenerationCostEstimate(true, providerMaximum, UsageCurrencies.Usd, null, null, null, []));
             originalAttemptId = originalAttempt.Id;
             var store = scope.ServiceProvider.GetRequiredService<MovieVideoExecutionStore>();
             if (unsubmitted)
@@ -245,12 +246,12 @@ public class MoviePaidAttemptRecoveryTests
                     var unresolved = Assert.Single(attempts);
                     Assert.Equal(originalAttemptId, unresolved.Id);
                     Assert.Equal(GenerationProviderAttemptStatus.Started, unresolved.Status);
-                    Assert.Equal(quote.ExpectedMaximumAmountUsd, unresolved.EstimatedProviderCostUsd);
+                    Assert.Equal(providerMaximum, unresolved.EstimatedProviderCostUsd);
                     Assert.False(unresolved.ProviderSpendReceiptVerified);
                 }
                 var heldUsage = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
                 Assert.Equal(UsageTransactionStatus.Pending, heldUsage.Status);
-                Assert.Equal(quote.ExpectedMaximumAmountUsd, heldUsage.EstimatedProviderCostUsd);
+                Assert.Equal(providerMaximum, heldUsage.EstimatedProviderCostUsd);
                 Assert.Equal(0m, heldUsage.ProviderCostUsd);
                 Assert.False(heldUsage.ProviderCostKnown);
                 Assert.Equal(0m, heldUsage.ChargedAmount);
@@ -273,7 +274,7 @@ public class MoviePaidAttemptRecoveryTests
                 Assert.False(unresolved.ActualProviderCostKnown);
                 var heldUsage = await db.UsageTransactions.AsNoTracking().SingleAsync(row => row.GenerationJobId == job.Id);
                 Assert.Equal(UsageTransactionStatus.Pending, heldUsage.Status);
-                Assert.Equal(quote.ExpectedMaximumAmountUsd, heldUsage.EstimatedProviderCostUsd);
+                Assert.Equal(providerMaximum, heldUsage.EstimatedProviderCostUsd);
                 Assert.Equal(0m, heldUsage.ChargedAmount);
                 Assert.False(heldUsage.IsBillable);
             }
@@ -309,7 +310,7 @@ public class MoviePaidAttemptRecoveryTests
                 Assert.Equal(attempt.ProviderExecutionId, receipt.ProviderExecutionId);
                 Assert.True(ProviderSpendReceiptValidation.PersistedReceiptMatches(attempt, receipt));
                 Assert.Equal(0.01m, attempt.ActualProviderCostUsd);
-                Assert.Equal(quote.ExpectedMaximumAmountUsd, attempt.EstimatedProviderCostUsd);
+                Assert.Equal(providerMaximum, attempt.EstimatedProviderCostUsd);
                 Assert.True(attempt.EstimatedProviderCostKnown);
                 Assert.True(attempt.ProviderSpendReceiptVerified);
                 Assert.Equal(ProviderSpendReceiptSource.AuthenticatedReadback.ToString(), attempt.ProviderSpendReceiptSource);

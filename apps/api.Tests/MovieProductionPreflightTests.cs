@@ -681,7 +681,7 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         await MovieProductionReferenceFixture.AddRenderableApprovedKeyframeAsync(
             db, movie.Shot.Id, movie.Owner.User.Id);
         var exactRoute = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
-            db, provider.Key, modelKey, 0.01m, 0.02m, 0.01m, 0.02m);
+            db, provider.Key, modelKey, 0.01m, 0.04m, 0m, 0m);
         _ = await MovieOperationalFixtures.AddMoviePricingRouteAsync(
             db, provider.Key, "expensive-decoy-model", 1.00m, 2.00m, 1.00m, 2.00m);
         // The adapter may expose incidental whitespace around an otherwise
@@ -724,7 +724,9 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
             ?? throw new InvalidOperationException("The configured exact-model route should produce an estimate.");
         var allModelMaximum = allModelEstimate.MaximumAmountUsd
             ?? throw new InvalidOperationException("The exact and decoy routes should produce an aggregate estimate.");
-        Assert.Equal(selectedMaximum, priceIntent.ExpectedMaximumAmountUsd);
+        Assert.Equal(0.20m, selectedMaximum);
+        Assert.Equal(0.26m, priceIntent.ExpectedMaximumAmountUsd);
+        Assert.Null(quote.CostGuardrails.EstimatedProviderCostUsd);
         Assert.True(allModelMaximum > priceIntent.ExpectedMaximumAmountUsd,
             "The deliberately expensive decoy model must not influence the selected adapter's quote.");
         Assert.Equal(0, providerCallsBefore);
@@ -831,7 +833,8 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         var queuedJob = await db.GenerationJobs.AsNoTracking().SingleAsync(item => item.Id == render.Job.Id);
         var queuedInput = JsonSerializer.Deserialize<MovieGenerationInput>(queuedJob.InputJson);
         Assert.NotNull(queuedInput);
-        Assert.Equal(refreshedPriceIntent.ExpectedMaximumAmountUsd, queuedJob.EstimatedProviderCostUsd);
+        Assert.Equal(refreshedPriceIntent.ExpectedMaximumAmountUsd, queuedInput.ConfirmedCustomerMaximumUsd);
+        Assert.Equal(queuedJob.EstimatedProviderCostUsd!.Value * 1.30m, refreshedPriceIntent.ExpectedMaximumAmountUsd);
         Assert.Equal(modelKey, queuedInput!.SelectedProviderModelKey);
         Assert.Equal(refreshedPriceIntent.QuoteFingerprint, queuedInput.SelectedProviderQuoteFingerprint);
         var clipsAfterQueue = await db.MovieClips.CountAsync();

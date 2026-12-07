@@ -1027,7 +1027,17 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
                     expectedMaximumAmountUsd,
                     expectedQuoteFingerprint),
                 cancellationToken);
-            return result is null ? ApiResults.Error(this, 404, "MOVIE_SHOT_NOT_FOUND", "Movie shot not found.") : Ok(result);
+            return result is null ? ApiResults.Error(this, 404, "MOVIE_SHOT_NOT_FOUND", "Movie shot not found.") : Ok(result with
+            {
+                CostGuardrails = result.CostGuardrails with
+                {
+                    EstimatedProviderCostUsd = null,
+                    EstimatedProviderCostKnown = false,
+                    WorkspaceCap = null,
+                    UserCap = null,
+                    ProjectCap = null,
+                },
+            });
         }
         catch (MovieProductionValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
         catch (MovieProductionReferenceException exception) { return ApiResults.Error(this, 400, "MOVIE_PRODUCTION_REFERENCES_INVALID", exception.Message); }

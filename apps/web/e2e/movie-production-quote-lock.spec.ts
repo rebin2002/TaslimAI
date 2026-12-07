@@ -64,10 +64,11 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
+        schemaVersion: 2,
         canProceed: true,
         decision: "ready",
         summary: "Provider-free test quote",
-        priceIntent: { currency: "USD", expectedMaximumAmountUsd: 0.15, quoteFingerprint: "provider-free-e2e-quote" },
+        priceIntent: { currency: "USD", expectedMaximumAmountUsd: 0.26, quoteFingerprint: "provider-free-e2e-quote" },
       }),
     });
   });
@@ -109,7 +110,7 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
     await expect(confirmation).toBeVisible();
     await expect(confirmation).toContainText(translateLanguagePack(packId, "movieBody.production.renderQuoteDetail", { resolution: "1080p", quality: "Cinematic" }));
     await expect(confirmation.getByText(translateLanguagePack(packId, "movieBody.production.maximumEstimatedPrice"), { exact: true })).toBeVisible();
-    const browserFormattedAmount = await page.evaluate(({ locale, amount, currency }) => new Intl.NumberFormat(locale, { style: "currency", currency, maximumFractionDigits: 8 }).format(amount), { locale: legacyLocaleForLanguagePack(packId), amount: 0.15, currency: "USD" });
+    const browserFormattedAmount = await page.evaluate(({ locale, amount, currency }) => new Intl.NumberFormat(locale, { style: "currency", currency, maximumFractionDigits: 8 }).format(amount), { locale: legacyLocaleForLanguagePack(packId), amount: 0.26, currency: "USD" });
     await expect(confirmation.locator(".movie-production-confirmation-preview strong").first()).toHaveText(browserFormattedAmount);
     await expect(page.getByRole("button", { name: "Create master pass" })).toBeDisabled();
 
@@ -128,7 +129,7 @@ test("keeps the quoted production profile fixed while confirmation is pending", 
     targetResolution: "1080p",
     qualityTier: "Cinematic",
     confirmationAccepted: true,
-    expectedMaximumAmountUsd: 0.15,
+    expectedMaximumAmountUsd: 0.26,
     expectedQuoteFingerprint: "provider-free-e2e-quote",
   });
 });

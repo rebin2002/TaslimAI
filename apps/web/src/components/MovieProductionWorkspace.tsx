@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { confirmedMovieRenderInput, queueMovieRenderWithReceipt, useMovieRenderOperation } from "@/lib/useMovieRenderOperation";
 import { useLocale } from "@/components/LocaleProvider";
-import { api, type MovieOverviewCost, type MovieProductionPreflight, type MovieProductionPriceIntent, type MovieProductionVersion, type MovieProject, type MovieSelectiveRegenerationResponse, type MovieTake } from "@/lib/api";
+import { api, type MovieOverviewCost, type MovieProductionPriceIntent, type MovieProductionVersion, type MovieProject, type MovieSelectiveRegenerationResponse, type MovieTake } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
 import { MovieSourceFrameControls } from "@/components/MovieSourceFrameControls";
 import { MovieBudgetReadinessPanel } from "@/components/MovieBudgetReadinessPanel";
@@ -76,21 +76,6 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
     finalizeTake: (takeId) => api.finalizeMovieTake(takeId),
     requestMaster: (takeId) => api.requestMovieFinalMaster(takeId, { targetProfile: "Uhd4K" }),
   };
-}
-
-function readProductionRenderQuote(preflight: MovieProductionPreflight): MovieProductionRenderQuote {
-  const priceIntent = preflight.priceIntent;
-  return readMovieProductionRenderQuote({
-    ...preflight,
-    quoteFingerprint: priceIntent?.quoteFingerprint ?? preflight.quoteFingerprint ?? null,
-    rejectionCode: preflight.rejectionCode ?? (preflight.decision === "cost_confirmation_required" ? "GENERATION_CONFIRMATION_REQUIRED" : null),
-    costGuardrails: priceIntent ? {
-      ...preflight.costGuardrails,
-      estimatedProviderCostUsd: priceIntent.expectedMaximumAmountUsd,
-      estimatedProviderCostKnown: true,
-      currency: priceIntent.currency,
-    } : preflight.costGuardrails,
-  });
 }
 
 type PendingProductionConfirmation = { key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; renderQuote?: MovieProductionRenderQuote; priceIntent?: MovieProductionPriceIntent; attempt?: MovieRegenerationAttempt; afterRefresh?: (result: unknown, refreshed: MovieProject | void) => void };
@@ -238,17 +223,14 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
     setError("");
     try {
       const preview = await api.getMovieProductionPreflight(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier });
-      const onlyCostConfirmationRequired = preview.decision === "cost_confirmation_required" || preview.rejectionCode === "GENERATION_CONFIRMATION_REQUIRED";
-      if (!preview.canProceed && !onlyCostConfirmationRequired) throw new Error(preview.rejectionMessage ?? preview.summary ?? "The production quote is not ready.");
-      const renderQuote = readProductionRenderQuote(preview);
-      const priceIntent = preview.priceIntent ?? { expectedMaximumAmountUsd: renderQuote.estimatedProviderCostUsd, currency: renderQuote.currency, quoteFingerprint: renderQuote.quoteFingerprint };
+      const renderQuote = readMovieProductionRenderQuote(preview);
       const retry = previousRenderId !== null;
       const target = { shotId, sourceVersionId, previousRenderId, ...intent };
-      const work = () => submitRender.submit(target, priceIntent,
-        (operation) => adapter.queueRender(shotId, sourceVersionId, retry, intent, priceIntent, operation.idempotencyKey), Boolean(accountId));
+      const work = () => submitRender.submit(target, renderQuote,
+        (operation) => adapter.queueRender(shotId, sourceVersionId, retry, intent, renderQuote, operation.idempotencyKey), Boolean(accountId));
       const legacyNotice = submitRender.status(target) === "unowned" ? " " + t("movieBody.production.unownedRender") : "";
       setConfirmation({
-        key, confirm: work, priceIntent, renderQuote,
+        key, confirm: work, priceIntent: renderQuote, renderQuote,
         afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
         title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
         detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier }) + legacyNotice,
