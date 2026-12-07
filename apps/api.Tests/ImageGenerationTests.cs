@@ -311,13 +311,17 @@ public sealed class ImageGenerationTests : IClassFixture<ImageGenerationApiFacto
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 }
 
-internal sealed class DeterministicImageProvider : IImageGenerationProvider, IImageGenerationProviderReadiness
+internal sealed class DeterministicImageProvider : IImageGenerationProvider, IImageGenerationProviderReadiness, IImageGenerationProviderCapabilities
 {
     private static readonly byte[] Png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+    public ImageReferenceContent? LastReference { get; private set; }
+    public ImageGenerationCapabilities Capabilities { get; } = new(
+        ImageGenerationValues.AspectRatios, ImageGenerationValues.Qualities, new HashSet<string> { "image/png" }, true, 1);
     public string Key => "openai";
     public bool IsAvailable => true;
     public async Task<ImageProviderResult> GenerateAsync(ImageGenerationInput request, ImagePromptBuildResult prompt, CancellationToken cancellationToken = default)
     {
+        if (request.ReferenceFileId.HasValue) LastReference = request.ReferenceImage;
         await Task.Delay(30, cancellationToken);
         return new ImageProviderResult(Png, "image/png", "png", 1, 1, new ImageProviderUsage(100, 80, null, 1056, 0.03168m, "completed", 12, null, UsageCostBasis.Actual));
     }

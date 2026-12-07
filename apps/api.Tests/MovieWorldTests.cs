@@ -354,6 +354,22 @@ public sealed class MovieWorldTests : IClassFixture<MovieOperationalApiFactory>
         Assert.Contains(saved!.Versions, item => item.Id == original.Id && item.IsLocked);
 
         var generationPath = $"/api/movie-studio/shots/{shot.Id}/production/keyframe";
+        var references = new { sourceStoryboardVersionId = board.Id, referenceFrameVersionId = frame.Id, label = "Kitchen still" };
+        var invalid = new { sourceStoryboardVersionId = board.Id, referenceFrameVersionId = original.Id };
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrf(client, HttpMethod.Post, generationPath, invalid)).StatusCode);
+        client.DefaultRequestHeaders.Add("Idempotency-Key", "kitchen-photo-edit");
+        var edited = await SendJson<MovieKeyframeGenerationResponse>(client, HttpMethod.Post, generationPath, references);
+        Assert.Equal("PendingApproval", edited.Version.Status);
+        var repeated = await SendJson<MovieKeyframeGenerationResponse>(client, HttpMethod.Post, generationPath, references);
+        Assert.Equal(edited.Job.Id, repeated.Job.Id);
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrf(client, HttpMethod.Post, generationPath,
+            new { sourceStoryboardVersionId = board.Id, label = "Kitchen still" })).StatusCode);
+        Assert.Equal("Succeeded", (await MovieDurationTestHelpers.WaitForTerminalAsync(client, edited.Job.Id)).Status);
+        var captured = images.Services.GetServices<Taslim.Api.Images.IImageGenerationProvider>().OfType<DeterministicImageProvider>().Single().LastReference;
+        Assert.NotNull(captured);
+        Assert.Equal(image, captured.Bytes);
+        Assert.Equal("image/webp", captured.ContentType);
+        client.DefaultRequestHeaders.Remove("Idempotency-Key");
         client.DefaultRequestHeaders.Add("Idempotency-Key", "source-image-retry");
         var input = new { sourceStoryboardVersionId = board.Id, label = "Reviewed generated image" };
         var generated = await SendJson<MovieKeyframeGenerationResponse>(client, HttpMethod.Post, generationPath, input);

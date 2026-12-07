@@ -58,7 +58,7 @@ public interface IImageGenerationProvider
 
 public static class ImageGenerationCostEstimator
 {
-    public static decimal? Estimate(ImagePromptBuildResult prompt, ImagePricingOptions pricing)
+    public static decimal? Estimate(ImagePromptBuildResult prompt, ImagePricingOptions pricing, int referenceImageTokens = 0)
     {
         var textTokens = Math.Max(1, (prompt.Prompt.Length + 3) / 4);
         var outputTokens = prompt.NormalizedAspectRatio switch
@@ -67,9 +67,11 @@ public static class ImageGenerationCostEstimator
             ImageGenerationValues.Landscape => prompt.NormalizedQuality == ImageGenerationValues.High ? 6208 : 1568,
             _ => prompt.NormalizedQuality == ImageGenerationValues.High ? 4160 : 1056,
         };
-        if (!pricing.TextInputUsdPerMillion.HasValue || !pricing.ImageOutputUsdPerMillion.HasValue) return null;
+        if (!pricing.TextInputUsdPerMillion.HasValue || !pricing.ImageOutputUsdPerMillion.HasValue
+            || referenceImageTokens < 0 || (referenceImageTokens > 0 && !pricing.ImageInputUsdPerMillion.HasValue)) return null;
         return decimal.Round(
             textTokens * pricing.TextInputUsdPerMillion.Value / 1_000_000m
+            + referenceImageTokens * pricing.ImageInputUsdPerMillion.GetValueOrDefault() / 1_000_000m
             + outputTokens * pricing.ImageOutputUsdPerMillion.Value / 1_000_000m,
             8,
             MidpointRounding.AwayFromZero);
@@ -95,7 +97,7 @@ public sealed class OpenAiImageGenerationProvider(
             ImageGenerationValues.High,
         },
         new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "image/png" },
-        SupportsReferenceImages: false,
+        SupportsReferenceImages: true,
         MaxImagesPerRequest: 1);
 
     private readonly AiOptions aiSettings = aiOptions.Value;
@@ -134,7 +136,7 @@ public sealed class OpenAiImageGenerationProvider(
                 var body = await ReadResponseBodyAsync(response.Content, timeout.Token);
                 if (response.IsSuccessStatusCode)
                 {
-                    var result = ParseSuccessfulResponse(body, prompt, stopwatch.ElapsedMilliseconds);
+                    var result = ParseSuccessfulResponse(body, prompt, stopwatch.ElapsedMilliseconds, request.ReferenceFileId.HasValue);
                     logger.LogInformation("Image provider completed. ProviderKey={ProviderKey}; DurationMs={DurationMs}; RequestId={RequestId}; Attempt={Attempt}", Key, stopwatch.ElapsedMilliseconds, requestId ?? "none", attempt);
                     return result;
                 }
@@ -199,10 +201,28 @@ public sealed class OpenAiImageGenerationProvider(
 
     private HttpRequestMessage BuildRequest(ImageGenerationInput request, ImagePromptBuildResult prompt)
     {
-        var message = new HttpRequestMessage(HttpMethod.Post, BuildImagesUrl(aiSettings.OpenAI.BaseUrl));
+        if (request.ReferenceFileId.HasValue && request.ReferenceImage is null)
+            throw new ImageProviderUnsupportedRequestException();
+        var operation = request.ReferenceImage is null ? "generations" : "edits";
+        var message = new HttpRequestMessage(HttpMethod.Post, BuildImagesUrl(aiSettings.OpenAI.BaseUrl, operation));
         message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", aiSettings.OpenAI.ApiKey);
         if (request.GenerationJobId.HasValue)
             message.Headers.TryAddWithoutValidation("Idempotency-Key", $"taslim-image-{request.GenerationJobId.Value:N}");
+        if (request.ReferenceImage is { } reference)
+        {
+            var photo = new ByteArrayContent(reference.Bytes);
+            photo.Headers.ContentType = new MediaTypeHeaderValue(reference.ContentType);
+            message.Content = new MultipartFormDataContent
+            {
+                { new StringContent(settings.Model), "model" },
+                { new StringContent(prompt.Prompt), "prompt" },
+                { new StringContent(ToProviderSize(prompt.NormalizedAspectRatio)), "size" },
+                { new StringContent(ToProviderQuality(prompt.NormalizedQuality)), "quality" },
+                { new StringContent("png"), "output_format" },
+                { photo, "image", $"reference.{reference.Extension}" },
+            };
+            return message;
+        }
         message.Content = JsonContent.Create(new
         {
             model = settings.Model,
@@ -237,7 +257,7 @@ public sealed class OpenAiImageGenerationProvider(
         return Encoding.UTF8.GetString(output.GetBuffer(), 0, checked((int)output.Length));
     }
 
-    private ImageProviderResult ParseSuccessfulResponse(string body, ImagePromptBuildResult prompt, long latencyMs)
+    private ImageProviderResult ParseSuccessfulResponse(string body, ImagePromptBuildResult prompt, long latencyMs, bool usedReference)
     {
         try
         {
@@ -255,7 +275,7 @@ public sealed class OpenAiImageGenerationProvider(
             if (info is null || !ProviderCapabilities.OutputContentTypes.Contains(info.ContentType)
                 || info.Width is <= 0 || info.Height is <= 0)
                 throw new ImageOutputInvalidException();
-            var usage = ReadUsage(root, prompt, latencyMs);
+            var usage = ReadUsage(root, prompt, latencyMs, usedReference);
             return new ImageProviderResult(bytes, info.ContentType, info.Format, info.Width, info.Height, usage);
         }
         catch (FormatException) { throw new ImageOutputInvalidException(); }
@@ -271,7 +291,7 @@ public sealed class OpenAiImageGenerationProvider(
         }
     }
 
-    private ImageProviderUsage ReadUsage(JsonElement root, ImagePromptBuildResult prompt, long latencyMs)
+    private ImageProviderUsage ReadUsage(JsonElement root, ImagePromptBuildResult prompt, long latencyMs, bool usedReference)
     {
         var usageElement = root.TryGetProperty("usage", out var value) ? value : default;
         var input = ReadInt(usageElement, "input_tokens");
@@ -281,8 +301,10 @@ public sealed class OpenAiImageGenerationProvider(
         var textInput = ReadInt(details, "text_tokens");
         var imageInput = ReadInt(details, "image_tokens");
         var imageOutput = ReadInt(outputDetails, "image_tokens");
-        var actualCost = CalculateCost(input, textInput, imageInput, output, imageOutput, prompt);
-        var costBasis = input.HasValue && output.HasValue ? UsageCostBasis.Actual : UsageCostBasis.Estimated;
+        var actualCost = CalculateCost(usedReference ? null : input, textInput,
+            imageInput ?? (usedReference ? Math.Max(1, settings.EstimatedReferenceImageTokens) : 0), output, imageOutput, prompt);
+        var hasReceipt = input.HasValue && output.HasValue && (!usedReference || (textInput.HasValue && imageInput.HasValue));
+        var costBasis = hasReceipt ? UsageCostBasis.Actual : UsageCostBasis.Estimated;
         return new ImageProviderUsage(input, textInput, imageInput, output, actualCost, "completed", Math.Max(1, (int)Math.Min(int.MaxValue, latencyMs)), imageOutput, costBasis);
     }
 
@@ -335,10 +357,10 @@ public sealed class OpenAiImageGenerationProvider(
     private static string? ReadJsonString(JsonElement element) =>
         element.ValueKind == JsonValueKind.String ? element.GetString() : null;
 
-    private static Uri BuildImagesUrl(string baseUrl)
+    private static Uri BuildImagesUrl(string baseUrl, string operation)
     {
         var normalized = string.IsNullOrWhiteSpace(baseUrl) ? "https://api.openai.com/v1" : baseUrl.TrimEnd('/');
-        return new Uri($"{normalized}/images/generations", UriKind.Absolute);
+        return new Uri($"{normalized}/images/{operation}", UriKind.Absolute);
     }
 
     private static string ToProviderSize(string aspect) => aspect switch

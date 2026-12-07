@@ -840,3 +840,20 @@ it("explains a failed source-image reservation and waits for a confirmed retry",
   await act(async () => buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.continue")).click());
   expect(generate).toHaveBeenCalledWith(shot.id, expect.anything(), "shot-1/failed-frame");
 });
+
+it("confirms a separate scene still using the approved photo from this shot", async () => {
+  const project = projectWithApprovedMotion(false);
+  const shot = project.scenes[0].shots[0];
+  const board = shot.productionVersions.find(v => v.stage === "ApprovedStoryboard")!;
+  const photo = shot.productionVersions.find(v => v.stage === "ApprovedKeyframe")!;
+  Object.assign(photo, { assetId: "product-photo", generationJobId: null, sourceVersionId: board.id });
+  const generate = vi.spyOn(api, "generateMovieKeyframe").mockResolvedValue({} as Awaited<ReturnType<typeof api.generateMovieKeyframe>>);
+  const { container } = mount(<MovieProductionWorkspace project={project} completionPercent={0} onRefresh={async () => project} />);
+  await act(async () => buttonWithText(container, "Generate scene from approved photo").click());
+  expect(generate).not.toHaveBeenCalled();
+  const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+  await act(async () => buttonWithText(dialog, translateLanguagePack("en", "movieBody.production.continue")).click());
+  expect(generate).toHaveBeenCalledWith(shot.id, expect.objectContaining({
+    referenceFrameVersionId: photo.id, sourceStoryboardVersionId: board.id,
+  }), shot.id + "/" + photo.id + "/ref");
+});

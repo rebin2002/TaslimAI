@@ -561,13 +561,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
     }
 
     private IQueryable<StoredFile> EligibleProjectPhotos(MovieProject movie) =>
-        db.StoredFiles.Where(file => movie.ProjectId != null && file.ProjectId == movie.ProjectId
-            && file.WorkspaceId == movie.WorkspaceId && file.Project != null && file.Project.WorkspaceId == movie.WorkspaceId
-            && file.ConversationId == null && file.DeletedAt == null && file.Status == StoredFileStatus.Ready
-            && (file.ContentType.ToLower() == "image/jpeg" || file.ContentType.ToLower() == "image/png" || file.ContentType.ToLower() == "image/webp")
-            && !file.GenerationJobOutputs.Any(output => output.GenerationJob.JobType == GenerationJobTypes.ResearchGenerate)
-            && (!file.Assets.Any() || file.Assets.Any(asset => asset.ProjectId == file.ProjectId
-                && asset.WorkspaceId == file.WorkspaceId && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active)));
+        MovieSourcePhoto.EligibleFiles(db, movie.WorkspaceId, movie.ProjectId);
 
     public async Task<MoviePropDto?> AddPropAsync(Guid userId, Guid id, MovieStudioPropRequest request, CancellationToken cancellationToken)
     {
@@ -1121,21 +1115,38 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             {
                 if (existing.MovieShotId != shotId || existing.SourceVersionId != source.Id
                     || existing.CompositionJson != composition || existing.Label != CleanBounded(request.Label, 160)
-                    || existing.RegenerationMetadataJson != request.RegenerationMetadataJson?.Trim() || existing.GenerationJob is null)
+                    || existing.RegenerationMetadataJson != request.RegenerationMetadataJson?.Trim() || existing.GenerationJob is null
+                    || JsonSerializer.Deserialize<ImageGenerationInput>(existing.GenerationJob.InputJson)?.MovieReferenceFrameVersionId != request.ReferenceFrameVersionId)
                     throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED", "This request already belongs to another source image.");
                 return new MovieKeyframeGenerationResponse(ToDto(existing), GenerationJobContractMapper.ToMovieDto(existing.GenerationJob));
             }
         }
         var description = $"Shot {shot.Sequence}: {shot.Description}. Composition: {composition}";
+        Guid? referenceFileId = null;
+        if (request.ReferenceFrameVersionId is Guid frameId)
+        {
+            var photo = await MovieSourcePhoto.FindAsync(db, shot.Scene.MovieProject.WorkspaceId,
+                shot.Scene.MovieProject.ProjectId, shot.Id, source.Id, frameId, cancellationToken);
+            if (photo is null)
+                throw new MovieProductionValidationException("SOURCE_FRAME_FILE_UNAVAILABLE", "Choose an approved project photo from this shot.");
+            referenceFileId = photo.Id;
+            description = $"Create the opening still for this shot, using the photographed subject in the supplied image. "
+                + $"Preserve its design, proportions, finish, controls, lettering and logo. Place it naturally in the shot's setting. "
+                + $"Show the moment before the action begins, with the supporting objects and space needed for that action. "
+                + $"Shot: {shot.Description}. Framing: {shot.CameraAndFraming}. Setting: {shot.LocationSet}. "
+                + $"Scene: {shot.Scene.Summary}. Visual style: {shot.Scene.MovieProject.Style}. Composition: {composition}";
+        }
         if (description.Length > 4_000) description = description[..4_000];
         var imageInput = new ImageGenerationInput(
             description,
             ImageGenerationValues.Auto,
             shot.Scene.MovieProject.AspectRatio.Contains("9:16", StringComparison.OrdinalIgnoreCase) ? ImageGenerationValues.Portrait : shot.Scene.MovieProject.AspectRatio.Contains("1:1", StringComparison.OrdinalIgnoreCase) ? ImageGenerationValues.Square : ImageGenerationValues.Landscape,
             ImageGenerationValues.Standard,
-            CleanBounded(request.Label, 120), null, null, null, shot.Scene.MovieProject.ProjectId, null, null, versionId);
+            CleanBounded(request.Label, 120), null, null, null, shot.Scene.MovieProject.ProjectId, referenceFileId, null, versionId)
+        { MovieReferenceFrameVersionId = request.ReferenceFrameVersionId };
         var settings = imageOptions.Value;
-        var estimate = ImageGenerationCostEstimator.Estimate(imagePromptBuilder.Build(imageInput), settings.Pricing);
+        var estimate = ImageGenerationCostEstimator.Estimate(imagePromptBuilder.Build(imageInput), settings.Pricing,
+            referenceFileId.HasValue ? Math.Max(1, settings.EstimatedReferenceImageTokens) : 0);
         if (!string.Equals(settings.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase) || !estimate.HasValue)
             throw new MovieProductionValidationException("SOURCE_IMAGE_PRICING_UNAVAILABLE", "Source image generation needs a configured USD price. You can choose an image from project files.");
         var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest

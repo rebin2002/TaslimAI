@@ -453,6 +453,7 @@ public sealed class MovieProductionReviewRequest
 
 public sealed class MovieKeyframeGenerationRequest
 {
+    public Guid? ReferenceFrameVersionId { get; set; }
     public Guid SourceStoryboardVersionId { get; set; }
     public string? Label { get; set; }
     public string? CompositionJson { get; set; }

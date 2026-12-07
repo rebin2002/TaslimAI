@@ -5,6 +5,7 @@ using Taslim.Api.Assets;
 using Taslim.Api.Contracts;
 using Taslim.Api.Domain;
 using Taslim.Api.Generation;
+using Taslim.Api.Movies;
 
 namespace Taslim.Api.Images;
 
@@ -12,7 +13,8 @@ public sealed class ImageGenerationJobHandler(
     IEnumerable<IImageGenerationProvider> providers,
     IImagePromptBuilder promptBuilder,
     IOptions<ImageGenerationOptions> options,
-    ILogger<ImageGenerationJobHandler> logger) : IGenerationJobHandler
+    ILogger<ImageGenerationJobHandler> logger,
+    IServiceScopeFactory? scopeFactory = null) : IGenerationJobHandler
 {
     private readonly ImageGenerationOptions settings = options.Value;
 
@@ -36,7 +38,7 @@ public sealed class ImageGenerationJobHandler(
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageRequestInvalid, "The image request is invalid.");
         }
 
-        if (request.ReferenceFileId.HasValue)
+        if (request.ReferenceFileId.HasValue && (scopeFactory is null || request.ProductionVersionId is null || request.MovieReferenceFrameVersionId is null))
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageReferenceNotSupported, "Reference images are not available for this image request.");
 
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
@@ -50,6 +52,12 @@ public sealed class ImageGenerationJobHandler(
         cancellationToken.ThrowIfCancellationRequested();
         progress.Report(10);
         var requestWithJob = request with { GenerationJobId = job.Id };
+        if (request.ReferenceFileId.HasValue)
+        {
+            await using var scope = scopeFactory!.CreateAsyncScope();
+            var photo = await MovieSourcePhoto.ReadForJobAsync(scope.ServiceProvider, job, request, cancellationToken);
+            requestWithJob = requestWithJob with { ReferenceImage = photo };
+        }
         var prompt = promptBuilder.Build(requestWithJob);
         progress.Report(25);
 

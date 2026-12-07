@@ -40,7 +40,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
       { code: "module-untranslated", scope: "module", module: "movieQc", note: "0 of 6 keys; served by the English fallback." },
     ],
     coverage: [
-      { namespace: "movieFrame", translated: 16, total: 16 },
+      { namespace: "movieFrame", translated: 17, total: 17 },
       { namespace: "movieRender", translated: 9, total: 9 },
       { namespace: "movieLibrary", translated: 9, total: 9 },
       { namespace: "admin", translated: 63, total: 123 },
@@ -61,6 +61,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
   translations: {
     "movieFrame.source": "源图像",
     "movieFrame.generate": "生成源图像",
+    "movieFrame.generateFromPhoto": "用已批准的照片生成场景",
     "movieFrame.choose": "从项目文件中选择",
     "movieFrame.approve": "批准源帧",
     "movieFrame.generating": "正在生成源图像…",

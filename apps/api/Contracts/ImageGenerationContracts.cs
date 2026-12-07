@@ -92,7 +92,16 @@ public sealed record ImageGenerationInput(
     Guid? ProjectId,
     Guid? ReferenceFileId,
     Guid? GenerationJobId = null,
-    Guid? ProductionVersionId = null);
+    Guid? ProductionVersionId = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? MovieReferenceFrameVersionId { get; init; }
+
+    // Worker-only input. Reference bytes never enter job JSON or job polling responses.
+    internal ImageReferenceContent? ReferenceImage { get; init; }
+}
+
+internal sealed record ImageReferenceContent(byte[] Bytes, string ContentType, string Extension);
 
 public static class ImageGenerationContractMapper
 {
