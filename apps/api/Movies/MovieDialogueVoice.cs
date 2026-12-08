@@ -61,14 +61,17 @@ public static class MovieDialogueLanguages
     public const string KurdishSorani = "ku";
     public static readonly IReadOnlySet<string> Supported = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        English, Arabic, KurdishSorani,
+        English, Arabic, KurdishSorani, "zh",
     };
 }
 
 public sealed class MovieDialogueLine
 {
     public Guid Id { get; set; }
-    public Guid MovieClipId { get; set; }
+    public Guid? MovieClipId { get; set; }
+    public Guid? MovieShotId { get; set; }
+    public MovieShot? MovieShot { get; set; }
+    public MovieProject Project => MovieShot?.Scene.MovieProject ?? MovieClip!.MovieProject;
     public Guid? MovieCharacterId { get; set; }
     public Guid? SelectedTakeId { get; set; }
     public int Sequence { get; set; }
@@ -82,7 +85,7 @@ public sealed class MovieDialogueLine
     public Guid CreatedByUserId { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
-    public MovieClip MovieClip { get; set; } = null!;
+    public MovieClip? MovieClip { get; set; }
     public MovieCharacter? MovieCharacter { get; set; }
     public MovieDialogueTake? SelectedTake { get; set; }
     public ICollection<MovieDialogueTake> Takes { get; set; } = [];
@@ -92,10 +95,11 @@ public sealed class MovieDialogueTake
 {
     public Guid Id { get; set; }
     public Guid MovieDialogueLineId { get; set; }
-    public Guid MovieClipId { get; set; }
+    public Guid? MovieClipId { get; set; }
     public Guid? GenerationJobId { get; set; }
     public Guid? AssetId { get; set; }
     public Guid? StoredFileId { get; set; }
+    public Guid? ProviderTaskId { get; set; }
     public int VersionNumber { get; set; }
     public string Label { get; set; } = string.Empty;
     public string Status { get; set; } = MovieDialogueTakeStatuses.Planned;
@@ -109,7 +113,7 @@ public sealed class MovieDialogueTake
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
     public MovieDialogueLine DialogueLine { get; set; } = null!;
-    public MovieClip MovieClip { get; set; } = null!;
+    public MovieClip? MovieClip { get; set; }
     public GenerationJob? GenerationJob { get; set; }
     public Asset? Asset { get; set; }
     public StoredFile? StoredFile { get; set; }
@@ -142,7 +146,7 @@ public sealed class MovieDialogueVoiceOptions
 
 public sealed record MovieDialogueVoiceInput(
     Guid MovieDialogueLineId,
-    Guid MovieClipId,
+    Guid? MovieClipId,
     Guid MovieProjectId,
     Guid? MovieCharacterId,
     string SpeakerName,
@@ -151,11 +155,13 @@ public sealed record MovieDialogueVoiceInput(
     int StartMilliseconds,
     int EndMilliseconds,
     string? DeliveryNotes,
-    Guid MovieDialogueTakeId);
+    Guid MovieDialogueTakeId,
+    string? CastVoiceId = null,
+    Guid? MovieShotId = null);
 
 public sealed record MovieDialogueVoiceProviderRequest(
     Guid MovieDialogueLineId,
-    Guid MovieClipId,
+    Guid? MovieClipId,
     Guid? MovieCharacterId,
     string SpeakerName,
     string Text,
@@ -163,7 +169,9 @@ public sealed record MovieDialogueVoiceProviderRequest(
     int StartMilliseconds,
     int EndMilliseconds,
     string? DeliveryNotes,
-    Guid? MovieProjectId = null);
+    Guid? MovieProjectId = null,
+    string? CastVoiceId = null,
+    Guid? MovieShotId = null, Guid? TakeId = null);
 
 public sealed record MovieDialogueVoiceProviderUsage(
     string ModelKey,
@@ -263,7 +271,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
         var started = DateTime.UtcNow;
         var generated = await provider.GenerateAsync(new MovieDialogueVoiceProviderRequest(
             input.MovieDialogueLineId, input.MovieClipId, input.MovieCharacterId, input.SpeakerName, input.Text, input.Language,
-            input.StartMilliseconds, input.EndMilliseconds, input.DeliveryNotes, input.MovieProjectId), cancellationToken);
+            input.StartMilliseconds, input.EndMilliseconds, input.DeliveryNotes, input.MovieProjectId, input.CastVoiceId, input.MovieShotId, input.MovieDialogueTakeId), cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         var usage = new AiUsageMetadata(
             provider.Key,
@@ -288,8 +296,10 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
             format = generated.Format.Trim().ToLowerInvariant(),
             dialogueLineId = input.MovieDialogueLineId,
             movieClipId = input.MovieClipId,
+            movieShotId = input.MovieShotId,
             movieCharacterId = input.MovieCharacterId,
             speakerName = input.SpeakerName,
+            castVoiceId = input.CastVoiceId,
             language = input.Language,
             startMilliseconds = input.StartMilliseconds,
             endMilliseconds = input.EndMilliseconds,
@@ -302,6 +312,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
             assetType = AssetTypes.Audio,
             dialogueLineId = input.MovieDialogueLineId,
             movieClipId = input.MovieClipId,
+            movieShotId = input.MovieShotId,
             language = input.Language,
             startMilliseconds = input.StartMilliseconds,
             endMilliseconds = input.EndMilliseconds,
@@ -320,7 +331,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
 
     private void Validate(MovieDialogueVoiceInput input)
     {
-        if (input.MovieDialogueLineId == Guid.Empty || input.MovieClipId == Guid.Empty || input.MovieProjectId == Guid.Empty || input.MovieDialogueTakeId == Guid.Empty
+        if (input.MovieDialogueLineId == Guid.Empty || !(input.MovieClipId.HasValue ^ input.MovieShotId.HasValue) || input.MovieClipId == Guid.Empty || input.MovieShotId == Guid.Empty || input.MovieProjectId == Guid.Empty || input.MovieDialogueTakeId == Guid.Empty
             || string.IsNullOrWhiteSpace(input.SpeakerName) || input.SpeakerName.Length > 160
             || string.IsNullOrWhiteSpace(input.Text) || input.Text.Length > Math.Max(1, settings.MaxTextCharacters)
             || !MovieDialogueLanguages.Supported.Contains(input.Language)
@@ -392,11 +403,12 @@ public sealed class MovieDialogueVoiceExecutionStore(TaslimDbContext db)
 
 public sealed record MovieDialogueTakeDto(Guid Id, Guid MovieDialogueLineId, int VersionNumber, string Label, string Status, Guid? GenerationJobId, Guid? AssetId, Guid? StoredFileId, int? DurationMilliseconds, string? MetadataJson, DateTime CreatedAt, DateTime UpdatedAt, DateTime? ApprovedAt, DateTime? SelectedAt, IReadOnlyList<MovieDialogueTakeApprovalDto> Approvals);
 public sealed record MovieDialogueTakeApprovalDto(Guid Id, Guid UserId, string Decision, string? Comment, DateTime CreatedAt);
-public sealed record MovieDialogueLineDto(Guid Id, Guid MovieClipId, Guid? MovieCharacterId, Guid? SelectedTakeId, int Sequence, string SpeakerName, string Language, string Text, int StartMilliseconds, int EndMilliseconds, string? DeliveryNotes, string Status, DateTime CreatedAt, DateTime UpdatedAt, IReadOnlyList<MovieDialogueTakeDto> Takes);
+public sealed record MovieDialogueLineDto(Guid Id, Guid? MovieClipId, Guid? MovieCharacterId, Guid? SelectedTakeId, int Sequence, string SpeakerName, string Language, string Text, int StartMilliseconds, int EndMilliseconds, string? DeliveryNotes, string Status, DateTime CreatedAt, DateTime UpdatedAt, IReadOnlyList<MovieDialogueTakeDto> Takes);
 public sealed record MovieDialogueClipDto(Guid MovieClipId, Guid MovieProjectId, IReadOnlyList<MovieDialogueLineDto> Lines);
 public sealed record MovieDialogueTakeResponse(MovieDialogueTakeDto Take, GenerationJobDto Job);
 public sealed class MovieDialogueLineRequest
 {
+    public Guid? LineId { get; set; }
     public Guid? MovieCharacterId { get; set; }
     public string SpeakerName { get; set; } = string.Empty;
     public string Language { get; set; } = MovieDialogueLanguages.English;
@@ -405,8 +417,11 @@ public sealed class MovieDialogueLineRequest
     public int EndMilliseconds { get; set; }
     public string? DeliveryNotes { get; set; }
 }
+public sealed record MovieDialogueQuote(decimal? EstimatedUsd, string? CastVoiceId);
 public sealed class MovieDialogueTakeRequest
 {
+    public decimal? MaximumEstimatedUsd { get; set; }
+    public string? ExpectedCastVoiceId { get; set; }
     public string? Label { get; set; }
 }
 public sealed class MovieDialogueTakeApprovalRequest
@@ -417,8 +432,11 @@ public sealed class MovieDialogueTakeApprovalRequest
 
 public interface IMovieDialogueProductionService
 {
+    Task<IReadOnlyList<MovieDialogueLineDto>?> GetShotAsync(Guid userId, Guid shotId, CancellationToken cancellationToken);
+    Task<MovieDialogueLineDto?> AddShotLineAsync(Guid userId, Guid shotId, MovieDialogueLineRequest request, CancellationToken cancellationToken);
     Task<MovieDialogueClipDto?> GetClipAsync(Guid userId, Guid clipId, CancellationToken cancellationToken);
     Task<MovieDialogueLineDto?> AddLineAsync(Guid userId, Guid clipId, MovieDialogueLineRequest request, CancellationToken cancellationToken);
+    Task<MovieDialogueQuote?> QuoteAsync(Guid userId, Guid lineId, CancellationToken cancellationToken);
     Task<MovieDialogueTakeResponse?> QueueTakeAsync(Guid userId, Guid lineId, MovieDialogueTakeRequest request, string? idempotencyKey, CancellationToken cancellationToken);
     Task<MovieDialogueLineDto?> ApproveTakeAsync(Guid userId, Guid takeId, MovieDialogueTakeApprovalRequest request, CancellationToken cancellationToken);
     Task<MovieDialogueLineDto?> SelectTakeAsync(Guid userId, Guid takeId, CancellationToken cancellationToken);
@@ -439,23 +457,60 @@ public sealed class MovieDialogueProductionService(
         return ToDto(clip);
     }
 
+    public async Task<IReadOnlyList<MovieDialogueLineDto>?> GetShotAsync(Guid userId, Guid shotId, CancellationToken cancellationToken)
+    {
+        var shot = await db.MovieShots.Where(s => s.Id == shotId).Select(s => new { s.Scene.MovieProjectId,
+            ClipId = s.FinalTakeId.HasValue ? s.FinalTake!.MovieClipId : s.SelectedTake!.MovieClipId }).SingleOrDefaultAsync(cancellationToken);
+        if (shot is null || !await authorization.CanPermissionAsync(userId, shot.MovieProjectId, MoviePermissions.View, cancellationToken)) return null;
+        var lines = await QueryLine().Where(l => l.MovieShotId == shotId || (shot.ClipId.HasValue && l.MovieClipId == shot.ClipId)).OrderBy(l => l.Sequence).ToListAsync(cancellationToken);
+        return lines.Select(ToDto).ToArray();
+    }
+
+    public async Task<MovieDialogueLineDto?> AddShotLineAsync(Guid userId, Guid shotId, MovieDialogueLineRequest request, CancellationToken cancellationToken)
+    {
+        var shot = await db.MovieShots.Include(s => s.Scene).SingleOrDefaultAsync(s => s.Id == shotId, cancellationToken);
+        if (shot is null || !await authorization.CanPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+        if (shot.DurationSeconds is > 0 && request.EndMilliseconds > (long)shot.DurationSeconds * 1000)
+            throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TIMING_INVALID", "Place the line within the shot duration.");
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await MovieShotPlanningWriteCoordination.LockAsync(db, [shotId], cancellationToken);
+        ValidateLine(request);
+        if (request.LineId is Guid id && await QueryLine().SingleOrDefaultAsync(l => l.Id == id, cancellationToken) is { } existing)
+        {
+            if (existing.MovieShotId != shotId || existing.MovieCharacterId != request.MovieCharacterId
+                || existing.Text != request.Text.Trim() || existing.Language != NormalizeLanguage(request.Language)
+                || existing.StartMilliseconds != request.StartMilliseconds || existing.EndMilliseconds != request.EndMilliseconds
+                || existing.DeliveryNotes != Clean(request.DeliveryNotes) || (!string.IsNullOrWhiteSpace(request.SpeakerName) && existing.SpeakerName != request.SpeakerName.Trim()))
+                throw new MovieDialogueValidationException("MOVIE_DIALOGUE_LINE_REUSED", "This identifier already belongs to another line.");
+            return ToDto(existing);
+        }
+        var line = await SaveLineAsync(userId, null, shotId, shot.Scene.MovieProjectId, request, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return line;
+    }
+
     public async Task<MovieDialogueLineDto?> AddLineAsync(Guid userId, Guid clipId, MovieDialogueLineRequest request, CancellationToken cancellationToken)
     {
-        var clip = await db.MovieClips.Include(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == clipId, cancellationToken);
+        var clip = await db.MovieClips.AsNoTracking().SingleOrDefaultAsync(item => item.Id == clipId, cancellationToken);
         if (clip is null || !await authorization.CanPermissionAsync(userId, clip.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
+        return await SaveLineAsync(userId, clipId, null, clip.MovieProjectId, request, cancellationToken);
+    }
+
+    private async Task<MovieDialogueLineDto> SaveLineAsync(Guid userId, Guid? clipId, Guid? shotId, Guid movieId, MovieDialogueLineRequest request, CancellationToken cancellationToken)
+    {
         ValidateLine(request);
         var speakerName = request.SpeakerName.Trim();
         if (request.MovieCharacterId is Guid characterId)
         {
-            var character = await db.MovieCharacters.AsNoTracking().SingleOrDefaultAsync(item => item.Id == characterId && item.MovieProjectId == clip.MovieProjectId, cancellationToken);
+            var character = await db.MovieCharacters.AsNoTracking().SingleOrDefaultAsync(item => item.Id == characterId && item.MovieProjectId == movieId, cancellationToken);
             if (character is null) throw new MovieDialogueValidationException("MOVIE_DIALOGUE_CHARACTER_INVALID", "The speaker character does not belong to this movie project.");
             if (string.IsNullOrWhiteSpace(speakerName)) speakerName = character.Name;
         }
         var now = DateTime.UtcNow;
         var line = new MovieDialogueLine
         {
-            Id = Guid.NewGuid(), MovieClipId = clipId, MovieCharacterId = request.MovieCharacterId,
-            Sequence = (await db.MovieDialogueLines.Where(item => item.MovieClipId == clipId).MaxAsync(item => (int?)item.Sequence, cancellationToken) ?? 0) + 1,
+            Id = shotId.HasValue && request.LineId.HasValue ? request.LineId.Value : Guid.NewGuid(), MovieShotId = shotId, MovieClipId = clipId, MovieCharacterId = request.MovieCharacterId,
+            Sequence = (await db.MovieDialogueLines.Where(item => item.MovieClipId == clipId && item.MovieShotId == shotId).MaxAsync(item => (int?)item.Sequence, cancellationToken) ?? 0) + 1,
             SpeakerName = speakerName, Language = NormalizeLanguage(request.Language), Text = request.Text.Trim(),
             StartMilliseconds = request.StartMilliseconds, EndMilliseconds = request.EndMilliseconds,
             DeliveryNotes = Clean(request.DeliveryNotes), Status = MovieDialogueLineStatuses.Draft,
@@ -466,10 +521,27 @@ public sealed class MovieDialogueProductionService(
         return ToDto(await QueryLine().SingleAsync(item => item.Id == line.Id, cancellationToken));
     }
 
+    public async Task<MovieDialogueQuote?> QuoteAsync(Guid userId, Guid lineId, CancellationToken cancellationToken)
+    {
+        var line = await db.MovieDialogueLines.AsNoTracking().Include(l => l.MovieShot!).ThenInclude(s => s.Scene).ThenInclude(s => s.MovieProject)
+            .Include(l => l.MovieClip!).ThenInclude(c => c.MovieProject).SingleOrDefaultAsync(l => l.Id == lineId, cancellationToken);
+        if (line is null || !await authorization.CanAsync(userId, line.Project.Id, MovieOperationalActions.Generate, cancellationToken)) return null;
+        var estimate = await GetTakeEstimateAsync(line.Project.WorkspaceId, line.Text.Length, cancellationToken);
+        var castVoice = await GetCastVoiceAsync(line, cancellationToken);
+        return new MovieDialogueQuote(estimate?.AmountUsd, castVoice);
+    }
+
+    private async Task<string?> GetCastVoiceAsync(MovieDialogueLine line, CancellationToken token)
+    {
+        return await db.MovieCharacters.AsNoTracking().Where(c => c.Id == line.MovieCharacterId && c.MovieProjectId == line.Project.Id)
+            .Select(c => c.CastVoiceId).SingleOrDefaultAsync(token);
+    }
+
     public async Task<MovieDialogueTakeResponse?> QueueTakeAsync(Guid userId, Guid lineId, MovieDialogueTakeRequest request, string? idempotencyKey, CancellationToken cancellationToken)
     {
-        var line = await db.MovieDialogueLines.Include(item => item.MovieClip).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == lineId, cancellationToken);
-        if (line is null || !await authorization.CanAsync(userId, line.MovieClip.MovieProjectId, MovieOperationalActions.Generate, cancellationToken)) return null;
+        var line = await db.MovieDialogueLines.Include(item => item.MovieClip!).ThenInclude(item => item.MovieProject)
+            .Include(item => item.MovieShot!).ThenInclude(item => item.Scene).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == lineId, cancellationToken);
+        if (line is null || !await authorization.CanAsync(userId, line.Project.Id, MovieOperationalActions.Generate, cancellationToken)) return null;
         if (request.Label?.Length > 160) throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TAKE_INVALID", "The take label must be 160 characters or fewer.");
         // A worker must see the take, its job link, and the queued status in the same commit.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -499,7 +571,17 @@ public sealed class MovieDialogueProductionService(
                     GenerationJobContractMapper.ToMovieDto(existingJob));
             }
         }
-        var quote = await GetTakeEstimateAsync(line.MovieClip.MovieProject.WorkspaceId, line.Text.Length, cancellationToken);
+        var castVoiceId = await GetCastVoiceAsync(line, cancellationToken);
+        if ((line.MovieShotId.HasValue || options.Value.ProviderKey == "runway")
+            && (castVoiceId is null || !request.MaximumEstimatedUsd.HasValue || request.ExpectedCastVoiceId != castVoiceId))
+            throw new MovieDialogueValidationException("MOVIE_CAST_VOICE_REQUIRED", "Review the current character voice and estimate before generating.");
+        if (options.Value.ProviderKey == "runway" && !RunwayMovieDialogueProvider.Languages.Contains(line.Language))
+            throw new MovieDialogueValidationException("MOVIE_CAST_LANGUAGE_UNAVAILABLE", "The cast voice does not support this language.");
+        if (castVoiceId is not null && MovieCastVoices.Find(castVoiceId)?.Supports(options.Value.ProviderKey, line.Language) != true)
+            throw new MovieDialogueValidationException("MOVIE_CAST_VOICE_UNAVAILABLE", "The assigned character voice is unavailable for this provider or language. Review the cast before generating.");
+        var quote = await GetTakeEstimateAsync(line.Project.WorkspaceId, line.Text.Length, cancellationToken);
+        if (request.MaximumEstimatedUsd.HasValue && (quote?.AmountUsd is not decimal amount || amount <= 0 || amount > request.MaximumEstimatedUsd.Value))
+            throw new MovieDialogueValidationException("MOVIE_DIALOGUE_QUOTE_CHANGED", "Review the current voice estimate before generating.");
         var nextVersion = (await db.MovieDialogueTakes.Where(item => item.MovieDialogueLineId == line.Id).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
         var take = new MovieDialogueTake
         {
@@ -510,14 +592,14 @@ public sealed class MovieDialogueProductionService(
         };
         db.MovieDialogueTakes.Add(take);
         await db.SaveChangesAsync(cancellationToken);
-        var input = new MovieDialogueVoiceInput(line.Id, line.MovieClipId, line.MovieClip.MovieProjectId, line.MovieCharacterId, line.SpeakerName, line.Text, line.Language, line.StartMilliseconds, line.EndMilliseconds, line.DeliveryNotes, take.Id);
+        var input = new MovieDialogueVoiceInput(line.Id, line.MovieClipId, line.Project.Id, line.MovieCharacterId, line.SpeakerName, line.Text, line.Language, line.StartMilliseconds, line.EndMilliseconds, line.DeliveryNotes, take.Id, castVoiceId, line.MovieShotId);
         GenerationJob job;
         try
         {
             job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
             {
-                WorkspaceId = line.MovieClip.MovieProject.WorkspaceId,
-                ProjectId = line.MovieClip.MovieProject.ProjectId,
+                WorkspaceId = line.Project.WorkspaceId,
+                ProjectId = line.Project.ProjectId,
                 JobType = GenerationJobTypes.MovieDialogueVoiceGenerate,
                 Title = take.Label,
                 InputJson = JsonSerializer.Serialize(input),
@@ -570,8 +652,9 @@ public sealed class MovieDialogueProductionService(
 
     public async Task<MovieDialogueLineDto?> ApproveTakeAsync(Guid userId, Guid takeId, MovieDialogueTakeApprovalRequest request, CancellationToken cancellationToken)
     {
-        var take = await db.MovieDialogueTakes.Include(item => item.DialogueLine).ThenInclude(item => item.MovieClip).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == takeId, cancellationToken);
-        if (take is null || !await authorization.CanAsync(userId, take.DialogueLine.MovieClip.MovieProjectId, MovieOperationalActions.TakeApproval, cancellationToken)) return null;
+        var take = await db.MovieDialogueTakes.Include(item => item.DialogueLine).ThenInclude(item => item.MovieClip!).ThenInclude(item => item.MovieProject)
+            .Include(item => item.DialogueLine).ThenInclude(item => item.MovieShot!).ThenInclude(item => item.Scene).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == takeId, cancellationToken);
+        if (take is null || !await authorization.CanAsync(userId, take.DialogueLine.Project.Id, MovieOperationalActions.TakeApproval, cancellationToken)) return null;
         var decision = request.Decision?.Trim() ?? string.Empty;
         if (decision is not (MovieDialogueApprovalDecisions.Approved or MovieDialogueApprovalDecisions.Rejected) || request.Comment?.Length > 4_000)
             throw new MovieDialogueValidationException("MOVIE_DIALOGUE_APPROVAL_INVALID", "Choose an approval decision and keep the comment within 4,000 characters.");
@@ -591,8 +674,16 @@ public sealed class MovieDialogueProductionService(
 
     public async Task<MovieDialogueLineDto?> SelectTakeAsync(Guid userId, Guid takeId, CancellationToken cancellationToken)
     {
-        var take = await db.MovieDialogueTakes.Include(item => item.DialogueLine).ThenInclude(item => item.MovieClip).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == takeId, cancellationToken);
-        if (take is null || !await authorization.CanAsync(userId, take.DialogueLine.MovieClip.MovieProjectId, MovieOperationalActions.TakeSelect, cancellationToken)) return null;
+        var take = await db.MovieDialogueTakes.Include(item => item.DialogueLine).ThenInclude(item => item.MovieClip!).ThenInclude(item => item.MovieProject)
+            .Include(item => item.DialogueLine).ThenInclude(item => item.MovieShot!).ThenInclude(item => item.Scene).ThenInclude(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == takeId, cancellationToken);
+        if (take is null || !await authorization.CanAsync(userId, take.DialogueLine.Project.Id, MovieOperationalActions.TakeSelect, cancellationToken)) return null;
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await db.MovieDialogueLines.Where(l => l.Id == take.MovieDialogueLineId)
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.UpdatedAt, l => l.UpdatedAt), cancellationToken);
+        await db.Entry(take).ReloadAsync(cancellationToken);
+        await db.Entry(take.DialogueLine).ReloadAsync(cancellationToken);
+        if (take.DialogueLine.SelectedTakeId == take.Id && take.Status == MovieDialogueTakeStatuses.Selected)
+            return ToDto(await QueryLine().SingleAsync(l => l.Id == take.MovieDialogueLineId, cancellationToken));
         if (!MovieDialogueTakeLifecycle.CanSelect(take.Status)) throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TAKE_NOT_APPROVED", "Approve the dialogue take before selecting it.");
         await EnsureReadyOutputAsync(take, cancellationToken);
         var now = DateTime.UtcNow;
@@ -606,6 +697,7 @@ public sealed class MovieDialogueProductionService(
         take.DialogueLine.Status = MovieDialogueLineStatuses.Approved;
         take.DialogueLine.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return ToDto(await QueryLine().SingleAsync(item => item.Id == take.MovieDialogueLineId, cancellationToken));
     }
 
@@ -619,7 +711,7 @@ public sealed class MovieDialogueProductionService(
         if (!MovieDialogueTakeLifecycle.HasPublishedAsset(take.AssetId, take.StoredFileId))
             throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TAKE_OUTPUT_NOT_READY", "The dialogue take must have a published audio asset before it can be approved or selected.");
 
-        var movie = take.DialogueLine.MovieClip.MovieProject;
+        var movie = take.DialogueLine.Project;
         var asset = await db.Assets.AsNoTracking()
             .Include(item => item.StoredFile)
             .FirstOrDefaultAsync(item => item.Id == take.AssetId

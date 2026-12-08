@@ -642,6 +642,7 @@ builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new Movie
     services.GetRequiredService<AzureSpeechVoiceGenerationProvider>(),
     services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
     services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
+builder.Services.AddScoped<IMovieDialogueVoiceProvider, RunwayMovieDialogueProvider>();
 builder.Services.AddScoped<FileValidationService>();
 builder.Services.AddPdfExtractionWorker(builder.Configuration);
 builder.Services.AddScoped<FileProcessingService>();

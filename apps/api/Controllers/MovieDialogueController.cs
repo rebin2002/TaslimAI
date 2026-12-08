@@ -15,6 +15,58 @@ namespace Taslim.Api.Controllers;
 [Route("api/movie-studio")]
 public sealed class MovieDialogueController(IMovieDialogueProductionService dialogue) : ControllerBase
 {
+    [HttpGet("dialogue/voices")]
+    public IActionResult Voices([FromServices] Microsoft.Extensions.Options.IOptions<MovieDialogueVoiceOptions> movieOptions,
+        [FromServices] Microsoft.Extensions.Options.IOptions<Taslim.Api.Voice.VoiceGenerationOptions> voiceOptions,
+        [FromServices] IEnumerable<IMovieDialogueVoiceProvider> providers)
+    {
+        var settings = movieOptions.Value;
+        var provider = providers.FirstOrDefault(item => item.Key.Equals(settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
+        var available = settings.Enabled && provider?.EstimateCost(100) is { IsKnown: true, AmountUsd: > 0m };
+        var catalogProvider = settings.Enabled ? settings.ProviderKey : voiceOptions.Value.ProviderKey;
+        var voices = MovieCastVoices.All.Where(v => v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase));
+        return Ok(new { available, voices, languages = catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
+    }
+
+    [HttpGet("dialogue/{lineId:guid}/quote")]
+    public async Task<IActionResult> Quote(Guid lineId, CancellationToken cancellationToken)
+    {
+        if (!TryGetUserId(out var userId)) return Unauthorized();
+        try
+        {
+            var quote = await dialogue.QuoteAsync(userId, lineId, cancellationToken);
+            return quote is null ? NotFound() : Ok(quote);
+        }
+        catch (UsageGuardrailRejectedException e)
+        {
+            return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, e.Code, e.Message);
+        }
+    }
+
+    [HttpGet("shots/{shotId:guid}/dialogue")]
+    public async Task<IActionResult> ShotLines(Guid shotId, CancellationToken cancellationToken)
+    {
+        if (!TryGetUserId(out var userId)) return Unauthorized();
+        var lines = await dialogue.GetShotAsync(userId, shotId, cancellationToken);
+        return lines is null ? NotFound() : Ok(lines);
+    }
+
+    [HttpPost("shots/{shotId:guid}/dialogue")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> AddShotLine(Guid shotId, MovieDialogueLineRequest request, CancellationToken cancellationToken)
+    {
+        if (!TryGetUserId(out var userId)) return Unauthorized();
+        try
+        {
+            var line = await dialogue.AddShotLineAsync(userId, shotId, request, cancellationToken);
+            return line is null ? NotFound() : Ok(line);
+        }
+        catch (MovieDialogueValidationException exception)
+        {
+            return ApiResults.Error(this, StatusCodes.Status400BadRequest, exception.Code, exception.Message);
+        }
+    }
+
     [HttpGet("clips/{clipId:guid}/dialogue")]
     public async Task<IActionResult> Get(Guid clipId, CancellationToken cancellationToken)
     {

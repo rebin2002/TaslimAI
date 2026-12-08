@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -124,6 +125,103 @@ public sealed class MovieDialogueQueueIdempotencyTests
         db.ChangeTracker.Clear();
         Assert.Empty(await db.MovieDialogueTakes.ToListAsync());
         Assert.Single(await db.GenerationJobs.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Character_dialogue_is_available_before_footage_in_both_the_opening_and_closing_scene()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        var f = await SeedAsync(db);
+        var movie = await db.MovieProjects.SingleAsync();
+        movie.DurationSeconds = 7200;
+        var actor = new MovieCharacter { Id = Guid.NewGuid(), MovieProjectId = movie.Id, Name = "Actor", CastVoiceId = "runway:v4:Maya" };
+        db.MovieCharacters.Add(actor);
+        var shots = Enumerable.Range(1, 70).Select(i => new MovieShot { Id = Guid.NewGuid(), Sequence = 1, DurationSeconds = 8,
+            Scene = new MovieScene { Id = Guid.NewGuid(), MovieProjectId = movie.Id, Sequence = i, Title = $"Scene {i}" } }).ToArray();
+        db.MovieShots.AddRange(shots);
+        await db.SaveChangesAsync();
+        var service = new MovieDialogueProductionService(db, new MovieAuthorizationService(new MovieCollaborationAccess(db, new WorkspaceAccessService(db))),
+            null!, Options.Create(new MovieDialogueVoiceOptions()), [], new CountingUsageCostControl());
+        foreach (var shot in shots)
+        {
+            var line = new MovieDialogueLineRequest { LineId = Guid.NewGuid(), MovieCharacterId = actor.Id, Language = "ar", Text = "أهلاً", EndMilliseconds = 3500 };
+            var saved = await service.AddShotLineAsync(f.UserId, shot.Id, line, default);
+            Assert.Equal(actor.Id, saved!.MovieCharacterId);
+            Assert.Null(saved.MovieClipId);
+            Assert.Equal(saved.Id, (await service.AddShotLineAsync(f.UserId, shot.Id, line, default))!.Id);
+        }
+        db.ChangeTracker.Clear();
+        var last = Assert.Single((await service.GetShotAsync(f.UserId, shots[^1].Id, default))!);
+        Assert.Equal("runway:v4:Maya", await db.MovieCharacters.Where(c => c.Id == last.MovieCharacterId).Select(c => c.CastVoiceId).SingleAsync());
+        Assert.Null(await service.GetShotAsync(Guid.NewGuid(), shots[^1].Id, default));
+        Assert.Equal(70, await db.MovieDialogueLines.CountAsync(l => l.MovieShotId.HasValue));
+    }
+
+    [Fact]
+    public async Task Speech_submission_uses_the_cast_performer_and_resumes_without_another_paid_request()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        var f = await SeedAsync(db);
+        var line = await db.MovieDialogueLines.SingleAsync(l => l.Id == f.LineId);
+        var take = new MovieDialogueTake { Id = Guid.NewGuid(), MovieDialogueLineId = line.Id, MovieClipId = line.MovieClipId, VersionNumber = 1 };
+        db.MovieDialogueTakes.Add(take);
+        await db.SaveChangesAsync();
+        var http = new SpeechHandler();
+        var videoSettings = Options.Create(new MovieVideoOptions { Enabled = true, ProviderKey = "runway", ApiKey = "fixture", MaxTransientRetries = 0 });
+        var runway = new RunwayMovieVideoProvider(new HttpClient(http), videoSettings, NullLogger<RunwayMovieVideoProvider>.Instance, new FixtureOutputPolicy());
+        var provider = new RunwayMovieDialogueProvider(runway, db, Options.Create(new MovieDialogueVoiceOptions { Enabled = true, ProviderKey = "runway" }), videoSettings);
+        var request = new MovieDialogueVoiceProviderRequest(line.Id, line.MovieClipId, Guid.NewGuid(), "Speaker", "أهلاً", "ar", 0, 1500, "Off camera",
+            CastVoiceId: "runway:v4:Maya", TakeId: take.Id);
+        Assert.Equal(0.01m, provider.EstimateCost(request.Text.Length).AmountUsd);
+        var first = await provider.GenerateAsync(request);
+        var resumed = await provider.GenerateAsync(request);
+        Assert.Equal(250, first.DurationMilliseconds);
+        Assert.Equal(first.Content.ToArray(), resumed.Content.ToArray());
+        Assert.Equal(1, http.Submits);
+    }
+
+    private sealed class FixtureOutputPolicy : Taslim.Api.Files.IProviderUrlPolicy
+    {
+        public Task EnsureSafeAsync(Uri uri, CancellationToken cancellationToken = default)
+        {
+            Assert.Equal("audio.example", uri.Host);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SpeechHandler : HttpMessageHandler
+    {
+        private readonly Guid taskId = Guid.NewGuid();
+        public int Submits { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                Submits++;
+                using var body = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+                Assert.Equal("/v1/text_to_speech", request.RequestUri!.AbsolutePath);
+                Assert.Equal("Maya", body.RootElement.GetProperty("voice").GetProperty("presetId").GetString());
+                Assert.Equal("ar", body.RootElement.GetProperty("languageCode").GetString());
+                Assert.Equal("أهلاً", body.RootElement.GetProperty("promptText").GetString());
+                return new(System.Net.HttpStatusCode.OK) { Content = JsonContent.Create(new { id = taskId }) };
+            }
+            if (request.RequestUri!.Host == "audio.example")
+            {
+                Assert.Null(request.Headers.Authorization);
+                using var file = new MemoryStream();
+                using var wav = new BinaryWriter(file);
+                wav.Write("RIFF"u8.ToArray()); wav.Write(8036); wav.Write("WAVEfmt "u8.ToArray()); wav.Write(16);
+                wav.Write((short)1); wav.Write((short)1); wav.Write(16000); wav.Write(32000);
+                wav.Write((short)2); wav.Write((short)16); wav.Write("data"u8.ToArray()); wav.Write(8000); wav.Write(new byte[8000]);
+                return new(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(file.ToArray()) };
+            }
+            Assert.Equal($"/v1/tasks/{taskId}", request.RequestUri.AbsolutePath);
+            return new(System.Net.HttpStatusCode.OK) { Content = JsonContent.Create(new { id = taskId, status = "SUCCEEDED", output = new[] { "https://audio.example/line.wav" } }) };
+        }
     }
 
     private static async Task<Fixture> SeedAsync(TaslimDbContext db)

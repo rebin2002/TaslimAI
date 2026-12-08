@@ -148,6 +148,24 @@ public sealed class MovieProviderProductionConfigurationTests
     }
 
     [Fact]
+    public void Runway_dialogue_uses_the_configured_movie_account_and_retains_the_voice_studio_switch()
+    {
+        var values = BaseValues();
+        values["MovieDialogueVoice:ProviderKey"] = "runway";
+        ProductionConfigurationValidator.Validate(Configuration(values), ProductionEnvironment());
+        values["MovieDialogueVoice:Enabled"] = "true";
+        Assert.Throws<InvalidOperationException>(() => ProductionConfigurationValidator.Validate(Configuration(values), ProductionEnvironment()));
+        values["MovieVideo:Enabled"] = "true";
+        values["MovieVideo:ProviderKey"] = "runway";
+        values["MovieVideo:ApiBaseUrl"] = "https://provider.example/v1/";
+        values["MovieVideo:Model"] = "gen4.5";
+        values["MovieVideo:ApiKey"] = "synthetic-test-value";
+        ProductionConfigurationValidator.Validate(Configuration(values), ProductionEnvironment());
+        values["MovieVideo:CreditUsd"] = "0";
+        Assert.Throws<InvalidOperationException>(() => ProductionConfigurationValidator.Validate(Configuration(values), ProductionEnvironment()));
+    }
+
+    [Fact]
     public void Enabled_movie_dialogue_requires_matching_complete_generic_voice_configuration()
     {
         var values = BaseValues();

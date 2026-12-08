@@ -145,7 +145,11 @@ public sealed record VoiceGenerationInput(
     string VoiceStyle,
     string SpeakingStyle,
     string? Instructions,
-    string? Title);
+    string? Title)
+{
+    internal string? CastVoice { get; init; }
+    internal string? CastLocale { get; init; }
+}
 
 public sealed record CreateVoiceGenerationResponse(GenerationJobDto Job);
 

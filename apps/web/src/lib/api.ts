@@ -492,8 +492,8 @@ export type MovieCharacterProductionSheetVersion = { id: string; versionNumber: 
 export type MovieCharacterProductionSheet = { id: string; movieCharacterId: string; status: "Draft" | "Approved" | "Locked" | string; currentVersionNumber: number; currentVersion: MovieCharacterProductionSheetVersion | null; versions: MovieCharacterProductionSheetVersion[]; approvedAt: string | null; approvedByUserId: string | null; lockedAt: string | null; lockedByUserId: string | null; updatedAt: string };
 export type MovieCharacterProductionSheetLookInput = { key: string; name: string; wardrobe?: string | null; appearance?: string | null; referenceNotes?: string | null; referenceAssetId?: string | null };
 export type MovieCharacterProductionSheetInput = { canonicalIdentityFaceAssetId?: string | null; bodyReferenceAssetId?: string | null; frontReferenceAssetId?: string | null; sideReferenceAssetId?: string | null; backReferenceAssetId?: string | null; looks: MovieCharacterProductionSheetLookInput[]; provenanceNote?: string | null };
-export type MovieCharacterInput = { name: string; role?: string | null; description: string; appearance?: string | null; physicalDescription?: string | null; wardrobe?: string | null; voiceReference?: string | null; personalityAndStoryNotes?: string | null; voiceAndPerformance?: string | null; continuityNotes?: string | null; referenceAssetId?: string | null; referenceAssetIds?: string[] };
-export type MovieCharacter = { id: string; name: string; role: string | null; description: string; appearance: string | null; physicalDescription: string | null; wardrobe: string | null; voiceReference: string | null; personalityAndStoryNotes: string | null; voiceAndPerformance: string | null; continuityNotes: string | null; referenceAssetId: string | null; referenceAssetIds: string[]; states: MovieCharacterState[]; relationships: MovieCharacterRelationship[]; continuityLocks: MovieCharacterContinuityLock[]; productionSheet?: MovieCharacterProductionSheet | null };
+export type MovieCharacterInput = { castVoiceId?: string | null; name: string; role?: string | null; description: string; appearance?: string | null; physicalDescription?: string | null; wardrobe?: string | null; voiceReference?: string | null; personalityAndStoryNotes?: string | null; voiceAndPerformance?: string | null; continuityNotes?: string | null; referenceAssetId?: string | null; referenceAssetIds?: string[] };
+export type MovieCharacter = { castVoiceId?: string | null; id: string; name: string; role: string | null; description: string; appearance: string | null; physicalDescription: string | null; wardrobe: string | null; voiceReference: string | null; personalityAndStoryNotes: string | null; voiceAndPerformance: string | null; continuityNotes: string | null; referenceAssetId: string | null; referenceAssetIds: string[]; states: MovieCharacterState[]; relationships: MovieCharacterRelationship[]; continuityLocks: MovieCharacterContinuityLock[]; productionSheet?: MovieCharacterProductionSheet | null };
 export type MovieCastProject = Pick<MovieProject, "id" | "workspaceId" | "projectId" | "mode" | "status" | "title" | "description" | "durationSeconds" | "aspectRatio" | "style" | "language" | "createdAt" | "updatedAt">;
 export type MovieCastCharacter = { id: string; name: string; role: string | null; description: string; appearance: string | null; referenceAssetId: string | null; referenceAssetIds: string[]; referenceAssetCount: number; stateCount: number; latestState: MovieCharacterState | null; relationshipCount: number; relationshipTypes: string[]; lockedFactCount: number; lockedFieldKeys: string[]; updatedAt: string };
 export type MovieCast = { project: MovieCastProject; characters: MovieCastCharacter[] };
@@ -1583,9 +1583,10 @@ export type MovieDialogueTake = {
   selectedAt: string | null;
   approvals: { id: string; userId: string; decision: string; comment: string | null; createdAt: string }[];
 };
+export type MovieCastVoiceCatalog = { available: boolean; voices: { id: string; label: string; locale: string | null }[]; languages: string[] };
 export type MovieDialogueLine = {
   id: string;
-  movieClipId: string;
+  movieClipId: string | null;
   movieCharacterId: string | null;
   selectedTakeId: string | null;
   sequence: number;
@@ -2079,7 +2080,7 @@ export const api = {
   },
   deleteFile: (fileId: string) => request<void>(`/api/files/${fileId}`, { method: "DELETE" }, true),
   // Final assembly and master export.
-  queueMovieFinalAssembly: (projectId: string, input: { resolutionProfile?: string; includeApprovedSoundtrackCues?: boolean; timeline?: { takeId: string; inPointSeconds?: number; outPointSeconds?: number }[]; captions?: { mode?: string; assetId?: string | null; language?: string } }, idempotencyKey = requestId()) => request<MovieFinalAssembly>(`/api/movie-studio/projects/${projectId}/final-assembly`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  queueMovieFinalAssembly: (projectId: string, input: { resolutionProfile?: string; includeSelectedDialogue?: boolean; includeApprovedSoundtrackCues?: boolean; timeline?: { takeId: string; inPointSeconds?: number; outPointSeconds?: number }[]; captions?: { mode?: string; assetId?: string | null; language?: string } }, idempotencyKey = requestId()) => request<MovieFinalAssembly>(`/api/movie-studio/projects/${projectId}/final-assembly`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   getMovieFinalAssembly: (assemblyId: string) => request<MovieFinalAssembly>(`/api/movie-studio/final-assemblies/${assemblyId}`),
   movieFinalAssemblyDownloadUrl: (assemblyId: string) => `${API_URL}/api/movie-studio/final-assemblies/${assemblyId}/download`,
   // Sound library and per-target sound tracks.
@@ -2108,9 +2109,13 @@ export const api = {
   deleteMovieCaptionCue: (cueId: string) => request<void>(`/api/movie-studio/caption-cues/${cueId}`, { method: "DELETE" }, true),
   movieCaptionExportUrl: (trackId: string, format = "srt") => `${API_URL}/api/movie-studio/caption-tracks/${trackId}/export?format=${encodeURIComponent(format)}`,
   // Dialogue lines and takes.
+  getMovieCastVoices: () => request<MovieCastVoiceCatalog>("/api/movie-studio/dialogue/voices"),
+  getMovieShotDialogue: (shotId: string) => request<MovieDialogueLine[]>(`/api/movie-studio/shots/${shotId}/dialogue`),
+  addMovieShotDialogue: (shotId: string, input: { lineId: string; movieCharacterId: string; speakerName: string; language: string; text: string; startMilliseconds: number; endMilliseconds: number; deliveryNotes: string }) => request<MovieDialogueLine>(`/api/movie-studio/shots/${shotId}/dialogue`, { method: "POST", body: JSON.stringify(input) }, true),
+  quoteMovieDialogue: (lineId: string) => request<{ estimatedUsd: number | null; castVoiceId: string | null }>(`/api/movie-studio/dialogue/${lineId}/quote`),
   getMovieClipDialogue: (clipId: string) => request<MovieDialogueClip>(`/api/movie-studio/clips/${clipId}/dialogue`),
   addMovieDialogueLine: (clipId: string, input: { movieCharacterId?: string | null; speakerName: string; language?: string; text: string; startMilliseconds: number; endMilliseconds: number; deliveryNotes?: string | null }) => request<MovieDialogueLine>(`/api/movie-studio/clips/${clipId}/dialogue`, { method: "POST", body: JSON.stringify(input) }, true),
-  queueMovieDialogueTake: (lineId: string, input: { label?: string | null; voiceStyle?: string | null }, idempotencyKey = requestId()) => request<{ take: MovieDialogueTake; job: GenerationJob }>(`/api/movie-studio/dialogue/${lineId}/takes`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  queueMovieDialogueTake: (lineId: string, input: { label?: string | null; voiceStyle?: string | null; maximumEstimatedUsd?: number; expectedCastVoiceId?: string }, idempotencyKey = requestId()) => request<{ take: MovieDialogueTake; job: GenerationJob }>(`/api/movie-studio/dialogue/${lineId}/takes`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   approveMovieDialogueTake: (takeId: string, input: { decision: "Approved" | "Rejected"; comment?: string | null }) => request<MovieDialogueLine>(`/api/movie-studio/dialogue/takes/${takeId}/approval`, { method: "POST", body: JSON.stringify(input) }, true),
   selectMovieDialogueTake: (takeId: string) => request<MovieDialogueLine>(`/api/movie-studio/dialogue/takes/${takeId}/select`, { method: "POST" }, true),
   // Bounded take selects.
