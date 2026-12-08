@@ -13,7 +13,7 @@ const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   { key: "X-Frame-Options", value: "DENY" },
-  { key: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=(), payment=(), usb=()" },
+  { key: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=(self), payment=(), usb=()" },
   {
     key: "Content-Security-Policy",
     value: [
@@ -26,6 +26,7 @@ const securityHeaders = [
       "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: blob: https:",
       "font-src 'self' data: https:",
+      `media-src 'self' blob: ${configuredApiOrigin} https://d3phaj0sisr2ct.cloudfront.net`,
       `connect-src ${connectSources}`,
     ].join("; "),
   },

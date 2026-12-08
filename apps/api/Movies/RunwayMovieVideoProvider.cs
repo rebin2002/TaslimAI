@@ -306,6 +306,23 @@ public sealed class RunwayMovieVideoProvider(
         return false;
     }
 
+    internal async Task<Guid> CreatePrivateVoiceAsync(Guid localId, byte[] audio, CancellationToken token)
+    {
+        EnsureAvailable();
+        var input = new { name = $"Taslim-{localId:N}", from = new { type = "audio", audio = "data:audio/wav;base64," + Convert.ToBase64String(audio) } };
+        var body = await SendJsonWithRetryAsync(HttpMethod.Post, new Uri(GetBaseUri(), "voices"), input, token);
+        using var json = JsonDocument.Parse(body);
+        return json.RootElement.GetProperty("id").GetGuid();
+    }
+
+    internal async Task<string?> PrivateVoiceStatusAsync(Guid id, CancellationToken token)
+    {
+        EnsureAvailable();
+        var body = await SendJsonWithRetryAsync(HttpMethod.Get, new Uri(GetBaseUri(), $"voices/{id:D}"), null, token);
+        using var json = JsonDocument.Parse(body);
+        return json.RootElement.GetProperty("id").GetGuid() == id ? json.RootElement.GetProperty("status").GetString() : null;
+    }
+
     internal async Task<Guid> SubmitSpeechAsync(object payload, CancellationToken token)
     {
         EnsureAvailable();

@@ -5458,6 +5458,48 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("DirectorProposals");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Movies.MovieAccountVoice", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("JobId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<Guid?>("ProviderVoiceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("Ready")
+                        .HasColumnType("boolean");
+
+                    b.Property<byte[]>("Sample")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<bool>("Submitted")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("JobId");
+
+                    b.HasIndex("UserId", "CreatedAt");
+
+                    b.ToTable("MovieAccountVoices", (string)null);
+                });
+
             modelBuilder.Entity("Taslim.Api.Movies.MovieAct", b =>
                 {
                     b.Property<Guid>("Id")
@@ -11926,6 +11968,22 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Navigation("MovieProject");
 
                     b.Navigation("Workspace");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Movies.MovieAccountVoice", b =>
+                {
+                    b.HasOne("Taslim.Api.Domain.GenerationJob", "Job")
+                        .WithMany()
+                        .HasForeignKey("JobId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Taslim.Api.Domain.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Job");
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.MovieAct", b =>

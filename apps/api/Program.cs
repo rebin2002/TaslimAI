@@ -578,6 +578,8 @@ builder.Services.AddSingleton<IImageGenerationProvider>(services => services.Get
 builder.Services.AddSingleton<IGenerationJobHandler, ImageGenerationJobHandler>();
 builder.Services.AddScoped<IGenerationJobHandler, MovieVideoGenerationJobHandler>();
 builder.Services.AddScoped<IGenerationJobHandler, MovieDialogueVoiceGenerationJobHandler>();
+builder.Services.AddScoped<MovieVoiceEnrollmentHandler>();
+builder.Services.AddScoped<IGenerationJobHandler>(s => s.GetRequiredService<MovieVoiceEnrollmentHandler>());
 builder.Services.AddScoped<IGenerationJobHandler, MovieFinalAssemblyJobHandler>();
 builder.Services.AddSingleton<IDocumentPromptBuilder, DocumentPromptBuilder>();
 builder.Services.AddScoped<IDocumentGenerationProvider, AiDocumentGenerationProvider>();

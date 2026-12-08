@@ -29,7 +29,7 @@ public sealed class RunwayMovieDialogueProvider(RunwayMovieVideoProvider runway,
 
     public async Task<MovieDialogueVoiceProviderResult> GenerateAsync(MovieDialogueVoiceProviderRequest request, CancellationToken cancellationToken = default)
     {
-        var voice = MovieCastVoices.Find(request.CastVoiceId);
+        var voice = await MoviePrivateVoices.ResolveAsync(db, request.UserId ?? Guid.Empty, request.CastVoiceId, cancellationToken);
         var estimate = EstimateCost(request.Text.Length);
         if (voice?.Provider != Key || !Languages.Contains(request.Language) || estimate.AmountUsd is not decimal usd || request.TakeId is not Guid id)
             throw new MovieDialogueVoiceProviderUnavailableException();
@@ -45,8 +45,9 @@ public sealed class RunwayMovieDialogueProvider(RunwayMovieVideoProvider runway,
         if (claimed == 1)
         {
             var seed = BinaryPrimitives.ReadUInt32LittleEndian((request.MovieCharacterId ?? request.MovieDialogueLineId).ToByteArray()) & int.MaxValue;
+            object identity = MoviePrivateVoices.IsPrivate(voice.Id) ? new { type = "custom", id = voice.Voice } : new { type = "runway-preset", presetId = voice.Voice };
             taskId = await runway.SubmitSpeechAsync(new { model = Model, promptText = request.Text, languageCode = request.Language,
-                voice = new { type = "runway-preset", presetId = voice.Voice }, seed }, token);
+                voice = identity, seed }, token);
             await takes.Where(t => t.ProviderTaskId == Guid.Empty).ExecuteUpdateAsync(s => s.SetProperty(t => t.ProviderTaskId, taskId), CancellationToken.None);
         }
         else
