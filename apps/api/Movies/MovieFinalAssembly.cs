@@ -236,10 +236,13 @@ public sealed class MovieFinalAssemblyService(
                 take.MovieClip?.ContinuitySnapshotHash));
         }
 
-        if (request.IncludeSelectedDialogue)
-            await AttachSelectedDialogueAsync(movie, takes, canonicalTimeline, cancellationToken);
-
         var requestedAudioInputs = request.AudioMixInputs ?? [];
+        if (request.IncludeSelectedDialogue)
+        {
+            var explicitDialogue = requestedAudioInputs.Select(i => i.AssetId).ToHashSet();
+            await AttachSelectedDialogueAsync(movie, takes, canonicalTimeline, explicitDialogue, cancellationToken);
+        }
+
         if (request.IncludeApprovedSoundtrackCues)
         {
             var explicitAssetIds = requestedAudioInputs.Select(item => item.AssetId).ToHashSet();
@@ -328,7 +331,8 @@ public sealed class MovieFinalAssemblyService(
                 movieProjectId,
                 sourceTakeIds = canonicalTimeline.Select(item => item.TakeId).ToArray(),
                 sourceAssetIds = canonicalTimeline.Select(item => item.AssetId).ToArray(),
-                audioAssetIds = audioInputs.Select(item => item.AssetId).ToArray(),
+                audioAssetIds = audioInputs.Select(item => item.AssetId).Concat(canonicalTimeline.SelectMany(i => i.Dialogue ?? []).Select(c => c.AssetId)).Distinct().ToArray(),
+                dialogueTakeIds = canonicalTimeline.SelectMany(i => i.Dialogue ?? []).Select(c => c.TakeId).ToArray(),
                 includeApprovedSoundtrackCues = request.IncludeApprovedSoundtrackCues,
                 transitions = persistedTransitions,
                 captionsAssetId = captionAsset?.Id,
@@ -936,7 +940,7 @@ public sealed class MovieFinalAssemblyService(
         return normalized;
     }
 
-    private async Task AttachSelectedDialogueAsync(MovieProject movie, IReadOnlyDictionary<Guid, MovieTake> pictures, List<MovieAssemblyTimelineItem> timeline, CancellationToken token)
+    private async Task AttachSelectedDialogueAsync(MovieProject movie, IReadOnlyDictionary<Guid, MovieTake> pictures, List<MovieAssemblyTimelineItem> timeline, IReadOnlySet<Guid> explicitAudio, CancellationToken token)
     {
         var shotIds = pictures.Values.Select(p => p.MovieShotId).Distinct().ToArray();
         var clipIds = pictures.Values.Where(p => p.MovieClipId.HasValue).Select(p => p.MovieClipId!.Value).Distinct().ToArray();
@@ -958,6 +962,7 @@ public sealed class MovieFinalAssemblyService(
         {
             var picture = pictures[timeline[i].TakeId];
             var cues = byShot[picture.MovieShotId].Concat(byClip[picture.MovieClipId.GetValueOrDefault()])
+                .Where(r => !explicitAudio.Contains(r.Take!.AssetId!.Value))
                 .Select(r => new MovieAssemblyDialogueCue(r.Take!.Id, r.Take.AssetId!.Value, r.StartMilliseconds, r.EndMilliseconds)).ToArray();
             if (cues.Length > 0) timeline[i] = timeline[i] with { Dialogue = cues };
         }

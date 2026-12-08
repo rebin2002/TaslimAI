@@ -69,7 +69,7 @@ export function MovieAudioWorkspace({ project }: { project: MovieProject }) {
 
   useEffect(() => {
     void Promise.resolve().then(() => load());
-    return () => { requestSequence.current++; };
+    // Each following load advances the request number before accepting results.
   }, [load]);
 
   async function review(track: MovieSoundTrack, approve: boolean) {
