@@ -78,7 +78,7 @@ function Enrollment({ movieId, onDone }: { movieId: string; onDone: () => void }
   const [name, setName] = useState("");
   const [consent, setConsent] = useState(false);
   const [sample, setSample] = useState<Blob>();
-  const [sampleUrl, setSampleUrl] = useState("");
+  const samplePlayer = useRef<HTMLAudioElement>(null);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState("");
@@ -98,8 +98,10 @@ function Enrollment({ movieId, onDone }: { movieId: string; onDone: () => void }
     };
   }, []);
   useEffect(() => {
-    if (!sample) { setSampleUrl(""); return; }
-    const url = URL.createObjectURL(sample); setSampleUrl(url);
+    const player = samplePlayer.current;
+    if (!sample || !player) return;
+    const url = URL.createObjectURL(sample);
+    player.src = url;
     return () => URL.revokeObjectURL(url);
   }, [sample]);
   async function prepare(file: Blob) {
@@ -149,7 +151,7 @@ function Enrollment({ movieId, onDone }: { movieId: string; onDone: () => void }
     <button type="button" className="movie-workspace-button is-secondary" disabled={busy}
       onClick={() => recording ? source.current?.stop() : void record()}>{label(recording ? "stopRecording" : "recordVoice")}</button>
     {recording && <span role="status">{label("recording")}</span>}
-    {sampleUrl && <audio controls src={sampleUrl} aria-label={label("yourSample")} />}
+    {sample && <audio controls ref={samplePlayer} aria-label={label("yourSample")} />}
     <label><input type="checkbox" checked={consent} disabled={busy} onChange={e => { setConsent(e.target.checked); setMaximum(undefined); }} />{label("voiceConsent")}</label>
     <button type="button" className="movie-workspace-button is-primary" disabled={busy || recording || !name.trim() || !sample || !consent}
       onClick={() => void submit()}>{maximum === undefined ? label("voicePrice") : label("confirmVoice") + " · " + new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(maximum)}</button>
