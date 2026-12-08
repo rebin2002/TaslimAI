@@ -3086,3 +3086,5 @@ body { background: var(--canvas); }
 .movie-voice-enrollment label { display: block; }
 .movie-voice-enrollment input[type=checkbox] { width: auto; margin-inline-end: .45rem; }
 .movie-voice-enrollment audio { width: 100%; max-width: 28rem; }
+
+.movie-cast-save-row .movie-cast-save-feedback { color: var(--text, #d4e6eb); font-size: .875rem; }
