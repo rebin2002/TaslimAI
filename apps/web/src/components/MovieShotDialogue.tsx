@@ -1,5 +1,6 @@
 "use client";
 
+import { movieShotLabel } from "@/lib/movieShotTitle";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProject, type MovieShot } from "@/lib/api";
 import { useLocale } from "./LocaleProvider";
@@ -43,8 +44,7 @@ function ShotPicker({ shots, selected, onSelect }: { shots: MovieShot[]; selecte
     trigger.current?.focus();
   }
   function shotText(shot: MovieShot) {
-    return <><strong>{label("shot")} {String(shot.sequence).padStart(2, "0")}</strong>
-      {shot.description && <span dir="auto">{shot.description}</span>}</>;
+    return <bdi>{movieShotLabel(shot, label("shot"))}</bdi>;
   }
   return <details ref={disclosure} className={picker.shots} onKeyDown={e => {
     if (e.key === "Escape" && e.currentTarget.open) { e.preventDefault(); close(); }

@@ -40,7 +40,8 @@ public sealed record MovieV2ShotDto(
     DateTime? ArchivedAt,
     DateTime CreatedAt,
     DateTime UpdatedAt,
-    IReadOnlyList<MovieV2TakeDto> Takes);
+    IReadOnlyList<MovieV2TakeDto> Takes,
+    string? Title = null);
 
 public sealed record MovieV2SceneDto(
     Guid Id,

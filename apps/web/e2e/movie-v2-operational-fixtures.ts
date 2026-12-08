@@ -111,6 +111,7 @@ export async function seedMovieOperationalRecords(
     "POST",
     `/api/movie-studio/scenes/${scene.id}/shots`,
     {
+      title: "The harbor compass",
       description: "A slow push toward the compass on a crate.",
       cameraAndFraming: "24mm wide, subject left",
       cameraMotion: "slow push",

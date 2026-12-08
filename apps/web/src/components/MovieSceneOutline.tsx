@@ -1,3 +1,4 @@
+import { movieShotName } from "@/lib/movieShotTitle";
 import { useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 import type { MovieScene, MovieScenesAct, MovieSceneWorkspace, MovieShot } from "@/lib/api";
@@ -33,7 +34,7 @@ function searchOutline(entries: SceneEntry[], query: string): Match[] {
     if (matches([sceneLabel, scene.title, scene.description, scene.slug, scene.purpose])) results.push({ entry });
     for (const shot of shots) {
       if (matches([sceneLabel, scene.title, "shot " + pad(shot.sequence), "shot " + shot.sequence,
-        shot.description, shot.purpose, shot.subjects, shot.locationSet, shot.cameraAndFraming, shot.cameraMotion])) {
+        shot.title ?? "", shot.description, shot.purpose, shot.subjects, shot.locationSet, shot.cameraAndFraming, shot.cameraMotion])) {
         results.push({ entry, shot });
       }
     }
@@ -104,7 +105,7 @@ export function MovieSceneOutline({ acts, projectScenes, visibleIds, selectedSce
       <OutlinePage key={query} items={hits}>{({ entry, shot }) => <button type="button" className={styles.result}
         key={shot?.id ?? entry.scene.id} onClick={() => choose(entry, shot?.id ?? null)}>
         <small><bdi>S{pad(entry.number)}{shot && "." + pad(shot.sequence)}</bdi> · {entry.scene.title}</small>
-        <span>{shot ? shot.description : entry.scene.slug || entry.scene.title}</span>
+        <span>{shot ? movieShotName(shot) : entry.scene.slug || entry.scene.title}</span>
       </button>}</OutlinePage>{hits.length === 0 && <p role="status">{t("sceneOutline.noResults")}</p>}
     </div> : <div className={styles.outlineScroll}>
       {acts.map(act => {
@@ -130,7 +131,7 @@ export function MovieSceneOutline({ acts, projectScenes, visibleIds, selectedSce
                       <OutlinePage key={selectedShotId} items={entry.shots} selectedIndex={entry.shots.findIndex(s => s.id === selectedShotId)}>{shot =>
                         <button type="button" className={styles.outlineShot} key={shot.id} aria-pressed={shot.id === selectedShotId}
                           onClick={() => choose(entry, shot.id === selectedShotId ? null : shot.id)}>
-                          <bdi>{pad(shot.sequence)}</bdi><span title={shot.description}>{shot.description}</span>
+                          <bdi>{pad(shot.sequence)}</bdi><span dir="auto" title={movieShotName(shot)}>{movieShotName(shot)}</span>
                         </button>}</OutlinePage>
                     </div>}
                   </div>;

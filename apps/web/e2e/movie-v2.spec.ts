@@ -118,7 +118,8 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await page.getByRole("button", { name: "Add scene", exact: true }).click();
     await page.getByRole("button", { name: "Add shot", exact: true }).click();
     const editor = page.locator(".movie-shot-editor");
-    await expect(editor.getByRole("textbox", { name: "Shot description", exact: true })).toBeFocused();
+    await expect(editor.getByRole("textbox", { name: "Short shot title", exact: true })).toBeFocused();
+    await editor.getByLabel("Short shot title").fill("Morning crossing");
     await editor.getByText("Story and setting", { exact: true }).click();
     await editor.getByLabel("Shot purpose").fill("Establish the quiet morning mood.");
     await editor.getByLabel("Shot description").fill("Mara crosses into the morning light.");
@@ -132,6 +133,7 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await editor.locator("summary").filter({ hasText: /^Continuity$/ }).click();
     await editor.getByLabel("Continuity references").fill("Cool dawn palette; follows the empty street.");
     await editor.getByRole("button", { name: "Add planned shot", exact: true }).click();
+    await expect(page.locator(".movie-shot-plan-card").getByText("Morning crossing")).toBeVisible();
     await expect(page.getByText("1/1 ready for Storyboard")).toBeVisible();
     await expect(page.getByText("creating a shot never starts generation")).toBeVisible();
 
