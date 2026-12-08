@@ -3675,7 +3675,11 @@ public sealed class GenerationJobWorker(
                 }
             }
             AttachAssetRepresentations(publications);
-            if (!publications.Any(item => item.Asset is not null))
+            // A trained account voice is itself the deliverable. Publishing its source audio as a workspace asset would share it.
+            var privateVoiceReady = claimedJob.JobType == GenerationJobTypes.MovieVoiceEnroll
+                && await db.Set<MovieAccountVoice>().AsNoTracking().AnyAsync(v => v.JobId == claimedJob.Id
+                    && v.UserId == claimedJob.CreatedByUserId && v.Ready && v.ProviderVoiceId != null, stoppingToken);
+            if (!privateVoiceReady && !publications.Any(item => item.Asset is not null))
                 throw new GenerationNoBillableAssetException(providerUsage);
             var resultJson = AddPublishedAssetReference(result.ResultJson, publications);
             expectedPublicationResultJson = resultJson;

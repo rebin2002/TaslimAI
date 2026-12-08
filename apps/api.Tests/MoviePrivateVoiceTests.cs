@@ -136,7 +136,7 @@ public sealed class MoviePrivateVoiceTests
             {
                 var current = await db.GenerationJobs.AsNoTracking().SingleAsync(j => j.Id == jobId, timeout.Token);
                 if (current.Status == GenerationJobStatus.Succeeded) return;
-                Assert.DoesNotContain(current.Status, new[] { GenerationJobStatus.Failed, GenerationJobStatus.Cancelled });
+                Assert.True(current.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled), current.ErrorCode);
                 await Task.Delay(100, timeout.Token);
             }
         }
