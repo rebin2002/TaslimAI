@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Search } from "lucide-react";
+import { movieShotAddress, normalizeMovieSearch } from "@/lib/movieSceneSelection";
 import { useLocale } from "./LocaleProvider";
 import { activeRenderPhase, matchesProductionFilter, type ProductionTimelineRow, type ProductionWorkspaceFilter, type ProductionWorkspaceModel, type ProductionWorkspaceShot } from "@/lib/movieProductionWorkspace";
 import styles from "./MovieProductionNavigator.module.css";
@@ -12,8 +13,8 @@ const closed: Selection = { sceneId: null, shotId: null };
 type SceneGroup = { scene: ProductionTimelineRow; shots: ProductionWorkspaceShot[]; active: number };
 
 function searchGroups(groups: SceneGroup[], value: string, filter: ProductionWorkspaceFilter) {
-  const query = value.trim().toLowerCase().replace(/[٠-٩]/g, c => String(c.charCodeAt(0) - 1632)).replace(/[۰-۹]/g, c => String(c.charCodeAt(0) - 1776));
-  const address = /^s(\d+)\.(\d+)$/.exec(query);
+  const query = normalizeMovieSearch(value);
+  const address = movieShotAddress(query);
   return groups.flatMap(group => {
     const { scene } = group;
     if (address && scene.sequence !== Number(address[1])) return [];

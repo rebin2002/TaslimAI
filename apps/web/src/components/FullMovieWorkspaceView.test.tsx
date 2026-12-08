@@ -79,7 +79,7 @@ describe("Full Movie workspace foundation", () => {
     expect(workspaceSource).toContain("api.getMovieScenesWorkspace(projectId)");
     expect(workspaceSource).toContain("api.breakDownMovieScreenplay(projectId)");
     expect(workspaceSource).toContain('movieDeep.sceneReview');
-    expect(workspaceSource).toContain("Acts, sequences, scenes");
+    expect(workspaceSource).toContain("<MovieSceneOutline acts={workspace.acts}");
     expect(workspaceSource).toContain("Existing scenes and shots are never silently replaced");
     expect(workspaceSource).toContain("api.reorderMovieEntity(\"scenes\"");
   });

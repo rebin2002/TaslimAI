@@ -23,6 +23,7 @@ import { receiptVersionId, confirmedMovieRenderInput, queueMovieRenderWithReceip
 import { useLocale } from "@/components/LocaleProvider";
 import { api, type MovieOverviewCost, type MovieProductionPriceIntent, type MovieProductionVersion, type MovieProject, type MovieSelectiveRegenerationResponse, type MovieTake } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
+import { enumerateMovieScenes, movieNavigationKey } from "@/lib/movieSceneSelection";
 import { MovieProductionNavigator } from "./MovieProductionNavigator";
 import styles from "./MovieProductionNavigator.module.css";
 import { MovieSourceFrameControls } from "@/components/MovieSourceFrameControls";
@@ -92,7 +93,20 @@ function confirmationCopy(key: string, t: (key: string) => string) {
 export function MovieProductionWorkspace({ project, accountId, completionPercent, onRefresh, onTarget, cost = null, adapter = createApiAdapter() }: { onTarget?: (sceneId: string | null, shotId: string | null) => void; accountId?: string; project: MovieProject; completionPercent: number; onRefresh: () => Promise<MovieProject | void>; cost?: MovieOverviewCost | null; adapter?: MovieProductionWorkspaceAdapter }) {
   const { locale, t } = useLocale();
   const submitRender = useMovieRenderOperation(accountId, project);
-  const model = useMemo(() => buildMovieProductionWorkspaceModel(project, t), [project, t]);
+  const [outlineNumbers, setOutlineNumbers] = useState<ReadonlyMap<string, number> | null>(null);
+  const hasLocalNumbers = project.scenes.some((scene, index) => scene.sequence !== index + 1);
+  const orderingKey = hasLocalNumbers ? JSON.stringify(project.scenes.map(scene => [scene.id, scene.sequence])) : "";
+  useEffect(() => {
+    if (!orderingKey) return;
+    let active = true;
+    void api.getMovieScenesWorkspace(project.id).then(workspace => {
+      const numbers = new Map(enumerateMovieScenes(workspace.acts).map(entry => [entry.scene.id, entry.number]));
+      if (active) setOutlineNumbers(numbers);
+    }).catch(() => { /* The production list is also usable with its persisted scene order. */ });
+    return () => { active = false; };
+  }, [project.id, orderingKey]);
+  const model = useMemo(() => buildMovieProductionWorkspaceModel(project, t, hasLocalNumbers ? outlineNumbers : null),
+    [project, t, hasLocalNumbers, outlineNumbers]);
   const displayProgress = movieProductionProgressPercent(model.shots.length ? model.progressPercent : completionPercent);
   const [acceptedVersions, setAcceptedVersions] = useState<Record<string, string>>({});
   const awaitingStatus = (item: ProductionWorkspaceShot) => Boolean(acceptedVersions[item.shot.id]
@@ -314,7 +328,7 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
     {refreshError && <div className="movie-production-recovery" role="status"><RefreshCw size={16} /><div><strong>Live status is temporarily unavailable.</strong><span>{refreshError}</span></div><div className="movie-production-recovery-actions"><button type="button" onClick={() => void onRefresh()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Reload workspace</button></div></div>}
 
     <MovieProductionNavigator model={model} locked={interactionLocked} filter={filter} onFilter={setFilter} onTarget={onTarget}
-      storageKey={accountId ? "taslim:movie:production:navigation:" + JSON.stringify([accountId, project.workspaceId, project.id]) : null}
+      storageKey={movieNavigationKey(accountId, project)}
       empty={<ProductionEmptyState filter={filter} hasShots={model.counts.shots > 0} />}
       budget={<details className={styles.disclosure} data-production-budget>
         <summary>{t("movieNav.budget")} <small>· {selectedTier === "Draft" ? "480p Draft" : selectedTier}</small></summary>

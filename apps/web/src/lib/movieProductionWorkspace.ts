@@ -203,11 +203,12 @@ export function activeRenderPhase(execution: MovieProductionVersion["execution"]
   return null;
 }
 
-export function buildMovieProductionWorkspaceModel(project: MovieProject, t = (key: string) => translate("en", key)): ProductionWorkspaceModel {
-  const groups = project.scenes.map(scene => ({
-    scene,
-    sceneShots: scene.shots.map(shot => buildShot(t, scene, shot)),
-  }));
+export function buildMovieProductionWorkspaceModel(project: MovieProject, t = (key: string) => translate("en", key), outlineNumbers?: ReadonlyMap<string, number> | null): ProductionWorkspaceModel {
+  const groups = project.scenes.map(original => {
+    const number = outlineNumbers?.get(original.id);
+    const scene = number === undefined ? original : { ...original, sequence: number };
+    return { scene, sceneShots: scene.shots.map(shot => buildShot(t, scene, shot)) };
+  }).sort((left, right) => left.scene.sequence - right.scene.sequence);
   const shots = groups.flatMap(group => group.sceneShots)
     .sort((left, right) => left.sceneSequence - right.sceneSequence || left.shot.sequence - right.shot.sequence);
   const timeline = groups.map(({ scene, sceneShots }) => {
