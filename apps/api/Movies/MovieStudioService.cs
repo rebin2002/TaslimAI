@@ -397,7 +397,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             Id = Guid.NewGuid(), MovieProjectId = id, Name = request.Name.Trim(), Role = MovieStudioHelpers.Clean(request.Role),
             Description = request.Description.Trim(), Appearance = MovieStudioHelpers.Clean(request.Appearance),
             PhysicalDescription = MovieStudioHelpers.Clean(request.PhysicalDescription), Wardrobe = MovieStudioHelpers.Clean(request.Wardrobe),
-            CastVoiceId = MovieCastVoices.ValidateAssignment(request.CastVoiceId), VoiceReference = MovieStudioHelpers.Clean(request.VoiceReference), PersonalityAndStoryNotes = MovieStudioHelpers.Clean(request.PersonalityAndStoryNotes),
+            CastVoiceId = await MoviePrivateVoices.ValidateAssignmentAsync(db, userId, request.CastVoiceId, cancellationToken), VoiceReference = MovieStudioHelpers.Clean(request.VoiceReference), PersonalityAndStoryNotes = MovieStudioHelpers.Clean(request.PersonalityAndStoryNotes),
             VoiceAndPerformance = MovieStudioHelpers.Clean(request.VoiceAndPerformance), ContinuityNotes = MovieStudioHelpers.Clean(request.ContinuityNotes),
             ReferenceAssetId = request.ReferenceAssetId ?? (referenceAssetIds.Count == 0 ? null : referenceAssetIds[0]), CreatedAt = now, UpdatedAt = now,
         };
@@ -413,7 +413,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         if (character is null || !await collaboration.HasPermissionAsync(userId, character.MovieProjectId, MoviePermissions.Edit, cancellationToken)) return null;
         if (string.IsNullOrWhiteSpace(request.Name) || string.IsNullOrWhiteSpace(request.Description)) throw new MovieStudioValidationException("Character name and description are required.");
         EnsureCardLocksAllow(character, request);
-        if (request.CastVoiceId is not null) character.CastVoiceId = MovieCastVoices.ValidateAssignment(request.CastVoiceId);
+        if (request.CastVoiceId is not null && request.CastVoiceId != character.CastVoiceId) character.CastVoiceId = await MoviePrivateVoices.ValidateAssignmentAsync(db, userId, request.CastVoiceId, cancellationToken);
         var referenceAssetIds = request.ReferenceAssetIds?.Distinct().ToList() ?? character.ReferenceAssets.OrderBy(item => item.SortOrder).Select(item => item.AssetId).ToList();
         if (referenceAssetIds.Count > 64) throw new MovieStudioValidationException("A character can have at most 64 reference assets.");
         if (request.ReferenceAssetId.HasValue && !referenceAssetIds.Contains(request.ReferenceAssetId.Value)) referenceAssetIds.Insert(0, request.ReferenceAssetId.Value);

@@ -1,0 +1,160 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { Play, Square } from "lucide-react";
+import { api, type MovieCastVoiceCatalog } from "@/lib/api";
+import { API_URL } from "@/lib/apiBase";
+import { prepareVoiceRecording } from "@/lib/movieVoiceRecording";
+import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
+import { useLocale } from "./LocaleProvider";
+
+function useVoiceLabels() {
+  const { locale } = useLocale();
+  return (key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(locale, key);
+}
+
+function VoicePreview({ url, name, personal }: { url: string; name: string; personal: boolean }) {
+  const label = useVoiceLabels();
+  const audio = useRef<HTMLAudioElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const player = audio.current;
+    return () => { player?.pause(); };
+  }, []);
+  async function toggle() {
+    const player = audio.current;
+    if (!player) return;
+    if (!player.paused) { player.pause(); player.currentTime = 0; return; }
+    setFailed(false);
+    try { await player.play(); } catch { setFailed(true); }
+  }
+  return <><audio ref={audio} src={url} preload="none" crossOrigin={personal ? "use-credentials" : undefined}
+    onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+    onError={() => setFailed(true)} /><button type="button" className="movie-workspace-button" onClick={() => void toggle()}
+    aria-label={(playing ? label("stopSample") : label("playSample")) + " · " + name}>
+    {playing ? <Square size={14} /> : <Play size={14} />}{playing ? label("stopSample") : label("playSample")}</button>
+    {failed && <small role="alert">{label("sampleFailed")}</small>}</>;
+}
+
+export function MovieCastVoicePicker({ movieId, value, onChange }: { movieId: string; value: string; onChange: (value: string) => void }) {
+  const label = useVoiceLabels();
+  const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [adding, setAdding] = useState(false);
+  const pending = catalog?.privateVoices?.some(v => v.status === "processing");
+  useEffect(() => {
+    let live = true;
+    const refresh = () => api.getMovieCastVoices().then(c => { if (live) { setCatalog(c); setFailed(false); } })
+      .catch(() => { if (live) setFailed(true); });
+    void refresh();
+    const timer = pending ? window.setInterval(refresh, 5000) : undefined;
+    return () => { live = false; clearInterval(timer); };
+  }, [movieId, revision, pending]);
+  const personal = catalog?.privateVoices?.find(v => v.id === value);
+  const preset = catalog?.voices.find(v => v.id === value);
+  const url = personal ? API_URL + "/api/movie-studio/private-voices/" + encodeURIComponent(personal.id.slice(8)) + "/sample"
+    : preset?.id.startsWith("runway:v4:") ? "https://d3phaj0sisr2ct.cloudfront.net/app/magic-tools/text-to-speech-voice-samples/" + encodeURIComponent(preset.id.slice(10)) + ".mp3" : null;
+  return <div className="movie-cast-field is-wide movie-cast-voices"><label>{label("castVoice")}
+    <select value={value} onChange={e => onChange(e.target.value)} disabled={!catalog}>
+      <option value="">{label("pick")}</option>
+      {value && !personal && !preset && <option value={value}>{value.startsWith("private:") ? label("privateVoice") : value}</option>}
+      <optgroup label={label("stockVoices")}>{catalog?.voices.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>
+      {!!catalog?.privateVoices?.length && <optgroup label={label("myVoices")}>{catalog.privateVoices.map(v =>
+        <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
+    </select></label>
+    {url && <VoicePreview key={url} url={url} name={personal?.label ?? preset!.label} personal={!!personal} />}
+    <small>{failed ? label("catalogDown") : label("castHelp")}</small>
+    {catalog?.canCreatePrivateVoice && <button type="button" className="movie-workspace-button is-secondary" aria-expanded={adding}
+      onClick={() => setAdding(!adding)}>{label("addVoice")}</button>}
+    {adding && <Enrollment movieId={movieId} onDone={() => { setRevision(n => n + 1); setAdding(false); }} />}
+    {pending && <small role="status">{label("processingHint")}</small>}
+  </div>;
+}
+
+function Enrollment({ movieId, onDone }: { movieId: string; onDone: () => void }) {
+  const label = useVoiceLabels();
+  const [name, setName] = useState("");
+  const [consent, setConsent] = useState(false);
+  const [sample, setSample] = useState<Blob>();
+  const samplePlayer = useRef<HTMLAudioElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [error, setError] = useState("");
+  const [maximum, setMaximum] = useState<number>();
+  const requestId = useRef("");
+  const source = useRef<MediaRecorder | null>(null);
+  const live = useRef(false);
+  const stopTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+      clearTimeout(stopTimer.current);
+      const recorder = source.current;
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+      recorder?.stream.getTracks().forEach(t => t.stop());
+    };
+  }, []);
+  useEffect(() => {
+    const player = samplePlayer.current;
+    if (!sample || !player) return;
+    const url = URL.createObjectURL(sample);
+    player.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [sample]);
+  async function prepare(file: Blob) {
+    setError(""); setMaximum(undefined); setSample(undefined); setBusy(true); requestId.current = "";
+    try { const wav = await prepareVoiceRecording(file); if (live.current) setSample(wav); }
+    catch { if (live.current) setError(label("invalidRecording")); }
+    finally { if (live.current) setBusy(false); }
+  }
+  async function record() {
+    setError(""); setBusy(true);
+    let stream: MediaStream | undefined;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!live.current) { stream.getTracks().forEach(t => t.stop()); return; }
+      const recorder = new MediaRecorder(stream);
+      source.current = recorder;
+      const parts: Blob[] = [];
+      recorder.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
+      recorder.onstop = () => {
+        clearTimeout(stopTimer.current);
+        recorder.stream.getTracks().forEach(t => t.stop()); source.current = null;
+        if (live.current) { setRecording(false); void prepare(new Blob(parts, { type: recorder.mimeType })); }
+      };
+      recorder.start(); setRecording(true); setSample(undefined); setMaximum(undefined);
+      stopTimer.current = window.setTimeout(() => { if (recorder.state === "recording") recorder.stop(); }, 89000);
+    } catch { stream?.getTracks().forEach(t => t.stop()); if (live.current) setError(label("microphoneError")); }
+    finally { if (live.current) setBusy(false); }
+  }
+  async function submit() {
+    if (busy || !sample || !consent || !name.trim()) return;
+    setBusy(true); setError("");
+    try {
+      if (maximum === undefined) {
+        const quote = await api.quoteMoviePrivateVoice(movieId); setMaximum(quote.maximumUsd);
+      } else {
+        requestId.current ||= crypto.randomUUID();
+        await api.createMoviePrivateVoice(movieId, requestId.current, name.trim(), maximum, sample);
+        if (live.current) onDone();
+      }
+    } catch (e) { setMaximum(undefined); setError(e instanceof Error ? e.message : label("failed")); }
+    finally { if (live.current) setBusy(false); }
+  }
+  return <fieldset className="movie-voice-enrollment"><legend>{label("addVoice")}</legend>
+    <label>{label("voiceName")}<input maxLength={100} value={name} disabled={busy} onChange={e => { setName(e.target.value); requestId.current = ""; setMaximum(undefined); }} /></label>
+    <small>{label("recordingHelp")}</small><label>{label("uploadVoice")}<input type="file" accept="audio/*,.mp3,.wav,.m4a,.webm" disabled={recording || busy}
+      onChange={e => { const f = e.target.files?.[0]; if (f) void prepare(f); }} /></label>
+    <button type="button" className="movie-workspace-button is-secondary" disabled={busy}
+      onClick={() => recording ? source.current?.stop() : void record()}>{label(recording ? "stopRecording" : "recordVoice")}</button>
+    {recording && <span role="status">{label("recording")}</span>}
+    {sample && <audio controls ref={samplePlayer} aria-label={label("yourSample")} />}
+    <label><input type="checkbox" checked={consent} disabled={busy} onChange={e => { setConsent(e.target.checked); setMaximum(undefined); }} />{label("voiceConsent")}</label>
+    <button type="button" className="movie-workspace-button is-primary" disabled={busy || recording || !name.trim() || !sample || !consent}
+      onClick={() => void submit()}>{maximum === undefined ? label("voicePrice") : label("confirmVoice") + " · " + new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(maximum)}</button>
+    {error && <span role="alert">{error}</span>}
+  </fieldset>;
+}

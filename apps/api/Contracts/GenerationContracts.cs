@@ -25,6 +25,9 @@ public sealed class CreateGenerationJobRequest
     public string InputJson { get; set; } = "{}";
 
     [JsonIgnore, BindNever]
+    internal bool PrivateVoiceEnrollment { get; set; }
+
+    [JsonIgnore, BindNever]
     public decimal? EstimatedProviderCostUsd { get; set; }
 
     [JsonIgnore, BindNever]

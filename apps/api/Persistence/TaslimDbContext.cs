@@ -986,6 +986,15 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasOne(item => item.CreatedByUser).WithMany().HasForeignKey(item => item.CreatedByUserId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(item => item.ReviewedByUser).WithMany().HasForeignKey(item => item.ReviewedByUserId).OnDelete(DeleteBehavior.SetNull);
         });
+        builder.Entity<MovieAccountVoice>(entity =>
+        {
+            entity.ToTable("MovieAccountVoices");
+            entity.HasKey(v => v.Id);
+            entity.Property(v => v.Name).HasMaxLength(100);
+            entity.HasIndex(v => new { v.UserId, v.CreatedAt });
+            entity.HasOne<ApplicationUser>().WithMany().HasForeignKey(v => v.UserId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne(v => v.Job).WithMany().HasForeignKey(v => v.JobId).OnDelete(DeleteBehavior.SetNull);
+        });
         builder.Entity<MovieDialogueLine>(entity =>
         {
             entity.Ignore(item => item.Project);

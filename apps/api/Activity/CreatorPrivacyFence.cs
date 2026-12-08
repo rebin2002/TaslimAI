@@ -40,12 +40,14 @@ public static class CreatorPrivacyFence
     private static IQueryable<GenerationJob> VisibleToMemberOnPostgreSql(IQueryable<GenerationJob> jobs, Guid userId) =>
         jobs.Where(job => job.CreatedByUserId == userId
             || (EF.Functions.Collate(job.JobType, "C").ToLower() != GenerationJobTypes.ResearchGenerate
+                && EF.Functions.Collate(job.JobType, "C").ToLower() != GenerationJobTypes.MovieVoiceEnroll
                 && (EF.Functions.Collate(job.JobType, "C").ToLower() != GenerationJobTypes.PresentationGenerate || job.ProjectId != null)
                 && (EF.Functions.Collate(job.JobType, "C").ToLower() != GenerationJobTypes.SocialGenerate || job.ProjectId != null)));
 
     private static IQueryable<GenerationJob> VisibleToMemberOnSqlite(IQueryable<GenerationJob> jobs, Guid userId) =>
         jobs.Where(job => job.CreatedByUserId == userId
             || (job.JobType.ToLower() != GenerationJobTypes.ResearchGenerate
+                && job.JobType.ToLower() != GenerationJobTypes.MovieVoiceEnroll
                 && (job.JobType.ToLower() != GenerationJobTypes.PresentationGenerate || job.ProjectId != null)
                 && (job.JobType.ToLower() != GenerationJobTypes.SocialGenerate || job.ProjectId != null)));
 }

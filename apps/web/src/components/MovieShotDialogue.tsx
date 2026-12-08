@@ -11,23 +11,6 @@ function useLabels() {
   return useCallback((key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(locale, key), [locale]);
 }
 
-export function MovieCastVoicePicker({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-  const label = useLabels();
-  const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let live = true;
-    void Promise.resolve().then(() => api.getMovieCastVoices()).then(c => { if (live) setCatalog(c); })
-      .catch(() => { if (live) setError(label("catalogDown")); });
-    return () => { live = false; };
-  }, [label]);
-  return <label>{label("castVoice")}<select value={value} onChange={event => onChange(event.target.value)} disabled={!catalog}>
-    <option value="">{label("pick")}</option>
-    {value && !catalog?.voices.some(v => v.id === value) && <option value={value}>{value}</option>}
-    {catalog?.voices.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
-  </select><small>{error || label("castHelp")}</small></label>;
-}
-
 export function MovieDialogueRoom({ movie }: { movie: MovieProject }) {
   const label = useLabels();
   const [sceneId, setScene] = useState("");
@@ -117,7 +100,10 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
     await api.queueMovieDialogueTake(line, { maximumEstimatedUsd: usd, expectedCastVoiceId: voice }, key);
     jobKeys.current.delete(line); setQuote(undefined);
   }
-  const assigned = (id: string | null) => movie.characters.find(c => c.id === id)?.castVoiceId;
+  const assigned = (id: string | null) => {
+    const voice = movie.characters.find(c => c.id === id)?.castVoiceId;
+    return voice?.startsWith("private:") ? catalog?.privateVoices?.some(v => v.id === voice && v.status === "ready") : !!voice;
+  };
   return <section className="movie-workspace-section"><p>{label("instructions")}</p>
     <div className="movie-cast-form-grid"><label>{label("speaker")}<select value={character} onChange={e => setCharacter(e.target.value)}><option value="">{label("chooseActor")}</option>
       {movie.characters.map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select></label>
@@ -137,7 +123,7 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
         {t.status === "Succeeded" && <button type="button" className="movie-workspace-button" disabled={busy} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}
         {t.status === "Approved" && <button type="button" className="movie-workspace-button" disabled={busy} onClick={() => void operate(async () => { await api.selectMovieDialogueTake(t.id); })}>{label("select")}</button>}</div>)}
       {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
-        quote?.line === l.id ? <><button type="button" className="movie-workspace-button is-primary" disabled={busy} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? quote.voice} · USD {quote.usd}</button><button type="button" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button></> :
+        quote?.line === l.id ? <><button type="button" className="movie-workspace-button is-primary" disabled={busy} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? quote.voice} · USD {quote.usd}</button><button type="button" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button></> :
         <button type="button" className="movie-workspace-button" disabled={busy || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
     </section>)}</section>;
 }

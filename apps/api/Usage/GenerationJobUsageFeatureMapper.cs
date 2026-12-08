@@ -17,6 +17,7 @@ internal static class GenerationJobUsageFeatureMapper
             new GenerationJobUsageFeatureMapping(GenerationJobTypes.DocumentGenerate, UsageFeature.Document),
             new GenerationJobUsageFeatureMapping(GenerationJobTypes.PresentationGenerate, UsageFeature.Presentation),
             new GenerationJobUsageFeatureMapping(GenerationJobTypes.ResearchGenerate, UsageFeature.Research),
+            new GenerationJobUsageFeatureMapping(GenerationJobTypes.MovieVoiceEnroll, UsageFeature.Voice),
             new GenerationJobUsageFeatureMapping(GenerationJobTypes.VoiceGenerate, UsageFeature.Voice),
             new GenerationJobUsageFeatureMapping(GenerationJobTypes.MusicGenerate, UsageFeature.Music),
             new GenerationJobUsageFeatureMapping(GenerationJobTypes.SocialGenerate, UsageFeature.Social),

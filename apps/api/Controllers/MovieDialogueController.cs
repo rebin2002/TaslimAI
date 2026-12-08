@@ -1,4 +1,7 @@
 using System.Security.Claims;
+using Microsoft.EntityFrameworkCore;
+using Taslim.Api.Persistence;
+using Taslim.Api.Domain;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -16,16 +19,23 @@ namespace Taslim.Api.Controllers;
 public sealed class MovieDialogueController(IMovieDialogueProductionService dialogue) : ControllerBase
 {
     [HttpGet("dialogue/voices")]
-    public IActionResult Voices([FromServices] Microsoft.Extensions.Options.IOptions<MovieDialogueVoiceOptions> movieOptions,
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> Voices([FromServices] Microsoft.Extensions.Options.IOptions<MovieDialogueVoiceOptions> movieOptions,
         [FromServices] Microsoft.Extensions.Options.IOptions<Taslim.Api.Voice.VoiceGenerationOptions> voiceOptions,
-        [FromServices] IEnumerable<IMovieDialogueVoiceProvider> providers)
+        [FromServices] IEnumerable<IMovieDialogueVoiceProvider> providers, [FromServices] TaslimDbContext db, CancellationToken token)
     {
+        if (!TryGetUserId(out var userId)) return Unauthorized();
         var settings = movieOptions.Value;
         var provider = providers.FirstOrDefault(item => item.Key.Equals(settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
         var available = settings.Enabled && provider?.EstimateCost(100) is { IsKnown: true, AmountUsd: > 0m };
         var catalogProvider = settings.Enabled ? settings.ProviderKey : voiceOptions.Value.ProviderKey;
         var voices = MovieCastVoices.All.Where(v => v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase));
-        return Ok(new { available, voices, languages = catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
+        var personal = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.UserId == userId)
+            .OrderBy(v => v.Name).Select(v => new { v.Id, v.Name, v.Ready, Status = v.Job == null ? (GenerationJobStatus?)null : v.Job.Status }).ToListAsync(token);
+        var library = personal.Select(v => new { id = MoviePrivateVoices.Prefix + v.Id, label = v.Name,
+            status = v.Status == GenerationJobStatus.Succeeded && v.Ready ? "ready"
+                : v.Status is GenerationJobStatus.Pending or GenerationJobStatus.Queued or GenerationJobStatus.Running ? "processing" : "failed" });
+        return Ok(new { available, voices, privateVoices = library, canCreatePrivateVoice = available && catalogProvider == "runway", languages = catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
     }
 
     [HttpGet("dialogue/{lineId:guid}/quote")]
