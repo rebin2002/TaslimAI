@@ -233,7 +233,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var names = locations.ToDictionary(item => (Type: MovieWorldEntityTypes.Location, item.Id), item => item.Name);
         foreach (var item in sets) names[(MovieWorldEntityTypes.Set, item.Id)] = item.Name;
         foreach (var item in props) names[(MovieWorldEntityTypes.Prop, item.Id)] = item.Name;
-        var usageDetails = usages.Select(item => new MovieWorldUsageDetailDto(item.Id, item.MovieSceneId, item.MovieShotId, item.MovieScene.Sequence, item.MovieScene.Title, item.MovieShot?.Sequence, item.MovieShot?.Description, item.EntityType, item.EntityId, names.GetValueOrDefault((item.EntityType, item.EntityId), "World record"), item.Role)).ToArray();
+        var usageDetails = usages.Select(item => new MovieWorldUsageDetailDto(item.Id, item.MovieSceneId, item.MovieShotId, item.MovieScene.Sequence, item.MovieScene.Title, item.MovieShot?.Sequence, item.MovieShot?.Description, item.EntityType, item.EntityId, names.GetValueOrDefault((item.EntityType, item.EntityId), "World record"), item.Role, item.MovieShot?.Title)).ToArray();
 
         var geographyAssetIds = locations.SelectMany(item => item.GeographySheet is null ? [] : new Guid?[]
         {
@@ -782,6 +782,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var shot = new MovieShot
         {
             Id = Guid.NewGuid(), MovieSceneId = sceneId, Sequence = await db.MovieShots.CountAsync(item => item.MovieSceneId == sceneId, cancellationToken) + 1,
+            Title = ShotText(request.Title, MovieShot.MaxTitleLength),
             Description = request.Description.Trim(), Purpose = ShotText(request.Purpose, 2_000), Subjects = ShotText(request.Subjects, 4_000),
             SubjectCharacterIdsJson = MovieShotReadiness.SerializeSubjectCharacterIds(request.SubjectCharacterIds), LocationSet = ShotText(request.LocationSet, 2_000),
             NarrativeImportance = narrativeImportance,
@@ -844,6 +845,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         if (productionContractValidation is not null) throw new MovieStudioValidationException(productionContractValidation);
         await ValidateSubjectCharacterIdsAsync(request.SubjectCharacterIds, shot.Scene.MovieProjectId, cancellationToken);
         var now = DateTime.UtcNow;
+        // Older editors omit the title; an explicit empty string clears it.
+        if (request.Title is not null) shot.Title = ShotText(request.Title, MovieShot.MaxTitleLength);
         shot.Description = request.Description.Trim(); shot.Purpose = ShotText(request.Purpose, 2_000); shot.Subjects = ShotText(request.Subjects, 4_000);
         shot.SubjectCharacterIdsJson = MovieShotReadiness.SerializeSubjectCharacterIds(request.SubjectCharacterIds); shot.LocationSet = ShotText(request.LocationSet, 2_000);
         var qualityRequirements = request.PreserveAdvancedPlan
@@ -3213,7 +3216,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         var cameraProfile = cinematographyPlan is not null
             ? CinematographyCameraProfileContract.FromPlan(cinematographyPlan)
             : CinematographyCameraProfileContract.FromLegacy(CinematographyIntentValidator.FromJson(shot.CinematographyJson));
-        return new MovieShotDto(shot.Id, shot.Sequence, shot.Description, shot.Purpose, shot.Subjects, MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson), shot.LocationSet, shot.DurationSeconds, shot.ProductionRequirements, shot.ContinuityReferences, shot.CameraAndFraming, shot.CameraMotion, shot.CinematographyJson, MovieShotReadiness.CinematographySummary(shot), shot.Narration, shot.Dialogue, shot.VisualContinuityNotes, shot.Status, MovieShotReadiness.PlanState(shot), MovieShotReadiness.Evaluate(shot), shot.ProductionStage, clips, shot.ProductionVersions.OrderByDescending(item => item.VersionNumber).Select(item => ToDto(item)).ToArray(), shot.Takes.OrderBy(item => item.VersionNumber).Select(MovieProductionProjection.ToTakeDto).ToArray(), MovieShotProductionContractProjection.FromShot(shot), shot.ProductionComplexityAssessments.OrderByDescending(item => item.Version).Select(MovieProductionComplexityProjection.ToDto).FirstOrDefault(), profile.QualityRequirements, profile.AdaptiveResolutionDirectorInput, cinematographyPlan, shot.SelectedKeyframeVersionId, cameraProfile, MovieScreenDirectionPlanCodec.FromJson(shot.ScreenDirectionJson));
+        return new MovieShotDto(shot.Id, shot.Sequence, shot.Description, shot.Purpose, shot.Subjects, MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson), shot.LocationSet, shot.DurationSeconds, shot.ProductionRequirements, shot.ContinuityReferences, shot.CameraAndFraming, shot.CameraMotion, shot.CinematographyJson, MovieShotReadiness.CinematographySummary(shot), shot.Narration, shot.Dialogue, shot.VisualContinuityNotes, shot.Status, MovieShotReadiness.PlanState(shot), MovieShotReadiness.Evaluate(shot), shot.ProductionStage, clips, shot.ProductionVersions.OrderByDescending(item => item.VersionNumber).Select(item => ToDto(item)).ToArray(), shot.Takes.OrderBy(item => item.VersionNumber).Select(MovieProductionProjection.ToTakeDto).ToArray(), MovieShotProductionContractProjection.FromShot(shot), shot.ProductionComplexityAssessments.OrderByDescending(item => item.Version).Select(MovieProductionComplexityProjection.ToDto).FirstOrDefault(), profile.QualityRequirements, profile.AdaptiveResolutionDirectorInput, cinematographyPlan, shot.SelectedKeyframeVersionId, cameraProfile, MovieScreenDirectionPlanCodec.FromJson(shot.ScreenDirectionJson), shot.Title);
     }
     private static MovieSceneShotPlanDto ToShotPlanDto(MovieScene scene)
     {
@@ -3273,7 +3276,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 : candidates.Any(item => item.Status == MovieProductionVersionStatuses.Rejected)
                     ? "Rejected"
                     : "NotStarted";
-        return new MovieStoryboardShotDto(shot.Id, shot.Sequence, shot.Description, shot.Status, shot.ProductionStage, shot.DurationSeconds, ContinuityWarnings(shot, candidates), CinematographySummary(shot), candidates, approved?.Id, approvalStatus);
+        return new MovieStoryboardShotDto(shot.Id, shot.Sequence, shot.Description, shot.Status, shot.ProductionStage, shot.DurationSeconds, ContinuityWarnings(shot, candidates), CinematographySummary(shot), candidates, approved?.Id, approvalStatus, shot.Title);
     }
     private static MovieStoryboardCandidateDto ToStoryboardCandidate(MovieProductionVersion version) => new(version.Id, version.MovieShotId, version.VersionNumber, version.Stage, version.Status, version.Label, version.CompositionJson, version.RegenerationMetadataJson, version.StageProvenanceJson, version.SourceVersionId, version.AssetId, version.FirstFrameAssetId, version.LastFrameAssetId, version.FirstFrameNotes, version.LastFrameNotes, version.RejectionReason, version.CreatedAt, version.UpdatedAt, version.ReviewedAt, version.AssetReferences.OrderBy(item => item.Role).Select(item => new MovieProductionAssetReferenceDto(item.AssetId, item.Role)).ToArray());
     private static IReadOnlyList<string> ContinuityWarnings(MovieShot shot, IReadOnlyList<MovieStoryboardCandidateDto> candidates)

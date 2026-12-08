@@ -294,7 +294,8 @@ public sealed record MovieStoryboardShotDto(
     MovieCinematographySummaryDto Cinematography,
     IReadOnlyList<MovieStoryboardCandidateDto> Candidates,
     Guid? ApprovedCandidateId,
-    string ApprovalStatus)
+    string ApprovalStatus,
+    string? Title = null)
 {
     public IReadOnlyList<MovieWorldUsageDto> ProductUsages { get; init; } = [];
 }

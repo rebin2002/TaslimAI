@@ -1,5 +1,6 @@
 "use client";
 
+import { movieShotName, movieShotTitleLimit } from "@/lib/movieShotTitle";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
@@ -47,6 +48,7 @@ import {
 } from "@/lib/shotDraftValidation";
 
 type ShotDesignerDraft = {
+  title: string;
   description: string;
   durationSeconds: number | null;
   cinematography: CinematographyIntentSelection;
@@ -62,6 +64,7 @@ type ShotDesignerProps = {
 
 function blankDraft(preset?: CinematographyPreset): ShotDesignerDraft {
   return {
+    title: "",
     description: "",
     durationSeconds: null,
     cinematography: preset
@@ -77,7 +80,7 @@ export function ShotDesigner({
   saving = false,
   onAddShot,
 }: ShotDesignerProps) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const text = (key: Parameters<typeof shotDesignerText>[1], variables?: Record<string, string | number>) => shotDesignerText(locale, key, variables);
   const [mode, setMode] = useState<"simple" | "advanced">("simple");
   const [draft, setDraft] = useState<ShotDesignerDraft>(() =>
@@ -325,6 +328,11 @@ export function ShotDesigner({
         })}
       </div>
 
+      <label className="movie-shot-field">
+        <span>{t("movieBody.shortShotTitle")}</span>
+        <input dir="auto" maxLength={movieShotTitleLimit} value={draft.title}
+          onChange={event => setDraft({ ...draft, title: event.target.value })} />
+      </label>
       <label className="movie-shot-field movie-shot-description">
         <span>{text("shotDescription")}</span>
         <textarea
@@ -528,7 +536,7 @@ export function ShotDesigner({
                 <span>{formatShotDesignerSequence(locale, shot.sequence)}</span>
                 <div>
                   <strong>
-                    <bdi dir="auto">{shot.description}</bdi>
+                    <bdi dir="auto">{movieShotName(shot)}</bdi>
                   </strong>
                   <small>
                     {selection

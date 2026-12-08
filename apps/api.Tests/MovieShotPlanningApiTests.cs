@@ -74,6 +74,7 @@ public sealed class MovieShotPlanningApiTests : IClassFixture<GenerationJobsNoWo
 
         var shot = await SendWithCsrf<MovieShotDto>(client, HttpMethod.Post, $"/api/movie-studio/scenes/{scene.Id}/shots", new
         {
+            title = "  عند الباب  ",
             description = "The lead holds on the doorway.",
             durationSeconds = 12,
             narrativeImportance = "critical",
@@ -92,6 +93,22 @@ public sealed class MovieShotPlanningApiTests : IClassFixture<GenerationJobsNoWo
             durationSeconds = 12,
             preserveAdvancedPlan = true,
         });
+        Assert.Equal("عند الباب", shot.Title);
+        Assert.Equal(shot.Title, revised.Title);
+        var renamed = await SendWithCsrf<MovieShotDto>(client, HttpMethod.Patch, $"/api/movie-studio/shots/{shot.Id}", new
+        {
+            title = "The second knock", description = revised.Description, durationSeconds = 12, preserveAdvancedPlan = true,
+        });
+        var persisted = await client.GetFromJsonAsync<MovieShotDto>($"/api/movie-studio/shots/{shot.Id}");
+        Assert.Equal("The second knock", persisted!.Title);
+        Assert.Equal(revised.Description, renamed.Description);
+        var board = await client.GetFromJsonAsync<MovieStoryboardProjectDto>($"/api/movie-studio/projects/{movie.Project.Id}/storyboard");
+        Assert.Equal(renamed.Title, board!.Scenes.SelectMany(scene => scene.Shots).Single(s => s.Id == shot.Id).Title);
+        var invalid = await SendWithCsrf(client, HttpMethod.Patch, $"/api/movie-studio/shots/{shot.Id}", new
+        {
+            title = new string('x', MovieShot.MaxTitleLength + 1), description = revised.Description, preserveAdvancedPlan = true,
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         Assert.Equal("The lead pauses at the second knock.", revised.Description);
         Assert.Equal(shot.CinematographyJson, revised.CinematographyJson);
         Assert.Equal(shot.ScreenDirection, revised.ScreenDirection);

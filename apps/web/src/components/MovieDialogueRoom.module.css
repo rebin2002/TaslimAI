@@ -37,7 +37,7 @@
   overflow-wrap: anywhere;
   line-height: 1.4;
 }
-.shotText strong { color: #ace2dc; }
+.shots summary .shotText { color: #ace2dc; font-weight: 650; }
 .options { max-block-size: min(45vh, 23rem); margin-block-start: .25rem; overflow: auto; }
 .options button { inline-size: 100%; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .options button + button { border-block-start: 1px solid #334955; }

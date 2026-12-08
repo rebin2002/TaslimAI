@@ -18,7 +18,8 @@ describe("movie dialogue", () => {
     const longDescription = "The refrigerator stays in view. ".repeat(12) + "The hand leaves the bowl on the island.";
     const shots = Array.from({ length: 80 }, (_, i) => ({
       id: "shot-" + (i + 1), sequence: i + 1, durationSeconds: 6,
-      description: i === 79 ? longDescription : "Kitchen", dialogue: 'Mother, off camera: «أهلاً»', takes: [],
+      title: i === 79 ? "Setting the bowl down" : null,
+      description: i === 0 || i === 79 ? longDescription : "Kitchen", dialogue: 'Mother, off camera: «أهلاً»', takes: [],
     } as unknown as MovieShot));
     const movie = { language: "ar", characters: [{ id: "actor", name: "Mother", castVoiceId: "runway:v4:Maya" }],
       scenes: [{ id: "scene", sequence: 1, title: "Kitchen", shots }] } as unknown as MovieProject;
@@ -33,10 +34,12 @@ describe("movie dialogue", () => {
     await act(async () => root.render(<MovieDialogueRoom movie={movie} />));
     const picker = host.querySelector("details")!;
     const lastShot = Array.from(picker.querySelectorAll("button")).find(button => button.textContent?.startsWith("Shot 80"))!;
-    expect(lastShot.textContent).toContain(longDescription);
+    expect(lastShot.textContent).toBe("Shot 80 – Setting the bowl down");
+    expect(picker.textContent).not.toContain(longDescription);
+    expect(picker.querySelector("summary")?.textContent).toMatch(/^Shot 01 – The refrigerator.*…$/u);
     await act(async () => { picker.open = true; lastShot.click(); });
     expect(picker.open).toBe(false);
-    expect(picker.querySelector("summary")?.textContent).toContain(longDescription);
+    expect(picker.querySelector("summary")?.textContent).toBe("Shot 80 – Setting the bowl down");
     expect(api.getMovieShotDialogue).not.toHaveBeenCalled();
     const details = Array.from(host.querySelectorAll("details")).find(d => d.querySelector("summary")?.textContent?.startsWith("Dialogue & voice"))!;
     await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle")); });

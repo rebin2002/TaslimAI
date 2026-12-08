@@ -36,6 +36,7 @@ public sealed record MovieSceneShotPlanDto(
 public sealed class MovieStudioShotUpdateRequest
 {
     public bool PreserveAdvancedPlan { get; set; }
+    public string? Title { get; set; }
     public string Description { get; set; } = string.Empty;
     public string? Purpose { get; set; }
     public string? Subjects { get; set; }

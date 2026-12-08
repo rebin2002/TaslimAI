@@ -1,3 +1,4 @@
+import { movieShotName } from "@/lib/movieShotTitle";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Film, Search } from "lucide-react";
 import { useLocale } from "./LocaleProvider";
@@ -25,7 +26,7 @@ function makeIndex(board: MovieStoryboardProject) {
       const candidates = shot.candidates;
       const frame = candidates.find(c => c.id === shot.approvedCandidateId) ?? candidates[0];
       const asset = frame?.assetId ?? frame?.firstFrameAssetId;
-      const text = [shot.description, ...shot.continuityWarnings, ...Object.values(shot.cinematography).filter(v => typeof v === "string"),
+      const text = [shot.title ?? "", shot.description, ...shot.continuityWarnings, ...Object.values(shot.cinematography).filter(v => typeof v === "string"),
         ...photos.flatMap(photo => [photo?.propName, photo?.fileName]), ...candidates.map(c => c.label)];
       return { shot, asset, text: normalize(text.join(" ")) };
     }),
@@ -139,7 +140,7 @@ export function StoryboardNavigator({ board, storageKey, onTarget, renderShot }:
                 // eslint-disable-next-line @next/next/no-img-element -- private preview URLs use the existing Asset endpoint.
                 ? <img src={assetFileUrl(asset, true)} loading="lazy" alt="" /> : <Film size={19} aria-hidden="true" />}</span>
               <strong>{t("movieBody.shotLabel")} {pad(shot.sequence)}</strong>
-              <span className={styles.description}>{shot.description}</span>
+              <span className={styles.description}>{movieShotName(shot)}</span>
               <small>{shot.durationSeconds != null && <>{shot.durationSeconds}s · </>}{t("boardNav." + shot.approvalStatus)}</small>
             </button>;
           })}</div>
