@@ -1,5 +1,6 @@
 "use client";
 
+import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -45,6 +46,7 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
   ) => movieDeliveryText(locale, key, variables);
   const [assemblies, setAssemblies] = useState<MovieFinalAssembly[]>([]);
   const [profile, setProfile] = useState("hd-1080p");
+  const [includeSelectedDialogue, setIncludeSelectedDialogue] = useState(true);
   const [includeApprovedSoundtrackCues, setIncludeApprovedSoundtrackCues] =
     useState(false);
   const [busy, setBusy] = useState(false);
@@ -117,6 +119,7 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
       const created = await api.queueMovieFinalAssembly(project.id, {
         resolutionProfile: profile,
         includeApprovedSoundtrackCues,
+        ...(!includeSelectedDialogue && { includeSelectedDialogue: false }),
       });
       setAssemblies((current) => [created, ...current]);
       setMessage(text("assemblyQueued"));
@@ -262,6 +265,8 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
           ))}
         </div>
         <div className="movie-exports-actions">
+          <label className="movie-exports-soundtrack-toggle"><input type="checkbox" checked={includeSelectedDialogue}
+            onChange={e => setIncludeSelectedDialogue(e.target.checked)} /><span>{movieDialogueLabel(locale, "export")}</span></label>
           <label className="movie-exports-soundtrack-toggle">
             <input
               type="checkbox"

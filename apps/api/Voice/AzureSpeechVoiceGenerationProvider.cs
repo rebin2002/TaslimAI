@@ -63,7 +63,9 @@ public sealed class AzureSpeechVoiceGenerationProvider(
         if (!AudioFormats.TryGetValue(format, out var audioFormat))
             throw new VoiceProviderUnsupportedRequestException();
 
-        var voice = AzureSpeechVoiceMapping.Resolve(request.Language, request.VoiceStyle);
+        var voice = request.CastVoice is { } castVoice && request.CastLocale is { } locale
+            ? new AzureSpeechVoice(locale, castVoice, new Dictionary<string, string>())
+            : AzureSpeechVoiceMapping.Resolve(request.Language, request.VoiceStyle);
         if (voice is null)
             throw new VoiceLanguageUnsupportedException();
 

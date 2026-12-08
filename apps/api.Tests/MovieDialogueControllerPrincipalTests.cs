@@ -35,6 +35,8 @@ public sealed class MovieDialogueControllerPrincipalTests
 
         var actions = new Func<Task<IActionResult>>[]
         {
+            () => controller.ShotLines(Guid.NewGuid(), CancellationToken.None),
+            () => controller.Quote(Guid.NewGuid(), CancellationToken.None),
             () => controller.Get(Guid.NewGuid(), CancellationToken.None),
             () => controller.AddLine(Guid.NewGuid(), null!, CancellationToken.None),
             () => controller.QueueTake(Guid.NewGuid(), null!, CancellationToken.None),
@@ -48,6 +50,9 @@ public sealed class MovieDialogueControllerPrincipalTests
 
     private sealed class NeverCalledDialogueService : IMovieDialogueProductionService
     {
+        public Task<MovieDialogueQuote?> QuoteAsync(Guid userId, Guid lineId, CancellationToken cancellationToken) => throw new InvalidOperationException();
+        public Task<IReadOnlyList<MovieDialogueLineDto>?> GetShotAsync(Guid userId, Guid shotId, CancellationToken cancellationToken) => throw new InvalidOperationException();
+        public Task<MovieDialogueLineDto?> AddShotLineAsync(Guid userId, Guid shotId, MovieDialogueLineRequest request, CancellationToken cancellationToken) => throw new InvalidOperationException();
         public Task<MovieDialogueClipDto?> GetClipAsync(Guid userId, Guid clipId, CancellationToken cancellationToken) => throw new InvalidOperationException("Service must not be called.");
         public Task<MovieDialogueLineDto?> AddLineAsync(Guid userId, Guid clipId, MovieDialogueLineRequest request, CancellationToken cancellationToken) => throw new InvalidOperationException("Service must not be called.");
         public Task<MovieDialogueTakeResponse?> QueueTakeAsync(Guid userId, Guid lineId, MovieDialogueTakeRequest request, string? idempotencyKey, CancellationToken cancellationToken) => throw new InvalidOperationException("Service must not be called.");

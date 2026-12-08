@@ -181,6 +181,16 @@ public static class ProductionConfigurationValidator
     {
         if (!configuration.GetValue("MovieDialogueVoice:Enabled", false)) return;
         var movieProvider = configuration["MovieDialogueVoice:ProviderKey"]?.Trim().ToLowerInvariant();
+        if (movieProvider == "runway")
+        {
+            if (!configuration.GetValue("MovieVideo:Enabled", false)
+                || !string.Equals(configuration["MovieVideo:ProviderKey"]?.Trim(), "runway", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Runway dialogue requires the configured Runway movie provider.");
+            if (configuration.GetValue("MovieVideo:CreditUsd", 0.01m) <= 0m)
+                throw new InvalidOperationException("Runway dialogue requires a positive MovieVideo:CreditUsd.");
+            ValidateMovieVideo(configuration);
+            return;
+        }
         if (string.IsNullOrWhiteSpace(movieProvider) || movieProvider is "disabled" or "unconfigured" or "fake")
             throw new InvalidOperationException("Production MovieDialogueVoice:ProviderKey must select an approved configured voice provider.");
         if (!configuration.GetValue("VoiceGeneration:Enabled", false)

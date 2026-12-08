@@ -86,7 +86,7 @@ public sealed class OpenAiVoiceGenerationProvider(
         {
             model = settings.Model,
             input = request.Text,
-            voice = ResolveVoice(request.VoiceStyle),
+            voice = request.CastVoice ?? ResolveVoice(request.VoiceStyle),
             response_format = format,
             instructions = BuildInstructions(request),
         });

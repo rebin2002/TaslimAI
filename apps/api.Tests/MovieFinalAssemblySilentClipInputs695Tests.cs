@@ -161,6 +161,46 @@ public sealed class MovieFinalAssemblySilentClipInputs695Tests
     [LocalMediaFact]
     public Task Mixed_silent_and_sounded_selection_renders_preserving_embedded_audio_and_soundtrack_index() => RenderAcceptance(true, false);
 
+    [LocalMediaFact]
+    public async Task Selected_dialogue_follows_each_picture_take_with_a_line_at_the_end_of_the_movie()
+    {
+        // Run the same real mux/probe acceptance at full feature length on demand.
+        var slot = Environment.GetEnvironmentVariable("TASLIM_TWO_HOUR_DIALOGUE_TEST") == "1" ? 3600 : 2;
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            var picturePath = Path.Combine(folder.FullName, "silent.mp4");
+            var voicePath = Path.Combine(folder.FullName, "voice.wav");
+            await RunTool("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=32x32:r=1", "-t", slot.ToString(), "-c:v", "mpeg4", picturePath]);
+            await RunTool("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000", "-t", "1", voicePath]);
+            var picture = Guid.NewGuid();
+            var audio = Guid.NewGuid();
+            var request = ExecutionRequest([(picture, picturePath, 0m, slot), (picture, picturePath, 0m, slot)], []);
+            var timeline = request.Contract.Timeline.ToArray();
+            timeline[0] = timeline[0] with { TakeId = Guid.NewGuid(), Dialogue = [new(Guid.NewGuid(), audio, 0, 1000)] };
+            timeline[1] = timeline[1] with { TakeId = Guid.NewGuid(), Dialogue = [new(Guid.NewGuid(), audio, (slot - 1) * 1000, slot * 1000)] };
+            request = request with { Contract = request.Contract with { Timeline = timeline }, SourcePaths = new Dictionary<Guid, string> { [picture] = picturePath, [audio] = voicePath } };
+            var executor = new FfmpegMovieFinalAssemblyExecutor(Options.Create(new MovieFinalAssemblyOptions { Enabled = true, ProcessTimeoutSeconds = 360 }));
+            var result = await executor.ExecuteAsync(request, new Progress<int>(), CancellationToken.None);
+            Assert.Equal(slot * 2, result.DurationSeconds);
+            var path = Path.Combine(folder.FullName, "master.mp4");
+            await using (var stream = await result.OpenReadAsync(CancellationToken.None))
+            await using (var output = File.Create(path)) await stream.CopyToAsync(output);
+            Assert.True(await LevelAt(path, "0.2") > -40);
+            Assert.True(await LevelAt(path, (slot + 0.1m).ToString(CultureInfo.InvariantCulture)) < -65);
+            Assert.True(await LevelAt(path, (slot * 2 - 0.8m).ToString(CultureInfo.InvariantCulture)) > -40);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    private static async Task<double> LevelAt(string path, string seconds)
+    {
+        var sample = await RunTool("ffmpeg", ["-hide_banner", "-ss", seconds, "-i", path, "-t", "0.3", "-vn", "-af", "volumedetect", "-f", "null", "-"]);
+        var match = Regex.Match(sample.Error, @"mean_volume:\s*(-?[0-9.]+) dB");
+        Assert.True(match.Success);
+        return double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+    }
+
     private static FfmpegMovieFinalAssemblyExecutor CreateExecutor() => new(Options.Create(
         new MovieFinalAssemblyOptions { Enabled = true, ProcessTimeoutSeconds = 30 }));
 

@@ -466,6 +466,11 @@ public sealed class MovieProviderFakeFinalizationE2ETests : IClassFixture<MovieP
         Assert.Equal(expectedQc, assembly.QcStatus);
         Assert.Equal(2, assembly.TimelineItemCount);
         Assert.Equal(2, assembly.AudioMixInputCount);
+        using (var provenance = JsonDocument.Parse(assembly.ProvenanceJson!))
+        {
+            Assert.Empty(provenance.RootElement.GetProperty("dialogueTakeIds").EnumerateArray());
+            Assert.Contains(provenance.RootElement.GetProperty("audioAssetIds").EnumerateArray(), id => id.GetGuid() == selectedDialogueTake.AssetId);
+        }
         Assert.Contains(firstVideo.Take.Id, assembly.SourceTakeIds);
         Assert.Contains(secondVideo.Take.Id, assembly.SourceTakeIds);
 

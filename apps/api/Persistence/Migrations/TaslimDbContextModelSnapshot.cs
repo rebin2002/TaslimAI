@@ -3070,7 +3070,7 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Property<DateTime>("ProviderSpendReceiptLastCheckedAt")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("timestamp with time zone")
-                        .HasDefaultValue(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+                        .HasDefaultValue(new DateTime(1970, 1, 1, 0, 0, 0, 0, DateTimeKind.Utc));
 
                     b.Property<string>("ProviderSpendReceiptSource")
                         .HasMaxLength(40)
@@ -5770,6 +5770,10 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(4000)
                         .HasColumnType("character varying(4000)");
 
+                    b.Property<string>("CastVoiceId")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
                     b.Property<string>("ContinuityNotes")
                         .HasMaxLength(4000)
                         .HasColumnType("character varying(4000)");
@@ -6578,7 +6582,10 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Property<Guid?>("MovieCharacterId")
                         .HasColumnType("uuid");
 
-                    b.Property<Guid>("MovieClipId")
+                    b.Property<Guid?>("MovieClipId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("MovieShotId")
                         .HasColumnType("uuid");
 
                     b.Property<Guid?>("SelectedTakeId")
@@ -6621,7 +6628,13 @@ namespace Taslim.Api.Persistence.Migrations
 
                     b.HasIndex("MovieClipId", "Status");
 
-                    b.ToTable("MovieDialogueLines");
+                    b.HasIndex("MovieShotId", "Sequence")
+                        .IsUnique();
+
+                    b.ToTable("MovieDialogueLines", t =>
+                        {
+                            t.HasCheckConstraint("CK_MovieDialogueLines_Source", "((\"MovieClipId\" IS NULL) <> (\"MovieShotId\" IS NULL))");
+                        });
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.MovieDialogueTake", b =>
@@ -6657,10 +6670,13 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(20000)
                         .HasColumnType("character varying(20000)");
 
-                    b.Property<Guid>("MovieClipId")
+                    b.Property<Guid?>("MovieClipId")
                         .HasColumnType("uuid");
 
                     b.Property<Guid>("MovieDialogueLineId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ProviderTaskId")
                         .HasColumnType("uuid");
 
                     b.Property<DateTime?>("SelectedAt")
@@ -7156,6 +7172,172 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("MovieLocationGeographyVariants");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Movies.MovieMissingInsertDecision", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AfterShotId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AfterTimelineItemId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AnchorSelectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AnchorShotId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AnchorTakeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("AppliedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("AppliedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AppliedTimelineRevisionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ApprovedStoryRevisionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("BeforeShotId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("BeforeTimelineItemId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ContinuityAnchorJson")
+                        .IsRequired()
+                        .HasMaxLength(8000)
+                        .HasColumnType("character varying(8000)");
+
+                    b.Property<string>("ContractVersion")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Description")
+                        .IsRequired()
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)");
+
+                    b.Property<int>("DurationMilliseconds")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("GapId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("InsertType")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("character varying(30)");
+
+                    b.Property<Guid?>("LockedGuideRevisionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("MovieProjectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ProductionKitHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int?>("ProductionKitSchemaVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ProposalGroundingJson")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<Guid>("ProposalId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Purpose")
+                        .IsRequired()
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)");
+
+                    b.Property<string>("ReviewNote")
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<DateTime?>("ReviewedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ReviewedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("SceneId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ScreenDirectionAnchorJson")
+                        .IsRequired()
+                        .HasMaxLength(8000)
+                        .HasColumnType("character varying(8000)");
+
+                    b.Property<Guid?>("SelectedSelectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("SelectedTakeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("character varying(30)");
+
+                    b.Property<Guid?>("StorySceneId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("TimelineInMilliseconds")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("TimelineOutMilliseconds")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("TimelineRevisionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("TimelineRevisionNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("TrackId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AnchorSelectId");
+
+                    b.HasIndex("AnchorTakeId");
+
+                    b.HasIndex("AppliedByUserId");
+
+                    b.HasIndex("CreatedByUserId");
+
+                    b.HasIndex("ReviewedByUserId");
+
+                    b.HasIndex("TimelineRevisionId");
+
+                    b.HasIndex("MovieProjectId", "Status", "CreatedAt");
+
+                    b.HasIndex("MovieProjectId", "TimelineRevisionId", "ProposalId")
+                        .IsUnique();
+
+                    b.ToTable("MovieMissingInsertDecisions");
+                });
+
             modelBuilder.Entity("Taslim.Api.Movies.MovieProductionAssignment", b =>
                 {
                     b.Property<Guid>("Id")
@@ -7458,61 +7640,6 @@ namespace Taslim.Api.Persistence.Migrations
                         .IsUnique();
 
                     b.ToTable("MovieProductionKitReferences");
-                });
-
-            modelBuilder.Entity("Taslim.Api.Movies.MovieMissingInsertDecision", b =>
-                {
-                    b.Property<Guid>("Id").ValueGeneratedOnAdd().HasColumnType("uuid");
-                    b.Property<Guid?>("AfterShotId").HasColumnType("uuid");
-                    b.Property<Guid?>("AfterTimelineItemId").HasColumnType("uuid");
-                    b.Property<Guid?>("AppliedByUserId").HasColumnType("uuid");
-                    b.Property<DateTime?>("AppliedAt").HasColumnType("timestamp with time zone");
-                    b.Property<Guid?>("AppliedTimelineRevisionId").HasColumnType("uuid");
-                    b.Property<Guid?>("AnchorSelectId").HasColumnType("uuid");
-                    b.Property<Guid?>("AnchorShotId").HasColumnType("uuid");
-                    b.Property<Guid?>("AnchorTakeId").HasColumnType("uuid");
-                    b.Property<Guid?>("ApprovedStoryRevisionId").HasColumnType("uuid");
-                    b.Property<Guid?>("BeforeShotId").HasColumnType("uuid");
-                    b.Property<Guid?>("BeforeTimelineItemId").HasColumnType("uuid");
-                    b.Property<string>("ContinuityAnchorJson").IsRequired().HasMaxLength(8000).HasColumnType("character varying(8000)");
-                    b.Property<string>("ContractVersion").IsRequired().HasMaxLength(80).HasColumnType("character varying(80)");
-                    b.Property<Guid>("CreatedByUserId").HasColumnType("uuid");
-                    b.Property<DateTime>("CreatedAt").HasColumnType("timestamp with time zone");
-                    b.Property<string>("Description").IsRequired().HasMaxLength(2000).HasColumnType("character varying(2000)");
-                    b.Property<int>("DurationMilliseconds").HasColumnType("integer");
-                    b.Property<Guid>("GapId").HasColumnType("uuid");
-                    b.Property<string>("InsertType").IsRequired().HasMaxLength(30).HasColumnType("character varying(30)");
-                    b.Property<Guid?>("LockedGuideRevisionId").HasColumnType("uuid");
-                    b.Property<Guid>("MovieProjectId").HasColumnType("uuid");
-                    b.Property<Guid>("ProposalId").HasColumnType("uuid");
-                    b.Property<string>("ProposalGroundingJson").IsRequired().HasMaxLength(4000).HasColumnType("character varying(4000)");
-                    b.Property<string>("ProductionKitHash").HasMaxLength(64).HasColumnType("character varying(64)");
-                    b.Property<int?>("ProductionKitSchemaVersion").HasColumnType("integer");
-                    b.Property<string>("Purpose").IsRequired().HasMaxLength(2000).HasColumnType("character varying(2000)");
-                    b.Property<string>("ReviewNote").HasMaxLength(4000).HasColumnType("character varying(4000)");
-                    b.Property<DateTime?>("ReviewedAt").HasColumnType("timestamp with time zone");
-                    b.Property<Guid?>("ReviewedByUserId").HasColumnType("uuid");
-                    b.Property<Guid?>("SceneId").HasColumnType("uuid");
-                    b.Property<Guid?>("SelectedSelectId").HasColumnType("uuid");
-                    b.Property<Guid?>("SelectedTakeId").HasColumnType("uuid");
-                    b.Property<string>("ScreenDirectionAnchorJson").IsRequired().HasMaxLength(8000).HasColumnType("character varying(8000)");
-                    b.Property<string>("Status").IsRequired().HasMaxLength(30).HasColumnType("character varying(30)");
-                    b.Property<Guid?>("StorySceneId").HasColumnType("uuid");
-                    b.Property<int>("TimelineInMilliseconds").HasColumnType("integer");
-                    b.Property<int>("TimelineOutMilliseconds").HasColumnType("integer");
-                    b.Property<Guid>("TimelineRevisionId").HasColumnType("uuid");
-                    b.Property<int>("TimelineRevisionNumber").HasColumnType("integer");
-                    b.Property<Guid>("TrackId").HasColumnType("uuid");
-                    b.HasKey("Id");
-                    b.HasIndex("AnchorSelectId");
-                    b.HasIndex("AnchorTakeId");
-                    b.HasIndex("AppliedByUserId");
-                    b.HasIndex("CreatedByUserId");
-                    b.HasIndex("MovieProjectId", "Status", "CreatedAt");
-                    b.HasIndex("MovieProjectId", "TimelineRevisionId", "ProposalId").IsUnique();
-                    b.HasIndex("ReviewedByUserId");
-                    b.HasIndex("TimelineRevisionId");
-                    b.ToTable("MovieMissingInsertDecisions");
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.MovieProductionKitRevision", b =>
@@ -12272,8 +12399,12 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasOne("Taslim.Api.Movies.MovieClip", "MovieClip")
                         .WithMany("DialogueLines")
                         .HasForeignKey("MovieClipId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Cascade);
+
+                    b.HasOne("Taslim.Api.Movies.MovieShot", "MovieShot")
+                        .WithMany()
+                        .HasForeignKey("MovieShotId")
+                        .OnDelete(DeleteBehavior.Cascade);
 
                     b.HasOne("Taslim.Api.Movies.MovieDialogueTake", "SelectedTake")
                         .WithMany()
@@ -12283,6 +12414,8 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Navigation("MovieCharacter");
 
                     b.Navigation("MovieClip");
+
+                    b.Navigation("MovieShot");
 
                     b.Navigation("SelectedTake");
                 });
@@ -12302,8 +12435,7 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasOne("Taslim.Api.Movies.MovieClip", "MovieClip")
                         .WithMany()
                         .HasForeignKey("MovieClipId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Cascade);
 
                     b.HasOne("Taslim.Api.Movies.MovieDialogueLine", "DialogueLine")
                         .WithMany("Takes")
@@ -12517,6 +12649,39 @@ namespace Taslim.Api.Persistence.Migrations
                     b.Navigation("Sheet");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Movies.MovieMissingInsertDecision", b =>
+                {
+                    b.HasOne("Taslim.Api.Domain.ApplicationUser", "AppliedByUser")
+                        .WithMany()
+                        .HasForeignKey("AppliedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Taslim.Api.Domain.ApplicationUser", "CreatedByUser")
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Taslim.Api.Movies.MovieProject", "MovieProject")
+                        .WithMany()
+                        .HasForeignKey("MovieProjectId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Taslim.Api.Domain.ApplicationUser", "ReviewedByUser")
+                        .WithMany()
+                        .HasForeignKey("ReviewedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("AppliedByUser");
+
+                    b.Navigation("CreatedByUser");
+
+                    b.Navigation("MovieProject");
+
+                    b.Navigation("ReviewedByUser");
+                });
+
             modelBuilder.Entity("Taslim.Api.Movies.MovieProductionAssignment", b =>
                 {
                     b.HasOne("Taslim.Api.Domain.ApplicationUser", "AssignedByUser")
@@ -12617,32 +12782,6 @@ namespace Taslim.Api.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("Revision");
-                });
-
-            modelBuilder.Entity("Taslim.Api.Movies.MovieMissingInsertDecision", b =>
-                {
-                    b.HasOne("Taslim.Api.Domain.ApplicationUser", "AppliedByUser")
-                        .WithMany()
-                        .HasForeignKey("AppliedByUserId")
-                        .OnDelete(DeleteBehavior.SetNull);
-                    b.HasOne("Taslim.Api.Domain.ApplicationUser", "CreatedByUser")
-                        .WithMany()
-                        .HasForeignKey("CreatedByUserId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-                    b.HasOne("Taslim.Api.Movies.MovieProject", "MovieProject")
-                        .WithMany()
-                        .HasForeignKey("MovieProjectId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                    b.HasOne("Taslim.Api.Domain.ApplicationUser", "ReviewedByUser")
-                        .WithMany()
-                        .HasForeignKey("ReviewedByUserId")
-                        .OnDelete(DeleteBehavior.SetNull);
-                    b.Navigation("AppliedByUser");
-                    b.Navigation("CreatedByUser");
-                    b.Navigation("MovieProject");
-                    b.Navigation("ReviewedByUser");
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.MovieProductionKitRevision", b =>

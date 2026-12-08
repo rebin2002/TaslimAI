@@ -1,5 +1,7 @@
 "use client";
 
+import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
+import { MovieShotDialogue } from "./MovieShotDialogue";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
@@ -386,7 +388,7 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
   const approvedTake = item.takes.find((take) => take.status === "Approved" || take.status === "Selected") ?? null;
   const sourceImageFailed = item.pendingKeyframe?.execution?.status === "Failed";
   const masterAllowed = Boolean(item.selectedTake && (approvedTake || item.finalTake));
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const renderIntent = productionIntentForTier(selectedTier);
   const renderTarget = { shotId: shot.id, sourceVersionId: item.motion?.id ?? "", previousRenderId: item.render?.id ?? null, ...renderIntent };
   const savedRender = useSyncExternalStore(submitRender.subscribe, () => submitRender.status(renderTarget), () => "none");
@@ -404,6 +406,7 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
       version={phase ? item.render : null} />}
     {canCreateTake && output && !pendingSubmission && <video className="movie-production-output" controls preload="metadata"
       aria-label={t("movieRender.preview")} src={assetFileUrl(output, true)} />}
+    {output && (shot.dialogue || shot.narration) && <p>{movieDialogueLabel(locale, "picture")}</p>}
     {sourceStoryboard && <MovieSourceFrameControls movie={movie} item={item} disabled={Boolean(busyKey)}
       onAction={onAction} adapter={adapter} />}
     <div className="movie-production-shot-actions" aria-label={`Actions for shot ${shot.sequence}`}>
@@ -416,6 +419,7 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
         <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:recover-output`, () => adapter.recoverOutput(item.render!.id))}>{t("movieBody.production.recoverClip")}</button>}
       {renderFailed && <><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:regenerate`, onRegenerate)}><RefreshCw size={14} /> Regenerate failed pass</button><span className="movie-production-inline-recovery"><AlertTriangle size={13} /> Review the pass note before retrying.</span></>}
     </div>
+    <MovieShotDialogue shot={shot} movie={movie} picture={item.selectedTake?.assetId ?? output} />
     {item.versions.length > 0 && <details className="movie-production-history"><summary><TimerReset size={14} /> Show saved pass history <span>{item.versions.length}</span></summary><div>{item.versions.map((version) => <ProductionHistoryRow key={version.id} version={version} />)}</div></details>}
     <div className="movie-production-take-review"><div className="movie-production-take-heading"><div><span className="movie-workspace-kicker">Candidate takes</span><h5>Review, approve, then select one</h5></div><span>{item.takes.length} saved</span></div>{item.takes.length ? item.takes.map((take) => <CandidateTakeRow key={take.id} take={take} busyKey={busyKey} adapter={adapter} onAction={onAction} shotId={shot.id} />) : <div className="movie-production-subtle-empty"><Film size={15} /><span>A candidate take appears only after a real pass is saved. Nothing is simulated.</span></div>}</div>
   </article>;

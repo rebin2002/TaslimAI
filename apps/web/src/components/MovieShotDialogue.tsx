@@ -1,0 +1,180 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProject, type MovieShot } from "@/lib/api";
+import { useLocale } from "./LocaleProvider";
+import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
+import { assetFileUrl } from "@/lib/apiBase";
+
+function useLabels() {
+  const { locale } = useLocale();
+  return useCallback((key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(locale, key), [locale]);
+}
+
+export function MovieCastVoicePicker({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const label = useLabels();
+  const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    void Promise.resolve().then(() => api.getMovieCastVoices()).then(c => { if (live) setCatalog(c); })
+      .catch(() => { if (live) setError(label("catalogDown")); });
+    return () => { live = false; };
+  }, [label]);
+  return <label>{label("castVoice")}<select value={value} onChange={event => onChange(event.target.value)} disabled={!catalog}>
+    <option value="">{label("pick")}</option>
+    {value && !catalog?.voices.some(v => v.id === value) && <option value={value}>{value}</option>}
+    {catalog?.voices.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+  </select><small>{error || label("castHelp")}</small></label>;
+}
+
+export function MovieDialogueRoom({ movie }: { movie: MovieProject }) {
+  const label = useLabels();
+  const [sceneId, setScene] = useState("");
+  const [shotId, setShot] = useState("");
+  const scene = movie.scenes.find(s => s.id === sceneId) ?? movie.scenes[0];
+  const shot = scene?.shots.find(s => s.id === shotId) ?? scene?.shots[0];
+  if (!scene) return null;
+  return <section className="movie-workspace-section"><h3>{label("room")}</h3><div className="movie-cast-form-grid">
+    <label>{label("scene")}<select value={scene.id} onChange={e => { setScene(e.target.value); setShot(""); }}>{movie.scenes.map(s => <option key={s.id} value={s.id}>{s.sequence} · {s.title}</option>)}</select></label>
+    <label>{label("shot")}<select value={shot?.id ?? ""} onChange={e => setShot(e.target.value)}>{scene.shots.map(s => <option key={s.id} value={s.id}>{s.sequence} · {s.description.slice(0, 65)}</option>)}</select></label>
+  </div>{shot && <MovieShotDialogue key={shot.id} movie={movie} shot={shot} />}</section>;
+}
+
+export function MovieShotDialogue({ movie, shot, picture }: { movie: MovieProject; shot: MovieShot; picture?: string | null }) {
+  const label = useLabels();
+  const [open, setOpen] = useState(false);
+  return <details className="movie-production-history" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>{label("panel")}{shot.dialogue || shot.narration ? " · " + label("scripted") : ""}</summary>
+    {open && <DialogueEditor key={shot.id} movie={movie} shot={shot} picture={picture ?? shot.takes?.find(t => t.selectedAt)?.assetId} />}
+  </details>;
+}
+
+function initialLine(shot: MovieShot) {
+  const script = (shot.dialogue || shot.narration || "").trim();
+  const match = /^([^«“"]{0,160}):\s*[«“"]([^«»“”"]+)[»”"]\s*$/u.exec(script);
+  return { text: match?.[2] || script, notes: match?.[1] || "" };
+}
+
+function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: MovieShot; picture?: string | null }) {
+  const label = useLabels();
+  const seed = initialLine(shot);
+  const [text, setText] = useState(seed.text);
+  const [notes, setNotes] = useState(seed.notes);
+  const [character, setCharacter] = useState("");
+  const [lang, setLang] = useState(({ arabic: "ar", english: "en", chinese: "zh", kurdish: "ku" } as Record<string, string>)[movie.language.toLowerCase()] ?? movie.language.split("-")[0].toLowerCase());
+  const [start, setStart] = useState(0);
+  const [end, setEnd] = useState(shot.durationSeconds || 5);
+  const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
+  const [lines, setLines] = useState<MovieDialogueLine[]>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [quote, setQuote] = useState<{ line: string; usd: number; voice: string }>();
+  const [revision, setRevision] = useState(0);
+  const pendingSave = useRef({ signature: "", key: "" });
+  const jobKeys = useRef(new Map<string, string>());
+  const active = lines?.some(l => l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status)));
+  useEffect(() => {
+    let live = true;
+    void api.getMovieCastVoices().then(c => { if (live) setCatalog(c); }).catch(e => { if (live) setError(String(e.message)); });
+    return () => { live = false; };
+  }, [label]);
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const result = await api.getMovieShotDialogue(shot.id);
+        if (live) setLines(result);
+      } catch (e) { if (live) setError(e instanceof Error ? e.message : label("loadError")); }
+      if (live && active) timer = setTimeout(refresh, 3500);
+    }
+    void refresh();
+    return () => { live = false; clearTimeout(timer); };
+  }, [shot.id, revision, active, label]);
+
+  const operate = async (action: () => Promise<void>) => {
+    setBusy(true); setError("");
+    try { await action(); setRevision(i => i + 1); }
+    catch (e) { setError(e instanceof Error ? e.message : label("failed")); }
+    finally { setBusy(false); }
+  };
+  async function save() {
+    const input = { movieCharacterId: character, speakerName: "", language: lang, text: text.trim(), startMilliseconds: Math.round(start * 1000), endMilliseconds: Math.round(end * 1000), deliveryNotes: notes.trim() };
+    const signature = JSON.stringify(input);
+    if (signature !== pendingSave.current.signature) pendingSave.current = { signature, key: crypto.randomUUID() };
+    await api.addMovieShotDialogue(shot.id, { ...input, lineId: pendingSave.current.key });
+    pendingSave.current = { signature: "", key: "" }; setText(""); setNotes("");
+  }
+  async function price(line: string) {
+    const result = await api.quoteMovieDialogue(line);
+    if (!result.estimatedUsd || !result.castVoiceId) throw new Error(label("noPrice"));
+    setQuote({ line, usd: result.estimatedUsd, voice: result.castVoiceId });
+  }
+  async function generate(line: string, usd: number, voice: string) {
+    const key = jobKeys.current.get(line) ?? crypto.randomUUID();
+    jobKeys.current.set(line, key);
+    await api.queueMovieDialogueTake(line, { maximumEstimatedUsd: usd, expectedCastVoiceId: voice }, key);
+    jobKeys.current.delete(line); setQuote(undefined);
+  }
+  const assigned = (id: string | null) => movie.characters.find(c => c.id === id)?.castVoiceId;
+  return <section className="movie-workspace-section"><p>{label("instructions")}</p>
+    <div className="movie-cast-form-grid"><label>{label("speaker")}<select value={character} onChange={e => setCharacter(e.target.value)}><option value="">{label("chooseActor")}</option>
+      {movie.characters.map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select></label>
+    <label>{label("language")}<select value={lang} onChange={e => setLang(e.target.value)}><option value="">{label("chooseLanguage")}</option>
+      {(catalog?.languages ?? ["en", "ar"]).map(l => <option key={l} value={l}>{l}</option>)}</select></label>
+    <label>{label("words")}<textarea dir="auto" value={text} onChange={e => setText(e.target.value)} /></label>
+    <label>{label("notes")}<textarea dir="auto" value={notes} onChange={e => setNotes(e.target.value)} /></label>
+    <label>{label("start")}<input type="number" step="0.001" min="0" value={start} onChange={e => setStart(e.target.valueAsNumber)} /></label>
+    <label>{label("end")}<input type="number" step="0.001" min="0" max={shot.durationSeconds || undefined} value={end} onChange={e => setEnd(e.target.valueAsNumber)} /></label></div>
+    <button type="button" className="movie-workspace-button" disabled={busy || !catalog?.languages.includes(lang) || !character || !text.trim() || !(start >= 0 && end > start) || (!!shot.durationSeconds && end > shot.durationSeconds)} onClick={() => void operate(save)}>{label("save")}</button>
+    {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(i => i+1)}>{label("retry")}</button></p>}
+    {picture && lines?.some(l => l.selectedTakeId) && <VoicedPreview picture={picture} lines={lines} />}
+    {!lines && <p role="status">{label("loading")}</p>}
+    {lines?.map(l => <section key={l.id} className="movie-workspace-section"><strong>{l.speakerName} · {l.startMilliseconds / 1000}–{l.endMilliseconds / 1000}s</strong><p dir="auto">{l.text}</p>
+      {l.takes.map(t => <div key={t.id}><span>{t.label} · {t.status}</span>
+        {t.assetId && <audio controls preload="none" src={assetFileUrl(t.assetId, true)} aria-label={l.speakerName + " " + t.label} />}
+        {t.status === "Succeeded" && <button type="button" className="movie-workspace-button" disabled={busy} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}
+        {t.status === "Approved" && <button type="button" className="movie-workspace-button" disabled={busy} onClick={() => void operate(async () => { await api.selectMovieDialogueTake(t.id); })}>{label("select")}</button>}</div>)}
+      {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
+        quote?.line === l.id ? <><button type="button" className="movie-workspace-button is-primary" disabled={busy} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? quote.voice} · USD {quote.usd}</button><button type="button" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button></> :
+        <button type="button" className="movie-workspace-button" disabled={busy || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
+    </section>)}</section>;
+}
+
+function VoicedPreview({ picture, lines }: { picture: string; lines: MovieDialogueLine[] }) {
+  const label = useLabels();
+  const player = useRef<HTMLVideoElement>(null);
+  const tracks = useRef(new Map<string, HTMLAudioElement>());
+  const [blocked, setBlocked] = useState(false);
+  const selected = lines.flatMap(line => {
+    const take = line.takes.find(t => t.id === line.selectedTakeId);
+    return take?.assetId ? [{ line, asset: take.assetId }] : [];
+  });
+  function synchronize() {
+    const video = player.current;
+    if (!video) return;
+    for (const { line } of selected) {
+      const audio = tracks.current.get(line.id);
+      if (!audio) continue;
+      const offset = video.currentTime - line.startMilliseconds / 1000;
+      if (video.paused || video.seeking || offset < 0 || video.currentTime >= line.endMilliseconds / 1000 || offset >= audio.duration) {
+        audio.pause();
+        continue;
+      }
+      if (Math.abs(audio.currentTime - offset) > 0.15) audio.currentTime = offset;
+      audio.muted = video.muted;
+      audio.volume = video.volume;
+      audio.playbackRate = video.playbackRate;
+      if (audio.paused) void audio.play().catch(() => setBlocked(true));
+    }
+  }
+  return <section><h4>{label("preview")}</h4>
+    <video ref={player} className="movie-production-output" controls preload="metadata" src={assetFileUrl(picture, true)}
+      onPlay={synchronize} onTimeUpdate={synchronize} onSeeking={synchronize} onSeeked={synchronize} onPause={synchronize}
+      onEnded={synchronize} onVolumeChange={synchronize} onRateChange={synchronize} />
+    {selected.map(({ line, asset }) => <audio key={line.id + asset} aria-hidden="true" preload="metadata" src={assetFileUrl(asset, true)}
+      ref={element => { if (element) tracks.current.set(line.id, element); else tracks.current.delete(line.id); }} />)}
+    {blocked && <p role="status">{label("audioPlayError")}</p>}
+  </section>;
+}
