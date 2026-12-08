@@ -1583,7 +1583,7 @@ export type MovieDialogueTake = {
   selectedAt: string | null;
   approvals: { id: string; userId: string; decision: string; comment: string | null; createdAt: string }[];
 };
-export type MovieCastVoiceCatalog = { available: boolean; voices: { id: string; label: string; locale: string | null }[]; languages: string[] };
+export type MovieCastVoiceCatalog = { privateVoices?: { id: string; label: string; status: "ready" | "processing" | "failed" }[]; canCreatePrivateVoice?: boolean; available: boolean; voices: { id: string; label: string; locale: string | null }[]; languages: string[] };
 export type MovieDialogueLine = {
   id: string;
   movieClipId: string | null;
@@ -2109,6 +2109,13 @@ export const api = {
   deleteMovieCaptionCue: (cueId: string) => request<void>(`/api/movie-studio/caption-cues/${cueId}`, { method: "DELETE" }, true),
   movieCaptionExportUrl: (trackId: string, format = "srt") => `${API_URL}/api/movie-studio/caption-tracks/${trackId}/export?format=${encodeURIComponent(format)}`,
   // Dialogue lines and takes.
+  quoteMoviePrivateVoice: (movieId: string) => request<{maximumUsd: number}>(`/api/movie-studio/private-voices/quote?movieId=${encodeURIComponent(movieId)}`),
+  createMoviePrivateVoice: (movieId: string, requestId: string, name: string, maximumUsd: number, sample: Blob) => {
+    const form = new FormData();
+    form.set("movieId", movieId); form.set("requestId", requestId); form.set("name", name);
+    form.set("maximumUsd", String(maximumUsd)); form.set("consent", "true"); form.set("sample", sample, "voice.wav");
+    return requestForm<{ id: string }>("/api/movie-studio/private-voices", form, true);
+  },
   getMovieCastVoices: () => request<MovieCastVoiceCatalog>("/api/movie-studio/dialogue/voices"),
   getMovieShotDialogue: (shotId: string) => request<MovieDialogueLine[]>(`/api/movie-studio/shots/${shotId}/dialogue`),
   addMovieShotDialogue: (shotId: string, input: { lineId: string; movieCharacterId: string; speakerName: string; language: string; text: string; startMilliseconds: number; endMilliseconds: number; deliveryNotes: string }) => request<MovieDialogueLine>(`/api/movie-studio/shots/${shotId}/dialogue`, { method: "POST", body: JSON.stringify(input) }, true),

@@ -1,6 +1,116 @@
 import type { Locale } from "./i18n";
 
 const labels = {
+  "playSample": {
+    "en": "Play sample",
+    "ar": "تشغيل العينة",
+    "ku": "لێدانی نموونە"
+  },
+  "stopSample": {
+    "en": "Stop sample",
+    "ar": "إيقاف العينة",
+    "ku": "وەستاندنی نموونە"
+  },
+  "sampleFailed": {
+    "en": "The sample could not play. Try again.",
+    "ar": "تعذّر تشغيل العينة. حاول مرة أخرى.",
+    "ku": "نموونەکە لێ نەدرا. دووبارە هەوڵ بدەوە."
+  },
+  "privateVoice": {
+    "en": "Private voice",
+    "ar": "صوت خاص",
+    "ku": "دەنگی تایبەت"
+  },
+  "stockVoices": {
+    "en": "Preset voices",
+    "ar": "الأصوات الجاهزة",
+    "ku": "دەنگە ئامادەکان"
+  },
+  "myVoices": {
+    "en": "My private voices",
+    "ar": "أصواتي الخاصة",
+    "ku": "دەنگە تایبەتەکانم"
+  },
+  "voiceFailed": {
+    "en": "Creation failed",
+    "ar": "تعذّر الإنشاء",
+    "ku": "دروستکردن سەرکەوتوو نەبوو"
+  },
+  "processingVoice": {
+    "en": "Preparing",
+    "ar": "قيد التجهيز",
+    "ku": "لە ئامادەکردندایە"
+  },
+  "processingHint": {
+    "en": "Preparing your private voice. It will appear in My private voices when ready.",
+    "ar": "يجري تجهيز صوتك. سيظهر في «أصواتي الخاصة» عندما يصبح جاهزاً.",
+    "ku": "دەنگە تایبەتەکەت ئامادە دەکرێت و لە دەنگە تایبەتەکانم دەردەکەوێت."
+  },
+  "addVoice": {
+    "en": "Add private voice",
+    "ar": "إضافة صوت خاص",
+    "ku": "زیادکردنی دەنگی تایبەت"
+  },
+  "voiceName": {
+    "en": "Voice name",
+    "ar": "اسم الصوت",
+    "ku": "ناوی دەنگ"
+  },
+  "recordingHelp": {
+    "en": "Upload an MP3 or record 10–90 seconds of clear speech. Only your account can cast this voice.",
+    "ar": "ارفع ملف MP3 أو سجّل كلاماً واضحاً لمدة 10 إلى 90 ثانية. استخدام الصوت متاح لحسابك فقط.",
+    "ku": "فایلێکی MP3 هەڵبگرە یان ١٠ تا ٩٠ چرکە قسەی ڕوون تۆمار بکە. تەنها هەژمارەکەت دەتوانێت ئەم دەنگە بەکاربهێنێت."
+  },
+  "uploadVoice": {
+    "en": "Upload recording",
+    "ar": "رفع تسجيل",
+    "ku": "بارکردنی تۆمار"
+  },
+  "recordVoice": {
+    "en": "Record with microphone",
+    "ar": "التسجيل بالميكروفون",
+    "ku": "تۆمارکردن بە مایکرۆفۆن"
+  },
+  "stopRecording": {
+    "en": "Stop recording",
+    "ar": "إيقاف التسجيل",
+    "ku": "وەستاندنی تۆمار"
+  },
+  "recording": {
+    "en": "Recording…",
+    "ar": "جارٍ التسجيل…",
+    "ku": "تۆمار دەکرێت…"
+  },
+  "yourSample": {
+    "en": "Your voice sample",
+    "ar": "عيّنة صوتك",
+    "ku": "نموونەی دەنگەکەت"
+  },
+  "voiceConsent": {
+    "en": "I own this voice or have the speaker’s permission to send this recording to Runway and create a private voice.",
+    "ar": "هذا صوتي أو لدي إذن المتحدث لإرسال التسجيل إلى Runway وإنشاء صوت خاص.",
+    "ku": "ئەم دەنگە هی منە یان مۆڵەتی قسەکەرم هەیە بۆ ناردنی تۆمارەکە بۆ Runway و دروستکردنی دەنگێکی تایبەت."
+  },
+  "voicePrice": {
+    "en": "Review creation price",
+    "ar": "عرض تكلفة إنشاء الصوت",
+    "ku": "بینینی نرخی دروستکردن"
+  },
+  "confirmVoice": {
+    "en": "Confirm and create voice",
+    "ar": "تأكيد وإنشاء الصوت",
+    "ku": "پشتڕاستکردنەوە و دروستکردنی دەنگ"
+  },
+  "invalidRecording": {
+    "en": "Choose a playable recording with 10–90 seconds of speech, up to 32 MB.",
+    "ar": "اختر تسجيلاً قابلاً للتشغيل مدته 10 إلى 90 ثانية وحجمه حتى 32 ميغابايت.",
+    "ku": "تۆمارێکی ١٠ تا ٩٠ چرکە هەڵبژێرە، تا ٣٢ مێگابایت."
+  },
+  "microphoneError": {
+    "en": "Microphone unavailable. Allow microphone access or upload an audio file.",
+    "ar": "تعذّر استخدام الميكروفون. اسمح بالوصول إليه أو ارفع ملفاً صوتياً.",
+    "ku": "مایکرۆفۆن بەردەست نییە. مۆڵەت بدە یان فایلێکی دەنگی هەڵبگرە."
+  },
   "castVoice": {
     "en": "Character voice",
     "ar": "صوت الشخصية",

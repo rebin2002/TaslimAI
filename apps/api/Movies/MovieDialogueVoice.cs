@@ -171,7 +171,7 @@ public sealed record MovieDialogueVoiceProviderRequest(
     string? DeliveryNotes,
     Guid? MovieProjectId = null,
     string? CastVoiceId = null,
-    Guid? MovieShotId = null, Guid? TakeId = null);
+    Guid? MovieShotId = null, Guid? TakeId = null, Guid? UserId = null);
 
 public sealed record MovieDialogueVoiceProviderUsage(
     string ModelKey,
@@ -271,7 +271,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
         var started = DateTime.UtcNow;
         var generated = await provider.GenerateAsync(new MovieDialogueVoiceProviderRequest(
             input.MovieDialogueLineId, input.MovieClipId, input.MovieCharacterId, input.SpeakerName, input.Text, input.Language,
-            input.StartMilliseconds, input.EndMilliseconds, input.DeliveryNotes, input.MovieProjectId, input.CastVoiceId, input.MovieShotId, input.MovieDialogueTakeId), cancellationToken);
+            input.StartMilliseconds, input.EndMilliseconds, input.DeliveryNotes, input.MovieProjectId, input.CastVoiceId, input.MovieShotId, input.MovieDialogueTakeId, job.CreatedByUserId), cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         var usage = new AiUsageMetadata(
             provider.Key,
@@ -526,8 +526,10 @@ public sealed class MovieDialogueProductionService(
         var line = await db.MovieDialogueLines.AsNoTracking().Include(l => l.MovieShot!).ThenInclude(s => s.Scene).ThenInclude(s => s.MovieProject)
             .Include(l => l.MovieClip!).ThenInclude(c => c.MovieProject).SingleOrDefaultAsync(l => l.Id == lineId, cancellationToken);
         if (line is null || !await authorization.CanAsync(userId, line.Project.Id, MovieOperationalActions.Generate, cancellationToken)) return null;
-        var estimate = await GetTakeEstimateAsync(line.Project.WorkspaceId, line.Text.Length, cancellationToken);
         var castVoice = await GetCastVoiceAsync(line, cancellationToken);
+        if (MoviePrivateVoices.IsPrivate(castVoice) && await MoviePrivateVoices.ResolveAsync(db, userId, castVoice, cancellationToken) is null)
+            return new MovieDialogueQuote(null, null);
+        var estimate = await GetTakeEstimateAsync(line.Project.WorkspaceId, line.Text.Length, cancellationToken);
         return new MovieDialogueQuote(estimate?.AmountUsd, castVoice);
     }
 
@@ -577,7 +579,7 @@ public sealed class MovieDialogueProductionService(
             throw new MovieDialogueValidationException("MOVIE_CAST_VOICE_REQUIRED", "Review the current character voice and estimate before generating.");
         if (options.Value.ProviderKey == "runway" && !RunwayMovieDialogueProvider.Languages.Contains(line.Language))
             throw new MovieDialogueValidationException("MOVIE_CAST_LANGUAGE_UNAVAILABLE", "The cast voice does not support this language.");
-        if (castVoiceId is not null && MovieCastVoices.Find(castVoiceId)?.Supports(options.Value.ProviderKey, line.Language) != true)
+        if (castVoiceId is not null && (await MoviePrivateVoices.ResolveAsync(db, userId, castVoiceId, cancellationToken))?.Supports(options.Value.ProviderKey, line.Language) != true)
             throw new MovieDialogueValidationException("MOVIE_CAST_VOICE_UNAVAILABLE", "The assigned character voice is unavailable for this provider or language. Review the cast before generating.");
         var quote = await GetTakeEstimateAsync(line.Project.WorkspaceId, line.Text.Length, cancellationToken);
         if (request.MaximumEstimatedUsd.HasValue && (quote?.AmountUsd is not decimal amount || amount <= 0 || amount > request.MaximumEstimatedUsd.Value))

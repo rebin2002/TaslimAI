@@ -94,6 +94,7 @@ public static class GenerationJobTypes
     public const string MusicGenerate = "music.generate";
     public const string VoiceGenerate = "voice.generate";
     public const string MovieDialogueVoiceGenerate = "movie.dialogue.voice.generate";
+    public const string MovieVoiceEnroll = "voice.private.enroll";
     public const string MovieSoundGenerate = "movie.sound.generate";
 
     public static readonly IReadOnlySet<string> MovieDialogueVoiceTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -119,6 +120,7 @@ public static class GenerationJobTypes
         MusicGenerate,
         VoiceGenerate,
         MovieDialogueVoiceGenerate,
+        MovieVoiceEnroll,
         MovieSoundGenerate,
     };
 }

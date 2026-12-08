@@ -106,6 +106,7 @@ const harness = vi.hoisted(() => ({
   t: (key: string) => key,
   api: {
     getMovieCast: vi.fn(),
+    getMovieCastVoices: vi.fn().mockResolvedValue({ available: true, voices: [], languages: [] }),
     getMovieCharacterDetail: vi.fn(),
     listAssets: vi.fn(),
   },

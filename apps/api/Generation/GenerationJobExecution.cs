@@ -702,6 +702,8 @@ public sealed class GenerationJobService(
 
     public async Task<GenerationJob> CreateAsync(Guid userId, CreateGenerationJobRequest request, CancellationToken cancellationToken = default, string? idempotencyKey = null, string? requestId = null, Guid? retryOfJobId = null)
     {
+        if (string.Equals(request.JobType.Trim(), GenerationJobTypes.MovieVoiceEnroll, StringComparison.OrdinalIgnoreCase) && !request.PrivateVoiceEnrollment)
+            throw new GenerationJobForbiddenException();
         if (!GenerationJobTypes.Supported.Contains(request.JobType.Trim()))
             throw new GenerationJobValidationException(GenerationJobErrorCodes.TypeNotSupported, "This job type is not available.");
         if (!await access.IsMemberAsync(userId, request.WorkspaceId, cancellationToken))
@@ -1689,6 +1691,8 @@ public sealed class GenerationJobService(
         if (input is null || input.MovieProjectId == Guid.Empty || !(input.MovieClipId.HasValue ^ input.MovieShotId.HasValue)
             || input.MovieDialogueLineId == Guid.Empty || input.MovieDialogueTakeId == Guid.Empty)
             throw new GenerationJobValidationException(GenerationJobErrorCodes.MovieDialogueVoiceRequestInvalid, "The dialogue voice target is invalid.");
+        if (MoviePrivateVoices.IsPrivate(input.CastVoiceId) && await MoviePrivateVoices.ResolveAsync(db, userId, input.CastVoiceId, cancellationToken) is null)
+            throw new GenerationJobForbiddenException();
         var movie = await db.MovieDialogueLines.Where(l => l.Id == input.MovieDialogueLineId && l.MovieClipId == input.MovieClipId
                 && l.MovieShotId == input.MovieShotId)
             .Select(l => l.MovieShotId.HasValue ? l.MovieShot!.Scene.MovieProject : l.MovieClip!.MovieProject).SingleOrDefaultAsync(cancellationToken);
@@ -2017,7 +2021,8 @@ public sealed class GenerationJobService(
     // Presentation and Social jobs keep the intentional workspace-sharing surface.
     private static bool IsPrivateExecutionRecord(GenerationJob job, Guid userId) =>
         job.CreatedByUserId != userId
-        && (string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
+        && (string.Equals(job.JobType, GenerationJobTypes.MovieVoiceEnroll, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(job.JobType, GenerationJobTypes.ResearchGenerate, StringComparison.OrdinalIgnoreCase)
             || IsUnscopedPresentationExportRecord(job)
             || IsUnscopedSocialRecord(job));
 
@@ -3670,7 +3675,11 @@ public sealed class GenerationJobWorker(
                 }
             }
             AttachAssetRepresentations(publications);
-            if (!publications.Any(item => item.Asset is not null))
+            // A trained account voice is itself the deliverable. Publishing its source audio as a workspace asset would share it.
+            var privateVoiceReady = claimedJob.JobType == GenerationJobTypes.MovieVoiceEnroll
+                && await db.Set<MovieAccountVoice>().AsNoTracking().AnyAsync(v => v.JobId == claimedJob.Id
+                    && v.UserId == claimedJob.CreatedByUserId && v.Ready && v.ProviderVoiceId != null, stoppingToken);
+            if (!privateVoiceReady && !publications.Any(item => item.Asset is not null))
                 throw new GenerationNoBillableAssetException(providerUsage);
             var resultJson = AddPublishedAssetReference(result.ResultJson, publications);
             expectedPublicationResultJson = resultJson;
