@@ -33,7 +33,8 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
         var personal = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.UserId == userId)
             .OrderBy(v => v.Name).Select(v => new { v.Id, v.Name, v.Ready, Status = v.Job == null ? (GenerationJobStatus?)null : v.Job.Status }).ToListAsync(token);
         var library = personal.Select(v => new { id = MoviePrivateVoices.Prefix + v.Id, label = v.Name,
-            status = v.Ready ? "ready" : v.Status is GenerationJobStatus.Failed or GenerationJobStatus.Cancelled || v.Status is null ? "failed" : "processing" });
+            status = v.Status == GenerationJobStatus.Succeeded && v.Ready ? "ready"
+                : v.Status is GenerationJobStatus.Pending or GenerationJobStatus.Queued or GenerationJobStatus.Running ? "processing" : "failed" });
         return Ok(new { available, voices, privateVoices = library, canCreatePrivateVoice = available && catalogProvider == "runway", languages = catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
     }
 

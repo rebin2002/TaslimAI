@@ -46,7 +46,8 @@ public static class MoviePrivateVoices
     {
         if (!IsPrivate(id)) return MovieCastVoices.Find(id);
         if (!Guid.TryParseExact(id![Prefix.Length..], "D", out var key)) return null;
-        var row = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.Id == key && v.UserId == userId && v.Ready && v.ProviderVoiceId != null)
+        var row = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.Id == key && v.UserId == userId && v.Ready && v.ProviderVoiceId != null
+                && v.Job != null && v.Job.Status == GenerationJobStatus.Succeeded)
             .Select(v => new { v.Name, v.ProviderVoiceId }).SingleOrDefaultAsync(token);
         return row is null ? null : new MovieCastVoice(Prefix + key, "runway", row.ProviderVoiceId!.Value.ToString(), row.Name);
     }

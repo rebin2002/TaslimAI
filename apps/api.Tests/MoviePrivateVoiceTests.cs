@@ -18,6 +18,9 @@ public sealed class MoviePrivateVoiceTests
     {
         public readonly Guid RemoteId = Guid.NewGuid();
         public int Creates;
+        public readonly TaskCompletionSource AllowReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Guid speech = Guid.NewGuid();
+        public int Syntheses;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/v1/voices")
@@ -27,8 +30,21 @@ public sealed class MoviePrivateVoiceTests
                 Assert.StartsWith("data:audio/wav;base64,", body.GetProperty("from").GetProperty("audio").GetString());
                 return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { id = RemoteId }) };
             }
+            if (request.RequestUri!.AbsolutePath == "/v1/text_to_speech")
+            {
+                var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: token);
+                Assert.Equal("custom", payload.GetProperty("voice").GetProperty("type").GetString());
+                Assert.Equal(RemoteId, payload.GetProperty("voice").GetProperty("id").GetGuid());
+                Syntheses++;
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { id = speech }) };
+            }
+            if (request.RequestUri.AbsolutePath == "/v1/tasks/" + speech)
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { id = speech, status = "SUCCEEDED", output = new[] { "https://1.1.1.1/dialogue.wav" } }) };
+            if (request.RequestUri.AbsolutePath == "/dialogue.wav")
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(Sample(1)) };
             Assert.Equal(HttpMethod.Get, request.Method);
             Assert.EndsWith("/voices/" + RemoteId, request.RequestUri!.AbsolutePath);
+            await AllowReady.Task.WaitAsync(token);
             return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { id = RemoteId, status = "READY" }) };
         }
     }
@@ -36,7 +52,7 @@ public sealed class MoviePrivateVoiceTests
     private sealed class Factory : MovieOperationalApiFactory
     {
         public readonly Provider Remote = new();
-        protected override bool WorkerEnabled => false;
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
@@ -49,11 +65,11 @@ public sealed class MoviePrivateVoiceTests
         }
     }
 
-    private static byte[] Sample()
+    private static byte[] Sample(int seconds = 10)
     {
         using var buffer = new MemoryStream();
         using var writer = new BinaryWriter(buffer);
-        const int frames = MoviePrivateVoices.Rate * 10;
+        int frames = MoviePrivateVoices.Rate * seconds;
         writer.Write("RIFF"u8); writer.Write(36 + frames * 2); writer.Write("WAVEfmt "u8);
         writer.Write(16); writer.Write((short)1); writer.Write((short)1); writer.Write(MoviePrivateVoices.Rate);
         writer.Write(MoviePrivateVoices.Rate * 2); writer.Write((short)2); writer.Write((short)16);
@@ -112,7 +128,19 @@ public sealed class MoviePrivateVoiceTests
         Assert.Equal("processing", (await Voices(owner))[0].GetProperty("status").GetString());
         Assert.Empty((await Voices(other)).EnumerateArray());
         var handler = scope.ServiceProvider.GetRequiredService<MovieVoiceEnrollmentHandler>();
-        await handler.ExecuteAsync(job, new Progress<int>(), default);
+        factory.Remote.AllowReady.SetResult();
+        async Task WaitForSuccess(Guid jobId)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            while (true)
+            {
+                var current = await db.GenerationJobs.AsNoTracking().SingleAsync(j => j.Id == jobId, timeout.Token);
+                if (current.Status == GenerationJobStatus.Succeeded) return;
+                Assert.DoesNotContain(current.Status, new[] { GenerationJobStatus.Failed, GenerationJobStatus.Cancelled });
+                await Task.Delay(100, timeout.Token);
+            }
+        }
+        await WaitForSuccess(job.Id);
         await handler.ExecuteAsync(job, new Progress<int>(), default);
         Assert.Equal(1, factory.Remote.Creates);
         var owned = Assert.Single((await Voices(owner)).EnumerateArray());
@@ -139,6 +167,12 @@ public sealed class MoviePrivateVoiceTests
         var denied = await MovieOperationalFixtures.SendWithCsrfAsync(other, HttpMethod.Post, endpoint + "/takes",
             new { maximumEstimatedUsd = ownerQuote.GetProperty("estimatedUsd").GetDecimal(), expectedCastVoiceId = cast }, idempotencyKey: Guid.NewGuid().ToString());
         Assert.False(denied.IsSuccessStatusCode);
+        var queued = await MovieOperationalFixtures.SendWithCsrfAsync(owner, HttpMethod.Post, endpoint + "/takes",
+            new { maximumEstimatedUsd = ownerQuote.GetProperty("estimatedUsd").GetDecimal(), expectedCastVoiceId = cast }, idempotencyKey: Guid.NewGuid().ToString());
+        Assert.True(queued.IsSuccessStatusCode, await queued.Content.ReadAsStringAsync());
+        var speechJob = await db.GenerationJobs.AsNoTracking().SingleAsync(j => j.JobType == GenerationJobTypes.MovieDialogueVoiceGenerate);
+        await WaitForSuccess(speechJob.Id);
+        Assert.Equal(1, factory.Remote.Syntheses);
         Assert.Null(await MoviePrivateVoices.ResolveAsync(db, second.User.Id, cast, default));
         Assert.Equal(factory.Remote.RemoteId.ToString(), (await MoviePrivateVoices.ResolveAsync(db, movie.Owner.User.Id, cast, default))!.Voice);
     }
