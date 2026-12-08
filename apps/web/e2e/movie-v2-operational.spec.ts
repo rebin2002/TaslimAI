@@ -51,7 +51,10 @@ test.describe("Movie Studio V2 operational browser contracts", () => {
     const persistedShot = persisted.scenes
       .flatMap((scene) => scene.shots)
       .find((shot) => shot.id === records.shotId);
-    expect(persistedShot).toBeDefined();
+    expect(persistedShot).toMatchObject({
+      title: "The harbor compass",
+      description: "A slow push toward the compass on a crate.",
+    });
     expect(persistedShot?.productionVersions).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -104,7 +107,7 @@ test.describe("Movie Studio V2 operational browser contracts", () => {
           page.locator(".movie-qc-shot-row").getByText("Unselected", { exact: true }),
         ).toBeVisible();
         await expect(
-          page.getByText("A slow push toward the compass on a crate.", { exact: true }),
+          page.locator(".movie-qc-shot-row").getByText("The harbor compass", { exact: true }),
         ).toBeVisible();
       }
       if (room === "Exports") {
