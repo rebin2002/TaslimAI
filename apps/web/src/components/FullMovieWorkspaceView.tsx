@@ -8,7 +8,7 @@ import { readShotNotes, writeShotNotes, type ShotNotes } from "@/lib/movieShotNo
 import { MovieSceneOutline } from "./MovieSceneOutline";
 import { movieNavigationKey, readMovieSceneSelection, saveMovieSceneSelection } from "@/lib/movieSceneSelection";
 import layout from "./MovieScenesWorkspace.module.css";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -758,6 +758,7 @@ export function CastModule({ projectId }: { projectId: string }) {
   const [saving, setSaving] = useState(false);
   const [productionSheetSaving, setProductionSheetSaving] = useState(false);
   const [error, setError] = useState("");
+  const [cardMessage, setCardMessage] = useState("");
 
   async function loadCast(nextSelectedId?: string | null) {
     const result = await api.getMovieCast(projectId);
@@ -794,17 +795,26 @@ export function CastModule({ projectId }: { projectId: string }) {
     void api.listAssets(cast.project.workspaceId, { assetType: "image", status: "Active", pageSize: 24 }).then((result) => setAssets(result.items)).catch(() => setAssets([]));
   }, [cast]);
   async function selectCharacter(id: string) {
+    setCardMessage("");
     setError("");
     try { const loaded = await api.getMovieCharacterDetail(id); setSelectedId(id); setDetail(loaded.character); setDraft(draftFromCharacter(loaded.character)); setProductionSheetDraft(draftFromProductionSheet(loaded.character)); setStateDraft(emptyStateDraft); setEditingStateId(null); } catch (cause) { setError(cause instanceof Error ? cause.message : "The character could not be loaded."); }
   }
   async function saveCharacter() {
     if (!draft.name.trim() || !draft.description.trim()) return;
-    setSaving(true); setError("");
+    setSaving(true); setCardMessage(""); setError("");
     try {
       const payload = { ...draft, name: draft.name.trim(), description: draft.description.trim(), referenceAssetIds: draft.referenceAssetIds };
       const saved = selectedId ? await api.updateMovieCharacter(selectedId, payload) : await api.addMovieCharacter(projectId, payload);
-      await loadCast(saved.id);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "The character card could not be saved."); } finally { setSaving(false); }
+      setSelectedId(saved.id);
+      try {
+        await loadCast(saved.id);
+        setCardMessage(t("movieCastCard.saved"));
+      } catch {
+        setCardMessage(t("movieCastCard.savedRefresh"));
+      }
+    } catch (cause) {
+      setCardMessage(cause instanceof Error ? cause.message : t("movieCastCard.saveError"));
+    } finally { setSaving(false); }
   }
   async function saveState() {
     if (!detail || !stateDraft.key.trim()) return;
@@ -836,7 +846,7 @@ export function CastModule({ projectId }: { projectId: string }) {
     setProductionSheetSaving(true); setError("");
     try { if (action === "approve") await api.approveMovieCharacterProductionSheet(sheetId); else if (action === "lock") await api.lockMovieCharacterProductionSheet(sheetId); else await api.unlockMovieCharacterProductionSheet(sheetId); await loadCast(detail.id); } catch (cause) { setError(cause instanceof Error ? cause.message : "The production sheet status could not be changed."); } finally { setProductionSheetSaving(false); }
   }
-  function toggleAsset(assetId: string) { setDraft((current) => { const ids = current.referenceAssetIds.includes(assetId) ? current.referenceAssetIds.filter((id) => id !== assetId) : [...current.referenceAssetIds, assetId]; return { ...current, referenceAssetIds: ids, referenceAssetId: ids[0] ?? null }; }); }
+  function toggleAsset(assetId: string) { setCardMessage(""); setDraft((current) => { const ids = current.referenceAssetIds.includes(assetId) ? current.referenceAssetIds.filter((id) => id !== assetId) : [...current.referenceAssetIds, assetId]; return { ...current, referenceAssetIds: ids, referenceAssetId: ids[0] ?? null }; }); }
   if (loading) return <div className="movie-workspace-section movie-cast-loading"><span className="loading-spinner" /><span>{t("movieBody.loading")}</span></div>;
   if (!cast) return <EmptyModule title={t("movieDeep.castUnavailable")} text={error || t("movieBody.story.briefSource")} />;
   const lockedCardFields = new Set((detail?.continuityLocks ?? []).filter((item) => !item.characterStateId).map((item) => item.fieldKey));
@@ -844,7 +854,7 @@ export function CastModule({ projectId }: { projectId: string }) {
   return <div className="movie-module-stack movie-cast-room">
     <section className="movie-cast-hero"><div><span className="movie-workspace-kicker">{t("movieModule.cast.eyebrow")} · {cast.characters.length} records</span><h3>{t("movieModule.cast.title")}</h3><p>{t("movieModule.cast.description")}</p></div><div className="movie-cast-hero-stat"><strong>{cast.characters.filter((item) => item.referenceAssetCount > 0).length}</strong><span>{t("movieDeep.withReferences")}</span></div></section>
     <div className="movie-cast-layout"><section className="movie-cast-index movie-workspace-section"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieModule.cast.label")}</span><h3>{cast.characters.length ? t("movieBody.kit.chooseRecord") : t("movieBody.noRecords")}</h3></div><span className="movie-section-count">{cast.characters.length} total</span></div>{cast.characters.length ? <div className="movie-cast-card-grid" role="group" aria-label={t("movieModule.cast.label")}>{cast.characters.map((item) => <button key={item.id} type="button" aria-pressed={selectedId === item.id} className={`movie-cast-card ${selectedId === item.id ? "is-selected" : ""}`} onClick={() => void selectCharacter(item.id)}><CharacterAssetPreview assetId={item.referenceAssetId} name={item.name} /><span className="movie-record-index">{item.role || t("movieDeep.roleNotSet")}</span><strong>{item.name}</strong><small>{item.description}</small><div className="movie-cast-card-meta"><span>{item.stateCount} state{item.stateCount === 1 ? "" : "s"}</span><span>{item.lockedFactCount ? <><LockKeyhole size={11} /> {item.lockedFactCount} locked</> : t("movieDeep.noLocks")}</span></div><div className="movie-cast-current-state"><span>{t("movieDeep.currentState")}</span><strong>{item.latestState?.label || item.latestState?.key || t("movieDeep.noStateSet")}</strong></div>{item.relationshipTypes.length > 0 && <em>{item.relationshipTypes.join(" · ")}</em>}</button>)}</div> : <EmptyModule title={t("movieDeep.noCastRecords")} text={t("movieDeep.createCharacter")} />}</section>
-      <section className="movie-cast-editor movie-workspace-section"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieDeep.characterCard")}</span><h3>{detail?.name || t("movieDeep.createCharacter")}</h3></div>{detail && <span className="movie-section-count">{detail.continuityLocks.length} locked facts</span>}</div><CharacterEditor movieId={projectId} draft={draft} lockedFields={lockedCardFields} onChange={setDraft} onSave={() => void saveCharacter()} saving={saving} assets={assets} onToggleAsset={toggleAsset} />{detail && <ProductionSheetEditor detail={detail} draft={productionSheetDraft} onChange={setProductionSheetDraft} assets={assets} saving={productionSheetSaving} onSave={() => void saveProductionSheet()} onStatusChange={(action) => void updateProductionSheetStatus(action)} />}<StateEditor detail={detail} draft={stateDraft} lockedFields={lockedStateFields} editingStateId={editingStateId} onChange={setStateDraft} onEdit={(state) => { setEditingStateId(state.id); setStateDraft(state); }} onSave={() => void saveState()} saving={saving} /><CastSecondaryEditors detail={detail} cast={cast} relationship={relationship} onRelationshipChange={setRelationship} onSaveRelationship={() => void saveRelationship()} lock={lock} onLockChange={setLock} onSaveLock={() => void saveLock()} saving={saving} /></section></div>
+      <section className="movie-cast-editor movie-workspace-section"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieDeep.characterCard")}</span><h3>{detail?.name || t("movieDeep.createCharacter")}</h3></div>{detail && <span className="movie-section-count">{detail.continuityLocks.length} locked facts</span>}</div><CharacterEditor key={selectedId ?? "new"} movieId={projectId} draft={draft} lockedFields={lockedCardFields} message={cardMessage} onChange={(next) => { setCardMessage(""); setDraft(next); }} onSave={() => void saveCharacter()} saving={saving} assets={assets} onToggleAsset={toggleAsset} />{detail && <ProductionSheetEditor detail={detail} draft={productionSheetDraft} onChange={setProductionSheetDraft} assets={assets} saving={productionSheetSaving} onSave={() => void saveProductionSheet()} onStatusChange={(action) => void updateProductionSheetStatus(action)} />}<StateEditor detail={detail} draft={stateDraft} lockedFields={lockedStateFields} editingStateId={editingStateId} onChange={setStateDraft} onEdit={(state) => { setEditingStateId(state.id); setStateDraft(state); }} onSave={() => void saveState()} saving={saving} /><CastSecondaryEditors detail={detail} cast={cast} relationship={relationship} onRelationshipChange={setRelationship} onSaveRelationship={() => void saveRelationship()} lock={lock} onLockChange={setLock} onSaveLock={() => void saveLock()} saving={saving} /></section></div>
     {error && <div className="movie-workspace-error-inline"><XCircleIcon /> {error}</div>}
   </div>;
 }
@@ -852,9 +862,41 @@ export function CastModule({ projectId }: { projectId: string }) {
 function draftFromCharacter(character: MovieCharacter): CharacterDraft { return { name: character.name, role: character.role, description: character.description, appearance: character.appearance, physicalDescription: character.physicalDescription, wardrobe: character.wardrobe, castVoiceId: character.castVoiceId, voiceReference: character.voiceReference, personalityAndStoryNotes: character.personalityAndStoryNotes, voiceAndPerformance: character.voiceAndPerformance, continuityNotes: character.continuityNotes, referenceAssetId: character.referenceAssetId, referenceAssetIds: character.referenceAssetIds }; }
 function draftFromProductionSheet(character: MovieCharacter | null): ProductionSheetDraft { const version = character?.productionSheet?.currentVersion; return version ? { canonicalIdentityFaceAssetId: version.canonicalIdentityFaceAssetId, bodyReferenceAssetId: version.bodyReferenceAssetId, frontReferenceAssetId: version.frontReferenceAssetId, sideReferenceAssetId: version.sideReferenceAssetId, backReferenceAssetId: version.backReferenceAssetId, looks: version.looks.map((look) => ({ key: look.key, name: look.name, wardrobe: look.wardrobe, appearance: look.appearance, referenceNotes: look.referenceNotes, referenceAssetId: look.referenceAssetId })), provenanceNote: "" } : emptyProductionSheetDraft; }
 function CharacterAssetPreview({ assetId, name }: { assetId: string | null; name: string }) { return <div className="movie-cast-card-art">{assetId ? <img src={assetFileUrl(assetId, true)} alt={`${name} reference`} loading="lazy" /> : <><ImageIcon size={24} /><span>No reference asset</span></>}</div>; }
-function CharacterEditor({ movieId, draft, lockedFields, onChange, onSave, saving, assets, onToggleAsset }: { movieId: string; draft: CharacterDraft; lockedFields: Set<string>; onChange: (draft: CharacterDraft) => void; onSave: () => void; saving: boolean; assets: Asset[]; onToggleAsset: (id: string) => void }) {
-  const field = (key: keyof CharacterDraft, label: string, multiline = true) => <label className={`movie-cast-field ${multiline ? "is-wide" : ""}`}><span>{label}{lockedFields.has(key) && <LockKeyhole size={11} />}</span>{multiline ? <textarea value={String(draft[key] ?? "")} disabled={lockedFields.has(key)} onChange={(event) => onChange({ ...draft, [key]: event.target.value })} /> : <input value={String(draft[key] ?? "")} disabled={lockedFields.has(key)} onChange={(event) => onChange({ ...draft, [key]: event.target.value })} />}</label>;
-  return <div className="movie-cast-editor-body"><div className="movie-cast-form-grid">{field("name", "Name", false)}{field("role", "Role / importance", false)}{field("description", "Story function / description")}{field("appearance", "Appearance")}{field("physicalDescription", "Physical description")}{field("wardrobe", "Wardrobe / reference direction")}{field("personalityAndStoryNotes", "Personality / story notes")}{field("voiceReference", "Voice reference")}<MovieCastVoicePicker movieId={movieId} value={draft.castVoiceId ?? ""} onChange={(castVoiceId) => onChange({ ...draft, castVoiceId })} />{field("voiceAndPerformance", "Performance notes")}{field("continuityNotes", "Continuity notes")}</div><div className="movie-cast-asset-picker"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Reference assets</span><h3>Shared Asset library</h3></div><span className="movie-section-count">{draft.referenceAssetIds.length} selected</span></div>{assets.length ? <div className="movie-cast-asset-grid">{assets.map((asset) => <button type="button" key={asset.id} className={`movie-cast-asset ${draft.referenceAssetIds.includes(asset.id) ? "is-selected" : ""}`} onClick={() => onToggleAsset(asset.id)}><img src={assetFileUrl(asset.id, true)} alt={asset.name} loading="lazy" /><span>{asset.name}</span></button>)}</div> : <p className="movie-cast-muted">No active image assets are available in this workspace. Add one in Assets, then return here.</p>}</div><div className="movie-cast-save-row"><p>Locked fields stay read-only here; an approved value is never silently overwritten.</p><button type="button" className="movie-workspace-button is-primary" onClick={onSave} disabled={saving || !draft.name.trim() || !draft.description.trim()}><Save size={14} /> {saving ? "Saving…" : "Save character card"}</button></div></div>;
+function CharacterEditor({ movieId, draft, lockedFields, message, onChange, onSave, saving, assets, onToggleAsset }: { movieId: string; draft: CharacterDraft; lockedFields: Set<string>; message: string; onChange: (draft: CharacterDraft) => void; onSave: () => void; saving: boolean; assets: Asset[]; onToggleAsset: (id: string) => void }) {
+  const { t } = useLocale();
+  const nameInput = useRef<HTMLInputElement>(null);
+  const descriptionInput = useRef<HTMLTextAreaElement>(null);
+  const feedbackId = useId();
+  const [attempted, setAttempted] = useState(false);
+  const needsName = !draft.name.trim();
+  const needsDescription = !draft.description.trim();
+  const hint = needsName && needsDescription ? t("movieCastCard.missingBoth")
+    : needsName ? t("movieCastCard.missingName") : needsDescription ? t("movieCastCard.missingDescription") : "";
+  function handleSave() {
+    if (hint) {
+      setAttempted(true);
+      (needsName ? nameInput.current : descriptionInput.current)?.focus();
+      return;
+    }
+    onSave();
+  }
+  const field = (key: keyof CharacterDraft, label: string, multiline = true) => {
+    const required = key === "name" || key === "description";
+    const invalid = attempted && ((key === "name" && needsName) || (key === "description" && needsDescription));
+    const props = { name: key, value: String(draft[key] ?? ""), disabled: lockedFields.has(key), required,
+      "aria-invalid": invalid || undefined, "aria-describedby": invalid ? feedbackId : undefined,
+      onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => onChange({ ...draft, [key]: event.target.value }) };
+    return <label className={`movie-cast-field ${multiline ? "is-wide" : ""}`}>
+      <span>{label}{required && ` (${t("movieCastCard.required")})`}{lockedFields.has(key) && <LockKeyhole size={11} />}</span>
+      {multiline ? <textarea ref={key === "description" ? descriptionInput : undefined} {...props} />
+        : <input ref={key === "name" ? nameInput : undefined} {...props} />}
+    </label>;
+  };
+  return <div className="movie-cast-editor-body"><div className="movie-cast-form-grid">{field("name", t("movieDeep.name"), false)}{field("role", "Role / importance", false)}{field("description", t("movieCastCard.description"))}{field("appearance", "Appearance")}{field("physicalDescription", "Physical description")}{field("wardrobe", "Wardrobe / reference direction")}{field("personalityAndStoryNotes", "Personality / story notes")}{field("voiceReference", "Voice reference")}<MovieCastVoicePicker movieId={movieId} value={draft.castVoiceId ?? ""} onChange={(castVoiceId) => onChange({ ...draft, castVoiceId })} />{field("voiceAndPerformance", "Performance notes")}{field("continuityNotes", "Continuity notes")}</div><div className="movie-cast-asset-picker"><div className="movie-section-head"><div><span className="movie-workspace-kicker">Reference assets</span><h3>Shared Asset library</h3></div><span className="movie-section-count">{draft.referenceAssetIds.length} selected</span></div>{assets.length ? <div className="movie-cast-asset-grid">{assets.map((asset) => <button type="button" key={asset.id} className={`movie-cast-asset ${draft.referenceAssetIds.includes(asset.id) ? "is-selected" : ""}`} onClick={() => onToggleAsset(asset.id)}><img src={assetFileUrl(asset.id, true)} alt={asset.name} loading="lazy" /><span>{asset.name}</span></button>)}</div> : <p className="movie-cast-muted">No active image assets are available in this workspace. Add one in Assets, then return here.</p>}</div><div className="movie-cast-save-row">
+    <p id={feedbackId} role="status" className="movie-cast-save-feedback">{hint || message}</p>
+    <button type="button" className="movie-workspace-button is-primary" aria-describedby={feedbackId} onClick={handleSave} disabled={saving}>
+      <Save size={14} /> {saving ? t("common.saving") : t("movieCastCard.save")}
+    </button></div></div>;
 }
 
 function ProductionSheetEditor({ detail, draft, onChange, assets, saving, onSave, onStatusChange }: { detail: MovieCharacter; draft: ProductionSheetDraft; onChange: (draft: ProductionSheetDraft) => void; assets: Asset[]; saving: boolean; onSave: () => void; onStatusChange: (action: "approve" | "lock" | "unlock") => void }) {
