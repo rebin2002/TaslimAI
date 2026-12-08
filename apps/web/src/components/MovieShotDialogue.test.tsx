@@ -15,9 +15,10 @@ afterEach(async () => { await act(async () => root.unmount()); vi.clearAllMocks(
 
 describe("movie dialogue", () => {
   it("opens a late shot on demand and confirms the cast and estimate before requesting speech", async () => {
+    const longDescription = "The refrigerator stays in view. ".repeat(12) + "The hand leaves the bowl on the island.";
     const shots = Array.from({ length: 80 }, (_, i) => ({
       id: "shot-" + (i + 1), sequence: i + 1, durationSeconds: 6,
-      description: "Kitchen", dialogue: 'Mother, off camera: «أهلاً»', takes: [],
+      description: i === 79 ? longDescription : "Kitchen", dialogue: 'Mother, off camera: «أهلاً»', takes: [],
     } as unknown as MovieShot));
     const movie = { language: "ar", characters: [{ id: "actor", name: "Mother", castVoiceId: "runway:v4:Maya" }],
       scenes: [{ id: "scene", sequence: 1, title: "Kitchen", shots }] } as unknown as MovieProject;
@@ -30,10 +31,14 @@ describe("movie dialogue", () => {
     const host = document.createElement("div");
     root = createRoot(host);
     await act(async () => root.render(<MovieDialogueRoom movie={movie} />));
-    const shotPicker = host.querySelectorAll("select")[1];
-    await act(async () => { shotPicker.value = "shot-80"; shotPicker.dispatchEvent(new Event("change", { bubbles: true })); });
+    const picker = host.querySelector("details")!;
+    const lastShot = Array.from(picker.querySelectorAll("button")).find(button => button.textContent?.startsWith("Shot 80"))!;
+    expect(lastShot.textContent).toContain(longDescription);
+    await act(async () => { picker.open = true; lastShot.click(); });
+    expect(picker.open).toBe(false);
+    expect(picker.querySelector("summary")?.textContent).toContain(longDescription);
     expect(api.getMovieShotDialogue).not.toHaveBeenCalled();
-    const details = host.querySelector("details")!;
+    const details = Array.from(host.querySelectorAll("details")).find(d => d.querySelector("summary")?.textContent?.startsWith("Dialogue & voice"))!;
     await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle")); });
     expect(api.getMovieShotDialogue).toHaveBeenCalledWith("shot-80");
     expect(host.querySelector("textarea")!.value).toBe("أهلاً");

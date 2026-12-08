@@ -5,6 +5,8 @@ import { api, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProj
 import { useLocale } from "./LocaleProvider";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { assetFileUrl } from "@/lib/apiBase";
+import { ChevronDown } from "lucide-react";
+import picker from "./MovieDialogueRoom.module.css";
 
 function useLabels() {
   const { locale } = useLocale();
@@ -18,10 +20,58 @@ export function MovieDialogueRoom({ movie }: { movie: MovieProject }) {
   const scene = movie.scenes.find(s => s.id === sceneId) ?? movie.scenes[0];
   const shot = scene?.shots.find(s => s.id === shotId) ?? scene?.shots[0];
   if (!scene) return null;
-  return <section className="movie-workspace-section"><h3>{label("room")}</h3><div className="movie-cast-form-grid">
-    <label>{label("scene")}<select value={scene.id} onChange={e => { setScene(e.target.value); setShot(""); }}>{movie.scenes.map(s => <option key={s.id} value={s.id}>{s.sequence} · {s.title}</option>)}</select></label>
-    <label>{label("shot")}<select value={shot?.id ?? ""} onChange={e => setShot(e.target.value)}>{scene.shots.map(s => <option key={s.id} value={s.id}>{s.sequence} · {s.description.slice(0, 65)}</option>)}</select></label>
-  </div>{shot && <MovieShotDialogue key={shot.id} movie={movie} shot={shot} />}</section>;
+  return <section className="movie-workspace-section">
+    <h3>{label("room")}</h3>
+    <div className={picker.selectors}>
+      <label className={picker.scene}>{label("scene")}
+        <select value={scene.id} onChange={e => { setScene(e.target.value); setShot(""); }}>
+          {movie.scenes.map(s => <option key={s.id} value={s.id}>{s.sequence} · {s.title}</option>)}
+        </select>
+      </label>
+      {shot && <ShotPicker key={scene.id} shots={scene.shots} selected={shot} onSelect={setShot} />}
+    </div>
+    {shot && <MovieShotDialogue key={shot.id} movie={movie} shot={shot} />}
+  </section>;
+}
+
+function ShotPicker({ shots, selected, onSelect }: { shots: MovieShot[]; selected: MovieShot; onSelect: (id: string) => void }) {
+  const label = useLabels();
+  const disclosure = useRef<HTMLDetailsElement>(null);
+  const trigger = useRef<HTMLElement>(null);
+  function close() {
+    if (disclosure.current) disclosure.current.open = false;
+    trigger.current?.focus();
+  }
+  function shotText(shot: MovieShot) {
+    return <><strong>{label("shot")} {String(shot.sequence).padStart(2, "0")}</strong>
+      {shot.description && <span dir="auto">{shot.description}</span>}</>;
+  }
+  return <details ref={disclosure} className={picker.shots} onKeyDown={e => {
+    if (e.key === "Escape" && e.currentTarget.open) { e.preventDefault(); close(); }
+  }}>
+    <summary ref={trigger}>
+      <span className={picker.shotText}>{shotText(selected)}</span>
+      <ChevronDown size={16} aria-hidden="true" />
+    </summary>
+    <div className={picker.options} role="group" aria-label={label("shot")} onKeyDown={e => {
+      const button = e.target;
+      if (!(button instanceof HTMLButtonElement)) return;
+      const group = e.currentTarget;
+      const target = {
+        ArrowDown: button.nextElementSibling ?? button,
+        ArrowUp: button.previousElementSibling ?? button,
+        Home: group.firstElementChild,
+        End: group.lastElementChild,
+      }[e.key];
+      if (target instanceof HTMLButtonElement) {
+        e.preventDefault();
+        target.focus();
+      }
+    }}>
+      {shots.map(shot => <button key={shot.id} type="button" aria-current={shot.id === selected.id ? "true" : undefined}
+        className={picker.shotText} onClick={() => { onSelect(shot.id); close(); }}>{shotText(shot)}</button>)}
+    </div>
+  </details>;
 }
 
 export function MovieShotDialogue({ movie, shot, picture }: { movie: MovieProject; shot: MovieShot; picture?: string | null }) {

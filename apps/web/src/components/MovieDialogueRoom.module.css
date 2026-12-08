@@ -1,0 +1,45 @@
+.selectors {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  align-items: start;
+  gap: .875rem;
+  margin-block: .75rem;
+}
+.scene, .shots { min-inline-size: 0; }
+.scene { display: grid; gap: .35rem; }
+.scene select, .shots summary, .options {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  border: 1px solid #46616d;
+  border-radius: .5rem;
+  background: #122732;
+  color: #e5f0f2;
+}
+.scene select, .shots summary, .options button { padding: .55rem .7rem; font: inherit; }
+.shots summary {
+  display: flex;
+  gap: .65rem;
+  align-items: start;
+  justify-content: space-between;
+  list-style: none;
+  cursor: pointer;
+}
+.shots summary::-webkit-details-marker { display: none; }
+.shots summary svg { flex: none; margin-block-start: .2em; }
+.shots[open] summary svg { transform: rotate(180deg); }
+.shotText {
+  display: grid;
+  min-inline-size: 0;
+  gap: .15rem;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.shotText strong { color: #ace2dc; }
+.options { max-block-size: min(45vh, 23rem); margin-block-start: .25rem; overflow: auto; }
+.options button { inline-size: 100%; border: 0; background: transparent; color: inherit; cursor: pointer; }
+.options button + button { border-block-start: 1px solid #334955; }
+.options button[aria-current="true"], .options button:hover { background: #20414a; }
+.shots summary:focus-visible, .options button:focus-visible, .scene select:focus-visible { outline: 2px solid #9fe1d9; outline-offset: -2px; }
