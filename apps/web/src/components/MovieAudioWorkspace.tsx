@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { MovieDialogueRoom } from "./MovieShotDialogue";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, AudioLines, CheckCircle2, Clock3, Download, Music4, RefreshCw, ShieldAlert, Subtitles, X } from "lucide-react";
 import {
   api,
@@ -42,13 +43,20 @@ export function MovieAudioWorkspace({ project }: { project: MovieProject }) {
 
   const shots = useMemo(() => project.scenes.flatMap((scene) => scene.shots ?? []), [project]);
 
+  const [page, setPage] = useState(0);
+  const pageCount = Math.max(1, Math.ceil(shots.length / 40));
+  const pageIndex = Math.min(page, pageCount - 1);
+  const requestSequence = useRef(0);
   const load = useCallback(async () => {
+    const sequence = ++requestSequence.current;
+    setLoading(true);
     const [libraryResult, soundtrackResult, captionResult, trackGroups] = await Promise.all([
       api.getMovieSoundLibrary(project.id).catch(() => null),
       api.getMovieSoundtrack(project.id).catch(() => null),
       api.getMovieCaptionTracks(project.id).catch(() => null),
-      Promise.all(shots.slice(0, 40).map((shot) => api.getMovieShotSoundTracks(shot.id).catch(() => null))),
+      Promise.all(shots.slice(pageIndex * 40, (pageIndex + 1) * 40).map((shot) => api.getMovieShotSoundTracks(shot.id).catch(() => null))),
     ]);
+    if (sequence !== requestSequence.current) return;
     setLibrary(libraryResult);
     setSoundtrack(soundtrackResult);
     setCaptionTracks(captionResult ?? []);
@@ -57,10 +65,11 @@ export function MovieAudioWorkspace({ project }: { project: MovieProject }) {
       .flatMap((group) => group.tracks);
     setTracks(sortSoundTracksByAuthoredWindow(merged));
     setLoading(false);
-  }, [project.id, shots]);
+  }, [project.id, shots, pageIndex]);
 
   useEffect(() => {
     void Promise.resolve().then(() => load());
+    return () => { requestSequence.current++; };
   }, [load]);
 
   async function review(track: MovieSoundTrack, approve: boolean) {
@@ -96,6 +105,7 @@ export function MovieAudioWorkspace({ project }: { project: MovieProject }) {
         </div>
       </section>
 
+      <MovieDialogueRoom movie={project} />
       <section className="movie-audio-summary" aria-label={t("movieAudio.summary")}>
         <AudioMetric locale={locale} label={text("summaryLibrary")} value={library?.references.length ?? 0} detail={text("summaryApprovedReferences")} />
         <AudioMetric locale={locale} label={text("summarySoundCues")} value={tracks.length} detail={text("summaryApprovedCues", { count: formatMovieAudioNumber(locale, approved) })} />
@@ -140,6 +150,9 @@ export function MovieAudioWorkspace({ project }: { project: MovieProject }) {
             <RefreshCw size={13} /> {t("movieAudio.refresh")}
           </button>
         </div>
+        {pageCount > 1 && <label>{t("movieAudio.tracks")}<select value={pageIndex} onChange={event => setPage(Number(event.target.value))}>
+          {Array.from({ length: pageCount }, (_, i) => <option key={i} value={i}>{i * 40 + 1}–{Math.min(shots.length, (i + 1) * 40)} / {shots.length}</option>)}
+        </select></label>}
         {loading ? (
           <div className="movie-audio-empty">
             <Clock3 size={18} />

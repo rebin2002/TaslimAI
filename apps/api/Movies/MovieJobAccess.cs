@@ -47,7 +47,7 @@ internal static class MovieJobAccess
             .Concat(db.MovieAssemblies.Where(item => item.GenerationJobId.HasValue)
                 .Select(item => new { JobId = item.GenerationJobId!.Value, MovieId = item.MovieProjectId }))
             .Concat(db.MovieDialogueTakes.Where(take => take.GenerationJobId.HasValue)
-                .Select(take => new { JobId = take.GenerationJobId!.Value, MovieId = take.MovieClip.MovieProjectId }))
+                .Select(take => new { JobId = take.GenerationJobId!.Value, MovieId = take.DialogueLine.MovieShotId.HasValue ? take.DialogueLine.MovieShot!.Scene.MovieProjectId : take.MovieClip!.MovieProjectId }))
             .Concat(db.MovieSoundTracks.Where(track => track.GenerationJobId.HasValue)
                 .Select(track => new { JobId = track.GenerationJobId!.Value, MovieId = track.MovieProjectId }))
             .Concat(db.MovieVideoProviderExecutions

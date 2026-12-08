@@ -306,6 +306,46 @@ public sealed class RunwayMovieVideoProvider(
         return false;
     }
 
+    internal async Task<Guid> SubmitSpeechAsync(object payload, CancellationToken token)
+    {
+        EnsureAvailable();
+        var body = await SendJsonWithRetryAsync(HttpMethod.Post, new Uri(GetBaseUri(), "text_to_speech"), payload, token);
+        return Guid.TryParse(Deserialize<RunwayTaskResponse>(body)?.Id, out var id) ? id : throw Failure();
+    }
+
+    internal async Task<(byte[] Content, string Format, int DurationMs)> ReadSpeechAsync(Guid taskId, MovieVideoProviderStatus status, int maxBytes, CancellationToken token)
+    {
+        var metadata = Deserialize<RunwayOutputMetadata>(status.MetadataJson ?? string.Empty);
+        if (status.Status != MovieVideoProviderJobStatus.Succeeded || !Guid.TryParse(metadata?.TaskId, out var id) || id != taskId
+            || !Uri.TryCreate(metadata.OutputUrl, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+            throw new MovieDialogueVoiceOutputInvalidException();
+        await urlPolicy.EnsureSafeAsync(uri, token);
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        using var response = await SendAsync(request, token);
+        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > maxBytes)
+            throw new MovieDialogueVoiceOutputInvalidException();
+        await using var stream = await response.Content.ReadAsStreamAsync(token);
+        using var buffer = new MemoryStream();
+        var block = new byte[65536];
+        int count;
+        while ((count = await stream.ReadAsync(block, token)) > 0)
+        {
+            if (buffer.Length + count > maxBytes) throw new MovieDialogueVoiceOutputInvalidException();
+            buffer.Write(block, 0, count);
+        }
+        var content = buffer.ToArray();
+        var format = content.AsSpan().StartsWith("RIFF"u8) ? "wav" : "mp3";
+        var path = Path.Combine(Path.GetTempPath(), $"taslim-speech-{Guid.NewGuid():N}.{format}");
+        var fileOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.Read | FileShare.Delete,
+            Options = System.IO.FileOptions.Asynchronous | System.IO.FileOptions.DeleteOnClose };
+        if (!OperatingSystem.IsWindows()) fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        await using var file = new FileStream(path, fileOptions);
+        await file.WriteAsync(content, token);
+        await file.FlushAsync(token);
+        var probe = await FfmpegMovieFinalAssemblyExecutor.ProbeVideoSourceAsync(mediaTools?.Value.FfprobePath ?? "ffprobe", path, token, audioFormat: format);
+        return (content, format, (int)decimal.Ceiling(probe.DurationSeconds * 1000));
+    }
+
     private object BuildPayload(MovieVideoGenerationRequest request, out Uri endpoint)
     {
         if (request.Operation is not (MovieStudioOperations.QuickMovie or MovieStudioOperations.SceneClip))

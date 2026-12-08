@@ -55,6 +55,7 @@ public sealed class MovieFinalAssemblyRequest
     public string ResolutionProfile { get; set; } = MovieFinalAssemblyProfiles.Uhd4K;
     public IReadOnlyList<MovieAssemblyTimelineItemRequest> Timeline { get; set; } = [];
     public IReadOnlyList<MovieAssemblyAudioMixInputRequest> AudioMixInputs { get; set; } = [];
+    public bool IncludeSelectedDialogue { get; set; } = true;
     public bool IncludeApprovedSoundtrackCues { get; set; }
     public MovieAssemblyCaptionsRequest Captions { get; set; } = new();
 }
@@ -89,7 +90,13 @@ public sealed record MovieAssemblyTimelineItem(
     int Sequence,
     decimal InPointSeconds,
     decimal? OutPointSeconds,
-    string? ContinuitySnapshotHash);
+    string? ContinuitySnapshotHash)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<MovieAssemblyDialogueCue>? Dialogue { get; init; }
+}
+
+public sealed record MovieAssemblyDialogueCue(Guid TakeId, Guid AssetId, int StartMilliseconds, int EndMilliseconds);
 
 public sealed record MovieAssemblyAudioMixInput(
     Guid AssetId,
@@ -228,6 +235,9 @@ public sealed class MovieFinalAssemblyService(
                 supplied?.OutPointSeconds,
                 take.MovieClip?.ContinuitySnapshotHash));
         }
+
+        if (request.IncludeSelectedDialogue)
+            await AttachSelectedDialogueAsync(movie, takes, canonicalTimeline, cancellationToken);
 
         var requestedAudioInputs = request.AudioMixInputs ?? [];
         if (request.IncludeApprovedSoundtrackCues)
@@ -926,6 +936,33 @@ public sealed class MovieFinalAssemblyService(
         return normalized;
     }
 
+    private async Task AttachSelectedDialogueAsync(MovieProject movie, IReadOnlyDictionary<Guid, MovieTake> pictures, List<MovieAssemblyTimelineItem> timeline, CancellationToken token)
+    {
+        var shotIds = pictures.Values.Select(p => p.MovieShotId).Distinct().ToArray();
+        var clipIds = pictures.Values.Where(p => p.MovieClipId.HasValue).Select(p => p.MovieClipId!.Value).Distinct().ToArray();
+        var rows = await db.MovieDialogueLines.AsNoTracking()
+            .Where(l => l.SelectedTakeId.HasValue && ((l.MovieShotId.HasValue && shotIds.Contains(l.MovieShotId.Value))
+                || (l.MovieClipId.HasValue && clipIds.Contains(l.MovieClipId.Value))))
+            .Select(l => new { l.MovieShotId, l.MovieClipId, l.StartMilliseconds, l.EndMilliseconds, l.Sequence,
+                Take = l.Takes.Where(t => t.Id == l.SelectedTakeId && t.Status == MovieDialogueTakeStatuses.Selected
+                    && t.Asset != null && t.Asset.WorkspaceId == movie.WorkspaceId && t.Asset.ProjectId == movie.ProjectId
+                    && t.Asset.Status == AssetStatus.Active && t.Asset.AssetType == AssetTypes.Audio
+                    && t.Asset.StoredFileId == t.StoredFileId && t.Asset.StoredFile!.Status == StoredFileStatus.Ready)
+                    .Select(t => new { t.Id, t.AssetId }).FirstOrDefault() })
+            .OrderBy(l => l.StartMilliseconds).ThenBy(l => l.Sequence).ToListAsync(token);
+        if (rows.Any(r => r.Take?.AssetId == null))
+            throw new MovieFinalAssemblyValidationException("ASSEMBLY_DIALOGUE_UNAVAILABLE", "A selected dialogue take is unavailable. Review the shot before exporting.");
+        var byShot = rows.Where(r => r.MovieShotId.HasValue).ToLookup(r => r.MovieShotId!.Value);
+        var byClip = rows.Where(r => r.MovieClipId.HasValue).ToLookup(r => r.MovieClipId!.Value);
+        for (var i = 0; i < timeline.Count; i++)
+        {
+            var picture = pictures[timeline[i].TakeId];
+            var cues = byShot[picture.MovieShotId].Concat(byClip[picture.MovieClipId.GetValueOrDefault()])
+                .Select(r => new MovieAssemblyDialogueCue(r.Take!.Id, r.Take.AssetId!.Value, r.StartMilliseconds, r.EndMilliseconds)).ToArray();
+            if (cues.Length > 0) timeline[i] = timeline[i] with { Dialogue = cues };
+        }
+    }
+
     private async Task<IReadOnlyList<MovieAssemblyAudioMixInputRequest>> ProjectApprovedSoundtrackInputsAsync(Guid movieProjectId, IReadOnlySet<Guid> explicitAssetIds, CancellationToken cancellationToken)
     {
         var cues = await db.MovieSoundtrackCues.AsNoTracking()
@@ -1092,7 +1129,8 @@ public sealed record MovieFinalAssemblyVideoProbe(decimal DurationSeconds, bool 
 public sealed record MovieFinalAssemblyExecutionRequest(
     MovieFinalAssemblyInput Contract,
     IReadOnlyDictionary<Guid, string> SourcePaths,
-    IReadOnlyDictionary<Guid, MovieFinalAssemblyVideoProbe>? VideoProbes = null);
+    IReadOnlyDictionary<Guid, MovieFinalAssemblyVideoProbe>? VideoProbes = null,
+    IReadOnlyDictionary<Guid, string>? VoicedTakePaths = null);
 
 public sealed record MovieFinalAssemblyExecutionResult(
     string FileName,
@@ -1142,6 +1180,8 @@ public static class FfmpegMovieFinalAssemblyCommandBuilder
         foreach (var item in request.Contract.Timeline)
         {
             if (!request.SourcePaths.TryGetValue(item.AssetId, out var path)) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_SOURCE_PATH_MISSING");
+            if (item.Dialogue is { Count: > 0 } && (request.VoicedTakePaths == null || !request.VoicedTakePaths.TryGetValue(item.TakeId, out path)))
+                throw new MovieFinalAssemblyExecutionException("ASSEMBLY_DIALOGUE_MISSING");
             args.Add("-i"); args.Add(path);
         }
         foreach (var item in request.Contract.AudioMixInputs)
@@ -1184,7 +1224,7 @@ public static class FfmpegMovieFinalAssemblyCommandBuilder
             // Some generated MP4s have only a video stream. Never address a
             // nonexistent [i:a] pad: synthesize *bounded* timeline-length
             // silence only for those clips, preserving audio from other clips.
-            if (!probe.HasAudio)
+            if (!probe.HasAudio && item.Dialogue is not { Count: > 0 })
             {
                 var clipDuration = (item.OutPointSeconds ?? probe.DurationSeconds) - item.InPointSeconds;
                 if (clipDuration <= 0m || clipDuration > 86_400m)
@@ -1338,46 +1378,27 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
             // Probe each distinct source once; the builder must never infer
             // audio presence from a file extension or an assumed provider.
             var videoProbes = await ProbeVideoSourcesAsync(request, cancellationToken);
-            var probedRequest = request with { VideoProbes = videoProbes };
-            var startInfo = new ProcessStartInfo { FileName = settings.FfmpegPath, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
-            foreach (var argument in FfmpegMovieFinalAssemblyCommandBuilder.Build(probedRequest, outputPath)) startInfo.ArgumentList.Add(argument);
-            using var process = new Process { StartInfo = startInfo };
-            if (!process.Start()) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_EXECUTION_FAILED");
+            var voiced = new Dictionary<Guid, string>();
+            foreach (var item in request.Contract.Timeline.Where(i => i.Dialogue is { Count: > 0 }))
+            {
+                var probe = videoProbes[item.AssetId];
+                var path = request.SourcePaths[item.AssetId];
+                var hasAudio = probe.HasAudio;
+                // Bound the number of open audio inputs even for densely scripted shots.
+                foreach (var group in item.Dialogue!.Chunk(24))
+                {
+                    var output = Path.Combine(directory, $"{Guid.NewGuid():N}.mp4");
+                    var arguments = MovieDialogueDub.Build(path, hasAudio, probe.DurationSeconds, group, request.SourcePaths, output);
+                    await RunFfmpegAsync(arguments, cancellationToken);
+                    if (hasAudio && path != request.SourcePaths[item.AssetId]) File.Delete(path);
+                    path = output;
+                    hasAudio = true;
+                }
+                voiced.Add(item.TakeId, path);
+            }
+            var probedRequest = request with { VideoProbes = videoProbes, VoicedTakePaths = voiced };
             progress.Report(35);
-            try
-            {
-                var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-                try
-                {
-                    await process.WaitForExitAsync(cancellationToken)
-                        .WaitAsync(TimeSpan.FromSeconds(Math.Clamp(settings.ProcessTimeoutSeconds, 1, 86_400)), cancellationToken);
-                }
-                catch (TimeoutException)
-                {
-                    throw new MovieFinalAssemblyExecutionException("ASSEMBLY_EXECUTION_TIMEOUT");
-                }
-                var error = await errorTask;
-                if (process.ExitCode != 0)
-                    throw new MovieFinalAssemblyExecutionException("ASSEMBLY_EXECUTION_FAILED", string.IsNullOrWhiteSpace(error) ? "The local assembly process failed." : "The local assembly process failed safely.");
-            }
-            finally
-            {
-                // WaitAsync does not stop its underlying process when it times out
-                // or the caller cancels. Never strand an FFmpeg renderer holding
-                // private inputs and CPU after the assembly job is abandoned.
-                if (!process.HasExited)
-                {
-                    try
-                    {
-                        process.Kill(entireProcessTree: true);
-                        await process.WaitForExitAsync(CancellationToken.None)
-                            .WaitAsync(TimeSpan.FromSeconds(5));
-                    }
-                    catch (InvalidOperationException) { }
-                    catch (System.ComponentModel.Win32Exception) { }
-                    catch (TimeoutException) { }
-                }
-            }
+            await RunFfmpegAsync(FfmpegMovieFinalAssemblyCommandBuilder.Build(probedRequest, outputPath), cancellationToken);
             var info = new FileInfo(outputPath);
             if (!info.Exists || info.Length <= 0 || info.Length > Math.Min(2L * 1024 * 1024 * 1024, Math.Max(1, settings.MaxOutputBytes))) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_OUTPUT_INVALID");
             progress.Report(90);
@@ -1398,6 +1419,48 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
         {
             TryDelete(directory);
             throw;
+        }
+    }
+
+    private async Task RunFfmpegAsync(IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+    {
+        var startInfo = new ProcessStartInfo { FileName = settings.FfmpegPath, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = false };
+        foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
+        using var process = new Process { StartInfo = startInfo };
+        if (!process.Start()) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_EXECUTION_FAILED");
+        try
+        {
+            var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+            try
+            {
+                await process.WaitForExitAsync(cancellationToken)
+                    .WaitAsync(TimeSpan.FromSeconds(Math.Clamp(settings.ProcessTimeoutSeconds, 1, 86_400)), cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                throw new MovieFinalAssemblyExecutionException("ASSEMBLY_EXECUTION_TIMEOUT");
+            }
+            var error = await errorTask;
+            if (process.ExitCode != 0)
+                throw new MovieFinalAssemblyExecutionException("ASSEMBLY_EXECUTION_FAILED", string.IsNullOrWhiteSpace(error) ? "The local assembly process failed." : "The local assembly process failed safely.");
+        }
+        finally
+        {
+            // WaitAsync does not stop its underlying process when it times out
+            // or the caller cancels. Never strand an FFmpeg renderer holding
+            // private inputs and CPU after the assembly job is abandoned.
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync(CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (TimeoutException) { }
+            }
         }
     }
 
@@ -1429,7 +1492,7 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
     }
 
     internal static async Task<MovieFinalAssemblyVideoProbe> ProbeVideoSourceAsync(
-        string ffprobePath, string path, CancellationToken cancellationToken, bool movOnly = false)
+        string ffprobePath, string path, CancellationToken cancellationToken, bool movOnly = false, string? audioFormat = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -1439,10 +1502,11 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
-        if (movOnly)
+        if (audioFormat is not (null or "mp3" or "wav")) throw new ArgumentOutOfRangeException(nameof(audioFormat));
+        if (movOnly || audioFormat is not null)
         {
             // Provider downloads must be self-contained MP4/MOV files. Restrict demuxing to the staged file.
-            foreach (var argument in new[] { "-protocol_whitelist", "file", "-f", "mov" })
+            foreach (var argument in new[] { "-protocol_whitelist", "file", "-f", audioFormat ?? "mov" })
                 startInfo.ArgumentList.Add(argument);
         }
         foreach (var argument in new[] { "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", path })
@@ -1459,7 +1523,7 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
             _ = await errorTask; // Never include private source paths or probe stderr in errors.
             if (process.ExitCode != 0 || output.Length > 65_536)
                 throw new MovieFinalAssemblyExecutionException("ASSEMBLY_SOURCE_PROBE_FAILED");
-            return ParseVideoProbeJson(output);
+            return ParseVideoProbeJson(output, audioFormat is not null);
         }
         catch (TimeoutException)
         {
@@ -1483,7 +1547,7 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
         }
     }
 
-    internal static MovieFinalAssemblyVideoProbe ParseVideoProbeJson(string output)
+    internal static MovieFinalAssemblyVideoProbe ParseVideoProbeJson(string output, bool audioOnly = false)
     {
         try
         {
@@ -1506,7 +1570,7 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
                 hasVideo |= type.GetString() == "video";
                 hasAudio |= type.GetString() == "audio";
             }
-            if (!hasVideo) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_SOURCE_PROBE_FAILED");
+            if (audioOnly ? !hasAudio || hasVideo : !hasVideo) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_SOURCE_PROBE_FAILED");
             return new(duration, hasAudio);
         }
         catch (JsonException)
@@ -1713,7 +1777,7 @@ public sealed class MovieFinalAssemblyJobHandler(
     private async Task<IReadOnlyDictionary<Guid, string>> MaterializeSourcesAsync(Guid workspaceId, Guid? rootProjectId, MovieFinalAssemblyInput input, CancellationToken cancellationToken)
     {
         var captionIds = input.Captions.AssetId is Guid captionAssetId ? new[] { captionAssetId } : Array.Empty<Guid>();
-        var ids = input.Timeline.Select(item => item.AssetId).Concat(input.AudioMixInputs.Select(item => item.AssetId)).Concat(captionIds).Distinct().ToArray();
+        var ids = input.Timeline.Select(item => item.AssetId).Concat(input.Timeline.SelectMany(item => item.Dialogue ?? []).Select(cue => cue.AssetId)).Concat(input.AudioMixInputs.Select(item => item.AssetId)).Concat(captionIds).Distinct().ToArray();
         var files = await db.Assets.AsNoTracking().Include(item => item.StoredFile)
             .Where(item => ids.Contains(item.Id) && item.WorkspaceId == workspaceId && item.Status == AssetStatus.Active && (!item.ProjectId.HasValue || item.ProjectId == rootProjectId))
             .ToDictionaryAsync(item => item.Id, cancellationToken);

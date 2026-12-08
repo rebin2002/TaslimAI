@@ -42,6 +42,9 @@ public sealed class MovieDialogueVoiceProviderAdapter(
         cancellationToken.ThrowIfCancellationRequested();
         EnsureConfigured(request);
 
+        var cast = MovieCastVoices.Find(request.CastVoiceId);
+        if (request.CastVoiceId is not null && cast?.Supports(Key, request.Language) != true)
+            throw new MovieDialogueVoiceProviderUnavailableException();
         var expectedDuration = request.EndMilliseconds - request.StartMilliseconds;
         var generated = await provider.GenerateAsync(
             new VoiceGenerationInput(
@@ -52,7 +55,7 @@ public sealed class MovieDialogueVoiceProviderAdapter(
                 VoiceGenerationValues.Neutral,
                 VoiceGenerationValues.Clear,
                 BuildInstructions(request.DeliveryNotes),
-                request.SpeakerName.Trim()),
+                request.SpeakerName.Trim()) { CastVoice = cast?.Voice, CastLocale = cast?.Locale },
             cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 

@@ -588,6 +588,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(item => item.PhysicalDescription).HasMaxLength(4_000);
             entity.Property(item => item.Wardrobe).HasMaxLength(4_000);
             entity.Property(item => item.VoiceReference).HasMaxLength(4_000);
+            entity.Property(item => item.CastVoiceId).HasMaxLength(100);
             entity.Property(item => item.PersonalityAndStoryNotes).HasMaxLength(8_000);
             entity.Property(item => item.VoiceAndPerformance).HasMaxLength(4_000);
             entity.Property(item => item.ContinuityNotes).HasMaxLength(4_000);
@@ -987,6 +988,10 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         });
         builder.Entity<MovieDialogueLine>(entity =>
         {
+            entity.Ignore(item => item.Project);
+            entity.HasOne(item => item.MovieShot).WithMany().HasForeignKey(item => item.MovieShotId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(item => new { item.MovieShotId, item.Sequence }).IsUnique();
+            entity.ToTable(t => t.HasCheckConstraint("CK_MovieDialogueLines_Source", "((\"MovieClipId\" IS NULL) <> (\"MovieShotId\" IS NULL))"));
             entity.HasKey(item => item.Id);
             entity.Property(item => item.SpeakerName).HasMaxLength(160).IsRequired();
             entity.Property(item => item.Language).HasMaxLength(16).IsRequired();

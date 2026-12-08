@@ -1686,15 +1686,17 @@ public sealed class GenerationJobService(
         MovieDialogueVoiceInput? input;
         try { input = JsonSerializer.Deserialize<MovieDialogueVoiceInput>(request.InputJson); }
         catch (JsonException) { input = null; }
-        if (input is null || input.MovieProjectId == Guid.Empty || input.MovieClipId == Guid.Empty || input.MovieDialogueLineId == Guid.Empty || input.MovieDialogueTakeId == Guid.Empty)
+        if (input is null || input.MovieProjectId == Guid.Empty || !(input.MovieClipId.HasValue ^ input.MovieShotId.HasValue)
+            || input.MovieDialogueLineId == Guid.Empty || input.MovieDialogueTakeId == Guid.Empty)
             throw new GenerationJobValidationException(GenerationJobErrorCodes.MovieDialogueVoiceRequestInvalid, "The dialogue voice target is invalid.");
-        var clip = await db.MovieClips.Include(item => item.MovieProject).SingleOrDefaultAsync(item => item.Id == input.MovieClipId, cancellationToken);
-        var line = await db.MovieDialogueLines.SingleOrDefaultAsync(item => item.Id == input.MovieDialogueLineId && item.MovieClipId == input.MovieClipId, cancellationToken);
+        var movie = await db.MovieDialogueLines.Where(l => l.Id == input.MovieDialogueLineId && l.MovieClipId == input.MovieClipId
+                && l.MovieShotId == input.MovieShotId)
+            .Select(l => l.MovieShotId.HasValue ? l.MovieShot!.Scene.MovieProject : l.MovieClip!.MovieProject).SingleOrDefaultAsync(cancellationToken);
         var take = await db.MovieDialogueTakes.SingleOrDefaultAsync(item => item.Id == input.MovieDialogueTakeId && item.MovieDialogueLineId == input.MovieDialogueLineId, cancellationToken);
-        if (clip is null || line is null || take is null || clip.MovieProjectId != input.MovieProjectId || clip.MovieProject.WorkspaceId != request.WorkspaceId
-            || request.ProjectId != clip.MovieProject.ProjectId || take.GenerationJobId is not null || take.Status != MovieDialogueTakeStatuses.Planned)
+        if (movie is null || take is null || movie.Id != input.MovieProjectId || movie.WorkspaceId != request.WorkspaceId
+            || request.ProjectId != movie.ProjectId || take.GenerationJobId is not null || take.Status != MovieDialogueTakeStatuses.Planned)
             throw new GenerationJobValidationException(GenerationJobErrorCodes.MovieDialogueVoiceRequestInvalid, "The dialogue voice target is no longer available.");
-        if (clip.MovieProject.CreatedByUserId != userId && (movieCollaboration is null || !await movieCollaboration.HasPermissionAsync(userId, clip.MovieProjectId, MoviePermissions.Generate, cancellationToken)))
+        if (movie.CreatedByUserId != userId && (movieCollaboration is null || !await movieCollaboration.HasPermissionAsync(userId, movie.Id, MoviePermissions.Generate, cancellationToken)))
             throw new GenerationJobForbiddenException();
     }
 
