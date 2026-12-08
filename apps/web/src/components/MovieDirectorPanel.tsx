@@ -1,5 +1,6 @@
 "use client";
 
+import { movieShotName } from "@/lib/movieShotTitle";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -85,6 +86,7 @@ function roomTarget(locale: Parameters<typeof legacyMovieDirectorRoomLabel>[0], 
   const text = (key: Parameters<typeof legacyMovieDirectorText>[1], variables?: Record<string, string | number>) => legacyMovieDirectorText(locale, key, variables, translatePack);
   const roomLabel = (targetRoom: DirectorRoom) => legacyMovieDirectorRoomLabel(locale, targetRoom, translatePack);
   const roomDetail = (key: string, variables?: Record<string, string | number>) => legacyMovieDirectorRoomDetail(locale, key, variables, translatePack);
+  const shotLabel = selectedShot ? [text("shot", { number: String(selectedShot.sequence).padStart(2, "0") }), movieShotName(selectedShot)].filter(Boolean).join(" – ") : "";
   switch (room) {
     case "Overview":
       return { label: project.title, detail: roomDetail("overview") };
@@ -96,23 +98,23 @@ function roomTarget(locale: Parameters<typeof legacyMovieDirectorRoomLabel>[0], 
       return { label: selectedScene?.title ?? roomLabel(room), detail: roomDetail("world", { count: count(project.locations.length) }) };
     case "Scene":
       return selectedShot
-        ? { label: text("shot", { number: String(selectedShot.sequence).padStart(2, "0") }), detail: roomDetail("sceneShot") }
+        ? { label: shotLabel, detail: roomDetail("sceneShot") }
         : selectedScene
           ? { label: `${String(selectedScene.sequence).padStart(2, "0")} · ${selectedScene.title}`, detail: roomDetail("sceneSelected", { count: count(selectedScene.shots.length) }) }
           : { label: roomDetail("noScene"), detail: roomDetail("chooseScene") };
     case "Shot":
       return selectedShot
-        ? { label: text("shot", { number: String(selectedShot.sequence).padStart(2, "0") }), detail: selectedShot.description }
+        ? { label: shotLabel, detail: roomDetail("sceneShot") }
         : { label: roomDetail("noShot"), detail: roomDetail("chooseShot") };
     case "Storyboard":
       return selectedShot
-        ? { label: text("shot", { number: String(selectedShot.sequence).padStart(2, "0") }), detail: roomDetail("storyboardShot") }
+        ? { label: shotLabel, detail: roomDetail("storyboardShot") }
         : selectedScene
           ? { label: selectedScene.title, detail: roomDetail("storyboardScene") }
           : { label: roomDetail("storyboardPass"), detail: roomDetail("storyboardPass") };
     case "Production":
       return selectedShot
-        ? { label: text("shot", { number: String(selectedShot.sequence).padStart(2, "0") }), detail: selectedShot.productionStage }
+        ? { label: shotLabel, detail: selectedShot.productionStage }
         : { label: project.title, detail: roomDetail("production") };
   }
 }

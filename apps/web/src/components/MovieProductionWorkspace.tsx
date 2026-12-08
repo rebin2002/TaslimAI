@@ -1,5 +1,7 @@
 "use client";
 
+import { MovieShotDirections } from "./MovieShotDirections";
+import { movieShotLabel } from "@/lib/movieShotTitle";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { MovieShotDialogue } from "./MovieShotDialogue";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -393,7 +395,7 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
   const renderTarget = { shotId: shot.id, sourceVersionId: item.motion?.id ?? "", previousRenderId: item.render?.id ?? null, ...renderIntent };
   const savedRender = useSyncExternalStore(submitRender.subscribe, () => submitRender.status(renderTarget), () => "none");
   return <article className={`movie-production-shot-card is-${item.readiness}`} aria-labelledby={`production-shot-${shot.id}`}>
-    <header className="movie-production-shot-card-header"><div className="movie-production-shot-title"><span className="movie-production-shot-kicker">Scene {String(item.sceneSequence).padStart(2, "0")} · {item.sceneTitle}</span><h4 id={`production-shot-${shot.id}`}>Shot {String(shot.sequence).padStart(2, "0")}</h4><p>{shot.description}</p></div><ReadinessBadge readiness={item.readiness} label={pendingSubmission && !phase ? t(awaitingStatus ? "movieRender.checking" : "movieRender.sending") : sourceImageFailed ? t("movieFrame.failed") : item.readinessLabel} /></header>
+    <header className="movie-production-shot-card-header"><div className="movie-production-shot-title"><span className="movie-production-shot-kicker">Scene {String(item.sceneSequence).padStart(2, "0")} · {item.sceneTitle}</span><h4 id={`production-shot-${shot.id}`}>{movieShotLabel(shot, t("movieBody.shotLabel"))}</h4><MovieShotDirections description={shot.description} /></div><ReadinessBadge readiness={item.readiness} label={pendingSubmission && !phase ? t(awaitingStatus ? "movieRender.checking" : "movieRender.sending") : sourceImageFailed ? t("movieFrame.failed") : item.readinessLabel} /></header>
     <div className="movie-production-shot-context"><div><span>Approved shot plan</span><strong>{shot.planState === "Draft" ? "Draft" : "Ready"}</strong><small>{shot.durationSeconds ? `${shot.durationSeconds}s` : "Duration not set"}{shot.cameraAndFraming ? ` · ${shot.cameraAndFraming}` : ""}</small></div><div><span>Next step</span><strong>{pendingSubmission ? t("movieRender.autoUpdate") : sourceImageFailed ? t("movieFrame.retryOrChoose") : item.nextAction}</strong><small>{shot.readiness.summary}</small></div>{item.selectedTake && <div className="is-selected-context"><span>Selected take</span><strong>{item.selectedTake.label}</strong><small>{item.finalTake ? "Final take recorded" : "Ready for finish review"}</small></div>}</div>
     <div className="movie-production-shot-stages">
       <StageCard label="Source frame" state={sourceImageFailed ? t("movieFrame.failed") : item.pendingKeyframe ? "Awaiting source image review" : item.keyframe ? "Approved" : sourceStoryboard ? "Ready to prepare" : "Waiting for visual plan"} tone={item.pendingKeyframe ? "review" : item.keyframe ? "ready" : sourceStoryboard ? "next" : "blocked"} />

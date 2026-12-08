@@ -23,6 +23,7 @@ export type MovieSubclip = {
   sceneSequence: number;
   sceneTitle: string;
   shotSequence: number;
+  shotTitle?: string | null;
   shotDescription: string;
   label: string;
   status: string;
@@ -155,6 +156,7 @@ export function buildMovieSubclips(project: MovieProject): MovieSubclip[] {
         sceneSequence: scene.sequence,
         sceneTitle: scene.title,
         shotSequence: shot.sequence,
+        shotTitle: shot.title,
         shotDescription: shot.description,
         label: take.label || `Take v${take.versionNumber}`,
         status: take.status,

@@ -1,3 +1,4 @@
+import { movieShotName } from "@/lib/movieShotTitle";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Search } from "lucide-react";
 import { movieShotAddress, normalizeMovieSearch } from "@/lib/movieSceneSelection";
@@ -23,7 +24,7 @@ function searchGroups(groups: SceneGroup[], value: string, filter: ProductionWor
       if (!matchesProductionFilter(item, filter)) return false;
       if (address) return item.shot.sequence === Number(address[2]);
       const shot = item.shot;
-      return sceneMatch || [shot.description, shot.purpose, shot.cameraAndFraming, shot.cameraMotion, "shot " + shot.sequence, "shot " + pad(shot.sequence)].some(text => text?.toLowerCase().includes(query));
+      return sceneMatch || [shot.title, shot.description, shot.purpose, shot.cameraAndFraming, shot.cameraMotion, "shot " + shot.sequence, "shot " + pad(shot.sequence)].some(text => text?.toLowerCase().includes(query));
     });
     return shots.length || (!group.shots.length && sceneMatch && filter === "all") ? [{ ...group, shots }] : [];
   });
@@ -145,7 +146,7 @@ export function MovieProductionNavigator({ model, locked, storageKey, filter, on
             const label = phase ? t("movieRender." + phase) : item.pendingKeyframe?.execution?.status === "Failed" ? t("movieFrame.failed") : item.readinessLabel;
             return <div key={shot.id} className={styles.shot}>
               <button className={styles.row} type="button" aria-expanded={open} aria-controls={"production-detail-" + shot.id} onClick={() => { setShotPage(shotPage); select(scene.sceneId, open ? null : shot.id); }}>
-                <ShotChevron size={15} aria-hidden="true" /><span className={styles.name}><small><bdi>S{pad(scene.sequence)}.{pad(shot.sequence)}</bdi> · {t("movieBody.shotLabel")} {pad(shot.sequence)}</small><span>{shot.description}</span></span><span className={styles.status}>{label}</span>
+                <ShotChevron size={15} aria-hidden="true" /><span className={styles.name}><small><bdi>S{pad(scene.sequence)}.{pad(shot.sequence)}</bdi> · {t("movieBody.shotLabel")} {pad(shot.sequence)}</small><span dir="auto">{movieShotName(shot)}</span></span><span className={styles.status}>{label}</span>
               </button>
               <div id={"production-detail-" + shot.id} hidden={!open}>{open && renderShot(item)}</div>
             </div>;

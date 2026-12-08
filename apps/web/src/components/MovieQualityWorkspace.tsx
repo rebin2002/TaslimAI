@@ -1,5 +1,6 @@
 "use client";
 
+import { movieShotName } from "@/lib/movieShotTitle";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -475,7 +476,7 @@ export function MovieQualityWorkspace({ project }: { project: MovieProject }) {
                     #{String(shot.sequence).padStart(2, "0")}
                   </span>
                   <div>
-                    <strong>{shot.description}</strong>
+                    <strong dir="auto">{movieShotName(shot)}</strong>
                     <small>
                       {text("takesCount", {
                         count: formatMovieDeliveryNumber(

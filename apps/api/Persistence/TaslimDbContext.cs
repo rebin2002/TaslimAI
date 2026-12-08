@@ -898,6 +898,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         });
         builder.Entity<MovieShot>(entity =>
         {
+            entity.Property(shot => shot.Title).HasMaxLength(MovieShot.MaxTitleLength);
             entity.HasKey(item => item.Id);
             entity.Property(item => item.ProductionStage).HasMaxLength(40).IsRequired();
             entity.Property(item => item.Description).HasMaxLength(8_000).IsRequired();

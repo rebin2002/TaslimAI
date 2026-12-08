@@ -7,7 +7,7 @@ import { ShotDesigner } from "./ShotDesigner";
 const localeState = vi.hoisted(() => ({ current: "ar" as "ar" | "ku" }));
 
 vi.mock("@/components/LocaleProvider", () => ({
-  useLocale: () => ({ locale: localeState.current }),
+  useLocale: () => ({ locale: localeState.current, t: (key: string) => key }),
 }));
 
 const mixedScriptDescription = "Camera A — لقطة ١";
