@@ -196,6 +196,40 @@ jobs:
           ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=taslim_tests;Username=taslim;Password=change-me
           Database__ApplyMigrations: "false"
 
+      - name: Execute five Movie PostgreSQL concurrency and reservation tests
+        shell: bash
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          TASLIM_TEST_POSTGRES: Host=localhost;Port=5432;Database=taslim_movie_ci_synthetic;Username=taslim;Password=change-me
+          ConnectionStrings__Postgres: Host=localhost;Port=5432;Database=taslim_movie_ci_synthetic;Username=taslim;Password=change-me
+          Database__ApplyMigrations: "false"
+        run: |
+          set -euo pipefail
+          # A distinct database on the runner's disposable service keeps these
+          # transaction-fault fixtures isolated from the main integration suite.
+          docker exec "$POSTGRES_CONTAINER" createdb -U taslim taslim_movie_ci_synthetic
+          result_dir="$(mktemp -d)"
+          trap 'rm -rf "$result_dir"' EXIT
+          dotnet test apps/api.Tests/Taslim.Api.Tests.csproj --no-build \
+            --filter 'FullyQualifiedName~Taslim.Api.Tests.MovieClipRetryPostgresTests.' \
+            --logger 'trx;LogFileName=movie-postgres.trx' --results-directory "$result_dir"
+          python3 - "$result_dir/movie-postgres.trx" <<'PYTHON'
+          import sys
+          from xml.etree import ElementTree
+
+          results = ElementTree.parse(sys.argv[1]).getroot().findall("./{*}Results/{*}UnitTestResult")
+          expected = {
+              "Concurrent_different_request_collision_keeps_one_clip_job_reservation_and_no_provider_calls",
+              "Concurrent_identical_same_key_requests_reuse_one_clip_snapshot_job_and_reservation",
+              "Lost_clip_snapshot_commit_ack_is_resolved_by_same_key_replay_without_extra_job_or_charge",
+              "Lost_clip_link_commit_ack_is_resolved_by_same_key_replay_without_duplicate_reservation",
+              "Deferred_job_enqueue_commit_failure_rolls_back_job_reservation_and_clip_then_same_key_retry_succeeds",
+          }
+          actual = {item.get("testName", "").rsplit(".", 1)[-1] for item in results}
+          if len(results) != len(expected) or actual != expected or any(item.get("outcome") != "Passed" for item in results):
+              sys.exit("Expected all five Movie PostgreSQL concurrency tests to execute and pass.")
+          PYTHON
+
       - name: Verify exactly one executed Movie assembly qualification test
         shell: bash
         run: |
