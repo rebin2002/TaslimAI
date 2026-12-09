@@ -156,3 +156,6 @@
   .fields { grid-template-columns: minmax(0, 1fr); }
   .editor, .panelHeading { padding: .75rem; }
 }
+
+.previewPlayer { display: grid; position: relative; gap: .625rem; max-inline-size: 48rem; }
+.previewStart { position: absolute; inset: 0; display: grid; place-items: center; }

@@ -276,10 +276,45 @@ const labels = {
     "ar": "إعادة تحميل الحوار",
     "ku": "دووبارە بارکردنی دیالۆگ"
   },
+  "playVoicedPreview": {
+    "en": "Play with dialogue",
+    "ar": "تشغيل مع الحوار",
+    "ku": "لێدان لەگەڵ دیالۆگ"
+  },
+  "pausePreview": {
+    "en": "Pause preview",
+    "ar": "إيقاف المعاينة مؤقتًا",
+    "ku": "ڕاگرتنی پێشبینین"
+  },
+  "mutePreview": {
+    "en": "Mute preview",
+    "ar": "كتم صوت المعاينة",
+    "ku": "بێدەنگکردنی پێشبینین"
+  },
+  "unmutePreview": {
+    "en": "Unmute preview",
+    "ar": "إلغاء كتم صوت المعاينة",
+    "ku": "چالاککردنی دەنگی پێشبینین"
+  },
+  "preparingAudio": {
+    "en": "Loading selected voices…",
+    "ar": "جارٍ تحميل الأصوات المختارة…",
+    "ku": "دەنگە هەڵبژێردراوەکان بار دەکرێن…"
+  },
+  "retryAudio": {
+    "en": "Retry loading voices",
+    "ar": "إعادة تحميل الأصوات",
+    "ku": "دووبارە بارکردنی دەنگەکان"
+  },
+  "audioLoadError": {
+    "en": "A selected voice recording could not be loaded. Retry to play the picture with dialogue.",
+    "ar": "تعذّر تحميل أحد التسجيلات المختارة. أعد المحاولة لتشغيل الصورة مع الحوار.",
+    "ku": "یەکێک لە تۆمارە هەڵبژێردراوەکان بار نەکرا. بۆ لێدانی وێنە لەگەڵ دیالۆگ دووبارە هەوڵ بدەوە."
+  },
   "audioPlayError": {
-    "en": "The browser could not play a voice track. Use the voice take’s audio player to review it.",
-    "ar": "تعذّر تشغيل أحد مسارات الصوت. استمع إليه في مشغّل التسجيل.",
-    "ku": "وێبگەڕەکە نەیتوانی تراکێکی دەنگ لێ بدات. لە پەخشکەری تۆمارەکە گوێی لێ بگرە."
+    "en": "Playback stopped. Press Play with dialogue to start the picture and voices together.",
+    "ar": "توقفت المعاينة. اضغط على «تشغيل مع الحوار» لتشغيل الصورة والأصوات معًا.",
+    "ku": "پێشبینین وەستا. «لێدان لەگەڵ دیالۆگ» دابگرە بۆ لێدانی وێنە و دەنگەکان پێکەوە."
   },
   "chooseLanguage": {
     "en": "Choose a language",
