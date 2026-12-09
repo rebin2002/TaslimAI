@@ -6,6 +6,7 @@ import { api, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProj
 import { useLocale } from "./LocaleProvider";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { assetFileUrl } from "@/lib/apiBase";
+import { MovieVoicedPreview } from "./MovieVoicedPreview";
 import { ChevronDown } from "lucide-react";
 import picker from "./MovieDialogueRoom.module.css";
 
@@ -221,48 +222,11 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
           </> : <button type="button" className="movie-workspace-button is-secondary" disabled={busy || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
         </div>}
     </section>)}
-    {picture && lines?.some(l => l.selectedTakeId) && <VoicedPreview picture={picture} lines={lines} />}
+    {picture && lines?.some(l => l.selectedTakeId) && <MovieVoicedPreview picture={picture} lines={lines} />}
   </div>;
 }
 
 function languageName(code: string, names: Intl.DisplayNames) {
   try { return names.of(code) ?? code; }
   catch { return code; }
-}
-
-function VoicedPreview({ picture, lines }: { picture: string; lines: MovieDialogueLine[] }) {
-  const label = useLabels();
-  const player = useRef<HTMLVideoElement>(null);
-  const tracks = useRef(new Map<string, HTMLAudioElement>());
-  const [blocked, setBlocked] = useState(false);
-  const selected = lines.flatMap(line => {
-    const take = line.takes.find(t => t.id === line.selectedTakeId);
-    return take?.assetId ? [{ line, asset: take.assetId }] : [];
-  });
-  function synchronize() {
-    const video = player.current;
-    if (!video) return;
-    for (const { line } of selected) {
-      const audio = tracks.current.get(line.id);
-      if (!audio) continue;
-      const offset = video.currentTime - line.startMilliseconds / 1000;
-      if (video.paused || video.seeking || offset < 0 || video.currentTime >= line.endMilliseconds / 1000 || offset >= audio.duration) {
-        audio.pause();
-        continue;
-      }
-      if (Math.abs(audio.currentTime - offset) > 0.15) audio.currentTime = offset;
-      audio.muted = video.muted;
-      audio.volume = video.volume;
-      audio.playbackRate = video.playbackRate;
-      if (audio.paused) void audio.play().catch(() => setBlocked(true));
-    }
-  }
-  return <section className={picker.preview}><h4>{label("preview")}</h4>
-    <video ref={player} className="movie-production-output" controls preload="metadata" src={assetFileUrl(picture, true)}
-      onPlay={synchronize} onTimeUpdate={synchronize} onSeeking={synchronize} onSeeked={synchronize} onPause={synchronize}
-      onEnded={synchronize} onVolumeChange={synchronize} onRateChange={synchronize} />
-    {selected.map(({ line, asset }) => <audio key={line.id + asset} aria-hidden="true" preload="metadata" src={assetFileUrl(asset, true)}
-      ref={element => { if (element) tracks.current.set(line.id, element); else tracks.current.delete(line.id); }} />)}
-    {blocked && <p role="status">{label("audioPlayError")}</p>}
-  </section>;
 }
