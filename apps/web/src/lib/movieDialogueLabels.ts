@@ -262,9 +262,9 @@ const labels = {
     "ku": "زیادکردنی تۆمارە هەڵبژێردراوەکان"
   },
   "picture": {
-    "en": "This picture pass has a separate dialogue track. Open Dialogue & voice to record and review the scripted lines.",
-    "ar": "لهذه اللقطة مسار حوار منفصل. افتح الحوار والصوت لتسجيل الجمل ومراجعتها.",
-    "ku": "ئەم گرتەیە تراکێکی جیاوازی دیالۆگی هەیە. بەشی دیالۆگ و دەنگ بکەرەوە بۆ تۆمار و پێداچوونەوە."
+    "en": "This shot uses a separate dialogue track.",
+    "ar": "لهذه اللقطة مسار حوار منفصل.",
+    "ku": "ئەم گرتەیە تراکێکی جیاوازی دیالۆگی هەیە."
   },
   "preview": {
     "en": "Preview picture with selected voices",
@@ -277,9 +277,9 @@ const labels = {
     "ku": "دووبارە بارکردنی دیالۆگ"
   },
   "audioPlayError": {
-    "en": "The browser could not play a voice track. Use the audio player below to review it.",
-    "ar": "تعذّر تشغيل أحد مسارات الصوت. استمع إليه في مشغّل الصوت أدناه.",
-    "ku": "وێبگەڕەکە نەیتوانی تراکێکی دەنگ لێ بدات. خوارەوە گوێی لێ بگرە."
+    "en": "The browser could not play a voice track. Use the voice take’s audio player to review it.",
+    "ar": "تعذّر تشغيل أحد مسارات الصوت. استمع إليه في مشغّل التسجيل.",
+    "ku": "وێبگەڕەکە نەیتوانی تراکێکی دەنگ لێ بدات. لە پەخشکەری تۆمارەکە گوێی لێ بگرە."
   },
   "chooseLanguage": {
     "en": "Choose a language",

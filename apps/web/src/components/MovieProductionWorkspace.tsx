@@ -2,7 +2,6 @@
 
 import { MovieShotDirections } from "./MovieShotDirections";
 import { movieShotLabel } from "@/lib/movieShotTitle";
-import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { MovieShotDialogue } from "./MovieShotDialogue";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -390,7 +389,7 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
   const approvedTake = item.takes.find((take) => take.status === "Approved" || take.status === "Selected") ?? null;
   const sourceImageFailed = item.pendingKeyframe?.execution?.status === "Failed";
   const masterAllowed = Boolean(item.selectedTake && (approvedTake || item.finalTake));
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
   const renderIntent = productionIntentForTier(selectedTier);
   const renderTarget = { shotId: shot.id, sourceVersionId: item.motion?.id ?? "", previousRenderId: item.render?.id ?? null, ...renderIntent };
   const savedRender = useSyncExternalStore(submitRender.subscribe, () => submitRender.status(renderTarget), () => "none");
@@ -408,7 +407,6 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
       version={phase ? item.render : null} />}
     {canCreateTake && output && !pendingSubmission && <video className="movie-production-output" controls preload="metadata"
       aria-label={t("movieRender.preview")} src={assetFileUrl(output, true)} />}
-    {output && (shot.dialogue || shot.narration) && <p>{movieDialogueLabel(locale, "picture")}</p>}
     {sourceStoryboard && <MovieSourceFrameControls movie={movie} item={item} disabled={Boolean(busyKey)}
       onAction={onAction} adapter={adapter} />}
     <div className="movie-production-shot-actions" aria-label={`Actions for shot ${shot.sequence}`}>
