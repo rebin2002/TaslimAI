@@ -1,7 +1,7 @@
 "use client";
 
 import { movieShotLabel } from "@/lib/movieShotTitle";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProject, type MovieShot } from "@/lib/api";
 import { useLocale } from "./LocaleProvider";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
@@ -77,9 +77,16 @@ function ShotPicker({ shots, selected, onSelect }: { shots: MovieShot[]; selecte
 export function MovieShotDialogue({ movie, shot, picture }: { movie: MovieProject; shot: MovieShot; picture?: string | null }) {
   const label = useLabels();
   const [open, setOpen] = useState(false);
-  return <details className="movie-production-history" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{label("panel")}{shot.dialogue || shot.narration ? " · " + label("scripted") : ""}</summary>
-    {open && <DialogueEditor key={shot.id} movie={movie} shot={shot} picture={picture ?? shot.takes?.find(t => t.selectedAt)?.assetId} />}
+  const scripted = Boolean(shot.dialogue || shot.narration);
+  const previewAsset = picture ?? shot.takes?.find(t => t.selectedAt)?.assetId;
+  return <details className={picker.panel} onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary className={picker.panelHeading}>
+      <span className={picker.panelTitle}>{label("panel")}</span>
+      {scripted && <span className={picker.badge}>{label("scripted")}</span>}
+      <ChevronDown size={18} aria-hidden="true" />
+      {previewAsset && scripted && <small className={picker.pictureNote}>{label("picture")}</small>}
+    </summary>
+    {open && <DialogueEditor key={shot.id} movie={movie} shot={shot} picture={previewAsset} />}
   </details>;
 }
 
@@ -91,6 +98,8 @@ function initialLine(shot: MovieShot) {
 
 function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: MovieShot; picture?: string | null }) {
   const label = useLabels();
+  const { locale } = useLocale();
+  const languageNames = useMemo(() => new Intl.DisplayNames(locale === "ku" ? "ckb" : locale, { type: "language" }), [locale]);
   const seed = initialLine(shot);
   const [text, setText] = useState(seed.text);
   const [notes, setNotes] = useState(seed.notes);
@@ -154,28 +163,71 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
     const voice = movie.characters.find(c => c.id === id)?.castVoiceId;
     return voice?.startsWith("private:") ? catalog?.privateVoices?.some(v => v.id === voice && v.status === "ready") : !!voice;
   };
-  return <section className="movie-workspace-section"><p>{label("instructions")}</p>
-    <div className="movie-cast-form-grid"><label>{label("speaker")}<select value={character} onChange={e => setCharacter(e.target.value)}><option value="">{label("chooseActor")}</option>
-      {movie.characters.map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select></label>
-    <label>{label("language")}<select value={lang} onChange={e => setLang(e.target.value)}><option value="">{label("chooseLanguage")}</option>
-      {(catalog?.languages ?? ["en", "ar"]).map(l => <option key={l} value={l}>{l}</option>)}</select></label>
-    <label>{label("words")}<textarea dir="auto" value={text} onChange={e => setText(e.target.value)} /></label>
-    <label>{label("notes")}<textarea dir="auto" value={notes} onChange={e => setNotes(e.target.value)} /></label>
-    <label>{label("start")}<input type="number" step="0.001" min="0" value={start} onChange={e => setStart(e.target.valueAsNumber)} /></label>
-    <label>{label("end")}<input type="number" step="0.001" min="0" max={shot.durationSeconds || undefined} value={end} onChange={e => setEnd(e.target.valueAsNumber)} /></label></div>
-    <button type="button" className="movie-workspace-button" disabled={busy || !catalog?.languages.includes(lang) || !character || !text.trim() || !(start >= 0 && end > start) || (!!shot.durationSeconds && end > shot.durationSeconds)} onClick={() => void operate(save)}>{label("save")}</button>
+  return <div className={picker.editor}>
+    <p className={picker.instructions}>{label("instructions")}</p>
+    <div className={picker.fields}>
+      <label>
+        <span>{label("speaker")}</span>
+        <select value={character} onChange={e => setCharacter(e.target.value)}>
+          <option value="">{label("chooseActor")}</option>
+          {movie.characters.map(c => <option value={c.id} key={c.id}>{c.name}</option>)}
+        </select>
+      </label>
+      <label>
+        <span>{label("language")}</span>
+        <select value={lang} onChange={e => setLang(e.target.value)}>
+          <option value="">{label("chooseLanguage")}</option>
+          {(catalog?.languages ?? ["en", "ar"]).map(code =>
+            <option key={code} value={code}>{languageName(code, languageNames)}</option>)}
+        </select>
+      </label>
+      <label>
+        <span>{label("words")}</span>
+        <textarea dir="auto" rows={3} value={text} onChange={e => setText(e.target.value)} />
+      </label>
+      <label>
+        <span>{label("notes")}</span>
+        <textarea dir="auto" rows={3} value={notes} onChange={e => setNotes(e.target.value)} />
+      </label>
+      <label>
+        <span>{label("start")}</span>
+        <input type="number" step="0.001" min="0" value={start} onChange={e => setStart(e.target.valueAsNumber)} />
+      </label>
+      <label>
+        <span>{label("end")}</span>
+        <input type="number" step="0.001" min="0" max={shot.durationSeconds || undefined} value={end} onChange={e => setEnd(e.target.valueAsNumber)} />
+      </label>
+    </div>
+    <button type="button" className="movie-workspace-button is-primary" disabled={busy || !catalog?.languages.includes(lang) || !character || !text.trim() || !(start >= 0 && end > start) || (!!shot.durationSeconds && end > shot.durationSeconds)} onClick={() => void operate(save)}>{label("save")}</button>
     {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(i => i+1)}>{label("retry")}</button></p>}
-    {picture && lines?.some(l => l.selectedTakeId) && <VoicedPreview picture={picture} lines={lines} />}
     {!lines && <p role="status">{label("loading")}</p>}
-    {lines?.map(l => <section key={l.id} className="movie-workspace-section"><strong>{l.speakerName} · {l.startMilliseconds / 1000}–{l.endMilliseconds / 1000}s</strong><p dir="auto">{l.text}</p>
-      {l.takes.map(t => <div key={t.id}><span>{t.label} · {t.status}</span>
+    {lines?.map(l => <section key={l.id} className={picker.line}>
+      <header className={picker.lineMeta}>
+        <strong><bdi>{l.speakerName}</bdi></strong>
+        <bdi dir="ltr">{l.startMilliseconds / 1000}–{l.endMilliseconds / 1000}s</bdi>
+      </header>
+      <p dir="auto" className={picker.spokenText}>{l.text}</p>
+      {l.takes.map(t => <div key={t.id} className={picker.take}>
+        <span>{t.label} · {t.status}</span>
         {t.assetId && <audio controls preload="none" src={assetFileUrl(t.assetId, true)} aria-label={l.speakerName + " " + t.label} />}
-        {t.status === "Succeeded" && <button type="button" className="movie-workspace-button" disabled={busy} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}
-        {t.status === "Approved" && <button type="button" className="movie-workspace-button" disabled={busy} onClick={() => void operate(async () => { await api.selectMovieDialogueTake(t.id); })}>{label("select")}</button>}</div>)}
+        {t.status === "Succeeded" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}
+        {t.status === "Approved" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => void operate(async () => { await api.selectMovieDialogueTake(t.id); })}>{label("select")}</button>}
+      </div>)}
       {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
-        quote?.line === l.id ? <><button type="button" className="movie-workspace-button is-primary" disabled={busy} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? quote.voice} · USD {quote.usd}</button><button type="button" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button></> :
-        <button type="button" className="movie-workspace-button" disabled={busy || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
-    </section>)}</section>;
+        <div className={picker.actions}>
+          {quote?.line === l.id ? <>
+            <button type="button" className="movie-workspace-button is-primary" disabled={busy} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? quote.voice} · USD {quote.usd}</button>
+            <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button>
+          </> : <button type="button" className="movie-workspace-button is-secondary" disabled={busy || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
+        </div>}
+    </section>)}
+    {picture && lines?.some(l => l.selectedTakeId) && <VoicedPreview picture={picture} lines={lines} />}
+  </div>;
+}
+
+function languageName(code: string, names: Intl.DisplayNames) {
+  try { return names.of(code) ?? code; }
+  catch { return code; }
 }
 
 function VoicedPreview({ picture, lines }: { picture: string; lines: MovieDialogueLine[] }) {
@@ -205,7 +257,7 @@ function VoicedPreview({ picture, lines }: { picture: string; lines: MovieDialog
       if (audio.paused) void audio.play().catch(() => setBlocked(true));
     }
   }
-  return <section><h4>{label("preview")}</h4>
+  return <section className={picker.preview}><h4>{label("preview")}</h4>
     <video ref={player} className="movie-production-output" controls preload="metadata" src={assetFileUrl(picture, true)}
       onPlay={synchronize} onTimeUpdate={synchronize} onSeeking={synchronize} onSeeked={synchronize} onPause={synchronize}
       onEnded={synchronize} onVolumeChange={synchronize} onRateChange={synchronize} />
