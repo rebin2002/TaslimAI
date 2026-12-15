@@ -12,6 +12,40 @@ namespace Taslim.Api.Tests;
 public sealed class PublicFreeTierDurableReservationPostgresTests
 {
     [DisposablePostgresFact]
+    public async Task Required_phone_is_checked_against_the_signed_in_user_for_reservations_and_dispatch()
+    {
+        await using var store = await CreateIsolatedStoreAsync();
+        var user = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        await SeedAsync(store, [new UserSeed(user)], [new WorkspaceSeed(workspace)], [new MembershipSeed(user, workspace)]);
+        var options = Options(userDaily: 1m, workspaceDaily: 1m, globalDaily: 1m);
+        var now = Utc(2026, 11, 30, 12);
+        var ledger = CreateLedger(store, options, now).BindToPrincipal(Principal(user));
+        var other = Guid.NewGuid();
+        var intent = ForgedRequest(other, workspace, "old-hold");
+        var hold = await ledger.TryReserveBeforeProviderCallAsync(intent);
+        Assert.True(hold.Reserved);
+        options.RequireVerifiedPhone = true;
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>()
+            .UseNpgsql(store.ScopedConnectionString).Options);
+        db.SignupPhoneClaims.Add(new Registration.SignupPhoneClaim
+            { UserId = other, PhoneHash = new string('a', 64), KeyId = new string('f', 64), VerifiedAt = now.UtcDateTime });
+        await db.SaveChangesAsync();
+        var request = ForgedRequest(other, workspace, "new-hold");
+        var rejected = await ledger.TryReserveBeforeProviderCallAsync(request);
+        Assert.False(rejected.Reserved);
+        Assert.Equal("PUBLIC_FREE_TIER_PHONE_REQUIRED", rejected.Decision.Code);
+        var denied = await ledger.TryAuthorizeProviderDispatchAsync(hold.ReservationId!.Value, "dispatch");
+        Assert.False(denied.DispatchAuthorized);
+        Assert.Equal("PUBLIC_FREE_TIER_PHONE_REQUIRED", denied.Code);
+        db.SignupPhoneClaims.Add(new Registration.SignupPhoneClaim
+            { UserId = user, PhoneHash = new string('b', 64), KeyId = new string('f', 64), VerifiedAt = now.UtcDateTime });
+        await db.SaveChangesAsync();
+        Assert.True((await ledger.TryAuthorizeProviderDispatchAsync(hold.ReservationId.Value, "dispatch")).DispatchAuthorized);
+        Assert.True((await ledger.TryReserveBeforeProviderCallAsync(request)).Reserved);
+    }
+
+    [DisposablePostgresFact]
     public async Task Eligibility_comes_from_the_authenticated_principal_and_locked_application_rows()
     {
         await using var store = await CreateIsolatedStoreAsync();
