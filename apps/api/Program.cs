@@ -1,3 +1,4 @@
+using Taslim.Api.Registration;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
@@ -174,6 +175,15 @@ builder.Services.AddScoped<AdminEmailConfirmationSender>();
 builder.Services.AddSingleton<PasswordRecoveryAccountLimiter>();
 builder.Services.AddScoped<PasswordRecoveryAdmissionFilter>();
 builder.Services.AddScoped<PasswordResetOutboxService>();
+builder.Services.Configure<PhoneRegistrationOptions>(builder.Configuration.GetSection("PhoneRegistration"));
+builder.Services.AddScoped<PhoneRegistration>();
+builder.Services.AddHttpClient<IRegistrationSender, ArqamRegistrationSender>(client =>
+    {
+        client.Timeout = TimeSpan.FromSeconds(10);
+        client.MaxResponseContentBufferSize = 8192;
+    })
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 builder.Services.AddSingleton<IPasswordResetTokenIssuer, IdentityPasswordResetTokenIssuer>();
 builder.Services.AddSingleton<IPasswordResetWorkerInterlock, NoOpPasswordResetWorkerInterlock>();
 builder.Services.AddHostedService<PasswordResetEmailWorker>();

@@ -1,0 +1,25 @@
+.fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+.fields p {
+  margin: 0;
+  color: var(--ui-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.send {
+  min-height: 42px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ui-accent);
+  background: var(--ui-raised);
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+}
+.send:disabled { color: var(--ui-muted); cursor: default; }
+.send:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 3px; }
+.fields .code { font-size: 17px; letter-spacing: .35em; font-variant-numeric: tabular-nums; }

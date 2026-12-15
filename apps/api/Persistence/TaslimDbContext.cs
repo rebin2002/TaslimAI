@@ -1,3 +1,4 @@
+using Taslim.Api.Registration;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
@@ -169,6 +170,9 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
     public DbSet<PasswordResetEmailOutboxEntry> PasswordResetEmailOutbox => Set<PasswordResetEmailOutboxEntry>();
 
+    public DbSet<SignupChallenge> SignupChallenges => Set<SignupChallenge>();
+    public DbSet<SignupPhoneClaim> SignupPhoneClaims => Set<SignupPhoneClaim>();
+
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
@@ -178,6 +182,22 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         builder.ApplyConfiguration(new WaylSettlementLineConfiguration());
         builder.ApplyConfiguration(new ProviderBillConfiguration());
         builder.ApplyConfiguration(new ProviderWalletStatementConfiguration());
+
+        builder.Entity<SignupChallenge>(entity =>
+        {
+            entity.Property(x => x.PhoneHash).HasMaxLength(64);
+            entity.Property(x => x.EmailHash).HasMaxLength(64);
+            entity.HasIndex(x => x.CreatedAt);
+            entity.HasIndex(x => new { x.PhoneHash, x.CreatedAt });
+            entity.HasIndex(x => new { x.EmailHash, x.CreatedAt });
+        });
+        builder.Entity<SignupPhoneClaim>(entity =>
+        {
+            entity.HasKey(x => x.PhoneHash);
+            entity.Property(x => x.PhoneHash).HasMaxLength(64);
+            entity.Property(x => x.KeyId).HasMaxLength(64);
+            entity.HasIndex(x => x.UserId).IsUnique();
+        });
 
         builder.Entity<ApplicationUser>(entity =>
         {

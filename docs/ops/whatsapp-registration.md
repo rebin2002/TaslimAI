@@ -1,0 +1,26 @@
+# WhatsApp verification for new TaslimAI accounts
+
+The registration endpoint creates the first personal workspace and its Free grant. When verification is required, both wait for a valid six-digit code tied to this mobile number, address and challenge. Sign-in and recovery for existing accounts stay unchanged. No existing account receives a phone claim automatically. Login identifiers remain email and password.
+
+## Before enabling
+
+1. Back up the database and rehearse the additive migration on a disposable copy. Deploy the API and Web together. Keep public Free generation and customer charging independently gated.
+2. Set up a dedicated TaslimAI ARQAM project. Confirm in the provider dashboard that it sends only through WhatsApp, with SMS fallback disabled. The [OTP endpoint](https://otp.arqam.tech/apidoc/#send-otp) does not select the channel per message. Never reuse another project's credentials. Confirm provider spend limits and destination coverage. This integration sends no end-user IP field.
+3. Configure the following on the API server only. Keep secrets out of browser variables, source control and request logs.
+
+| Setting | Effect |
+| --- | --- |
+| `PhoneRegistration__Required` | Defaults to false for staged rollout. True requires verification, even when delivery is unavailable. |
+| `PhoneRegistration__WhatsAppOnlyConfirmed` | Set true only after verifying the project's routing. |
+| `PhoneRegistration__ApiKey` | Sealed, dedicated provider secret. |
+| `PhoneRegistration__HashKey` | Sealed stable random key. Generate at least 32 random bytes and encode as base64. Keep it recoverable separately from database backups. |
+| `PhoneRegistration__DailySendLimit` | Positive, approved maximum attempts per rolling 24 hours across instances. Zero disables sending. |
+
+4. In staging verify a missing key blocks registration with no user or grant. Test a provider-approved number only with permission to send. Test another email for the same phone, an incorrect code, a replay, an expired code, a failed delivery and a concurrent submission. Check one user, one workspace, one claim and one initial grant. Confirm no SMS appears in the provider log. Test real ingress capacity since the existing registration limiter also applies to code requests.
+5. When the release is approved, deploy the same safeguards and verify the registration form from an ordinary account. If delivery fails, keep verification required and set the daily send limit to zero. Turning off the requirement reopens email-only registration.
+
+## Data and limits
+
+The API accepts international numbers, converts them to E.164 and sends a code over HTTPS. The database keeps keyed hashes for the phone, normalized email and challenge proof. The code expires in five minutes or after five incorrect guesses. A resend invalidates the previous code. A number or email can request up to five attempts per rolling day with a one-minute cooldown. Failure and timeout consume the send allowance. Challenge rows older than a day are pruned at the next eligible send. Successful claims persist independently of the login to prevent grant recycling. Before public release define the retention, erasure and reassigned-number process and disclose it in the privacy notice.
+
+Do not change the hash key without a migration plan. The service checks the existing key identifier and blocks new claims on mismatch. An API key can be rotated independently. A number check cannot identify a person who controls several numbers. Confirm the allowed provider budget separately from Free credits.

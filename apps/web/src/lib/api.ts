@@ -38,6 +38,8 @@ export type Workspace = {
 
 export type AuthResponse = { user: User; personalWorkspace: Workspace };
 export type PasswordPolicy = {
+  phoneRequired?: boolean;
+  phoneAvailable?: boolean;
   requiredLength: number;
   requireUppercase: boolean;
   requireLowercase: boolean;
@@ -67,7 +69,7 @@ export type ProjectOverview = {
   recentActivity: ActivityItem[];
 };
 
-export type RegisterInput = { displayName: string; email: string; password: string; preferredLanguage?: string };
+export type RegisterInput = { phone?: string; challengeId?: string; verificationCode?: string; displayName: string; email: string; password: string; preferredLanguage?: string };
 export type LoginInput = { email: string; password: string };
 export type PasswordResetRequestInput = { email: string };
 export type PasswordResetInput = { email: string; token: string; newPassword: string };
@@ -1766,6 +1768,8 @@ export const api = {
   },
   requestPasswordReset: (input: PasswordResetRequestInput) => request<{ message: string }>("/api/auth/password/forgot", { method: "POST", body: JSON.stringify(input) }, true),
   resetPassword: (input: PasswordResetInput) => request<{ success: boolean }>("/api/auth/password/reset", { method: "POST", body: JSON.stringify(input) }, true),
+  sendRegistrationCode: (phone: string, email: string) => request<{ challengeId: string }>(
+    "/api/auth/register/code", { method: "POST", body: JSON.stringify({ phone, email }) }, true),
   register: async (input: RegisterInput) => { const result = await request<AuthResponse>("/api/auth/register", { method: "POST", body: JSON.stringify(input) }, true); csrfToken = null; clearMovieWorkspaceRequests(); await csrf(true); return result; },
   login: async (input: LoginInput) => { const result = await request<AuthResponse>("/api/auth/login", { method: "POST", body: JSON.stringify(input) }, true); csrfToken = null; await csrf(true); return result; },
   logout: async () => { const result = await request<{ success: boolean }>("/api/auth/logout", { method: "POST" }, true); csrfToken = null; await csrf(true); return result; },
