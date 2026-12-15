@@ -105,6 +105,24 @@ public sealed class AddFreeSpendReservations : Migration
 
     protected override void Down(MigrationBuilder migrationBuilder)
     {
-        throw new NotSupportedException("Retain the reservation ledger on rollback. Disable the feature and roll back application code only.");
+        // A clean environment may rehearse downgrades. Never discard a live
+        // reservation, receipt or lock row. The locks last through the drops.
+        migrationBuilder.Sql("""
+            LOCK TABLE public_free_tier_budget_locks,
+                       public_free_tier_reservations,
+                       public_free_tier_reservation_outcomes IN ACCESS EXCLUSIVE MODE;
+            DO $guard$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM public_free_tier_budget_locks)
+                   OR EXISTS (SELECT 1 FROM public_free_tier_reservations)
+                   OR EXISTS (SELECT 1 FROM public_free_tier_reservation_outcomes) THEN
+                    RAISE EXCEPTION 'Free spend ledger contains records. Roll back application code only.';
+                END IF;
+            END
+            $guard$;
+            DROP TABLE public_free_tier_reservation_outcomes;
+            DROP TABLE public_free_tier_reservations;
+            DROP TABLE public_free_tier_budget_locks;
+            """);
     }
 }

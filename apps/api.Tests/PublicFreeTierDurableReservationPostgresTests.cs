@@ -1,5 +1,7 @@
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using NpgsqlTypes;
 using Taslim.Api.Domain;
@@ -11,6 +13,45 @@ namespace Taslim.Api.Tests;
 
 public sealed class PublicFreeTierDurableReservationPostgresTests
 {
+    [DisposablePostgresFact]
+    public async Task Free_spend_migration_round_trips_when_empty_and_preserves_an_existing_reservation()
+    {
+        const string prior = "20261215194638_AddPhoneRegistration";
+        const string current = "20261215200000_AddFreeSpendReservations";
+        await using var store = await CreateIsolatedStoreAsync(migrated: true);
+        await using var db = CreateMigrationDbContext(store.ScopedConnectionString);
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(prior);
+        Assert.DoesNotContain(current, await db.Database.GetAppliedMigrationsAsync());
+        await migrator.MigrateAsync(current);
+        Assert.Equal(0, await ReadReservationCountAsync(store));
+
+        var user = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        await SeedAsync(store, [new UserSeed(user, EmailConfirmed: false)], [new WorkspaceSeed(workspace)],
+            [new MembershipSeed(user, workspace)]);
+        db.SignupPhoneClaims.Add(new Registration.SignupPhoneClaim
+            { UserId = user, PhoneHash = new string('c', 64), KeyId = new string('d', 64), VerifiedAt = DateTime.UtcNow });
+        await db.SaveChangesAsync();
+        var options = Options(userDaily: 1m, workspaceDaily: 1m, globalDaily: 1m);
+        options.RequireVerifiedPhone = true;
+        var bound = CreateLedger(store, options, Utc(2026, 11, 30, 12)).BindToPrincipal(Principal(user));
+        var intent = ForgedRequest(user, workspace, "migration-reservation");
+        Assert.Equal("PUBLIC_FREE_TIER_EMAIL_CONFIRMATION_REQUIRED",
+            (await bound.TryReserveBeforeProviderCallAsync(intent)).Decision.Code);
+        options.RequireConfirmedEmail = false;
+        var hold = await bound.TryReserveBeforeProviderCallAsync(intent);
+        Assert.True(hold.Reserved);
+        Assert.False((await db.Users.AsNoTracking().SingleAsync(u => u.Id == user)).EmailConfirmed);
+
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(prior));
+        Assert.Contains("Free spend ledger contains records", failure.MessageText);
+        Assert.Contains(current, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(user, await ReadReservationUserIdAsync(store, hold.ReservationId!.Value));
+        Assert.True((await bound.ReleaseUndispatchedAsync(hold.ReservationId.Value, "release")).Applied);
+        Assert.Equal(1, await ReadReservationCountAsync(store));
+    }
+
     [DisposablePostgresFact]
     public async Task Required_phone_is_checked_against_the_signed_in_user_for_reservations_and_dispatch()
     {
@@ -661,7 +702,7 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
         Assert.Equal(phase.Results.Count - 1, phase.Results.Count(result => !result.ProviderInvoked));
     }
 
-    private static async Task<IsolatedStore> CreateIsolatedStoreAsync()
+    private static async Task<IsolatedStore> CreateIsolatedStoreAsync(bool migrated = false)
     {
         var rootConnectionString = Environment.GetEnvironmentVariable("ConnectionStrings__Postgres");
         if (string.IsNullOrWhiteSpace(rootConnectionString))
@@ -681,6 +722,12 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
         }.ConnectionString;
         try
         {
+            if (migrated)
+            {
+                await using var migratedDb = CreateMigrationDbContext(scopedConnectionString);
+                await migratedDb.Database.MigrateAsync();
+                return new IsolatedStore(rootConnectionString, scopedConnectionString, schema);
+            }
             await using (var db = CreateDbContext(scopedConnectionString))
                 await db.Database.EnsureCreatedAsync();
             var schemaFile = FindRepositoryFile("qualification/public-free-tier/durable-reservation-schema.sql");
@@ -769,6 +816,14 @@ public sealed class PublicFreeTierDurableReservationPostgresTests
             });
         }
         await db.SaveChangesAsync();
+    }
+
+    private static TaslimDbContext CreateMigrationDbContext(string connectionString)
+    {
+        var schema = new NpgsqlConnectionStringBuilder(connectionString).SearchPath!;
+        return new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>()
+            .UseNpgsql(connectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+            .Options);
     }
 
     private static TaslimDbContext CreateDbContext(string connectionString) => new(
