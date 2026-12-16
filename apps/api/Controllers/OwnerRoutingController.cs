@@ -1,0 +1,114 @@
+using System.Security.Claims;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
+using Taslim.Api.Authorization;
+using Taslim.Api.Infrastructure;
+using Taslim.Api.Operations;
+using Taslim.Api.Persistence;
+
+namespace Taslim.Api.Controllers;
+
+public sealed record ChangeRouting(Guid Revision, RoutingRule Rule);
+public sealed record PreviewRouting(RoutingRule Rule, Dictionary<string,decimal> Estimates);
+public sealed record RoutingView(RoutingSnapshot State, RouteCandidate[] Candidates);
+
+[ApiController]
+[Authorize(Policy = AdminPolicies.ProviderRouting)]
+[Route("api/admin/owner/provider-routing")]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCatalog catalog) : ControllerBase
+{
+    private const string ActionName = "update_provider_routing";
+    private RoutingView ViewFor(RoutingDepartment department, ProviderRoutePolicy? row)
+    {
+        var candidates = department.Candidates;
+        var defaults = candidates.Select(c => new RouteChoice(c.Key, false, c.Quality, 50, 30)).ToArray();
+        if (row == null) return new(new(department.Name, Guid.Empty,
+            new("Default",null,1,10,100,60,0,70,defaults),0,0,[],null),candidates);
+        var state = ProviderRouting.Inspect(db,row,DateTime.UtcNow);
+        var choices = defaults.Select(item => state.Rule.Choices.FirstOrDefault(c => c.Key == item.Key) ?? item).ToArray();
+        return new(state with { Rule = state.Rule with { Choices = choices } }, candidates);
+    }
+
+    [HttpGet]
+    [EnableRateLimiting(RateLimiting.OwnerRoutingControl)]
+    public async Task<IActionResult> Index(CancellationToken ct)
+    {
+        var rows = await db.ProviderRoutePolicies.AsNoTracking().ToDictionaryAsync(x => x.Department,ct);
+        var history = await db.AdminOperationAuditEvents.AsNoTracking().Where(x => x.Action == ActionName)
+            .OrderByDescending(x => x.CreatedAt).Take(15).Select(x => new { x.CreatedAt,x.TargetType,x.BeforeState,x.AfterState }).ToListAsync(ct);
+        return Ok(new { departments = catalog.Departments().Select(d => ViewFor(d,rows.GetValueOrDefault(d.Name))).ToList(), history });
+    }
+
+    [HttpPost("{task}/preview")]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.OwnerRoutingControl)]
+    public async Task<IActionResult> Preview(string task, PreviewRouting request, CancellationToken ct)
+    {
+        var department = catalog.Departments().FirstOrDefault(d => d.Name == task);
+        if (department == null) return NotFound();
+        if (!RouteRanking.Valid(request.Rule,department.Candidates.Select(c => c.Key).ToArray())
+            || request.Estimates is null || request.Estimates.Count > 128 || request.Estimates.Values.Any(v => v < 0 || v > 10000000))
+            return BadRequest();
+        var global = await db.ProviderRoutePolicies.AsNoTracking().SingleOrDefaultAsync(x => x.Department == "all",ct);
+        if (global != null && ProviderRouting.Decode(global).Mode == "Paused") return Ok(new { blocked = true });
+        var row = await db.ProviderRoutePolicies.AsNoTracking().SingleOrDefaultAsync(x => x.Department == task,ct);
+        var state = ViewFor(department,row).State with { Rule = request.Rule };
+        try
+        {
+            return Ok(RouteRanking.Choose(state,department.Candidates.Where(x => x.Ready)
+                .Select(x => new RouteOption(x.Key,request.Estimates.GetValueOrDefault(x.Key)))));
+        }
+        catch (RouteBlockedException) { return Ok(new { blocked = true }); }
+    }
+
+    [HttpPut("{task}")]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.OwnerRoutingControl)]
+    public async Task<IActionResult> Update(string task, ChangeRouting request, CancellationToken ct)
+    {
+        if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier),out var actor)) return Unauthorized();
+        var department = catalog.Departments().FirstOrDefault(d => d.Name == task);
+        if (department == null) return NotFound();
+        var rule = request.Rule;
+        if (!RouteRanking.Valid(rule,department.Candidates.Select(c => c.Key).ToArray())
+            || (task == "all" && rule.Mode is not ("Default" or "Paused"))) return BadRequest();
+        if (rule.Mode is not ("Default" or "Paused") &&
+            (!rule.Choices.Any(c => c.Enabled && c.Quality >= rule.MinQuality
+                && (rule.Pinned == null || c.Key == rule.Pinned)
+                && c.MarkupPercent * 100 >= rule.MinMarginPercent * (100 + c.MarkupPercent)
+                && department.Candidates.Any(x => x.Ready && x.Key == c.Key)) || rule.MaxRequestUsd <= 0))
+            return BadRequest();
+        var row = await db.ProviderRoutePolicies.SingleOrDefaultAsync(x => x.Department == task,ct);
+        if ((row?.Revision ?? Guid.Empty) != request.Revision) return Conflict();
+        var before = row == null ? "Default" : Summary(ProviderRouting.Decode(row));
+        if (row == null)
+        {
+            row = new() { Department = task };
+            db.ProviderRoutePolicies.Add(row);
+        }
+        row.Revision = Guid.NewGuid();
+        row.SettingsJson = JsonSerializer.Serialize(rule);
+        row.UpdatedUtc = DateTime.UtcNow;
+        db.AdminOperationAuditEvents.Add(new()
+        {
+            Id = Guid.NewGuid(), ActorUserId = actor, TargetId = row.Revision, Action = ActionName,
+            TargetType = task, Outcome = AdminOperationOutcomes.Succeeded, BeforeState = before, AfterState = Summary(rule),
+            CreatedAt = row.UpdatedUtc
+        });
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException) { return Conflict(); }
+        catch (DbUpdateException) when (request.Revision == Guid.Empty)
+        {
+            if (await db.ProviderRoutePolicies.AsNoTracking().AnyAsync(x => x.Department == task,ct)) return Conflict();
+            throw;
+        }
+        return Ok(ViewFor(department,row));
+    }
+
+    private static string Summary(RoutingRule rule) =>
+        FormattableString.Invariant($"{rule.Mode} · {rule.Choices.Count(c => c.Enabled)} · ${rule.MaxRequestUsd} / ${rule.DayUsd} / ${rule.MonthUsd} · {rule.Pinned}");
+}

@@ -14,9 +14,10 @@ public sealed class ImageGenerationJobHandler(
     IImagePromptBuilder promptBuilder,
     IOptions<ImageGenerationOptions> options,
     ILogger<ImageGenerationJobHandler> logger,
-    IServiceScopeFactory? scopeFactory = null) : IGenerationJobHandler
+    IServiceScopeFactory? scopeFactory = null, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IGenerationJobHandler
 {
-    private readonly ImageGenerationOptions settings = options.Value;
+    public string? ProviderKeyForAttempt(GenerationJob job) => job.ProviderRoutingRevision.HasValue ? job.Provider : options.Value.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => job.ProviderRoutingRevision.HasValue ? job.ProviderModel : options.Value.Model;
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.ImageGenerate, StringComparison.OrdinalIgnoreCase);
 
@@ -25,7 +26,7 @@ public sealed class ImageGenerationJobHandler(
         // A job may already be queued when operators disable Image Studio. Enforce
         // the feature gate at execution time as well as at admission so every
         // provider implementation observes the same safe boundary.
-        if (!settings.Enabled) throw new ImageProviderUnavailableException();
+        if (!options.Value.Enabled) throw new ImageProviderUnavailableException();
 
         ImageGenerationInput request;
         try
@@ -41,7 +42,11 @@ public sealed class ImageGenerationJobHandler(
         if (request.ReferenceFileId.HasValue && (scopeFactory is null || request.ProductionVersionId is null || request.MovieReferenceFrameVersionId is null))
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageReferenceNotSupported, "Reference images are not available for this image request.");
 
+        var settings = job.ProviderRoutingRevision.HasValue
+            ? routes?.Image(request,job) ?? throw new ImageProviderUnavailableException() : options.Value;
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
+        if (job.ProviderRoutingRevision.HasValue)
+            provider = (provider as OpenAiImageGenerationProvider)?.ForProfile(settings);
         if (provider is not IImageGenerationProviderReadiness { IsAvailable: true })
             throw new ImageProviderUnavailableException();
         var capabilities = (provider as IImageGenerationProviderCapabilities)?.Capabilities;
@@ -66,7 +71,7 @@ public sealed class ImageGenerationJobHandler(
         var generated = await provider.GenerateAsync(requestWithJob, prompt, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         progress.Report(82);
-        var imageInfo = ValidateOutput(generated, capabilities);
+        var imageInfo = ValidateOutput(generated, capabilities, settings);
 
         var format = imageInfo.Format;
         var contentType = imageInfo.ContentType;
@@ -113,7 +118,7 @@ public sealed class ImageGenerationJobHandler(
         return new GenerationHandlerResult(resultJson, [new GenerationHandlerOutput(GenerationJobOutputTypes.StoredFile, null, metadata, artifact, asset)], usage);
     }
 
-    private ImageBinaryInfo ValidateOutput(ImageProviderResult generated, ImageGenerationCapabilities? capabilities)
+    private static ImageBinaryInfo ValidateOutput(ImageProviderResult generated, ImageGenerationCapabilities? capabilities, ImageGenerationOptions settings)
     {
         var maxBytes = Math.Min(25 * 1_048_576, Math.Max(1, settings.MaxOutputBytes));
         if (generated.Content.Length == 0 || generated.Content.Length > maxBytes)

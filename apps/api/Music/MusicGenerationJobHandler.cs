@@ -142,9 +142,9 @@ public sealed class MusicGenerationJobHandler(
     IOptions<MusicGenerationOptions> options,
     ILogger<MusicGenerationJobHandler> logger,
     IMusicOwnerMarginService? ownerMargin = null,
-    IGenerationCostEstimator? costEstimator = null) : IGenerationJobHandler, IAcceptsMusicSubmissionEvidence
+    IGenerationCostEstimator? costEstimator = null, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IGenerationJobHandler, IAcceptsMusicSubmissionEvidence
 {
-    private readonly MusicGenerationOptions settings = options.Value;
+    private MusicGenerationOptions settings = options.Value;
 
     /// <summary>
     /// F-36.1: supplied by the generation worker before this handler runs and forwarded to the
@@ -157,12 +157,14 @@ public sealed class MusicGenerationJobHandler(
     public Func<Task>? DispatchingSink { get; set; }
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.MusicGenerate, StringComparison.OrdinalIgnoreCase);
-    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
-    public string? ProviderModelForAttempt(GenerationJob job) => settings.Model;
+    public string? ProviderKeyForAttempt(GenerationJob job) => job.ProviderRoutingRevision.HasValue ? job.Provider : settings.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => job.ProviderRoutingRevision.HasValue ? job.ProviderModel : settings.Model;
 
     public GenerationCostEstimate EstimateProviderCostForAttempt(GenerationJob job)
     {
         var request = DeserializeInput(job.InputJson);
+        if (job.ProviderRoutingRevision.HasValue)
+            settings = routes?.Track(request, job) ?? throw new MusicProviderUnavailableException();
         MusicGenerationRequestValidator.Validate(request, settings);
         return costEstimator?.Estimate(new GenerationCostEstimationRequest(
             settings.ProviderKey,
@@ -174,12 +176,20 @@ public sealed class MusicGenerationJobHandler(
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
         var request = DeserializeInput(job.InputJson);
+        if (job.ProviderRoutingRevision.HasValue)
+            settings = routes?.Track(request, job) ?? throw new MusicProviderUnavailableException();
         MusicGenerationRequestValidator.Validate(request, settings);
         cancellationToken.ThrowIfCancellationRequested();
         progress.Report(10);
 
         if (!settings.Enabled) throw new MusicProviderUnavailableException();
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
+        if (job.ProviderRoutingRevision.HasValue) provider = provider switch
+        {
+            MubertMusicGenerationProvider mubert => mubert.ForProfile(settings),
+            StableAudioMusicGenerationProvider stable => stable.ForProfile(settings),
+            _ => null
+        };
         if (provider is null) throw new MusicProviderUnavailableException();
 
         logger.LogInformation("Music generation started. JobId={JobId}; ProviderKey={ProviderKey}", job.Id, provider.Key);

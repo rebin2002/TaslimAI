@@ -4,6 +4,17 @@ namespace Taslim.Api.Images;
 
 public sealed class ImageGenerationOptions
 {
+    internal ImageGenerationOptions ForModel(string model, ImagePricingOptions pricing, string version, DateTime effective, string source)
+    {
+        var copy = (ImageGenerationOptions)MemberwiseClone();
+        copy.Model = model;
+        copy.Pricing = pricing;
+        copy.PricingVersion = version;
+        copy.PricingEffectiveDateUtc = effective;
+        copy.PricingSource = source;
+        return copy;
+    }
+
     public bool Enabled { get; set; }
     public string ProviderKey { get; set; } = "openai";
     public string Model { get; set; } = "gpt-image-2.5-sunburst";

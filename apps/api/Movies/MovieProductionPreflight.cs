@@ -139,7 +139,8 @@ public static class MovieProductionQuoteFingerprint
         string? modelKey,
         MovieProductionAdaptivePlan plan,
         MovieGenerationCostEstimate estimate,
-        bool legacyProviderQuote = false, Guid? approvedFrameId = null, string? shotPrompt = null)
+        bool legacyProviderQuote = false, Guid? approvedFrameId = null, string? shotPrompt = null,
+        decimal markupPercent = 30m, Guid? routingRevision = null)
     {
         if (string.IsNullOrWhiteSpace(providerKey)
             || string.IsNullOrWhiteSpace(modelKey)
@@ -191,7 +192,9 @@ public static class MovieProductionQuoteFingerprint
         if (legacyProviderQuote)
             return new MovieProductionPriceIntentDto(maximumAmountUsd, UsageCurrencies.Usd, providerFingerprint);
 
-        const decimal markupPercent = 30m;
+        if (routingRevision.HasValue)
+            providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { providerFingerprint, routingRevision }))).ToLowerInvariant();
         var customerMaximum = decimal.Round(maximumAmountUsd * (1m + markupPercent / 100m), 8, MidpointRounding.AwayFromZero);
         var customerQuote = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -262,7 +265,7 @@ public sealed class MovieProductionPreflightService(
     IMovieCharacterContinuityService continuity,
     IMovieVideoProvider configuredProvider,
     IMovieGenerationCostEstimator costEstimator,
-    IGenerationCostGuardrailService costGuardrails) : IMovieProductionPreflightService
+    IGenerationCostGuardrailService costGuardrails, MovieRouteSelector? routes = null) : IMovieProductionPreflightService
 {
     public async Task<MovieProductionPreflightDto?> EvaluateAsync(
         Guid userId,
@@ -278,7 +281,11 @@ public sealed class MovieProductionPreflightService(
             return null;
 
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, request.TargetResolution, request.QualityTier);
-        var provider = configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier);
+        var selectedDuration = shot.DurationSeconds ?? shot.Scene.DurationSeconds
+            ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
+        var route = routes == null ? new MovieRoute(configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier))
+            : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio, cancellationToken);
+        var provider = route.Provider;
         var package = await references.GetForShotAsync(userId, shotId, cancellationToken);
         var readiness = MovieShotReadiness.Evaluate(shot);
         var versions = shot.ProductionVersions;
@@ -320,8 +327,6 @@ public sealed class MovieProductionPreflightService(
         // The queue checks the real selected adapter before creating a clip, job or
         // usage reservation. Use its exact provider-owned decision in this read-only
         // preview: a film timeline is not one provider-sized video clip.
-        var selectedDuration = shot.DurationSeconds ?? shot.Scene.DurationSeconds
-            ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
         var durationInPlatformRange = selectedDuration is >= 1 and <= 3_600;
         var admissionError = durationInPlatformRange
             ? MovieProductionGenerationOrchestrator.EvaluateProductionClipAdmission(
@@ -388,7 +393,8 @@ public sealed class MovieProductionPreflightService(
         var priceIntent = admissionError is null && clipDurationAccepted
             ? MovieProductionQuoteFingerprint.Create(
                 shot.Id, request.SourceProductionVersionId, shot.Scene.MovieProject.AspectRatio,
-                selectedDuration, provider.Key, providerModelKey, plan, estimate, approvedFrameId: approvedFrameId, shotPrompt: providerText)
+                selectedDuration, provider.Key, providerModelKey, plan, estimate, approvedFrameId: approvedFrameId, shotPrompt: providerText,
+                markupPercent: route.Markup, routingRevision: route.Revision)
             : null;
         var quoteWasProvided = request.ExpectedMaximumAmountUsd.HasValue
             || !string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint);

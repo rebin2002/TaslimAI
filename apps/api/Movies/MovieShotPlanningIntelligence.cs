@@ -260,7 +260,7 @@ BOUNDED CONTEXT JSON:
             EnableStreaming: false,
             MaxOutputTokens: profile.OutputTokens,
             JsonMode: true,
-            StructuredOutput: DirectorShotPlanningStructuredOutput.Spec);
+            StructuredOutput: DirectorShotPlanningStructuredOutput.Spec) { Department = "movie-writing" };
         AiGenerationResult generation;
         try
         {

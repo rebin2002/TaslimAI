@@ -461,7 +461,7 @@ public static class ResearchGenerationCostEstimator
                 "You are Taslim Research Studio. Return only the required JSON research draft.",
                 options.ReportTier,
                 MaxOutputTokens: options.MaxOutputTokens,
-                StructuredOutput: ResearchStructuredOutput.Spec));
+                StructuredOutput: ResearchStructuredOutput.Spec) { Department = "research" });
         }
         catch (AiProviderUnavailableException)
         {

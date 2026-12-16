@@ -28,7 +28,7 @@ public sealed class AiDocumentGenerationProvider(IChatCompletionService completi
                     options.RequestedTier,
                     EnableStreaming: false,
                     MaxOutputTokens: options.MaxOutputTokens,
-                    StructuredOutput: DocumentDraftStructuredOutput.Spec),
+                    StructuredOutput: DocumentDraftStructuredOutput.Spec) { Department = "documents" },
                 timeout.Token);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)

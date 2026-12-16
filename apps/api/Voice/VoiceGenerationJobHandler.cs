@@ -12,19 +12,21 @@ namespace Taslim.Api.Voice;
 public sealed class VoiceGenerationJobHandler(
     IEnumerable<IVoiceGenerationProvider> providers,
     IOptions<VoiceGenerationOptions> options,
-    ILogger<VoiceGenerationJobHandler> logger) : IGenerationJobHandler
+    ILogger<VoiceGenerationJobHandler> logger, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IGenerationJobHandler
 {
-    private readonly VoiceGenerationOptions settings = options.Value;
+    private VoiceGenerationOptions settings = options.Value;
 
     public bool CanHandle(string jobType) => string.Equals(jobType, GenerationJobTypes.VoiceGenerate, StringComparison.OrdinalIgnoreCase);
-    public string? ProviderKeyForAttempt(GenerationJob job) => settings.ProviderKey;
-    public string? ProviderModelForAttempt(GenerationJob job) => settings.Model;
+    public string? ProviderKeyForAttempt(GenerationJob job) => job.ProviderRoutingRevision.HasValue ? job.Provider : settings.ProviderKey;
+    public string? ProviderModelForAttempt(GenerationJob job) => job.ProviderRoutingRevision.HasValue ? job.ProviderModel : settings.Model;
 
     public async Task<GenerationHandlerResult> ExecuteAsync(GenerationJob job, IProgress<int> progress, CancellationToken cancellationToken)
     {
         if (!VoiceGenerationContractMapper.TryDeserializeInput(job.InputJson, out var request) || request is null)
             throw new VoiceRequestValidationException(GenerationJobErrorCodes.VoiceRequestInvalid, "The voice request is invalid.");
 
+        if (job.ProviderRoutingRevision.HasValue)
+            settings = routes?.Voice(request, job) ?? throw new VoiceProviderUnavailableException();
         VoiceGenerationRequestValidator.Validate(request, settings);
         cancellationToken.ThrowIfCancellationRequested();
         progress.Report(10);
@@ -43,6 +45,12 @@ public sealed class VoiceGenerationJobHandler(
             throw new VoiceProviderConfigurationException();
 
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
+        if (job.ProviderRoutingRevision.HasValue) provider = provider switch
+        {
+            OpenAiVoiceGenerationProvider open => open.ForProfile(settings),
+            AzureSpeechVoiceGenerationProvider azure => azure.ForProfile(settings),
+            _ => null
+        };
         if (provider is null)
             throw new VoiceProviderUnavailableException();
 

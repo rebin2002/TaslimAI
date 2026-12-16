@@ -94,7 +94,7 @@ internal static class MovieShotPlanningWriteCoordination
     }
 }
 
-public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger, IImagePromptBuilder imagePromptBuilder, IOptions<ImageGenerationOptions> imageOptions) : IMovieStudioService
+public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger, IImagePromptBuilder imagePromptBuilder, IOptions<ImageGenerationOptions> imageOptions, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IMovieStudioService
 {
     // Persisted only while best-effort deletion is pending; all MovieStudio read DTOs exclude it.
     internal const string SpeculativeCleanupPendingStatus = "CleanupPending";
@@ -1148,7 +1148,12 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             ImageGenerationValues.Standard,
             CleanBounded(request.Label, 120), null, null, null, shot.Scene.MovieProject.ProjectId, referenceFileId, null, versionId)
         { MovieReferenceFrameVersionId = request.ReferenceFrameVersionId };
-        var settings = imageOptions.Value;
+        ImageGenerationOptions settings;
+        try { settings = routes?.Image(imageInput) ?? imageOptions.Value; }
+        catch (Taslim.Api.Operations.RouteBlockedException)
+        {
+            throw new GenerationJobValidationException("ROUTE_UNAVAILABLE", "Image routing is unavailable.");
+        }
         var estimate = ImageGenerationCostEstimator.Estimate(imagePromptBuilder.Build(imageInput), settings.Pricing,
             referenceFileId.HasValue ? Math.Max(1, settings.EstimatedReferenceImageTokens) : 0);
         if (!string.Equals(settings.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase) || !estimate.HasValue)

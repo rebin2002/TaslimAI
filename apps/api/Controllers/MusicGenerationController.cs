@@ -1,3 +1,4 @@
+using Taslim.Api.Operations;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -22,7 +23,8 @@ public sealed class MusicGenerationController(
     IUsageCostControl costControl,
     WorkspaceAccessService access,
     IGenerationCostEstimator costEstimator,
-    IEnumerable<IMusicGenerationProvider> providers) : ControllerBase
+    IEnumerable<IMusicGenerationProvider> providers,
+    ProviderRouteCatalog? routes = null) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -37,12 +39,13 @@ public sealed class MusicGenerationController(
             if (GenerationStudioAvailability.ForMusic(options.Value) is { } unavailable)
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = MusicGenerationContractMapper.ToInput(request);
-            MusicGenerationRequestValidator.Validate(input, options.Value);
+            var profile = routes?.Track(input) ?? options.Value;
+            MusicGenerationRequestValidator.Validate(input, profile);
             var selectedProvider = providers.FirstOrDefault(provider =>
-                string.Equals(provider.Key, options.Value.ProviderKey, StringComparison.OrdinalIgnoreCase));
+                string.Equals(provider.Key, profile.ProviderKey, StringComparison.OrdinalIgnoreCase));
             var estimate = costEstimator.Estimate(new GenerationCostEstimationRequest(
-                options.Value.ProviderKey,
-                options.Value.Model,
+                profile.ProviderKey,
+                profile.Model,
                 MusicDurationSeconds: input.DurationSeconds));
             var explicitNonBillableZeroQuote = !estimate.IsKnown
                 && string.Equals(estimate.UnknownReason, "pricing_rule_missing", StringComparison.Ordinal)
@@ -77,6 +80,10 @@ public sealed class MusicGenerationController(
                 InternalCostEstimateJson = persistedEstimate.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateMusicGenerationResponse(GenerationJobContractMapper.ToDto(job)));
+        }
+        catch (RouteBlockedException)
+        {
+            return ApiResults.Error(this, 503, "ROUTE_UNAVAILABLE", "No approved route is available for this request.");
         }
         catch (MusicRequestValidationException exception)
         {

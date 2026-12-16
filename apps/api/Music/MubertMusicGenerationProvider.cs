@@ -29,6 +29,9 @@ public sealed class MubertMusicGenerationProvider(
     private readonly MusicGenerationOptions settings = options.Value;
     private readonly IProviderUrlPolicy downloadUrlPolicy = urlPolicy ?? new ProviderUrlPolicy();
 
+    internal MubertMusicGenerationProvider ForProfile(MusicGenerationOptions profile) =>
+        new(httpClient, Options.Create(profile), logger, urlPolicy);
+
     public string Key => "mubert";
 
     public Task<MusicProviderResult> GenerateAsync(

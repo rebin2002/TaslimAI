@@ -27,7 +27,7 @@ public sealed class AiPresentationGenerationProvider(IChatCompletionService comp
                 options.RequestedTier,
                 EnableStreaming: false,
                 MaxOutputTokens: options.MaxOutputTokens,
-                StructuredOutput: PresentationDraftStructuredOutput.Spec), timeout.Token);
+                StructuredOutput: PresentationDraftStructuredOutput.Spec) { Department = "presentations" }, timeout.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

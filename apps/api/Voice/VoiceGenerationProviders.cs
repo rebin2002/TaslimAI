@@ -53,6 +53,9 @@ public sealed class OpenAiVoiceGenerationProvider(
     private readonly AiOptions aiSettings = aiOptions.Value;
     private readonly VoiceGenerationOptions settings = voiceOptions.Value;
 
+    internal OpenAiVoiceGenerationProvider ForProfile(VoiceGenerationOptions profile) =>
+        new(httpClient, aiOptions, Options.Create(profile), logger);
+
     public string Key => "openai";
 
     public async Task<VoiceProviderResult> GenerateAsync(VoiceGenerationInput request, CancellationToken cancellationToken = default)

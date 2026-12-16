@@ -121,7 +121,7 @@ public sealed class MovieProductionGenerationOrchestrator(
     IMovieGenerationCostEstimator costEstimator,
     IGenerationCostGuardrailService costGuardrails,
     IMovieProductionPreflightService productionPreflight,
-    IMovieReferenceReadinessService referenceReadiness) : IMovieProductionGenerationOrchestrator
+    IMovieReferenceReadinessService referenceReadiness, MovieRouteSelector? routes = null) : IMovieProductionGenerationOrchestrator
 {
     public async Task<MovieProductionOrchestrationResult?> QueueApprovedAsync(
         Guid userId,
@@ -178,7 +178,9 @@ public sealed class MovieProductionGenerationOrchestrator(
         // not the total movie duration. Fail before cost preflight, continuity
         // persistence, clip/job creation or any usage reservation.
         var plan = BuildPlan(shot, request);
-        var provider = configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier);
+        var route = routes == null ? new MovieRoute(configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier))
+            : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio, cancellationToken);
+        var provider = route.Provider;
         ValidateProductionClipAdmission(provider, durationSeconds, plan.SourceResolution,
             plan.TargetResolution, plan.QualityTier, plan.ProcessingPath,
             shot.Scene.MovieProject.AspectRatio);
@@ -279,7 +281,8 @@ public sealed class MovieProductionGenerationOrchestrator(
             provider.Key,
             providerModelKey,
             plan,
-            estimate, approvedFrameId: approvedFrameId, shotPrompt: quotedPrompt);
+            estimate, approvedFrameId: approvedFrameId, shotPrompt: quotedPrompt,
+            markupPercent: route.Markup, routingRevision: route.Revision);
         if (priceIntent is null || !MovieProductionQuoteFingerprint.Matches(
                 priceIntent, request.ExpectedMaximumAmountUsd, request.ExpectedQuoteFingerprint))
             throw new MovieProductionValidationException(
@@ -391,7 +394,8 @@ public sealed class MovieProductionGenerationOrchestrator(
             QuoteFingerprint: quoteFingerprint,
             ApprovedFrameAssetId: approvedFrameId,
             ProductionShotPrompt: providerPrompt.Text,
-            ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd);
+            ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd,
+            RoutingMarkup: route.Markup, RoutingRevision: route.Revision);
 
         // Preallocate the canonical job ID so every durable link can be staged in
         // the same transaction that creates the unpublished, not-yet-queued job.
@@ -808,7 +812,8 @@ public sealed class MovieProductionGenerationOrchestrator(
         MovieGenerationInput? input = null;
         try { input = JsonSerializer.Deserialize<MovieGenerationInput>(existingJob.InputJson); } catch (JsonException) { }
         var expectedQuoteFingerprint = request.ExpectedQuoteFingerprint?.Trim();
-        var provider = configuredProvider.ForProductionProfile(request.TargetResolution, request.QualityTier);
+        var provider = (input?.RoutingRevision != null && routes != null ? routes.Resolve(input.SelectedProviderKey) : configuredProvider)
+            .ForProductionProfile(request.TargetResolution, request.QualityTier);
         var currentProviderModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
         // One key cannot adopt a different creative request, amount, adapter, model, or retry source.
         if (input is null || !MatchesProductionReplay(input, shot, request)

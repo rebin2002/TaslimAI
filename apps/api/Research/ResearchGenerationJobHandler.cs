@@ -139,7 +139,13 @@ public sealed class ResearchGenerationJobHandler(
             ResearchReportProviderResult report;
             try
             {
-                report = await reportProvider.GenerateAsync(new ResearchReportPrompt(input, plan, sourceCandidates, evidenceCandidates, project), settings, cancellationToken);
+                var prompt = new ResearchReportPrompt(input, plan, sourceCandidates, evidenceCandidates, project);
+                if (job.ProviderRoutingRevision.HasValue)
+                {
+                    var quote = JsonSerializer.Deserialize<Taslim.Api.Usage.GenerationCostEstimate>(job.CostEstimateJson ?? "null");
+                    prompt = prompt with { ReportQuote = quote ?? throw new Taslim.Api.Operations.RouteBlockedException() };
+                }
+                report = await reportProvider.GenerateAsync(prompt, settings, cancellationToken);
             }
             catch (ResearchContextLimitException exception)
             {

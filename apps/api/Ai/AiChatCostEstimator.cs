@@ -30,7 +30,11 @@ public sealed class AiChatCostEstimator(
 
     public AiChatCostQuote Estimate(AiChatRequest request)
     {
-        var selection = router.Select(request);
+        return ForSelection(request, router.Select(request));
+    }
+
+    internal AiChatCostQuote ForSelection(AiChatRequest request, AiProviderSelection selection)
+    {
         if (selection.IsTestProvider)
             return new AiChatCostQuote(selection, new GenerationCostEstimate(
                 true, 0m, UsageCurrencies.Usd, "chat-mock-2026-09-22", new DateTime(2026, 9, 22, 0, 0, 0, DateTimeKind.Utc),
@@ -61,6 +65,9 @@ public sealed class AiChatCostEstimator(
             try
             {
                 long bytes = Encoding.UTF8.GetByteCount(request.SystemInstruction);
+                if (request.StructuredOutput is { } spec)
+                    bytes = checked(bytes + 512 + Encoding.UTF8.GetByteCount(spec.Schema.GetRawText()) +
+                        Encoding.UTF8.GetByteCount(spec.Name) + Encoding.UTF8.GetByteCount(spec.Description ?? ""));
                 foreach (var message in request.Messages)
                 {
                     bytes = checked(bytes + Encoding.UTF8.GetByteCount(message.Content));

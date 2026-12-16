@@ -118,7 +118,7 @@ internal sealed class AcademicChapterDrafting
             A geographic or keyword overlap alone is insufficient. If the materials cannot support this focus or a new passage, return
             insufficient_evidence and no paragraphs. Every paragraph must use a fieldwork anchor when requireFieldwork is true,
             and a publication anchor when requireLiterature is true. Write for the reader of a dissertation. Return only the requested JSON.
-            """, tier, MaxOutputTokens: OutputTokens, StructuredOutput: Schema);
+            """, tier, MaxOutputTokens: OutputTokens, StructuredOutput: Schema) { Department = "academy" };
     }
 
     internal AcademicChapterSuggestion Validate(string content, long revision)

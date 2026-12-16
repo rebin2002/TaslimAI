@@ -9,6 +9,7 @@ public static class AdminPolicies
 {
     public const string Usage = "TaslimAdminUsage";
     public const string Role = "TaslimAdministrator";
+    public const string ProviderRouting = "TaslimPlatformOwnerRouting";
     public const string PlatformOwnerMusicMargin = "TaslimPlatformOwnerMusicMargin";
 
     public static async Task<bool> IsAdministratorAsync(ApplicationUser user, UserManager<ApplicationUser> userManager) =>

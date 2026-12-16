@@ -100,6 +100,9 @@ public sealed class OpenAiImageGenerationProvider(
         SupportsReferenceImages: true,
         MaxImagesPerRequest: 1);
 
+    internal OpenAiImageGenerationProvider ForProfile(ImageGenerationOptions profile) =>
+        new(httpClient, aiOptions, Options.Create(profile), logger);
+
     private readonly AiOptions aiSettings = aiOptions.Value;
     private readonly ImageGenerationOptions settings = imageOptions.Value;
 

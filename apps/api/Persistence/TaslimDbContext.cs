@@ -50,6 +50,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<ProviderBenchmarkEvidence> ProviderBenchmarkEvidence => Set<ProviderBenchmarkEvidence>();
     public DbSet<GenerationWorkerHeartbeat> GenerationWorkerHeartbeats => Set<GenerationWorkerHeartbeat>();
     public DbSet<AdminOperationAuditEvent> AdminOperationAuditEvents => Set<AdminOperationAuditEvent>();
+    public DbSet<ProviderRoutePolicy> ProviderRoutePolicies => Set<ProviderRoutePolicy>();
+    public DbSet<ProviderRouteAttempt> ProviderRouteAttempts => Set<ProviderRouteAttempt>();
     public DbSet<MusicOwnerMarginSetting> MusicOwnerMarginSettings => Set<MusicOwnerMarginSetting>();
     public DbSet<AutopilotEvent> AutopilotEvents => Set<AutopilotEvent>();
     public DbSet<AutopilotRun> AutopilotRuns => Set<AutopilotRun>();

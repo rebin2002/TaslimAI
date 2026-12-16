@@ -1,3 +1,4 @@
+using Taslim.Api.Operations;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -20,7 +21,8 @@ public sealed class VoiceGenerationController(
     IGenerationJobService jobs,
     IOptions<VoiceGenerationOptions> options,
     IUsageCostControl costControl,
-    WorkspaceAccessService access) : ControllerBase
+    WorkspaceAccessService access,
+    ProviderRouteCatalog? routes = null) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -35,11 +37,12 @@ public sealed class VoiceGenerationController(
             if (GenerationStudioAvailability.ForVoice(options.Value) is { } unavailable)
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, unavailable.Code, unavailable.Message);
             var input = VoiceGenerationContractMapper.ToInput(request);
-            VoiceGenerationRequestValidator.Validate(input, options.Value);
+            var profile = routes?.Voice(input) ?? options.Value;
+            VoiceGenerationRequestValidator.Validate(input, profile);
             // Refuse a request the configured provider can never synthesise before the cost
             // guard, the durable job, or the usage reservation exist.
-            VoiceGenerationAdmissionPolicy.ValidateProviderSupport(input, options.Value);
-            var quote = VoiceGenerationCostEstimator.Estimate(input, options.Value);
+            VoiceGenerationAdmissionPolicy.ValidateProviderSupport(input, profile);
+            var quote = VoiceGenerationCostEstimator.Estimate(input, profile);
             if (!quote.IsKnown || quote.AmountUsd is not { } quotedAmount || quotedAmount <= 0m)
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, "VOICE_PRICING_UNAVAILABLE", "The configured voice provider has no valid USD cost estimate.");
 
@@ -70,6 +73,10 @@ public sealed class VoiceGenerationController(
                 InternalCostEstimateJson = persistedQuote.ToJson(),
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault());
             return Accepted(new CreateVoiceGenerationResponse(GenerationJobContractMapper.ToDto(job)));
+        }
+        catch (RouteBlockedException)
+        {
+            return ApiResults.Error(this, 503, "ROUTE_UNAVAILABLE", "No approved route is available for this request.");
         }
         catch (VoiceRequestValidationException exception)
         {

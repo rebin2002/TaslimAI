@@ -580,7 +580,7 @@ public sealed class GenerationJobService(
     MovieCollaborationAccess? movieCollaboration = null,
     MovieVideoExecutionStore? movieExecutions = null,
     IEnumerable<IMusicGenerationProvider>? musicProviders = null,
-    IGenerationCostEstimator? costEstimator = null) : IGenerationJobService
+    IGenerationCostEstimator? costEstimator = null, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IGenerationJobService
 {
     private readonly GenerationBudgetOptions budgetSettings = budgetOptions.Value;
     private bool SerializesBudgetAdmission => budgetSettings.Enabled
@@ -811,11 +811,17 @@ public sealed class GenerationJobService(
                 try { musicInput = JsonSerializer.Deserialize<MusicGenerationInput>(request.InputJson); }
                 catch (JsonException) { musicInput = null; }
 
+                MusicGenerationOptions profile;
+                try { profile = musicInput == null ? musicOptions.Value : routes?.Track(musicInput) ?? musicOptions.Value; }
+                catch (Taslim.Api.Operations.RouteBlockedException)
+                {
+                    throw new GenerationJobValidationException("ROUTE_UNAVAILABLE", "Music routing is unavailable.");
+                }
                 var selectedProvider = musicProviders?.FirstOrDefault(provider =>
-                    string.Equals(provider.Key, musicOptions.Value.ProviderKey, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(provider.Key, profile.ProviderKey, StringComparison.OrdinalIgnoreCase));
                 quote = musicInput is null
                     ? GenerationCostEstimate.Unknown("music_request_invalid")
-                    : MusicGenerationCostEstimator.Estimate(costEstimator, selectedProvider, musicOptions.Value, musicInput);
+                    : MusicGenerationCostEstimator.Estimate(costEstimator, selectedProvider, profile, musicInput);
             }
 
             if (!quote.IsKnown
@@ -870,6 +876,7 @@ public sealed class GenerationJobService(
             ProgressPercent = 0,
             CreatedAt = now,
         };
+        routes?.Pin(job);
         db.GenerationJobs.Add(job);
         // Keep the job row, usage reservation, and queue transition in one
         // transaction even when the caller did not provide an idempotency key.
@@ -2248,6 +2255,7 @@ public sealed class GenerationJobService(
             ProgressPercent = 0,
             CreatedAt = now,
         };
+        routes?.Pin(job);
         db.GenerationJobs.Add(job);
 
         var transaction = admissionTransaction ?? db.Database.CurrentTransaction;
@@ -3528,8 +3536,14 @@ public sealed class GenerationJobWorker(
                     scope.ServiceProvider.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>().Value);
             if (string.Equals(claimedJob.JobType, GenerationJobTypes.MovieQuickGenerate, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(claimedJob.JobType, GenerationJobTypes.MovieClipGenerate, StringComparison.OrdinalIgnoreCase))
-                unavailable ??= GenerationStudioAvailability.ForMovieVideo(
-                    scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>());
+            {
+                var video = scope.ServiceProvider.GetRequiredService<IMovieVideoProvider>();
+                if (claimedJob.ProviderRoutingRevision.HasValue &&
+                    JsonSerializer.Deserialize<MovieGenerationInput>(claimedJob.InputJson) is { RoutingRevision: not null } pinned &&
+                    pinned.RoutingRevision == claimedJob.ProviderRoutingRevision)
+                    video = scope.ServiceProvider.GetRequiredService<IMovieVideoProviderRegistry>().Resolve(pinned.SelectedProviderKey);
+                unavailable ??= GenerationStudioAvailability.ForMovieVideo(video);
+            }
             if (unavailable is not null)
                 throw new GenerationStudioUnavailableException(unavailable.Code, unavailable.Message);
             var handlers = scope.ServiceProvider.GetServices<IGenerationJobHandler>();
@@ -3598,7 +3612,13 @@ public sealed class GenerationJobWorker(
                     db, attemptId, attemptToken, operationId, CancellationToken.None);
             }
             var progress = new SerializedProgress(value => UpdateProgressSafelyAsync(claimedJob.Id, claimedJob.ConcurrencyToken, value, stoppingToken));
+            var routing = scope.ServiceProvider.GetService<Taslim.Api.Operations.ProviderRouteCatalog>();
+            await using var routeLease = routing == null ? null :
+                await routing.AdmitJobAsync(db, claimedJob, estimate, cancellation.Token);
             var result = await handler.ExecuteAsync(claimedJob, progress, cancellation.Token);
+            // A combined report receipt is not evidence of the isolated search cost.
+            routeLease?.Complete(claimedJob.JobType != GenerationJobTypes.ResearchGenerate &&
+                result.Usage?.Currency == "USD" ? result.Usage.ActualCost : null);
             providerUsage = result.Usage;
             if (providerAttempt is not null)
             {
@@ -4454,6 +4474,7 @@ public sealed class GenerationJobWorker(
         exception is MusicDispatchMarkerWriteException
         || exception is MovieProviderUnavailableException { WasDispatched: false }
         || exception is MovieSoundProviderUnavailableException { WasDispatched: false }
+        || exception is Taslim.Api.Operations.RouteBlockedException
         || exception is GenerationStudioUnavailableException
         || exception is MovieDialogueVoiceProviderUnavailableException
         || exception is VoiceProviderConfigurationException
@@ -4963,6 +4984,7 @@ public sealed class GenerationJobWorker(
 
     private static string MapFailureCode(Exception exception, string jobType)
     {
+        if (exception is Taslim.Api.Operations.RouteBlockedException) return "ROUTE_UNAVAILABLE";
         if (exception is GenerationStudioUnavailableException studioUnavailable) return studioUnavailable.Code;
         if (exception is GenerationNoBillableAssetException) return GenerationJobErrorCodes.NoBillableAsset;
         if (exception is GenerationBudgetRejectedException budgetRejected) return budgetRejected.Code;
