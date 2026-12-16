@@ -5,16 +5,19 @@ The registration endpoint creates the first personal workspace and its Free gran
 ## Before enabling
 
 1. Back up the database and rehearse the additive migration on a disposable copy. Deploy the API and Web together. Keep public Free generation and customer charging independently gated.
-2. Set up a dedicated TaslimAI ARQAM project. Confirm in the provider dashboard that it sends only through WhatsApp, with SMS fallback disabled. The [OTP endpoint](https://otp.arqam.tech/apidoc/#send-otp) does not select the channel per message. Never reuse another project's credentials. Confirm provider spend limits and destination coverage. This integration sends no end-user IP field.
-3. Configure the following on the API server only. Keep secrets out of browser variables, source control and request logs.
+2. Use the dedicated TaslimAI ARQAM project. Confirm in the provider dashboard that it sends only through WhatsApp, with SMS fallback disabled. The [OTP endpoint](https://otp.arqam.tech/apidoc/#send-otp) does not select the channel per message. Never reuse another project's credentials. Confirm provider spend limits and destination coverage. This integration sends no end-user IP field.
+3. Configure the following on the API server only. Reuse the existing project variables without copying its API key. Keep secrets out of browser variables, source control and request logs.
 
 | Setting | Effect |
 | --- | --- |
 | `PhoneRegistration__Required` | Defaults to false for staged rollout. True requires verification, even when delivery is unavailable. |
-| `PhoneRegistration__WhatsAppOnlyConfirmed` | Set true only after verifying the project's routing. |
-| `PhoneRegistration__ApiKey` | Sealed, dedicated provider secret. |
+| `ArqamOtp__Enabled` | Set true to allow this provider. Registration still requires a separate rollout decision. |
+| `ArqamOtp__WhatsAppOnlyConfirmed` | Set true only after verifying the project's routing. |
+| `ArqamOtp__ApiKey` | Dedicated provider secret. Keep the existing key on the API service. |
 | `PhoneRegistration__HashKey` | Sealed stable random key. Generate at least 32 random bytes and encode as base64. Keep it recoverable separately from database backups. |
 | `PhoneRegistration__DailySendLimit` | Positive, approved maximum attempts per rolling 24 hours across instances. Zero disables sending. |
+
+The three ARQAM settings alone leave verification and delivery off. When an `ArqamOtp` section exists, it controls both the key and the channel confirmation. Missing or disabled settings prevent sending even if older provider values exist under `PhoneRegistration`. A disabled provider never removes an active verification requirement.
 
 4. In staging verify a missing key blocks registration with no user or grant. Test a provider-approved number only with permission to send. Test another email for the same phone, an incorrect code, a replay, an expired code, a failed delivery and a concurrent submission. Check one user, one workspace, one claim and one initial grant. Confirm no SMS appears in the provider log. Test real ingress capacity since the existing registration limiter also applies to code requests.
 5. When the release is approved, deploy the same safeguards and verify the registration form from an ordinary account. If delivery fails, keep verification required and set the daily send limit to zero. Turning off the requirement reopens email-only registration.

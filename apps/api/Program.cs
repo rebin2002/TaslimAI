@@ -175,7 +175,19 @@ builder.Services.AddScoped<AdminEmailConfirmationSender>();
 builder.Services.AddSingleton<PasswordRecoveryAccountLimiter>();
 builder.Services.AddScoped<PasswordRecoveryAdmissionFilter>();
 builder.Services.AddScoped<PasswordResetOutboxService>();
-builder.Services.Configure<PhoneRegistrationOptions>(builder.Configuration.GetSection("PhoneRegistration"));
+builder.Services.AddOptions<PhoneRegistrationOptions>()
+    .Bind(builder.Configuration.GetSection("PhoneRegistration"))
+    .Configure<IConfiguration>((registration, configuration) =>
+    {
+        // Treat ARQAM routing and credentials as one project. Never fill a missing
+        // or disabled project setting from a different set of credentials.
+        var project = configuration.GetSection("ArqamOtp");
+        if (!project.Exists()) return;
+        var enabled = bool.TryParse(project["Enabled"], out var active) && active;
+        registration.ApiKey = enabled ? project["ApiKey"] : null;
+        registration.WhatsAppOnlyConfirmed =
+            bool.TryParse(project["WhatsAppOnlyConfirmed"], out var confirmed) && confirmed;
+    });
 builder.Services.AddScoped<PhoneRegistration>();
 builder.Services.AddHttpClient<IRegistrationSender, ArqamRegistrationSender>(client =>
     {
