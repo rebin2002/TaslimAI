@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -210,6 +211,65 @@ public sealed class PhoneRegistrationTests
         Assert.True(await sender.SendAsync("+12025550142", "000001", default));
         Assert.False(await sender.SendAsync("+12025550142", "000001", default));
         Assert.Equal(2, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("true", "true", "fake", true, true, 3, true)]
+    [InlineData("true", "true", "fake", false, true, 3, false)]
+    [InlineData("true", "true", "fake", true, false, 3, false)]
+    [InlineData("true", "true", "fake", true, true, 0, false)]
+    [InlineData("false", "true", "fake", true, true, 3, false)]
+    [InlineData(null, "true", "fake", true, true, 3, false)]
+    [InlineData("unknown", "true", "fake", true, true, 3, false)]
+    [InlineData("true", "false", "fake", true, true, 3, false)]
+    [InlineData("true", null, "fake", true, true, 3, false)]
+    [InlineData("true", "true", null, true, true, 3, false)]
+    public async Task Arqam_project_uses_its_own_key_and_cannot_activate_registration_or_bypass_limits(
+        string? enabled, string? confirmed, string? key, bool required, bool hasHashKey, int limit, bool ready)
+    {
+        using var factory = new TaslimApiFactory();
+        using var app = factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
+            config.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ArqamOtp:Enabled"] = enabled,
+                ["ArqamOtp:ApiKey"] = key,
+                ["ArqamOtp:WhatsAppOnlyConfirmed"] = confirmed,
+                ["PhoneRegistration:Required"] = required.ToString(),
+                ["PhoneRegistration:DailySendLimit"] = limit.ToString(),
+                ["PhoneRegistration:HashKey"] = hasHashKey ? new string('x', 40) : null,
+                // A partial project must never pick up a stale key or channel confirmation.
+                ["PhoneRegistration:ApiKey"] = "wrong-project",
+                ["PhoneRegistration:WhatsAppOnlyConfirmed"] = "true"
+            })));
+        var options = app.Services.GetRequiredService<IOptions<PhoneRegistrationOptions>>();
+        Assert.Equal(required, options.Value.Required);
+        Assert.Equal(ready, options.Value.Ready);
+
+        var handler = new Handler();
+        using var http = new HttpClient(handler);
+        var sender = new ArqamRegistrationSender(http, options);
+        Assert.Equal(ready, await sender.SendAsync("+12025550142", "000001", default));
+        Assert.Equal(ready ? 1 : 0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Provider_settings_alone_keep_registration_and_delivery_off()
+    {
+        using var factory = new TaslimApiFactory();
+        using var app = factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
+            config.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ArqamOtp:Enabled"] = "true",
+                ["ArqamOtp:ApiKey"] = "fake",
+                ["ArqamOtp:WhatsAppOnlyConfirmed"] = "true"
+            })));
+        var options = app.Services.GetRequiredService<IOptions<PhoneRegistrationOptions>>();
+        Assert.False(options.Value.Required);
+        Assert.False(options.Value.Ready);
+        using var client = app.CreateClient();
+        var policy = await client.GetFromJsonAsync<JsonElement>("/api/auth/password-policy");
+        Assert.False(policy.GetProperty("phoneRequired").GetBoolean());
+        Assert.False(policy.GetProperty("phoneAvailable").GetBoolean());
     }
 
     [DisposablePostgresFact]
