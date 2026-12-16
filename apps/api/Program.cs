@@ -272,6 +272,15 @@ builder.Services.AddScoped<MovieAuthorizationService>();
 builder.Services.Configure<BillingOptions>(builder.Configuration.GetSection("Billing"));
 builder.Services.AddScoped<IBillingProvisioningService, BillingProvisioningService>();
 builder.Services.AddScoped<IBillingAccountService, BillingAccountService>();
+builder.Services.AddScoped<VerifiedFreeRenewal>();
+if (builder.Configuration.GetValue<bool>("Billing:RenewVerifiedFree")
+    && builder.Configuration.GetValue<bool>("PhoneRegistration:Required")
+    && builder.Configuration.GetValue<bool>("PublicFreeTier:Enabled")
+    && builder.Configuration.GetValue<bool>("UsageControls:GuardrailsEnabled")
+    && builder.Configuration.GetValue<bool>("GenerationBudget:Enabled"))
+    builder.Services.AddHostedService<VerifiedFreeRenewalWorker>();
+builder.Services.Configure<WaylPlanPrices>(builder.Configuration.GetSection("WaylPricing"));
+builder.Services.AddScoped<IWaylIqdPriceCalculator, WaylPlanPricing>();
 builder.Services.AddScoped<ICreditLedgerService, CreditLedgerService>();
 builder.Services.AddScoped<ICheckoutSessionService, CheckoutSessionService>();
 builder.Services.AddScoped<IPaymentLifecycleService, PaymentLifecycleService>();
@@ -343,6 +352,9 @@ builder.Services.AddScoped<IProviderResilienceStore, EfProviderResilienceStore>(
 builder.Services.AddScoped<IProviderResilienceOrchestrator, ProviderResilienceOrchestrator>();
 builder.Services.AddScoped<IProviderBenchmarkService, ProviderBenchmarkService>();
 builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
+builder.Services.AddOptions<PublicFreeTierPolicyOptions>()
+    .PostConfigure<IOptions<PhoneRegistrationOptions>>((policy, registration) =>
+        policy.RequireVerifiedPhone |= registration.Value.Required);
 builder.Services.AddScoped(sp => sp.GetRequiredService<IOptions<PublicFreeTierPolicyOptions>>().Value);
 builder.Services.AddScoped<NpgsqlPublicFreeTierSpendLedger>();
 builder.Services.AddScoped<IPublicFreeTierSpendLedger>(sp =>

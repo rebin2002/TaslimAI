@@ -4,6 +4,9 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Taslim.Api.Persistence;
 using Taslim.Api.Domain;
 using Taslim.Api.Payments;
 using Xunit;
@@ -17,6 +20,43 @@ public sealed class WaylPaymentProviderTests
     private const string ReferenceId = "taslim-test-order-001";
     private const string HostedUrl = "https://checkout.thewayl.com/payment/action?id=local-test";
     private const string CompletedAt = "2026-10-31T20:00:00.000Z";
+
+    [Fact]
+    public async Task Checkout_matches_approved_catalog_price_and_rejects_changed_plans_before_external_io()
+    {
+        using var factory = new TaslimApiFactory();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var prices = new WaylPlanPrices();
+        prices.Plans.Add("pro", new WaylPlanPrice
+        {
+            CatalogUsd = 9m, IncludedCredits = 10_000, AmountIqd = 11999,
+            ValidFrom = now.AddMinutes(-5), ValidUntil = now.AddMinutes(5)
+        });
+        var calculator = new WaylPlanPricing(db, Options.Create(prices), TimeProvider.System);
+        var handler = new StubHttpMessageHandler(async (request, cancellationToken) =>
+        {
+            if (request.Method == HttpMethod.Get) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            Assert.Equal(HttpMethod.Post, request.Method);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            Assert.Equal("test", body.RootElement.GetProperty("env").GetString());
+            Assert.Equal(11999, body.RootElement.GetProperty("total").GetInt32());
+            Assert.Equal("IQD", body.RootElement.GetProperty("currency").GetString());
+            return LinkResponse(HttpStatusCode.Created, ReferenceId, "11999", "IQD", "Created", HostedUrl);
+        });
+        using var client = new HttpClient(handler);
+        var provider = new WaylPaymentProvider(client, calculator, ApiToken);
+        var checkout = await provider.CreateCheckoutAsync(new WaylCheckoutCommand(ReferenceId, "pro", "Taslim Pro"));
+        Assert.Equal(11999, checkout.TotalIqd);
+        var plan = db.Plans.Single(p => p.Code == "pro");
+        plan.MonthlyCreditAllowance++;
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.CreateCheckoutAsync(new WaylCheckoutCommand(ReferenceId + "-changed", "pro", "Taslim Pro")));
+        Assert.Equal(2, handler.Requests.Count);
+    }
 
     [Fact]
     public async Task Checkout_uses_server_price_integer_IQD_test_env_and_Wayl_hosted_redirect()

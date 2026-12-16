@@ -67,6 +67,7 @@ public enum PublicFreeTierReservationState
 public sealed class PublicFreeTierPolicyOptions
 {
     public bool Enabled { get; set; }
+    public bool RequireVerifiedPhone { get; set; }
     public bool RequireConfirmedEmail { get; set; } = true;
     public int MaxChatMessagesPerUserPerUtcDay { get; set; } = 3;
     public int MaxChatMessagesPerUserPerUtcWeek { get; set; } = 10;
