@@ -157,6 +157,8 @@ builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy(AdminPolicies.Usage, policy =>
         policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement()));
+    options.AddPolicy(AdminPolicies.ProviderRouting, policy =>
+        policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement(), new ConfiguredPlatformOwnerRequirement()));
     options.AddPolicy(AdminPolicies.PlatformOwnerMusicMargin, policy =>
         policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement(), new ConfiguredPlatformOwnerRequirement()));
 });
@@ -495,6 +497,9 @@ builder.Services.AddScoped<MovieVideoExecutionStore>();
 builder.Services.AddHttpClient<RunwayMovieVideoProvider>()
     .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()))
     .AddHttpMessageHandler(services => new ProviderRedirectResolver(services.GetRequiredService<IProviderUrlPolicy>()));
+builder.Services.AddHttpClient<SeedanceMovieVideoProvider>()
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()));
 builder.Services.AddHttpClient<ManusMovieVideoProvider>()
     .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()))
     .AddHttpMessageHandler(services => new ProviderRedirectResolver(services.GetRequiredService<IProviderUrlPolicy>()));
@@ -509,6 +514,8 @@ builder.Services.AddSingleton<IMovieVideoProviderRegistry>(services => new Movie
 [
     services.GetRequiredService<RunwayMovieVideoProvider>(),
     services.GetRequiredService<ManusMovieVideoProvider>(),
+    .. (services.GetRequiredService<SeedanceMovieVideoProvider>() is { IsAvailable: true } direct
+        ? new IMovieVideoProvider[] { direct } : Array.Empty<IMovieVideoProvider>()),
 ]));
 builder.Services.AddSingleton<IMovieVideoProvider>(services =>
 {
@@ -569,13 +576,27 @@ builder.Services.AddHttpClient<OpenAiVoiceGenerationProvider>();
 // The HttpClient default 100-second timeout must not preempt longer deep web searches.
 builder.Services.AddHttpClient<OpenAiResearchSearchProvider>(client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddHttpClient<AzureSpeechVoiceGenerationProvider>();
+builder.Services.AddSingleton<ProviderRouting>();
+builder.Services.AddScoped<ProviderRouteCatalog>();
+builder.Services.AddScoped<MovieRouteSelector>();
+builder.Services.AddHttpClient("routed-text", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(90);
+    client.MaxResponseContentBufferSize = 4 * 1024 * 1024;
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+foreach (var provider in new[] { "gemini", "deepseek" })
+{
+    if (RoutedTextProvider.Ready(provider, builder.Configuration))
+        builder.Services.AddSingleton<IAiProvider>(sp => new RoutedTextProvider(provider,
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("routed-text"), builder.Configuration));
+}
 builder.Services.AddSingleton<IAiModelRouter, AiModelRouter>();
 builder.Services.AddSingleton<IAiProvider, MockAiProvider>();
 builder.Services.AddSingleton<IAiProvider>(services => services.GetRequiredService<OpenAiProvider>());
 builder.Services.AddScoped<IChatCompletionService, ChatCompletionService>();
 builder.Services.AddSingleton<IImagePromptBuilder, TaslimImagePromptBuilder>();
 builder.Services.AddSingleton<IImageGenerationProvider>(services => services.GetRequiredService<OpenAiImageGenerationProvider>());
-builder.Services.AddSingleton<IGenerationJobHandler, ImageGenerationJobHandler>();
+builder.Services.AddScoped<IGenerationJobHandler, ImageGenerationJobHandler>();
 builder.Services.AddScoped<IGenerationJobHandler, MovieVideoGenerationJobHandler>();
 builder.Services.AddScoped<IGenerationJobHandler, MovieDialogueVoiceGenerationJobHandler>();
 builder.Services.AddScoped<MovieVoiceEnrollmentHandler>();

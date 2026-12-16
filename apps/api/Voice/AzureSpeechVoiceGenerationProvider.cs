@@ -36,6 +36,9 @@ public sealed class AzureSpeechVoiceGenerationProvider(
     private readonly VoiceGenerationOptions settings = voiceOptions.Value;
     private readonly AzureSpeechOptions azure = voiceOptions.Value.AzureSpeech;
 
+    internal AzureSpeechVoiceGenerationProvider ForProfile(VoiceGenerationOptions profile) =>
+        new(httpClient, Options.Create(profile), logger);
+
     public string Key => "azure-speech";
 
     public async Task<VoiceProviderResult> GenerateAsync(

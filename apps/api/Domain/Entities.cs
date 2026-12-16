@@ -631,6 +631,8 @@ public sealed class StoredFile
 
 public sealed class GenerationJob
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Guid? ProviderRoutingRevision { get; set; }
     public Guid Id { get; set; }
     public Guid? RetryOfJobId { get; set; }
     public Guid WorkspaceId { get; set; }

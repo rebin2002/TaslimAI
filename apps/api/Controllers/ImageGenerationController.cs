@@ -23,7 +23,7 @@ public sealed class ImageGenerationController(
     IImagePromptBuilder promptBuilder,
     IUsageCostControl costControl,
     WorkspaceAccessService access,
-    IEnumerable<IImageGenerationProvider> providers) : ControllerBase
+    IEnumerable<IImageGenerationProvider> providers, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : ControllerBase
 {
     [HttpPost("jobs")]
     [ValidateAntiForgeryToken]
@@ -45,7 +45,8 @@ public sealed class ImageGenerationController(
             if (provider is not IImageGenerationProviderReadiness { IsAvailable: true })
                 return ApiResults.Error(this, StatusCodes.Status503ServiceUnavailable, GenerationJobErrorCodes.ImageProviderUnavailable, "Image generation is temporarily unavailable. Please try again later.");
             var prompt = promptBuilder.Build(input);
-            var estimate = ImageGenerationCostEstimator.Estimate(prompt, options.Value.Pricing);
+            var profile = routes?.Image(input) ?? options.Value;
+            var estimate = ImageGenerationCostEstimator.Estimate(prompt, profile.Pricing);
             var preflight = await costControl.CheckPreflightAsync(request.WorkspaceId, UsageFeature.Image, estimate, cancellationToken);
             if (!preflight.Allowed)
                 return ApiResults.Error(this, StatusCodes.Status429TooManyRequests, preflight.RejectionCode ?? "COST_GUARDRAIL_REJECTED", preflight.RejectionMessage ?? "This operation exceeds a configured safety limit.");
@@ -59,6 +60,10 @@ public sealed class ImageGenerationController(
                 EstimatedProviderCostUsd = preflight.EstimatedProviderCostUsd,
             }, cancellationToken, Request.Headers["Idempotency-Key"].FirstOrDefault(), requestId: ImageGenerationPersistenceGuards.BuildImageStudioRequestId(HttpContext.TraceIdentifier));
             return Accepted(new CreateImageGenerationResponse(GenerationJobContractMapper.ToDto(job)));
+        }
+        catch (Taslim.Api.Operations.RouteBlockedException)
+        {
+            return ApiResults.Error(this, 503, "ROUTE_UNAVAILABLE", "Image routing is unavailable.");
         }
         catch (ImageRequestValidationException exception)
         {

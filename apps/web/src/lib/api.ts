@@ -1747,7 +1747,35 @@ export type MovieAssignment = { id: string; targetType: string; targetId: string
 export type MovieProductionCredit = { id: string; userId: string; displayName: string; role: string; creditName: string | null; sortOrder: number; createdAt: string };
 export type MovieCollaboration = { movieProjectId: string; team: MovieTeamMember[]; comments: MovieComment[]; reviews: MovieReview[]; assignments: MovieAssignment[]; credits: MovieProductionCredit[]; currentUserPermissions: string[] };
 
+export type ProviderChoice = { key: string; enabled: boolean; quality: number; priority: number; markupPercent: number };
+export type ProviderRule = {
+  mode: string; pinned: string | null; choices: ProviderChoice[];
+  maxRequestUsd: number; dayUsd: number; monthUsd: number;
+  minQuality: number; minSuccessPercent: number; minMarginPercent: number;
+};
+export type ProviderDepartment = {
+  state: {
+    department: string; revision: string; rule: ProviderRule; todayUsd: number; monthUsd: number;
+    health: Record<string, { completed: number; failed: number; pending: number; successPercent: number | null;
+      averageMs: number | null; exposureUsd: number; verifiedUsd: number }>;
+  };
+  candidates: { key: string; ready: boolean; unit: string; rate: number | null; outputRate: number | null }[];
+};
+export type RoutingOverview = { departments: ProviderDepartment[];
+  history: { createdAt: string; targetType: string; beforeState: string; afterState: string }[] };
+const routingPath = "/api/admin/owner/provider-routing";
+
 export const api = {
+  providerRouting: (signal?: AbortSignal) => request<RoutingOverview>(routingPath, { cache: "no-store", signal }),
+  updateProviderRouting: (task: string, revision: string, rule: ProviderRule) =>
+    request<ProviderDepartment>(routingPath + "/" + encodeURIComponent(task), {
+      method: "PUT", body: JSON.stringify({ revision, rule }),
+    }, true),
+  previewProviderRouting: (task: string, rule: ProviderRule, estimates: Record<string, number>) =>
+    request<{ blocked: true } | { key: string; costUsd: number; quotedUsd: number }>(
+      routingPath + "/" + encodeURIComponent(task) + "/preview", {
+        method: "POST", body: JSON.stringify({ rule, estimates }),
+      }, true),
   musicMargin: (signal?: AbortSignal) => request<{ minimumMarginPercent: number }>(
     "/api/admin/owner/music-margin", { cache: "no-store", signal }),
   musicOwnerAccountingAudit: (page = 1, pageSize = 50, signal?: AbortSignal) =>

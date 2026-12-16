@@ -81,7 +81,7 @@ public sealed class DirectorCreativeCostEstimator(
             aiTier,
             MaxOutputTokens: Math.Clamp(request.OutputTokens, 1, 32_000),
             JsonMode: true,
-            StructuredOutput: DirectorStoryAiSchema.Spec);
+            StructuredOutput: DirectorStoryAiSchema.Spec) { Department = "movie-writing" };
 
         AiProviderSelection selection;
         try
@@ -297,7 +297,7 @@ public sealed class MovieDirectorStoryAiService(
             routing.AiCoreTier,
             MaxOutputTokens: profile.OutputTokens,
             JsonMode: true,
-            StructuredOutput: DirectorStoryAiSchema.Spec);
+            StructuredOutput: DirectorStoryAiSchema.Spec) { Department = "movie-writing" };
 
         try
         {

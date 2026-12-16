@@ -7,6 +7,7 @@ import { AdminPage } from "@/components/AdminPage";
 import { AdminWorkspaceLink } from "@/components/AdminWorkspaceLink";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
+import { ProviderRoutingPanel } from "@/components/ProviderRoutingPanel";
 import { MusicMarginSetting } from "@/components/MusicMarginSetting";
 import { MusicOwnerAccountingAudit } from "@/components/MusicOwnerAccountingAudit";
 import "./admin-center.css";
@@ -40,6 +41,7 @@ export default function AdminCenterPage() {
         </nav>
 
         {user?.isAdmin && <>
+          <ProviderRoutingPanel key={`routing-${user.id}`} />
           <MusicMarginSetting key={`margin-${user.id}`} />
           <MusicOwnerAccountingAudit key={`audit-${user.id}`} />
         </>}

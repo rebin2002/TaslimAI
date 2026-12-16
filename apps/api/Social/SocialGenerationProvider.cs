@@ -27,7 +27,7 @@ public sealed class AiSocialGenerationProvider(IChatCompletionService completion
                 options.RequestedTier,
                 EnableStreaming: false,
                 MaxOutputTokens: options.MaxOutputTokens,
-                StructuredOutput: SocialDraftStructuredOutput.Spec), timeout.Token);
+                StructuredOutput: SocialDraftStructuredOutput.Spec) { Department = "social" }, timeout.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

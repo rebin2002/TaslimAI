@@ -963,7 +963,7 @@ public sealed record MovieGenerationInput(
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     decimal? ConfirmedCustomerMaximumUsd = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    Guid? ApprovedFrameAssetId = null);
+    Guid? ApprovedFrameAssetId = null, decimal RoutingMarkup = 30m, Guid? RoutingRevision = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 

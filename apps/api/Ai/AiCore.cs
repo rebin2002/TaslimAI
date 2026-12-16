@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 using Taslim.Api.Domain;
+using Taslim.Api.Operations;
 
 namespace Taslim.Api.Ai;
 
@@ -19,6 +20,10 @@ public sealed record AiChatRequest(
     bool JsonMode = false,
     AiStructuredOutputSpec? StructuredOutput = null)
 {
+    internal string Department { get; init; } = "chat";
+    internal RouteDecision? ApprovedRoute { get; set; }
+    internal Taslim.Api.Usage.GenerationCostEstimate? ReportQuote { get; init; }
+    internal bool SelectionStarted { get; set; }
     internal static AiChatRequest ForConversation(AiOptions settings, IReadOnlyList<AiChatMessage> messages,
         string systemInstruction, IReadOnlyList<AiFileContext>? files = null) =>
         new(messages, systemInstruction, settings.DefaultChatTier, EnableStreaming: true, Attachments: files,
@@ -104,7 +109,7 @@ public interface IChatCompletionService
 
 public sealed class AiModelRouter(
     IOptions<AiOptions> options,
-    AiModelCatalog catalog) : IAiModelRouter
+    AiModelCatalog catalog, ProviderRouting? routing = null, IConfiguration? configuration = null) : IAiModelRouter
 {
     private readonly AiOptions settings = options.Value;
 
@@ -118,6 +123,57 @@ public sealed class AiModelRouter(
         // router must not advertise it as ready; otherwise admission writes state and
         // only then discovers that nothing can be served.
         var openAiIsUsable = settings.OpenAI.Enabled && !string.IsNullOrWhiteSpace(settings.OpenAI.ApiKey);
+        var policy = routing?.Read(request.Department);
+        if (policy != null || request.ApprovedRoute is not null)
+        {
+            if (policy == null || (request.SelectionStarted && request.ApprovedRoute?.Revision != policy.Revision))
+                throw new AiProviderUnavailableException();
+            var eligible = new Dictionary<string, (AiProviderSelection Selection, decimal Price)>();
+            foreach (var candidate in catalog.All)
+            {
+                var id = candidate.ProviderKey + "/" + candidate.ModelKey;
+                if (!candidate.Enabled || !policy.Rule.Choices.Any(c => c.Enabled && c.Key == id)
+                    || (request.ApprovedRoute != null && request.ApprovedRoute.Key != id)
+                    || (candidate.ProviderKey == "openai" ? !openAiIsUsable : configuration is null
+                        || !RoutedTextProvider.Ready(candidate.ProviderKey, configuration)
+                        || request.Attachments?.Count > 0 || hasImageAttachments
+                        || (candidate.ProviderKey == "deepseek" && request.StructuredOutput is not null))
+                    || (request.EnableStreaming && !candidate.SupportsStreaming)
+                    || (hasImageAttachments && !candidate.SupportsVision)
+                    || ((request.StructuredOutput != null || request.JsonMode) && !candidate.SupportsStructuredOutput)
+                    || string.IsNullOrWhiteSpace(candidate.PricingVersion)
+                    || string.IsNullOrWhiteSpace(candidate.PricingSource)
+                    || !candidate.PricingEffectiveDateUtc.HasValue || candidate.PricingEffectiveDateUtc > DateTime.UtcNow
+                    || candidate.InputPricePerMillion is not > 0 || candidate.OutputPricePerMillion is not > 0)
+                    continue;
+                var target = new AiProviderSelection(candidate.ProviderKey, candidate.ModelKey, candidate.DisplayName,
+                    candidate.CapabilityTier, false);
+                var estimate = new AiChatCostEstimator(this, catalog, new AiCostCalculator(catalog)).ForSelection(request, target);
+                if (!estimate.IsKnown || estimate.Estimate.AmountUsd is not > 0m) continue;
+                var maximum = estimate.Estimate.AmountUsd.Value;
+                if (request.ReportQuote is { } report)
+                {
+                    // A research report is priced before web retrieval. Never change
+                    // models because the final prompt has a different token mix.
+                    var prefix = "report:" + target.ModelKey + ":";
+                    var parts = report.Components.Where(x => x.RateKey == prefix + "input-context-maximum"
+                        || x.RateKey == prefix + "output-cap").ToArray();
+                    if (!report.IsKnown || report.Currency != "USD" || parts.Length != 2
+                        || parts.Sum(x => x.AmountUsd ?? 0m) < maximum) continue;
+                }
+                eligible.Add(id, (target, maximum));
+            }
+            try
+            {
+                var selected = RouteRanking.Choose(policy, eligible.Select(e => new RouteOption(e.Key, e.Value.Price)));
+                if (request.ApprovedRoute != null && selected != request.ApprovedRoute) throw new AiProviderUnavailableException();
+                request.ApprovedRoute = selected;
+                request.SelectionStarted = true;
+                return eligible[selected.Key].Selection;
+            }
+            catch (RouteBlockedException) { throw new AiProviderUnavailableException(); }
+        }
+        request.SelectionStarted = true;
         var providerKey = openAiIsUsable ? "openai" : settings.AllowMockProvider ? "mock" : throw new AiProviderUnavailableException();
         var requiresStructuredOutput = request.StructuredOutput is not null || request.JsonMode;
         var model = catalog.GetForTier(tier, providerKey, requiresStructuredOutput, request.EnableStreaming);
@@ -163,7 +219,7 @@ public sealed class ChatCompletionService(
     IAiModelRouter router,
     IEnumerable<IAiProvider> providers,
     IAiCostCalculator costCalculator,
-    ILogger<ChatCompletionService> logger) : IChatCompletionService
+    ILogger<ChatCompletionService> logger, ProviderRouting? routing = null) : IChatCompletionService
 {
     public async IAsyncEnumerable<AiStreamEvent> StreamAsync(
         AiChatRequest request,
@@ -177,11 +233,14 @@ public sealed class ChatCompletionService(
             throw new AiProviderUnavailableException();
         }
 
+        await using var lease = await AdmitAsync(request, cancellationToken);
         await foreach (var item in provider.StreamAsync(request, selection, cancellationToken))
         {
             if (item is AiMessageCompleted completed)
             {
-                yield return completed with { Usage = EnrichUsage(completed.Usage, selection) };
+                var usage = EnrichUsage(completed.Usage, selection);
+                lease?.Complete(string.Equals(usage.Currency, "USD", StringComparison.OrdinalIgnoreCase) ? usage.ActualCost : null);
+                yield return completed with { Usage = usage };
             }
             else
             {
@@ -209,6 +268,14 @@ public sealed class ChatCompletionService(
 
         if (usage is null) throw new AiGenerationException("AI response did not complete.");
         return new AiGenerationResult(content.ToString(), usage);
+    }
+
+    private async Task<DispatchLease?> AdmitAsync(AiChatRequest request, CancellationToken ct)
+    {
+        if (request.ApprovedRoute == null) return null;
+        if (routing == null) throw new AiProviderUnavailableException();
+        try { return await routing.ReserveAsync(request.ApprovedRoute, ct); }
+        catch (RouteBlockedException) { throw new AiProviderUnavailableException(); }
     }
 
     private AiUsageMetadata EnrichUsage(AiUsageMetadata usage, AiProviderSelection selection)

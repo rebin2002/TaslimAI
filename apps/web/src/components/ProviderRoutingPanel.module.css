@@ -1,0 +1,22 @@
+.panel { min-width:0; color:var(--ac-ink); background:var(--ac-panel); border:1px solid var(--ac-line); border-radius:1rem; font-size:.94rem; overflow-wrap:anywhere }
+.panel summary { cursor:pointer; font-weight:650; font-size:.94rem }
+.panel > summary { padding:clamp(1rem,2.3vw,1.75rem); font-size:1.15rem }
+.panel summary svg { display:inline; vertical-align:middle; color:var(--ac-accent); margin-inline:.35rem }
+.panel summary span { display:inline-block; margin-inline:.75rem; border-radius:2rem; color:var(--ac-accent); background:var(--ac-tint); padding:.3rem .7rem; font-size:.82rem }
+.body { padding:0 clamp(1rem,2.3vw,1.75rem) 1.5rem; display:grid; gap:1rem; grid-template-columns:minmax(0,1fr) }
+.row { display:flex; flex-wrap:wrap; gap:.85rem 1.4rem; align-items:center }
+.row > div { display:grid; gap:.15rem }
+.panel fieldset { display:grid; grid-template-columns:minmax(0,1fr); gap:1rem; min-width:0; border:0; padding:0; margin:0 }
+.panel p,.panel small,.model span { color:var(--ac-muted); font-size:.88rem; line-height:1.5; margin:0 }
+.panel p[role=alert],.body > strong { background:var(--ac-tint); border-radius:.6rem; padding:.85rem }
+.panel label { display:grid; gap:.3rem; max-width:100%; font-size:.87rem; font-weight:550; min-width:0 }
+.panel .check { display:flex; align-items:center; gap:.65rem; font-size:.95rem }
+.panel input[type=number],.panel select,.panel button { min-width:0; max-width:100%; background:var(--ac-panel); color:inherit; padding:.58rem .78rem; border:1px solid var(--ac-line); border-radius:.6rem; min-height:42px }
+.panel input[type=checkbox],.panel input[type=radio] { width:1rem; height:1rem; accent-color:var(--ac-accent) }
+.panel button { display:inline-flex; align-items:center; gap:.4rem; font-weight:600; cursor:pointer }
+.panel .primary,.panel button:enabled:hover { color:var(--ac-accent); background:var(--ac-tint); border-color:var(--ac-accent) }
+.panel button:disabled { cursor:default; opacity:.55 }
+.panel :focus-visible { outline:2px solid var(--ac-accent); outline-offset:3px }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr)); gap:.75rem }
+.model { display:grid; gap:.75rem; padding:1rem; border:1px solid var(--ac-line); border-radius:.85rem }
+.body details p { margin-block:.7rem }

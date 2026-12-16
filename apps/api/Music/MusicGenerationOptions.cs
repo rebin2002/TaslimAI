@@ -2,6 +2,11 @@ namespace Taslim.Api.Music;
 
 public sealed class MusicGenerationOptions
 {
+    internal MusicGenerationOptions CopyForRouting()
+    {
+        return (MusicGenerationOptions)MemberwiseClone();
+    }
+
     public bool Enabled { get; set; }
     public string ProviderKey { get; set; } = "unconfigured";
     public string Model { get; set; } = "unconfigured";

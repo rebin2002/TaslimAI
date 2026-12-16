@@ -123,7 +123,7 @@ BOUNDED CONTEXT JSON:
                     RequestedTier: "Smart",
                     EnableStreaming: false,
                     MaxOutputTokens: 2_400,
-                    StructuredOutput: MovieSynopsisDevelopmentStructuredOutput.Spec),
+                    StructuredOutput: MovieSynopsisDevelopmentStructuredOutput.Spec) { Department = "movie-writing" },
                 cancellationToken);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)

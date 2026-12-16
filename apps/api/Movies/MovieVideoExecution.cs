@@ -650,7 +650,9 @@ public sealed class MovieVideoGenerationJobHandler(
                 "The video execution no longer matches its original clip. Reconcile the job before retrying.");
         var hasSubmittedProviderJob = !string.IsNullOrWhiteSpace(priorExecution?.ProviderJobId);
         var hasPriorSubmissionMarker = priorExecution?.AttemptCount > 0;
-        var executionProvider = provider;
+        var executionProvider = input.RoutingRevision.HasValue && input.RoutingRevision == job.ProviderRoutingRevision
+            && providerRegistry != null && input.ApprovedFrameAssetId.HasValue
+            ? providerRegistry.Resolve(input.SelectedProviderKey) : provider;
         if (priorExecution is not null
             && !string.Equals(priorExecution.ProviderKey, executionProvider.Key, StringComparison.OrdinalIgnoreCase))
         {

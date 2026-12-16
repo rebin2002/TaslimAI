@@ -344,7 +344,7 @@ public sealed class MovieDirectorScenePlanningAiService(
             routing.AiCoreTier,
             MaxOutputTokens: profile.OutputTokens,
             JsonMode: true,
-            StructuredOutput: DirectorScenePlanAiSchema.Spec);
+            StructuredOutput: DirectorScenePlanAiSchema.Spec) { Department = "movie-writing" };
 
         try
         {

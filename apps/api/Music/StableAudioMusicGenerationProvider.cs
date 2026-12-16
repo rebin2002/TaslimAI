@@ -29,6 +29,9 @@ public sealed class StableAudioMusicGenerationProvider(
 
     private readonly MusicGenerationOptions settings = options.Value;
 
+    internal StableAudioMusicGenerationProvider ForProfile(MusicGenerationOptions profile) =>
+        new(httpClient, Options.Create(profile), logger);
+
     public string Key => "stable-audio";
 
     public Task<MusicProviderResult> GenerateAsync(

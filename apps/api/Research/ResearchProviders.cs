@@ -11,7 +11,10 @@ namespace Taslim.Api.Research;
 
 public sealed record ResearchSearchRequest(ResearchGenerationInput Input, ResearchPlan Plan, ResearchSourcePreference Preferences);
 public sealed record ResearchSearchResult(IReadOnlyList<ResearchSourceCandidate> Sources, IReadOnlyList<ResearchEvidenceCandidate> Evidence, AiUsageMetadata Usage);
-public sealed record ResearchReportPrompt(ResearchGenerationInput Input, ResearchPlan Plan, IReadOnlyList<ResearchSourceCandidate> Sources, IReadOnlyList<ResearchEvidenceCandidate> Evidence, ResearchProjectContext? Project);
+public sealed record ResearchReportPrompt(ResearchGenerationInput Input, ResearchPlan Plan, IReadOnlyList<ResearchSourceCandidate> Sources, IReadOnlyList<ResearchEvidenceCandidate> Evidence, ResearchProjectContext? Project)
+{
+    internal Taslim.Api.Usage.GenerationCostEstimate? ReportQuote { get; init; }
+}
 public sealed record ResearchReportProviderResult(ResearchDraft Draft, AiUsageMetadata Usage);
 public sealed record ResearchProviderErrorDetails(int HttpStatusCode, string? ErrorType, string? ErrorCode, string? ErrorParam, string FailureCategory);
 
@@ -385,7 +388,7 @@ public sealed class AiResearchReportProvider(
 {
     public async Task<ResearchReportProviderResult> GenerateAsync(ResearchReportPrompt prompt, ResearchGenerationOptions options, CancellationToken cancellationToken = default)
     {
-        var request = new AiChatRequest([new AiChatMessage("user", promptBuilder.Build(prompt, options))], "You are Taslim Research Studio. Return only the required JSON research draft.", options.ReportTier, MaxOutputTokens: options.MaxOutputTokens, StructuredOutput: ResearchStructuredOutput.Spec);
+        var request = new AiChatRequest([new AiChatMessage("user", promptBuilder.Build(prompt, options))], "You are Taslim Research Studio. Return only the required JSON research draft.", options.ReportTier, MaxOutputTokens: options.MaxOutputTokens, StructuredOutput: ResearchStructuredOutput.Spec) { Department = "research", ReportQuote = prompt.ReportQuote };
         if (costEstimator is not null && !costEstimator.Estimate(request).IsKnown)
             throw new ResearchContextLimitException();
         var result = await completion.CompleteAsync(request, cancellationToken);

@@ -2,6 +2,14 @@ namespace Taslim.Api.Voice;
 
 public sealed class VoiceGenerationOptions
 {
+    internal VoiceGenerationOptions CopyForRouting()
+    {
+        var copy = (VoiceGenerationOptions)MemberwiseClone();
+        copy.AzureSpeech = AzureSpeech.CopyForRouting();
+        copy.SupportedLanguages = [];
+        return copy;
+    }
+
     public bool Enabled { get; set; }
     public string ProviderKey { get; set; } = "unconfigured";
     public string Model { get; set; } = "unconfigured";
@@ -25,6 +33,7 @@ public sealed class VoiceGenerationOptions
 
 public sealed class AzureSpeechOptions
 {
+    internal AzureSpeechOptions CopyForRouting() => (AzureSpeechOptions)MemberwiseClone();
     public bool Enabled { get; set; }
     public string ApiKey { get; set; } = string.Empty;
     public string Region { get; set; } = string.Empty;
