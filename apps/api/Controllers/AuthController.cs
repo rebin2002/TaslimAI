@@ -1,3 +1,4 @@
+using Taslim.Api.Registration;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
@@ -26,6 +27,7 @@ public sealed class AuthController(
     TaslimDbContext db,
     IAntiforgery antiforgery,
     IOptions<IdentityOptions> identityOptions,
+    PhoneRegistration registration,
     IBillingProvisioningService billingProvisioning,
     IOptionsMonitor<PasswordRecoveryOptions> passwordRecoveryOptions,
     IEmailSender emailSender,
@@ -48,6 +50,7 @@ public sealed class AuthController(
     [AllowAnonymous]
     public IActionResult PasswordPolicy()
     {
+        SetNoStoreHeaders();
         var password = identityOptions.Value.Password;
         return Ok(new PasswordPolicyDto(
             password.RequiredLength,
@@ -55,7 +58,9 @@ public sealed class AuthController(
             password.RequireLowercase,
             password.RequireDigit,
             password.RequireNonAlphanumeric,
-            password.RequiredUniqueChars));
+            password.RequiredUniqueChars,
+            registration.Required,
+            registration.Ready));
     }
 
     [HttpGet("password-recovery/availability")]
@@ -266,6 +271,26 @@ public sealed class AuthController(
         Response.Headers.Pragma = "no-cache";
     }
 
+    [HttpPost("register/code")]
+    [AllowAnonymous]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.Registration)]
+    public async Task<IActionResult> SendRegistrationCode(SendRegistrationCodeRequest request, CancellationToken ct)
+    {
+        SetNoStoreHeaders();
+        var (status, id) = await registration.SendAsync(request.Phone, request.Email, ct);
+        return status switch
+        {
+            SendResult.Submitted => Ok(new { challengeId = id }),
+            SendResult.InvalidNumber => ApiResults.Error(this, 400, "PHONE_INVALID", "Enter a valid mobile number with its country code."),
+            SendResult.Limited => ApiResults.Error(this, 429, "PHONE_LIMIT", "Please wait before requesting another code."),
+            _ => PhoneUnavailable()
+        };
+    }
+
+    private IActionResult PhoneUnavailable() =>
+        ApiResults.Error(this, 503, "PHONE_UNAVAILABLE", "Phone verification is temporarily unavailable.");
+
     [HttpPost("register")]
     [AllowAnonymous]
     [ValidateAntiForgeryToken]
@@ -289,6 +314,18 @@ public sealed class AuthController(
         };
 
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (registration.Required)
+        {
+            SetNoStoreHeaders();
+            if (!registration.Ready) return PhoneUnavailable();
+            if (!await registration.ClaimAsync(request.Phone, request.Email, request.ChallengeId,
+                request.VerificationCode, user.Id, cancellationToken))
+            {
+                // Failed guesses must survive the return. No identity has been created yet.
+                await transaction.CommitAsync(cancellationToken);
+                return ApiResults.Error(this, 400, "PHONE_CODE_INVALID", "Check the verification code or request another one.");
+            }
+        }
         var identityResult = await userManager.CreateAsync(user, request.Password);
         if (!identityResult.Succeeded)
         {

@@ -18,7 +18,9 @@ public sealed record PasswordPolicyDto(
     bool RequireLowercase,
     bool RequireDigit,
     bool RequireNonAlphanumeric,
-    int RequiredUniqueChars);
+    int RequiredUniqueChars,
+    bool PhoneRequired = false,
+    bool PhoneAvailable = false);
 
 public sealed record UserDto(
     Guid Id,
@@ -39,8 +41,25 @@ public sealed record WorkspaceSummaryDto(Guid Id, string Name, string Slug, stri
 
 public sealed record AuthResponse(UserDto User, WorkspaceSummaryDto PersonalWorkspace);
 
+public sealed class SendRegistrationCodeRequest
+{
+    [Required, StringLength(40)]
+    public string Phone { get; set; } = string.Empty;
+
+    [Required, EmailAddress, StringLength(256)]
+    public string Email { get; set; } = string.Empty;
+}
+
 public sealed class RegisterRequest
 {
+    [StringLength(40)]
+    public string? Phone { get; set; }
+
+    public Guid? ChallengeId { get; set; }
+
+    [StringLength(6)]
+    public string? VerificationCode { get; set; }
+
     [Required, StringLength(120, MinimumLength = 2)]
     public string DisplayName { get; set; } = string.Empty;
 

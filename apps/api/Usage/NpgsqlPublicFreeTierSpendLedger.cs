@@ -133,6 +133,10 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
             if (!emptyDecision.Allowed)
                 return Denied(emptyDecision);
 
+            if (_options.RequireVerifiedPhone && !await HasVerifiedPhoneAsync(connection, transaction, trustedRequest.UserId, cancellationToken))
+                return Denied(PublicFreeTierAdmissionDecision.Deny(403, "PUBLIC_FREE_TIER_PHONE_REQUIRED",
+                    "Verify a mobile number to use Free AI."));
+
             await LockBudgetScopesAsync(connection, transaction, trustedRequest.UserId, trustedRequest.WorkspaceId, cancellationToken);
             // Budget locks may wait across a UTC boundary. Select the day/week/month only after
             // the shared locks are held, and use this same instant for evaluation and insertion.
@@ -229,6 +233,9 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
 
             if (current.State != PublicFreeTierReservationState.Reserved)
                 return new PublicFreeTierDispatchAuthorizationResult(false, false, current.State, DispatchDeniedCode(current.State));
+
+            if (_options.RequireVerifiedPhone && !await HasVerifiedPhoneAsync(connection, transaction, principalUserId, cancellationToken))
+                return new PublicFreeTierDispatchAuthorizationResult(false, false, current.State, "PUBLIC_FREE_TIER_PHONE_REQUIRED");
 
             await using var command = Command(connection, transaction, $"""
                 UPDATE {ReservationsTable}
@@ -546,6 +553,16 @@ public sealed class NpgsqlPublicFreeTierSpendLedger
         return availability.Code is "PUBLIC_FREE_TIER_FIREWALL_DISABLED" or "PUBLIC_FREE_TIER_POLICY_MISCONFIGURED"
             ? availability
             : null;
+    }
+
+    private static async Task<bool> HasVerifiedPhoneAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid userId, CancellationToken cancellationToken)
+    {
+        await using var command = Command(connection, transaction, """
+            SELECT 1 FROM "SignupPhoneClaims" WHERE "UserId" = @user_id FOR KEY SHARE
+            """);
+        Add(command, "user_id", NpgsqlDbType.Uuid, userId);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
     private async Task<TrustedAccountFacts> ReadAccountEligibilityAsync(

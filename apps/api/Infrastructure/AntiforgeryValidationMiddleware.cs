@@ -37,6 +37,7 @@ public sealed class AntiforgeryValidationMiddleware(
             || HttpMethods.IsDelete(context.Request.Method);
         var isAnonymousAuthenticationEndpoint = context.Request.Path.Value is "/api/auth/login"
             or "/api/auth/register"
+            or "/api/auth/register/code"
             or "/api/auth/password/forgot"
             or "/api/auth/password/reset";
         var hasExplicitAntiforgeryExemption = context.GetEndpoint()?.Metadata.GetMetadata<IgnoreAntiforgeryTokenAttribute>() is not null;

@@ -1,3 +1,4 @@
+using Taslim.Api.Registration;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
@@ -176,6 +177,27 @@ builder.Services.AddScoped<AdminEmailConfirmationSender>();
 builder.Services.AddSingleton<PasswordRecoveryAccountLimiter>();
 builder.Services.AddScoped<PasswordRecoveryAdmissionFilter>();
 builder.Services.AddScoped<PasswordResetOutboxService>();
+builder.Services.AddOptions<PhoneRegistrationOptions>()
+    .Bind(builder.Configuration.GetSection("PhoneRegistration"))
+    .Configure<IConfiguration>((registration, configuration) =>
+    {
+        // Treat ARQAM routing and credentials as one project. Never fill a missing
+        // or disabled project setting from a different set of credentials.
+        var project = configuration.GetSection("ArqamOtp");
+        if (!project.Exists()) return;
+        var enabled = bool.TryParse(project["Enabled"], out var active) && active;
+        registration.ApiKey = enabled ? project["ApiKey"] : null;
+        registration.WhatsAppOnlyConfirmed =
+            bool.TryParse(project["WhatsAppOnlyConfirmed"], out var confirmed) && confirmed;
+    });
+builder.Services.AddScoped<PhoneRegistration>();
+builder.Services.AddHttpClient<IRegistrationSender, ArqamRegistrationSender>(client =>
+    {
+        client.Timeout = TimeSpan.FromSeconds(10);
+        client.MaxResponseContentBufferSize = 8192;
+    })
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 builder.Services.AddSingleton<IPasswordResetTokenIssuer, IdentityPasswordResetTokenIssuer>();
 builder.Services.AddSingleton<IPasswordResetWorkerInterlock, NoOpPasswordResetWorkerInterlock>();
 builder.Services.AddHostedService<PasswordResetEmailWorker>();
@@ -252,6 +274,15 @@ builder.Services.AddScoped<MovieAuthorizationService>();
 builder.Services.Configure<BillingOptions>(builder.Configuration.GetSection("Billing"));
 builder.Services.AddScoped<IBillingProvisioningService, BillingProvisioningService>();
 builder.Services.AddScoped<IBillingAccountService, BillingAccountService>();
+builder.Services.AddScoped<VerifiedFreeRenewal>();
+if (builder.Configuration.GetValue<bool>("Billing:RenewVerifiedFree")
+    && builder.Configuration.GetValue<bool>("PhoneRegistration:Required")
+    && builder.Configuration.GetValue<bool>("PublicFreeTier:Enabled")
+    && builder.Configuration.GetValue<bool>("UsageControls:GuardrailsEnabled")
+    && builder.Configuration.GetValue<bool>("GenerationBudget:Enabled"))
+    builder.Services.AddHostedService<VerifiedFreeRenewalWorker>();
+builder.Services.Configure<WaylPlanPrices>(builder.Configuration.GetSection("WaylPricing"));
+builder.Services.AddScoped<IWaylIqdPriceCalculator, WaylPlanPricing>();
 builder.Services.AddScoped<ICreditLedgerService, CreditLedgerService>();
 builder.Services.AddScoped<ICheckoutSessionService, CheckoutSessionService>();
 builder.Services.AddScoped<IPaymentLifecycleService, PaymentLifecycleService>();
@@ -323,6 +354,9 @@ builder.Services.AddScoped<IProviderResilienceStore, EfProviderResilienceStore>(
 builder.Services.AddScoped<IProviderResilienceOrchestrator, ProviderResilienceOrchestrator>();
 builder.Services.AddScoped<IProviderBenchmarkService, ProviderBenchmarkService>();
 builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
+builder.Services.AddOptions<PublicFreeTierPolicyOptions>()
+    .PostConfigure<IOptions<PhoneRegistrationOptions>>((policy, registration) =>
+        policy.RequireVerifiedPhone |= registration.Value.Required);
 builder.Services.AddScoped(sp => sp.GetRequiredService<IOptions<PublicFreeTierPolicyOptions>>().Value);
 builder.Services.AddScoped<NpgsqlPublicFreeTierSpendLedger>();
 builder.Services.AddScoped<IPublicFreeTierSpendLedger>(sp =>

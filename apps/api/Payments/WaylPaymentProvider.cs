@@ -11,8 +11,8 @@ namespace Taslim.Api.Payments;
 
 /// <summary>
 /// Supplies a server-owned IQD checkout amount. Implementations must derive the amount from
-/// trusted pricing/configuration, never from a browser request. No implementation or wiring is
-/// included in this test-only integration.
+/// trusted pricing/configuration, never from a browser request. Registration of the calculator
+/// does not connect a live payment provider.
 /// </summary>
 public interface IWaylIqdPriceCalculator
 {
