@@ -81,6 +81,13 @@ public sealed class ProviderRouting(IServiceScopeFactory scopes, ILogger<Provide
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        return Read(db, department);
+    }
+
+    // Admission may already own the only connection through a transaction or
+    // session lock. Read on that same context instead of opening a second one.
+    internal static RoutingSnapshot? Read(TaslimDbContext db, string department)
+    {
         var policies = db.ProviderRoutePolicies.AsNoTracking().Where(x => x.Department == department || x.Department == "all").ToList();
         var global = policies.SingleOrDefault(x => x.Department == "all");
         if (global != null && Decode(global).Mode == "Paused")

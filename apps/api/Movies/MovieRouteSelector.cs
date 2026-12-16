@@ -1,4 +1,5 @@
 using Taslim.Api.Operations;
+using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
 
 namespace Taslim.Api.Movies;
@@ -7,7 +8,7 @@ public sealed record MovieRoute(IMovieVideoProvider Provider, decimal Markup = 3
 
 // Preflight and queue admission use the same pricing metadata and capability checks.
 // Once approved, use only the pinned identifier for execution and recovery.
-public sealed class MovieRouteSelector(ProviderRouting routing, IMovieVideoProviderRegistry registry,
+public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRegistry registry,
     IMovieGenerationCostEstimator pricing)
 {
     public IMovieVideoProvider Resolve(string? key) => registry.Resolve(key);
@@ -15,7 +16,7 @@ public sealed class MovieRouteSelector(ProviderRouting routing, IMovieVideoProvi
     public async Task<MovieRoute> SelectAsync(IMovieVideoProvider fallback, MovieProductionAdaptivePlan plan,
         int duration, string ratio, CancellationToken ct)
     {
-        var state = routing.Read("movie-video");
+        var state = ProviderRouting.Read(db, "movie-video");
         if (state == null) return new(fallback.ForProductionProfile(plan.TargetResolution,plan.QualityTier));
         var eligible = new Dictionary<string, IMovieVideoProvider>();
         var prices = new List<RouteOption>();

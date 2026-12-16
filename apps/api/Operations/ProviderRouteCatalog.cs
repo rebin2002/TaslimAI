@@ -7,6 +7,7 @@ using Taslim.Api.Generation;
 using Taslim.Api.Images;
 using Taslim.Api.Movies;
 using Taslim.Api.Music;
+using Taslim.Api.Persistence;
 using Taslim.Api.Research;
 using Taslim.Api.Usage;
 using Taslim.Api.Voice;
@@ -22,7 +23,8 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
     IOptions<AiOptions> ai, IOptions<VoiceGenerationOptions> voice, IOptions<MusicGenerationOptions> music,
     IOptions<MovieVideoOptions> movie, IOptions<MovieDialogueVoiceOptions> dialogue,
     IOptions<MovieSoundOptions> sound, IOptions<ImageGenerationOptions> image,
-    IOptions<ResearchGenerationOptions> research, IGenerationCostEstimator estimator, IMovieVideoProviderRegistry registry, IImagePromptBuilder imagePrompts)
+    IOptions<ResearchGenerationOptions> research, IGenerationCostEstimator estimator, IMovieVideoProviderRegistry registry,
+    IImagePromptBuilder imagePrompts, TaslimDbContext policyDb)
 {
     public static readonly string[] TextTasks = ["chat", "documents", "presentations", "research", "academy", "social", "movie-writing"];
     private string SearchModel => string.IsNullOrWhiteSpace(research.Value.SearchModel) ? "gpt-5.5" : research.Value.SearchModel.Trim();
@@ -136,7 +138,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
     private T Select<T>(string task, T original, IEnumerable<(string Key, decimal? Price, T Profile)> options,
         GenerationJob? job) where T : class
     {
-        var state = routing.Read(task);
+        var state = ProviderRouting.Read(policyDb, task);
         if (state == null)
         {
             if (job?.ProviderRoutingRevision != null || profiles.ContainsKey(task)) throw new RouteBlockedException();
@@ -202,7 +204,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
     private Guid? Revision(GenerationJob job, RoutingSnapshot? primary)
     {
         if (WritingTask(job) is not { } task) return primary?.Revision;
-        var writing = routing.Read(task);
+        var writing = ProviderRouting.Read(policyDb, task);
         if (writing?.Rule.Mode == "Paused") throw new RouteBlockedException();
         if (primary == null) return writing?.Revision;
         if (writing == null) return primary.Revision;
@@ -214,7 +216,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
     {
         var task = JobTask(job.JobType);
         if (task == "web-search" && !NeedsSearch(job)) task = null;
-        var policy = task == null ? null : routing.Read(task);
+        var policy = task == null ? null : ProviderRouting.Read(policyDb, task);
         try
         {
             job.ProviderRoutingRevision = Revision(job,policy);
@@ -247,12 +249,12 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         }
     }
 
-    public async Task<DispatchLease?> AdmitJobAsync(Taslim.Api.Persistence.TaslimDbContext db, GenerationJob job,
+    public async Task<DispatchLease?> AdmitJobAsync(TaslimDbContext db, GenerationJob job,
         GenerationCostEstimate quote, CancellationToken ct)
     {
         var task = JobTask(job.JobType);
         if (task == "web-search" && !NeedsSearch(job)) task = null;
-        var state = task == null ? null : routing.Read(task);
+        var state = task == null ? null : ProviderRouting.Read(policyDb, task);
         if (task != "movie-video" && job.ProviderRoutingRevision != Revision(job,state)) throw new RouteBlockedException();
         if (task == null || (state == null && (task != "movie-video" || job.ProviderRoutingRevision == null))) return null;
         string? key = null;
