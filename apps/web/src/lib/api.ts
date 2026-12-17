@@ -1765,9 +1765,19 @@ export type ProviderDepartment = {
 };
 export type RoutingOverview = { departments: ProviderDepartment[];
   history: { createdAt: string; targetType: string; beforeState: string; afterState: string }[] };
+export type SignupOtpOverview = {
+  revision: string; dailyLimit: number; enabled: boolean; used: number; remaining: number;
+  history: { createdAt: string; beforeState: string; afterState: string }[];
+};
+const signupOtpPath = "/api/admin/owner/signup-otp";
 const routingPath = "/api/admin/owner/provider-routing";
 
 export const api = {
+  signupOtp: (signal?: AbortSignal) => request<SignupOtpOverview>(signupOtpPath, { cache: "no-store", signal }),
+  updateSignupOtp: (revision: string, expectedLimit: number, dailyLimit: number) =>
+    request<SignupOtpOverview>(signupOtpPath, {
+      method: "PUT", body: JSON.stringify({ revision, expectedLimit, dailyLimit }),
+    }, true),
   providerRouting: (signal?: AbortSignal) => request<RoutingOverview>(routingPath, { cache: "no-store", signal }),
   updateProviderRouting: (task: string, revision: string, rule: ProviderRule) =>
     request<ProviderDepartment>(routingPath + "/" + encodeURIComponent(task), {

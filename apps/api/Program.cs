@@ -158,6 +158,8 @@ builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy(AdminPolicies.Usage, policy =>
         policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement()));
+    options.AddPolicy(AdminPolicies.OwnerRegistration, policy =>
+        policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement(), new ConfiguredPlatformOwnerRequirement()));
     options.AddPolicy(AdminPolicies.ProviderRouting, policy =>
         policy.RequireAuthenticatedUser().AddRequirements(new AdminUsageRequirement(), new ConfiguredPlatformOwnerRequirement()));
     options.AddPolicy(AdminPolicies.PlatformOwnerMusicMargin, policy =>

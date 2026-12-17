@@ -7,6 +7,7 @@ import { AdminPage } from "@/components/AdminPage";
 import { AdminWorkspaceLink } from "@/components/AdminWorkspaceLink";
 import { useAuth } from "@/components/AuthProvider";
 import { useLocale } from "@/components/LocaleProvider";
+import { SignupOtpPanel } from "@/components/SignupOtpPanel";
 import { ProviderRoutingPanel } from "@/components/ProviderRoutingPanel";
 import { MusicMarginSetting } from "@/components/MusicMarginSetting";
 import { MusicOwnerAccountingAudit } from "@/components/MusicOwnerAccountingAudit";
@@ -41,6 +42,7 @@ export default function AdminCenterPage() {
         </nav>
 
         {user?.isAdmin && <>
+          <SignupOtpPanel key={`signup-otp-${user.id}`} />
           <ProviderRoutingPanel key={`routing-${user.id}`} />
           <MusicMarginSetting key={`margin-${user.id}`} />
           <MusicOwnerAccountingAudit key={`audit-${user.id}`} />

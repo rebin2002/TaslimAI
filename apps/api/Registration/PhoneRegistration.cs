@@ -19,6 +19,14 @@ public sealed class PhoneRegistrationOptions
         && DailySendLimit > 0 && HashKey?.Trim().Length >= 32;
 }
 
+public sealed class SignupOtpLimit
+{
+    public const int SingletonId = 1;
+    public int Id { get; set; } = SingletonId;
+    public int DailyLimit { get; set; }
+    public Guid Revision { get; set; }
+}
+
 public sealed class SignupChallenge
 {
     public Guid Id { get; set; }
@@ -78,7 +86,7 @@ public sealed class PhoneRegistration(TaslimDbContext db, IOptions<PhoneRegistra
 
     // PostgreSQL serializes just the short database decisions across all API replicas.
     // The SQLite test store serializes writers in its transaction. No network call under a lock.
-    private async Task LockAsync(CancellationToken ct)
+    internal static async Task LockAsync(TaslimDbContext db, CancellationToken ct)
     {
         if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Registration requires a transaction.");
         if (db.Database.IsNpgsql())
@@ -95,7 +103,7 @@ public sealed class PhoneRegistration(TaslimDbContext db, IOptions<PhoneRegistra
         var code = RandomNumberGenerator.GetInt32(1_000_000).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
         await using (var tx = await db.Database.BeginTransactionAsync(ct))
         {
-            await LockAsync(ct);
+            await LockAsync(db, ct);
             var now = Now;
             var marker = KeyId;
             if (await db.SignupPhoneClaims.AnyAsync(x => x.KeyId != marker, ct))
@@ -104,7 +112,11 @@ public sealed class PhoneRegistration(TaslimDbContext db, IOptions<PhoneRegistra
             var cutoff = now.AddMinutes(-1);
             var recent = db.SignupChallenges.Where(x => x.CreatedAt > day);
             var matching = recent.Where(x => x.PhoneHash == key || x.EmailHash == mail);
-            if (await recent.CountAsync(ct) >= settings.DailySendLimit
+            // Read after acquiring the same lock as owner edits. A disabled server
+            // configuration still stops sends before the database override is read.
+            var limit = await db.SignupOtpLimits.AsNoTracking()
+                .Select(x => (int?)x.DailyLimit).SingleOrDefaultAsync(ct) ?? settings.DailySendLimit;
+            if (await recent.CountAsync(ct) >= limit
                 || await matching.AnyAsync(x => x.CreatedAt > cutoff, ct)
                 || await matching.CountAsync(ct) >= 5)
                 return (SendResult.Limited, default);
@@ -139,7 +151,7 @@ public sealed class PhoneRegistration(TaslimDbContext db, IOptions<PhoneRegistra
     {
         if (!Ready || challengeId is not Guid id || code is not { Length: 6 }
             || !code.All(char.IsAsciiDigit) || Normalize(phone) is not { } normalized) return false;
-        await LockAsync(ct);
+        await LockAsync(db, ct);
         var now = Now;
         var key = PhoneHash(normalized);
         var mail = EmailHash(email);
