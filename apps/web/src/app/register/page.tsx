@@ -1,2 +1,8 @@
+import { headers } from "next/headers";
 import { AuthForm } from "@/components/AuthForm";
-export default function RegisterPage() { return <AuthForm mode="register" />; }
+import { signupCountry } from "./country";
+
+export default async function RegisterPage() {
+  const country = await signupCountry(await headers());
+  return <AuthForm mode="register" initialCountry={country} />;
+}

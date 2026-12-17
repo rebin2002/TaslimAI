@@ -1,6 +1,8 @@
 "use client";
 
-import { Phone, KeyRound } from "lucide-react";
+import dynamic from "next/dynamic";
+import type { CountryCode } from "libphonenumber-js/min";
+import { KeyRound } from "lucide-react";
 import { phoneRegistrationCopy, asciiDigits } from "./phoneRegistrationCopy";
 import phoneStyle from "./PhoneRegistration.module.css";
 import Link from "next/link";
@@ -15,6 +17,8 @@ import { authSuccessPath } from "@/lib/authRedirect";
 import { BrandMark } from "@/components/BrandMark";
 import { languagePackDirection } from "@/lib/languagePackRegistry";
 
+const RegistrationPhone = dynamic(() => import("./RegistrationPhone"));
+
 type PasswordRequirement = { code: string; label: string; satisfied: boolean };
 
 // This mirrors the server's configured IdentityOptions.Password values only for
@@ -28,7 +32,9 @@ const initialPasswordPolicy: PasswordPolicy = {
   requiredUniqueChars: 1,
 };
 
-export function AuthForm({ mode, nextPath = null }: Readonly<{ mode: "login" | "register"; nextPath?: string | null }>) {
+export function AuthForm({ mode, nextPath = null, initialCountry }: Readonly<{
+  mode: "login" | "register"; nextPath?: string | null; initialCountry?: CountryCode;
+}>) {
   const { t, languagePackId, languagePackIds, languagePackNames, setLanguagePack } = useLocale();
   const { signIn, register } = useAuth();
   const [displayName, setDisplayName] = useState("");
@@ -158,13 +164,8 @@ export function AuthForm({ mode, nextPath = null }: Readonly<{ mode: "login" | "
           <label><span>{t("auth.email")}</span><div className="input-shell"><Mail size={17} aria-hidden="true" /><input required type="email" value={email} disabled={sending || submitting} onChange={(event) => { setEmail(event.target.value); if (needsPhone) resetCode(); }} autoComplete="email" dir="ltr" /></div></label>
           {needsPhone && (passwordPolicy.phoneAvailable ? (
             <div className={phoneStyle.fields}>
-              <label><span>{copy.phone}</span>
-                <div className="input-shell"><Phone size={17} aria-hidden="true" />
-                  <input type="tel" autoComplete="tel" placeholder="+964 7XX XXX XXXX" dir="ltr"
-                    required maxLength={40} value={phone} disabled={sending || submitting} aria-describedby="phone-hint"
-                    onChange={event => { setPhone(asciiDigits(event.target.value)); resetCode(); }} />
-                </div>
-              </label>
+              <RegistrationPhone initialCountry={initialCountry} language={languagePackId} disabled={sending || submitting}
+                onChange={value => { setPhone(value); resetCode(); }} />
               <p id="phone-hint">{copy.hint}</p>
               <button className={phoneStyle.send} type="button" disabled={sending || submitting || seconds > 0 || !email.trim() || !phone.trim()}
                 onClick={() => void sendCode()}>
