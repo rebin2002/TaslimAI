@@ -159,7 +159,7 @@ directives = [directive.strip() for directive in cache_control.split(",") if dir
 directive_names = {directive.partition("=")[0].strip() for directive in directives}
 robots = {directive.strip() for directive in headers.get("x-robots-tag", "").split(",") if directive.strip()}
 
-def require_private_fence() -> None:
+def require_private_cache() -> None:
     required_directives = {"private", "no-cache", "no-store", "must-revalidate", "max-age=0"}
     missing_directives = sorted(required_directives.difference(directives))
     if missing_directives:
@@ -172,13 +172,13 @@ def require_private_fence() -> None:
             raise SystemExit(f"{label}: shared-cacheable Cache-Control directive is present: {directive}")
         if name == "max-age" and (not separator or value != "0"):
             raise SystemExit(f"{label}: Cache-Control max-age is not zero: {directive}")
+
+if policy_mode == "private":
+    require_private_cache()
     required_robots = {"noindex", "nofollow", "noarchive", "nosnippet"}
     missing_robots = sorted(required_robots.difference(robots))
     if missing_robots:
         raise SystemExit(f"{label}: X-Robots-Tag is missing directive(s): {', '.join(missing_robots)}")
-
-if policy_mode == "private":
-    require_private_fence()
 elif policy_mode == "compatible":
     # The old-main posture remains green; if a response advertises no-store,
     # still reject contradictory shared or positive cache lifetimes.
@@ -195,24 +195,12 @@ elif policy_mode == "compatible":
                     raise SystemExit(f"{label}: Cache-Control max-age is not a non-positive integer")
         if "noindex" not in robots:
             raise SystemExit(f"{label}: X-Robots-Tag is missing noindex alongside no-store")
-elif policy_mode == "public-form":
+elif policy_mode in {"public-form", "registration"}:
     if "noindex" in robots:
         raise SystemExit(f"{label}: public form unexpectedly received the private X-Robots-Tag fence")
-elif policy_mode == "public":
-    if "noindex" in robots:
-        raise SystemExit(f"{label}: public control unexpectedly received the private X-Robots-Tag fence")
-    if {"private", "no-store"}.intersection(directive_names):
-        raise SystemExit(f"{label}: cacheable public document contains private/no-store Cache-Control directives")
-    positive_lifetime = False
-    for directive in directives:
-        name, separator, value = directive.partition("=")
-        if name.strip() in {"max-age", "s-maxage"} and separator:
-            try:
-                positive_lifetime = positive_lifetime or int(value.strip()) > 0
-            except ValueError:
-                pass
-    if not positive_lifetime:
-        raise SystemExit(f"{label}: public document is missing a positive max-age or s-maxage lifetime")
+    if policy_mode == "registration":
+        # The suggested calling code varies with the visitor's network.
+        require_private_cache()
 elif policy_mode == "asset":
     if "public" not in directive_names:
         raise SystemExit(f"{label}: static asset is missing a public Cache-Control directive")
@@ -302,11 +290,12 @@ if [[ "${CAPTURED_STATUS:-}" != "200" ]]; then
 fi
 
 if [[ "$fence_mode" == "private-SSR-fence-required" ]]; then
-    # Verify a public credential form, a cacheable public document, and a
+    # Verify public login, per-visitor registration responses, and a
     # cacheable static-asset control before the private responses.
     root_body_file="$CAPTURED_BODY"
     check_response public-login "/login" 200 "" 0 0 "" 1 public-form
-    check_response public-cacheable-registration "/register" 200 "" 0 0 "" 1 public
+    check_response public-registration "/register" 200 "" 0 0 "" 1 registration
+    check_response public-registration-rsc "/register.rsc" 200 "" 0 0 "" 0 registration
     static_asset_path="$(python3 - "$root_body_file" <<'PY'
 import re
 import sys
@@ -349,7 +338,7 @@ PY
         esac
         validate_response "$CAPTURED_HEADERS" "$CAPTURED_BODY" "$CAPTURED_STATUS" "$CAPTURED_STATUS" "legacy path-shape case" "$raw_location"
     fi
-    echo "Web container smoke passed: public login, cacheable registration and static asset controls plus authenticated private 200, anonymous redirect, 404, and private RSC responses."
+    echo "Web container smoke passed: public login, per-visitor registration and cacheable static asset controls plus authenticated private 200, anonymous redirect, 404, and private RSC responses."
 else
     echo "Web container smoke passed: root document and security headers are healthy (compatible mode; no private-route probe issued)."
 fi
