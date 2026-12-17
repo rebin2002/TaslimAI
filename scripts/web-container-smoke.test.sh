@@ -82,13 +82,8 @@ write_mixed_case_private_block() {
     printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: Private, No-Cache, No-Store, Must-Revalidate, Max-Age=0\r\nX-Robots-Tag: NOINDEX, NOFOLLOW, NOARCHIVE, NOSNIPPET\r\n\r\n'
 }
 
-write_public_login() {
+write_public_form() {
     local policy="${1:-private, no-cache, no-store, max-age=0, must-revalidate}"
-    printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: %s\r\n\r\n' "$policy"
-}
-
-write_public_registration() {
-    local policy="${1:-s-maxage=31536000}"
     printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncache-control: %s\r\n\r\n' "$policy"
 }
 
@@ -100,7 +95,7 @@ write_public_asset() {
 # Existing root-chain cases retain coverage for terminal-block parsing.
 if [[ "$path" == '/' ]]; then
     case "$mode" in
-        happy|anonymous-configured-404|anonymous-configured-missing-policy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-not-cacheable|public-asset-private|probe-no-private|probe-no-nostore|probe-cc-absent|probe-smaxage|probe-public|probe-positive-maxage|probe-unparseable-maxage|probe-robots-missing|probe-404|probe-unreachable|probe-compliant-mixedcase)
+        happy|anonymous-configured-404|anonymous-configured-missing-policy|missing-private-policy|bad-authenticated-status|bad-unknown-status|bad-rsc-status|raw-unprotected|public-login-fenced|public-registration-shared|public-registration-no-store-missing|public-registration-rsc-shared|public-registration-fenced|public-asset-private|probe-no-private|probe-no-nostore|probe-cc-absent|probe-smaxage|probe-public|probe-positive-maxage|probe-unparseable-maxage|probe-robots-missing|probe-404|probe-unreachable|probe-compliant-mixedcase)
             write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers"
             ;;
         compatible-smaxage)
@@ -249,15 +244,21 @@ case "$path" in
         if [[ "$mode" == 'public-login-fenced' ]]; then
             write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers"
         else
-            write_public_login > "$headers"
+            write_public_form > "$headers"
         fi
         ;;
-    /register)
-        if [[ "$mode" == 'public-registration-not-cacheable' ]]; then
-            write_public_registration 'no-cache' > "$headers"
-        else
-            write_public_registration > "$headers"
-        fi
+    /register|/register.rsc)
+        case "$mode:$path" in
+            public-registration-shared:/register)
+                write_public_form 's-maxage=31536000' > "$headers" ;;
+            public-registration-no-store-missing:/register)
+                write_public_form 'private, no-cache, max-age=0, must-revalidate' > "$headers" ;;
+            public-registration-rsc-shared:/register.rsc)
+                write_public_form 'private, no-cache, no-store, max-age=0, must-revalidate, s-maxage=60' > "$headers" ;;
+            public-registration-fenced:/register)
+                write_private_block '200 OK' 'text/html; charset=utf-8' > "$headers" ;;
+            *) write_public_form > "$headers" ;;
+        esac
         ;;
     /_next/static/chunks/smoke.js)
         if [[ "$mode" == 'public-asset-private' ]]; then
@@ -322,6 +323,7 @@ assert_log_contains 'http://127.0.0.1:3000/__web_container_smoke_private_cache_n
 assert_log_contains 'http://127.0.0.1:3000/projects.rsc'
 assert_log_contains 'http://127.0.0.1:3000/login'
 assert_log_contains 'http://127.0.0.1:3000/register'
+assert_log_contains 'http://127.0.0.1:3000/register.rsc'
 assert_log_contains 'http://127.0.0.1:3000/_next/static/chunks/smoke.js'
 if grep -F -- '/api/../projects' "$log_file" >/dev/null; then
     echo 'The normal smoke contract must not issue a non-standard request path.' >&2
@@ -400,8 +402,14 @@ expect_rejected 'bad-rsc-status' \
     'private-rsc-200 (/projects.rsc): terminal HTTP status is 307, expected 200'
 expect_rejected 'public-login-fenced' \
     'public-login (/login): public form unexpectedly received the private X-Robots-Tag fence'
-expect_rejected 'public-registration-not-cacheable' \
-    'public-cacheable-registration (/register): public document is missing a positive max-age or s-maxage lifetime'
+expect_rejected 'public-registration-shared' \
+    'public-registration (/register): Cache-Control is missing required directive(s)'
+expect_rejected 'public-registration-no-store-missing' \
+    'public-registration (/register): Cache-Control is missing required directive(s): no-store'
+expect_rejected 'public-registration-rsc-shared' \
+    'public-registration-rsc (/register.rsc): shared-cacheable Cache-Control directive is present: s-maxage=60'
+expect_rejected 'public-registration-fenced' \
+    'public-registration (/register): public form unexpectedly received the private X-Robots-Tag fence'
 expect_rejected 'public-asset-private' \
     'public-static-framework-asset (/_next/static/chunks/smoke.js): static asset is missing a public Cache-Control directive'
 expect_rejected 'pre-fence' \
