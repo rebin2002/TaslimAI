@@ -1,0 +1,32 @@
+.panel {
+  min-width: 0;
+  border: 1px solid var(--ac-line);
+  border-radius: 1rem;
+  color: var(--ac-ink);
+  background: var(--ac-panel);
+  overflow-wrap: anywhere;
+  scroll-margin-block-start: 6rem;
+}
+.panel summary { cursor: pointer; font-size: .94rem; font-weight: 650 }
+.panel > summary { padding: clamp(1rem, 2.3vw, 1.75rem); font-size: 1.15rem }
+.panel summary svg { display: inline; vertical-align: middle; color: var(--ac-accent); margin-inline: .35rem }
+.panel summary span { display: inline-block; margin-inline: .75rem; background: var(--ac-tint); color: var(--ac-accent); padding: .3rem .7rem; border-radius: 2rem; font-size: .85rem }
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: 0 clamp(1rem, 2.3vw, 1.75rem) 1.5rem }
+.row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .75rem }
+.row p { flex: 1 1 20rem }
+.panel p, .panel dt { margin: 0; color: var(--ac-muted); font-size: .89rem; line-height: 1.55 }
+.panel dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .8rem }
+.panel dl div { background: var(--ac-soft); padding: 1rem; border-radius: .75rem; border: 1px solid var(--ac-line) }
+.panel dd { margin: .25rem 0 0; font-size: 1.45rem; line-height: 1.2; font-weight: 650; font-variant-numeric: tabular-nums }
+.panel progress { width: 100%; height: .6rem; accent-color: var(--ac-accent) }
+.panel label { display: grid; min-width: 0; gap: .35rem; font-size: .9rem; font-weight: 550 }
+.panel input, .panel button { background: var(--ac-panel); color: inherit; padding: .55rem .85rem; max-width: 100%; min-width: 0; min-height: 44px; border: 1px solid var(--ac-line); border-radius: .65rem; font-size: .94rem }
+.panel input { width: 14rem; font-size: 1rem }
+.panel button { cursor: pointer; display: inline-flex; align-items: center; gap: .45rem; font-weight: 600 }
+.panel .primary, .panel button:enabled:hover { color: var(--ac-accent); background: var(--ac-tint); border-color: var(--ac-accent) }
+.panel button:disabled { opacity: .55; cursor: default }
+.panel :focus-visible { outline: 2px solid var(--ac-accent); outline-offset: 3px }
+.panel p[role=alert], .review { padding: .85rem; border-radius: .75rem; color: inherit; background: var(--ac-tint) }
+.review { display: grid; gap: .8rem }
+.review strong { display: inline-block; margin-inline-end: .5rem; color: var(--ac-ink) }
+.body details p { margin-block-start: .5rem }

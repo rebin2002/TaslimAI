@@ -10641,6 +10641,61 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("AdminOperationAuditEvents");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Operations.GenerationWorkerHeartbeat", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActiveJobId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("ConsecutiveIterationFailures")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("InstanceId")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<DateTime?>("LastClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LastCompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<int>("WorkerConcurrency")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("WorkerId")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<int>("WorkerIndex")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LastSeenAt");
+
+                    b.HasIndex("WorkerId")
+                        .IsUnique();
+
+                    b.ToTable("GenerationWorkerHeartbeats");
+                });
+
             modelBuilder.Entity("Taslim.Api.Operations.ProviderRouteAttempt", b =>
                 {
                     b.Property<Guid>("Id")
@@ -10713,61 +10768,6 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("ProviderRoutePolicies");
                 });
 
-            modelBuilder.Entity("Taslim.Api.Operations.GenerationWorkerHeartbeat", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid");
-
-                    b.Property<Guid?>("ActiveJobId")
-                        .HasColumnType("uuid");
-
-                    b.Property<int>("ConsecutiveIterationFailures")
-                        .HasColumnType("integer");
-
-                    b.Property<string>("InstanceId")
-                        .IsRequired()
-                        .HasMaxLength(80)
-                        .HasColumnType("character varying(80)");
-
-                    b.Property<DateTime?>("LastClaimedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<DateTime?>("LastCompletedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<DateTime>("LastSeenAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<DateTime>("StartedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("Status")
-                        .IsRequired()
-                        .HasMaxLength(20)
-                        .HasColumnType("character varying(20)");
-
-                    b.Property<int>("WorkerConcurrency")
-                        .HasColumnType("integer");
-
-                    b.Property<string>("WorkerId")
-                        .IsRequired()
-                        .HasMaxLength(160)
-                        .HasColumnType("character varying(160)");
-
-                    b.Property<int>("WorkerIndex")
-                        .HasColumnType("integer");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("LastSeenAt");
-
-                    b.HasIndex("WorkerId")
-                        .IsUnique();
-
-                    b.ToTable("GenerationWorkerHeartbeats");
-                });
-
             modelBuilder.Entity("Taslim.Api.Registration.SignupChallenge", b =>
                 {
                     b.Property<Guid>("Id")
@@ -10809,6 +10809,26 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("PhoneHash", "CreatedAt");
 
                     b.ToTable("SignupChallenges");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Registration.SignupOtpLimit", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("DailyLimit")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("SignupOtpLimits", t =>
+                        {
+                            t.HasCheckConstraint("CK_SignupOtpLimits_Singleton", "\"Id\" = 1 AND \"DailyLimit\" > 0");
+                        });
                 });
 
             modelBuilder.Entity("Taslim.Api.Registration.SignupPhoneClaim", b =>

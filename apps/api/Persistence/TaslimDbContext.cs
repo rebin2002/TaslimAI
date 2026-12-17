@@ -172,6 +172,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
     public DbSet<PasswordResetEmailOutboxEntry> PasswordResetEmailOutbox => Set<PasswordResetEmailOutboxEntry>();
 
+    public DbSet<SignupOtpLimit> SignupOtpLimits => Set<SignupOtpLimit>();
     public DbSet<SignupChallenge> SignupChallenges => Set<SignupChallenge>();
     public DbSet<SignupPhoneClaim> SignupPhoneClaims => Set<SignupPhoneClaim>();
 
@@ -185,6 +186,12 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
         builder.ApplyConfiguration(new ProviderBillConfiguration());
         builder.ApplyConfiguration(new ProviderWalletStatementConfiguration());
 
+        builder.Entity<SignupOtpLimit>(entity =>
+        {
+            entity.Property(x => x.Id).ValueGeneratedNever();
+            entity.Property(x => x.Revision).IsConcurrencyToken();
+            entity.ToTable(t => t.HasCheckConstraint("CK_SignupOtpLimits_Singleton", "\"Id\" = 1 AND \"DailyLimit\" > 0"));
+        });
         builder.Entity<SignupChallenge>(entity =>
         {
             entity.Property(x => x.PhoneHash).HasMaxLength(64);

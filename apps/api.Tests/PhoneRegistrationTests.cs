@@ -272,6 +272,32 @@ public sealed class PhoneRegistrationTests
         Assert.False(policy.GetProperty("phoneAvailable").GetBoolean());
     }
 
+    [Fact]
+    public async Task Owner_limit_takes_effect_on_the_next_send_without_resetting_usage_or_bypassing_server_stop()
+    {
+        using var app = new Factory(max: 1);
+        using var client = await app.Start();
+        await RequestCode(client);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client, Other, "two@example.test")).StatusCode);
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var limit = new SignupOtpLimit { DailyLimit = 2, Revision = Guid.NewGuid() };
+        db.SignupOtpLimits.Add(limit);
+        await db.SaveChangesAsync();
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client)).StatusCode);
+        await RequestCode(client, Other, "two@example.test");
+        app.Clock.Now = app.Clock.Now.AddMinutes(2);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client)).StatusCode);
+        limit.DailyLimit = 1;
+        await db.SaveChangesAsync();
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await Send(client)).StatusCode);
+        app.Clock.Now = app.Clock.Now.AddDays(1);
+        await RequestCode(client);
+        app.Services.GetRequiredService<IOptions<PhoneRegistrationOptions>>().Value.DailySendLimit = 0;
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Send(client, Other, "two@example.test")).StatusCode);
+        Assert.Equal(3, app.Sender.Sent.Count);
+    }
+
     [DisposablePostgresFact]
     public async Task Separate_postgres_connections_cannot_send_twice_or_redeem_the_same_phone_twice()
     {
