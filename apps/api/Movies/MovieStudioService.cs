@@ -1284,7 +1284,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             request.AllowReferenceReadinessOverride,
             request.ReferenceReadinessOverrideReason,
             request.ExpectedMaximumAmountUsd,
-            request.ExpectedQuoteFingerprint), cancellationToken);
+            request.ExpectedQuoteFingerprint,
+            EconomyRender: request.EconomyRender), cancellationToken);
         if (queued is null) return null;
         var project = await GetAsync(userId, queued.Clip.MovieProjectId, cancellationToken);
         if (project is null) throw new InvalidOperationException("Movie project disappeared.");

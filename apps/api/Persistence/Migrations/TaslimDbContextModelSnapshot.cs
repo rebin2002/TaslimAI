@@ -3135,6 +3135,19 @@ namespace Taslim.Api.Persistence.Migrations
                     b.ToTable("GenerationProviderAttempts");
                 });
 
+            modelBuilder.Entity("Taslim.Api.Domain.MovieEconomyRenderOptIn", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("OptedInAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("MovieEconomyRenderOptIns");
+                });
+
             modelBuilder.Entity("Taslim.Api.Domain.MusicOwnerMarginSetting", b =>
                 {
                     b.Property<int>("Id")
@@ -11598,6 +11611,15 @@ namespace Taslim.Api.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("GenerationJob");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Domain.MovieEconomyRenderOptIn", b =>
+                {
+                    b.HasOne("Taslim.Api.Domain.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Taslim.Api.Domain.PasswordResetEmailOutboxEntry", b =>

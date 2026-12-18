@@ -29,6 +29,7 @@ public sealed class AccountSettingsTests : IClassFixture<TaslimApiFactory>
         Assert.Equal("UTC", auth.User.TimeZone);
         Assert.Equal("balanced", auth.User.OutputPreference);
         Assert.True(auth.User.IncludeSourceLinks);
+        Assert.False(auth.User.AllowEconomyRender);
 
         var updated = await SendWithCsrf<AuthResponse>(client, HttpMethod.Patch, "/api/auth/profile", new
         {
@@ -38,6 +39,7 @@ public sealed class AccountSettingsTests : IClassFixture<TaslimApiFactory>
             timeZone = "Asia/Baghdad",
             outputPreference = "concise",
             includeSourceLinks = false,
+            allowEconomyRender = true,
         });
 
         Assert.Equal("Settings Owner Updated", updated.User.DisplayName);
@@ -46,12 +48,27 @@ public sealed class AccountSettingsTests : IClassFixture<TaslimApiFactory>
         Assert.Equal("Asia/Baghdad", updated.User.TimeZone);
         Assert.Equal("concise", updated.User.OutputPreference);
         Assert.False(updated.User.IncludeSourceLinks);
+        Assert.True(updated.User.AllowEconomyRender);
 
         var current = await client.GetFromJsonAsync<AuthResponse>("/api/auth/me");
         Assert.NotNull(current);
         Assert.Equal("Asia/Baghdad", current!.User.TimeZone);
         Assert.Equal("concise", current.User.OutputPreference);
         Assert.False(current.User.IncludeSourceLinks);
+        Assert.True(current.User.AllowEconomyRender);
+
+        var legacy = await SendWithCsrf<AuthResponse>(client, HttpMethod.Patch, "/api/auth/profile", new
+        {
+            displayName = "Settings Owner Updated", preferredLanguage = "ar"
+        });
+        Assert.True(legacy.User.AllowEconomyRender);
+        var disabled = await SendWithCsrf<AuthResponse>(client, HttpMethod.Patch, "/api/auth/profile", new
+        {
+            displayName = "Settings Owner Updated", preferredLanguage = "ar", allowEconomyRender = false
+        });
+        Assert.False(disabled.User.AllowEconomyRender);
+        var refreshed = await client.GetFromJsonAsync<AuthResponse>("/api/auth/me");
+        Assert.False(refreshed!.User.AllowEconomyRender);
     }
 
     [Fact]

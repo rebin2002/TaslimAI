@@ -699,6 +699,16 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         Assert.Equal(HttpStatusCode.OK, quoteResponse.StatusCode);
         var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
         var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
+        Assert.Null(quote.EconomyOffer);
+        db.MovieEconomyRenderOptIns.Add(new MovieEconomyRenderOptIn
+        {
+            UserId = movie.Owner.User.Id, OptedInAt = DateTime.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        var optedIn = await client.GetFromJsonAsync<MovieProductionPreflightDto>(preflightPath);
+        Assert.NotNull(optedIn);
+        Assert.Null(Assert.IsType<MovieEconomyOfferDto>(optedIn.EconomyOffer).PriceIntent);
+        Assert.Equal(priceIntent, optedIn.PriceIntent);
         Assert.True(quote.CanProceed
             || quote.Decision == MovieProductionPreflightDecisionCodes.CostConfirmationRequired,
             quote.RejectionMessage ?? quote.Summary);
@@ -746,6 +756,26 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
             expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
             expectedQuoteFingerprint = priceIntent.QuoteFingerprint,
         };
+
+        // The saved setting cannot authorize a batch. A forged mode switch
+        // must never dispatch the ordinary provider, even with a valid quote.
+        foreach (var confirmed in new[] { false, true })
+        {
+            using var switched = await MovieOperationalFixtures.SendWithCsrfAsync(
+                client, HttpMethod.Post, renderPath,
+                new { sourceVersionId = approvedMotion.Id, targetResolution = "1080p",
+                    qualityTier = DirectorQualityLevels.Standard, confirmationAccepted = confirmed,
+                    economyRender = true, expectedMaximumAmountUsd = priceIntent.ExpectedMaximumAmountUsd,
+                    expectedQuoteFingerprint = priceIntent.QuoteFingerprint },
+                idempotencyKey: $"production-economy-unavailable-{confirmed}");
+            Assert.Equal(HttpStatusCode.BadRequest, switched.StatusCode);
+            Assert.Contains(confirmed ? "MOVIE_PROVIDER_UNAVAILABLE" : "GENERATION_CONFIRMATION_REQUIRED",
+                await switched.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        Assert.Equal(jobCountBefore, await db.GenerationJobs.CountAsync());
+        Assert.Equal(clipCountBefore, await db.MovieClips.CountAsync());
+        Assert.Equal(usageCountBefore, await db.UsageTransactions.CountAsync());
+        Assert.Equal(providerCallsBefore, services.GetRequiredService<FakeProviderCallLog>().Calls(FakeProviderKind.Movie));
 
         using var missingQuote = await MovieOperationalFixtures.SendWithCsrfAsync(
             client, HttpMethod.Post, renderPath,

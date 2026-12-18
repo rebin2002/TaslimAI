@@ -23,6 +23,7 @@ export type User = {
   timeZone: string;
   outputPreference: "concise" | "balanced" | "detailed";
   includeSourceLinks: boolean;
+  allowEconomyRender?: boolean;
   onboardingCompletedAt: string | null;
   onboardingIntent: OnboardingIntent | null;
   isAdmin: boolean;
@@ -87,6 +88,7 @@ export type ProfileInput = {
   timeZone?: string;
   outputPreference?: "concise" | "balanced" | "detailed";
   includeSourceLinks?: boolean;
+  allowEconomyRender?: boolean;
 };
 export type ChangePasswordInput = { currentPassword: string; newPassword: string };
 export type ProjectInput = { name: string; description?: string; instructions?: string; contextNotes?: string; type?: string };
@@ -419,8 +421,8 @@ export type MovieProductionExecution = { generationJobId: string; jobType: strin
 export type MovieProductionPreflightCheck = { key: string; label: string; satisfied: boolean; required: boolean; detail: string };
 export type MovieProductionPreflightRecommendation = { key: string; label: string; detail: string; suggestedStage?: MovieProductionStage | null };
 export type MovieProductionAdaptiveResolution = { sourceResolution: string; targetResolution: string; processingPath: string; qualityTier: string; qualityConfidence: number; minimumQualityConfidence: number; qcEscalationRequired: boolean; escalateToSourceResolution: string | null; reasonCodes: string[] };
-export type MovieProductionPriceIntent = { expectedMaximumAmountUsd: number; currency: string; quoteFingerprint: string };
-export type MovieProductionPreflight = { schemaVersion: number; movieShotId: string; sourceProductionVersionId: string | null; isExpensiveProduction: boolean; canProceed: boolean; decision: string; summary: string; checks: MovieProductionPreflightCheck[]; recommendations: MovieProductionPreflightRecommendation[]; adaptiveResolution: MovieProductionAdaptiveResolution; costGuardrails: GenerationCostPreview; rejectionCode: string | null; rejectionMessage: string | null; priceIntent?: MovieProductionPriceIntent | null; quoteFingerprint?: string | null };
+export type MovieProductionPriceIntent = { economyRender?: true; expectedMaximumAmountUsd: number; currency: string; quoteFingerprint: string };
+export type MovieProductionPreflight = { economyOffer?: { priceIntent?: MovieProductionPriceIntent | null } | null; schemaVersion: number; movieShotId: string; sourceProductionVersionId: string | null; isExpensiveProduction: boolean; canProceed: boolean; decision: string; summary: string; checks: MovieProductionPreflightCheck[]; recommendations: MovieProductionPreflightRecommendation[]; adaptiveResolution: MovieProductionAdaptiveResolution; costGuardrails: GenerationCostPreview; rejectionCode: string | null; rejectionMessage: string | null; priceIntent?: MovieProductionPriceIntent | null; quoteFingerprint?: string | null };
 export type MovieGenerationCostIntent = { durationSeconds: number; sourceResolution: string; targetResolution: string; qualityTier: string; processingPath: string; retryAttempts: number; upscalingRequested: boolean; upscalePasses: number };
 export type MovieSceneGenerationInput = { title?: string | null; sourceResolution?: string | null; targetResolution?: string | null; qualityTier?: string | null; processingPath?: string | null; retryAttempts?: number; upscalingRequested?: boolean; upscalePasses?: number; confirmationAccepted?: boolean; expectedProviderKey?: string | null; expectedProviderModelKey?: string | null; expectedProviderCostUsd?: number | null; expectedPriceIntent?: MovieGenerationCostIntent | null; expectedQuoteFingerprint?: string | null };
 export type MovieConfirmedGenerationInput = MovieSceneGenerationInput & { confirmationAccepted: true; expectedProviderKey: string; expectedProviderModelKey: string; expectedProviderCostUsd: number; expectedPriceIntent: MovieGenerationCostIntent; expectedQuoteFingerprint: string };
@@ -2019,7 +2021,7 @@ export const api = {
   reviewMovieProductionVersion: (versionId: string, input: MovieProductionReviewInput) => request<MovieProductionVersion>(`/api/movie-studio/production/versions/${versionId}/review`, { method: "POST", body: JSON.stringify(input) }, true),
   selectMovieKeyframe: (versionId: string) => request<MovieProductionVersion>(`/api/movie-studio/production/versions/${versionId}/select-keyframe`, { method: "POST" }, true),
   createMovieMotionPreview: (shotId: string, input: { sourceVersionId: string; label?: string | null; compositionJson?: string; stageProvenanceJson?: string | null }) => request<MovieProductionVersion>(`/api/movie-studio/shots/${shotId}/production/motion-preview`, { method: "POST", body: JSON.stringify({ compositionJson: "{}", ...input }) }, true),
-  queueMovieProductionRender: (shotId: string, input: { sourceVersionId: string; label?: string | null; title?: string | null; targetResolution?: string | null; qualityTier?: string | null; confirmationAccepted: true; expectedMaximumAmountUsd: number; expectedQuoteFingerprint: string }, idempotencyKey = requestId()) => request<{ version: MovieProductionVersion; job: GenerationJob; clipId: string; project: MovieProject }>(`/api/movie-studio/shots/${shotId}/production/render`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  queueMovieProductionRender: (shotId: string, input: { economyRender?: true; sourceVersionId: string; label?: string | null; title?: string | null; targetResolution?: string | null; qualityTier?: string | null; confirmationAccepted: true; expectedMaximumAmountUsd: number; expectedQuoteFingerprint: string }, idempotencyKey = requestId()) => request<{ version: MovieProductionVersion; job: GenerationJob; clipId: string; project: MovieProject }>(`/api/movie-studio/shots/${shotId}/production/render`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   recoverMovieProductionOutput: (versionId: string) => request<{ takeId: string }>(`/api/movie-studio/production/versions/${versionId}/recover-output`, { method: "POST" }, true),
   createMovieTakeFromProduction: (versionId: string, input: { label?: string | null; qualityLevel?: string; notes?: string | null }) => request<MovieTake>(`/api/movie-studio/production/versions/${versionId}/take`, { method: "POST", body: JSON.stringify(input) }, true),
   approveMovieTake: (takeId: string, input: { decision: "Approved" | "Rejected"; comment?: string | null }) => request<MovieTake>(`/api/movie-studio/takes/${takeId}/approvals`, { method: "POST", body: JSON.stringify(input) }, true),

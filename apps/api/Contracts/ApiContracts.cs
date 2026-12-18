@@ -35,7 +35,8 @@ public sealed record UserDto(
     bool IncludeSourceLinks = true,
     DateTime? OnboardingCompletedAt = null,
     string? OnboardingIntent = null,
-    bool IsAdmin = false);
+    bool IsAdmin = false,
+    bool AllowEconomyRender = false);
 
 public sealed record WorkspaceSummaryDto(Guid Id, string Name, string Slug, string Type, string Role);
 
@@ -100,6 +101,7 @@ public sealed class UpdateProfileRequest
     public string? OutputPreference { get; set; }
 
     public bool? IncludeSourceLinks { get; set; }
+    public bool? AllowEconomyRender { get; set; }
 }
 
 public sealed class CompleteOnboardingRequest

@@ -175,6 +175,7 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
     public DbSet<SignupOtpLimit> SignupOtpLimits => Set<SignupOtpLimit>();
     public DbSet<SignupChallenge> SignupChallenges => Set<SignupChallenge>();
     public DbSet<SignupPhoneClaim> SignupPhoneClaims => Set<SignupPhoneClaim>();
+    public DbSet<MovieEconomyRenderOptIn> MovieEconomyRenderOptIns => Set<MovieEconomyRenderOptIn>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -219,6 +220,13 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(user => user.OnboardingIntent).HasMaxLength(50);
             entity.Property(user => user.CreatedAt).IsRequired();
             entity.Property(user => user.UpdatedAt).IsRequired();
+        });
+
+        builder.Entity<MovieEconomyRenderOptIn>(entity =>
+        {
+            entity.HasKey(item => item.UserId);
+            entity.Property(item => item.UserId).ValueGeneratedNever();
+            entity.HasOne<ApplicationUser>().WithMany().HasForeignKey(item => item.UserId).OnDelete(DeleteBehavior.Cascade);
         });
 
         builder.Entity<PasswordResetEmailOutboxEntry>(entity =>

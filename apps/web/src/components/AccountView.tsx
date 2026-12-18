@@ -186,6 +186,10 @@ function AccountProfileForm() {
             <label><span>{t("account.outputPreference")}</span><div className="select-shell"><SlidersHorizontal size={16} /><select value={draft.outputPreference} onChange={(event) => updateDraft({ outputPreference: event.target.value as AccountProfileDraft["outputPreference"] })}>{outputPreferences.map((item) => <option key={item} value={item}>{t(`account.output.${item}`)}</option>)}</select></div></label>
           </div>
           <label className="account-check-row"><input type="checkbox" checked={draft.includeSourceLinks} onChange={(event) => updateDraft({ includeSourceLinks: event.target.checked })} /><span><strong>{t("account.includeSourceLinks")}</strong><small>{t("account.includeSourceLinksHint")}</small></span></label>
+          <label className="account-check-row">
+            <input type="checkbox" checked={draft.allowEconomyRender} onChange={(event) => updateDraft({ allowEconomyRender: event.target.checked })} />
+            <span><strong>{t("account.economyRender")}</strong><small>{t("account.economyRenderHint")}</small></span>
+          </label>
           {profileError && <div className="form-error" role="alert">{profileError}</div>}
           {profileState === "saved" && <div className="form-success"><Check size={15} /> {t("account.saved")}</div>}
           <button className="primary-button" disabled={profileState === "saving"}>{profileState === "saving" ? t("common.saving") : <><Check size={15} /> {t("common.saveChanges")}</>}</button>

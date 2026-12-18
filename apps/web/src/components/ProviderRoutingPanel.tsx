@@ -138,7 +138,8 @@ export function ProviderRoutingPanel() {
                 <label className={styles.check}>
                   {active && <input type="checkbox" checked={choice.enabled} disabled={!c.ready && !choice.enabled}
                     onChange={e => change(c.key,{enabled: e.target.checked})} />}
-                  <b>{choice.key}</b>
+                  <b>{choice.key === "sandbatch/magi-2" ? "MAGI-2 · Economy Render" : choice.key}</b>
+                  {choice.key === "sandbatch/magi-2" && <small>Optional per shot. Requires account opt-in and a separate price confirmation. The batch window is up to 72 hours.</small>}
                 </label>
                 <span>{!c.ready ? "Unavailable" : c.unit === "tokens" && c.rate && c.outputRate ?
                   usd(c.rate) + " in / " + usd(c.outputRate) + " out per 1M tokens" :

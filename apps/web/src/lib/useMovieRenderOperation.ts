@@ -42,7 +42,7 @@ function matchesTarget(value: unknown, target: RenderTarget): value is Operation
     && (acceptedVersionId === undefined || typeof acceptedVersionId === "string")
     && input?.sourceVersionId === target.sourceVersionId && input.targetResolution === target.targetResolution
     && input.qualityTier === target.qualityTier && input.label === (target.previousRenderId ? "Master retry" : "Master pass")
-    && input.confirmationAccepted === true && Number.isFinite(input.expectedMaximumAmountUsd) && input.expectedMaximumAmountUsd >= 0
+    && input.confirmationAccepted === true && (input.economyRender === undefined || input.economyRender === true) && Number.isFinite(input.expectedMaximumAmountUsd) && input.expectedMaximumAmountUsd >= 0
     && typeof input.expectedQuoteFingerprint === "string" && Boolean(input.expectedQuoteFingerprint.trim());
 }
 
@@ -152,6 +152,7 @@ export function useMovieRenderOperation(accountId: string | undefined, project: 
       const input = confirmedMovieRenderInput(target, target.previousRenderId !== null, price);
       const list = read(target, durable);
       const matched = list.find(item => item.input.expectedMaximumAmountUsd === input.expectedMaximumAmountUsd
+        && item.input.economyRender === input.economyRender
         && item.input.expectedQuoteFingerprint === input.expectedQuoteFingerprint);
       if (list.length && !matched)
         throw new Error("A previously confirmed render still needs status reconciliation. Retry it before confirming another render.");
