@@ -520,6 +520,7 @@ public sealed class AuthController(
         if (request.TimeZone is not null) user.TimeZone = request.TimeZone.Trim();
         if (request.OutputPreference is not null) user.OutputPreference = request.OutputPreference.Trim().ToLowerInvariant();
         if (request.IncludeSourceLinks.HasValue) user.IncludeSourceLinks = request.IncludeSourceLinks.Value;
+        if (request.AllowEconomyRender.HasValue) user.AllowEconomyRender = request.AllowEconomyRender.Value;
         user.UpdatedAt = DateTime.UtcNow;
         var result = await userManager.UpdateAsync(user);
         if (!result.Succeeded)
@@ -647,6 +648,7 @@ public sealed class AuthController(
         user.IncludeSourceLinks,
         user.OnboardingCompletedAt,
         user.OnboardingIntent,
-        await AdminPolicies.IsAdministratorAsync(user, userManager));
+        await AdminPolicies.IsAdministratorAsync(user, userManager),
+        user.AllowEconomyRender);
     private static WorkspaceSummaryDto ToWorkspaceDto(Workspace workspace, WorkspaceRole role) => new(workspace.Id, workspace.Name, workspace.Slug, workspace.Type.ToString(), role.ToString());
 }

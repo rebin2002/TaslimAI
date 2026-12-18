@@ -80,7 +80,8 @@ public sealed record MovieProductionGenerationRequest(
     string? ReferenceReadinessOverrideReason = null,
     decimal? ExpectedMaximumAmountUsd = null,
     string? ExpectedQuoteFingerprint = null,
-    Guid? RetryOfJobId = null);
+    Guid? RetryOfJobId = null,
+    bool EconomyRender = false);
 
 /// <summary>
 /// This result is internal to the movie service boundary. It carries the canonical
@@ -137,6 +138,9 @@ public sealed class MovieProductionGenerationOrchestrator(
         if (!string.IsNullOrWhiteSpace(request.Title) && request.Title.Trim().Length > 160)
             throw new MovieProductionValidationException(
                 "PRODUCTION_TITLE_TOO_LARGE", "The production title must be 160 characters or fewer.");
+        if (request.EconomyRender && (!request.ConfirmationAccepted || isRetry))
+            throw new MovieProductionValidationException("GENERATION_CONFIRMATION_REQUIRED",
+                "Review the Economy Render price and wait time for this shot before confirming.");
         if ((request.ConfirmationAccepted || isRetry) && string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint))
             throw new MovieProductionValidationException(
                 "MOVIE_SCENE_QUOTE_REQUIRED",
@@ -178,8 +182,9 @@ public sealed class MovieProductionGenerationOrchestrator(
         // not the total movie duration. Fail before cost preflight, continuity
         // persistence, clip/job creation or any usage reservation.
         var plan = BuildPlan(shot, request);
-        var route = routes == null ? new MovieRoute(configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier))
-            : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio, cancellationToken);
+        var route = routes == null ? MovieEconomyRender.Fallback(configuredProvider, plan, request.EconomyRender)
+            : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio,
+                cancellationToken, userId, request.EconomyRender);
         var provider = route.Provider;
         ValidateProductionClipAdmission(provider, durationSeconds, plan.SourceResolution,
             plan.TargetResolution, plan.QualityTier, plan.ProcessingPath,
@@ -215,7 +220,8 @@ public sealed class MovieProductionGenerationOrchestrator(
                 request.QualityTier,
                 request.ConfirmationAccepted,
                 request.ExpectedMaximumAmountUsd,
-                request.ExpectedQuoteFingerprint),
+                request.ExpectedQuoteFingerprint,
+                request.EconomyRender),
             cancellationToken);
         if (preflightResult is null)
             return null;
@@ -607,6 +613,10 @@ public sealed class MovieProductionGenerationOrchestrator(
             || !await GenerationJobPublicationContract.HasDurableApprovedMovieLinksAsync(db, sourceJob, cancellationToken))
             throw new GenerationJobValidationException("MOVIE_JOB_TARGET_INVALID", "The approved render retry source is incomplete or has no durable quote binding.");
 
+        if (MovieEconomyRender.IsBatch(input.SelectedProviderKey))
+            throw new GenerationJobValidationException("GENERATION_CONFIRMATION_REQUIRED",
+                "Open the shot and confirm a fresh Economy Render quote before retrying.");
+
         var versionLabel = await db.MovieProductionVersions.AsNoTracking()
             .Where(item => item.GenerationJobId == sourceJob.Id && item.Stage == MovieProductionStages.ProductionRender)
             .Select(item => item.Label)
@@ -817,6 +827,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         var currentProviderModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
         // One key cannot adopt a different creative request, amount, adapter, model, or retry source.
         if (input is null || !MatchesProductionReplay(input, shot, request)
+            || MovieEconomyRender.IsBatch(input.SelectedProviderKey) != request.EconomyRender
             || input.DurationSeconds != requestedClipDurationSeconds
             || existingJob.RetryOfJobId != request.RetryOfJobId
             || !string.Equals(input.SelectedProviderQuoteFingerprint, expectedQuoteFingerprint, StringComparison.Ordinal)

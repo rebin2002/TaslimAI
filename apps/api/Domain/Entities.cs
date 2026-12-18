@@ -405,6 +405,7 @@ public sealed class ApplicationUser : IdentityUser<Guid>
     public string TimeZone { get; set; } = "UTC";
     public string OutputPreference { get; set; } = OutputPreferences.Balanced;
     public bool IncludeSourceLinks { get; set; } = true;
+    public bool AllowEconomyRender { get; set; }
     public DateTime? OnboardingCompletedAt { get; set; }
     public string? OnboardingIntent { get; set; }
     public DateTime CreatedAt { get; set; }

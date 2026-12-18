@@ -23,6 +23,14 @@ Open **Account → Admin Center → Provider selection** as the confirmed admin 
 
 Managed selection excludes unpriced, zero-cost and unavailable routes. A model below its success threshold after five finished attempts in a UTC month is excluded. To retest, investigate the failure, then temporarily lower the threshold for that activity. The sample resets at the next UTC month. Latency is informational. A policy or price change can require fresh approval. An unreachable or unsuitable model may stop the request. The router does not silently resubmit paid work to another supplier.
 
+## Optional Economy Render in Movie Studio
+
+The account preference starts off for everyone. Saving it only asks Movie Studio to look for a lower quote. The regular quote stays selected for each shot. Routing mode **Economy** never supplies customer consent for a delayed render.
+
+Movie Studio can offer a separate 1080p price only when the account has opted in, the managed movie rule permits the route, the provider supports the approved first frame and shot prompt, and the customer maximum is lower. The user must select that price and confirm the wait of up to 72 hours. The server checks the account again before dispatch. A retry needs a fresh confirmation. Turning it off does not cancel an already submitted job.
+
+**Review status** — The reserved route `sandbatch/magi-2` is unavailable. This change registers no network adapter. Sand's [batch format](https://platform.sand.ai/docs/batches/) uses the [native generation body](https://platform.sand.ai/docs/create-generation/), which supports image references but has no first-frame role. [Ark first-frame input](https://platform.sand.ai/docs/ark-generations/) is a separate interface. Keep the route unavailable until exact frame input and durable, restart-safe long polling are supported and tested. No environment variable or owner rule alone can enable dispatch in this version.
+
 ## Coverage and server configuration
 
 | Activity | Adapter and limits |
