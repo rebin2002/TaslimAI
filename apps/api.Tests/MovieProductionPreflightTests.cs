@@ -700,8 +700,10 @@ public sealed class MovieProductionPreflightTests : IClassFixture<GenerationJobs
         var quote = (await quoteResponse.Content.ReadFromJsonAsync<MovieProductionPreflightDto>())!;
         var priceIntent = Assert.IsType<MovieProductionPriceIntentDto>(quote.PriceIntent);
         Assert.Null(quote.EconomyOffer);
-        var owner = await db.Users.SingleAsync(user => user.Id == movie.Owner.User.Id);
-        owner.AllowEconomyRender = true;
+        db.MovieEconomyRenderOptIns.Add(new MovieEconomyRenderOptIn
+        {
+            UserId = movie.Owner.User.Id, OptedInAt = DateTime.UtcNow,
+        });
         await db.SaveChangesAsync();
         var optedIn = await client.GetFromJsonAsync<MovieProductionPreflightDto>(preflightPath);
         Assert.NotNull(optedIn);

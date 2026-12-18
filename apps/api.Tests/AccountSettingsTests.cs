@@ -67,6 +67,8 @@ public sealed class AccountSettingsTests : IClassFixture<TaslimApiFactory>
             displayName = "Settings Owner Updated", preferredLanguage = "ar", allowEconomyRender = false
         });
         Assert.False(disabled.User.AllowEconomyRender);
+        var refreshed = await client.GetFromJsonAsync<AuthResponse>("/api/auth/me");
+        Assert.False(refreshed!.User.AllowEconomyRender);
     }
 
     [Fact]

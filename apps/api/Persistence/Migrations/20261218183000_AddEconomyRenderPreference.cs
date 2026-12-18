@@ -9,13 +9,23 @@ public partial class AddEconomyRenderPreference : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder)
     {
-        migrationBuilder.AddColumn<bool>(
-            name: "AllowEconomyRender", table: "AspNetUsers",
-            type: "boolean", nullable: false, defaultValue: false);
+        migrationBuilder.CreateTable(
+            name: "MovieEconomyRenderOptIns",
+            columns: table => new
+            {
+                UserId = table.Column<Guid>(type: "uuid", nullable: false),
+                OptedInAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: false),
+            },
+            constraints: table =>
+            {
+                table.PrimaryKey("PK_MovieEconomyRenderOptIns", x => x.UserId);
+                table.ForeignKey("FK_MovieEconomyRenderOptIns_AspNetUsers_UserId", x => x.UserId,
+                    "AspNetUsers", "Id", onDelete: ReferentialAction.Cascade);
+            });
     }
 
     protected override void Down(MigrationBuilder migrationBuilder)
     {
-        migrationBuilder.DropColumn(name: "AllowEconomyRender", table: "AspNetUsers");
+        migrationBuilder.DropTable(name: "MovieEconomyRenderOptIns");
     }
 }

@@ -405,7 +405,6 @@ public sealed class ApplicationUser : IdentityUser<Guid>
     public string TimeZone { get; set; } = "UTC";
     public string OutputPreference { get; set; } = OutputPreferences.Balanced;
     public bool IncludeSourceLinks { get; set; } = true;
-    public bool AllowEconomyRender { get; set; }
     public DateTime? OnboardingCompletedAt { get; set; }
     public string? OnboardingIntent { get; set; }
     public DateTime CreatedAt { get; set; }
@@ -414,6 +413,13 @@ public sealed class ApplicationUser : IdentityUser<Guid>
     public bool IsActive { get; set; } = true;
 
     public ICollection<WorkspaceMember> WorkspaceMemberships { get; set; } = [];
+}
+
+// Absence means off. Opting out removes this account's consent.
+public sealed class MovieEconomyRenderOptIn
+{
+    public Guid UserId { get; set; }
+    public DateTime OptedInAt { get; set; }
 }
 
 public sealed class Workspace

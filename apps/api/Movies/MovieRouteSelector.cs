@@ -18,7 +18,7 @@ public static class MovieEconomyRender
         string.Equals(key, ProviderKey, StringComparison.OrdinalIgnoreCase);
 
     public static Task<bool> AllowedAsync(TaslimDbContext db, Guid userId, CancellationToken ct) =>
-        db.Users.AsNoTracking().AnyAsync(u => u.Id == userId && u.AllowEconomyRender, ct);
+        db.MovieEconomyRenderOptIns.AnyAsync(entry => entry.UserId == userId, ct);
 
     public static MovieRoute Fallback(IMovieVideoProvider configured, MovieProductionAdaptivePlan plan, bool economy)
     {
