@@ -6,7 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Check, Clapperboard, Download, Film, Sparkles, WandSparkles, XCircle } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { DirectorCheck, MovieSettings, QuickReview, useMovieOptions } from "./MovieOutput";
-import { defaults, eligible, type Output } from "@/lib/movieOutput";
+import { briefOutput, defaults, eligible, type Output } from "@/lib/movieOutput";
 import { SavedMovies } from "@/components/SavedMovies";
 import { useLocale } from "@/components/LocaleProvider";
 import { ApiError, api, type GenerationJob, type MovieProject, type MovieProviderReadiness, type Project } from "@/lib/api";
@@ -131,6 +131,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const searchParams = useSearchParams();
   const [mode, setMode] = useState<MovieMode>("Quick");
   const menu=useMovieOptions();
+  const [hasProjectDefaults,setHasProjectDefaults]=useState(false);
   const [choices,setChoices]=useState<Record<MovieMode,Output>>({Quick:initial?.outputSettings??defaults,Full:{...defaults,audio:false}});
   const output=choices[mode];
   const modeTabRefs = useRef<Record<MovieMode, HTMLButtonElement | null>>({ Quick: null, Full: null });
@@ -182,7 +183,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
         workspaceId: workspace.id,
         projectId: form.projectId || null,
         mode,
-        outputSettings: output,
+        outputSettings: briefOutput(mode,menu,output,hasProjectDefaults),
         title: form.title,
         description: form.description,
         durationSeconds: durationByMode[mode],
@@ -310,7 +311,11 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
           max={mode==="Quick" && quickLimit ? quickLimit : movieModeDurationLimit(mode)} value={durationByMode[mode]||""} onChange={(event) => setDurationByMode((current) => ({ ...current, [mode]: Number(event.target.value) }))} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item} disabled={mode==="Quick" && !!quickLimit && !eligible(menu,{},undefined,item).length}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
         <MovieSettings menu={menu} value={output} ratio={form.aspectRatio} locked={working}
           seconds={mode==="Quick"?duration:undefined} onSeconds={mode==="Quick"?setLength:undefined}
-          onChange={next=>setChoices(all=>({...all,[mode]:next}))}/>
+          onChange={next=>{
+            if(mode==="Full") setHasProjectDefaults(true);
+            setChoices(all=>({...all,[mode]:next}));
+          }}/>
+        {mode==="Full" && menu && !menu.managed && !hasProjectDefaults && <small className="movie-field-note">Choose a project default above, or keep the existing finish controls in Production.</small>}
         <label className="movie-field"><span>{t("movie.project")}</span><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}><option value="">{t("movie.noProject")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><small>{t("movie.projectHint")}</small></label>
         <label className="movie-field"><span>{t("movie.instructions")}</span><textarea value={form.additionalInstructions} onChange={(event) => setForm({ ...form, additionalInstructions: event.target.value })} placeholder={t("movie.instructionsPlaceholder")} rows={3} maxLength={8000} /></label>
         {mode === "Full" && <div className="movie-continuity-form"><div className="movie-section-heading"><span className="movie-step-index">02</span><div><p className="section-eyebrow">{t("movie.guideEyebrow")}</p><h2>{t("movie.guideTitle")}</h2></div></div><p className="movie-field-note">{t("movie.guideIntro")}</p><div className="movie-control-grid"><label className="movie-field"><span>{t("movie.visualLanguage")}</span><input value={form.visualLanguage} onChange={(event) => setForm({ ...form, visualLanguage: event.target.value })} placeholder={t("movie.visualLanguagePlaceholder")} /></label><label className="movie-field"><span>{t("movie.cameraLanguage")}</span><input value={form.cameraLanguage} onChange={(event) => setForm({ ...form, cameraLanguage: event.target.value })} placeholder={t("movie.cameraLanguagePlaceholder")} /></label><label className="movie-field"><span>{t("movie.colorLighting")}</span><input value={form.colorAndLighting} onChange={(event) => setForm({ ...form, colorAndLighting: event.target.value })} placeholder={t("movie.colorLightingPlaceholder")} /></label><label className="movie-field"><span>{t("movie.soundNarration")}</span><input value={form.soundAndNarration} onChange={(event) => setForm({ ...form, soundAndNarration: event.target.value })} placeholder={t("movie.soundNarrationPlaceholder")} /></label></div><label className="movie-field"><span>{t("movie.continuityRules")}</span><textarea value={form.continuityRules} onChange={(event) => setForm({ ...form, continuityRules: event.target.value })} placeholder={t("movie.continuityRulesPlaceholder")} rows={3} /></label></div>}

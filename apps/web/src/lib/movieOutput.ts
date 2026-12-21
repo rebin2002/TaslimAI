@@ -6,6 +6,12 @@ export const names = { Fast: "Preview", Standard: "Standard", Cinematic: "Pro" }
 export type Output = { resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
 export type Menu = { managed: boolean; options: {resolution: string; quality: string; maximum: number; amounts: Record<string,number>}[] };
 export const defaults: Output = {resolution:"720p",quality:"Standard",audio:true};
+// An untouched project in a workspace without tier routing keeps its existing
+// finish-level workflow. Persist any explicit choice, even if later unavailable.
+export function briefOutput(mode:"Full"|"Quick",menu:Menu|null,output:Output,explicit:boolean) {
+  return mode==="Full" && !menu?.managed && !explicit ? undefined : output;
+}
+
 export const base = "/api/movie-studio/output";
 export type Advice = { seconds: number; reason: string; rewrite?: string | null };
 export type Timing = { workspaceId:string; prompt:string; seconds:number; scope:"Quick"|"Full"|"Shot"; context?:string; language:string };

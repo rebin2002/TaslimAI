@@ -1,5 +1,5 @@
 import {describe,expect,it,vi} from "vitest";
-import {defaults,eligible,price,reviewQuick,type Menu} from "./movieOutput";
+import {briefOutput,defaults,eligible,price,reviewQuick,type Menu} from "./movieOutput";
 import {request} from "./api";
 vi.mock("./api",()=>({request:vi.fn()}));
 
@@ -10,6 +10,14 @@ const menu:Menu={managed:true,options:[
 ]};
 
 describe("Movie output choices",()=>{
+  it("retains existing finish controls only for untouched Full projects without tier routing",()=>{
+    const unmanaged={managed:false,options:[]};
+    expect(briefOutput("Full",unmanaged,defaults,false)).toBeUndefined();
+    expect(briefOutput("Full",unmanaged,defaults,true)).toEqual(defaults);
+    expect(briefOutput("Full",menu,defaults,false)).toEqual(defaults);
+    expect(briefOutput("Quick",unmanaged,defaults,false)).toEqual(defaults);
+    expect(briefOutput("Quick",null,defaults,true)).toEqual(defaults);
+  });
   it("preserves one 30-second request and only offers priced matches",()=>{
     expect(eligible(menu,{},30)).toEqual([menu.options[1]]);
     expect(price(menu,defaults,30,"9:16")).toBe("$3.60");
