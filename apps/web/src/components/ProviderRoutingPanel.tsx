@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Network, RefreshCw } from "lucide-react";
+import { AdminWorkspaceLink } from "./AdminWorkspaceLink";
+import { Clapperboard, Network, RefreshCw } from "lucide-react";
 import { api, ApiError, type ProviderChoice, type ProviderRule, type RoutingOverview } from "@/lib/api";
 import styles from "./ProviderRoutingPanel.module.css";
 
@@ -91,7 +92,10 @@ export function ProviderRoutingPanel() {
     } finally { setBusy(false); }
   }
   if (hidden || (!overview && !notice)) return null;
-  return <details className={styles.panel} lang="en" dir="ltr">
+  return <>
+    {overview && <AdminWorkspaceLink href="/account/admin/model-tests" icon={Clapperboard} tone="testing"
+      title="AI Model Testing Center" description="Compare private video tests, costs and ratings without changing live routing." />}
+    <details className={styles.panel} lang="en" dir="ltr">
     <summary><Network size={20} aria-hidden /> Provider selection
       <span>{stopped ? "All paused" : (overview?.departments.filter(d => d.state.rule.mode !== "Default").length ?? 0) + " custom rules"}</span>
     </summary>
@@ -176,5 +180,5 @@ export function ProviderRoutingPanel() {
         {overview.history.map((h,i) => <p key={i}>{new Date(h.createdAt).toLocaleString()} · {names[h.targetType]} · {h.beforeState} → {h.afterState}</p>)}
       </details>}
     </div>
-  </details>;
+  </details></>;
 }

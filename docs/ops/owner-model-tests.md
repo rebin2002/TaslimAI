@@ -1,0 +1,20 @@
+# Owner AI Model Testing Center
+
+Open Account → Owner Admin Center → AI Model Testing Center. The server requires both the active administrator policy and the configured platform owner subject. The link appears after the owner routing check succeeds. The dedicated path is /account/admin/model-tests.
+
+## Running a test
+
+1. Pick a prompt or use the action example. Save your text separately. Benchmark history keeps a prompt fingerprint without the text.
+2. Select models and review duration, aspect ratio, audio and provider resolution. Sand AI MAGI-2 uses online 1080p. BytePlus uses 720p. Different resolutions affect the comparison.
+3. Review the estimates for each provider. This step makes no paid calls. Each signed quote binds the current owner, input and price schedule for five minutes.
+4. Confirm only if you want one paid submission per selected model. Never assume a failed or timed-out job was free. Check the provider dashboard before authorizing another run.
+5. The newest 30 comparisons appear in history. A background monitor checks existing receipts and stores MP4 files privately. Use blind review, ratings and optional provider statement costs to compare the outcomes. The markup simulator does not change public prices.
+
+## Release controls
+
+- The center uses the existing server-only ProviderRouting__Seedance__ApiKey and SAND_API_KEY. The configured indicator checks for a key and storage. It cannot verify vendor access, account funding or quota.
+- OwnerModelTests__Enabled=false disables new submissions. All activities → Paused and Movie · video → Paused block new tests. Existing receipts can still finish.
+- OwnerModelTests__DailyLimitUsd defaults to 30 USD per UTC day. This is an independent admission limit for owner tests across both providers. Each Seedance clip reserves the estimated cost plus 10%, rounded up to cents. MAGI reserves the quoted per-second cost. Failed and uncertain jobs retain their reservation until the next UTC day. This guard does not cap the provider bill or track prepaid balances.
+- The [BytePlus price table](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing) lists tariffs by model ID. At 1280 × 720 and 24 fps, the estimate uses 21,600 tokens per second. Usage-based values use returned completion tokens at list rates. [Sand AI online pricing](https://platform.sand.ai/docs/model-pricing/) is based on delivered duration. Neither calculation includes negotiated rates, taxes or savings plan discounts. Check rates when changing versions.
+- The owner confirmation is the only create path. Receipt polling and download retries never create jobs. A missing create receipt becomes an uncertain outcome after two minutes. Automatic retrieval ends after 24 hours. For reconciliation use the comparison time and model in the provider console.
+- No customer routing, subscription credits, public model options or Economy Render settings change. The same private storage lifecycle as other private clips applies. Benchmark observations and owner review evidence use the existing tables. No new database migration is required.

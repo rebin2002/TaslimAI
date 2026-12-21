@@ -16,6 +16,7 @@ public enum ProviderBenchmarkMeasurementStatus
     Failed,
     Cancelled,
     Skipped,
+    Pending,
 }
 
 /// <summary>
