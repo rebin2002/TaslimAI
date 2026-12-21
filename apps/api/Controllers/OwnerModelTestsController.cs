@@ -120,7 +120,8 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         {
             evidence = new() { Id = Guid.NewGuid(), EvidenceKey = ModelTestLedger.RatingKey,
                 EvidenceType = "review", Source = "platform-owner", CreatedAt = DateTime.UtcNow };
-            m.Evidence.Add(evidence);
+            evidence.ProviderBenchmarkMeasurementId = m.Id;
+            db.ProviderBenchmarkEvidence.Add(evidence);
         }
         evidence.CapturedAt = DateTime.UtcNow;
         evidence.PayloadJson = JsonSerializer.Serialize(input);

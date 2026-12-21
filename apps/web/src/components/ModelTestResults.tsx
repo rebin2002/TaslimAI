@@ -1,0 +1,117 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { Download, Film, Pause, Play } from "lucide-react";
+import { activeClip, economics, modelTests, usd, type Clip, type Comparison, type Review, type VideoModel } from "@/lib/modelTests";
+import s from "./ModelTestingCenter.module.css";
+
+const phases: Record<string,string> = {
+  submitting: "Sending request", queued: "Queued", rendering: "Generating", saving: "Saving private copy",
+  ready: "Ready", failed: "Stopped",
+};
+const errors: Record<string,string> = {
+  unknown: "Outcome uncertain. Check the provider dashboard before paying for another attempt.",
+  paused: "Paused before submission.", rejected: "Provider rejected the request. Check model access and prompt.",
+  access: "Check this provider’s key and model permissions.", balance: "Check the provider’s available funds.",
+  limited: "Provider request limit reached.", generation: "Provider stopped generation.",
+  poll: "Checking status again shortly. No new generation will be sent.",
+  transfer: "Retrying the private download. No new generation will be sent.",
+};
+
+function Scorecard({ clip, audio, blind, reload }: { clip: Clip; audio: boolean; blind: boolean; reload: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [marks, setMarks] = useState<Review>(clip.rating ?? { realism: 0, motion: 0, adherence: 0, audio: null, billedUsd: null });
+  const fields = [
+    ["realism","Realism"], ["motion","Motion"], ["adherence","Prompt match"], ["audio","Audio"],
+  ] as const;
+  async function save() {
+    setBusy(true);
+    try { await modelTests.review(clip.id, marks); setNote("Saved"); reload(); }
+    catch { setNote("Could not save. Check your scores and try again."); }
+    finally { setBusy(false); }
+  }
+  const scores = clip.rating && [clip.rating.realism,clip.rating.motion,clip.rating.adherence,clip.rating.audio ?? 0];
+  return <details className={s.review}>
+    <summary>{scores ? "Your score · " + (scores.reduce((a,b) => a + b, 0) / (scores[3] ? 4 : 3)).toFixed(1) + " / 5" : "Rate this clip"}</summary>
+    <form onSubmit={e => { e.preventDefault(); void save(); }} onChange={() => setNote("")}>
+      <div className={s.grid}>
+        {fields.map(([key, label]) => key === "audio" && !audio ? null : <label key={key}>{label}
+          <select required={key !== "audio"} value={marks[key] || ""} onChange={e =>
+            setMarks({ ...marks, [key]: Number(e.target.value) || null })}>
+            <option value="">{key === "audio" ? "Optional" : "Choose"}</option>
+            {[1,2,3,4,5].map(n => <option value={n} key={n}>{n} / 5</option>)}
+          </select>
+        </label>)}
+      </div>
+      {!blind && <label>Actual bill in USD (optional)
+        <input type="number" min={0} max={1000} step="any" placeholder="From provider statement"
+          value={marks.billedUsd ?? ""} onChange={e => setMarks({ ...marks, billedUsd: e.target.value === "" ? null : Number(e.target.value) })} />
+      </label>}
+      <div className={s.row}><button type="submit" className={s.secondary} disabled={busy}>Save rating</button>
+        <small role="status">{note}</small></div>
+    </form>
+  </details>;
+}
+
+export function ModelTestResults({ run, models, blind, markup, reload }: {
+  run: Comparison; models: VideoModel[]; blind: boolean; markup: number; reload: () => void;
+}) {
+  const gallery = useRef<HTMLDivElement>(null);
+  const [syncNotice, setSyncNotice] = useState("");
+  const ready = run.clips.filter(c => c.phase === "ready").length;
+  function play(start: boolean) {
+    setSyncNotice("");
+    gallery.current?.querySelectorAll("video").forEach(video => {
+      video.pause();
+      if (start) {
+        video.currentTime = 0;
+        video.muted = true;
+        void video.play().catch(() => setSyncNotice("Use the playback controls on each video if your browser blocks simultaneous playback."));
+      }
+    });
+  }
+  return <>
+    <div className={s.row}>
+      <small>{ready} of {run.clips.length} ready · Select a video’s volume control to hear its audio.</small>
+      {ready > 1 && <div className={s.actions}>
+        <button className={s.secondary} onClick={() => play(true)}><Play size={15} /> Play all muted</button>
+        <button className={s.secondary} onClick={() => play(false)}><Pause size={15} /> Pause all</button>
+      </div>}
+    </div>
+    {syncNotice && <p role="status">{syncNotice}</p>}
+    <div ref={gallery} className={s.gallery}>
+      {run.clips.map((clip,i) => {
+        const model = models.find(m => m.id === clip.modelKey);
+        const title = blind ? "Clip " + String.fromCharCode(65 + i) : model?.name ?? clip.modelKey;
+        const cost = clip.rating?.billedUsd ?? clip.usageUsd ?? clip.charge.estimate;
+        const { sale, profit, margin } = economics(cost, markup);
+        return <article className={s.clip} key={clip.id} aria-label={title}>
+          <div className={s.row}>
+            <h3>{title}</h3><span className={s.badge} data-state={clip.phase}>{phases[clip.phase] ?? clip.phase}</span>
+          </div>
+          {clip.phase === "ready" ?
+            <video aria-label={title} src={modelTests.video(clip.id)} crossOrigin="use-credentials" controls playsInline preload="metadata" /> :
+            <div className={s.placeholder}><Film size={28} /><strong>{phases[clip.phase]}</strong>
+              {clip.error && <small>{errors[clip.error]}</small>}
+              {!clip.error && activeClip(clip) && <small>Results update automatically.</small>}
+            </div>}
+          <div className={s.row}>
+            <small>{!blind && model && model.resolution + " · "}{clip.elapsedMs != null ? (clip.elapsedMs / 1000).toFixed(1) + "s elapsed" : "Waiting for result"}</small>
+            {clip.phase === "ready" && <a href={modelTests.video(clip.id, true)} className={s.text} download><Download size={16} /> MP4</a>}
+          </div>
+          {!blind && <>
+            <dl className={s.metrics}>
+              <div><dt>{clip.rating?.billedUsd != null ? "Billed · manual" : clip.usageUsd != null ? "Usage × list rate" : "Estimate"}</dt><dd>{usd(cost)}</dd></div>
+              <div><dt>Sale preview</dt><dd>{usd(sale)}</dd></div>
+              <div><dt>Gross profit</dt><dd>{usd(profit)}</dd></div>
+              <div><dt>Margin</dt><dd>{margin.toFixed(1)}%</dd></div>
+            </dl>
+            <small>{clip.tokens != null && clip.tokens.toLocaleString() + " tokens · "}Estimate {usd(clip.charge.estimate)} · Pricing simulation only</small>
+          </>}
+          {clip.phase === "ready" && <Scorecard clip={clip} audio={run.audio} blind={blind} reload={reload} />}
+        </article>;
+      })}
+    </div>
+  </>;
+}

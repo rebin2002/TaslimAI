@@ -63,7 +63,10 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
 
     public bool Ready(TestVideoModel model) => provider.Configured(model) && storage is not UnconfiguredFileStorageService
         && config.GetValue("OwnerModelTests:Enabled", true);
-    public bool Paused() => ProviderRouting.Read(db, "movie-video")?.Rule.Mode == "Paused";
+    public bool Paused() => Paused(db);
+    private static bool Paused(TaslimDbContext context) => context.ProviderRoutePolicies.AsNoTracking()
+        .Where(p => p.Department == "all" || p.Department == "movie-video")
+        .AsEnumerable().Any(p => ProviderRouting.Decode(p).Mode == "Paused");
 
     public async Task<decimal> ReservedToday(CancellationToken ct)
     {
@@ -124,7 +127,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
             db.AdminOperationAuditEvents.Add(new() {
                 Id = Guid.NewGuid(), ActorUserId = quote.Actor, TargetId = run.Id, TargetType = Definition,
                 Action = "confirm_owner_video_test", Outcome = AdminOperationOutcomes.Succeeded, CreatedAt = now,
-                AfterState = JsonSerializer.Serialize(Prices(input).Select(c => new { c.Id, c.Reserve }))
+                AfterState = JsonSerializer.Serialize(new { Models = input.Models, ReserveUsd = Prices(input).Sum(c => c.Reserve) })
             });
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
@@ -147,7 +150,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            receipt = ProviderRouting.Read(context, "movie-video")?.Rule.Mode == "Paused"
+            receipt = Paused(context)
                 ? new(null, "paused") : await channel.SubmitAsync(model, input, timeout.Token);
         }
         catch (Exception) { receipt = new(null, "unknown"); }
