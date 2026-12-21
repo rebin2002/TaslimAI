@@ -20,3 +20,12 @@
 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr)); gap:.75rem }
 .model { display:grid; gap:.75rem; padding:1rem; border:1px solid var(--ac-line); border-radius:.85rem }
 .body details p { margin-block:.7rem }
+.tiers { display:grid; gap:.75rem; container-type:inline-size; min-width:0 }
+.matrix { display:grid; min-width:0; background:var(--ac-tint); padding:0 1rem; border-radius:1rem }
+.tierRow { display:grid; grid-template-columns:minmax(12rem,2fr) repeat(3,minmax(0,1fr)); align-items:center; gap:.75rem; padding:.85rem 0 }
+.tierRow+.tierRow { border-block-start:1px solid var(--ac-line) }
+.tierRow input[type=number] { min-width:0; width:100% }
+@container (max-width:530px) {
+  .tierRow {grid-template-columns:repeat(3,minmax(0,1fr)); gap:.5rem}
+  .tierRow>div {grid-column:1/-1}
+}

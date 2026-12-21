@@ -7,7 +7,7 @@ namespace Taslim.Api.Movies;
 internal static class MovieProductionPrompt
 {
     public static (bool Fits, string? Text) Prepare(IMovieVideoProvider provider, MovieShot shot,
-        string renderTitle, long structuredLength, MovieCharacterContinuitySnapshotDto snapshot)
+        string renderTitle, long structuredLength, MovieCharacterContinuitySnapshotDto snapshot, bool generateAudio = false)
     {
         if (!provider.SupportsProductionShotPrompt)
             return (provider.SceneClipPromptMaxCharacters is not { } maximum || structuredLength + snapshot.SnapshotJson.Trim().Length <= maximum, null);
@@ -34,6 +34,12 @@ internal static class MovieProductionPrompt
         if (string.IsNullOrWhiteSpace(shot.Description)) return (false, null);
         foreach (var sentence in Sentences(shot.Description))
             if (!Add(sentence)) return (false, null);
+
+        if (generateAudio && MovieOutputProfile.Find(provider.Key) != null)
+        {
+            if (!string.IsNullOrWhiteSpace(shot.Dialogue) && !Add($"Spoken dialogue, verbatim: {shot.Dialogue}")) return (false, null);
+            if (!string.IsNullOrWhiteSpace(shot.Narration) && !Add($"Voice-over, verbatim: {shot.Narration}")) return (false, null);
+        }
 
         var linkedCharacters = MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson);
         var characters = snapshot.Characters.Where(c => linkedCharacters.Contains(c.Id) ||
@@ -67,7 +73,9 @@ internal static class MovieProductionPrompt
         }
         Add("One continuous shot. Match the approved first frame.");
         AddDetails(shot.Purpose);
-        return (parts.Count > 0, string.Join("\n", parts));
+        var text = string.Join("\n", parts);
+        if (MovieOutputProfile.Find(provider.Key) != null && text.Contains("--",StringComparison.Ordinal)) return (false, null);
+        return (parts.Count > 0, text);
     }
 
     private static string[] Sentences(string? text) => string.IsNullOrWhiteSpace(text)

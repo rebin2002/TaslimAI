@@ -1,0 +1,49 @@
+.settings,.director,.review {
+  --teal:light-dark(#08625f,#abe2dc);
+  --tint:light-dark(#e1f2ef,#1d3c4e);
+  --edge:light-dark(#37817e,#79bab5);
+  --line:light-dark(#c5d6e0,#41596c);
+  --well:light-dark(#f5f9fb,#122535);
+  --ink:light-dark(#1a354c,#edf6fb);
+  --sub:light-dark(#496276,#b5cce0);
+  --warn:light-dark(#764907,#f1d195);
+  display:grid; grid-template-columns:minmax(0,1fr); gap:.8rem; min-width:0;
+  color:var(--ink); font-size:.92rem; text-align:start; container-type:inline-size;
+  border:1px solid var(--line); border-radius:16px; padding:clamp(.8rem,2vw,1.25rem); margin:1rem 0;
+  background:light-dark(#fbfdfe,#192b3c); overflow-wrap:anywhere
+}
+.settings legend,.director legend {padding:0 .5rem; font-weight:650; font-size:1rem;color:var(--ink)}
+.settings small,.director small,.review small {display:block;color:var(--sub);font-size:.8rem;line-height:1.45;font-weight:400}
+.settings strong,.director strong,.review strong {font-weight:650;color:var(--ink)}
+.row,.heading {display:flex;align-items:center;flex-wrap:wrap;gap:.55rem}
+.heading {justify-content:space-between;gap:.35rem}
+.heading label,.director label {display:flex;gap:.5rem;align-items:center;min-height:36px;font-size:.87rem}
+.heading input,.director input {width:17px;height:17px;accent-color:var(--edge);margin:0}
+.buttons,.levels,.presets {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.5rem}
+.levels {grid-template-columns:repeat(3,minmax(0,1fr))}
+.presets {grid-template-columns:repeat(5,minmax(0,1fr))}
+.settings button,.director button,.review button {
+  display:flex;align-items:center;justify-content:center;gap:.4rem;white-space:normal;
+  min-width:0;min-height:44px;padding:.55rem .7rem;border:1px solid var(--line);background:var(--well);
+  border-radius:10px;color:var(--ink);cursor:pointer;font-size:.9rem;font-weight:600
+}
+.settings button:enabled:hover,.director button:enabled:hover,.review button:enabled:hover {border-color:var(--edge)}
+.settings button[aria-pressed=true],.director .action,.review .action {background:var(--tint);border-color:var(--edge);color:var(--teal)}
+.settings button:disabled,.director button:disabled,.review button:disabled {cursor:not-allowed;border-style:dashed;color:var(--sub)}
+.settings .levels button {display:grid;text-align:start;justify-content:stretch;align-content:start;padding:.85rem}
+.levels span {display:flex;justify-content:space-between;align-items:center}
+.settings .summary,.review .summary {display:flex;gap:.6rem;align-items:center;background:var(--well);padding:.85rem;border-radius:10px;color:var(--teal)}
+.settings .summary svg,.director svg,.review svg {flex-shrink:0}
+.settings .warn,.director .warn,.review .warn {color:var(--warn);line-height:1.5}
+.director p,.review p {margin:0;line-height:1.5;color:var(--ink);white-space:pre-line}
+.director summary {cursor:pointer;color:var(--teal);padding:.4rem 0}
+.director details p {padding-block:.75rem}
+@container (max-width:490px) {
+ .settings .levels {grid-template-columns:1fr}
+ .settings .levels button {display:flex;justify-content:space-between;align-items:center;gap:.5rem}
+ .levels span {gap:.35rem}
+ .settings .levels small {text-align:end}
+ .settings .buttons button {display:grid;text-align:center;gap:.1rem}
+ .settings button {padding:.45rem .2rem;font-size:.84rem}
+ .presets,.buttons {gap:.3rem}
+}

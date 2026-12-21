@@ -46,7 +46,7 @@ public sealed record MovieProductionPreflightRequest(
     string? QualityTier = null,
     bool ConfirmationAccepted = false,
     decimal? ExpectedMaximumAmountUsd = null,
-    string? ExpectedQuoteFingerprint = null);
+    string? ExpectedQuoteFingerprint = null, bool GenerateAudio = false);
 
 public sealed record MovieProductionPreflightCheckDto(
     string Key,
@@ -140,7 +140,7 @@ public static class MovieProductionQuoteFingerprint
         MovieProductionAdaptivePlan plan,
         MovieGenerationCostEstimate estimate,
         bool legacyProviderQuote = false, Guid? approvedFrameId = null, string? shotPrompt = null,
-        decimal markupPercent = 30m, Guid? routingRevision = null)
+        decimal markupPercent = 30m, Guid? routingRevision = null, bool generateAudio = false)
     {
         if (string.IsNullOrWhiteSpace(providerKey)
             || string.IsNullOrWhiteSpace(modelKey)
@@ -189,6 +189,9 @@ public static class MovieProductionQuoteFingerprint
         // Existing admitted jobs retain their original provider-only confirmation during recovery.
         if (approvedFrameId.HasValue)
             providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { providerFingerprint, approvedFrameId, shotPrompt }))).ToLowerInvariant();
+        if (generateAudio)
+            providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { providerFingerprint, generateAudio }))).ToLowerInvariant();
         if (legacyProviderQuote)
             return new MovieProductionPriceIntentDto(maximumAmountUsd, UsageCurrencies.Usd, providerFingerprint);
 
@@ -286,6 +289,8 @@ public sealed class MovieProductionPreflightService(
         var route = routes == null ? new MovieRoute(configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier))
             : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio, cancellationToken);
         var provider = route.Provider;
+        if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
+        else if (request.GenerateAudio || shot.Scene.MovieProject.OutputSettingsJson != null) provider = new UnavailableMovieVideoProvider();
         var package = await references.GetForShotAsync(userId, shotId, cancellationToken);
         var readiness = MovieShotReadiness.Evaluate(shot);
         var versions = shot.ProductionVersions;
@@ -365,7 +370,7 @@ public sealed class MovieProductionPreflightService(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
         var (promptFits, providerText) = MovieProductionPrompt.Prepare(provider, shot,
-            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview);
+            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview, request.GenerateAudio);
         var promptLimitMessage = provider.SupportsProductionShotPrompt
             ? $"The shot action and locked character details must fit within {provider.SceneClipPromptMaxCharacters} characters for this provider."
             : "Shorten creative directions or character continuity to fit the video adapter.";
@@ -394,7 +399,7 @@ public sealed class MovieProductionPreflightService(
             ? MovieProductionQuoteFingerprint.Create(
                 shot.Id, request.SourceProductionVersionId, shot.Scene.MovieProject.AspectRatio,
                 selectedDuration, provider.Key, providerModelKey, plan, estimate, approvedFrameId: approvedFrameId, shotPrompt: providerText,
-                markupPercent: route.Markup, routingRevision: route.Revision)
+                markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio)
             : null;
         var quoteWasProvided = request.ExpectedMaximumAmountUsd.HasValue
             || !string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint);

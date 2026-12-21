@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Authorization;
 using Taslim.Api.Infrastructure;
 using Taslim.Api.Operations;
+using Taslim.Api.Movies;
 using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Controllers;
@@ -25,7 +26,7 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
     private RoutingView ViewFor(RoutingDepartment department, ProviderRoutePolicy? row)
     {
         var candidates = department.Candidates;
-        var defaults = candidates.Select(c => new RouteChoice(c.Key, false, c.Quality, 50, 30)).ToArray();
+        var defaults = candidates.Select(c => new RouteChoice(c.Key, false, c.Quality, 50, 30, MovieOutputProfile.ByRoute(c.Key)?.Suggested)).ToArray();
         if (row == null) return new(new(department.Name, Guid.Empty,
             new("Default",null,1,10,100,60,0,70,defaults),0,0,[],null),candidates);
         var state = ProviderRouting.Inspect(db,row,DateTime.UtcNow);
@@ -40,7 +41,9 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
         var rows = await db.ProviderRoutePolicies.AsNoTracking().ToDictionaryAsync(x => x.Department,ct);
         var history = await db.AdminOperationAuditEvents.AsNoTracking().Where(x => x.Action == ActionName)
             .OrderByDescending(x => x.CreatedAt).Take(15).Select(x => new { x.CreatedAt,x.TargetType,x.BeforeState,x.AfterState }).ToListAsync(ct);
-        return Ok(new { departments = catalog.Departments().Select(d => ViewFor(d,rows.GetValueOrDefault(d.Name))).ToList(), history });
+        return Ok(new { movieModels = MovieOutputProfile.All.Select(p => new { key = p.Route,p.Name,p.MaximumSeconds,
+            resolutions = MovieOutputProfile.Resolutions.Where(r => p.PerSecond(r).HasValue), priorities = p.Suggested }),
+            departments = catalog.Departments().Select(d => ViewFor(d,rows.GetValueOrDefault(d.Name))).ToList(), history });
     }
 
     [HttpPost("{task}/preview")]
@@ -75,6 +78,7 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
         if (department == null) return NotFound();
         var rule = request.Rule;
         if (!RouteRanking.Valid(rule,department.Candidates.Select(c => c.Key).ToArray())
+            || rule.Choices.Any(c => c.Enabled && MovieOutputProfile.ByRoute(c.Key) != null && c.MoviePriorities?.Any(p => p > 0) != true)
             || (task == "all" && rule.Mode is not ("Default" or "Paused"))) return BadRequest();
         if (rule.Mode is not ("Default" or "Paused") &&
             (!rule.Choices.Any(c => c.Enabled && c.Quality >= rule.MinQuality

@@ -1,5 +1,5 @@
 export type MovieResolutionTier = "Draft" | "720p Standard" | "Upgrade" | "Master";
-export type MovieRenderIntent = { targetResolution: "480p" | "720p" | "1080p" | "1440p" | "2160p"; qualityTier: "Fast" | "Standard" | "Cinematic" | "Studio" };
+export type MovieRenderIntent = { generateAudio?:boolean; targetResolution: "480p" | "720p" | "1080p" | "1440p" | "2160p"; qualityTier: "Fast" | "Standard" | "Cinematic" | "Studio" };
 
 export type MovieResolutionPlanInput = {
   durationSeconds: number;

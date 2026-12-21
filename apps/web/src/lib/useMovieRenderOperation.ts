@@ -8,6 +8,7 @@ type RenderTarget = {
   previousRenderId: string | null;
   targetResolution: string;
   qualityTier: string;
+  generateAudio?: boolean;
 };
 type Input = Parameters<typeof api.queueMovieProductionRender>[1];
 type Operation = { idempotencyKey: string; input: Input; acceptedVersionId?: string };
@@ -24,12 +25,12 @@ export async function queueMovieRenderWithReceipt(...args: Parameters<typeof api
   throw new Error("The render confirmation could not be read. Retry the same render to check its status.");
 }
 
-export function confirmedMovieRenderInput(target: Pick<RenderTarget, "sourceVersionId" | "targetResolution" | "qualityTier">,
+export function confirmedMovieRenderInput(target: Pick<RenderTarget, "sourceVersionId" | "targetResolution" | "qualityTier" | "generateAudio">,
   retry: boolean, price: MovieProductionPriceIntent): Input {
   return {
     ...bindMovieProductionRenderQuote({
       sourceVersionId: target.sourceVersionId, targetResolution: target.targetResolution,
-      qualityTier: target.qualityTier, label: retry ? "Master retry" : "Master pass",
+      ...(target.generateAudio ? {generateAudio:true} : {}), qualityTier: target.qualityTier, label: retry ? "Master retry" : "Master pass",
     }, price),
     expectedMaximumAmountUsd: price.expectedMaximumAmountUsd,
   };
@@ -41,6 +42,7 @@ function matchesTarget(value: unknown, target: RenderTarget): value is Operation
   return typeof idempotencyKey === "string" && Boolean(idempotencyKey.trim())
     && (acceptedVersionId === undefined || typeof acceptedVersionId === "string")
     && input?.sourceVersionId === target.sourceVersionId && input.targetResolution === target.targetResolution
+    && Boolean(input.generateAudio) === Boolean(target.generateAudio)
     && input.qualityTier === target.qualityTier && input.label === (target.previousRenderId ? "Master retry" : "Master pass")
     && input.confirmationAccepted === true && Number.isFinite(input.expectedMaximumAmountUsd) && input.expectedMaximumAmountUsd >= 0
     && typeof input.expectedQuoteFingerprint === "string" && Boolean(input.expectedQuoteFingerprint.trim());
@@ -71,7 +73,7 @@ export function useMovieRenderOperation(accountId: string | undefined, project: 
 
   function storageKey(target: RenderTarget) {
     return "taslim:movie:render:v2:" + JSON.stringify([...scope, target.shotId, target.sourceVersionId,
-      target.previousRenderId, target.targetResolution, target.qualityTier]);
+      target.previousRenderId, target.targetResolution, target.qualityTier, ...(target.generateAudio ? ["audio"] : [])]);
   }
 
   function read(target: RenderTarget, durable: boolean): Operation[] {
