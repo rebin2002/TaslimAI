@@ -1,5 +1,7 @@
 "use client";
 
+import { DirectorCheck, MovieSettings, useMovieOptions } from "./MovieOutput";
+import { defaults, eligible, type Menu, type Output } from "@/lib/movieOutput";
 import { MovieShotDirections } from "./MovieShotDirections";
 import { movieShotLabel } from "@/lib/movieShotTitle";
 import { MovieShotDialogue } from "./MovieShotDialogue";
@@ -95,6 +97,8 @@ function confirmationCopy(key: string, t: (key: string) => string) {
 
 export function MovieProductionWorkspace({ project, accountId, completionPercent, onRefresh, onTarget, cost = null, adapter = createApiAdapter() }: { onTarget?: (sceneId: string | null, shotId: string | null) => void; accountId?: string; project: MovieProject; completionPercent: number; onRefresh: () => Promise<MovieProject | void>; cost?: MovieOverviewCost | null; adapter?: MovieProductionWorkspaceAdapter }) {
   const { locale, t } = useLocale();
+  const menu = useMovieOptions();
+  const [overrides, setOverrides] = useState<Record<string,Output>>({});
   const submitRender = useMovieRenderOperation(accountId, project);
   const [outlineNumbers, setOutlineNumbers] = useState<ReadonlyMap<string, number> | null>(null);
   const hasLocalNumbers = project.scenes.some((scene, index) => scene.sequence !== index + 1);
@@ -244,7 +248,7 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
     setBusyKey(key);
     setError("");
     try {
-      const preview = await api.getMovieProductionPreflight(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier });
+      const preview = await api.getMovieProductionPreflight(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier, ...(intent.generateAudio ? { generateAudio: true } : {}) });
       const renderQuote = readMovieProductionRenderQuote(preview);
       const retry = previousRenderId !== null;
       const target = { shotId, sourceVersionId, previousRenderId, ...intent };
@@ -255,7 +259,8 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
         key: `${shotId}:submit-render`, confirm: work, priceIntent: renderQuote, renderQuote,
         afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
         title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
-        detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier }) + legacyNotice,
+        detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: menu?.managed ? (intent.qualityTier==="Fast"?"Preview":intent.qualityTier==="Cinematic"?"Pro":"Standard") : intent.qualityTier })
+          + (menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + legacyNotice,
       });
     } catch (cause) { setError(cause instanceof Error ? cause.message : "The production quote could not be checked."); }
     finally { setBusyKey(""); }
@@ -335,9 +340,11 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
       empty={<ProductionEmptyState filter={filter} hasShots={model.counts.shots > 0} />}
       budget={<details className={styles.disclosure} data-production-budget>
         <summary>{t("movieNav.budget")} <small>· {selectedTier === "Draft" ? "480p Draft" : selectedTier}</small></summary>
+        {menu?.managed && <p>Use this panel for planning. The settings on each shot determine the render and its final quote.</p>}
         <MovieBudgetReadinessPanel project={project} workspace={model} cost={cost} selectedTier={selectedTier} interactionLocked={interactionLocked} onTierChange={(tier) => { if (!interactionLocked) setSelectedTier(tier); }} />
       </details>}
-      renderShot={item => <ProductionShotCard key={item.shot.id} movie={project} item={item} busyKey={actionBusyKey} submitting={busyKey === `${item.shot.id}:submit-render`} awaitingStatus={awaitingStatus(item)} checkingQuote={busyKey === `${item.shot.id}:render`} selectedTier={selectedTier} adapter={adapter} submitRender={submitRender} onAction={runAction} onPrepareRender={prepareRender} onRetryRender={retryPendingRender} checkingQuoteLabel={t("movieBody.production.checkingQuote")} onRegenerate={regenerateShot(item)} />}
+      renderShot={item => <ProductionShotCard menu={menu} settings={overrides[item.shot.id]??project.outputSettings??{...defaults,audio:false}}
+        change={next=>setOverrides(old=>({...old,[item.shot.id]:next}))} key={item.shot.id} movie={project} item={item} busyKey={actionBusyKey} submitting={busyKey === `${item.shot.id}:submit-render`} awaitingStatus={awaitingStatus(item)} checkingQuote={busyKey === `${item.shot.id}:render`} selectedTier={selectedTier} adapter={adapter} submitRender={submitRender} onAction={runAction} onPrepareRender={prepareRender} onRetryRender={retryPendingRender} checkingQuoteLabel={t("movieBody.production.checkingQuote")} onRegenerate={regenerateShot(item)} />}
     />
 
     <details className={styles.disclosure}>
@@ -374,7 +381,7 @@ function ProductionStageRail({ currentStage, counts }: { currentStage: Productio
   return <nav className="movie-production-stage-rail" aria-label="Production stages">{stageRail.map((stage, index) => { const complete = index < activeIndex || (stage.id === "timeline" && counts.readyForTimeline > 0 && counts.readyForTimeline === counts.shots); const active = index === activeIndex; return <div className={`movie-production-stage-step ${complete ? "is-complete" : ""} ${active ? "is-active" : ""}`} key={stage.id} aria-current={active ? "step" : undefined}><span className="movie-production-stage-index">{complete ? <Check size={13} /> : String(index + 1).padStart(2, "0")}</span><div><strong>{stage.label}</strong><small>{stage.detail}</small></div>{index < stageRail.length - 1 && <ChevronRight size={13} className="movie-production-stage-arrow" aria-hidden="true" />}</div>; })}</nav>;
 }
 
-function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, checkingQuote, selectedTier, adapter, submitRender, onAction, onPrepareRender, onRetryRender, checkingQuoteLabel, onRegenerate }: { movie: MovieProject; item: ProductionWorkspaceShot; busyKey: string; submitting: boolean; awaitingStatus: boolean; checkingQuote: boolean; selectedTier: MovieResolutionTier; adapter: MovieProductionWorkspaceAdapter; submitRender: ReturnType<typeof useMovieRenderOperation>; onAction: (key: string, work: () => Promise<unknown>) => Promise<void>; onPrepareRender: (shotId: string, sourceVersionId: string, previousRenderId: string | null, intent: ReturnType<typeof productionIntentForTier>) => Promise<void>; onRetryRender: (shotId: string, target: Parameters<ReturnType<typeof useMovieRenderOperation>["retry"]>[0]) => Promise<void>; checkingQuoteLabel: string; onRegenerate: () => Promise<MovieSelectiveRegenerationResponse> }) {
+function ProductionShotCard({ menu, settings, change, movie, item, busyKey, submitting, awaitingStatus, checkingQuote, selectedTier, adapter, submitRender, onAction, onPrepareRender, onRetryRender, checkingQuoteLabel, onRegenerate }: { menu:Menu|null; settings:Output; change:(next:Output)=>void; movie: MovieProject; item: ProductionWorkspaceShot; busyKey: string; submitting: boolean; awaitingStatus: boolean; checkingQuote: boolean; selectedTier: MovieResolutionTier; adapter: MovieProductionWorkspaceAdapter; submitRender: ReturnType<typeof useMovieRenderOperation>; onAction: (key: string, work: () => Promise<unknown>) => Promise<void>; onPrepareRender: (shotId: string, sourceVersionId: string, previousRenderId: string | null, intent: ReturnType<typeof productionIntentForTier>) => Promise<void>; onRetryRender: (shotId: string, target: Parameters<ReturnType<typeof useMovieRenderOperation>["retry"]>[0]) => Promise<void>; checkingQuoteLabel: string; onRegenerate: () => Promise<MovieSelectiveRegenerationResponse> }) {
   const { shot } = item;
   const phase = activeRenderPhase(item.render?.execution);
   const pendingSubmission = submitting || awaitingStatus;
@@ -390,7 +397,16 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
   const sourceImageFailed = item.pendingKeyframe?.execution?.status === "Failed";
   const masterAllowed = Boolean(item.selectedTake && (approvedTake || item.finalTake));
   const { t } = useLocale();
-  const renderIntent = productionIntentForTier(selectedTier);
+  const useProfiles = Boolean(menu?.managed || movie.outputSettings);
+  const seconds = shot.durationSeconds ?? movie.scenes.find(scene=>scene.id===item.sceneId)?.durationSeconds ?? Math.min(movie.durationSeconds,60);
+  const timingInput = {workspaceId:movie.workspaceId,scope:"Shot" as const,seconds,prompt:shot.description,language:movie.language,
+    context:[shot.dialogue,shot.narration,shot.cameraMotion,shot.cameraAndFraming].filter(Boolean).join(" ").slice(0,8000)};
+  const checkKey = JSON.stringify(timingInput);
+  const [checked,setChecked] = useState("");
+  const ready = !useProfiles || (menu?.managed && eligible(menu,settings,seconds,movie.aspectRatio).length>0 && checked===checkKey);
+  const renderIntent = useProfiles
+    ? {targetResolution:settings.resolution, qualityTier:settings.quality, generateAudio:settings.audio}
+    : productionIntentForTier(selectedTier);
   const renderTarget = { shotId: shot.id, sourceVersionId: item.motion?.id ?? "", previousRenderId: item.render?.id ?? null, ...renderIntent };
   const savedRender = useSyncExternalStore(submitRender.subscribe, () => submitRender.status(renderTarget), () => "none");
   return <article className={`movie-production-shot-card is-${item.readiness}`} aria-labelledby={`production-shot-${shot.id}`}>
@@ -409,10 +425,15 @@ function ProductionShotCard({ movie, item, busyKey, submitting, awaitingStatus, 
       aria-label={t("movieRender.preview")} src={assetFileUrl(output, true)} />}
     {sourceStoryboard && <MovieSourceFrameControls movie={movie} item={item} disabled={Boolean(busyKey)}
       onAction={onAction} adapter={adapter} />}
+    {useProfiles && !pendingSubmission && (!item.render || renderFailed || recoveredTake || renderCancelled) && <>
+      <MovieSettings menu={menu} value={settings} onChange={change} seconds={seconds} ratio={movie.aspectRatio} locked={Boolean(busyKey)}/>
+      <DirectorCheck input={timingInput} menu={menu} output={settings} ratio={movie.aspectRatio}
+        disabled={Boolean(busyKey)} accept={()=>setChecked(checkKey)}/>
+    </>}
     <div className="movie-production-shot-actions" aria-label={`Actions for shot ${shot.sequence}`}>
       {!item.pendingKeyframe && item.keyframe && !item.motion && <button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:motion`, () => adapter.createMotionPreview(shot.id, item.keyframe!.id))}><Play size={14} /> Create motion check</button>}
       {!item.pendingKeyframe && item.motion?.status === "PendingApproval" && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:approve-motion`, () => adapter.reviewVersion(item.motion!.id, { approve: true, reason: "Motion check approved in Production." }))}>{isBusy("approve-motion") ? "Saving…" : "Approve motion check"}</button>}
-      {!submitting && (!awaitingStatus || savedRender === "pending") && !item.pendingKeyframe && item.motion?.status === "Approved" && (!item.render || renderFailed || recoveredTake || renderCancelled) && <>{savedRender === "unowned" && <span className="movie-production-inline-recovery" role="status">{t("movieBody.production.unownedRender")}</span>}<button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => savedRender === "pending" || savedRender === "unavailable" ? void onRetryRender(shot.id, renderTarget) : void onPrepareRender(shot.id, item.motion!.id, item.render?.id ?? null, renderIntent)}><WandSparkles size={14} /> {checkingQuote ? checkingQuoteLabel : savedRender === "pending" || savedRender === "unavailable" || renderFailed || renderCancelled ? "Retry master pass" : savedRender === "unowned" ? t("movieBody.production.reviewCurrentQuote") : "Create master pass"}</button></>}
+      {!submitting && (!awaitingStatus || savedRender === "pending") && !item.pendingKeyframe && item.motion?.status === "Approved" && (!item.render || renderFailed || recoveredTake || renderCancelled) && <>{savedRender === "unowned" && <span className="movie-production-inline-recovery" role="status">{t("movieBody.production.unownedRender")}</span>}<button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey) || (!ready && savedRender!=="pending" && savedRender!=="unavailable")} onClick={() => savedRender === "pending" || savedRender === "unavailable" ? void onRetryRender(shot.id, renderTarget) : void onPrepareRender(shot.id, item.motion!.id, item.render?.id ?? null, renderIntent)}><WandSparkles size={14} /> {checkingQuote ? checkingQuoteLabel : savedRender === "pending" || savedRender === "unavailable" || renderFailed || renderCancelled ? "Retry master pass" : savedRender === "unowned" ? t("movieBody.production.reviewCurrentQuote") : "Create master pass"}</button></>}
       {canCreateTake && <button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey)} onClick={() => void onAction(`${shot.id}:take`, () => adapter.createTake(item.render!.id))}><CheckCircle2 size={14} /> Save as take</button>}
       {selectedTier === "Master" && item.selectedTake && <button type="button" className="movie-workspace-button is-finish" disabled={Boolean(busyKey) || !masterAllowed} onClick={() => void onAction(`${shot.id}:master`, () => adapter.requestMaster(item.selectedTake!.id))}><Flag size={14} /> Record master hand-off</button>}
       {renderFailed && item.render?.execution?.errorCode === "MOVIE_OUTPUT_INVALID" &&

@@ -1,0 +1,150 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Check, CircleCheck, Clapperboard, LoaderCircle, Sparkles } from "lucide-react";
+import { request, type GenerationJob, type MovieProject } from "@/lib/api";
+import { base, eligible, levels, names, price, resolutions, reviewQuick, timing, usd,
+  type Advice, type Menu, type Output, type Quote, type Timing } from "@/lib/movieOutput";
+import s from "./MovieOutput.module.css";
+
+export function useMovieOptions() {
+  const [menu,setMenu]=useState<Menu|null>(null);
+  useEffect(()=>{
+    const ctl=new AbortController();
+    if (typeof request !== "function") return;
+    void request<Menu>(base,{cache:"no-store",signal:ctl.signal}).then(result=>{
+      if (!ctl.signal.aborted && Array.isArray(result?.options)) setMenu(result);
+    }).catch(()=>{ if (!ctl.signal.aborted) setMenu({managed:false,options:[]}); });
+    return ()=>ctl.abort();
+  },[]);
+  return menu;
+}
+
+const pixels = ["SD","HD","Full HD","UHD"];
+const descriptions = {Fast:"Low-cost drafts", Standard:"Balance detail and cost", Cinematic:"Realism and motion"};
+export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locked=false}:{
+  menu:Menu|null;value:Output;onChange:(o:Output)=>void;seconds?:number;ratio:string;onSeconds?:(n:number)=>void;locked?:boolean;
+}) {
+  const limit=Math.max(0,...(menu?.options.map(o=>o.maximum)??[]));
+  const match=eligible(menu,value,seconds,ratio)[0];
+  const allowed=eligible(menu,{},seconds,ratio);
+  const sale=seconds && match?.amounts[seconds];
+  return <fieldset className={s.settings} disabled={locked}>
+    <legend>{seconds===undefined?"Project output defaults":"Video settings"}</legend>
+    <div className={s.heading}><strong>{seconds===undefined?"Applies to new shots":seconds+" seconds"}</strong>
+      <label><input type="checkbox" checked={value.audio} onChange={e=>onChange({...value,audio:e.target.checked})}/>Generate sound</label></div>
+    {onSeconds && <div className={s.presets} role="group" aria-label="Duration presets">{[5,10,15,20,30].map(n=>
+      <button key={n} type="button" disabled={!eligible(menu,{},n,ratio).length} aria-pressed={seconds===n} onClick={()=>onSeconds(n)}>{n}s</button>)}</div>}
+    <div className={s.heading}><strong>Native resolution</strong><small>{limit>0 && "Up to "+limit+"s per clip"}</small></div>
+    <div className={s.buttons} role="group" aria-label="Native resolution">{resolutions.map((resolution,i)=>
+      <button type="button" key={resolution} disabled={!allowed.some(o=>o.resolution===resolution)} aria-pressed={value.resolution===resolution}
+        onClick={()=>onChange({...value,resolution})}>{i===3?"4K":resolution} <small>{pixels[i]}</small></button>)}</div>
+    <strong>Generation quality</strong>
+    <div className={s.levels} role="group" aria-label="Generation quality">{levels.map(quality=>{
+      const o=eligible(menu,{...value,quality},seconds,ratio)[0];
+      const max=eligible(menu,{quality,resolution:value.resolution},undefined,ratio)[0]?.maximum;
+      const amount=seconds && o?.amounts[seconds];
+      return <button type="button" key={quality} disabled={!o} aria-pressed={!!o && value.quality===quality}
+        onClick={()=>onChange({...value,quality})}><span>{names[quality]}{o && value.quality===quality && <Check size={16}/>}</span>
+        <small>{o?descriptions[quality]:max && seconds && seconds>max?"Up to "+max+"s":"Unavailable"}</small>
+        {!!amount && <small>{usd(amount)}</small>}</button>;
+    })}</div>
+    <div aria-live="polite">
+      {!menu ? "Checking options…" : !menu.options.length ? <small>Rendering is unavailable. You can still save your plan.</small>
+        : !match ? <div className={s.warn}>{!allowed.length?"No profile supports these settings. Your duration is unchanged.":
+          allowed.some(x=>x.resolution===value.resolution)?"Choose an available quality level to keep this resolution.":"Choose an available resolution."}</div>
+        : <div className={s.summary}><CircleCheck size={19}/><div>
+          {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
+          <small>{ratio} · {value.audio?"With audio":"Silent"}{sale?" · Estimated "+usd(sale):""}</small>
+        </div></div>}
+      {menu && !menu.managed && limit>0 && <small>Planning only. Live quality routing has not been enabled.</small>}
+      {seconds===undefined && <small>Each shot is checked separately. Your total movie length stays unchanged.</small>}
+    </div>
+  </fieldset>;
+}
+
+export function DirectorCheck({input,menu,output,ratio,apply,accept,disabled=false}:{
+  input:Timing;menu?:Menu|null;output?:Output;ratio?:string;
+  apply?:(seconds:number,prompt:string)=>void;accept?:()=>void;disabled?:boolean;
+}) {
+  const [busy,setBusy]=useState(false);
+  const [result,setResult]=useState<{key:string;answer?:Advice;kept?:boolean}>();
+  const key=JSON.stringify(input);
+  const current=result?.key===key ? result : null;
+  const advice=current?.answer;
+  const different=advice && advice.seconds!==input.seconds;
+  const changesAllowed=input.scope==="Full" ? !!advice && advice.seconds<=7200 :
+    !!advice && (!!menu ? eligible(menu,output??{},advice.seconds,ratio).length>0 : advice.seconds>=4 && advice.seconds<=30);
+  const suggested=advice && menu && output && ratio && input.scope!=="Full" && price(menu,output,advice.seconds,ratio);
+  const original=menu && output && ratio && input.scope!=="Full" && price(menu,output,input.seconds,ratio);
+  async function check() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const answer=await timing(input);
+      setResult({key,answer});
+      if (answer.seconds===input.seconds) accept?.();
+    } catch { setResult({key}); } finally { setBusy(false); }
+  }
+  function keep(){setResult({key,kept:true,answer:advice});accept?.();}
+  return <fieldset className={s.director} disabled={busy || disabled}>
+    <legend>AI Director Check</legend>
+    <div className={s.heading}>
+      <button type="button" className={s.action} disabled={!input.prompt.trim() || input.seconds<1} onClick={()=>void check()}>
+        {busy?<LoaderCircle size={16}/>:<Sparkles size={16}/>}{busy?"Checking…":current?"Check again":"Check timing"}</button>
+      <small>{input.seconds}s · {input.scope==="Full"?"Whole movie":"One clip"}</small>
+    </div>
+    <div aria-live="polite">
+      {!current && <small>Check action, camera movement and dialogue before rendering. No video is generated.</small>}
+      {current && !advice && !current.kept && <p className={s.warn}>The timing check is unavailable. You can keep your original directions.</p>}
+      {advice && <>
+        <strong>{different ? (advice.seconds>input.seconds?"More time recommended":"A shorter version may work")+" · "+advice.seconds+"s":"Timing looks right"}</strong>
+        <p dir="auto">{advice.reason}</p>
+        {different && !changesAllowed && <small>The suggested duration is unavailable with these settings.</small>}
+        {different && !apply && <small>To revise the approved plan, edit the shot in Scenes before rendering.</small>}
+      </>}
+      {current?.kept && <small>Original settings retained.</small>}
+    </div>
+    {different && advice.rewrite && !current?.kept && <details><summary>Review revised directions for {input.seconds}s</summary>
+      <p dir="auto">{advice.rewrite}</p>{apply && <button type="button" onClick={()=>apply(input.seconds,advice.rewrite!)}>Use these directions{original?" · "+original:""}</button>}</details>}
+    {!current?.kept && (different || !advice) && <div className={s.row}>
+      {different && changesAllowed && apply && <button type="button" className={s.action} onClick={()=>apply(advice.seconds,input.prompt)}>Use {advice.seconds}s{suggested?" · "+suggested:""}</button>}
+      {(accept || current) && <button type="button" onClick={keep}>{current?"Keep original":"Skip timing advice"}{original?" · "+original:""}</button>}
+    </div>}
+  </fieldset>;
+}
+
+export function QuickReview({project,started,edit,checked}:{checked?:boolean;project:MovieProject;started:(job:GenerationJob)=>void;edit?:()=>void}) {
+  const output=project.outputSettings;
+  const [quote,setQuote]=useState<Quote>();
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const [reviewed,setReviewed]=useState(!!checked);
+  const menu=useMovieOptions();
+  const available=menu?.managed && output && eligible(menu,output,project.durationSeconds,project.aspectRatio).length>0;
+  async function review(approved?:Quote) {
+    if (busy) return;
+    setBusy(true);setError("");
+    try {
+      const response=await reviewQuick(project.id,approved);
+      if ("job" in response) started(response.job);
+      else setQuote(response);
+    } catch(e) {setError(e instanceof Error?e.message:"Unable to check this video.");setQuote(undefined);}
+    finally {setBusy(false);}
+  }
+  return <div className={s.review}>
+    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {output.audio?"With audio":"Silent"}</strong>}
+    {!available && <small>{!menu?"Checking settings…":"Draft saved. This exact output is not available for rendering."}</small>}
+    {available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
+      seconds:project.durationSeconds,language:project.language,context:project.additionalInstructions??""}} output={output} menu={menu} ratio={project.aspectRatio}
+      accept={()=>setReviewed(true)}/>}
+    {reviewed && available && <div className={s.row}>
+      {quote?<><strong>One video · maximum {usd(quote.maximumUsd)}</strong>
+        <button type="button" className={s.action} disabled={busy} onClick={()=>void review(quote)}>Confirm paid render</button>
+        <button type="button" disabled={busy} onClick={()=>setQuote(undefined)}>Cancel</button></>
+        :<button type="button" className={s.action} disabled={busy} onClick={()=>void review()}><Clapperboard size={16}/>Review cost</button>}
+    </div>}
+    {edit && <button type="button" disabled={busy} onClick={edit}>Edit a copy</button>}
+    {error && <p role="alert" className={s.warn}>{error}</p>}
+  </div>;
+}
