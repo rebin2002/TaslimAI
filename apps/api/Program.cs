@@ -554,6 +554,7 @@ builder.Services.AddHttpClient<ManusMovieVideoProvider>()
 // lifetime of the app (the same pattern the music lane uses with IMusicGenerationProvider).
 builder.Services.AddSingleton<IMovieVideoProviderRegistry>(services => new MovieVideoProviderRegistry(
 [
+    .. MovieOutputProfile.All.Select(services.GetRequiredService<SeedanceMovieVideoProvider>().ForModel),
     services.GetRequiredService<RunwayMovieVideoProvider>(),
     services.GetRequiredService<ManusMovieVideoProvider>(),
     .. (services.GetRequiredService<SeedanceMovieVideoProvider>() is { IsAvailable: true } direct

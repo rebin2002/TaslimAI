@@ -1000,7 +1000,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
         [FromQuery] bool confirmationAccepted = false,
         [FromQuery] Guid? sourceProductionVersionId = null,
         [FromQuery] decimal? expectedMaximumAmountUsd = null,
-        [FromQuery] string? expectedQuoteFingerprint = null)
+        [FromQuery] string? expectedQuoteFingerprint = null, [FromQuery] bool generateAudio = false)
     {
         try
         {
@@ -1025,7 +1025,7 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
                     qualityTier,
                     confirmationAccepted,
                     expectedMaximumAmountUsd,
-                    expectedQuoteFingerprint),
+                    expectedQuoteFingerprint, generateAudio),
                 cancellationToken);
             return result is null ? ApiResults.Error(this, 404, "MOVIE_SHOT_NOT_FOUND", "Movie shot not found.") : Ok(result with
             {

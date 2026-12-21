@@ -4,7 +4,7 @@ using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Operations;
 
-public sealed record RouteChoice(string Key, bool Enabled, int Quality, int Priority, decimal MarkupPercent);
+public sealed record RouteChoice(string Key, bool Enabled, int Quality, int Priority, decimal MarkupPercent, int[]? MoviePriorities = null);
 public sealed record RoutingRule(string Mode, string? Pinned, decimal MaxRequestUsd, decimal DayUsd, decimal MonthUsd,
     int MinQuality, decimal MinMarginPercent, int MinSuccessPercent, RouteChoice[] Choices);
 public sealed record RouteOption(string Key, decimal CostUsd);
@@ -32,6 +32,7 @@ public static class RouteRanking
             || rule.MinQuality is < 0 or > 100 || rule.MinMarginPercent is < 0 or >= 100
             || rule.MinSuccessPercent is < 0 or > 100 || rule.Choices is null || rule.Choices.Length > 128
             || rule.Choices.Any(c => c is null || string.IsNullOrWhiteSpace(c.Key) || c.Key.Length > 200 || !known.Contains(c.Key) || c.Quality is < 0 or > 100
+                || (c.MoviePriorities != null && (c.MoviePriorities.Length != 3 || c.MoviePriorities.Any(p => p is < 0 or > 100)))
                 || c.Priority is < 0 or > 100 || c.MarkupPercent is < 0 or > 1000)
             || rule.Choices.Select(c => c.Key).Distinct().Count() != rule.Choices.Length) return false;
         return rule.Mode == "Manual" ? rule.Choices.Any(c => c.Enabled && c.Key == rule.Pinned) : rule.Pinned is null;

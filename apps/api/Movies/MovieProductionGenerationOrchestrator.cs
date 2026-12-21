@@ -80,7 +80,7 @@ public sealed record MovieProductionGenerationRequest(
     string? ReferenceReadinessOverrideReason = null,
     decimal? ExpectedMaximumAmountUsd = null,
     string? ExpectedQuoteFingerprint = null,
-    Guid? RetryOfJobId = null);
+    Guid? RetryOfJobId = null, bool GenerateAudio = false);
 
 /// <summary>
 /// This result is internal to the movie service boundary. It carries the canonical
@@ -181,6 +181,8 @@ public sealed class MovieProductionGenerationOrchestrator(
         var route = routes == null ? new MovieRoute(configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier))
             : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio, cancellationToken);
         var provider = route.Provider;
+        if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
+        else if (request.GenerateAudio) throw new MovieProductionValidationException("MOVIE_AUDIO_UNSUPPORTED","This profile does not support native audio.");
         ValidateProductionClipAdmission(provider, durationSeconds, plan.SourceResolution,
             plan.TargetResolution, plan.QualityTier, plan.ProcessingPath,
             shot.Scene.MovieProject.AspectRatio);
@@ -242,6 +244,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             cancellationToken);
 
         plan = BuildPlan(shot, request);
+        if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
         providerModelKey = MovieStudioHelpers.Clean(provider.SceneClipPricingModelKey);
         if (!provider.IsAvailable
             || !provider.SupportedOperations.Contains(MovieStudioOperations.SceneClip, StringComparer.OrdinalIgnoreCase))
@@ -282,7 +285,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             providerModelKey,
             plan,
             estimate, approvedFrameId: approvedFrameId, shotPrompt: quotedPrompt,
-            markupPercent: route.Markup, routingRevision: route.Revision);
+            markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio);
         if (priceIntent is null || !MovieProductionQuoteFingerprint.Matches(
                 priceIntent, request.ExpectedMaximumAmountUsd, request.ExpectedQuoteFingerprint))
             throw new MovieProductionValidationException(
@@ -395,7 +398,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             ApprovedFrameAssetId: approvedFrameId,
             ProductionShotPrompt: providerPrompt.Text,
             ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd,
-            RoutingMarkup: route.Markup, RoutingRevision: route.Revision);
+            RoutingMarkup: route.Markup, RoutingRevision: route.Revision, GenerateAudio: request.GenerateAudio);
 
         // Preallocate the canonical job ID so every durable link can be staged in
         // the same transaction that creates the unpublished, not-yet-queued job.
@@ -622,7 +625,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             IdempotencyKey: idempotencyKey,
             ExpectedMaximumAmountUsd: input.ConfirmedCustomerMaximumUsd ?? sourceJob.EstimatedProviderCostUsd,
             ExpectedQuoteFingerprint: input.QuoteFingerprint,
-            RetryOfJobId: sourceJob.Id), cancellationToken);
+            RetryOfJobId: sourceJob.Id, GenerateAudio: input.GenerateAudio), cancellationToken);
         return retry?.Job;
     }
 
@@ -934,7 +937,9 @@ public sealed class MovieProductionGenerationOrchestrator(
         MovieProductionGenerationRequest request)
     {
         var movie = shot.Scene.MovieProject;
+        if (request.GenerateAudio != input.GenerateAudio) return false;
         var plan = BuildPlan(shot, request);
+        if (MovieOutputProfile.Find(input.SelectedProviderKey) != null) plan = MovieRouteSelector.Native(plan);
         // A replay key binds the original priced clip duration. If a later
         // edit makes the selected shot invalid as a single provider clip,
         // treat this as changed replay intent, never as a successful replay.

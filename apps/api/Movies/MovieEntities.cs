@@ -227,6 +227,7 @@ public sealed class MovieProject
     public string? AdditionalInstructions { get; set; }
     public string ProductionStatus { get; set; } = MovieProductionStatuses.Draft;
     public string QualityLevel { get; set; } = MovieQualityLevels.Standard;
+    public string? OutputSettingsJson { get; set; }
     public bool AutoDirectorEnabled { get; set; }
     public DateTime? StatusChangedAt { get; set; }
     public Guid? StatusChangedByUserId { get; set; }
@@ -773,7 +774,7 @@ public sealed record MovieVideoGenerationRequest(
     MovieGenerationCostRequest? ExpectedPriceIntent = null,
     string? QuoteFingerprint = null,
     string? ProductionShotPrompt = null,
-    Guid? ApprovedFrameAssetId = null);
+    Guid? ApprovedFrameAssetId = null, bool GenerateAudio = false);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -963,7 +964,9 @@ public sealed record MovieGenerationInput(
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     decimal? ConfirmedCustomerMaximumUsd = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    Guid? ApprovedFrameAssetId = null, decimal RoutingMarkup = 30m, Guid? RoutingRevision = null);
+    Guid? ApprovedFrameAssetId = null, decimal RoutingMarkup = 30m, Guid? RoutingRevision = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool GenerateAudio = false);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -997,7 +1000,7 @@ public sealed record MovieWorldWorkspaceDto(Guid MovieProjectId, Guid WorkspaceI
 public sealed record MovieClipDto(Guid Id, Guid? MovieSceneId, Guid? MovieShotId, Guid? GenerationJobId, Guid? AssetId, string Status, int? DurationSeconds, string? MetadataJson, string? ContinuitySnapshotJson, Guid? ContinuitySnapshotId = null, int? ContinuitySnapshotVersion = null, string? ContinuitySnapshotHash = null);
 public sealed record MovieAssemblyDto(Guid Id, Guid? GenerationJobId, Guid? AssetId, string Status, string OutputFormat, string? MetadataJson, DateTime CreatedAt, DateTime? CompletedAt);
 public sealed record MovieStudioProjectShellDto(Guid Id, Guid WorkspaceId, Guid? ProjectId, string Mode, string Status, string Title, string Description, int DurationSeconds, string AspectRatio, string Style, string Language, string? AdditionalInstructions, DateTime CreatedAt, DateTime UpdatedAt, int? LockedGuideRevisionNumber);
-public sealed record MovieStudioProjectDto(Guid Id, Guid WorkspaceId, Guid? ProjectId, string Mode, string Status, string Title, string Description, int DurationSeconds, string AspectRatio, string Style, string Language, string? AdditionalInstructions, DateTime CreatedAt, DateTime UpdatedAt, MovieGuideDto Guide, IReadOnlyList<MovieSceneDto> Scenes, IReadOnlyList<MovieCharacterDto> Characters, IReadOnlyList<MovieLocationDto> Locations, IReadOnlyList<MovieClipDto> Clips, IReadOnlyList<MovieAssemblyDto> Assemblies, MovieWorldDto World);
+public sealed record MovieStudioProjectDto(Guid Id, Guid WorkspaceId, Guid? ProjectId, string Mode, string Status, string Title, string Description, int DurationSeconds, string AspectRatio, string Style, string Language, string? AdditionalInstructions, DateTime CreatedAt, DateTime UpdatedAt, MovieGuideDto Guide, IReadOnlyList<MovieSceneDto> Scenes, IReadOnlyList<MovieCharacterDto> Characters, IReadOnlyList<MovieLocationDto> Locations, IReadOnlyList<MovieClipDto> Clips, IReadOnlyList<MovieAssemblyDto> Assemblies, MovieWorldDto World, MovieOutputSettings? OutputSettings = null);
 public sealed record MovieStudioProjectResponse(MovieStudioProjectDto Project, GenerationJobDto? Job);
 public sealed record MovieStudioProviderResponse(MovieProviderReadinessDto Provider);
 public sealed record MovieStudioGenerationResponse(MovieStudioProjectDto Project, GenerationJobDto Job, Guid ClipId);
@@ -1021,6 +1024,7 @@ public sealed record MovieGuideHistoryResponse(Guid MovieGuideId, int CurrentRev
 
 public sealed class MovieStudioCreateRequest
 {
+    public MovieOutputSettings? OutputSettings { get; set; }
     public Guid WorkspaceId { get; set; }
     public Guid? ProjectId { get; set; }
     public string Mode { get; set; } = MovieProjectModes.Full;
@@ -1160,6 +1164,7 @@ public static class MovieStudioValidation
     public static string? Validate(MovieStudioCreateRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Title) || request.Title.Trim().Length > 160) return "Add a movie title.";
+        if (request.OutputSettings is { Valid: false }) return "Choose a valid video quality and resolution.";
         var descriptionMaxLength = request.Mode == MovieProjectModes.Full && request.ProjectId is null
             ? NewRootProjectDescriptionMaxLength
             : MovieDescriptionMaxLength;

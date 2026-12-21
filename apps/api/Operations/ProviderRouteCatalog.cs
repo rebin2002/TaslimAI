@@ -125,6 +125,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         var video = movie.Value;
         var runway = video.Enabled && video.ProviderKey == "runway" && !string.IsNullOrWhiteSpace(video.ApiKey);
         yield return new("movie-video", [
+            .. MovieOutputProfile.All.Select(p => new RouteCandidate(p.Route, registry.Resolve(p.Key).IsAvailable, 90, "job", null)),
             new(Key("byteplus", SeedanceMovieVideoProvider.Model), registry.Resolve("byteplus").IsAvailable, 90, "job", null),
             new(Key("runway", video.Model), runway && registry.Resolve("runway").IsAvailable, 90, "job", null),
             .. (video.Model == "gen4.5" ? new [] { new RouteCandidate("runway/wan3", runway, 65, "job", null) } : Array.Empty<RouteCandidate>())]);
@@ -264,6 +265,11 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
                 x => x.GenerationJobId == job.Id && x.ProviderJobId != null && x.ProviderJobId != "", ct)) return null;
             var input = JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson) ?? throw new RouteBlockedException();
             key = input.SelectedProviderKey + "/" + input.SelectedProviderModelKey;
+            if (MovieOutputProfile.Find(input.SelectedProviderKey) is { } profile &&
+                (input.RoutingRevision == null || profile.Route != key || state?.Rule.Choices.SingleOrDefault(c => c.Key == key) is not { } allowed ||
+                 MovieOutputProfile.Priority(allowed,input.QualityTier ?? "") == 0 ||
+                 !profile.Supports(input.DurationSeconds,input.AspectRatio,input.TargetResolution ?? "")))
+                throw new RouteBlockedException();
             if (input.RoutingRevision.HasValue && (input.RoutingRevision != job.ProviderRoutingRevision ||
                 state?.Rule.Choices.SingleOrDefault(c => c.Key == key)?.MarkupPercent != input.RoutingMarkup))
                 throw new RouteBlockedException();
