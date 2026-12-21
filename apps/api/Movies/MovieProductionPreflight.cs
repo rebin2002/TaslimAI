@@ -290,7 +290,7 @@ public sealed class MovieProductionPreflightService(
             : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio, cancellationToken);
         var provider = route.Provider;
         if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
-        else if (request.GenerateAudio) provider = new UnavailableMovieVideoProvider();
+        else if (request.GenerateAudio || shot.Scene.MovieProject.OutputSettingsJson != null) provider = new UnavailableMovieVideoProvider();
         var package = await references.GetForShotAsync(userId, shotId, cancellationToken);
         var readiness = MovieShotReadiness.Evaluate(shot);
         var versions = shot.ProductionVersions;
@@ -370,7 +370,7 @@ public sealed class MovieProductionPreflightService(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
         var (promptFits, providerText) = MovieProductionPrompt.Prepare(provider, shot,
-            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview);
+            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview, request.GenerateAudio);
         var promptLimitMessage = provider.SupportsProductionShotPrompt
             ? $"The shot action and locked character details must fit within {provider.SceneClipPromptMaxCharacters} characters for this provider."
             : "Shorten creative directions or character continuity to fit the video adapter.";

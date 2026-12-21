@@ -2,7 +2,7 @@
 /* eslint-disable @next/next/no-img-element -- storyboard previews use authenticated Asset URLs. */
 /* eslint-disable react-hooks/exhaustive-deps -- loader callbacks intentionally follow module/project identity. */
 
-import { DirectorCheck } from "./MovieOutput";
+import { DirectorCheck, useMovieOptions } from "./MovieOutput";
 import { MovieShotDirections } from "./MovieShotDirections";
 import { movieShotLabel, movieShotName, movieShotTitleLimit } from "@/lib/movieShotTitle";
 import { MovieCastVoicePicker } from "./MovieCastVoicePicker";
@@ -1175,6 +1175,7 @@ function ShotPlanBoard({ project, scene, designerRevision, selectedShotId, onSel
   const addButton = useRef<HTMLButtonElement>(null);
   const mounted = useRef(false);
   const [plan, setPlan] = useState<MovieSceneShotPlan | null>(null);
+  const shotMenu = useMovieOptions();
   const [draft, setDraft] = useState<ShotEditorDraft>(blankShot);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -1291,6 +1292,7 @@ function ShotPlanBoard({ project, scene, designerRevision, selectedShotId, onSel
             <label className="movie-shot-core-wide"><span>What happens in this shot?</span><textarea required aria-label="Shot description" placeholder="Describe the visible action in plain language." rows={3} value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
             <label><span>Duration</span><div className="movie-shot-input-with-suffix"><input aria-label="Expected duration" type="number" min="1" max="3600" placeholder="—" value={draft.durationSeconds ?? ""} onChange={(event) => setDraft({ ...draft, durationSeconds: event.target.value ? Number(event.target.value) : null })} /><em>sec</em></div></label>
             <div className="movie-shot-core-wide"><DirectorCheck
+              menu={shotMenu} output={project.outputSettings??undefined} ratio={project.aspectRatio}
               input={{workspaceId:project.workspaceId,scope:"Shot",language:project.language,prompt:draft.description,
                 seconds:draft.durationSeconds??scene.durationSeconds??Math.min(project.durationSeconds,60),
                 context:[draft.dialogue,draft.narration,draft.cameraMotion,draft.cameraAndFraming].filter(Boolean).join(" ").slice(0,8000)}}

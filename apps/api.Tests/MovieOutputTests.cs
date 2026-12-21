@@ -62,6 +62,31 @@ public sealed class MovieOutputTests
     }
 
     [Fact]
+    public void Owner_rank_is_per_quality_and_cannot_bypass_compatibility_or_pause()
+    {
+        using var client = new HttpClient(new Recorder());
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["ProviderRouting:Seedance:ApiKey"]="seed-test" }).Build();
+        var adapter = new SeedanceMovieVideoProvider(client,config,Options.Create(new MovieVideoOptions { Enabled=true }),new Recorder());
+        var registry = new MovieVideoProviderRegistry(MovieOutputProfile.All.Select(adapter.ForModel));
+        var selector = new MovieRouteSelector(null!,registry,null!);
+        var fast = MovieOutputProfile.Find("sd20mini")!;
+        var standard = MovieOutputProfile.Find("sd25flash")!;
+        var state = new RoutingSnapshot("movie-video", Guid.NewGuid(),
+            new RoutingRule("Economy",null,10,25,100,60,0,70,[
+                new RouteChoice(fast.Route,true,90,50,30,[100,20,0]),
+                new RouteChoice(standard.Route,true,90,50,30,[40,100,0])
+            ]),0,0,[],null);
+        Assert.Equal(fast.Key, selector.Pick(state,5,"16:9","720p","Fast")?.Provider.Key);
+        Assert.Equal(standard.Key, selector.Pick(state,5,"16:9","720p","Standard")?.Provider.Key);
+        Assert.Equal(standard.Key, selector.Pick(state,30,"9:16","720p","Fast")?.Provider.Key);
+        Assert.Null(selector.Pick(state,5,"16:9","720p","Cinematic"));
+        Assert.Null(selector.Pick(state,5,"16:9","1080p","Standard"));
+        Assert.Null(selector.Pick(state with { TodayUsd=25 },5,"16:9","720p","Standard"));
+        Assert.Null(selector.Pick(state with { Rule=state.Rule with {Mode="Paused"} },5,"16:9","720p","Standard"));
+    }
+
+    [Fact]
     public void Tier_and_cost_checks_do_not_substitute_a_different_resolution()
     {
         var p = MovieOutputProfile.Find("sd25flash")!;

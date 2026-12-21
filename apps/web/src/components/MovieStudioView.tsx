@@ -82,6 +82,7 @@ function ReopenedQuickMovie({ id, workspaceId }: { id: string; workspaceId: stri
   const [movie, setMovie] = useState<MovieProject | null>(null);
   const [provider, setProvider] = useState<MovieProviderReadiness | null>(null);
   const [failed, setFailed] = useState(false);
+  const [copy,setCopy]=useState<MovieProject>();
   const [started, setStarted] = useState<GenerationJob | null>(null);
   const jobId=started?.id ?? movie?.clips.find(clip=>clip.generationJobId)?.generationJobId;
   useEffect(()=>{
@@ -117,19 +118,20 @@ function ReopenedQuickMovie({ id, workspaceId }: { id: string; workspaceId: stri
     return () => { active = false; };
   }, [id, workspaceId]);
 
+  if (copy) return <MovieBriefForm initial={copy}/>;
   if (failed) return <section role="alert"><p>{t("movieLibrary.openError")}</p><Link href="/create/movie">{t("movieLibrary.saved")}</Link></section>;
   if (!movie) return <p role="status">{t("movieLibrary.loading")}</p>;
-  return <QuickMovieResult project={movie} job={started} started={setStarted} provider={provider} t={t} onReset={() => router.push("/create/movie#movie-new-brief")} />;
+  return <QuickMovieResult project={movie} job={started} started={setStarted} edit={()=>setCopy(movie)} provider={provider} t={t} onReset={() => router.push("/create/movie#movie-new-brief")} />;
 }
 
-function MovieBriefForm() {
+function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const { t } = useLocale();
   const { workspace } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const [mode, setMode] = useState<MovieMode>("Quick");
   const menu=useMovieOptions();
-  const [choices,setChoices]=useState<Record<MovieMode,Output>>({Quick:defaults,Full:{...defaults,audio:false}});
+  const [choices,setChoices]=useState<Record<MovieMode,Output>>({Quick:initial?.outputSettings??defaults,Full:{...defaults,audio:false}});
   const output=choices[mode];
   const modeTabRefs = useRef<Record<MovieMode, HTMLButtonElement | null>>({ Quick: null, Full: null });
   const [projects, setProjects] = useState<Project[]>([]);
@@ -140,10 +142,13 @@ function MovieBriefForm() {
   const [working, setWorking] = useState(false);
   // Quick and Full are separate drafting workflows. Keep each duration when switching
   // modes rather than leaving a two-hour Full timeline in an invalid Quick input.
-  const [durationByMode, setDurationByMode] = useState<Record<MovieMode, number>>({ Quick: 30, Full: 30 });
-  const [form, setForm] = useState({ title: "", description: "", aspectRatio: "16:9", style: "cinematic", language: "en", projectId: searchParams.get("projectId") ?? "", additionalInstructions: "", visualLanguage: "", cameraLanguage: "", colorAndLighting: "", soundAndNarration: "", continuityRules: "" });
+  const [durationByMode, setDurationByMode] = useState<Record<MovieMode, number>>({ Quick: initial?.durationSeconds ?? 30, Full: 30 });
+  const [form, setForm] = useState({ title: initial?.title??"", description: initial?.description??"", aspectRatio: initial?.aspectRatio??"16:9",
+    style: initial?.style??"cinematic", language: initial?.language??"en", projectId: initial?.projectId??searchParams.get("projectId")??"",
+    additionalInstructions: initial?.additionalInstructions??"", visualLanguage: "", cameraLanguage: "", colorAndLighting: "", soundAndNarration: "", continuityRules: "" });
 
   const duration=durationByMode[mode];
+  const quickLimit = Math.max(0,...(menu?.options.map(item=>item.maximum)??[]));
   const selection=eligible(menu,output,mode==="Quick"?duration:undefined,form.aspectRatio);
   const scopeKey=JSON.stringify([mode,duration,form.description,form.additionalInstructions,form.language]);
   const [checked,setChecked]=useState("");
@@ -214,8 +219,6 @@ function MovieBriefForm() {
   // Derived from the same guard createMovie applies, so the control and the handler can never
   // disagree about whether a brief is already generating.
   const canSubmit = shouldSubmitMovieQuickGeneration(working, job);
-  // disabled={working || form.description.trim().length < 3}
-  // max={movieDraftDurationLimit(mode)}
 
   // The quick-result poll reads one frame at a time and every scheduling choice comes from
   // nextMovieQuickPoll, so the loop terminates on a terminal frame, on a detail read that reports
@@ -303,7 +306,8 @@ function MovieBriefForm() {
         <div className="movie-section-heading"><span className="movie-step-index">01</span><div><p className="section-eyebrow">{t("movie.briefEyebrow")}</p><h2>{mode === "Quick" ? t("movieBody.quick.focused") : t("movieBody.quick.startPlan")}</h2></div></div>
         <label className="movie-field"><span>{t("movie.titleLabel")}</span><input id="movie-new-brief" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
         <label className="movie-field movie-field-large"><span>{t("movie.descriptionLabel")}</span><textarea value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder={t("movie.descriptionPlaceholder")} rows={6} maxLength={8000} required /><small>{form.description.length}/8000</small></label>
-        <div className="movie-control-grid"><label className="movie-field"><span>{t("movie.duration")}</span><div className="movie-input-with-suffix"><input type="number" min={1} max={movieModeDurationLimit(mode)} value={durationByMode[mode]} onChange={(event) => setDurationByMode((current) => ({ ...current, [mode]: Number(event.target.value) }))} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
+        <div className="movie-control-grid"><label className="movie-field"><span>{t("movie.duration")}</span><div className="movie-input-with-suffix"><input type="number" min={mode==="Quick" && quickLimit ? 4 : 1}
+          max={mode==="Quick" && quickLimit ? quickLimit : movieModeDurationLimit(mode)} value={durationByMode[mode]||""} onChange={(event) => setDurationByMode((current) => ({ ...current, [mode]: Number(event.target.value) }))} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item} disabled={mode==="Quick" && !!quickLimit && !eligible(menu,{},undefined,item).length}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
         <MovieSettings menu={menu} value={output} ratio={form.aspectRatio} locked={working}
           seconds={mode==="Quick"?duration:undefined} onSeconds={mode==="Quick"?setLength:undefined}
           onChange={next=>setChoices(all=>({...all,[mode]:next}))}/>
@@ -315,7 +319,7 @@ function MovieBriefForm() {
           disabled={working} accept={()=>setChecked(scopeKey)}
           apply={(seconds,description)=>{setLength(seconds);setForm(f=>({...f,description}));}}/>}
         {menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
-        {error && <div className="form-error"><XCircle size={15} /> {error}</div>}<div className="movie-submit-row"><span>{mode === "Quick" ? t("movieBody.quick.quickNote") : t("movieBody.quick.fullNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : mode === "Quick" ? t("movie.createQuick") : t("movie.createFull")}</button></div>
+        {error && <div className="form-error"><XCircle size={15} /> {error}</div>}<div className="movie-submit-row"><span>{mode === "Quick" ? (menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")) : t("movieBody.quick.fullNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : mode === "Quick" ? t("movie.createQuick") : t("movie.createFull")}</button></div>
       </section>
       <aside className="movie-empty-stage"><div className="movie-stage-label"><span>{mode === "Quick" ? t("movieBody.quick.preview") : t("movieBody.quick.canvas")}</span><span>00 / 00</span></div><div className="movie-empty-frame"><div className="movie-frame-grid" /><div className="movie-empty-mark"><Film size={30} /><span>{mode === "Quick" ? t("movieBody.quick.oneFocused") : t("movieBody.quick.grow")}</span><small>{mode === "Quick" ? t("movieBody.quick.concise") : t("movieBody.quick.workspace")}</small></div></div><div className="movie-stage-footer"><span><span className="movie-status-dot" /> {t("movieBody.quick.ready")}</span><span>{mode === "Quick" ? t("movieBody.quick.simple") : t("movieBody.quick.rooms")}</span></div></aside>
     </form>
@@ -331,6 +335,7 @@ function QuickMovieResult({ project, job, provider, onReset, t, started,edit,che
   const label = outputAssetId ? t("movie.completed") : status === "empty" ? t("movie.briefSaved") : t(`movie.state.${status}`);
   return <div className="movie-studio-page movie-quick-result"><div className="movie-quick-toolbar"><Link href="/create" className="movie-back-link">← {t("movie.backToStudios")}</Link><div><span>{t("movieBody.quick.brief")}</span><strong>{project.title}</strong></div><button type="button" className="movie-refine-button" onClick={onReset}>{t("movieBody.quick.createAnother")}</button></div><div className="movie-quick-layout"><div className="movie-quick-main"><span className="movie-workspace-kicker">{label}</span><h1>{project.title}</h1><p>{project.description}</p>
     {!outputAssetId && !job && !project.clips.length && project.outputSettings && <QuickReview project={project} started={started} edit={edit} checked={checked}/>}
+    {edit && !outputAssetId && (status==="failed" || (!job && !project.outputSettings)) && <button type="button" className="movie-workspace-button is-secondary" onClick={edit}>Edit a copy</button>}
     {job && !outputAssetId && <p role="status">{label} · {job.progressPercent ?? 0}%</p>}
     {outputAssetId ? <div className="movie-quick-video"><video src={assetFileUrl(outputAssetId, true)} controls preload="metadata" aria-label={project.title} /><a href={assetFileUrl(outputAssetId)} className="movie-workspace-button is-primary"><Download size={14} /> {t("movieBody.quick.download")}</a></div> : <div className="movie-quick-empty"><Film size={24} /><strong>{status === "failed" ? t("movieBody.quick.noOutput") : t("movieBody.quick.willAppear")}</strong><p>{status === "failed" ? t("movieBody.quick.failedHint") : t("movieBody.quick.savedHint")}</p></div>}</div><aside className="movie-quick-inspector"><span className="movie-workspace-kicker">{t("movieBody.quick.brief")}</span><div><span>{t("movie.aspect")}</span><strong>{project.aspectRatio}</strong></div><div><span>{t("movie.duration")}</span><strong>{project.durationSeconds}s</strong></div><div><span>{t("movie.style")}</span><strong>{project.style}</strong></div>{!project.outputSettings && <div className="movie-quick-note"><span className="movie-live-dot" />{isQuickMovieProviderReady(provider) ? t("movieBody.quick.available") : t("movieBody.quick.unavailable")}</div>}</aside></div></div>;
 }

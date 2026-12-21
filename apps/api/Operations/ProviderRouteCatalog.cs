@@ -222,7 +222,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         {
             job.ProviderRoutingRevision = Revision(job,policy);
             if (task == null) return;
-            if (task == "movie-video" && job.JobType == GenerationJobTypes.MovieClipGenerate)
+            if (task == "movie-video" && (job.JobType == GenerationJobTypes.MovieClipGenerate || job.JobType == GenerationJobTypes.MovieQuickGenerate))
             {
                 var input = JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson);
                 if (input?.RoutingRevision != policy?.Revision && (input?.SourceProductionVersionId != null || input?.RoutingRevision != null))

@@ -51,7 +51,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
     })}</div>
     <div aria-live="polite">
       {!menu ? "Checking options…" : !menu.options.length ? <small>Rendering is unavailable. You can still save your plan.</small>
-        : !match ? <div className={s.warn}>{!allowed.length?"No profile supports these settings. Your duration is unchanged.":
+        : !match ? <div className={s.warn}>{!allowed.length?(seconds && limit && (seconds<4 || seconds>limit)?"Choose a duration from 4 to "+limit+" seconds.":"No profile supports these settings. Your duration is unchanged."):
           allowed.some(x=>x.resolution===value.resolution)?"Choose an available quality level to keep this resolution.":"Choose an available resolution."}</div>
         : <div className={s.summary}><CircleCheck size={19}/><div>
           {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
@@ -90,7 +90,7 @@ export function DirectorCheck({input,menu,output,ratio,apply,accept,disabled=fal
   return <fieldset className={s.director} disabled={busy || disabled}>
     <legend>AI Director Check</legend>
     <div className={s.heading}>
-      <button type="button" className={s.action} disabled={!input.prompt.trim() || input.seconds<1} onClick={()=>void check()}>
+      <button type="button" className={s.action} disabled={!input.prompt.trim() || !Number.isInteger(input.seconds) || input.seconds<1} onClick={()=>void check()}>
         {busy?<LoaderCircle size={16}/>:<Sparkles size={16}/>}{busy?"Checking…":current?"Check again":"Check timing"}</button>
       <small>{input.seconds}s · {input.scope==="Full"?"Whole movie":"One clip"}</small>
     </div>
@@ -101,7 +101,7 @@ export function DirectorCheck({input,menu,output,ratio,apply,accept,disabled=fal
         <strong>{different ? (advice.seconds>input.seconds?"More time recommended":"A shorter version may work")+" · "+advice.seconds+"s":"Timing looks right"}</strong>
         <p dir="auto">{advice.reason}</p>
         {different && !changesAllowed && <small>The suggested duration is unavailable with these settings.</small>}
-        {different && !apply && <small>To revise the approved plan, edit the shot in Scenes before rendering.</small>}
+        {different && !apply && <small>{input.scope==="Quick"?"Use Edit a copy to change this saved brief.":"To revise the approved plan, edit the shot in Scenes before rendering."}</small>}
       </>}
       {current?.kept && <small>Original settings retained.</small>}
     </div>

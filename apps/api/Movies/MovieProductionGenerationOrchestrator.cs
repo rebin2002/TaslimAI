@@ -182,6 +182,8 @@ public sealed class MovieProductionGenerationOrchestrator(
             : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio, cancellationToken);
         var provider = route.Provider;
         if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
+        else if (shot.Scene.MovieProject.OutputSettingsJson != null)
+            throw new MovieProductionValidationException("MOVIE_PROFILE_UNAVAILABLE","No active model can generate that exact shot within the current limits.");
         else if (request.GenerateAudio) throw new MovieProductionValidationException("MOVIE_AUDIO_UNSUPPORTED","This profile does not support native audio.");
         ValidateProductionClipAdmission(provider, durationSeconds, plan.SourceResolution,
             plan.TargetResolution, plan.QualityTier, plan.ProcessingPath,
@@ -204,7 +206,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        if (!MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview).Fits)
+        if (!MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview, request.GenerateAudio).Fits)
             throw new MovieProductionValidationException(
                 "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot directions and required continuity exceed this provider's prompt limit.");
 
@@ -264,7 +266,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         var approvedFrameId = await MovieApprovedRenderFrame.ResolveAsync(db, shot.Scene.MovieProject, shot.Id, source!.Id, cancellationToken);
         if (approvedFrameId is null || !provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt)
             throw new MovieProductionValidationException("MOVIE_SOURCE_IMAGE_REQUIRED", "Approve a source image and choose a profile that supports image-to-video.");
-        var quotedPrompt = MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview).Text;
+        var quotedPrompt = MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview, request.GenerateAudio).Text;
         var costRequest = new MovieGenerationCostRequest(
             durationSeconds,
             plan.SourceResolution,
@@ -319,7 +321,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             cancellationToken: cancellationToken,
             maximumPromptCharacters: maximumContinuityPromptCharacters);
         var providerPrompt = MovieProductionPrompt.Prepare(provider, shot, renderDescription,
-            minimumCreativePromptLength, snapshotProjection);
+            minimumCreativePromptLength, snapshotProjection, request.GenerateAudio);
         if (!providerPrompt.Fits || providerPrompt.Text != quotedPrompt)
             throw new MovieProductionValidationException(
                 "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot directions and required continuity exceed this provider's prompt limit.");
@@ -838,7 +840,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             if (!string.Equals(input.CharacterContinuityJson, currentContinuity.SnapshotJson, StringComparison.Ordinal)
                 || (input.ApprovedFrameAssetId.HasValue && input.ProductionShotPrompt is not null && !string.Equals(input.ProductionShotPrompt,
                     MovieProductionPrompt.Prepare(provider, shot, input.Description,
-                        BuildProductionPromptPayloads(shot, input.Description, provider).MinimumCharacters, currentContinuity).Text,
+                        BuildProductionPromptPayloads(shot, input.Description, provider).MinimumCharacters, currentContinuity, input.GenerateAudio).Text,
                     StringComparison.Ordinal)))
                 throw new MovieProductionValidationException("IDEMPOTENCY_KEY_REUSED",
                     "This idempotency key was already used for a different production request.");
