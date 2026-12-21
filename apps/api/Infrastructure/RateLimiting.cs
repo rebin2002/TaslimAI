@@ -19,6 +19,7 @@ public static class RateLimiting
     public const string ExpensiveAi = "expensive-ai";
     public const string AccountSecurity = "account-security";
     public const string OwnerRegistration = "owner-registration";
+    public const string OwnerModelTests = "owner-model-tests";
     public const string OwnerRoutingControl = "owner-routing-control";
     public const string PasswordRecovery = "password-recovery";
 
@@ -53,6 +54,7 @@ public static class RateLimiting
                 Search => 8,
                 ExpensiveAi => 2,
                 AccountSecurity => 1,
+                OwnerModelTests => 12,
                 OwnerRoutingControl or OwnerRegistration => 4,
                 PasswordRecovery => 64,
                 _ => 0,
@@ -197,6 +199,14 @@ public static class RateLimiting
 
         // Trial previews and per-studio edits must never consume the owner's
         // emergency pause quota or the separate account security quota.
+        options.AddPolicy(OwnerModelTests, context => RateLimitPartition.GetFixedWindowLimiter(
+            Partition("owner-model-tests-" + context.Request.Method, context),
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = HttpMethods.IsGet(context.Request.Method) ? 180 : 24,
+                Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true
+            }));
+
         options.AddPolicy(OwnerRoutingControl, context => RateLimitPartition.GetFixedWindowLimiter(
             Partition("routing-" + context.Request.Method +
                 (context.Request.RouteValues["task"]?.ToString() == "all" ? "-global" : "-department"), context),

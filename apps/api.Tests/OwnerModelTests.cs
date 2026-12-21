@@ -1,0 +1,147 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Taslim.Api.Benchmarking;
+using Taslim.Api.Files;
+using Taslim.Api.Persistence;
+using Xunit;
+using static Taslim.Api.Tests.MusicOwnerMarginApiIntegrationTests;
+
+namespace Taslim.Api.Tests;
+
+public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
+{
+    private const string Root = "/api/admin/owner/model-tests";
+    private readonly MusicOwnerMarginApiFactory factory;
+    public OwnerModelTests(MusicOwnerMarginApiFactory factory) => this.factory = factory;
+
+    private sealed class Simulated : HttpMessageHandler, IProviderUrlPolicy
+    {
+        public int Posts;
+        public List<string> Bodies { get; } = [];
+        public Task EnsureSafeAsync(Uri uri, CancellationToken ct = default)
+        {
+            Assert.Equal("media.example.test", uri.Host);
+            return Task.CompletedTask;
+        }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "media.example.test")
+            {
+                Assert.Null(request.Headers.Authorization);
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 0,0,0,12,102,116,121,112,1,2,3,4 }) };
+            }
+            bool magi = uri.Host == "api.sand.ai";
+            Assert.Equal(magi ? "fixture-sand" : "fixture-ark", request.Headers.Authorization?.Parameter);
+            if (request.Method == HttpMethod.Post)
+            {
+                Posts++;
+                Bodies.Add(await request.Content!.ReadAsStringAsync(ct));
+                return new(HttpStatusCode.Accepted) { Content = JsonContent.Create(new { id = magi ? "987654321" : "job-123" }) };
+            }
+            if (magi) return new(HttpStatusCode.OK) { Content = JsonContent.Create(new {
+                id = "987654321", status = "succeeded",
+                output = new { duration = 5, resolution = "1080p", videoUrl = "https://media.example.test/result.mp4?temporary" }
+            }) };
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new {
+                id = "job-123", status = "succeeded", content = new { video_url = "https://media.example.test/result.mp4" },
+                duration = 5, resolution = "720p", usage = new { completion_tokens = 108000 }
+            }) };
+        }
+    }
+
+    [Fact]
+    public async Task All_seven_models_have_explicit_audio_duration_price_and_provider_contracts()
+    {
+        using var net = new Simulated();
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["ProviderRouting:Seedance:ApiKey"] = "fixture-ark";
+        config["SAND_API_KEY"] = "fixture-sand";
+        using var http = new HttpClient(net);
+        var provider = new ModelTestProvider(http, config, net);
+        var input = new TestVideoInput("original action", 5, "16:9", true, ModelTestProvider.Catalog.Select(m => m.Id).ToArray());
+        Assert.Equal(7, input.Models.Distinct().Count());
+        Assert.Equal(5.314m, ModelTestLedger.Prices(input).Sum(c => c.Estimate));
+        Assert.False(ModelTestProvider.Valid(input with { Models = ["magi-2","magi-2"] }));
+        Assert.False(ModelTestProvider.Valid(input with { Models = ["obsolete"] }));
+        Assert.False(ModelTestProvider.Valid(input with { Prompt = "change --dur 30" }));
+        Assert.False(ModelTestProvider.Valid(input with { Seconds = -1 }));
+        foreach (var model in ModelTestProvider.Catalog)
+        {
+            var receipt = await provider.SubmitAsync(model, input, default);
+            using var body = JsonDocument.Parse(net.Bodies.Last());
+            var obj = body.RootElement;
+            Assert.Equal(model.Id, obj.GetProperty("model").GetString());
+            Assert.Equal(5, obj.GetProperty("duration").GetInt32());
+            Assert.Equal(model.Sand ? "1080p" : "720p", obj.GetProperty("resolution").GetString());
+            Assert.True(obj.GetProperty(model.Sand ? "generateAudio" : "generate_audio").GetBoolean());
+            Assert.Equal(input.Prompt, obj.GetProperty(model.Sand ? "parts" : "content")[0].GetProperty("text").GetString());
+            var result = await provider.PollAsync(model, receipt.Ticket!, default);
+            Assert.Equal(model.Estimate(5), model.Metered(result.Tokens, result.Duration));
+        }
+        Assert.Equal(7, net.Posts);
+    }
+
+    [Fact]
+    public async Task Owner_only_bound_offer_replay_recovery_private_playback_and_review()
+    {
+        using var net = new Simulated();
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddScoped(sp => new ModelTestProvider(new HttpClient(net, false),
+                sp.GetRequiredService<IConfiguration>(), net));
+        }));
+        using var client = host.CreateClient();
+        using var scope = host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var auth = await RegisterAsync(client, $"video-owner-{Guid.NewGuid():N}@example.com");
+        var config = host.Services.GetRequiredService<IConfiguration>();
+        config["Security:PlatformOwnerSubjectId"] = auth.User.Id.ToString("D");
+        config["SAND_API_KEY"] = "fixture-sand";
+        await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, auth.User.Email);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(Root)).StatusCode);
+        var input = new TestVideoInput("a runner vaults a car", 5, "16:9", true, ["magi-2"]);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(Root + "/quote",input)).StatusCode);
+        var quote = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", input);
+        quote.EnsureSuccessStatusCode();
+        var token = (await quote.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
+        Task<HttpResponseMessage> Confirm(TestVideoInput value, bool paid) =>
+            SendWithCsrfAsync(client, HttpMethod.Post, Root + "/run", new { input = value, token, confirmPaid = paid });
+        Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input, false)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input with { Audio = false }, true)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input with { Prompt = "different" }, true)).StatusCode);
+        Assert.Equal(0, net.Posts);
+        (await Confirm(input, true)).EnsureSuccessStatusCode();
+        (await Confirm(input, true)).EnsureSuccessStatusCode();
+        Assert.Equal(1, net.Posts);
+        var row = await db.ProviderBenchmarkMeasurements.SingleAsync(m => m.ModelKey == "magi-2");
+        row.RecordedAt = DateTime.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+        using var refresh = host.Services.CreateScope();
+        await refresh.ServiceProvider.GetRequiredService<ModelTestLedger>().Refresh(row.Id, default);
+        var path = Root + "/" + row.Id;
+        var history = await client.GetStringAsync(Root);
+        Assert.Contains("ready", history);
+        Assert.DoesNotContain("987654321", history);
+        Assert.DoesNotContain("media.example.test", history);
+        Assert.DoesNotContain(input.Prompt, history);
+        Assert.Equal(12, (await client.GetByteArrayAsync(path + "/video")).Length);
+        var mark = new TestVideoRating(4,5,3,5,.40m);
+        (await SendWithCsrfAsync(client, HttpMethod.Put, path + "/rating", mark)).EnsureSuccessStatusCode();
+        Assert.Contains("realism", await client.GetStringAsync(Root));
+        using var other = host.CreateClient();
+        var admin = await RegisterAsync(other, $"video-admin-{Guid.NewGuid():N}@example.com");
+        await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, admin.User.Email);
+        Assert.Equal(HttpStatusCode.Forbidden, (await other.GetAsync(Root)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await other.GetAsync(path + "/video")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendWithCsrfAsync(other,HttpMethod.Post,Root + "/quote",input)).StatusCode);
+        Assert.Equal(1, net.Posts);
+    }
+}

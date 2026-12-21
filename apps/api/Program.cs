@@ -355,6 +355,12 @@ builder.Services.AddSingleton<IUpscalingProvider, UnavailableUpscalingProvider>(
 builder.Services.AddScoped<IProviderResilienceStore, EfProviderResilienceStore>();
 builder.Services.AddScoped<IProviderResilienceOrchestrator, ProviderResilienceOrchestrator>();
 builder.Services.AddScoped<IProviderBenchmarkService, ProviderBenchmarkService>();
+builder.Services.AddHttpClient<ModelTestProvider>(client => client.Timeout = TimeSpan.FromSeconds(30))
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()));
+builder.Services.AddScoped<ModelTestLedger>();
+if (!builder.Environment.IsEnvironment("Testing"))
+    builder.Services.AddHostedService<ModelTestMonitor>();
 builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
 builder.Services.AddOptions<PublicFreeTierPolicyOptions>()
     .PostConfigure<IOptions<PhoneRegistrationOptions>>((policy, registration) =>

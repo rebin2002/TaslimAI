@@ -1,0 +1,156 @@
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using Taslim.Api.Files;
+
+namespace Taslim.Api.Benchmarking;
+
+public sealed record TestVideoModel(string Id, string Name, decimal Rate)
+{
+    public bool Sand => Id == "magi-2";
+    public string Provider => Sand ? "Sand AI" : "BytePlus";
+    public string Resolution => Sand ? "1080p" : "720p";
+    public decimal Estimate(int seconds) => Sand ? Rate * seconds : Rate * 21600m * seconds / 1000000m;
+    public decimal? Metered(long? tokens, int? duration) => Sand
+        ? duration is > 0 and <= 30 ? Rate * duration : null
+        : tokens is > 0 and < 100000000 ? Rate * tokens / 1000000m : null;
+}
+
+public sealed record TestVideoInput(string Prompt, int Seconds, string Ratio, bool Audio, string[] Models);
+public sealed record TestSubmission(string? Ticket, string? Error = null);
+public sealed record TestProgress(string State, string? Url = null, long? Tokens = null, int? Duration = null,
+    string? Error = null, long? LatencyMs = null);
+
+// Owner experiments only. Never registered with customer routing or the approved-frame pipeline.
+public sealed class ModelTestProvider(HttpClient client, IConfiguration config, IProviderUrlPolicy policy)
+{
+    // 2026-12-21. BytePlus USD per million output tokens, without video input.
+    // Sand AI real-time USD per generated second. These are list prices, before discounts.
+    public static readonly TestVideoModel[] Catalog = [
+        new("dreamina-seedance-2-0-mini-260615", "Seedance 2.0 Mini", 3.50m),
+        new("dreamina-seedance-2-0-fast-260128", "Seedance 2.0 Fast", 5.60m),
+        new("dreamina-seedance-2-0-260128", "Seedance 2.0", 7.00m),
+        new("dreamina-seedance-2-5-flash-261115", "Seedance 2.5 Flash", 7.00m),
+        new("dreamina-seedance-2-5-260628", "Seedance 2.5", 10.70m),
+        new("dreamina-seedance-2-6-261215", "Seedance 2.6", 11.70m),
+        new("magi-2", "MAGI-2", .08m)
+    ];
+
+    private string? Key(TestVideoModel model) => config[model.Sand ? "SAND_API_KEY" : "ProviderRouting:Seedance:ApiKey"];
+    public bool Configured(TestVideoModel model) => !string.IsNullOrWhiteSpace(Key(model));
+
+    public static bool Valid(TestVideoInput? input) =>
+        input is { Seconds: 5 or 8 or 10, Ratio: "16:9" or "9:16", Models.Length: >= 1 and <= 7,
+            Prompt.Length: > 0 and <= 1000 } && !string.IsNullOrWhiteSpace(input.Prompt)
+        && !input.Prompt.Contains("--", StringComparison.Ordinal)
+        && input.Models.Distinct(StringComparer.Ordinal).Count() == input.Models.Length
+        && input.Models.All(id => Catalog.Any(m => m.Id == id));
+
+    private static string Endpoint(TestVideoModel model) => model.Sand
+        ? "https://api.sand.ai/v2/generations"
+        : "https://ark.ap-southeast.bytepluses.com/api/v3/contents/generations/tasks";
+
+    private static string? Field(JsonElement obj, string property) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String
+            ? v.GetString() : null;
+
+    private static long? Number(JsonElement obj, string property) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(property, out var v)
+        && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
+
+    private static bool ValidTicket(TestVideoModel m, string? ticket) =>
+        ticket is { Length: > 0 and <= 200 } && (m.Sand
+            ? long.TryParse(ticket, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0 && ticket[0] != '0'
+            : ticket.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
+
+    private async Task<(int Code, JsonElement Body)> CallAsync(TestVideoModel model, HttpRequestMessage request, CancellationToken ct)
+    {
+        if (!Configured(model)) throw new InvalidOperationException();
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Key(model)!.Trim());
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        await response.Content.LoadIntoBufferAsync(256 * 1024).WaitAsync(ct);
+        JsonElement data;
+        try { data = JsonSerializer.Deserialize<JsonElement>(await response.Content.ReadAsByteArrayAsync(ct)); }
+        catch (JsonException) { data = default; }
+        return ((int)response.StatusCode, data);
+    }
+
+    public async Task<TestSubmission> SubmitAsync(TestVideoModel model, TestVideoInput input, CancellationToken ct)
+    {
+        if (!Valid(input) || !input.Models.Contains(model.Id) || !Catalog.Contains(model) || !Configured(model))
+            throw new InvalidOperationException();
+        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(model));
+        request.Content = model.Sand
+            ? JsonContent.Create(new {
+                model = model.Id, parts = new[] { new { type = "text", text = input.Prompt } },
+                duration = input.Seconds, aspectRatio = input.Ratio, resolution = model.Resolution,
+                generateAudio = input.Audio, enhancePrompt = false
+            })
+            : JsonContent.Create(new {
+                model = model.Id, content = new[] { new { type = "text", text = input.Prompt } },
+                duration = input.Seconds, ratio = input.Ratio, resolution = model.Resolution, generate_audio = input.Audio
+            });
+        var (code, body) = await CallAsync(model, request, ct);
+        if (code is >= 200 and < 300 && Field(body, "id") is { } id && ValidTicket(model, id)) return new(id);
+        // Sand may have accepted a job even when the create response was an error.
+        if (model.Sand && body.ValueKind == JsonValueKind.Object)
+        {
+            var error = body.TryGetProperty("error", out var err) ? err : body;
+            if (error.ValueKind == JsonValueKind.Object && error.TryGetProperty("details", out var details)
+                && Field(details, "generation_id") is { } existing && ValidTicket(model, existing)) return new(existing);
+        }
+        return new(null, code switch {
+            401 or 403 => "access", 402 => "balance", 429 => "limited",
+            400 or 404 or 422 => "rejected", _ => "unknown"
+        });
+    }
+
+    public async Task<TestProgress> PollAsync(TestVideoModel model, string ticket, CancellationToken ct)
+    {
+        if (!ValidTicket(model, ticket) || !Catalog.Contains(model)) throw new InvalidDataException();
+        using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint(model) + "/" + ticket);
+        var (code, body) = await CallAsync(model, request, ct);
+        if (code != 200 || Field(body,"id") != ticket ||
+            (Field(body, "model") is { } actual && actual != model.Id)) throw new InvalidDataException();
+        switch (Field(body, "status"))
+        {
+            case "queued": case "pending": return new("queued");
+            case "running": case "processing": return new("rendering");
+            case "failed": case "canceled": case "cancelled": case "expired": return new("failed", Error: "generation");
+            case "succeeded":
+                if (!body.TryGetProperty(model.Sand ? "output" : "content", out var output)) throw new InvalidDataException();
+                var url = Field(output, model.Sand ? "videoUrl" : "video_url");
+                var spec = model.Sand ? output : body;
+                if (url == null || (Field(spec, "resolution") is { } resolution && resolution != model.Resolution))
+                    throw new InvalidDataException();
+                var tokens = body.TryGetProperty("usage", out var usage) ? Number(usage, "completion_tokens") : null;
+                var latency = (Number(body, "updated_at") - Number(body, "created_at")) * 1000;
+                return new("saving", url, tokens, (int?)Number(spec, "duration"),
+                    LatencyMs: latency is > 0 and < 86400000 ? latency : null);
+            default: throw new InvalidDataException();
+        }
+    }
+
+    // Never persist, return to the browser or log temporary supplier URLs. Bearer tokens
+    // live only on the two fixed-host API requests above. The HTTP handler pins DNS.
+    public async Task<long> SaveAsync(string url, IFileStorageService storage, string path, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            uri.Port != 443 || uri.UserInfo.Length > 0 || uri.Fragment.Length > 0) throw new InvalidDataException();
+        await policy.EnsureSafeAsync(uri, ct);
+        using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct);
+        const int limit = 64 * 1024 * 1024;
+        if (response.StatusCode != System.Net.HttpStatusCode.OK || response.Content.Headers.ContentLength > limit
+            || response.Content.Headers.ContentType?.MediaType is not ("video/mp4" or "application/octet-stream" or null))
+            throw new InvalidDataException();
+        await response.Content.LoadIntoBufferAsync(limit).WaitAsync(ct);
+        await using var data = await response.Content.ReadAsStreamAsync(ct);
+        var header = new byte[12];
+        await data.ReadExactlyAsync(header, ct);
+        if (!data.CanSeek || !header.AsSpan(4, 4).SequenceEqual("ftyp"u8)) throw new InvalidDataException();
+        var size = data.Length;
+        data.Position = 0;
+        await storage.StoreAsync(path, data, ct);
+        return size;
+    }
+}
