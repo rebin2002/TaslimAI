@@ -24,7 +24,7 @@ public sealed record TestProgress(string State, string? Url = null, long? Tokens
 // Owner experiments only. Never registered with customer routing or the approved-frame pipeline.
 public sealed class ModelTestProvider(HttpClient client, IConfiguration config, IProviderUrlPolicy policy)
 {
-    // 2026-12-21. BytePlus USD per million output tokens, without video input.
+    // 2026-12-22. BytePlus USD per million output tokens, without video input.
     // Sand AI real-time USD per generated second. These are list prices, before discounts.
     public static readonly TestVideoModel[] Catalog = [
         new("dreamina-seedance-2-0-mini-260615", "Seedance 2.0 Mini", 3.50m),
@@ -32,6 +32,7 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
         new("dreamina-seedance-2-0-260128", "Seedance 2.0", 7.00m),
         new("dreamina-seedance-2-5-flash-261115", "Seedance 2.5 Flash", 7.00m),
         new("dreamina-seedance-2-5-260628", "Seedance 2.5", 10.70m),
+        new("dreamina-seedance-2-6-flash-261215", "Seedance 2.6 Flash", 4.70m),
         new("dreamina-seedance-2-6-261215", "Seedance 2.6", 11.70m),
         new("magi-2", "MAGI-2", .08m)
     ];
@@ -40,8 +41,9 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
     public bool Configured(TestVideoModel model) => !string.IsNullOrWhiteSpace(Key(model));
 
     public static bool Valid(TestVideoInput? input) =>
-        input is { Seconds: 5 or 8 or 10, Ratio: "16:9" or "9:16", Models.Length: >= 1 and <= 7,
+        input is { Seconds: 5 or 8 or 10, Ratio: "16:9" or "9:16", Models.Length: >= 1,
             Prompt.Length: > 0 and <= 1000 } && !string.IsNullOrWhiteSpace(input.Prompt)
+        && input.Models.Length <= Catalog.Length
         && !input.Prompt.Contains("--", StringComparison.Ordinal)
         && input.Models.Distinct(StringComparer.Ordinal).Count() == input.Models.Length
         && input.Models.All(id => Catalog.Any(m => m.Id == id));

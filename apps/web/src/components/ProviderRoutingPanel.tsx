@@ -138,7 +138,7 @@ export function ProviderRoutingPanel() {
           {movieModels && <section className={styles.tiers}>
             <strong>Movie quality routing</strong>
             <p>Choose a selection mode and set limits above. Each column controls a quality level in Quick Movie and Full Movie. A priority of 0 excludes a model. Higher values run first. The selection mode breaks ties between compatible models.</p>
-            <p>Enable at least one model below to use native output settings. Legacy adapters stay available for earlier work. MAGI-2 uses real-time billing.</p>
+            <p>Enable at least one model below to use native output settings. Customer quotes use regular provider rates and your target markup. Temporary discounts do not change quotes. Legacy adapters stay available for earlier work. MAGI-2 uses real-time billing.</p>
             {!active && <p>Choose Smart, Economy, Premium or Manual to edit the tier assignments.</p>}
             <div className={styles.matrix}>
               {movieModels.map(m=>{

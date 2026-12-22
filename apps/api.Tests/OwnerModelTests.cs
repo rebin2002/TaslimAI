@@ -57,7 +57,7 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
     }
 
     [Fact]
-    public async Task All_seven_models_have_explicit_audio_duration_price_and_provider_contracts()
+    public async Task All_eight_models_have_explicit_audio_duration_price_and_provider_contracts()
     {
         using var net = new Simulated();
         var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
@@ -66,8 +66,14 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         using var http = new HttpClient(net);
         var provider = new ModelTestProvider(http, config, net);
         var input = new TestVideoInput("original action", 5, "16:9", true, ModelTestProvider.Catalog.Select(m => m.Id).ToArray());
-        Assert.Equal(7, input.Models.Distinct().Count());
-        Assert.Equal(5.314m, ModelTestLedger.Prices(input).Sum(c => c.Estimate));
+        Assert.True(ModelTestProvider.Valid(input));
+        Assert.Equal(8, input.Models.Distinct().Count());
+        var charges = ModelTestLedger.Prices(input);
+        Assert.Equal(5.8216m, charges.Sum(c => c.Estimate));
+        var flash = charges.Single(c => c.Id == "dreamina-seedance-2-6-flash-261215");
+        Assert.Equal(.5076m, flash.Estimate);
+        Assert.Equal(.56m, flash.Reserve);
+        Assert.False(ModelTestProvider.Valid(input with { Models = [.. input.Models, flash.Id] }));
         Assert.False(ModelTestProvider.Valid(input with { Models = ["magi-2","magi-2"] }));
         Assert.False(ModelTestProvider.Valid(input with { Models = ["obsolete"] }));
         Assert.False(ModelTestProvider.Valid(input with { Prompt = "change --dur 30" }));
@@ -85,7 +91,7 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
             var result = await provider.PollAsync(model, receipt.Ticket!, default);
             Assert.Equal(model.Estimate(5), model.Metered(result.Tokens, result.Duration));
         }
-        Assert.Equal(7, net.Posts);
+        Assert.Equal(8, net.Posts);
     }
 
     [Fact]
@@ -106,7 +112,17 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         config["Security:PlatformOwnerSubjectId"] = auth.User.Id.ToString("D");
         config["SAND_API_KEY"] = "fixture-sand";
         await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, auth.User.Email);
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(Root)).StatusCode);
+        config["ProviderRouting:Seedance:ApiKey"] = "fixture-ark";
+        var overview = await client.GetFromJsonAsync<JsonElement>(Root);
+        var models = overview.GetProperty("models").EnumerateArray().Select(m => m.GetProperty("id").GetString()!).ToArray();
+        Assert.Equal(8, models.Length);
+        var all = new TestVideoInput("dialogue", 5, "16:9", true, models);
+        var review = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", all);
+        review.EnsureSuccessStatusCode();
+        var prices = (await review.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("charges");
+        Assert.Equal(8, prices.GetArrayLength());
+        Assert.Equal(5.8216m, prices.EnumerateArray().Sum(c => c.GetProperty("estimate").GetDecimal()));
+        Assert.Equal(0, net.Posts);
         var input = new TestVideoInput("a runner vaults a car", 5, "16:9", true, ["magi-2"]);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(Root + "/quote",input)).StatusCode);
         var quote = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", input);

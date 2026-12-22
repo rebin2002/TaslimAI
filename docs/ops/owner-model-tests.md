@@ -5,12 +5,15 @@ Open Account → Owner Admin Center → AI Model Testing Center. The server requ
 ## Running a test
 
 1. Pick a prompt or use the action example. Save your text separately. Benchmark history keeps a prompt fingerprint without the text.
-2. Select models and review duration, aspect ratio, audio and provider resolution. Sand AI MAGI-2 uses online 1080p. BytePlus uses 720p. Different resolutions affect the comparison.
+2. Select models and review duration, aspect ratio, audio and provider resolution. Select all includes eight models when both providers are configured. Sand AI MAGI-2 uses online 1080p. The seven BytePlus models, including Seedance 2.6 Flash, use 720p. Different resolutions affect the comparison.
 3. Review the estimates for each provider. This step makes no paid calls. Each signed quote binds the current owner, input and price schedule for five minutes.
 4. Confirm only if you want one paid submission per selected model. Never assume a failed or timed-out job was free. Check the provider dashboard before authorizing another run.
 5. The newest 30 comparisons appear in history. A background monitor checks existing receipts and stores MP4 files privately. Use blind review, ratings and optional provider statement costs to compare the outcomes. The markup simulator does not change public prices.
 
 ## Release controls
+
+- Seedance 2.6 Flash uses `dreamina-seedance-2-6-flash-261215`. At 720p the regular rate is $4.70 per million tokens ($0.5076 for five seconds). An eight-model five-second test estimates $5.8216 before discounts. Enter the actual supplier charge separately if a promotion applies.
+- Owner tests are independent of customer routing. To offer Flash to customers, enable it under Provider selection → Movie · video, choose the quality priorities and review the markup. Customer quotes use the regular rate for the chosen resolution, including $5.20 per million tokens at 480p and $4.20 at 1080p. Flash supports 4–30 seconds and excludes 4K.
 
 - The center uses the existing server-only ProviderRouting__Seedance__ApiKey and SAND_API_KEY. The configured indicator checks for a key and storage. It cannot verify vendor access, account funding or quota.
 - OwnerModelTests__Enabled=false disables new submissions. All activities → Paused and Movie · video → Paused block new tests. Existing receipts can still finish.

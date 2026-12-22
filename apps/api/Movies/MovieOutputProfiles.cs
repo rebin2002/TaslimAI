@@ -26,6 +26,7 @@ public sealed record MovieOutputProfile(string Key, string Model, string Name, i
         new("sd20","dreamina-seedance-2-0-260128","Seedance 2.0",15,7m,7m,7.7m,4m,[0,70,0]),
         new("sd25flash","dreamina-seedance-2-5-flash-261115","Seedance 2.5 Flash",30,7m,7m,null,null,[0,90,0]),
         new("sd25","dreamina-seedance-2-5-260628","Seedance 2.5",30,10.7m,10.7m,11.7m,4.7m,[0,0,80]),
+        new("sd26flash","dreamina-seedance-2-6-flash-261215","Seedance 2.6 Flash",30,5.2m,4.7m,4.2m,null,[70,0,0]),
         new("sd26","dreamina-seedance-2-6-261215","Seedance 2.6",30,null,11.7m,12.8m,5.2m,[0,0,90]),
         new("sand","magi-2","MAGI-2",30,null,null,.08m,null,[0,70,0])
     ];
