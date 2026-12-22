@@ -16,6 +16,7 @@ const denied = (error: unknown) => error instanceof ApiError && [401,403].includ
 export function ModelTestingCenter() {
   const [data, setData] = useState<ModelOverview>();
   const [input, setInput] = useState(initial);
+  const [retry, setRetry] = useState<{ clipId: string; title: string; promptId: string }>();
   const [offer, setOffer] = useState<Offer>();
   const [busy, setBusy] = useState(false);
   const [blocked, setBlocked] = useState(false);
@@ -61,10 +62,11 @@ export function ModelTestingCenter() {
     setNotice("");
     try {
       if (!offer) {
-        setOffer(await modelTests.quote(input));
+        setOffer(retry ? await modelTests.retryQuote(retry.clipId, input) : await modelTests.quote(input));
       } else {
         const receipt = await modelTests.confirm(input, offer.token);
         setSelected(receipt.id);
+        setRetry(undefined);
         setOffer(undefined);
         setNotice("Test recorded. You can leave this page while the clips finish.");
         reload();
@@ -113,26 +115,33 @@ export function ModelTestingCenter() {
     {loadError && <p className={s.alert} role="alert">{loadError}</p>}
     {data.paused && <p className={s.alert} role="alert">Video generation is paused in Provider selection. Saved results remain available.</p>}
     <section aria-label="New video comparison" className={s.panel}>
+      {retry && <div className={s.notice}>
+        <strong>Paid retry · {retry.title} only</strong>
+        <span>Paste the exact prompt for {retry.promptId}. We’ll verify it before quoting. The original comparison stays saved.</span>
+        <button type="button" className={s.text} disabled={busy} onClick={() => { setRetry(undefined); edit({ models: [] }); }}>
+          Cancel retry
+        </button>
+      </div>}
       <fieldset disabled={busy || !!offer} className={s.setup}>
         <div className={s.column}>
           <div className={s.row}><h2><label htmlFor="video-prompt">Video prompt</label></h2>
-            <button className={s.text} type="button" onClick={() => edit({ prompt: example })}>Use action example</button>
+            {!retry && <button className={s.text} type="button" onClick={() => edit({ prompt: example })}>Use action example</button>}
           </div>
           <textarea id="video-prompt" dir="auto" rows={7} maxLength={1000} value={input.prompt}
             onChange={e => edit({ prompt: e.target.value })} placeholder="Describe the action, camera movement and lighting…" />
           <div className={s.row}><small>Text only · one clip per model</small><small>{input.prompt.length} / 1,000</small></div>
           {input.prompt.includes("--") && <span role="alert">Remove double hyphen flags. Choose settings below.</span>}
-          <div className={s.options}>
+          <fieldset disabled={!!retry} className={s.options}>
             <label>Length<select value={input.seconds} onChange={e => edit({ seconds: Number(e.target.value) })}>
               {[5,8,10].map(x => <option key={x} value={x}>{x} seconds</option>)}</select></label>
             <label>Frame<select value={input.ratio} onChange={e => edit({ ratio: e.target.value })}>
               <option>16:9</option><option>9:16</option></select></label>
             <label>Audio<select value={input.audio ? "on" : "off"} onChange={e => edit({ audio: e.target.value === "on" })}>
               <option value="on">On</option><option value="off">Off</option></select></label>
-          </div>
+          </fieldset>
           <small>Each selected provider receives this prompt. History keeps a prompt ID, so save the text separately if you want to reuse it.</small>
         </div>
-        <div className={s.column}>
+        <fieldset disabled={!!retry} className={s.column}>
           <div className={s.row}><h2>Models · {chosen.length} selected</h2>
             <button className={s.text} type="button" disabled={!options.length}
               onClick={() => edit({ models: all ? [] : options.map(x => x.id) })}>{all ? "Clear all" : "Select all"}</button>
@@ -150,10 +159,11 @@ export function ModelTestingCenter() {
               })}
             </div>
           </div>)}
-        </div>
+        </fieldset>
       </fieldset>
       {offer && <section className={s.offer} aria-label="Paid confirmation">
-        <h3>Review supplier charges</h3>
+        <h3>{retry ? "One new paid render · " + retry.title : "Review supplier charges"}</h3>
+        {retry && <small>This will create a new clip at an additional cost. The original job may also be billed.</small>}
         {providers.map(provider => {
           const lines = offer.charges.filter(c => chosen.some(m => m.id === c.id && m.provider === provider));
           return lines.length ? <div className={s.row} key={provider}>
@@ -169,7 +179,7 @@ export function ModelTestingCenter() {
         <div className={s.actions}>
           {offer && <button className={s.secondary} disabled={busy} onClick={() => setOffer(undefined)}>Back to editing</button>}
           <button className={s.primary} disabled={!allow || busy} onClick={() => void submit()}>
-            {busy ? (offer ? "Submitting…" : "Checking…") : offer ? "Confirm paid test" : "Review costs"}
+            {busy ? (offer ? "Submitting…" : "Checking…") : offer ? (retry ? "Confirm paid retry" : "Confirm paid test") : (retry ? "Review retry cost" : "Review costs")}
             {offer ? <Check size={17} /> : <ArrowRight size={17} />}
           </button>
         </div>
@@ -199,7 +209,15 @@ export function ModelTestingCenter() {
               </button>
             </div>
           </div>
-          <ModelTestResults key={run.id} run={run} models={data.models} blind={blind} markup={markup} reload={reload} />
+          <ModelTestResults key={run.id} run={run} models={data.models} blind={blind} markup={markup} reload={reload}
+            retryDisabled={busy || !!offer || !!retry || data.paused || !!loadError}
+            prepareRetry={(clip, title) => {
+              setRetry({ clipId: clip.id, title, promptId: run.promptId });
+              edit({ models: [clip.modelKey], seconds: run.seconds, ratio: run.ratio, audio: run.audio });
+              const prompt = document.getElementById("video-prompt");
+              prompt?.focus({ preventScroll: true });
+              prompt?.closest("section")?.scrollIntoView?.({ block: "start" });
+            }} />
         </>}
     </section>
   </main>;

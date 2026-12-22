@@ -12,6 +12,7 @@ using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Controllers;
 
+public sealed record TestStatement(decimal? BilledUsd);
 public sealed record ConfirmVideoTest(TestVideoInput Input, string Token, bool ConfirmPaid);
 
 [ApiController]
@@ -38,12 +39,27 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             owned.Any(r => r.Id == m.ProviderBenchmarkRunId));
     }
 
+    private const string StatementKey = "owner-statement";
+    private IQueryable<ProviderBenchmarkMeasurement> Closed(Guid id)
+    {
+        var owned = Owned();
+        return db.ProviderBenchmarkMeasurements.Where(m => m.Id == id &&
+            (m.Status == ProviderBenchmarkMeasurementStatus.Failed || m.Status == ProviderBenchmarkMeasurementStatus.Succeeded)
+            && owned.Any(r => r.Id == m.ProviderBenchmarkRunId));
+    }
+
+    private static bool RetryAllowed(TestVideoState state) => state.Phase == "failed" &&
+        (state.Diagnostic?.CanRetry ?? state.Error is "generation" or "paused" or "rejected" or "access" or "balance" or "limited");
+
     private static object ResultFor(ProviderBenchmarkMeasurement m)
     {
         var data = ModelTestLedger.Read(m);
         var review = m.Evidence.SingleOrDefault(x => x.EvidenceKey == ModelTestLedger.RatingKey);
+        var statement = m.Evidence.SingleOrDefault(x => x.EvidenceKey == StatementKey)?.PayloadJson;
         return new {
-            m.Id, m.ModelKey, data.Phase, data.Error, data.Tokens, data.UsageUsd,
+            m.Id, m.ModelKey, data.Phase, data.Error, data.Tokens, data.UsageUsd, data.Diagnostic,
+            canCheck = data.Ticket != null && (data.Phase is "failed" or "ready"), canRetry = RetryAllowed(data),
+            statementUsd = statement == null ? null : JsonSerializer.Deserialize<TestStatement>(statement)?.BilledUsd,
             charge = JsonSerializer.Deserialize<TestVideoCharge>(m.ProvenanceJson!),
             seconds = m.OutputDurationMs / 1000, elapsedMs = m.GenerationLatencyMs ?? m.TotalLatencyMs,
             rating = review?.PayloadJson == null ? null : JsonSerializer.Deserialize<TestVideoRating>(review.PayloadJson)
@@ -73,6 +89,65 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
     }
 
     private BadRequestObjectResult Reject(string message) => BadRequest(new { error = new { message } });
+
+    // Only the local diagnostic projection is updated. The supplier request is
+    // a GET of the stored receipt. A lookup error must never overwrite the result.
+    [HttpPost("{id:guid}/check-status")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> CheckStatus(Guid id, [FromServices] ModelTestProvider provider, CancellationToken ct)
+    {
+        var m = await Closed(id).SingleOrDefaultAsync(ct);
+        if (m == null) return NotFound();
+        var state = ModelTestLedger.Read(m);
+        var model = ModelTestProvider.Catalog.SingleOrDefault(x => x.Id == m.ModelKey);
+        if (state.Ticket == null || model == null || !provider.Configured(model))
+            return Reject("The original receipt or provider connection is unavailable.");
+        ModelTestDiagnostic latest;
+        try { latest = await provider.InspectAsync(model, state.Ticket, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return Reject("The provider could not verify this task. Its record may have expired. Previous results are unchanged.");
+        }
+        if (latest.BilledUsd == null && state.Diagnostic?.BilledUsd is decimal billed)
+            latest = latest with { BilledUsd = billed };
+        m.MetricsJson = JsonSerializer.Serialize(state with { Diagnostic = latest });
+        await db.SaveChangesAsync(ct);
+        return Ok(latest);
+    }
+
+    [HttpPut("{id:guid}/statement")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Statement(Guid id, TestStatement input, CancellationToken ct)
+    {
+        if (input.BilledUsd is < 0 or > 1000) return Reject("Check the statement amount in USD.");
+        var m = await Closed(id).Where(x => x.Status == ProviderBenchmarkMeasurementStatus.Failed)
+            .Include(x => x.Evidence).SingleOrDefaultAsync(ct);
+        if (m == null) return NotFound();
+        var evidence = m.Evidence.SingleOrDefault(x => x.EvidenceKey == StatementKey);
+        if (evidence == null)
+        {
+            evidence = new() { Id = Guid.NewGuid(), ProviderBenchmarkMeasurementId = m.Id,
+                EvidenceKey = StatementKey, EvidenceType = "review", Source = "platform-owner", CreatedAt = DateTime.UtcNow };
+            db.ProviderBenchmarkEvidence.Add(evidence);
+        }
+        evidence.PayloadJson = JsonSerializer.Serialize(input);
+        evidence.CapturedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+        return Ok(input);
+    }
+
+    [HttpPost("{id:guid}/retry-quote")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> RetryQuote(Guid id, TestVideoInput input, CancellationToken ct)
+    {
+        var m = await Closed(id).Include(x => x.Scenario).SingleOrDefaultAsync(ct);
+        if (m == null) return NotFound();
+        if (!RetryAllowed(ModelTestLedger.Read(m))) return Reject("Check the original task before paying for another attempt.");
+        if (!ModelTestProvider.Valid(input) || input.Models.Length != 1 || input.Models[0] != m.ModelKey ||
+            ModelTestLedger.ScenarioHash(input) != m.Scenario.CharacteristicsHash)
+            return Reject("Use the exact original prompt and settings. To edit them, start a new comparison.");
+        return await Quote(input, ct);
+    }
 
     [HttpPost("quote")]
     [ValidateAntiForgeryToken]

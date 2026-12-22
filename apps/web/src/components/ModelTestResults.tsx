@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import { Download, Film, Pause, Play } from "lucide-react";
+import { ModelTestReceipt } from "./ModelTestReceipt";
 import { activeClip, economics, modelTests, usd, type Clip, type Comparison, type Review, type VideoModel } from "@/lib/modelTests";
 import s from "./ModelTestingCenter.module.css";
 
@@ -54,7 +55,8 @@ function Scorecard({ clip, audio, blind, reload }: { clip: Clip; audio: boolean;
   </details>;
 }
 
-export function ModelTestResults({ run, models, blind, markup, reload }: {
+export function ModelTestResults({ run, models, blind, markup, reload, retryDisabled, prepareRetry }: {
+  retryDisabled: boolean; prepareRetry: (clip: Clip, title: string) => void;
   run: Comparison; models: VideoModel[]; blind: boolean; markup: number; reload: () => void;
 }) {
   const gallery = useRef<HTMLDivElement>(null);
@@ -84,7 +86,9 @@ export function ModelTestResults({ run, models, blind, markup, reload }: {
       {run.clips.map((clip,i) => {
         const model = models.find(m => m.id === clip.modelKey);
         const title = blind ? "Clip " + String.fromCharCode(65 + i) : model?.name ?? clip.modelKey;
-        const cost = clip.rating?.billedUsd ?? clip.usageUsd ?? clip.charge.estimate;
+        const manual = clip.rating?.billedUsd ?? clip.statementUsd;
+        const billed = clip.diagnostic?.billedUsd;
+        const cost = manual ?? billed ?? clip.usageUsd ?? clip.charge.estimate;
         const { sale, profit, margin } = economics(cost, markup);
         return <article className={s.clip} key={clip.id} aria-label={title}>
           <div className={s.row}>
@@ -92,7 +96,7 @@ export function ModelTestResults({ run, models, blind, markup, reload }: {
           </div>
           {clip.phase === "ready" ?
             <video aria-label={title} src={modelTests.video(clip.id)} crossOrigin="use-credentials" controls playsInline preload="metadata" /> :
-            <div className={s.placeholder}><Film size={28} /><strong>{phases[clip.phase]}</strong>
+            clip.phase === "failed" && !blind ? null : <div className={s.placeholder}><Film size={28} /><strong>{phases[clip.phase]}</strong>
               {clip.error && <small>{errors[clip.error]}</small>}
               {!clip.error && activeClip(clip) && <small>Results update automatically.</small>}
             </div>}
@@ -101,13 +105,17 @@ export function ModelTestResults({ run, models, blind, markup, reload }: {
             {clip.phase === "ready" && <a href={modelTests.video(clip.id, true)} className={s.text} download><Download size={16} /> MP4</a>}
           </div>
           {!blind && <>
-            <dl className={s.metrics}>
-              <div><dt>{clip.rating?.billedUsd != null ? "Billed · manual" : clip.usageUsd != null ? "Usage × list rate" : "Estimate"}</dt><dd>{usd(cost)}</dd></div>
+            {clip.phase === "failed" || clip.phase === "ready" ? <ModelTestReceipt clip={clip}
+              reload={reload} retryDisabled={retryDisabled || !model?.configured}
+              fallback={errors[clip.error ?? ""] ?? "No failure details were recorded."}
+              retry={() => prepareRetry(clip, title)} /> : null}
+            {clip.phase !== "failed" && <dl className={s.metrics}>
+              <div><dt>{manual != null ? "Billed · manual" : billed != null ? "Billed · provider" : clip.usageUsd != null ? "Usage × list rate" : "Estimate"}</dt><dd>{usd(cost)}</dd></div>
               <div><dt>Sale preview</dt><dd>{usd(sale)}</dd></div>
               <div><dt>Gross profit</dt><dd>{usd(profit)}</dd></div>
               <div><dt>Margin</dt><dd>{margin.toFixed(1)}%</dd></div>
-            </dl>
-            <small>{clip.tokens != null && clip.tokens.toLocaleString() + " tokens · "}Estimate {usd(clip.charge.estimate)} · Pricing simulation only</small>
+            </dl>}
+            {clip.phase !== "failed" && <small>{clip.tokens != null && clip.tokens.toLocaleString() + " tokens · "}Estimate {usd(clip.charge.estimate)} · Pricing simulation only</small>}
           </>}
           {clip.phase === "ready" && <Scorecard clip={clip} audio={run.audio} blind={blind} reload={reload} />}
         </article>;

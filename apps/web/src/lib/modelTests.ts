@@ -8,7 +8,12 @@ export type VideoInput = { prompt: string; seconds: number; ratio: string; audio
 export type Charge = { id: string; estimate: number; reserve: number };
 export type Offer = { id: string; token: string; expiresUtc: string; charges: Charge[] };
 export type Review = { realism: number; motion: number; adherence: number; audio: number | null; billedUsd: number | null };
+export type Diagnostic = {
+  status: string; code: string | null; category: string; explanation: string; advice: string;
+  billedUsd: number | null; checkedAt: string; canRetry: boolean;
+};
 export type Clip = {
+  diagnostic?: Diagnostic | null; canCheck?: boolean; canRetry?: boolean; statementUsd?: number | null;
   id: string; modelKey: string; phase: string; charge: Charge; rating: Review | null;
   elapsedMs: number | null; error: string | null; tokens: number | null; seconds: number | null; usageUsd: number | null;
 };
@@ -22,13 +27,19 @@ export const modelTests = {
   quote: (input: VideoInput) => request<Offer>(base + "/quote", { method: "POST", body: JSON.stringify(input) }, true),
   confirm: (input: VideoInput, token: string) => request<{ id: string }>(base + "/run",
     { method: "POST", body: JSON.stringify({ input, token, confirmPaid: true }) }, true, false, false),
+  checkStatus: (id: string) => request<Diagnostic>(base + "/" + encodeURIComponent(id) + "/check-status",
+    { method: "POST", cache: "no-store" }, true, false, false),
+  retryQuote: (id: string, input: VideoInput) => request<Offer>(base + "/" + encodeURIComponent(id) + "/retry-quote",
+    { method: "POST", body: JSON.stringify(input) }, true),
+  statement: (id: string, billedUsd: number | null) => request<{ billedUsd: number | null }>(
+    base + "/" + encodeURIComponent(id) + "/statement", { method: "PUT", body: JSON.stringify({ billedUsd }) }, true),
   review: (id: string, review: Review) => request<Review>(base + "/" + encodeURIComponent(id) + "/rating",
     { method: "PUT", body: JSON.stringify(review) }, true),
   video: (id: string, download = false) => API_URL + base + "/" + encodeURIComponent(id) + "/video" + (download ? "?download=true" : ""),
 };
 
 export const usd = (value: number) => value.toLocaleString("en-US", {
-  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 4,
+  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
 });
 export function economics(cost: number, markup: number) {
   const sale = Math.round(cost * (100 + markup) + 1e-8) / 100;
