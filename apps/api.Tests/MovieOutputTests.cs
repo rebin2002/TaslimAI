@@ -34,7 +34,7 @@ public sealed class MovieOutputTests
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
             ["ProviderRouting:Seedance:ApiKey"]="seed-test",["SAND_API_KEY"]="sand-test" }).Build();
         var adapter = new SeedanceMovieVideoProvider(client,config,Options.Create(new MovieVideoOptions { Enabled=true }),recorder);
-        Assert.Equal(7, MovieOutputProfile.All.Length);
+        Assert.Equal(8, MovieOutputProfile.All.Length);
         foreach (var profile in MovieOutputProfile.All)
         {
             var provider = adapter.ForModel(profile);
@@ -58,7 +58,22 @@ public sealed class MovieOutputTests
             await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(req with {
                 Operation=MovieStudioOperations.SceneClip },default));
         }
-        Assert.Equal(7,recorder.Posts.Count);
+        Assert.Equal(8,recorder.Posts.Count);
+    }
+
+    [Fact]
+    public void Flash_26_quotes_regular_native_rates_before_owner_markup()
+    {
+        var flash = MovieOutputProfile.Find("sd26flash")!;
+        Assert.Equal("dreamina-seedance-2-6-flash-261215", flash.Model);
+        Assert.True(flash.Supports(4, "9:16", "480p"));
+        Assert.True(flash.Supports(30, "16:9", "1080p"));
+        Assert.False(flash.Supports(31, "16:9", "720p"));
+        Assert.False(flash.Supports(5, "16:9", "2160p"));
+        Assert.Equal(.249808m, flash.Price(new(5,"480p","480p","Fast","native"),2m).MaximumAmountUsd);
+        Assert.Equal(.5076m, flash.Price(new(5,"720p","720p","Standard","native"),2m).MaximumAmountUsd);
+        Assert.Equal(1.0206m, flash.Price(new(5,"1080p","1080p","Cinematic","native"),2m).MaximumAmountUsd);
+        Assert.False(flash.Price(new(5,"720p","720p","Fast","native"),.45m).IsEstimated);
     }
 
     [Fact]

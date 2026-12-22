@@ -34,6 +34,27 @@ it("hides the form for nonowners", async () => {
   expect(host.querySelector("textarea")).toBeNull();
   expect(host.textContent).toContain("Only the configured platform owner");
 });
+it("selects all eight configured models including 2.6 Flash for a free cost review", async () => {
+  const flash = { ...data.models[0], id: "dreamina-seedance-2-6-flash-261215", name: "Seedance 2.6 Flash", perSecond: .10152 };
+  const models = [...data.models, ...Array.from({length: 5}, (_, i) => ({
+    ...data.models[0], id: "fixture-" + i, name: "Model " + i,
+  })), flash];
+  vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, models });
+  const quote = vi.spyOn(modelTests, "quote").mockResolvedValue({
+    id: "all", token: "preview", expiresUtc: "2026-12-22T20:00:00Z",
+    charges: models.map(m => ({ id: m.id, estimate: m.perSecond * 5, reserve: m.perSecond * 5 })),
+  });
+  const send = vi.spyOn(modelTests, "confirm");
+  await act(async () => root.render(<ModelTestingCenter />));
+  await click("Use action example");
+  await click("Select all");
+  expect(host.textContent).toContain("Models · 8 selected");
+  expect(host.textContent).toContain("Seedance 2.6 Flash");
+  expect(host.textContent).toContain("$0.5076");
+  await click("Review costs");
+  expect(quote).toHaveBeenCalledWith(expect.objectContaining({ models: models.map(m => m.id) }));
+  expect(send).not.toHaveBeenCalled();
+});
 it("keeps review free and makes a single explicit, quoted confirmation", async () => {
   vi.spyOn(modelTests, "list").mockResolvedValue(data);
   const quote = vi.spyOn(modelTests,"quote").mockResolvedValue({

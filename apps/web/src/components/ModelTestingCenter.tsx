@@ -101,7 +101,7 @@ export function ModelTestingCenter() {
     <header className={s.hero}>
       <div><span className={s.tag}><LockKeyhole size={13} /> Owner only</span>
         <h1>AI Model Testing Center</h1>
-        <p>Compare one prompt across video models. Customer settings stay unchanged.</p>
+        <p>Compare one prompt across video models. Estimates use regular provider rates before discounts. Customer settings stay unchanged.</p>
       </div>
       <div className={s.budget}>
         <span>Test reservations today · UTC</span>
