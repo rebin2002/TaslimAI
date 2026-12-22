@@ -28,6 +28,46 @@ afterEach(() => {
 });
 const button = (name: string) => [...host.querySelectorAll("button")].find(b => b.textContent === name)!;
 const click = async (name: string) => { await act(async () => button(name).click()); };
+it("looks up a stopped receipt without quoting, and isolates a paid retry to one model", async () => {
+  vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, runs: [{
+    id: "past", startedAt: "2026-12-21T20:00:00Z", seconds: 8, ratio: "9:16", audio: false, promptId: "fingerprint",
+    clips: [{ id: "stopped", modelKey: "a", phase: "failed", rating: null, tokens: null, error: "generation",
+      canCheck: true, canRetry: true, elapsedMs: 10000, seconds: null, usageUsd: null,
+      charge: { id: "a", estimate: .6048, reserve: .67 } }],
+  }] });
+  const check = vi.spyOn(modelTests, "checkStatus").mockResolvedValue({
+    status: "failed", category: "Time limit", code: "generation_timeout", explanation: "Time elapsed.",
+    advice: "Check the queue.", billedUsd: 0, checkedAt: "2026-12-22T18:00:00Z", canRetry: true,
+  });
+  const quote = vi.spyOn(modelTests, "retryQuote").mockResolvedValue({
+    id: "next", token: "single", expiresUtc: "2026-12-22T18:05:00Z",
+    charges: [{ id: "a", estimate: .6048, reserve: .67 }],
+  });
+  const send = vi.spyOn(modelTests, "confirm").mockResolvedValue({ id: "next" });
+  await act(async () => root.render(<ModelTestingCenter />));
+  expect(host.querySelector("article")?.textContent).toContain("Unconfirmed");
+  expect(host.querySelector("article")?.textContent).not.toContain("Gross profit");
+  await click("Check original status");
+  expect(check).toHaveBeenCalledWith("stopped");
+  expect(host.querySelector("article")?.textContent).toContain("generation_timeout");
+  expect(host.querySelector("article")?.textContent).toContain("$0.00");
+  expect(quote).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  await click("Blind review");
+  expect(host.textContent).not.toContain("generation_timeout");
+  await click("Reveal models");
+  await click("Use action example");
+  await click("Select all");
+  await click("Prepare paid retry");
+  expect(host.textContent).toContain("First only");
+  await click("Review retry cost");
+  expect(quote).toHaveBeenCalledWith("stopped", expect.objectContaining({ models: ["a"], seconds: 8, ratio: "9:16", audio: false }));
+  expect(send).not.toHaveBeenCalled();
+  await click("Confirm paid retry");
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith(quote.mock.calls[0][1], "single");
+});
+
 it("hides the form for nonowners", async () => {
   vi.spyOn(modelTests, "list").mockRejectedValue(new ApiError(403, "Denied"));
   await act(async () => root.render(<ModelTestingCenter />));

@@ -23,6 +23,8 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
     private sealed class Simulated : HttpMessageHandler, IProviderUrlPolicy
     {
         public int Posts;
+        public int Gets;
+        public bool Failure;
         public List<string> Bodies { get; } = [];
         public Task EnsureSafeAsync(Uri uri, CancellationToken ct = default)
         {
@@ -44,6 +46,16 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
                 Posts++;
                 Bodies.Add(await request.Content!.ReadAsStringAsync(ct));
                 return new(HttpStatusCode.Accepted) { Content = JsonContent.Create(new { id = magi ? "987654321" : "job-123" }) };
+            }
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Gets++;
+            if (Failure)
+            {
+                Assert.EndsWith("/job-123", uri.AbsolutePath);
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new {
+                    id = "job-123", status = "failed", error = new { code = "OutputVideoSensitiveContentDetected",
+                        message = "original dialogue fixture-ark https://private-url.test" }
+                }) };
             }
             if (magi) return new(HttpStatusCode.OK) { Content = JsonContent.Create(new {
                 id = "987654321", status = "succeeded",
@@ -86,6 +98,95 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
             Assert.Equal(model.Estimate(5), model.Metered(result.Tokens, result.Duration));
         }
         Assert.Equal(7, net.Posts);
+    }
+
+    [Fact]
+    public async Task Original_failed_task_check_uses_only_saved_receipt_and_preserves_comparison()
+    {
+        using var net = new Simulated { Failure = true };
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            services.AddScoped(sp => new ModelTestProvider(new HttpClient(net, false), sp.GetRequiredService<IConfiguration>(), net))));
+        using var client = host.CreateClient();
+        using var scope = host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var auth = await RegisterAsync(client, $"test-receipt-{Guid.NewGuid():N}@example.com");
+        var config = host.Services.GetRequiredService<IConfiguration>();
+        config["Security:PlatformOwnerSubjectId"] = auth.User.Id.ToString("D");
+        config["ProviderRouting:Seedance:ApiKey"] = "fixture-ark";
+        await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, auth.User.Email);
+        var model = ModelTestProvider.Catalog.First(m => !m.Sand);
+        var input = new TestVideoInput("original dialogue", 5, "16:9", true, [model.Id]);
+        var quote = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", input);
+        var token = (await quote.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
+        var run = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/run", new { input, token, confirmPaid = true });
+        run.EnsureSuccessStatusCode();
+        var runId = (await run.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var row = await db.ProviderBenchmarkMeasurements.SingleAsync(m => m.ProviderBenchmarkRunId == runId);
+        var path = Root + "/" + row.Id;
+        var check = path + "/check-status";
+        Assert.Equal(HttpStatusCode.NotFound, (await SendWithCsrfAsync(client, HttpMethod.Post, check, new { })).StatusCode);
+        row.RecordedAt = DateTime.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+        using var refresh = host.Services.CreateScope();
+        await refresh.ServiceProvider.GetRequiredService<ModelTestLedger>().Refresh(row.Id, default);
+        await db.Entry(row).ReloadAsync();
+        var receipt = ModelTestLedger.Read(row);
+        Assert.Equal("failed", receipt.Phase);
+        Assert.Equal("OutputVideoSensitiveContentDetected", receipt.Diagnostic?.Code);
+        Assert.Null(receipt.Diagnostic?.BilledUsd);
+        var end = row.CompletedAt;
+        var reserved = row.EstimatedCostUsd;
+        // Simulate a retained result from the former, generic-error-only version.
+        row.MetricsJson = JsonSerializer.Serialize(new { Phase = "failed", Ticket = "job-123", Error = "generation" });
+        await db.SaveChangesAsync();
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(check, new { })).StatusCode);
+        using var other = host.CreateClient();
+        var otherAuth = await RegisterAsync(other, $"other-receipt-{Guid.NewGuid():N}@example.com");
+        await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, otherAuth.User.Email);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendWithCsrfAsync(other, HttpMethod.Post, check, new { })).StatusCode);
+        Assert.Equal(1, net.Gets);
+        var response = await SendWithCsrfAsync(client, HttpMethod.Post, check, new { ticket = "ignored" });
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(2, net.Gets);
+        await db.Entry(row).ReloadAsync();
+        Assert.Equal(end, row.CompletedAt);
+        Assert.Equal(reserved, row.EstimatedCostUsd);
+        Assert.Equal("job-123", ModelTestLedger.Read(row).Ticket);
+        Assert.DoesNotContain("private-url", row.MetricsJson!);
+        var history = await client.GetStringAsync(Root);
+        Assert.Contains("OutputVideoSensitiveContentDetected", history);
+        Assert.Contains("Content review", history);
+        Assert.DoesNotContain("job-123", history);
+        Assert.DoesNotContain("original dialogue", history);
+        Assert.DoesNotContain("fixture-ark", history);
+        (await SendWithCsrfAsync(client, HttpMethod.Put, path + "/statement", new { billedUsd = 0m })).EnsureSuccessStatusCode();
+        var retry = path + "/retry-quote";
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post, retry, input with { Prompt = "edited" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post, retry, input with { Models = [model.Id, "magi-2"] })).StatusCode);
+        (await SendWithCsrfAsync(client, HttpMethod.Post, retry, input)).EnsureSuccessStatusCode();
+        Assert.Equal(1, net.Posts);
+    }
+
+    [Theory]
+    [InlineData("insufficient_credits", "Billing")]
+    [InlineData("generation_timeout", "Time limit")]
+    [InlineData("content_policy_violation", "Content review")]
+    [InlineData("InternalServiceError", "Provider service")]
+    [InlineData("OtherServiceCode", "Generation")]
+    public void Failed_status_projects_safe_reason_and_only_explicit_billed_amount(string code, string category)
+    {
+        var body = JsonSerializer.SerializeToElement(new { error = new { code, message = "untrusted private data" }, billedUsd = 0m });
+        var result = ModelTestDiagnostic.Read(body, "failed");
+        Assert.Equal(category, result.Category);
+        Assert.Equal(code, result.Code);
+        Assert.Equal(0m, result.BilledUsd);
+        Assert.DoesNotContain("untrusted", JsonSerializer.Serialize(result));
+        Assert.False(ModelTestDiagnostic.Read(body, "running").CanRetry);
+        var redacted = ModelTestDiagnostic.Read(JsonSerializer.SerializeToElement(new { code = "sk-never-return", cost = .2m }), "unknown");
+        Assert.Null(redacted.Code);
+        Assert.Null(redacted.BilledUsd);
+        Assert.False(redacted.CanRetry);
     }
 
     [Fact]

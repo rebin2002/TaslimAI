@@ -13,7 +13,7 @@ public sealed record TestVideoRating(int Realism, int Motion, int Adherence, int
 public sealed record TestVideoCharge(string Id, decimal Estimate, decimal Reserve);
 public sealed record TestVideoQuote(Guid Id, Guid Actor, string Fingerprint, DateTime ExpiresUtc);
 public sealed record TestVideoState(string Phase, string? Ticket = null, string? Error = null,
-    long? Tokens = null, decimal? UsageUsd = null);
+    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null);
 
 public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, IDataProtectionProvider protection,
     ModelTestProvider provider, IFileStorageService storage, IServiceScopeFactory scopes)
@@ -41,6 +41,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
     // prices and reservation. A consumed comparison ID cannot cause another supplier POST.
     private static string Digest(object value) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
+    public static string ScenarioHash(TestVideoInput input) => Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio });
     private static string Fingerprint(TestVideoInput input) => Digest(new { input, prices = Prices(input) });
 
     public (TestVideoQuote Quote, string Token) Issue(Guid actor, TestVideoInput input)
@@ -94,7 +95,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         var now = DateTime.UtcNow;
         var scenario = new ProviderBenchmarkScenario {
             Id = Guid.NewGuid(), ScenarioKey = "text-to-video", FixtureRevision = "1",
-            CharacteristicsHash = Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio }),
+            CharacteristicsHash = ScenarioHash(input),
             ShotType = "text-to-video", DurationSeconds = input.Seconds, AspectRatio = input.Ratio,
             ReferenceFrameCount = 0, HasNativeAudio = input.Audio, CreatedAt = now, UpdatedAt = now
         };
@@ -154,7 +155,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
                 ? new(null, "paused") : await channel.SubmitAsync(model, input, timeout.Token);
         }
         catch (Exception) { receipt = new(null, "unknown"); }
-        var data = new TestVideoState(receipt.Ticket == null ? "failed" : "queued", receipt.Ticket, receipt.Error);
+        var data = new TestVideoState(receipt.Ticket == null ? "failed" : "queued", receipt.Ticket, receipt.Error, Diagnostic: receipt.Diagnostic);
         m.MetricsJson = JsonSerializer.Serialize(data);
         m.RecordedAt = DateTime.UtcNow;
         if (receipt.Ticket == null) Finish(m, data);
@@ -193,7 +194,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(90));
                 var progress = await provider.PollAsync(model, state.Ticket, timeout.Token);
-                state = state with { Phase = progress.State, Error = progress.Error };
+                state = state with { Phase = progress.State, Error = progress.Error, Diagnostic = progress.Diagnostic };
                 if (progress.State == "failed") Finish(m, state);
                 if (progress.Url != null)
                 {

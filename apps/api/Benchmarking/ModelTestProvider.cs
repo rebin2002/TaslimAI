@@ -17,9 +17,9 @@ public sealed record TestVideoModel(string Id, string Name, decimal Rate)
 }
 
 public sealed record TestVideoInput(string Prompt, int Seconds, string Ratio, bool Audio, string[] Models);
-public sealed record TestSubmission(string? Ticket, string? Error = null);
+public sealed record TestSubmission(string? Ticket, string? Error = null, ModelTestDiagnostic? Diagnostic = null);
 public sealed record TestProgress(string State, string? Url = null, long? Tokens = null, int? Duration = null,
-    string? Error = null, long? LatencyMs = null);
+    string? Error = null, long? LatencyMs = null, ModelTestDiagnostic? Diagnostic = null);
 
 // Owner experiments only. Never registered with customer routing or the approved-frame pipeline.
 public sealed class ModelTestProvider(HttpClient client, IConfiguration config, IProviderUrlPolicy policy)
@@ -102,21 +102,35 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
         return new(null, code switch {
             401 or 403 => "access", 402 => "balance", 429 => "limited",
             400 or 404 or 422 => "rejected", _ => "unknown"
-        });
+        }, ModelTestDiagnostic.Read(body, code is 400 or 401 or 402 or 403 or 404 or 422 or 429 ? "rejected" : "unknown", code));
     }
 
-    public async Task<TestProgress> PollAsync(TestVideoModel model, string ticket, CancellationToken ct)
+    // No creation, output download or fallback submission is possible here.
+    private async Task<(JsonElement Body, ModelTestDiagnostic Diagnostic)> StatusAsync(
+        TestVideoModel model, string ticket, CancellationToken ct)
     {
         if (!ValidTicket(model, ticket) || !Catalog.Contains(model)) throw new InvalidDataException();
         using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint(model) + "/" + ticket);
         var (code, body) = await CallAsync(model, request, ct);
         if (code != 200 || Field(body,"id") != ticket ||
             (Field(body, "model") is { } actual && actual != model.Id)) throw new InvalidDataException();
-        switch (Field(body, "status"))
+        var status = Field(body, "status");
+        if (status is not ("queued" or "pending" or "running" or "processing" or "failed" or "canceled" or "cancelled" or "expired" or "succeeded"))
+            throw new InvalidDataException();
+        return (body, ModelTestDiagnostic.Read(body, status, ticket: ticket));
+    }
+
+    public async Task<ModelTestDiagnostic> InspectAsync(TestVideoModel model, string ticket, CancellationToken ct) =>
+        (await StatusAsync(model, ticket, ct)).Diagnostic;
+
+    public async Task<TestProgress> PollAsync(TestVideoModel model, string ticket, CancellationToken ct)
+    {
+        var (body, diagnostic) = await StatusAsync(model, ticket, ct);
+        switch (diagnostic.Status)
         {
             case "queued": case "pending": return new("queued");
             case "running": case "processing": return new("rendering");
-            case "failed": case "canceled": case "cancelled": case "expired": return new("failed", Error: "generation");
+            case "failed": case "canceled": case "cancelled": case "expired": return new("failed", Error: "generation", Diagnostic: diagnostic);
             case "succeeded":
                 if (!body.TryGetProperty(model.Sand ? "output" : "content", out var output)) throw new InvalidDataException();
                 var url = Field(output, model.Sand ? "videoUrl" : "video_url");
@@ -126,7 +140,7 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
                 var tokens = body.TryGetProperty("usage", out var usage) ? Number(usage, "completion_tokens") : null;
                 var latency = (Number(body, "updated_at") - Number(body, "created_at")) * 1000;
                 return new("saving", url, tokens, (int?)Number(spec, "duration"),
-                    LatencyMs: latency is > 0 and < 86400000 ? latency : null);
+                    LatencyMs: latency is > 0 and < 86400000 ? latency : null, Diagnostic: diagnostic);
             default: throw new InvalidDataException();
         }
     }

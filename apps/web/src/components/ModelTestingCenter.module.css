@@ -85,3 +85,10 @@
   .footer .actions,.footer button { width: 100%; }
   .page :is(textarea,select,input:not([type=checkbox])) { font-size: 1rem; }
 }
+.panel { scroll-margin-top: 6rem; }
+.setup fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.receipt,.diagnosis { display: grid; gap: .65rem; min-width: 0; overflow-wrap: anywhere; }
+.diagnosis { border-radius: .7rem; padding: 1rem; background: var(--ui-raised); border-inline-start: .24rem solid #c98f22; }
+.diagnosis code { width: fit-content; max-width: 100%; font-size: .8rem; padding: .3rem .55rem; border-radius: .38rem; background: var(--surface); }
+.diagnosis p { color: var(--ui-ink); font-size: .92rem; }
+.metrics dd { overflow-wrap: anywhere; }
