@@ -10,6 +10,14 @@ Open Account → Owner Admin Center → AI Model Testing Center. The server requ
 4. Confirm only if you want one paid submission per selected model. Never assume a failed or timed-out job was free. Check the provider dashboard before authorizing another run.
 5. The newest 30 comparisons appear in history. A background monitor checks existing receipts and stores MP4 files privately. Use blind review, ratings and optional provider statement costs to compare the outcomes. The markup simulator does not change public prices.
 
+## Prompt length
+
+The editor keeps the complete draft, including text beyond 5,000 Unicode code points. Expand the editor to inspect the ending. Shorten any over-limit prompt before reviewing costs. The same limits apply to new comparisons and paid retries. No request is split or truncated.
+
+The server publishes each model’s effective limit and rechecks it before reserving the batch and at submission. If a provider lowers a hard limit, set `OwnerModelTests__PromptLimits__<model-id>` to that positive integer. A malformed override blocks that model. Overrides cannot raise the 5,000-character ceiling.
+
+[Sand v2](https://platform.sand.ai/docs/create-generation/) permits 15,000 code points. [BytePlus](https://docs.byteplus.com/en/docs/modelark/create-video-generation-task-api) recommends 1,000 English words or 500 Chinese characters. The editor estimates these using Latin words and Han characters and shows a nonblocking advisory for Seedance.
+
 ## Release controls
 
 - Seedance 2.6 Flash uses `dreamina-seedance-2-6-flash-261215`. At 720p the regular rate is $4.70 per million tokens ($0.5076 for five seconds). An eight-model five-second test estimates $5.8216 before discounts. Enter the actual supplier charge separately if a promotion applies.

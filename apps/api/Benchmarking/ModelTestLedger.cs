@@ -81,6 +81,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
 
     public async Task<string?> Blocked(TestVideoInput input, CancellationToken ct)
     {
+        if (provider.PromptError(input) is { } error) return error;
         if (Paused()) return "Video generation is paused in Provider selection.";
         if (ModelTestProvider.Catalog.Any(m => input.Models.Contains(m.Id) && !Ready(m)))
             return "A selected provider or private clip storage is unavailable.";

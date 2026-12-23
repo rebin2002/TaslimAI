@@ -28,6 +28,60 @@ afterEach(() => {
 });
 const button = (name: string) => [...host.querySelectorAll("button")].find(b => b.textContent === name)!;
 const click = async (name: string) => { await act(async () => button(name).click()); };
+const setPrompt = async (value: string) => {
+  const area = host.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, value);
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  return area;
+};
+
+it("keeps long multilingual drafts intact, blocks overflow and quotes the exact 5,000 characters", async () => {
+  vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, maxPromptCharacters: 5000 });
+  const quote = vi.spyOn(modelTests, "quote").mockResolvedValue({
+    id: "q", token: "free", expiresUtc: "2026-12-23T00:00:00Z", charges: [],
+  });
+  const send = vi.spyOn(modelTests, "confirm");
+  await act(async () => root.render(<ModelTestingCenter />));
+  await click("Select all");
+  const full = "ب".repeat(4998) + "گ🎬";
+  const area = await setPrompt(full + "!");
+  expect(area.hasAttribute("maxlength")).toBe(false);
+  expect(area.value).toBe(full + "!");
+  expect(area.getAttribute("aria-invalid")).toBe("true");
+  expect(host.textContent).toContain("Remove 1 character");
+  expect(button("Review costs").disabled).toBe(true);
+  await click("Review costs");
+  expect(quote).not.toHaveBeenCalled();
+  await click("Expand");
+  expect(area.rows).toBe(24);
+  await click("Collapse");
+  expect(area.value).toBe(full + "!");
+  await setPrompt(full);
+  expect(host.textContent).toContain("5,000 / 5,000");
+  expect(area.getAttribute("aria-invalid")).toBe("false");
+  await click("Review costs");
+  expect(quote).toHaveBeenCalledWith(expect.objectContaining({ prompt: full }));
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("blocks only incompatible selections and treats Seedance writing advice as optional", async () => {
+  vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, models: [data.models[0], { ...data.models[1], promptLimit: 1200 }] });
+  await act(async () => root.render(<ModelTestingCenter />));
+  await click("Select all");
+  const area = await setPrompt("a ".repeat(1001));
+  expect(host.textContent).toContain("Second · Limit of 1,200");
+  expect(button("Review costs").disabled).toBe(true);
+  await act(async () => host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[1].click());
+  expect(host.textContent).toContain("Seedance recommends");
+  expect(button("Review costs").disabled).toBe(false);
+  expect(area.value).toBe("a ".repeat(1001));
+  await setPrompt("ب".repeat(1426));
+  expect(host.textContent).not.toContain("Seedance recommends");
+  expect(button("Review costs").disabled).toBe(false);
+});
+
 it("looks up a stopped receipt without quoting, and isolates a paid retry to one model", async () => {
   vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, runs: [{
     id: "past", startedAt: "2026-12-21T20:00:00Z", seconds: 8, ratio: "9:16", audio: false, promptId: "fingerprint",

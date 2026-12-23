@@ -40,6 +40,8 @@
 .column,.results,.clip,.review form { min-width: 0; display: grid; align-content: start; gap: .85rem; }
 .page :is(textarea,select,input:not([type=checkbox])) { background: var(--surface); color: inherit; border: 1px solid var(--line); padding: .65rem .7rem; border-radius: .58rem; font-size: .91rem; max-width: 100%; }
 .page textarea { width: 100%; line-height: 1.6; resize: vertical; min-height: 10.7rem; }
+.page textarea[rows="24"] { min-height: min(60vh, 35rem); }
+.page textarea[aria-invalid="true"] { border-color: #c98f22; }
 .options,.grid,.gallery,.metrics { display: grid; gap: .65rem; grid-template-columns: repeat(2,minmax(0,1fr)); }
 .options { grid-template-columns: repeat(3,minmax(0,1fr)); }
 .options label,.review label { display: grid; gap: .32rem; font-weight: 570; font-size: .83rem; }

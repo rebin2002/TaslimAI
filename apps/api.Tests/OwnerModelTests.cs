@@ -77,8 +77,11 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         config["SAND_API_KEY"] = "fixture-sand";
         using var http = new HttpClient(net);
         var provider = new ModelTestProvider(http, config, net);
-        var input = new TestVideoInput("original action", 5, "16:9", true, ModelTestProvider.Catalog.Select(m => m.Id).ToArray());
+        var input = new TestVideoInput(new string('a', 4998) + "گ🎬", 5, "16:9", true, ModelTestProvider.Catalog.Select(m => m.Id).ToArray());
         Assert.True(ModelTestProvider.Valid(input));
+        Assert.False(ModelTestProvider.Valid(input with { Prompt = input.Prompt + "!" }));
+        Assert.False(ModelTestProvider.Valid(input with { Prompt = new string(' ', 5000) }));
+        Assert.True(ModelTestProvider.Valid(input with { Prompt = new string('ب', 1426) }));
         Assert.Equal(8, input.Models.Distinct().Count());
         var charges = ModelTestLedger.Prices(input);
         Assert.Equal(5.8216m, charges.Sum(c => c.Estimate));
@@ -215,9 +218,16 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, auth.User.Email);
         config["ProviderRouting:Seedance:ApiKey"] = "fixture-ark";
         var overview = await client.GetFromJsonAsync<JsonElement>(Root);
+        Assert.Equal(5000, overview.GetProperty("maxPromptCharacters").GetInt32());
+        Assert.All(overview.GetProperty("models").EnumerateArray(), item => Assert.Equal(5000, item.GetProperty("promptLimit").GetInt32()));
         var models = overview.GetProperty("models").EnumerateArray().Select(m => m.GetProperty("id").GetString()!).ToArray();
         Assert.Equal(8, models.Length);
-        var all = new TestVideoInput("dialogue", 5, "16:9", true, models);
+        var all = new TestVideoInput(new string('ب', 5000), 5, "16:9", true, models);
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post,
+            Root + "/quote", all with { Prompt = all.Prompt + "!" })).StatusCode);
+        config["OwnerModelTests:PromptLimits:magi-2"] = "4999";
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", all)).StatusCode);
+        config["OwnerModelTests:PromptLimits:magi-2"] = "5000";
         var review = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", all);
         review.EnsureSuccessStatusCode();
         var prices = (await review.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("charges");
@@ -234,6 +244,9 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input, false)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input with { Audio = false }, true)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input with { Prompt = "different" }, true)).StatusCode);
+        config["OwnerModelTests:PromptLimits:magi-2"] = "10";
+        Assert.Equal(HttpStatusCode.BadRequest, (await Confirm(input, true)).StatusCode);
+        config["OwnerModelTests:PromptLimits:magi-2"] = "5000";
         Assert.Equal(0, net.Posts);
         (await Confirm(input, true)).EnsureSuccessStatusCode();
         (await Confirm(input, true)).EnsureSuccessStatusCode();
