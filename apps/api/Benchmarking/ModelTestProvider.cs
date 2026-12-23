@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using Taslim.Api.Files;
 
@@ -40,9 +41,37 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
     private string? Key(TestVideoModel model) => config[model.Sand ? "SAND_API_KEY" : "ProviderRouting:Seedance:ApiKey"];
     public bool Configured(TestVideoModel model) => !string.IsNullOrWhiteSpace(Key(model));
 
+    public const int MaxPromptCharacters = 5_000;
+    private const int MaxPromptUnits = 2 * MaxPromptCharacters;
+
+    // Count Unicode code points just like the editor. Preserve the original text for quotes and dispatch.
+    private static int Characters(string prompt) => prompt.EnumerateRunes().Count();
+
+    public int PromptLimit(TestVideoModel model)
+    {
+        // Sand v2 allows 15,000 code points. BytePlus publishes writing guidance, not a smaller hard cap.
+        var ceiling = Math.Min(MaxPromptCharacters, model.Sand ? 15_000 : MaxPromptCharacters);
+        var setting = config[$"OwnerModelTests:PromptLimits:{model.Id}"];
+        if (setting is null) return ceiling;
+        return int.TryParse(setting, out var limit) && limit > 0 ? Math.Min(limit, ceiling) : 0;
+    }
+
+    public string? PromptError(TestVideoInput input)
+    {
+        var count = Characters(input.Prompt);
+        foreach (var model in Catalog.Where(m => input.Models.Contains(m.Id)))
+        {
+            var limit = PromptLimit(model);
+            if (limit == 0) return $"Check the prompt limit configured for {model.Name}.";
+            if (count > limit) return $"{model.Name} accepts up to {limit} characters. Shorten the prompt or deselect this model.";
+        }
+        return null;
+    }
+
     public static bool Valid(TestVideoInput? input) =>
         input is { Seconds: 5 or 8 or 10, Ratio: "16:9" or "9:16", Models.Length: >= 1,
-            Prompt.Length: > 0 and <= 1000 } && !string.IsNullOrWhiteSpace(input.Prompt)
+            Prompt.Length: > 0 and <= MaxPromptUnits } && !string.IsNullOrWhiteSpace(input.Prompt)
+        && Characters(input.Prompt) <= MaxPromptCharacters
         && input.Models.Length <= Catalog.Length
         && !input.Prompt.Contains("--", StringComparison.Ordinal)
         && input.Models.Distinct(StringComparer.Ordinal).Count() == input.Models.Length
@@ -79,7 +108,8 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
 
     public async Task<TestSubmission> SubmitAsync(TestVideoModel model, TestVideoInput input, CancellationToken ct)
     {
-        if (!Valid(input) || !input.Models.Contains(model.Id) || !Catalog.Contains(model) || !Configured(model))
+        if (!Valid(input) || !input.Models.Contains(model.Id) || !Catalog.Contains(model) || !Configured(model)
+            || PromptError(input) != null)
             throw new InvalidOperationException();
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(model));
         request.Content = model.Sand

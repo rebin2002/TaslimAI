@@ -3,6 +3,7 @@ import { API_URL } from "./apiBase";
 
 export type VideoModel = {
   id: string; name: string; provider: string; resolution: string; configured: boolean; perSecond: number;
+  promptLimit?: number;
 };
 export type VideoInput = { prompt: string; seconds: number; ratio: string; audio: boolean; models: string[] };
 export type Charge = { id: string; estimate: number; reserve: number };
@@ -20,7 +21,7 @@ export type Clip = {
 export type Comparison = {
   id: string; startedAt: string; seconds: number; ratio: string; audio: boolean; promptId: string; clips: Clip[];
 };
-export type ModelOverview = { paused: boolean; budget: number; reserved: number; models: VideoModel[]; runs: Comparison[] };
+export type ModelOverview = { paused: boolean; budget: number; reserved: number; models: VideoModel[]; runs: Comparison[]; maxPromptCharacters?: number };
 const base = "/api/admin/owner/model-tests";
 export const modelTests = {
   list: (signal?: AbortSignal) => request<ModelOverview>(base, { signal, cache: "no-store" }),

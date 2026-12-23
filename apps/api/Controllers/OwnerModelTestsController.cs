@@ -74,8 +74,10 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             .AsSplitQuery().ToListAsync(ct);
         return Ok(new {
             paused = ledger.Paused(), budget = ledger.Budget, reserved = await ledger.ReservedToday(ct),
+            maxPromptCharacters = ModelTestProvider.MaxPromptCharacters,
             models = ModelTestProvider.Catalog.Select(m => new {
-                m.Id, m.Name, m.Provider, m.Resolution, configured = ledger.Ready(m), perSecond = m.Estimate(1)
+                m.Id, m.Name, m.Provider, m.Resolution, configured = ledger.Ready(m), perSecond = m.Estimate(1),
+                promptLimit = ledger.PromptLimit(m)
             }),
             runs = runs.Select(r => {
                 var scenario = r.Scenarios.Single();
@@ -153,7 +155,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Quote(TestVideoInput input, CancellationToken ct)
     {
-        if (!ModelTestProvider.Valid(input)) return Reject("Check the prompt, models and settings. Remove double hyphen flags.");
+        if (!ModelTestProvider.Valid(input)) return Reject($"Check the models and settings. Enter up to {ModelTestProvider.MaxPromptCharacters} characters without double hyphen flags.");
         if (await ledger.Blocked(input, ct) is { } reason) return Reject(reason);
         var offer = ledger.Issue(Actor, input);
         return Ok(new { offer.Quote.Id, offer.Quote.ExpiresUtc, offer.Token, charges = ModelTestLedger.Prices(input) });

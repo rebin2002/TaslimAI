@@ -10,6 +10,11 @@ import s from "./ModelTestingCenter.module.css";
 
 const example = "A photorealistic action sequence in a single continuous shot. An athletic man in a dark jacket sprints through a narrow rain-soaked city street at night. He vaults over the hood of a stationary black car, lands naturally on the wet asphalt and continues running. Water splashes beneath his shoes. The camera tracks alongside him at waist height, maintaining his facial identity throughout. Realistic body mechanics, natural gravity, accurate reflections, believable clothing movement, cinematic practical lighting, subtle handheld camera movement and realistic motion blur. Shot on a 35mm cinema lens. No slow motion or cuts.";
 const initial: VideoInput = { prompt: "", models: [], seconds: 5, ratio: "16:9", audio: true };
+const formatCount = (n: number) => n.toLocaleString("en-US");
+function seedanceGuidance(prompt: string) {
+  return (prompt.match(/\p{Script=Han}/gu)?.length ?? 0) > 500 ||
+    (prompt.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)?.length ?? 0) > 1000;
+}
 const message = (error: unknown) => error instanceof ApiError ? error.message : "Unable to reach the testing center.";
 const denied = (error: unknown) => error instanceof ApiError && [401,403].includes(error.status);
 
@@ -25,6 +30,7 @@ export function ModelTestingCenter() {
   const [selected, setSelected] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [blind, setBlind] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [markup, setMarkup] = useState(30);
   const running = useRef(false);
   const results = useRef<HTMLElement>(null);
@@ -94,8 +100,16 @@ export function ModelTestingCenter() {
   const estimate = chosen.reduce((total, m) => total + m.perSecond * input.seconds, 0);
   const run = data.runs.find(x => x.id === selected) ?? data.runs[0];
   const providers = Array.from(new Set(data.models.map(m => m.provider)));
+  // Keep the whole draft on paste. HTML maxLength silently clips text and counts UTF-16 units.
+  const limit = data.maxPromptCharacters ?? 5000;
+  const count = Array.from(input.prompt).length;
+  const over = count - limit;
+  const incompatible = chosen.filter(m => m.promptLimit === 0 || count > (m.promptLimit ?? limit));
+  const flags = input.prompt.includes("--");
+  const invalid = over > 0 || incompatible.length > 0 || flags;
+  const advise = !invalid && chosen.some(m => m.provider === "BytePlus") && seedanceGuidance(input.prompt);
   const allow = !data.paused && !!chosen.length && chosen.length === input.models.length && !!input.prompt.trim()
-    && !input.prompt.includes("--") && !loadError;
+    && !invalid && !loadError;
   const pending = data.runs.filter(r => r.clips.some(activeClip)).length;
 
   return <main lang="en" dir="ltr" className={s.page}>
@@ -125,12 +139,25 @@ export function ModelTestingCenter() {
       <fieldset disabled={busy || !!offer} className={s.setup}>
         <div className={s.column}>
           <div className={s.row}><h2><label htmlFor="video-prompt">Video prompt</label></h2>
-            {!retry && <button className={s.text} type="button" onClick={() => edit({ prompt: example })}>Use action example</button>}
+            <div className={s.actions}>
+              {!retry && <button className={s.text} type="button" onClick={() => edit({ prompt: example })}>Use action example</button>}
+              <button className={s.text} type="button" aria-expanded={expanded} aria-controls="video-prompt"
+                onClick={() => setExpanded(v => !v)}>{expanded ? "Collapse" : "Expand"}</button>
+            </div>
           </div>
-          <textarea id="video-prompt" dir="auto" rows={7} maxLength={1000} value={input.prompt}
+          <textarea id="video-prompt" dir="auto" rows={expanded ? 24 : 10} value={input.prompt}
+            aria-invalid={invalid} aria-describedby={invalid ? "prompt-count prompt-error" : "prompt-count"}
             onChange={e => edit({ prompt: e.target.value })} placeholder="Describe the action, camera movement and lighting…" />
-          <div className={s.row}><small>Text only · one clip per model</small><small>{input.prompt.length} / 1,000</small></div>
-          {input.prompt.includes("--") && <span role="alert">Remove double hyphen flags. Choose settings below.</span>}
+          <div className={s.row}><small>Text only · one clip per model</small>
+            <small id="prompt-count">{formatCount(count)} / {formatCount(limit)} characters</small></div>
+          {invalid && <div id="prompt-error" className={s.alert} role="alert">
+            {over > 0 && <span>Full draft kept. Remove {formatCount(over)} {over === 1 ? "character" : "characters"} before reviewing costs.</span>}
+            {incompatible.filter(m => (m.promptLimit ?? limit) < limit).map(m =>
+              <span key={m.id}>{m.name} · {m.promptLimit === 0 ? "Check the configured prompt limit or deselect this model."
+                : "Limit of " + formatCount(m.promptLimit!) + " characters. Shorten the prompt or deselect this model."}</span>)}
+            {flags && <span>Remove double hyphen flags. Choose settings below.</span>}
+          </div>}
+          {advise && <small role="status">Seedance recommends up to 1,000 English words or 500 Chinese characters. Longer prompts may lose detail. You can still continue.</small>}
           <fieldset disabled={!!retry} className={s.options}>
             <label>Length<select value={input.seconds} onChange={e => edit({ seconds: Number(e.target.value) })}>
               {[5,8,10].map(x => <option key={x} value={x}>{x} seconds</option>)}</select></label>
