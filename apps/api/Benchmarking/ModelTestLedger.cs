@@ -62,6 +62,8 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException) { return null; }
     }
 
+    public int PromptLimit(TestVideoModel model) => provider.PromptLimit(model);
+
     public bool Ready(TestVideoModel model) => provider.Configured(model) && storage is not UnconfiguredFileStorageService
         && config.GetValue("OwnerModelTests:Enabled", true);
     public bool Paused() => Paused(db);

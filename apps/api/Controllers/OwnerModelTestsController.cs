@@ -77,7 +77,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             maxPromptCharacters = ModelTestProvider.MaxPromptCharacters,
             models = ModelTestProvider.Catalog.Select(m => new {
                 m.Id, m.Name, m.Provider, m.Resolution, configured = ledger.Ready(m), perSecond = m.Estimate(1),
-                promptLimit = provider.PromptLimit(m)
+                promptLimit = ledger.PromptLimit(m)
             }),
             runs = runs.Select(r => {
                 var scenario = r.Scenarios.Single();
