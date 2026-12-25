@@ -12,6 +12,7 @@ const phases: Record<string,string> = {
 };
 const errors: Record<string,string> = {
   unknown: "Outcome uncertain. Check the provider dashboard before paying for another attempt.",
+  reference: "Audio upload failed. No video generation was submitted.",
   paused: "Paused before submission.", rejected: "Provider rejected the request. Check model access and prompt.",
   access: "Check this provider’s key and model permissions.", balance: "Check the provider’s available funds.",
   limited: "Provider request limit reached.", generation: "Provider stopped generation.",
@@ -85,7 +86,7 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
     <div ref={gallery} className={s.gallery}>
       {run.clips.map((clip,i) => {
         const model = models.find(m => m.id === clip.modelKey);
-        const title = blind ? "Clip " + String.fromCharCode(65 + i) : model?.name ?? clip.modelKey;
+        const title = blind ? "Clip " + String.fromCharCode(65 + i) : (model?.name ?? clip.modelKey) + (clip.voice ? " · " + clip.voice : "");
         const manual = clip.rating?.billedUsd ?? clip.statementUsd;
         const billed = clip.diagnostic?.billedUsd;
         const cost = manual ?? billed ?? clip.usageUsd ?? clip.charge.estimate;
@@ -104,6 +105,12 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
             <small>{!blind && model && model.resolution + " · "}{clip.elapsedMs != null ? (clip.elapsedMs / 1000).toFixed(1) + "s elapsed" : "Waiting for result"}</small>
             {clip.phase === "ready" && <a href={modelTests.video(clip.id, true)} className={s.text} download><Download size={16} /> MP4</a>}
           </div>
+          {clip.voice && !blind && <div className={s.column}>
+            <div className={s.row}><small>KurdishTTS V6 · Original Sorani reference</small>
+              <a href={modelTests.reference(clip.id, true)} className={s.text} download>WAV</a></div>
+            <audio aria-label={clip.voice + " reference"} className={s.speech} controls preload="none"
+              crossOrigin="use-credentials" src={modelTests.reference(clip.id)} />
+          </div>}
           {!blind && <>
             {clip.phase === "failed" || clip.phase === "ready" ? <ModelTestReceipt clip={clip}
               reload={reload} retryDisabled={retryDisabled || !model?.configured}

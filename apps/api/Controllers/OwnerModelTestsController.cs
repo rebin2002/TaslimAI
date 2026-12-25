@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
@@ -48,7 +49,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             && owned.Any(r => r.Id == m.ProviderBenchmarkRunId));
     }
 
-    private static bool RetryAllowed(TestVideoState state) => state.Phase == "failed" &&
+    private static bool RetryAllowed(TestVideoState state) => state.Voice == null && state.Phase == "failed" &&
         (state.Diagnostic?.CanRetry ?? state.Error is "generation" or "paused" or "rejected" or "access" or "balance" or "limited");
 
     private static object ResultFor(ProviderBenchmarkMeasurement m)
@@ -57,7 +58,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         var review = m.Evidence.SingleOrDefault(x => x.EvidenceKey == ModelTestLedger.RatingKey);
         var statement = m.Evidence.SingleOrDefault(x => x.EvidenceKey == StatementKey)?.PayloadJson;
         return new {
-            m.Id, m.ModelKey, data.Phase, data.Error, data.Tokens, data.UsageUsd, data.Diagnostic,
+            m.Id, m.ModelKey, data.Phase, data.Voice, data.Error, data.Tokens, data.UsageUsd, data.Diagnostic,
             canCheck = data.Ticket != null && (data.Phase is "failed" or "ready"), canRetry = RetryAllowed(data),
             statementUsd = statement == null ? null : JsonSerializer.Deserialize<TestStatement>(statement)?.BilledUsd,
             charge = JsonSerializer.Deserialize<TestVideoCharge>(m.ProvenanceJson!),
@@ -73,7 +74,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             .Include(x => x.Scenarios).ThenInclude(x => x.Measurements).ThenInclude(x => x.Evidence)
             .AsSplitQuery().ToListAsync(ct);
         return Ok(new {
-            paused = ledger.Paused(), budget = ledger.Budget, reserved = await ledger.ReservedToday(ct),
+            soraniReady = ledger.SoraniReady, paused = ledger.Paused(), budget = ledger.Budget, reserved = await ledger.ReservedToday(ct),
             maxPromptCharacters = ModelTestProvider.MaxPromptCharacters,
             models = ModelTestProvider.Catalog.Select(m => new {
                 m.Id, m.Name, m.Provider, m.Resolution, configured = ledger.Ready(m), perSecond = m.Estimate(1),
@@ -151,11 +152,54 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         return await Quote(input, ct);
     }
 
+    [HttpPost("sorani-preview")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Preview(SoraniPreviewInput input, [FromServices] ModelTestProvider provider,
+        [FromServices] IDataProtectionProvider protection, CancellationToken ct)
+    {
+        if (!ledger.SoraniReady || ledger.Paused()) return Reject("Sorani preview is unavailable or paused.");
+        if (!SoraniTrack.Known(input.Voice) || !SoraniTrack.ValidLine(input.Dialogue))
+            return Reject("Choose Zana or Bahar and enter up to 500 characters without bracket tags.");
+        try
+        {
+            var wav = await provider.PreviewSorani(input, ct);
+            var duration = SoraniTrack.Duration(wav);
+            if (duration <= 0) return Reject("KurdishTTS did not return a usable WAV file. No video was submitted.");
+            if (duration is < 2 or > 10) return Reject($"This recording is {duration:F2}s. Adjust the line to fit 2–10 seconds.");
+            var track = SoraniTrack.Issue(protection, Actor, input.Voice, wav);
+            return Ok(new { track, duration });
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode.HasValue)
+        {
+            return Reject($"KurdishTTS returned HTTP {(int)ex.StatusCode.Value}. Check the TTS key, voice access and quota. No video was submitted.");
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return Reject("Could not prepare the KurdishTTS preview. No video was submitted.");
+        }
+    }
+
+    [HttpGet("{id:guid}/reference")]
+    [Produces("audio/wav")]
+    public async Task<IActionResult> Reference(Guid id, [FromQuery] bool download, CancellationToken ct)
+    {
+        var owned = Owned();
+        var row = await db.ProviderBenchmarkMeasurements.AsNoTracking()
+            .SingleOrDefaultAsync(m => m.Id == id && owned.Any(r => r.Id == m.ProviderBenchmarkRunId), ct);
+        if (row == null || ModelTestLedger.Read(row).Voice is not { } voice || !SoraniTrack.Known(voice))
+            return NotFound();
+        var stream = await files.OpenReadAsync(ModelTestLedger.VoicePath(id), ct);
+        if (stream == null) return NotFound();
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        return File(stream, "audio/wav", download ? $"{voice}-{id:N}.wav" : null, enableRangeProcessing: stream.CanSeek);
+    }
+
     [HttpPost("quote")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Quote(TestVideoInput input, CancellationToken ct)
     {
         if (!ModelTestProvider.Valid(input)) return Reject($"Check the models and settings. Enter up to {ModelTestProvider.MaxPromptCharacters} characters without double hyphen flags.");
+        if (!ledger.ValidTrack(Actor, input)) return Reject("Sorani preview expired or changed. Prepare a new preview.");
         if (await ledger.Blocked(input, ct) is { } reason) return Reject(reason);
         var offer = ledger.Issue(Actor, input);
         return Ok(new { offer.Quote.Id, offer.Quote.ExpiresUtc, offer.Token, charges = ModelTestLedger.Prices(input) });

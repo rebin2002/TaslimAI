@@ -36,3 +36,12 @@ The server publishes each model’s effective limit and rechecks it before reser
 - The owner sees the provider status, a bounded error code when available, a local explanation and suggested action. Raw messages, task IDs and signed URLs remain private. A generic code may require supplier support.
 - A provider charge requires an explicit USD debit on the receipt. Otherwise it remains unconfirmed. For stopped clips use **Record a statement charge**. For playable clips use the rating form. A manual zero means a verified zero. Clearing the field removes the manual amount.
 - **Prepare paid retry** restores the model and settings. Supply the exact original prompt if it is no longer in the editor. The server checks its full fingerprint before issuing a fresh one-model quote. Only **Confirm paid retry** creates a new, separately budgeted comparison. Uncertain outcomes require reconciliation first.
+
+## Sorani reference tests
+
+Only the owner sees the separate MAGI-2 panel when the API service has KURDISH_TTS_KEY, SAND_API_KEY and private storage. Set keys on the server only. The standard eight-model comparison remains text-only.
+
+- Preview a plain Sorani line with Zana or Bahar. Preview uses KurdishTTS V6 character quota and sends no video request. Changing dialogue discards both previews. Use 2–10 seconds of audio, no longer than the selected shot.
+- The owner can play the exact WAV before reviewing the quote. The signed 30-minute preview binds the owner, voice and audio. Each five-minute video quote covers a single selected voice and the matching WAV. Confirm each paid shot separately.
+- After confirmation the API saves the reference privately, uploads it as a Sand asset and submits the visual direction with that audio reference. Keep the spoken line out of the visual direction when testing whether MAGI-2 follows the audio alone. There is no dubbing or lip-sync service. Failure to send a reference prevents the video submission.
+- Compare each saved WAV with the untouched generated MP4. A reference guides generation and does not guarantee an identical voice or exact synchronization. No automatic paid retries. Check uncertain receipts before another submission. The estimate covers MAGI-2, with speech deducted from the separate TTS allowance.

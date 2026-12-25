@@ -17,13 +17,13 @@ public sealed record TestVideoModel(string Id, string Name, decimal Rate)
         : tokens is > 0 and < 100000000 ? Rate * tokens / 1000000m : null;
 }
 
-public sealed record TestVideoInput(string Prompt, int Seconds, string Ratio, bool Audio, string[] Models);
+public sealed record TestVideoInput(string Prompt, int Seconds, string Ratio, bool Audio, string[] Models, SoraniTrack? Sorani = null);
 public sealed record TestSubmission(string? Ticket, string? Error = null, ModelTestDiagnostic? Diagnostic = null);
 public sealed record TestProgress(string State, string? Url = null, long? Tokens = null, int? Duration = null,
     string? Error = null, long? LatencyMs = null, ModelTestDiagnostic? Diagnostic = null);
 
 // Owner experiments only. Never registered with customer routing or the approved-frame pipeline.
-public sealed class ModelTestProvider(HttpClient client, IConfiguration config, IProviderUrlPolicy policy)
+public sealed partial class ModelTestProvider(HttpClient client, IConfiguration config, IProviderUrlPolicy policy)
 {
     // 2026-12-22. BytePlus USD per million output tokens, without video input.
     // Sand AI real-time USD per generated second. These are list prices, before discounts.
@@ -72,6 +72,9 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
         input is { Seconds: 5 or 8 or 10, Ratio: "16:9" or "9:16", Models.Length: >= 1,
             Prompt.Length: > 0 and <= MaxPromptUnits } && !string.IsNullOrWhiteSpace(input.Prompt)
         && Characters(input.Prompt) <= MaxPromptCharacters
+        && (input.Sorani is null || (input.Audio && input.Models is ["magi-2"]
+            && SoraniTrack.Known(input.Sorani.Voice) && input.Sorani.Proof is { Length: > 0 and <= 2048 }
+            && SoraniTrack.Duration(input.Sorani.Wav) is >= 2 and var duration && duration <= input.Seconds))
         && input.Models.Length <= Catalog.Length
         && !input.Prompt.Contains("--", StringComparison.Ordinal)
         && input.Models.Distinct(StringComparer.Ordinal).Count() == input.Models.Length
@@ -111,10 +114,19 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
         if (!Valid(input) || !input.Models.Contains(model.Id) || !Catalog.Contains(model) || !Configured(model)
             || PromptError(input) != null)
             throw new InvalidOperationException();
+        var parts = new List<object> { new { type = "text", text = input.Prompt } };
+        if (input.Sorani is { } track)
+        {
+            string? assetId;
+            try { assetId = await UploadTrack(model, track.Wav, ct); }
+            catch (Exception) { return new(null, "reference"); }
+            if (assetId == null) return new(null, "reference");
+            parts.Add(new { type = "reference_audio", audio = new { assetId } });
+        }
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(model));
         request.Content = model.Sand
             ? JsonContent.Create(new {
-                model = model.Id, parts = new[] { new { type = "text", text = input.Prompt } },
+                model = model.Id, parts,
                 duration = input.Seconds, aspectRatio = input.Ratio, resolution = model.Resolution,
                 generateAudio = input.Audio, enhancePrompt = false
             })
@@ -123,7 +135,8 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
                 duration = input.Seconds, ratio = input.Ratio, resolution = model.Resolution, generate_audio = input.Audio
             });
         var (code, body) = await CallAsync(model, request, ct);
-        if (code is >= 200 and < 300 && Field(body, "id") is { } id && ValidTicket(model, id)) return new(id);
+        var id = Field(body, "id") ?? (model.Sand ? Number(body, "id")?.ToString(CultureInfo.InvariantCulture) : null);
+        if (code is >= 200 and < 300 && id != null && ValidTicket(model, id)) return new(id);
         // Sand may have accepted a job even when the create response was an error.
         if (model.Sand && body.ValueKind == JsonValueKind.Object)
         {
@@ -144,7 +157,7 @@ public sealed class ModelTestProvider(HttpClient client, IConfiguration config, 
         if (!ValidTicket(model, ticket) || !Catalog.Contains(model)) throw new InvalidDataException();
         using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint(model) + "/" + ticket);
         var (code, body) = await CallAsync(model, request, ct);
-        if (code != 200 || Field(body,"id") != ticket ||
+        if (code != 200 || (Field(body, "id") ?? (model.Sand ? Number(body, "id")?.ToString(CultureInfo.InvariantCulture) : null)) != ticket ||
             (Field(body, "model") is { } actual && actual != model.Id)) throw new InvalidDataException();
         var status = Field(body, "status");
         if (status is not ("queued" or "pending" or "running" or "processing" or "failed" or "canceled" or "cancelled" or "expired" or "succeeded"))

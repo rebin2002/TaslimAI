@@ -13,7 +13,7 @@ public sealed record TestVideoRating(int Realism, int Motion, int Adherence, int
 public sealed record TestVideoCharge(string Id, decimal Estimate, decimal Reserve);
 public sealed record TestVideoQuote(Guid Id, Guid Actor, string Fingerprint, DateTime ExpiresUtc);
 public sealed record TestVideoState(string Phase, string? Ticket = null, string? Error = null,
-    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null);
+    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null, string? Voice = null);
 
 public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, IDataProtectionProvider protection,
     ModelTestProvider provider, IFileStorageService storage, IServiceScopeFactory scopes)
@@ -23,6 +23,11 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
     private readonly IDataProtector signer = protection.CreateProtector("Taslim.OwnerVideoTest.Quote.v1");
     public decimal Budget => Math.Clamp(config.GetValue("OwnerModelTests:DailyLimitUsd", 30m), 0m, 10000m);
     public static string PathFor(Guid id) => $"private/owner-model-tests/{id:N}.mp4";
+    public static string VoicePath(Guid id) => $"private/owner-model-tests/{id:N}.wav";
+    public bool SoraniReady => provider.HasSorani && Ready(ModelTestProvider.Catalog.Single(m => m.Sand));
+    public bool ValidTrack(Guid actor, TestVideoInput input) => input.Sorani == null ||
+        (SoraniReady && input.Sorani.Matches(protection, actor));
+
     public static string OwnerKey(Guid actor) => $"{Definition}/{actor:N}/";
 
     public static TestVideoState Read(ProviderBenchmarkMeasurement m) =>
@@ -41,7 +46,10 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
     // prices and reservation. A consumed comparison ID cannot cause another supplier POST.
     private static string Digest(object value) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
-    public static string ScenarioHash(TestVideoInput input) => Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio });
+    public static string ScenarioHash(TestVideoInput input) =>
+        input.Sorani is { } track
+            ? Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio, track.Voice, track.Wav })
+            : Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio });
     private static string Fingerprint(TestVideoInput input) => Digest(new { input, prices = Prices(input) });
 
     public (TestVideoQuote Quote, string Token) Issue(Guid actor, TestVideoInput input)
@@ -94,10 +102,11 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
 
     public async Task<string?> Start(TestVideoQuote quote, TestVideoInput input, CancellationToken ct)
     {
+        if (!ValidTrack(quote.Actor, input)) return "Preview the Sorani voice again before confirming.";
         var runKey = OwnerKey(quote.Actor) + quote.Id.ToString("N");
         var now = DateTime.UtcNow;
         var scenario = new ProviderBenchmarkScenario {
-            Id = Guid.NewGuid(), ScenarioKey = "text-to-video", FixtureRevision = "1",
+            Id = Guid.NewGuid(), ScenarioKey = input.Sorani == null ? "text-to-video" : "sorani-audio-reference", FixtureRevision = "1",
             CharacteristicsHash = ScenarioHash(input),
             ShotType = "text-to-video", DurationSeconds = input.Seconds, AspectRatio = input.Ratio,
             ReferenceFrameCount = 0, HasNativeAudio = input.Audio, CreatedAt = now, UpdatedAt = now
@@ -115,7 +124,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
                 ModelKey = model.Id, ProviderKey = model.Provider, StartedAt = now, RecordedAt = now,
                 AttemptNumber = 1, Status = Status.Pending, EstimatedCostUsd = price.Reserve,
                 ProvenanceJson = JsonSerializer.Serialize(price),
-                MetricsJson = JsonSerializer.Serialize(new TestVideoState("submitting"))
+                MetricsJson = JsonSerializer.Serialize(new TestVideoState("submitting", Voice: input.Sorani?.Voice))
             });
         }
 
@@ -153,12 +162,17 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         TestSubmission receipt;
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(input.Sorani == null ? 25 : 55));
+            if (input.Sorani is { } track)
+            {
+                await using var audio = new MemoryStream(track.Wav, writable: false);
+                await services.GetRequiredService<IFileStorageService>().StoreAsync(VoicePath(id), audio, timeout.Token);
+            }
             receipt = Paused(context)
                 ? new(null, "paused") : await channel.SubmitAsync(model, input, timeout.Token);
         }
         catch (Exception) { receipt = new(null, "unknown"); }
-        var data = new TestVideoState(receipt.Ticket == null ? "failed" : "queued", receipt.Ticket, receipt.Error, Diagnostic: receipt.Diagnostic);
+        var data = new TestVideoState(receipt.Ticket == null ? "failed" : "queued", receipt.Ticket, receipt.Error, Diagnostic: receipt.Diagnostic, Voice: input.Sorani?.Voice);
         m.MetricsJson = JsonSerializer.Serialize(data);
         m.RecordedAt = DateTime.UtcNow;
         if (receipt.Ticket == null) Finish(m, data);
