@@ -10,6 +10,8 @@ public static class SoraniTiming
     private const int MaxVideoBytes = 64 * 1024 * 1024;
     private static readonly SemaphoreSlim Slot = new(1, 1);
     public static string Output(Guid id) => $"private/owner-model-tests/{id:N}-method2-v1.mp4";
+    // Keep previews distinct, including on retries after a crash between storage and ledger updates.
+    public static string PartialOutput(Guid id) => $"private/owner-model-tests/{id:N}-method2-partial-v1.mp4";
 
     public static async Task<string> PrepareAsync(IFileStorageService storage, Guid id, CancellationToken ct)
     {
@@ -22,6 +24,7 @@ public static class SoraniTiming
             try
             {
                 if (await storage.ExistsAsync(Output(id), token)) return "ready";
+                if (await storage.ExistsAsync(PartialOutput(id), token)) return "partial";
                 var dir = Directory.CreateTempSubdirectory("taslim-timing-");
                 try
                 {
@@ -30,11 +33,11 @@ public static class SoraniTiming
                     await StageAsync(storage, ModelTestLedger.VoicePath(id), Path.Combine(dir.FullName, "voice.wav"),
                         SoraniTrack.MaxBytes, token);
                     var code = await RunAsync(dir.FullName, token);
-                    if (code != 0) return code == 2 ? "review" : "unavailable";
+                    if (code is not (0 or 3)) return code == 2 ? "review" : "unavailable";
                     await using var result = File.OpenRead(Path.Combine(dir.FullName, "timed.mp4"));
                     if (result.Length is < 1024 or > MaxVideoBytes + 1024 * 1024) return "unavailable";
-                    await storage.StoreAsync(Output(id), result, token);
-                    return "ready";
+                    await storage.StoreAsync(code == 3 ? PartialOutput(id) : Output(id), result, token);
+                    return code == 3 ? "partial" : "ready";
                 }
                 finally { dir.Delete(recursive: true); }
             }

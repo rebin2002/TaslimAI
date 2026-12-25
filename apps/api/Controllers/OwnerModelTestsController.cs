@@ -227,11 +227,13 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         var timing = await SoraniTiming.PrepareAsync(files, id, ct);
         await db.Entry(row).ReloadAsync(ct);
         var current = ModelTestLedger.Read(row);
-        if (timing == "ready" || current.Timing != "ready")
+        if (timing == "ready" || (current.Timing != "ready" &&
+            (timing == "partial" || current.Timing != "partial")))
         {
             row.MetricsJson = JsonSerializer.Serialize(current with { Timing = timing });
             await db.SaveChangesAsync(ct);
         }
+        else timing = current.Timing!;
         return Ok(new { timing });
     }
 
@@ -240,12 +242,16 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
     public async Task<IActionResult> TimedVideo(Guid id, [FromQuery] bool download, CancellationToken ct)
     {
         var row = await Results(id).AsNoTracking().SingleOrDefaultAsync(m => m.ModelKey == "magi-2", ct);
-        if (row == null || ModelTestLedger.Read(row) is not { Voice: "Zana" or "Bahar", Timing: "ready" })
+        if (row == null) return NotFound();
+        var state = ModelTestLedger.Read(row);
+        if (state is not { Voice: "Zana" or "Bahar", Timing: "ready" or "partial" })
             return NotFound();
-        var stream = await files.OpenReadAsync(SoraniTiming.Output(id), ct);
+        var preview = state.Timing == "partial";
+        var stream = await files.OpenReadAsync(preview ? SoraniTiming.PartialOutput(id) : SoraniTiming.Output(id), ct);
         if (stream == null) return NotFound();
         Response.Headers["X-Content-Type-Options"] = "nosniff";
-        return File(stream, "video/mp4", download ? $"method-2-{ModelTestLedger.Read(row).Voice}-{id:N}.mp4" : null,
+        var label = preview ? "method-2-partial" : "method-2";
+        return File(stream, "video/mp4", download ? $"{label}-{state.Voice}-{id:N}.mp4" : null,
             enableRangeProcessing: stream.CanSeek);
     }
 

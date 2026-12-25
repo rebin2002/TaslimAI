@@ -70,11 +70,11 @@ def spectrum(samples):
     return span, levels[span], energy
 
 
-def match(ref, native):
+def match(ref, native, *, ending=False):
     """Monotonic dynamic time warping. Return matched 10 ms positions."""
     x, a, energy = spectrum(ref)
     y, b, _ = spectrum(native)
-    if not 0.60 < len(x) / len(y) < 1.65:
+    if not ending and not 0.60 < len(x) / len(y) < 1.65:
         raise Mismatch()
     sq = (a*a).sum(1)[:, None] + (b*b).sum(1)[None, :] - 2 * (a @ b.T)
     dist = np.sqrt(np.maximum(sq, 0) / a.shape[1])
@@ -82,7 +82,11 @@ def match(ref, native):
     # the running cost. Vectorize a row to bound worker CPU time.
     skip = 2.0
     dp = np.full((len(a)+1, len(b)+1), np.inf)
+    # For an ending, skip any unmatched generated prefix without assigning
+    # its sounds to the first word. Still require the path to reach both ends.
     dp[0, 0] = 0
+    if ending:
+        dp[0, :] = 0
     for i, row in enumerate(dist):
         start = np.minimum(dp[i, :-1], dp[i, 1:] + skip) + row
         cost = np.cumsum(row + skip)
@@ -95,7 +99,8 @@ def match(ref, native):
                       (dp[i, j-1]+skip, i, j-1))
     r, g, errors = np.array(pairs[::-1]).T
     voiced = energy[r.astype(int)] > -28
-    if np.mean(errors[voiced]) > 12 or np.percentile(errors[voiced], 90) > 17:
+    mean_limit, tail_limit = (9, 13) if ending else (12, 17)
+    if np.mean(errors[voiced]) > mean_limit or np.percentile(errors[voiced], 90) > tail_limit:
         raise Mismatch()
     return r.astype(int), g.astype(int), energy, voiced
 
@@ -203,6 +208,63 @@ def curve(times, g, target, energy, voiced, r, lip):
     return knots, t + shifts
 
 
+def recover_ending(ref, native, times):
+    """Preview only. A changed opening can still leave a well matched last phrase."""
+    size = round(times[-1] * RATE)
+    if len(ref) > size:
+        raise Mismatch()
+    _, _, energy = spectrum(ref)
+    speech = np.flatnonzero(energy > -38)
+    gap = np.diff(speech).argmax()
+    before, after = speech[gap:gap+2]
+    if after - before < 40 or (energy[:before+1] > -28).sum() < 20:
+        raise Mismatch()
+    split = (before + after) // 2
+    r, g, _, voiced = match(ref[split*HOP:], native, ending=True)
+    source = g[voiced] / 100 - .05
+    target = (r[voiced] + split) / 100
+    # Require substantial, distinct voiced evidence at a consistent rate.
+    # Don't rescue unrelated takes by simply stretching the entire track.
+    if (min(len(np.unique(g[voiced])), len(np.unique(r[voiced]))) < 50
+            or np.ptp(source) < .7 or np.ptp(target) < .7
+            or np.ptp(target) < .35 * (speech[-1]-speech[0]) / 100):
+        raise Mismatch()
+    slope, offset = np.polyfit(source, target, 1)
+    error = abs(slope * source + offset - target)
+    if not .75 < slope < 1.3 or np.percentile(error, 90) > .085:
+        raise Mismatch()
+    start, stop = source[0], source[-1]
+    if start < .25 or stop >= times[-2]:
+        raise Mismatch()
+    # Make room for the opening without dropping any words. Only remove
+    # near-silence before the matched phrase, keeping 45 ms either side.
+    signal = np.flatnonzero(np.abs(ref.astype(float)) >= 60)
+    pad = round(.045 * RATE)
+    needed = max(0, round((slope*start + offset - 1.25*start) * RATE))
+    keep = np.ones(len(ref), dtype=bool)
+    removed = min(needed, max(0, signal[0]-pad))
+    keep[:removed] = False
+    for k in np.flatnonzero(np.diff(signal) >= .19 * RATE):
+        lo, hi = signal[k:k+2]
+        if hi > (after+3)*HOP or removed >= needed:
+            break
+        length = min(needed-removed, hi-lo-2*pad)
+        keep[lo+pad:lo+pad+length] = False
+        removed += length
+    track = np.zeros(size, dtype="<i2")
+    track[:len(ref)-removed] = ref[keep]
+    # Lock both endpoints. Never freeze, reverse, or invent a frame.
+    knots = np.array([0, abs(times-start).argmin(), abs(times-stop).argmin(), len(times)-2])
+    points = times[knots].copy()
+    points[1:3] = slope*points[1:3] + offset - removed/RATE
+    if min(np.diff(knots)) < 1:
+        raise Mismatch()
+    rates = np.diff(points) / np.diff(times[knots])
+    if min(rates) < .60 or max(rates) > 2.15:
+        raise Mismatch()
+    return track, knots, points
+
+
 def filter_string(knots, positions):
     # Use a sum of ramps, avoiding deeply nested FFmpeg expressions.
     parts = []
@@ -219,9 +281,14 @@ def render():
     size = round(pts[-1] * unit * RATE)
     if len(ref) > size + RATE//4 or abs(len(native)-size) > RATE//4:
         raise Mismatch()
-    r, g, energy, voiced = match(ref, native)
-    track, target = place_audio(ref, size, r, g, voiced)
-    knots, times = curve(pts*unit, g, target, energy, voiced, r, lip_signal(len(hashes)))
+    try:
+        r, g, energy, voiced = match(ref, native)
+        track, target = place_audio(ref, size, r, g, voiced)
+        knots, times = curve(pts*unit, g, target, energy, voiced, r, lip_signal(len(hashes)))
+        partial = False
+    except Mismatch:
+        track, knots, times = recover_ending(ref, native, pts*unit)
+        partial = True
     track.tofile("aligned.pcm")
     timing = filter_string(knots, np.rint(times/unit).astype(int))
     run("ffmpeg", *media(VIDEO), "-f", "s16le", "-ar", str(RATE), "-ac", "1",
@@ -233,10 +300,12 @@ def render():
             or max(abs(out[knots]*tick-times)) > .002
             or abs(len(pcm(OUTPUT))-size) > RATE//20):
         raise Mismatch()
+    return partial
 
 
 if __name__ == "__main__":
     try:
-        render()
+        if render():
+            raise SystemExit(3)  # Validated, but only the ending could be aligned.
     except Mismatch:
         raise SystemExit(2)

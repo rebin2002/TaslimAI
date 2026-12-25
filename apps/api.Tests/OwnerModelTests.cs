@@ -272,9 +272,24 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         row.MetricsJson = JsonSerializer.Serialize(state with { Voice = "Bahar" });
         await db.SaveChangesAsync();
         var storage = scope.ServiceProvider.GetRequiredService<IFileStorageService>();
+        await using var partialCopy = new MemoryStream(new byte[] { 45, 67, 89 });
+        await storage.StoreAsync(SoraniTiming.PartialOutput(row.Id), partialCopy);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(timing)).StatusCode);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var preview = await SendWithCsrfAsync(client, HttpMethod.Post, timing, new { });
+            preview.EnsureSuccessStatusCode();
+            Assert.Equal("partial", (await preview.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("timing").GetString());
+        }
+        var download = await client.GetAsync(timing + "?download=true");
+        Assert.Contains("method-2-partial", download.Content.Headers.ContentDisposition!.ToString());
+        Assert.Equal(partialCopy.ToArray(), await download.Content.ReadAsByteArrayAsync());
+        Assert.Equal(12, (await client.GetByteArrayAsync(path + "/video")).Length);
+        Assert.Equal(1, net.Posts);
+        // A validated full match takes precedence over a partial preview.
         await using var copy = new MemoryStream(new byte[] { 12, 34, 56 });
         await storage.StoreAsync(SoraniTiming.Output(row.Id), copy);
-        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(timing)).StatusCode);
+        Assert.Equal(partialCopy.ToArray(), await client.GetByteArrayAsync(timing));
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(timing, new { })).StatusCode);
         for (var attempt = 0; attempt < 2; attempt++)
         {
