@@ -5,7 +5,9 @@ export type VideoModel = {
   id: string; name: string; provider: string; resolution: string; configured: boolean; perSecond: number;
   promptLimit?: number;
 };
-export type VideoInput = { prompt: string; seconds: number; ratio: string; audio: boolean; models: string[] };
+export type SoraniVoice = "Zana" | "Bahar";
+export type SoraniPreview = { track: { voice: SoraniVoice; wav: string; proof: string }; duration: number };
+export type VideoInput = { sorani?: SoraniPreview["track"]; prompt: string; seconds: number; ratio: string; audio: boolean; models: string[] };
 export type Charge = { id: string; estimate: number; reserve: number };
 export type Offer = { id: string; token: string; expiresUtc: string; charges: Charge[] };
 export type Review = { realism: number; motion: number; adherence: number; audio: number | null; billedUsd: number | null };
@@ -14,6 +16,7 @@ export type Diagnostic = {
   billedUsd: number | null; checkedAt: string; canRetry: boolean;
 };
 export type Clip = {
+  voice?: SoraniVoice | null;
   diagnostic?: Diagnostic | null; canCheck?: boolean; canRetry?: boolean; statementUsd?: number | null;
   id: string; modelKey: string; phase: string; charge: Charge; rating: Review | null;
   elapsedMs: number | null; error: string | null; tokens: number | null; seconds: number | null; usageUsd: number | null;
@@ -21,10 +24,13 @@ export type Clip = {
 export type Comparison = {
   id: string; startedAt: string; seconds: number; ratio: string; audio: boolean; promptId: string; clips: Clip[];
 };
-export type ModelOverview = { paused: boolean; budget: number; reserved: number; models: VideoModel[]; runs: Comparison[]; maxPromptCharacters?: number };
+export type ModelOverview = { soraniReady?: boolean; paused: boolean; budget: number; reserved: number; models: VideoModel[]; runs: Comparison[]; maxPromptCharacters?: number };
 const base = "/api/admin/owner/model-tests";
 export const modelTests = {
   list: (signal?: AbortSignal) => request<ModelOverview>(base, { signal, cache: "no-store" }),
+  previewSorani: (voice: SoraniVoice, dialogue: string) => request<SoraniPreview>(base + "/sorani-preview",
+    { method: "POST", cache: "no-store", body: JSON.stringify({ voice, dialogue }) }, true, false, false),
+  reference: (id: string, download = false) => API_URL + base + "/" + encodeURIComponent(id) + "/reference" + (download ? "?download=true" : ""),
   quote: (input: VideoInput) => request<Offer>(base + "/quote", { method: "POST", body: JSON.stringify(input) }, true),
   confirm: (input: VideoInput, token: string) => request<{ id: string }>(base + "/run",
     { method: "POST", body: JSON.stringify({ input, token, confirmPaid: true }) }, true, false, false),

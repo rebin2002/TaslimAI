@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Clapperboard, Eye, EyeOff, LockKeyhole, RefreshCw } from "lucide-react";
 import { ApiError } from "@/lib/api";
 import { activeClip, modelTests, usd, type ModelOverview, type Offer, type VideoInput } from "@/lib/modelTests";
+import { SoraniTestPanel } from "./SoraniTestPanel";
 import { ModelTestResults } from "./ModelTestResults";
 import s from "./ModelTestingCenter.module.css";
 
@@ -128,6 +129,14 @@ export function ModelTestingCenter() {
     </header>
     {loadError && <p className={s.alert} role="alert">{loadError}</p>}
     {data.paused && <p className={s.alert} role="alert">Video generation is paused in Provider selection. Saved results remain available.</p>}
+    {data.soraniReady && <SoraniTestPanel disabled={data.paused || !!loadError || busy || !!offer || !!retry}
+      model={data.models.find(m => m.id === "magi-2")} onDenied={() => setBlocked(true)}
+      onRecorded={id => {
+        setSelected(id);
+        setBlind(false);
+        reload();
+        results.current?.scrollIntoView?.({ block: "start" });
+      }} />}
     <section aria-label="New video comparison" className={s.panel}>
       {retry && <div className={s.notice}>
         <strong>Paid retry · {retry.title} only</strong>
@@ -218,7 +227,7 @@ export function ModelTestingCenter() {
         <h2 id="results-title">Comparisons {pending > 0 && <small> · {pending} in progress</small>}</h2>
         <div className={s.actions}>
           {run && <select aria-label="Recent tests" value={run.id} onChange={e => setSelected(e.target.value)}>
-            {data.runs.map(item => <option key={item.id} value={item.id}>{new Date(item.startedAt).toLocaleString()} · {item.clips.length} clips · {item.promptId}</option>)}
+            {data.runs.map(item => <option key={item.id} value={item.id}>{new Date(item.startedAt).toLocaleString()} · {!blind && item.clips[0]?.voice ? item.clips[0].voice : item.clips.length === 1 ? "1 clip" : item.clips.length + " clips"} · {item.promptId}</option>)}
           </select>}
           <button className={s.secondary} onClick={reload}><RefreshCw size={15} /> Refresh</button>
         </div>

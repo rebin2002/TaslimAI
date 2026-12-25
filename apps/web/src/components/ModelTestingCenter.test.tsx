@@ -193,3 +193,39 @@ it("resumes saved results without a new submission and hides prices during blind
   expect(send).not.toHaveBeenCalled();
   expect(economics(.40,30).margin).toBeCloseTo(23.08);
 });
+
+it("keeps Sorani references private, separate per voice, and behind explicit paid confirmation", async () => {
+  vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: () => "blob:example", revokeObjectURL: () => {} }));
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, soraniReady: true, models: [{ ...data.models[1], id: "magi-2" }] });
+  const prep = vi.spyOn(modelTests, "previewSorani").mockImplementation(async voice => ({
+    track: { voice, proof: voice + "-proof", wav: "Yg==" }, duration: 3.2,
+  }));
+  const quote = vi.spyOn(modelTests, "quote").mockResolvedValue({
+    id: "quote", token: "signed", expiresUtc: "2026-12-26T01:00:00Z", charges: [{ id: "magi-2", estimate: .4, reserve: .4 }],
+  });
+  const confirm = vi.spyOn(modelTests, "confirm").mockResolvedValue({ id: "result" });
+  await act(async () => root.render(<ModelTestingCenter />));
+  expect(button("Review Zana cost").disabled).toBe(true);
+  await click("Preview Zana");
+  await click("Bahar");
+  expect(button("Review Bahar cost").disabled).toBe(true);
+  await click("Preview Bahar");
+  expect(prep).toHaveBeenCalledTimes(2);
+  expect(quote).not.toHaveBeenCalled();
+  await click("Zana");
+  await click("Review Zana cost");
+  const input = quote.mock.calls[0][0];
+  expect(input.sorani?.voice).toBe("Zana");
+  expect(input.models).toEqual(["magi-2"]);
+  expect(input.prompt).not.toContain("ئەمڕۆ");
+  expect(confirm).not.toHaveBeenCalled();
+  await click("Confirm paid Zana test");
+  expect(confirm).toHaveBeenCalledWith(input, "signed");
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(button("Review Zana cost").disabled).toBe(true);
+  await click("Bahar");
+  expect(button("Review Bahar cost").disabled).toBe(false);
+  await setPrompt("سڵاو");
+  expect(button("Review Bahar cost").disabled).toBe(true);
+});

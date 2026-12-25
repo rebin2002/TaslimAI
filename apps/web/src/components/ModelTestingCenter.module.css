@@ -94,3 +94,10 @@
 .diagnosis code { width: fit-content; max-width: 100%; font-size: .8rem; padding: .3rem .55rem; border-radius: .38rem; background: var(--surface); }
 .diagnosis p { color: var(--ui-ink); font-size: .92rem; }
 .metrics dd { overflow-wrap: anywhere; }
+
+.sorani { min-width: 0; overflow-wrap: anywhere; }
+.sorani > summary { padding: 1rem clamp(1rem,2.5vw,1.7rem); color: var(--ui-ink); font-weight: 650; }
+.sorani > summary small { display: block; margin-top: .25rem; }
+.sorani[open] > summary { border-bottom: 1px solid var(--line); }
+.sorani textarea[lang="ckb"] { min-height: 5rem; font-size: 1.08rem; }
+.speech { width: 100%; max-width: 100%; }
