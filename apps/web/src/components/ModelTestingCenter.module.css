@@ -101,3 +101,8 @@
 .sorani[open] > summary { border-bottom: 1px solid var(--line); }
 .sorani textarea[lang="ckb"] { min-height: 5rem; font-size: 1.08rem; }
 .speech { width: 100%; max-width: 100%; }
+.gallery[data-sorani=true] { grid-template-columns: minmax(0, 52rem); justify-content: center; }
+.timingInfo { display: grid; gap: .48rem; padding: .9rem; background: var(--ui-raised); border-radius: .7rem; }
+.versions { display: flex; gap: .25rem; padding: .25rem; border-radius: .7rem; background: var(--ui-raised); }
+.versions button { flex: 1; padding: .55rem .4rem; color: var(--ui-muted); font-size: .87rem; font-weight: 600; border: 1px solid transparent; background: none; border-radius: .55rem; }
+.versions button[aria-pressed=true] { background: var(--ui-selected); color: var(--ui-ink); border-color: #568ec6; }

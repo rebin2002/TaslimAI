@@ -58,7 +58,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         var review = m.Evidence.SingleOrDefault(x => x.EvidenceKey == ModelTestLedger.RatingKey);
         var statement = m.Evidence.SingleOrDefault(x => x.EvidenceKey == StatementKey)?.PayloadJson;
         return new {
-            m.Id, m.ModelKey, data.Phase, data.Voice, data.Error, data.Tokens, data.UsageUsd, data.Diagnostic,
+            m.Id, m.ModelKey, data.Phase, data.Voice, data.Timing, data.Error, data.Tokens, data.UsageUsd, data.Diagnostic,
             canCheck = data.Ticket != null && (data.Phase is "failed" or "ready"), canRetry = RetryAllowed(data),
             statementUsd = statement == null ? null : JsonSerializer.Deserialize<TestStatement>(statement)?.BilledUsd,
             charge = JsonSerializer.Deserialize<TestVideoCharge>(m.ProvenanceJson!),
@@ -214,6 +214,39 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             return Reject("Review the current prompt and prices, then confirm the paid comparison.");
         if (await ledger.Start(quote, request.Input, ct) is { } reason) return Reject(reason);
         return Ok(new { quote.Id });
+    }
+
+    // Applies to earlier saved tests and free local retries. No request body,
+    // provider submission, budget reservation or customer routing.
+    [HttpPost("{id:guid}/method-2")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> PrepareTiming(Guid id, CancellationToken ct)
+    {
+        var row = await Results(id).SingleOrDefaultAsync(m => m.ModelKey == "magi-2", ct);
+        if (row == null || ModelTestLedger.Read(row).Voice is not ("Zana" or "Bahar")) return NotFound();
+        var timing = await SoraniTiming.PrepareAsync(files, id, ct);
+        await db.Entry(row).ReloadAsync(ct);
+        var current = ModelTestLedger.Read(row);
+        if (timing == "ready" || current.Timing != "ready")
+        {
+            row.MetricsJson = JsonSerializer.Serialize(current with { Timing = timing });
+            await db.SaveChangesAsync(ct);
+        }
+        return Ok(new { timing });
+    }
+
+    [HttpGet("{id:guid}/method-2")]
+    [Produces("video/mp4")]
+    public async Task<IActionResult> TimedVideo(Guid id, [FromQuery] bool download, CancellationToken ct)
+    {
+        var row = await Results(id).AsNoTracking().SingleOrDefaultAsync(m => m.ModelKey == "magi-2", ct);
+        if (row == null || ModelTestLedger.Read(row) is not { Voice: "Zana" or "Bahar", Timing: "ready" })
+            return NotFound();
+        var stream = await files.OpenReadAsync(SoraniTiming.Output(id), ct);
+        if (stream == null) return NotFound();
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        return File(stream, "video/mp4", download ? $"method-2-{ModelTestLedger.Read(row).Voice}-{id:N}.mp4" : null,
+            enableRangeProcessing: stream.CanSeek);
     }
 
     [HttpGet("{id:guid}/video")]

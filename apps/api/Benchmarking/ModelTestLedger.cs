@@ -13,7 +13,7 @@ public sealed record TestVideoRating(int Realism, int Motion, int Adherence, int
 public sealed record TestVideoCharge(string Id, decimal Estimate, decimal Reserve);
 public sealed record TestVideoQuote(Guid Id, Guid Actor, string Fingerprint, DateTime ExpiresUtc);
 public sealed record TestVideoState(string Phase, string? Ticket = null, string? Error = null,
-    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null, string? Voice = null);
+    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null, string? Voice = null, string? Timing = null);
 
 public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, IDataProtectionProvider protection,
     ModelTestProvider provider, IFileStorageService storage, IServiceScopeFactory scopes)
@@ -219,6 +219,9 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
                     m.OutputDurationMs = progress.Duration * 1000;
                     state = state with { Tokens = progress.Tokens, UsageUsd = model.Metered(progress.Tokens, progress.Duration) };
                     m.OutputBytes = await provider.SaveAsync(progress.Url, storage, PathFor(m.Id), timeout.Token);
+                    // A timing failure must never turn a successful provider render into a failed job.
+                    if (model.Sand && state.Voice is "Zana" or "Bahar")
+                        state = state with { Timing = await SoraniTiming.PrepareAsync(storage, id, ct) };
                     Finish(m, state with { Phase = "ready" });
                 }
             }
