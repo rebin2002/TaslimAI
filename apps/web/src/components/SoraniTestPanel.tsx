@@ -5,8 +5,8 @@ import { ApiError } from "@/lib/api";
 import { modelTests, usd, type Offer, type SoraniPreview, type SoraniVoice, type VideoInput, type VideoModel } from "@/lib/modelTests";
 import s from "./ModelTestingCenter.module.css";
 
-const direction = (voice: SoraniVoice) =>
-  `One continuous photorealistic close-up of a fictional 30-year-old Kurdish ${voice === "Zana" ? "man" : "woman"} from Erbil in a quiet apartment. Static eye-level camera, soft natural daylight, face centered, lips and teeth sharp. The person on camera speaks exactly the Sorani dialogue in the supplied audio reference. Keep the reference voice, words, pronunciation, pace and pauses. Synchronize the lips and jaw with the recording from the first sound to the final syllable. Look into the camera, then smile gently after the last word. Keep the face and teeth consistent. No other speakers, music, narration, subtitles, text or cuts.`;
+const direction = (voice: SoraniVoice, seconds: number, duration?: number) =>
+  `One continuous ${seconds}-second photorealistic close-up of a fictional 30-year-old Kurdish ${voice === "Zana" ? "man" : "woman"} from Erbil in a quiet apartment. Static eye-level camera, soft natural daylight, face centered, lips and teeth sharp. The person on camera speaks exactly the Sorani dialogue in the supplied audio reference once. ${duration ? `Start the ${duration.toFixed(2)}-second recording at the beginning of the shot and follow it at normal speed. ` : ""}Keep the reference voice, words, pronunciation, pace and pauses. Synchronize the lips and jaw with the recording from the first sound to the final syllable. Look into the camera. After the last word, stop talking, smile gently and listen silently for the rest of the shot. Keep the face and teeth consistent. No other speakers, music, narration, subtitles, text or cuts.`;
 
 function PreviewAudio({ preview }: { preview: SoraniPreview }) {
   const player = useRef<HTMLAudioElement>(null);
@@ -26,14 +26,14 @@ export function SoraniTestPanel({ model, disabled, onRecorded, onDenied }: {
   const [voice, setVoice] = useState<SoraniVoice>("Zana");
   const [dialogue, setDialogue] = useState("ئەمڕۆ کاتت هەیە؟ با پێکەوە بچین بۆ بازاڕ.");
   const [tracks, setTracks] = useState<Partial<Record<SoraniVoice, SoraniPreview>>>({});
-  const [customPrompt, setCustomPrompt] = useState<string>();
+  const [directions, setDirections] = useState<Partial<Record<SoraniVoice, string>>>({});
   const [seconds, setSeconds] = useState(5);
   const [offer, setOffer] = useState<Offer>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const running = useRef(false);
   const preview = tracks[voice];
-  const prompt = customPrompt ?? direction(voice);
+  const prompt = directions[voice] ?? direction(voice, seconds, preview?.duration);
   const locked = busy || disabled || !model?.configured;
   const canPreview = !!dialogue.trim() && dialogue.length <= 500 && !/\[|\]/.test(dialogue);
   const canReview = preview && preview.duration <= seconds && !!prompt.trim()
@@ -62,7 +62,7 @@ export function SoraniTestPanel({ model, disabled, onRecorded, onDenied }: {
         const result = await modelTests.confirm(input, offer.token);
         setOffer(undefined);
         setTracks(prev => ({ ...prev, [voice]: undefined }));
-        setMessage(voice + " test recorded. See Comparisons for the result.");
+        setMessage(voice + " test recorded. Method 2 runs automatically after rendering. See Comparisons.");
         onRecorded(result.id);
       }
     } catch (e) {
@@ -78,7 +78,7 @@ export function SoraniTestPanel({ model, disabled, onRecorded, onDenied }: {
 
   return <details className={s.panel + " " + s.sorani}>
     <summary>Sorani audio reference · MAGI-2
-      <small>KurdishTTS V6 · Zana and Bahar · One 1080p clip per confirmation</small></summary>
+      <small>KurdishTTS V6 · Zana and Bahar · Automatic Method 2 timing</small></summary>
     <fieldset disabled={locked || !!offer} className={s.setup}>
       <div className={s.column}>
         <h2><label htmlFor="sorani-dialogue">Spoken dialogue</label></h2>
@@ -99,11 +99,15 @@ export function SoraniTestPanel({ model, disabled, onRecorded, onDenied }: {
       </div>
       <div className={s.column}>
         <div className={s.row}><h2><label htmlFor="sorani-visual">Visual direction</label></h2>
-          <button type="button" className={s.text} onClick={() => setCustomPrompt(undefined)}>Reset direction</button></div>
-        <textarea id="sorani-visual" rows={8} dir="auto" value={prompt} onChange={e => setCustomPrompt(e.target.value)} />
+          <button type="button" className={s.text} onClick={() => setDirections(prev => ({ ...prev, [voice]: undefined }))}>Reset direction</button></div>
+        <textarea id="sorani-visual" rows={8} dir="auto" value={prompt} onChange={e => setDirections({ ...directions, [voice]: e.target.value })} />
         <div className={s.row}><label>Clip length <select value={seconds} onChange={e => setSeconds(Number(e.target.value))}>
           {[5,8,10].map(n => <option key={n} value={n}>{n} seconds</option>)}</select></label><small>16:9 · Audio on</small></div>
-        <small>Sand AI receives the direction and exact WAV on confirmation. Compare the generated speech with the saved reference in your results.</small>
+        <small>Sand AI receives the direction and this WAV when you confirm one 1080p render.</small>
+        <div className={s.timingInfo}>
+          <strong>Method 2 · Automatic</strong>
+          <small>TaslimAI fits the video frames to the original KurdishTTS voice. Compare both MP4s in Results. No second render or Sync Labs charge.</small>
+        </div>
       </div>
     </fieldset>
     {offer && <div className={s.offer}><strong>{voice} · One paid MAGI-2 render · {usd(offer.charges[0].estimate)}</strong>

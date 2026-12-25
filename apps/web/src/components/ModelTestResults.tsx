@@ -20,6 +20,60 @@ const errors: Record<string,string> = {
   transfer: "Retrying the private download. No new generation will be sent.",
 };
 
+function SoraniPlayer({ clip, title, reload }: { clip: Clip; title: string; reload: () => void }) {
+  const [original, setOriginal] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const [outcome, setOutcome] = useState<Clip["timing"]>();
+  const status = outcome ?? clip.timing;
+  const ready = status === "ready";
+  const timed = ready && !original;
+  const pending = useRef(false);
+
+  async function prepare() {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError(false);
+    try {
+      const { timing } = await modelTests.prepareTiming(clip.id);
+      setOutcome(timing);
+      setOriginal(false);
+      reload();
+    } catch {
+      setError(true);
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+
+  return <div className={s.column}>
+    {ready && <div className={s.versions} role="group" aria-label="Playback version">
+      <button type="button" aria-pressed={timed} onClick={() => setOriginal(false)}>Method 2</button>
+      <button type="button" aria-pressed={!timed} onClick={() => setOriginal(true)}>MAGI-2 original</button>
+    </div>}
+    <video key={timed ? "timed" : "original"} aria-label={title + (timed ? " · Method 2" : " · Original")}
+      src={timed ? modelTests.timed(clip.id) : modelTests.video(clip.id)}
+      crossOrigin="use-credentials" controls playsInline preload="metadata"
+      onError={() => { if (timed) { setOriginal(true); setError(true); } }} />
+    {ready ? <div className={s.row}>
+      <small>{timed ? "Original KurdishTTS voice · Adjusted frame timing" : "Original MAGI-2 picture and sound"}</small>
+      <a className={s.text} href={modelTests.timed(clip.id, true)} download><Download size={16} /> Method 2 MP4</a>
+    </div> : <div className={s.timingInfo}>
+      <strong>Method 2 · Original KurdishTTS voice</strong>
+      <small role="status">{busy ? "Matching speech and frame timing…" :
+        status === "review" ? "No reliable match. Review the original and the WAV below." :
+        status === "unavailable" ? "Timing unavailable. Your original files are unchanged." :
+        "Use the saved video and WAV. No new render or provider charge."}</small>
+      <button className={s.secondary} type="button" disabled={busy} onClick={() => void prepare()}>
+        {busy ? "Adjusting timing…" : status ? "Retry timing only" : "Apply Method 2"}
+      </button>
+    </div>}
+    {error && <small role="alert">Could not load Method 2. Refresh to check the saved result. No new render was sent.</small>}
+  </div>;
+}
+
 function Scorecard({ clip, audio, blind, reload }: { clip: Clip; audio: boolean; blind: boolean; reload: () => void }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
@@ -83,7 +137,7 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
       </div>}
     </div>
     {syncNotice && <p role="status">{syncNotice}</p>}
-    <div ref={gallery} className={s.gallery}>
+    <div ref={gallery} className={s.gallery} data-sorani={run.clips.length === 1 && !!run.clips[0].voice}>
       {run.clips.map((clip,i) => {
         const model = models.find(m => m.id === clip.modelKey);
         const title = blind ? "Clip " + String.fromCharCode(65 + i) : (model?.name ?? clip.modelKey) + (clip.voice ? " · " + clip.voice : "");
@@ -95,7 +149,9 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
           <div className={s.row}>
             <h3>{title}</h3><span className={s.badge} data-state={clip.phase}>{phases[clip.phase] ?? clip.phase}</span>
           </div>
-          {clip.phase === "ready" ?
+          {clip.phase === "ready" && clip.voice && clip.modelKey === "magi-2" && !blind ?
+            <SoraniPlayer clip={clip} title={title} reload={reload} /> :
+            clip.phase === "ready" ?
             <video aria-label={title} src={modelTests.video(clip.id)} crossOrigin="use-credentials" controls playsInline preload="metadata" /> :
             clip.phase === "failed" && !blind ? null : <div className={s.placeholder}><Film size={28} /><strong>{phases[clip.phase]}</strong>
               {clip.error && <small>{errors[clip.error]}</small>}
@@ -103,7 +159,7 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
             </div>}
           <div className={s.row}>
             <small>{!blind && model && model.resolution + " · "}{clip.elapsedMs != null ? (clip.elapsedMs / 1000).toFixed(1) + "s elapsed" : "Waiting for result"}</small>
-            {clip.phase === "ready" && <a href={modelTests.video(clip.id, true)} className={s.text} download><Download size={16} /> MP4</a>}
+            {clip.phase === "ready" && <a href={modelTests.video(clip.id, true)} className={s.text} download><Download size={16} /> {clip.voice && !blind ? "Original MP4" : "MP4"}</a>}
           </div>
           {clip.voice && !blind && <div className={s.column}>
             <div className={s.row}><small>KurdishTTS V6 · Original Sorani reference</small>

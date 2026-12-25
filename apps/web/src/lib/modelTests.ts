@@ -17,6 +17,7 @@ export type Diagnostic = {
 };
 export type Clip = {
   voice?: SoraniVoice | null;
+  timing?: "ready" | "review" | "unavailable" | null;
   diagnostic?: Diagnostic | null; canCheck?: boolean; canRetry?: boolean; statementUsd?: number | null;
   id: string; modelKey: string; phase: string; charge: Charge; rating: Review | null;
   elapsedMs: number | null; error: string | null; tokens: number | null; seconds: number | null; usageUsd: number | null;
@@ -30,6 +31,9 @@ export const modelTests = {
   list: (signal?: AbortSignal) => request<ModelOverview>(base, { signal, cache: "no-store" }),
   previewSorani: (voice: SoraniVoice, dialogue: string) => request<SoraniPreview>(base + "/sorani-preview",
     { method: "POST", cache: "no-store", body: JSON.stringify({ voice, dialogue }) }, true, false, false),
+  prepareTiming: (id: string) => request<{ timing: NonNullable<Clip["timing"]> }>(
+    base + "/" + encodeURIComponent(id) + "/method-2", { method: "POST", cache: "no-store" }, true, false, false),
+  timed: (id: string, download = false) => API_URL + base + "/" + encodeURIComponent(id) + "/method-2" + (download ? "?download=true" : ""),
   reference: (id: string, download = false) => API_URL + base + "/" + encodeURIComponent(id) + "/reference" + (download ? "?download=true" : ""),
   quote: (input: VideoInput) => request<Offer>(base + "/quote", { method: "POST", body: JSON.stringify(input) }, true),
   confirm: (input: VideoInput, token: string) => request<{ id: string }>(base + "/run",

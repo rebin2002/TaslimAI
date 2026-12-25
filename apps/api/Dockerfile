@@ -11,11 +11,12 @@ ENV ASPNETCORE_HTTP_PORTS=8080
 ENV MovieFinalAssembly__Enabled=true
 EXPOSE 8080
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libfontconfig1 libfreetype6 libharfbuzz0b ffmpeg poppler-utils fonts-noto-cjk \
+    && apt-get install -y --no-install-recommends libfontconfig1 libfreetype6 libharfbuzz0b ffmpeg python3-numpy poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && if ! getent group app >/dev/null; then groupadd --system app; fi \
     && if ! getent passwd app >/dev/null; then useradd --system --gid app --home-dir /app --no-create-home app; fi
 COPY --from=build /app/publish .
+RUN /usr/bin/python3 -I -B -c "import numpy,runpy; runpy.run_path('Benchmarking/sorani_timing.py')"
 RUN chown -R app:app /app
 USER app
 ENTRYPOINT ["dotnet", "Taslim.Api.dll"]

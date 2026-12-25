@@ -229,3 +229,42 @@ it("keeps Sorani references private, separate per voice, and behind explicit pai
   await setPrompt("سڵاو");
   expect(button("Review Bahar cost").disabled).toBe(true);
 });
+
+it("defaults to Method 2, keeps the two downloads distinct and can switch back without paying", async () => {
+  const send = vi.spyOn(modelTests, "confirm");
+  const preview = vi.spyOn(modelTests, "previewSorani");
+  const timing = vi.spyOn(modelTests, "prepareTiming").mockResolvedValue({ timing: "ready" });
+  const saved: ModelOverview = { ...data, runs: [{
+    id: "sorani", startedAt: "2026-12-25T10:00:00Z", seconds: 10, ratio: "16:9", audio: true, promptId: "sample",
+    clips: [{ id: "saved", voice: "Bahar", modelKey: "magi-2", phase: "ready", timing: "ready",
+      charge: { id: "magi-2", estimate: .8, reserve: .8 }, rating: null, tokens: null, error: null,
+      elapsedMs: 12000, seconds: 10, usageUsd: null }],
+  }] };
+  vi.spyOn(modelTests, "list").mockResolvedValue(saved);
+  await act(async () => root.render(<ModelTestingCenter />));
+  const playback = () => host.querySelector("video")?.getAttribute("src");
+  expect(playback()).toBe(modelTests.timed("saved"));
+  expect([...host.querySelectorAll("a[download]")].map(a => a.getAttribute("href"))).toEqual(expect.arrayContaining([
+    modelTests.timed("saved", true), modelTests.video("saved", true), modelTests.reference("saved", true),
+  ]));
+  await click("MAGI-2 original");
+  expect(playback()).toBe(modelTests.video("saved"));
+  await click("Method 2");
+  expect(playback()).toBe(modelTests.timed("saved"));
+  expect(timing).not.toHaveBeenCalled();
+
+  // Reopen an older saved test, then exercise a local failure and recovery.
+  const old = { ...saved.runs[0].clips[0], id: "previous", voice: "Zana" as const, timing: null };
+  vi.mocked(modelTests.list).mockResolvedValue({ ...saved, runs: [{ ...saved.runs[0], id: "old", clips: [old] }] });
+  await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Refresh")!.click());
+  expect(playback()).toBe(modelTests.video("previous"));
+  timing.mockResolvedValueOnce({ timing: "review" });
+  await click("Apply Method 2");
+  expect(host.textContent).toContain("No reliable match");
+  expect(playback()).toBe(modelTests.video("previous"));
+  await click("Retry timing only");
+  expect(timing).toHaveBeenCalledWith("previous");
+  expect(playback()).toBe(modelTests.timed("previous"));
+  expect(send).not.toHaveBeenCalled();
+  expect(preview).not.toHaveBeenCalled();
+});

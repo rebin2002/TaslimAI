@@ -263,6 +263,28 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         Assert.DoesNotContain("media.example.test", history);
         Assert.DoesNotContain(input.Prompt, history);
         Assert.Equal(12, (await client.GetByteArrayAsync(path + "/video")).Length);
+        var timing = path + "/method-2";
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(timing)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await SendWithCsrfAsync(client, HttpMethod.Post, timing, new { })).StatusCode);
+        // Simulate a retained reference test and previously produced private output.
+        await db.Entry(row).ReloadAsync();
+        var state = ModelTestLedger.Read(row);
+        row.MetricsJson = JsonSerializer.Serialize(state with { Voice = "Bahar" });
+        await db.SaveChangesAsync();
+        var storage = scope.ServiceProvider.GetRequiredService<IFileStorageService>();
+        await using var copy = new MemoryStream(new byte[] { 12, 34, 56 });
+        await storage.StoreAsync(SoraniTiming.Output(row.Id), copy);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(timing)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(timing, new { })).StatusCode);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var prepared = await SendWithCsrfAsync(client, HttpMethod.Post, timing, new { });
+            prepared.EnsureSuccessStatusCode();
+            Assert.Equal("ready", (await prepared.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("timing").GetString());
+        }
+        Assert.Equal(copy.ToArray(), await client.GetByteArrayAsync(timing + "?download=true"));
+        Assert.Equal(12, (await client.GetByteArrayAsync(path + "/video")).Length);
+        Assert.Equal(1, net.Posts);
         var mark = new TestVideoRating(4,5,3,5,.40m);
         (await SendWithCsrfAsync(client, HttpMethod.Put, path + "/rating", mark)).EnsureSuccessStatusCode();
         Assert.Contains("realism", await client.GetStringAsync(Root));
@@ -271,6 +293,8 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         await AdminTestUsers.GrantConfirmedRoleAsync(host.Services, admin.User.Email);
         Assert.Equal(HttpStatusCode.Forbidden, (await other.GetAsync(Root)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await other.GetAsync(path + "/video")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await other.GetAsync(timing)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendWithCsrfAsync(other, HttpMethod.Post, timing, new { })).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await SendWithCsrfAsync(other,HttpMethod.Post,Root + "/quote",input)).StatusCode);
         Assert.Equal(1, net.Posts);
     }
