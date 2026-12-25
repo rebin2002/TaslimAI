@@ -262,9 +262,18 @@ it("defaults to Method 2, keeps the two downloads distinct and can switch back w
   await click("Apply Method 2");
   expect(host.textContent).toContain("No reliable match");
   expect(playback()).toBe(modelTests.video("previous"));
+  timing.mockResolvedValueOnce({ timing: "partial" });
   await click("Retry timing only");
   expect(timing).toHaveBeenCalledWith("previous");
   expect(playback()).toBe(modelTests.timed("previous"));
+  expect(host.textContent).toContain("Method 2 · Partial match");
+  expect(host.textContent).toContain("Only the ending matched reliably");
+  expect(host.textContent).toContain("Method 2 preview MP4");
+  await click("MAGI-2 original");
+  expect(playback()).toBe(modelTests.video("previous"));
+  await click("Method 2");
+  expect(playback()).toBe(modelTests.timed("previous"));
+  expect(timing).toHaveBeenCalledTimes(2);
   expect(send).not.toHaveBeenCalled();
   expect(preview).not.toHaveBeenCalled();
 });

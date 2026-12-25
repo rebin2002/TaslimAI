@@ -6,7 +6,7 @@ import { modelTests, usd, type Offer, type SoraniPreview, type SoraniVoice, type
 import s from "./ModelTestingCenter.module.css";
 
 const direction = (voice: SoraniVoice, seconds: number, duration?: number) =>
-  `One continuous ${seconds}-second photorealistic close-up of a fictional 30-year-old Kurdish ${voice === "Zana" ? "man" : "woman"} from Erbil in a quiet apartment. Static eye-level camera, soft natural daylight, face centered, lips and teeth sharp. The person on camera speaks exactly the Sorani dialogue in the supplied audio reference once. ${duration ? `Start the ${duration.toFixed(2)}-second recording at the beginning of the shot and follow it at normal speed. ` : ""}Keep the reference voice, words, pronunciation, pace and pauses. Synchronize the lips and jaw with the recording from the first sound to the final syllable. Look into the camera. After the last word, stop talking, smile gently and listen silently for the rest of the shot. Keep the face and teeth consistent. No other speakers, music, narration, subtitles, text or cuts.`;
+  `One continuous ${seconds}-second photorealistic close-up of a fictional 30-year-old Kurdish ${voice === "Zana" ? "man" : "woman"} from Erbil in a quiet apartment. Static eye-level camera, soft natural daylight, face centered, lips and teeth sharp. The person on camera speaks exactly the Sorani dialogue in the supplied audio reference once. ${duration ? `Start the ${duration.toFixed(2)}-second recording at the beginning of the shot and follow it at normal speed. ` : ""}Start with the very first word. Speak every phrase in order. During a pause, relax your mouth and wait for the voice to resume. Keep the reference voice, words, pronunciation, pace and pauses. Synchronize the lips and jaw with the recording from the first sound to the final syllable. Look into the camera. After the last word, stop talking, smile gently and listen silently for the rest of the shot. Keep the face and teeth consistent. No other speakers, music, narration, subtitles, text or cuts.`;
 
 function PreviewAudio({ preview }: { preview: SoraniPreview }) {
   const player = useRef<HTMLAudioElement>(null);
@@ -106,7 +106,7 @@ export function SoraniTestPanel({ model, disabled, onRecorded, onDenied }: {
         <small>Sand AI receives the direction and this WAV when you confirm one 1080p render.</small>
         <div className={s.timingInfo}>
           <strong>Method 2 · Automatic</strong>
-          <small>TaslimAI fits the video frames to the original KurdishTTS voice. Compare both MP4s in Results. No second render or Sync Labs charge.</small>
+          <small>TaslimAI fits the video to your KurdishTTS voice. If only the ending matches, you’ll see a partial preview in Comparisons. No second render or Sync Labs charge.</small>
         </div>
       </div>
     </fieldset>

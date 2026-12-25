@@ -26,7 +26,8 @@ function SoraniPlayer({ clip, title, reload }: { clip: Clip; title: string; relo
   const [error, setError] = useState(false);
   const [outcome, setOutcome] = useState<Clip["timing"]>();
   const status = outcome ?? clip.timing;
-  const ready = status === "ready";
+  const partial = status === "partial";
+  const ready = status === "ready" || partial;
   const timed = ready && !original;
   const pending = useRef(false);
 
@@ -53,17 +54,21 @@ function SoraniPlayer({ clip, title, reload }: { clip: Clip; title: string; relo
       <button type="button" aria-pressed={timed} onClick={() => setOriginal(false)}>Method 2</button>
       <button type="button" aria-pressed={!timed} onClick={() => setOriginal(true)}>MAGI-2 original</button>
     </div>}
+    {partial && <div className={s.timingInfo} role="status">
+      <strong>Method 2 · Partial match</strong>
+      <small>Only the ending matched reliably. The preview keeps all the spoken words. Check the opening lip movements and any shortened pauses.</small>
+    </div>}
     <video key={timed ? "timed" : "original"} aria-label={title + (timed ? " · Method 2" : " · Original")}
       src={timed ? modelTests.timed(clip.id) : modelTests.video(clip.id)}
       crossOrigin="use-credentials" controls playsInline preload="metadata"
       onError={() => { if (timed) { setOriginal(true); setError(true); } }} />
     {ready ? <div className={s.row}>
       <small>{timed ? "Original KurdishTTS voice · Adjusted frame timing" : "Original MAGI-2 picture and sound"}</small>
-      <a className={s.text} href={modelTests.timed(clip.id, true)} download><Download size={16} /> Method 2 MP4</a>
+      <a className={s.text} href={modelTests.timed(clip.id, true)} download><Download size={16} /> {partial ? "Method 2 preview MP4" : "Method 2 MP4"}</a>
     </div> : <div className={s.timingInfo}>
       <strong>Method 2 · Original KurdishTTS voice</strong>
       <small role="status">{busy ? "Matching speech and frame timing…" :
-        status === "review" ? "No reliable match. Review the original and the WAV below." :
+        status === "review" ? "No reliable match. Method 2 could not align enough speech for a preview. Compare the original and the WAV below." :
         status === "unavailable" ? "Timing unavailable. Your original files are unchanged." :
         "Use the saved video and WAV. No new render or provider charge."}</small>
       <button className={s.secondary} type="button" disabled={busy} onClick={() => void prepare()}>
@@ -147,7 +152,10 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
         const { sale, profit, margin } = economics(cost, markup);
         return <article className={s.clip} key={clip.id} aria-label={title}>
           <div className={s.row}>
-            <h3>{title}</h3><span className={s.badge} data-state={clip.phase}>{phases[clip.phase] ?? clip.phase}</span>
+            <h3>{title}</h3><span className={s.badge} data-state={clip.phase}>
+              {!blind && clip.voice && clip.phase === "ready" && clip.timing !== "ready" ?
+                (clip.timing === "partial" ? "Preview ready" : "Original ready") : phases[clip.phase] ?? clip.phase}
+            </span>
           </div>
           {clip.phase === "ready" && clip.voice && clip.modelKey === "magi-2" && !blind ?
             <SoraniPlayer clip={clip} title={title} reload={reload} /> :
@@ -164,7 +172,7 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
           {clip.voice && !blind && <div className={s.column}>
             <div className={s.row}><small>KurdishTTS V6 · Original Sorani reference</small>
               <a href={modelTests.reference(clip.id, true)} className={s.text} download>WAV</a></div>
-            <audio aria-label={clip.voice + " reference"} className={s.speech} controls preload="none"
+            <audio aria-label={clip.voice + " reference"} className={s.speech} controls preload="metadata"
               crossOrigin="use-credentials" src={modelTests.reference(clip.id)} />
           </div>}
           {!blind && <>

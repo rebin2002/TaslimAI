@@ -17,7 +17,7 @@ export type Diagnostic = {
 };
 export type Clip = {
   voice?: SoraniVoice | null;
-  timing?: "ready" | "review" | "unavailable" | null;
+  timing?: "ready" | "partial" | "review" | "unavailable" | null;
   diagnostic?: Diagnostic | null; canCheck?: boolean; canRetry?: boolean; statementUsd?: number | null;
   id: string; modelKey: string; phase: string; charge: Charge; rating: Review | null;
   elapsedMs: number | null; error: string | null; tokens: number | null; seconds: number | null; usageUsd: number | null;
