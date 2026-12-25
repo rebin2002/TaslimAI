@@ -488,6 +488,7 @@ public sealed class MovieProductionRenderRequest
     public bool ConfirmationAccepted { get; set; }
     public decimal? ExpectedMaximumAmountUsd { get; set; }
     public string? ExpectedQuoteFingerprint { get; set; }
+    public bool EconomyRender { get; set; }
     public bool AllowReferenceReadinessOverride { get; set; }
     public string? ReferenceReadinessOverrideReason { get; set; }
     [JsonIgnore, BindNever]

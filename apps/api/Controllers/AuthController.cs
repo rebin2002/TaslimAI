@@ -520,6 +520,17 @@ public sealed class AuthController(
         if (request.TimeZone is not null) user.TimeZone = request.TimeZone.Trim();
         if (request.OutputPreference is not null) user.OutputPreference = request.OutputPreference.Trim().ToLowerInvariant();
         if (request.IncludeSourceLinks.HasValue) user.IncludeSourceLinks = request.IncludeSourceLinks.Value;
+        if (request.AllowEconomyRender is bool allow)
+        {
+            // Track the opt-in alongside the profile so Identity saves them
+            // together, with the user's existing concurrency protection.
+            var optIn = await db.MovieEconomyRenderOptIns.SingleOrDefaultAsync(
+                entry => entry.UserId == user.Id, HttpContext.RequestAborted);
+            if (allow && optIn is null)
+                db.MovieEconomyRenderOptIns.Add(new MovieEconomyRenderOptIn { UserId = user.Id, OptedInAt = DateTime.UtcNow });
+            else if (!allow && optIn is not null)
+                db.MovieEconomyRenderOptIns.Remove(optIn);
+        }
         user.UpdatedAt = DateTime.UtcNow;
         var result = await userManager.UpdateAsync(user);
         if (!result.Succeeded)
@@ -647,6 +658,7 @@ public sealed class AuthController(
         user.IncludeSourceLinks,
         user.OnboardingCompletedAt,
         user.OnboardingIntent,
-        await AdminPolicies.IsAdministratorAsync(user, userManager));
+        await AdminPolicies.IsAdministratorAsync(user, userManager),
+        await db.MovieEconomyRenderOptIns.AnyAsync(entry => entry.UserId == user.Id, HttpContext.RequestAborted));
     private static WorkspaceSummaryDto ToWorkspaceDto(Workspace workspace, WorkspaceRole role) => new(workspace.Id, workspace.Name, workspace.Slug, workspace.Type.ToString(), role.ToString());
 }

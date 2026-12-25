@@ -3,6 +3,7 @@ import type { MovieProductionPreflight } from "@/lib/api";
 import {
   bindMovieProductionRenderQuote,
   formatMovieProductionRenderQuote,
+  readEconomyRenderOffer,
   readMovieProductionRenderQuote,
 } from "@/lib/movieProductionQuote";
 
@@ -25,6 +26,41 @@ function preflight(overrides: Partial<MovieProductionPreflight> = {}): MovieProd
 }
 
 describe("movie production quote binding", () => {
+  it("keeps real-time as the default and binds a separate explicit Economy confirmation", () => {
+    const priceIntent = { expectedMaximumAmountUsd: 0.16, quoteFingerprint: "batch-bound", currency: "USD" };
+    const preview = preflight({ economyOffer: { priceIntent } });
+    const regular = readMovieProductionRenderQuote(preview);
+    expect(regular).toEqual(preview.priceIntent);
+    expect(bindMovieProductionRenderQuote({}, regular)).not.toHaveProperty("economyRender");
+    const economy = readEconomyRenderOffer(preview)!;
+    expect(economy).toEqual({ ...priceIntent, economyRender: true });
+    expect(bindMovieProductionRenderQuote({}, economy)).toEqual({
+      economyRender: true, confirmationAccepted: true, expectedQuoteFingerprint: "batch-bound",
+    });
+  });
+
+  it("preserves native audio on a regular quote and never offers a silent batch instead", () => {
+    const preview = preflight({ economyOffer: { priceIntent: {
+      expectedMaximumAmountUsd: 0.16, quoteFingerprint: "batch-only", currency: "USD",
+    } } });
+    expect(readEconomyRenderOffer(preview, true)).toBeNull();
+    const input = bindMovieProductionRenderQuote({ generateAudio: true }, readMovieProductionRenderQuote(preview));
+    expect(input.generateAudio).toBe(true);
+    expect(input).not.toHaveProperty("economyRender");
+    expect(input.expectedQuoteFingerprint).toBe("current-price-bound-fingerprint");
+  });
+
+  it("hides unavailable, incomplete, replayed or non-saving Economy offers", () => {
+    expect(readEconomyRenderOffer(preflight())).toBeNull();
+    expect(readEconomyRenderOffer(preflight({ economyOffer: { priceIntent: null } }))).toBeNull();
+    for (const invalid of [{ expectedMaximumAmountUsd: 0 }, { expectedMaximumAmountUsd: 0.26 },
+      { expectedMaximumAmountUsd: NaN }, { currency: "EUR" }, { quoteFingerprint: " " },
+      { quoteFingerprint: "current-price-bound-fingerprint" }]) {
+      const priceIntent = { expectedMaximumAmountUsd: 0.16, quoteFingerprint: "batch", currency: "USD", ...invalid };
+      expect(readEconomyRenderOffer(preflight({ economyOffer: { priceIntent } }))).toBeNull();
+    }
+  });
+
   it("presents a complete current quote and binds the exact fingerprint after explicit confirmation", () => {
     const quote = readMovieProductionRenderQuote(preflight({
       canProceed: false,

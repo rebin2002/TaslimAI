@@ -9,12 +9,26 @@ export function readMovieProductionRenderQuote(preflight: MovieProductionPreflig
     throw new Error(preflight.rejectionMessage || preflight.summary || "Production preflight is not ready.");
   }
   const quote = preflight.priceIntent;
-  if (preflight.schemaVersion !== 2 || !quote?.quoteFingerprint
+  if (preflight.schemaVersion !== 2 || !quote?.quoteFingerprint || quote.economyRender
     || !Number.isFinite(quote.expectedMaximumAmountUsd) || quote.expectedMaximumAmountUsd < 0
     || typeof quote.currency !== "string" || quote.currency.trim().toUpperCase() !== "USD") {
     throw new Error("A complete current production quote is unavailable. Refresh the price before continuing.");
   }
   return { ...quote, currency: "USD" };
+}
+
+// A missing or invalid alternative never changes the regular quote. The mode
+// is supplied by the review UI only after the user selects the separate price.
+export function readEconomyRenderOffer(preflight: MovieProductionPreflight, generateAudio = false): MovieProductionRenderQuote | null {
+  // The delayed adapter cannot satisfy a native-audio request.
+  if (generateAudio) return null;
+  const regular = readMovieProductionRenderQuote(preflight);
+  const offer = preflight.economyOffer?.priceIntent;
+  if (!offer || typeof offer.quoteFingerprint !== "string" || !offer.quoteFingerprint.trim()
+    || offer.quoteFingerprint === regular.quoteFingerprint || offer.currency !== "USD"
+    || !Number.isFinite(offer.expectedMaximumAmountUsd) || offer.expectedMaximumAmountUsd <= 0
+    || offer.expectedMaximumAmountUsd >= regular.expectedMaximumAmountUsd) return null;
+  return { ...offer, economyRender: true };
 }
 
 /** Bind the exact preview fingerprint to the user's explicit render confirmation. */
@@ -24,6 +38,7 @@ export function bindMovieProductionRenderQuote<T extends object>(
 ): T & { confirmationAccepted: true; expectedQuoteFingerprint: string } {
   return {
     ...input,
+    ...(quote.economyRender ? { economyRender: true as const } : {}),
     confirmationAccepted: true,
     expectedQuoteFingerprint: quote.quoteFingerprint,
   };

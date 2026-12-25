@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Operations;
 using Taslim.Api.Persistence;
 using Taslim.Api.Usage;
@@ -5,6 +6,26 @@ using Taslim.Api.Usage;
 namespace Taslim.Api.Movies;
 
 public sealed record MovieRoute(IMovieVideoProvider Provider, decimal Markup = 30m, Guid? Revision = null);
+
+// Reserve a distinct key for offline work. An owner ranking mode named
+// "Economy" is a price preference, never permission to put a shot in a batch.
+public static class MovieEconomyRender
+{
+    public const string ProviderKey = "sandbatch";
+    public const string Model = "magi-2";
+
+    public static bool IsBatch(string? key) =>
+        string.Equals(key, ProviderKey, StringComparison.OrdinalIgnoreCase);
+
+    public static Task<bool> AllowedAsync(TaslimDbContext db, Guid userId, CancellationToken ct) =>
+        db.MovieEconomyRenderOptIns.AnyAsync(entry => entry.UserId == userId, ct);
+
+    public static MovieRoute Fallback(IMovieVideoProvider configured, MovieProductionAdaptivePlan plan, bool economy)
+    {
+        var profile = configured.ForProductionProfile(plan.TargetResolution, plan.QualityTier);
+        return economy || IsBatch(profile.Key) ? new(new UnavailableMovieVideoProvider()) : new(profile);
+    }
+}
 
 // Preflight and queue admission use the same pricing metadata and capability checks.
 // Once approved, use only the pinned identifier for execution and recovery.
@@ -31,7 +52,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
             var p = MovieOutputProfile.ByRoute(c.Key);
             if (rank <= 0 || p == null || !p.Supports(duration,ratio,resolution)) continue;
             var provider = registry.Resolve(p.Key);
-            if (!provider.IsAvailable || provider.SceneClipPricingModelKey != p.Model) continue;
+            if (MovieEconomyRender.IsBatch(provider.Key) || !provider.IsAvailable || provider.SceneClipPricingModelKey != p.Model) continue;
             var estimate = p.Price(new(duration,resolution,resolution,tier,"native"),state.Rule.MaxRequestUsd);
             if (estimate.MaximumAmountUsd is not > 0) continue;
             qualified.Add((rank,new(c.Key,estimate.MaximumAmountUsd.Value),provider));
@@ -51,19 +72,29 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
         return null;
     }
 
+    public bool HasEconomyAdapter => registry.Resolve(MovieEconomyRender.ProviderKey) is
+        { IsAvailable: true, SupportsApprovedProductionFrame: true, SupportsProductionShotPrompt: true };
+
     public async Task<MovieRoute> SelectAsync(IMovieVideoProvider fallback, MovieProductionAdaptivePlan plan,
-        int duration, string ratio, CancellationToken ct)
+        int duration, string ratio, CancellationToken ct, Guid? userId = null, bool economyRender = false)
     {
         var state = ProviderRouting.Read(db, "movie-video");
-        if (state == null) return new(fallback.ForProductionProfile(plan.TargetResolution,plan.QualityTier));
-        if (Managed(state))
-            return Pick(state!,duration,ratio,plan.TargetResolution,Native(plan).QualityTier)
+        if (state == null) return MovieEconomyRender.Fallback(fallback, plan, economyRender);
+        if (economyRender && (!HasEconomyAdapter || userId == null || plan.TargetResolution != MovieResolutionTiers.P1080
+            || !await MovieEconomyRender.AllowedAsync(db, userId.Value, ct)))
+            return new(new UnavailableMovieVideoProvider());
+        // Owner tier priorities apply to real-time choices only. A separately
+        // confirmed Economy request can never fall through to a real-time job.
+        if (!economyRender && Managed(state))
+            return Pick(state,duration,ratio,plan.TargetResolution,Native(plan).QualityTier)
                 ?? new MovieRoute(new UnavailableMovieVideoProvider());
         var eligible = new Dictionary<string, IMovieVideoProvider>();
         var prices = new List<RouteOption>();
         foreach (var key in registry.Keys)
         {
             var provider = registry.Resolve(key).ForProductionProfile(plan.TargetResolution,plan.QualityTier);
+            if (MovieEconomyRender.IsBatch(provider.Key) != economyRender
+                || (economyRender && provider.SceneClipPricingModelKey != MovieEconomyRender.Model)) continue;
             if (MovieOutputProfile.Find(key) != null || !provider.IsAvailable || !provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt
                 || string.IsNullOrWhiteSpace(provider.SceneClipPricingModelKey)) continue;
             var id = provider.Key + "/" + provider.SceneClipPricingModelKey;

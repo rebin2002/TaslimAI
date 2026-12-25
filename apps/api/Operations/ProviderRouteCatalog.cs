@@ -126,6 +126,10 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         var runway = video.Enabled && video.ProviderKey == "runway" && !string.IsNullOrWhiteSpace(video.ApiKey);
         yield return new("movie-video", [
             .. MovieOutputProfile.All.Select(p => new RouteCandidate(p.Route, registry.Resolve(p.Key).IsAvailable, 90, "job", null)),
+            new(Key(MovieEconomyRender.ProviderKey, MovieEconomyRender.Model),
+                registry.Resolve(MovieEconomyRender.ProviderKey) is
+                    { IsAvailable: true, SupportsApprovedProductionFrame: true, SupportsProductionShotPrompt: true },
+                0, "job", null),
             new(Key("byteplus", SeedanceMovieVideoProvider.Model), registry.Resolve("byteplus").IsAvailable, 90, "job", null),
             new(Key("runway", video.Model), runway && registry.Resolve("runway").IsAvailable, 90, "job", null),
             .. (video.Model == "gen4.5" ? new [] { new RouteCandidate("runway/wan3", runway, 65, "job", null) } : Array.Empty<RouteCandidate>())]);
@@ -264,6 +268,13 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
             if (await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.MovieVideoProviderExecutions,
                 x => x.GenerationJobId == job.Id && x.ProviderJobId != null && x.ProviderJobId != "", ct)) return null;
             var input = JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson) ?? throw new RouteBlockedException();
+            // Re-check consent before any new submission. Already-submitted
+            // jobs above must still be recoverable if the user later opts out.
+            if (MovieEconomyRender.IsBatch(input.SelectedProviderKey)
+                && (job.JobType != GenerationJobTypes.MovieClipGenerate || input.SourceProductionVersionId == null
+                    || input.RoutingRevision == null || input.SelectedProviderModelKey != MovieEconomyRender.Model
+                    || !await MovieEconomyRender.AllowedAsync(db, job.CreatedByUserId, ct)))
+                throw new RouteBlockedException();
             key = input.SelectedProviderKey + "/" + input.SelectedProviderModelKey;
             if (MovieOutputProfile.Find(input.SelectedProviderKey) is { } profile &&
                 (input.RoutingRevision == null || profile.Route != key || state?.Rule.Choices.SingleOrDefault(c => c.Key == key) is not { } allowed ||

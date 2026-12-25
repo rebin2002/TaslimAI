@@ -415,6 +415,13 @@ public sealed class ApplicationUser : IdentityUser<Guid>
     public ICollection<WorkspaceMember> WorkspaceMemberships { get; set; } = [];
 }
 
+// Absence means off. Opting out removes this account's consent.
+public sealed class MovieEconomyRenderOptIn
+{
+    public Guid UserId { get; set; }
+    public DateTime OptedInAt { get; set; }
+}
+
 public sealed class Workspace
 {
     public Guid Id { get; set; }

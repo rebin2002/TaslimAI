@@ -19,6 +19,16 @@ const owner = {
 };
 
 describe("account profile state", () => {
+  it("requires explicit Economy opt-in and preserves a newer opt-out across a save echo", () => {
+    const initial = accountProfileDraftFromUser(owner);
+    const enabled = accountProfileDraftFromUser({ ...owner, allowEconomyRender: true });
+    expect(initial.allowEconomyRender).toBe(false);
+    expect(enabled.allowEconomyRender).toBe(true);
+    expect(accountProfileDraftsMatch(initial, enabled)).toBe(false);
+    expect(reconcileAccountProfileDraft({ baseline: enabled, local: initial, server: enabled })).toEqual(initial);
+    expect(reconcileAccountProfileDraft({ baseline: initial, local: initial, server: enabled })).toEqual(enabled);
+  });
+
   it("hydrates every editable field from the canonical authenticated user", () => {
     expect(accountProfileDraftFromUser({
       displayName: "Arabic Owner",
@@ -27,6 +37,7 @@ describe("account profile state", () => {
       timeZone: "Asia/Baghdad",
       outputPreference: "detailed",
       includeSourceLinks: false,
+      allowEconomyRender: false,
     })).toEqual({
       displayName: "Arabic Owner",
       preferredLanguage: "ar",
@@ -34,6 +45,7 @@ describe("account profile state", () => {
       timeZone: "Asia/Baghdad",
       outputPreference: "detailed",
       includeSourceLinks: false,
+      allowEconomyRender: false,
     });
   });
 
@@ -45,6 +57,7 @@ describe("account profile state", () => {
       timeZone: "UTC",
       outputPreference: "balanced",
       includeSourceLinks: true,
+      allowEconomyRender: false,
     });
   });
 
@@ -56,6 +69,7 @@ describe("account profile state", () => {
       timeZone: "  Asia/Erbil  ",
       outputPreference: "concise",
       includeSourceLinks: true,
+      allowEconomyRender: false,
     })).toEqual({
       displayName: "Owner",
       preferredLanguage: "en",
@@ -63,6 +77,7 @@ describe("account profile state", () => {
       timeZone: "Asia/Erbil",
       outputPreference: "concise",
       includeSourceLinks: true,
+      allowEconomyRender: false,
     });
   });
 });
@@ -136,6 +151,7 @@ describe("reconcileAccountProfileDraft", () => {
       displayName: "Alicia",
       preferredLanguage: "ar",
       includeSourceLinks: false,
+      allowEconomyRender: false,
     };
     const server: AccountProfileDraft = {
       ...baseline,
@@ -144,6 +160,7 @@ describe("reconcileAccountProfileDraft", () => {
       timeZone: "Europe/London",
       outputPreference: "concise",
       includeSourceLinks: true,
+      allowEconomyRender: false,
     };
     expect(reconcileAccountProfileDraft({ local, baseline, server })).toEqual({
       displayName: "Alicia",
@@ -152,6 +169,7 @@ describe("reconcileAccountProfileDraft", () => {
       timeZone: "Europe/London",
       outputPreference: "concise",
       includeSourceLinks: false,
+      allowEconomyRender: false,
     });
   });
 

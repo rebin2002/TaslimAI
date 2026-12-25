@@ -46,7 +46,9 @@ public sealed record MovieProductionPreflightRequest(
     string? QualityTier = null,
     bool ConfirmationAccepted = false,
     decimal? ExpectedMaximumAmountUsd = null,
-    string? ExpectedQuoteFingerprint = null, bool GenerateAudio = false);
+    string? ExpectedQuoteFingerprint = null,
+    bool GenerateAudio = false,
+    bool EconomyRender = false);
 
 public sealed record MovieProductionPreflightCheckDto(
     string Key,
@@ -106,7 +108,15 @@ public sealed record MovieProductionPreflightDto(
     string? RejectionCode = null,
     string? RejectionMessage = null,
     MovieProductionPriceIntentDto? PriceIntent = null,
-    string? QuoteFingerprint = null);
+    string? QuoteFingerprint = null)
+{
+    // Omitted for accounts that have never opted in. A null price means the
+    // account opted in but this shot has no eligible lower-priced route.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public MovieEconomyOfferDto? EconomyOffer { get; init; }
+}
+
+public sealed record MovieEconomyOfferDto(MovieProductionPriceIntentDto? PriceIntent);
 
 public interface IMovieProductionPreflightService
 {
@@ -276,6 +286,32 @@ public sealed class MovieProductionPreflightService(
         MovieProductionPreflightRequest request,
         CancellationToken cancellationToken = default)
     {
+        var result = await EvaluateRouteAsync(userId, shotId, request, cancellationToken);
+        // Only a fresh preview may offer a second price. A confirmed request
+        // always validates the single exact route attached to its fingerprint.
+        if (result?.PriceIntent == null || request.EconomyRender || request.ConfirmationAccepted
+            || request.ExpectedMaximumAmountUsd.HasValue || request.ExpectedQuoteFingerprint != null
+            || (!result.CanProceed && result.Decision != MovieProductionPreflightDecisionCodes.CostConfirmationRequired)
+            || !await MovieEconomyRender.AllowedAsync(db, userId, cancellationToken))
+            return result;
+
+        MovieProductionPriceIntentDto? lower = null;
+        if (!request.GenerateAudio && result.AdaptiveResolution.TargetResolution == MovieResolutionTiers.P1080
+            && routes?.HasEconomyAdapter == true)
+        {
+            var batch = await EvaluateRouteAsync(userId, shotId, request with { EconomyRender = true }, cancellationToken);
+            if (batch?.PriceIntent is { } quote && (batch.CanProceed || batch.Decision == MovieProductionPreflightDecisionCodes.CostConfirmationRequired)
+                && quote.Currency == UsageCurrencies.Usd && quote.ExpectedMaximumAmountUsd > 0
+                && quote.ExpectedMaximumAmountUsd < result.PriceIntent.ExpectedMaximumAmountUsd
+                && quote.QuoteFingerprint != result.PriceIntent.QuoteFingerprint)
+                lower = quote;
+        }
+        return result with { EconomyOffer = new(lower) };
+    }
+
+    private async Task<MovieProductionPreflightDto?> EvaluateRouteAsync(
+        Guid userId, Guid shotId, MovieProductionPreflightRequest request, CancellationToken cancellationToken)
+    {
         var shot = await db.MovieShots.AsNoTracking()
             .Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide)
             .Include(item => item.ProductionVersions)
@@ -286,8 +322,9 @@ public sealed class MovieProductionPreflightService(
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, request.TargetResolution, request.QualityTier);
         var selectedDuration = shot.DurationSeconds ?? shot.Scene.DurationSeconds
             ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
-        var route = routes == null ? new MovieRoute(configuredProvider.ForProductionProfile(plan.TargetResolution, plan.QualityTier))
-            : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio, cancellationToken);
+        var route = routes == null ? MovieEconomyRender.Fallback(configuredProvider, plan, request.EconomyRender)
+            : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio,
+                cancellationToken, userId, request.EconomyRender);
         var provider = route.Provider;
         if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
         else if (request.GenerateAudio || shot.Scene.MovieProject.OutputSettingsJson != null) provider = new UnavailableMovieVideoProvider();

@@ -46,7 +46,7 @@ import {
 } from "@/lib/movieProductionWorkspace";
 import { hasActiveMovieProductionExecution, nextMovieProductionPollDelay } from "@/lib/movieProductionPolling";
 import { productionIntentForTier, type MovieResolutionTier } from "@/lib/movieProductionResolution";
-import { formatMovieProductionRenderQuote, readMovieProductionRenderQuote, type MovieProductionRenderQuote } from "@/lib/movieProductionQuote";
+import { formatMovieProductionRenderQuote, readEconomyRenderOffer, readMovieProductionRenderQuote, type MovieProductionRenderQuote } from "@/lib/movieProductionQuote";
 import { buildMovieRegenerationConfirmation, confirmMovieRegenerationIfAllowed, formatMovieRegenerationCost, isDefinitiveMovieRegenerationRefusal, movieRegenerationAttemptIsCurrent, newMovieRegenerationKeys, retireMovieRegenerationAttempt, type MovieRegenerationAttempt, type MovieRegenerationConfirmationState } from "@/lib/movieRegenerationConfirmation";
 
 const stageRail: Array<{ id: ProductionWorkspaceStage; label: string; detail: string }> = [
@@ -81,7 +81,7 @@ function createApiAdapter(): MovieProductionWorkspaceAdapter {
   };
 }
 
-type PendingProductionConfirmation = { key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; renderQuote?: MovieProductionRenderQuote; priceIntent?: MovieProductionPriceIntent; attempt?: MovieRegenerationAttempt; afterRefresh?: (result: unknown, refreshed: MovieProject | void) => void };
+type PendingProductionConfirmation = { renderOptions?: { regular: MovieProductionRenderQuote; economy: MovieProductionRenderQuote | null; choose: (quote: MovieProductionRenderQuote) => void }; key: string; confirm: () => Promise<unknown>; title: string; detail: string; preview?: MovieRegenerationConfirmationState; renderQuote?: MovieProductionRenderQuote; priceIntent?: MovieProductionPriceIntent; attempt?: MovieRegenerationAttempt; afterRefresh?: (result: unknown, refreshed: MovieProject | void) => void };
 
 function isExpensiveProductionAction(key: string) {
   return /:(keyframe|motion|render|retry|master|regenerate)(?:$|-)/.test(key);
@@ -249,19 +249,24 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
     setError("");
     try {
       const preview = await api.getMovieProductionPreflight(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier, ...(intent.generateAudio ? { generateAudio: true } : {}) });
-      const renderQuote = readMovieProductionRenderQuote(preview);
+      const regular = readMovieProductionRenderQuote(preview);
+      const economy = readEconomyRenderOffer(preview, intent.generateAudio);
       const retry = previousRenderId !== null;
       const target = { shotId, sourceVersionId, previousRenderId, ...intent };
-      const work = () => submitRender.submit(target, renderQuote,
-        (operation) => adapter.queueRender(shotId, sourceVersionId, retry, intent, renderQuote, operation.idempotencyKey), Boolean(accountId));
       const legacyNotice = submitRender.status(target) === "unowned" ? " " + t("movieBody.production.unownedRender") : "";
-      setConfirmation({
-        key: `${shotId}:submit-render`, confirm: work, priceIntent: renderQuote, renderQuote,
-        afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
-        title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
-        detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: menu?.managed ? (intent.qualityTier==="Fast"?"Preview":intent.qualityTier==="Cinematic"?"Pro":"Standard") : intent.qualityTier })
-          + (menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + legacyNotice,
-      });
+      const choose = (renderQuote: MovieProductionRenderQuote) => {
+        const work = () => submitRender.submit(target, renderQuote,
+          (operation) => adapter.queueRender(shotId, sourceVersionId, retry, intent, renderQuote, operation.idempotencyKey), Boolean(accountId));
+        setConfirmation({
+          renderOptions: preview.economyOffer ? { regular, economy, choose } : undefined,
+          key: `${shotId}:submit-render`, confirm: work, priceIntent: renderQuote, renderQuote,
+          afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
+          title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
+          detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: menu?.managed ? (intent.qualityTier==="Fast"?"Preview":intent.qualityTier==="Cinematic"?"Pro":"Standard") : intent.qualityTier })
+            + (menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + legacyNotice,
+        });
+      };
+      choose(regular);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "The production quote could not be checked."); }
     finally { setBusyKey(""); }
   }
@@ -330,7 +335,20 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
   }
 
   return <div className="movie-production-workspace" data-testid="movie-production-workspace">
-    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 ref={confirmationHeading} tabIndex={-1} id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {confirmation.key.endsWith(":keyframe") ? null : t("movieBody.production.nothingCharged")}</p>{confirmation.renderQuote && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.maximumEstimatedPrice")}</span><strong>{formatMovieProductionRenderQuote(confirmation.renderQuote, locale)}</strong><small>{t("movieBody.production.costEstimate")}</small></div>}{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm, pending.priceIntent, pending, pending.afterRefresh); }}>{confirmation.renderQuote ? t("movieBody.production.confirmAndQueue") : t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
+    {confirmation && <section className="movie-production-confirmation" role="dialog" aria-modal="false" aria-labelledby="movie-production-confirmation-title"><div className="movie-budget-readiness-icon"><AlertTriangle size={16} /></div><div><span className="movie-workspace-kicker">{t("movieBody.production.reviewBeforeContinuing")}</span><h3 ref={confirmationHeading} tabIndex={-1} id="movie-production-confirmation-title">{confirmation.title}</h3><p>{confirmation.detail} {confirmation.key.endsWith(":keyframe") ? null : t("movieBody.production.nothingCharged")}</p>
+      {confirmation.renderOptions && (confirmation.renderOptions.economy
+        ? <div className="movie-production-confirmation-actions">
+          {[confirmation.renderOptions.regular, confirmation.renderOptions.economy].map(option =>
+            <button type="button" key={option.quoteFingerprint} disabled={Boolean(busyKey)}
+              className={option === confirmation.renderQuote ? "movie-workspace-button is-primary" : "movie-workspace-button is-secondary"}
+              aria-pressed={option === confirmation.renderQuote}
+              onClick={() => confirmation.renderOptions?.choose(option)}>
+              {t(option.economyRender ? "movieBody.production.economyRender" : "movieBody.production.realTimeRender")}
+              {" · "}{formatMovieProductionRenderQuote(option, locale)}
+            </button>)}
+        </div>
+        : <p>{t("movieBody.production.realTimeOnly")}</p>)}
+      {confirmation.renderQuote && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.maximumEstimatedPrice")}</span><strong>{formatMovieProductionRenderQuote(confirmation.renderQuote, locale)}</strong><small>{t("movieBody.production.costEstimate")}</small></div>}{confirmation.preview && <div className="movie-production-confirmation-preview" aria-live="polite"><span>{t("movieBody.production.serverCostPreview")}</span><strong>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ?? t("movieBody.production.costUnknown")}</strong><small>{formatMovieRegenerationCost(confirmation.preview.preview, locale) ? t("movieBody.production.costEstimate") : t("movieBody.production.costEstimateUnknown")}</small>{confirmation.preview.preview.guardrails?.warnings.map((warning) => <small key={warning.code}>{warning.message}</small>)}</div>}{confirmation.preview?.blockedReason && <p className="movie-production-confirmation-blocked" role="alert">{confirmation.preview.blockedReason === "server-blocked" ? t("movieBody.production.serverReadinessBlocked") : confirmation.preview.blockedReason === "readiness-unavailable" ? t("movieBody.production.readinessUnavailable") : t("movieBody.production.confirmationRequired")}</p>}<div className="movie-production-confirmation-actions"><button type="button" className="movie-workspace-button is-primary" disabled={Boolean(busyKey) || Boolean(confirmation.preview && !confirmation.preview.canConfirm)} onClick={() => { const pending = confirmation; setConfirmation(null); void executeAction(pending.key, pending.confirm, pending.priceIntent, pending, pending.afterRefresh); }}>{confirmation.renderQuote?.economyRender ? t("movieBody.production.confirmEconomy") : confirmation.renderQuote ? t("movieBody.production.confirmAndQueue") : t("movieBody.production.continue")}</button><button type="button" className="movie-workspace-button is-secondary" disabled={Boolean(busyKey)} onClick={() => cancelRegenerationConfirmation(confirmation)}>{t("movieBody.production.notNow")}</button></div></div></section>}
 
     {error && <div className="movie-production-recovery" role="alert"><CircleAlert size={16} /><div><strong>We kept your plan safe.</strong><span>{error}</span></div><div className="movie-production-recovery-actions">{lastAction && <button type="button" onClick={() => void lastAction()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Retry last action</button>}<button type="button" onClick={() => void onRefresh()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Reload workspace</button></div></div>}
     {refreshError && <div className="movie-production-recovery" role="status"><RefreshCw size={16} /><div><strong>Live status is temporarily unavailable.</strong><span>{refreshError}</span></div><div className="movie-production-recovery-actions"><button type="button" onClick={() => void onRefresh()} disabled={Boolean(busyKey)}><RefreshCw size={13} /> Reload workspace</button></div></div>}

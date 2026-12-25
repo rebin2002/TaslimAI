@@ -9,11 +9,12 @@ export type AccountProfileDraft = {
   timeZone: string;
   outputPreference: NonNullable<ProfileInput["outputPreference"]>;
   includeSourceLinks: boolean;
+  allowEconomyRender: boolean;
 };
 
 type ProfileUserFields = Pick<
   User,
-  "displayName" | "preferredLanguage" | "defaultGenerationLanguage" | "timeZone" | "outputPreference" | "includeSourceLinks"
+  "displayName" | "preferredLanguage" | "defaultGenerationLanguage" | "timeZone" | "outputPreference" | "includeSourceLinks" | "allowEconomyRender"
 >;
 
 export function accountProfileDraftFromUser(user: ProfileUserFields | null): AccountProfileDraft {
@@ -24,6 +25,7 @@ export function accountProfileDraftFromUser(user: ProfileUserFields | null): Acc
     timeZone: user?.timeZone ?? "UTC",
     outputPreference: user?.outputPreference ?? "balanced",
     includeSourceLinks: user?.includeSourceLinks ?? true,
+    allowEconomyRender: user?.allowEconomyRender === true,
   };
 }
 
@@ -47,7 +49,8 @@ export function accountProfileDraftsMatch(left: AccountProfileDraft, right: Acco
     left.defaultGenerationLanguage === right.defaultGenerationLanguage &&
     left.timeZone === right.timeZone &&
     left.outputPreference === right.outputPreference &&
-    left.includeSourceLinks === right.includeSourceLinks
+    left.includeSourceLinks === right.includeSourceLinks &&
+    left.allowEconomyRender === right.allowEconomyRender
   );
 }
 
@@ -82,6 +85,7 @@ export function reconcileAccountProfileDraft({
     timeZone: local.timeZone !== baseline.timeZone ? local.timeZone : server.timeZone,
     outputPreference: local.outputPreference !== baseline.outputPreference ? local.outputPreference : server.outputPreference,
     includeSourceLinks: local.includeSourceLinks !== baseline.includeSourceLinks ? local.includeSourceLinks : server.includeSourceLinks,
+    allowEconomyRender: local.allowEconomyRender !== baseline.allowEconomyRender ? local.allowEconomyRender : server.allowEconomyRender,
   };
 }
 
