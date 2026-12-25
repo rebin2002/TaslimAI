@@ -197,7 +197,15 @@ public sealed class ProviderRoutingTests : IClassFixture<MusicOwnerMarginApiFact
         factory.Services.GetRequiredService<IConfiguration>()["Security:PlatformOwnerSubjectId"] = owner.User.Id.ToString("D");
         await AdminTestUsers.GrantConfirmedRoleAsync(factory.Services, owner.User.Email);
         var view = await client.GetFromJsonAsync<JsonElement>(url);
-        Assert.Contains(view.GetProperty("departments").EnumerateArray(), d => d.GetProperty("state").GetProperty("department").GetString() == "movie-video");
+        var flash = view.GetProperty("movieModels").EnumerateArray()
+            .Single(m => m.GetProperty("name").GetString() == "Seedance 2.6 Flash");
+        var key = flash.GetProperty("key").GetString();
+        Assert.Equal("sd26flash/dreamina-seedance-2-6-flash-261215", key);
+        var movie = view.GetProperty("departments").EnumerateArray().Select(d => d.GetProperty("state"))
+            .Single(d => d.GetProperty("department").GetString() == "movie-video");
+        var choice = movie.GetProperty("rule").GetProperty("choices").EnumerateArray()
+            .Single(c => c.GetProperty("key").GetString() == key);
+        Assert.False(choice.GetProperty("enabled").GetBoolean());
         var rule = Rule("Paused") with { Choices = [] };
         var input = new { revision = Guid.Empty, rule };
         var path = url + "/chat";

@@ -651,7 +651,8 @@ public sealed class MovieVideoGenerationJobHandler(
         var hasSubmittedProviderJob = !string.IsNullOrWhiteSpace(priorExecution?.ProviderJobId);
         var hasPriorSubmissionMarker = priorExecution?.AttemptCount > 0;
         var executionProvider = input.RoutingRevision.HasValue && input.RoutingRevision == job.ProviderRoutingRevision
-            && providerRegistry != null && input.ApprovedFrameAssetId.HasValue
+            && providerRegistry != null && (input.ApprovedFrameAssetId.HasValue ||
+                (input.Operation == MovieStudioOperations.QuickMovie && MovieOutputProfile.Find(input.SelectedProviderKey) != null))
             ? providerRegistry.Resolve(input.SelectedProviderKey) : provider;
         if (priorExecution is not null
             && !string.Equals(priorExecution.ProviderKey, executionProvider.Key, StringComparison.OrdinalIgnoreCase))
@@ -839,7 +840,7 @@ public sealed class MovieVideoGenerationJobHandler(
             SelectedProviderModelKey: input.SelectedProviderModelKey,
             ExpectedPriceIntent: input.ExpectedPriceIntent,
             QuoteFingerprint: input.QuoteFingerprint,
-            ProductionShotPrompt: input.ProductionShotPrompt, ApprovedFrameAssetId: input.ApprovedFrameAssetId);
+            ProductionShotPrompt: input.ProductionShotPrompt, ApprovedFrameAssetId: input.ApprovedFrameAssetId, GenerateAudio: input.GenerateAudio);
         var execution = await executions.GetOrCreateAsync(job, clip.Id, executionProvider.Key, cancellationToken);
         // A persisted provider id belongs to the original adapter. After a
         // configuration change, polling or cancelling it through another adapter
@@ -930,6 +931,16 @@ public sealed class MovieVideoGenerationJobHandler(
             if (terminal.Status == MovieVideoProviderJobStatus.Failed)
                 throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
 
+            if (MovieOutputProfile.Find(executionProvider.Key) != null)
+            {
+                using var delivered = JsonDocument.Parse(terminal.MetadataJson ?? "{}");
+                var info = delivered.RootElement;
+                if (terminal.DurationSeconds != input.DurationSeconds ||
+                    !info.TryGetProperty("res",out var size) ||
+                    !string.Equals(size.GetString(),input.TargetResolution == "2160p" ? "4k" : input.TargetResolution,StringComparison.OrdinalIgnoreCase) ||
+                    (info.TryGetProperty("ratio",out var ratio) && ratio.GetString() is { } actual &&
+                     actual != "adaptive" && actual != input.AspectRatio)) throw new MovieVideoProviderOutputException();
+            }
             var output = await WithTransientRetriesAsync(token => executionProvider.RetrieveAsync(execution.ProviderJobId!, terminal, token), cancellationToken);
             var usage = new AiUsageMetadata(
                 executionProvider.Key,

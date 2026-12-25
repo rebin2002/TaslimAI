@@ -479,6 +479,7 @@ public sealed class MovieProductionMotionPreviewRequest
 
 public sealed class MovieProductionRenderRequest
 {
+    public bool GenerateAudio { get; set; }
     public Guid SourceVersionId { get; set; }
     public string? Label { get; set; }
     public string? Title { get; set; }

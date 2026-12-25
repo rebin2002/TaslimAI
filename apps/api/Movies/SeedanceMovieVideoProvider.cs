@@ -9,24 +9,31 @@ using Taslim.Api.Generation;
 
 namespace Taslim.Api.Movies;
 
-// Opt-in, first-frame-only adapter. An eligible asset and price still require the
+// The legacy byteplus key stays first-frame only. New profiles also accept quoted Quick requests. An eligible asset and price still require the
 // production workflow's original approval, durable submit marker and receipt checks.
 public sealed class SeedanceMovieVideoProvider(HttpClient http, IConfiguration config,
     IOptions<MovieVideoOptions> options, IProviderUrlPolicy downloads) : IMovieVideoProvider
 {
     public const string Model = "dreamina-seedance-2-5-260628";
-    private const string Tasks = "https://ark.ap-southeast.bytepluses.com/api/v3/contents/generations/tasks";
-    private readonly string? token = config["ProviderRouting:Seedance:ApiKey"];
+    private MovieOutputProfile? Profile { get; init; }
+    internal SeedanceMovieVideoProvider ForModel(MovieOutputProfile profile) =>
+        new(http, config, options, downloads) { Profile = profile };
+    private string Tasks => Profile?.Sand == true
+        ? "https://api.sand.ai/compatible/ark/api/v3/contents/generations/tasks"
+        : "https://ark.ap-southeast.bytepluses.com/api/v3/contents/generations/tasks";
+    private string? token => config[Profile?.Sand == true ? "SAND_API_KEY" : "ProviderRouting:Seedance:ApiKey"]?.Trim();
     private readonly bool enabled = config.GetValue<bool>("ProviderRouting:Seedance:Enabled");
-    public string Key => "byteplus";
-    public string SceneClipPricingModelKey => Model;
-    public bool IsAvailable => options.Value.Enabled && enabled && !string.IsNullOrWhiteSpace(token);
-    public IReadOnlyCollection<string> SupportedOperations => [MovieStudioOperations.SceneClip];
-    public MovieClipDurationRange SceneClipDurationRange => new(4,10);
-    public int? SceneClipPromptMaxCharacters => 1000;
+    public string Key => Profile?.Key ?? "byteplus";
+    public string SceneClipPricingModelKey => Profile?.Model ?? Model;
+    public bool IsAvailable => options.Value.Enabled && (Profile != null || enabled) && !string.IsNullOrWhiteSpace(token);
+    public IReadOnlyCollection<string> SupportedOperations => Profile == null ? [MovieStudioOperations.SceneClip] : [MovieStudioOperations.SceneClip,MovieStudioOperations.QuickMovie];
+    public MovieClipDurationRange SceneClipDurationRange => new(4,Profile?.MaximumSeconds ?? 10);
+    public int? SceneClipPromptMaxCharacters => Profile == null ? 1000 : 8000;
     public bool SupportsProductionShotPrompt => true;
     public bool SupportsApprovedProductionFrame => true;
     public bool SupportsSceneClipCostIntent(string source, string target, string quality, string path, string ratio) =>
+        Profile != null ? source == target && path == "native" && MovieOutputProfile.Levels.Contains(quality) &&
+            Profile.Supports(4,ratio,source) :
         source == "720p" && target == "720p" && string.Equals(quality, DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
         && string.Equals(path, "native", StringComparison.OrdinalIgnoreCase) && ratio is "16:9" or "9:16";
     public bool SupportsSceneClipCostIntent(string source, string target, string quality, string path, int seconds, string ratio) =>
@@ -48,29 +55,34 @@ public sealed class SeedanceMovieVideoProvider(HttpClient http, IConfiguration c
 
     public async Task<MovieVideoSubmission> SubmitAsync(MovieVideoGenerationRequest request, CancellationToken ct)
     {
-        if (!IsAvailable || request.SelectedProviderKey != Key || request.SelectedProviderModelKey != Model
-            || request.Operation != MovieStudioOperations.SceneClip || !request.MovieShotId.HasValue
-            || !request.ApprovedFrameAssetId.HasValue || request.ExpectedPriceIntent is not { } price
+        var quick = Profile != null && request.Operation == MovieStudioOperations.QuickMovie;
+        var prompt = quick ? request.Description : request.ProductionShotPrompt;
+        if (!IsAvailable || request.SelectedProviderKey != Key || request.SelectedProviderModelKey != SceneClipPricingModelKey
+            || (quick ? request.MovieShotId.HasValue || request.MovieSceneId.HasValue || request.SourceImageUri != null
+                         || request.ApprovedFrameAssetId.HasValue || request.ProductionShotPrompt != null
+                      : request.Operation != MovieStudioOperations.SceneClip || !request.MovieShotId.HasValue
+                         || !request.ApprovedFrameAssetId.HasValue || !MatchesFrame(request.SourceImageUri, request.AspectRatio))
+            || (Profile == null && request.GenerateAudio) || request.ExpectedPriceIntent is not { } price
             || string.IsNullOrWhiteSpace(request.QuoteFingerprint) || request.UpscalingRequested || price.UpscalingRequested
             || request.ContinuationProviderJobId != null || request.ReferenceImages?.Count > 0
             || request.FirstFrameImageUri != null || request.LastFrameImageUri != null
-            || string.IsNullOrWhiteSpace(request.ProductionShotPrompt) || request.ProductionShotPrompt.Length > 1000
-            || request.ProductionShotPrompt.Contains("--",StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(prompt) || prompt.Length > SceneClipPromptMaxCharacters
+            || prompt.Contains("--",StringComparison.Ordinal)
             || request.DurationSeconds != price.DurationSeconds || request.SourceResolution != price.SourceResolution
             || request.TargetResolution != price.TargetResolution || request.QualityTier != price.QualityTier
             || request.ProcessingPath != price.ProcessingPath
             || !SupportsSceneClipCostIntent(price.SourceResolution,price.TargetResolution,price.QualityTier,
-                price.ProcessingPath,request.DurationSeconds,request.AspectRatio)
-            || !MatchesFrame(request.SourceImageUri, request.AspectRatio))
+                price.ProcessingPath,request.DurationSeconds,request.AspectRatio))
             throw MovieApprovedRenderFrame.Missing();
 
+        var content = new List<object> { new { type = "text", text = prompt } };
+        if (!quick) content.Add(new { type = "image_url", image_url = new { url = request.SourceImageUri }, role = "first_frame" });
         using var msg = new HttpRequestMessage(HttpMethod.Post, Tasks) { Content = JsonContent.Create(new
         {
-            model = Model, duration = request.DurationSeconds, resolution = "720p", ratio = "adaptive", generate_audio = false,
-            content = new object[] {
-                new { type = "text", text = request.ProductionShotPrompt },
-                new { type = "image_url", image_url = new { url = request.SourceImageUri }, role = "first_frame" }
-            }
+            model = SceneClipPricingModelKey, duration = request.DurationSeconds,
+            resolution = price.TargetResolution == "2160p" ? "4k" : price.TargetResolution,
+            ratio = quick || Profile?.Sand == true ? request.AspectRatio : "adaptive",
+            generate_audio = request.GenerateAudio, content
         }) };
         using var body = await SendAsync(msg,ct);
         var id = Field(body.RootElement, "id");
@@ -108,21 +120,21 @@ public sealed class SeedanceMovieVideoProvider(HttpClient http, IConfiguration c
         using var msg = new HttpRequestMessage(HttpMethod.Get, Tasks + "/" + providerJobId);
         using var body = await SendAsync(msg, ct);
         var data = body.RootElement;
-        if (Field(data,"id") != providerJobId || (Field(data,"model") is { } model && model != Model)) throw Failure();
+        if (Field(data,"id") != providerJobId || (Field(data,"model") is { } model && model != SceneClipPricingModelKey)) throw Failure();
         switch (Field(data,"status"))
         {
-            case "queued": return new(MovieVideoProviderJobStatus.Queued,10);
-            case "running": return new(MovieVideoProviderJobStatus.Running,45);
-            case "cancelled": return new(MovieVideoProviderJobStatus.Cancelled,0);
+            case "pending": case "queued": return new(MovieVideoProviderJobStatus.Queued,10);
+            case "processing": case "running": return new(MovieVideoProviderJobStatus.Running,45);
+            case "canceled": case "cancelled": return new(MovieVideoProviderJobStatus.Cancelled,0);
             case "failed": case "expired": return new(MovieVideoProviderJobStatus.Failed,0);
             case "succeeded":
                 if (!data.TryGetProperty("content", out var content) || Field(content,"video_url") is not { } url
                     || !data.TryGetProperty("duration",out var duration) || duration.ValueKind != JsonValueKind.Number
                     || !duration.TryGetInt32(out var seconds) || !SceneClipDurationRange.Supports(seconds)
-                    || Field(data,"resolution") != "720p") throw new MovieVideoProviderOutputException();
+                    || Field(data,"resolution") is not { } res || (Profile == null && res != "720p")) throw new MovieVideoProviderOutputException();
                 // Transient retrieval metadata is never passed into output/usage metadata.
                 return new(MovieVideoProviderJobStatus.Succeeded,95,DurationSeconds:seconds,
-                    MetadataJson: JsonSerializer.Serialize(new { id = providerJobId, url }));
+                    MetadataJson: JsonSerializer.Serialize(new { id = providerJobId, url, res, ratio = Field(data,"ratio") }));
             default: throw Failure();
         }
     }
@@ -147,7 +159,7 @@ public sealed class SeedanceMovieVideoProvider(HttpClient http, IConfiguration c
             var bytes = await response.Content.ReadAsByteArrayAsync(ct);
             if (bytes.Length < 12 || !bytes.AsSpan(4,4).SequenceEqual("ftyp"u8)) throw new MovieVideoProviderOutputException();
             return new("video/mp4","scene.mp4",bytes.Length, _ => Task.FromResult<Stream>(new MemoryStream(bytes,false)),
-                status.DurationSeconds,null,null,null,null,null,null,Model);
+                status.DurationSeconds,null,null,null,null,null,null,SceneClipPricingModelKey);
         }
         catch (Exception error) when (error is JsonException or HttpRequestException or IOException)
         { throw new MovieVideoProviderOutputException(); }

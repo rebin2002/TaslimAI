@@ -29,7 +29,9 @@ The account preference starts off for everyone. Saving it only asks Movie Studio
 
 Movie Studio can offer a separate 1080p price only when the account has opted in, the managed movie rule permits the route, the provider supports the approved first frame and shot prompt, and the customer maximum is lower. The user must select that price and confirm the wait of up to 72 hours. The server checks the account again before dispatch. A retry needs a fresh confirmation. Turning it off does not cancel an already submitted job.
 
-**Review status** — The reserved route `sandbatch/magi-2` is unavailable. This change registers no network adapter. Sand's [batch format](https://platform.sand.ai/docs/batches/) uses the [native generation body](https://platform.sand.ai/docs/create-generation/), which supports image references but has no first-frame role. [Ark first-frame input](https://platform.sand.ai/docs/ark-generations/) is a separate interface. Keep the route unavailable until exact frame input and durable, restart-safe long polling are supported and tested. No environment variable or owner rule alone can enable dispatch in this version.
+Native audio remains part of the regular quote and confirmation. A shot that requires native audio cannot be switched to a delayed silent render. Owner quality priorities apply to real-time routes.
+
+**Availability** — The reserved route `sandbatch/magi-2` is unavailable. This change registers no network adapter. Sand's [batch format](https://platform.sand.ai/docs/batches/) uses the [native generation body](https://platform.sand.ai/docs/create-generation/), which supports image references but has no first-frame role. [Ark first-frame input](https://platform.sand.ai/docs/ark-generations/) is a separate interface. Keep the route unavailable until exact frame input and durable, restart-safe long polling are supported and tested. No environment variable or owner rule alone can enable dispatch in this version.
 
 ## Coverage and server configuration
 

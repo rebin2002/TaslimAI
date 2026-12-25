@@ -136,6 +136,10 @@ public sealed class MovieGenerationCostEstimator(
         if (request.UpscalePasses > Math.Max(0, settings.MaxUpscalePasses))
             return MovieGenerationCostEstimate.Unknown("upscale_pass_cap_exceeded");
 
+        if (Taslim.Api.Movies.MovieOutputProfile.Find(selectedProviderKey) is { } profile)
+            return profile.Model == selectedModelKey ? profile.Price(request,settings.MaxEstimateUsd)
+                : MovieGenerationCostEstimate.Unknown(MovieGenerationCostEstimateReasons.RouteUnavailable);
+
         var duration = request.DurationSeconds;
         var retryAttempts = request.RetryAttempts;
         var upscalePasses = request.UpscalingRequested || RequiresUpscaling(request.ProcessingPath)

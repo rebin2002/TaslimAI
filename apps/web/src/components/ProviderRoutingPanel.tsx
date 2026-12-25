@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Network, RefreshCw } from "lucide-react";
+import { AdminWorkspaceLink } from "./AdminWorkspaceLink";
+import { Clapperboard, Network, RefreshCw } from "lucide-react";
 import { api, ApiError, type ProviderChoice, type ProviderRule, type RoutingOverview } from "@/lib/api";
 import styles from "./ProviderRoutingPanel.module.css";
 
@@ -56,7 +57,10 @@ export function ProviderRoutingPanel() {
   const rule = draft ?? state?.rule;
   const active = rule && !["Default", "Paused"].includes(rule.mode);
   const ready = (key: string) => group?.candidates.some(c => c.key === key && c.ready);
-  const valid = rule && (!active || (rule.maxRequestUsd > 0 && rule.maxRequestUsd <= rule.dayUsd && rule.dayUsd <= rule.monthUsd &&
+  const movieModels = task === "movie-video" ? overview?.movieModels : undefined;
+  const movieValid = !movieModels || rule?.choices.every(c => !c.enabled || !movieModels.some(m=>m.key===c.key)
+    || (c.moviePriorities?.length===3 && c.moviePriorities.some(n=>n>0) && c.moviePriorities.every(n=>Number.isInteger(n) && n>=0 && n<=100)));
+  const valid = movieValid && rule && (!active || (rule.maxRequestUsd > 0 && rule.maxRequestUsd <= rule.dayUsd && rule.dayUsd <= rule.monthUsd &&
     rule.choices.some(c => c.enabled && ready(c.key) && c.quality >= rule.minQuality &&
       (rule.mode !== "Manual" || rule.pinned === c.key) && c.markupPercent * 100 >= rule.minMarginPercent * (100 + c.markupPercent))));
   const dirty = draft && JSON.stringify(draft) !== JSON.stringify(state?.rule);
@@ -91,7 +95,10 @@ export function ProviderRoutingPanel() {
     } finally { setBusy(false); }
   }
   if (hidden || (!overview && !notice)) return null;
-  return <details className={styles.panel} lang="en" dir="ltr">
+  return <>
+    {overview && <AdminWorkspaceLink href="/account/admin/model-tests" icon={Clapperboard} tone="testing"
+      title="AI Model Testing Center" description="Compare private video tests, costs and ratings without changing live routing." />}
+    <details className={styles.panel} lang="en" dir="ltr">
     <summary><Network size={20} aria-hidden /> Provider selection
       <span>{stopped ? "All paused" : (overview?.departments.filter(d => d.state.rule.mode !== "Default").length ?? 0) + " custom rules"}</span>
     </summary>
@@ -128,6 +135,31 @@ export function ProviderRoutingPanel() {
             </div>
             <p>Quality and priority use a 0–100 scale. Success is checked after five completed attempts this month. Margin uses the target price before fees. Credit plans and separate billing rules still apply.</p>
           </>}
+          {movieModels && <section className={styles.tiers}>
+            <strong>Movie quality routing</strong>
+            <p>Choose a selection mode and set limits above. Each column controls a quality level in Quick Movie and Full Movie. A priority of 0 excludes a model. Higher values run first. The selection mode breaks ties between compatible models.</p>
+            <p>Enable at least one model below to use native output settings. Customer quotes use regular provider rates and your target markup. Temporary discounts do not change quotes. Legacy adapters stay available for earlier work. MAGI-2 uses real-time billing.</p>
+            {!active && <p>Choose Smart, Economy, Premium or Manual to edit the tier assignments.</p>}
+            <div className={styles.matrix}>
+              {movieModels.map(m=>{
+                const choice=rule.choices.find(x=>x.key===m.key);
+                if(!choice) return null;
+                const ranks=choice.moviePriorities??m.priorities;
+                return <div className={styles.tierRow} key={m.key}>
+                  <div><label className={styles.check}><input type="checkbox" checked={choice.enabled}
+                    disabled={!active || (!ready(m.key) && !choice.enabled)}
+                    onChange={e=>change(m.key,{enabled:e.target.checked,moviePriorities:ranks})}/>{m.name}</label>
+                    <small>{ready(m.key)?"4–"+m.maximumSeconds+"s":"Unavailable"} · {m.resolutions.map(r=>r==="2160p"?"4K":r).join(" / ")}</small></div>
+                  {["Preview","Standard","Pro"].map((label,index)=><label key={label}>{label}
+                    <input type="number" min={0} max={100} step={1} disabled={!active || !choice.enabled}
+                      aria-label={m.name+" "+label+" priority"} value={Number.isFinite(ranks[index])?ranks[index]:""}
+                      onChange={e=>change(m.key,{moviePriorities:ranks.map((rank,i)=>i===index?e.target.valueAsNumber:rank)})}/>
+                  </label>)}
+                </div>;
+              })}
+            </div>
+            {!movieValid && <p role="alert">Enter priorities from 0 to 100. Each enabled model needs at least one active quality level.</p>}
+          </section>}
           {task !== "all" && !rule.choices.length && <p>No models configured for this activity.</p>}
           {rule.choices.map(choice => {
             const c = group.candidates.find(item => item.key === choice.key);
@@ -138,7 +170,7 @@ export function ProviderRoutingPanel() {
                 <label className={styles.check}>
                   {active && <input type="checkbox" checked={choice.enabled} disabled={!c.ready && !choice.enabled}
                     onChange={e => change(c.key,{enabled: e.target.checked})} />}
-                  <b>{choice.key === "sandbatch/magi-2" ? "MAGI-2 · Economy Render" : choice.key}</b>
+                  <b>{choice.key === "sandbatch/magi-2" ? "MAGI-2 · Economy Render" : (movieModels?.find(m => m.key === choice.key)?.name ?? choice.key)}</b>
                   {choice.key === "sandbatch/magi-2" && <small>Optional per shot. Requires account opt-in and a separate price confirmation. The batch window is up to 72 hours.</small>}
                 </label>
                 <span>{!c.ready ? "Unavailable" : c.unit === "tokens" && c.rate && c.outputRate ?
@@ -162,12 +194,12 @@ export function ProviderRoutingPanel() {
               </div>}
             </div>;
           })}
-          {active && <p>Enter a trial cost for each model to compare. Preview skips blank or zero costs and makes no paid calls. The studio checks compatibility again for each real request.</p>}
+          {active && !movieModels && <p>Enter a trial cost for each model to compare. Preview skips blank or zero costs and makes no paid calls. The studio checks compatibility again for each real request.</p>}
           {!valid && <p role="alert">Enable a ready model that meets the quality and margin floors. Check the limits and pin a model in Manual mode.</p>}
           {dirty && <p>Saving changes applies to new requests. Jobs waiting for dispatch may require fresh approval.</p>}
           <div className={styles.row}>
             <button className={styles.primary} type="submit" disabled={!dirty || !valid}>Save rule</button>
-            {active && <button type="button" disabled={!valid || !rule.choices.some(c => c.enabled && estimates[c.key] > 0)} onClick={() => void run(true)}>Preview selection</button>}
+            {active && !movieModels && <button type="button" disabled={!valid || !rule.choices.some(c => c.enabled && estimates[c.key] > 0)} onClick={() => void run(true)}>Preview selection</button>}
             {dirty && <button type="button" onClick={reset}>Discard draft</button>}
           </div>
         </fieldset>
@@ -177,5 +209,5 @@ export function ProviderRoutingPanel() {
         {overview.history.map((h,i) => <p key={i}>{new Date(h.createdAt).toLocaleString()} · {names[h.targetType]} · {h.beforeState} → {h.afterState}</p>)}
       </details>}
     </div>
-  </details>;
+  </details></>;
 }

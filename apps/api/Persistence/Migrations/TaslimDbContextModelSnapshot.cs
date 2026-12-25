@@ -8039,6 +8039,9 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)");
 
+                    b.Property<string>("OutputSettingsJson")
+                        .HasColumnType("text");
+
                     b.Property<string>("ProductionStatus")
                         .IsRequired()
                         .ValueGeneratedOnAdd()

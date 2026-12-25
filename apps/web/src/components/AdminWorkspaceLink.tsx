@@ -6,7 +6,7 @@ type WorkspaceLinkProps = {
   title: string;
   description: string;
   icon: LucideIcon;
-  tone: "usage" | "operations" | "finance";
+  tone: "usage" | "operations" | "finance" | "testing";
 };
 
 export function AdminWorkspaceLink({ href, title, description, icon: Icon, tone }: WorkspaceLinkProps) {

@@ -19,7 +19,9 @@ export function readMovieProductionRenderQuote(preflight: MovieProductionPreflig
 
 // A missing or invalid alternative never changes the regular quote. The mode
 // is supplied by the review UI only after the user selects the separate price.
-export function readEconomyRenderOffer(preflight: MovieProductionPreflight): MovieProductionRenderQuote | null {
+export function readEconomyRenderOffer(preflight: MovieProductionPreflight, generateAudio = false): MovieProductionRenderQuote | null {
+  // The delayed adapter cannot satisfy a native-audio request.
+  if (generateAudio) return null;
   const regular = readMovieProductionRenderQuote(preflight);
   const offer = preflight.economyOffer?.priceIntent;
   if (!offer || typeof offer.quoteFingerprint !== "string" || !offer.quoteFingerprint.trim()

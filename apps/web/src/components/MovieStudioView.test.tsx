@@ -9,7 +9,7 @@ describe("Movie Studio mode switch accessibility", () => {
   it("keeps Quick clips bounded while allowing Full projects up to 120 minutes", () => {
     expect(movieModeDurationLimit("Quick")).toBe(3_600);
     expect(movieModeDurationLimit("Full")).toBe(7_200);
-    expect(source).toContain("max={movieModeDurationLimit(mode)}");
+    expect(source).toContain('mode==="Quick" && quickLimit ? quickLimit : movieModeDurationLimit(mode)');
   });
 
   it("cycles modes with standard tab-list keys", () => {
@@ -73,7 +73,7 @@ describe("Movie Studio Quick Movie provider readiness", () => {
     expect(source).toContain("setSaved(result.project)");
     expect(source).toContain("setJob(result.job)");
     expect(source).not.toContain("canCreateMovieMode(");
-    expect(source).toContain("disabled={working || form.description.trim().length < 3}");
+    expect(source).toContain("disabled={!canSubmit || form.description.trim().length < 3}");
     expect(source).toContain('t("movieBody.quick.quickNote")');
   });
 
@@ -93,12 +93,12 @@ describe("Movie Studio project duration controls", () => {
   it("allows two-hour Full Movie planning without expanding Quick brief limits", () => {
     expect(movieDraftDurationLimit("Quick")).toBe(3_600);
     expect(movieDraftDurationLimit("Full")).toBe(7_200);
-    expect(source).toContain("max={movieDraftDurationLimit(mode)}");
+    expect(source).toContain("return movieDraftDurationLimit(mode)");
   });
 
   it("preserves each mode\u0027s chosen duration for the draft-only create request", () => {
-    expect(source).toContain("useState<Record<MovieMode, number>>({ Quick: 30, Full: 30 })");
-    expect(source).toContain("value={durationByMode[mode]}");
+    expect(source).toContain("useState<Record<MovieMode, number>>({ Quick: initial?.durationSeconds ?? 30, Full: 30 })");
+    expect(source).toContain('value={durationByMode[mode]||""}');
     expect(source).toContain("[mode]: Number(event.target.value)");
     expect(source).toContain("durationSeconds: durationByMode[mode],");
   });

@@ -189,10 +189,11 @@ internal static class MovieVideoBudgetAttempt
                 && row.Scene.MovieProjectId == input.MovieProjectId, token);
         if (shot is null) return false;
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, intent.TargetResolution, intent.QualityTier);
+        if (MovieOutputProfile.Find(input.SelectedProviderKey) != null) plan = MovieRouteSelector.Native(plan);
         var quote = MovieProductionQuoteFingerprint.Create(shot.Id, input.SourceProductionVersionId,
             shot.Scene.MovieProject.AspectRatio, input.DurationSeconds, input.SelectedProviderKey, input.SelectedProviderModelKey, plan, current,
             legacyProviderQuote: input.ConfirmedCustomerMaximumUsd is null, approvedFrameId: input.ApprovedFrameAssetId, shotPrompt: input.ProductionShotPrompt,
-            markupPercent: input.RoutingMarkup, routingRevision: input.RoutingRevision);
+            markupPercent: input.RoutingMarkup, routingRevision: input.RoutingRevision, generateAudio: input.GenerateAudio);
         return input.QuoteFingerprint == input.SelectedProviderQuoteFingerprint
             && MovieProductionQuoteFingerprint.Matches(quote, input.ConfirmedCustomerMaximumUsd ?? job.EstimatedProviderCostUsd, input.QuoteFingerprint);
     }

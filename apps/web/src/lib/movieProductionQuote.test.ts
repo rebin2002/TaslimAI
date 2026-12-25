@@ -39,6 +39,17 @@ describe("movie production quote binding", () => {
     });
   });
 
+  it("preserves native audio on a regular quote and never offers a silent batch instead", () => {
+    const preview = preflight({ economyOffer: { priceIntent: {
+      expectedMaximumAmountUsd: 0.16, quoteFingerprint: "batch-only", currency: "USD",
+    } } });
+    expect(readEconomyRenderOffer(preview, true)).toBeNull();
+    const input = bindMovieProductionRenderQuote({ generateAudio: true }, readMovieProductionRenderQuote(preview));
+    expect(input.generateAudio).toBe(true);
+    expect(input).not.toHaveProperty("economyRender");
+    expect(input.expectedQuoteFingerprint).toBe("current-price-bound-fingerprint");
+  });
+
   it("hides unavailable, incomplete, replayed or non-saving Economy offers", () => {
     expect(readEconomyRenderOffer(preflight())).toBeNull();
     expect(readEconomyRenderOffer(preflight({ economyOffer: { priceIntent: null } }))).toBeNull();

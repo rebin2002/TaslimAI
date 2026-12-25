@@ -54,6 +54,9 @@ public sealed class AcademicConnectedApiFactory : WebApplicationFactory<Program>
             services.AddSingleton(_connection);
             services.AddDbContext<TaslimDbContext>(options => options.UseSqlite(_connection));
             services.Replace(ServiceDescriptor.Singleton<TimeProvider>(new SteadyTimeProvider()));
+            // The test client checks persistent cookie expiry against real time. Keep the
+            // fixed workflow clock from issuing cookies that are already expired.
+            services.ConfigureApplicationCookie(options => options.TimeProvider = TimeProvider.System);
             // The production composition now registers the real Plan handler. This test host
             // deliberately replaces it with scripted handlers so the seven-stage seam stays deterministic.
             services.RemoveAll<IAcademicStageHandler>();

@@ -125,6 +125,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         var video = movie.Value;
         var runway = video.Enabled && video.ProviderKey == "runway" && !string.IsNullOrWhiteSpace(video.ApiKey);
         yield return new("movie-video", [
+            .. MovieOutputProfile.All.Select(p => new RouteCandidate(p.Route, registry.Resolve(p.Key).IsAvailable, 90, "job", null)),
             new(Key(MovieEconomyRender.ProviderKey, MovieEconomyRender.Model),
                 registry.Resolve(MovieEconomyRender.ProviderKey) is
                     { IsAvailable: true, SupportsApprovedProductionFrame: true, SupportsProductionShotPrompt: true },
@@ -225,7 +226,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         {
             job.ProviderRoutingRevision = Revision(job,policy);
             if (task == null) return;
-            if (task == "movie-video" && job.JobType == GenerationJobTypes.MovieClipGenerate)
+            if (task == "movie-video" && (job.JobType == GenerationJobTypes.MovieClipGenerate || job.JobType == GenerationJobTypes.MovieQuickGenerate))
             {
                 var input = JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson);
                 if (input?.RoutingRevision != policy?.Revision && (input?.SourceProductionVersionId != null || input?.RoutingRevision != null))
@@ -275,6 +276,11 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
                     || !await MovieEconomyRender.AllowedAsync(db, job.CreatedByUserId, ct)))
                 throw new RouteBlockedException();
             key = input.SelectedProviderKey + "/" + input.SelectedProviderModelKey;
+            if (MovieOutputProfile.Find(input.SelectedProviderKey) is { } profile &&
+                (input.RoutingRevision == null || profile.Route != key || state?.Rule.Choices.SingleOrDefault(c => c.Key == key) is not { } allowed ||
+                 MovieOutputProfile.Priority(allowed,input.QualityTier ?? "") == 0 ||
+                 !profile.Supports(input.DurationSeconds,input.AspectRatio,input.TargetResolution ?? "")))
+                throw new RouteBlockedException();
             if (input.RoutingRevision.HasValue && (input.RoutingRevision != job.ProviderRoutingRevision ||
                 state?.Rule.Choices.SingleOrDefault(c => c.Key == key)?.MarkupPercent != input.RoutingMarkup))
                 throw new RouteBlockedException();
