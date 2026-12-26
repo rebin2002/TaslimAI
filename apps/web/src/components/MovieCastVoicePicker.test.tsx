@@ -78,7 +78,7 @@ it("accepts a recording and requires both consent and a second click on the quot
 it("scopes dialects to each actor and clears an incompatible dialect on language change", async () => {
   vi.mocked(api.getMovieCastVoices).mockResolvedValue({
     available: true, languages: ["en", "ar", "ckb"], voices: [{ id: "eleven:Talia", label: "Talia", locale: null }],
-    languageNames: { en: "English", ar: "Arabic", ckb: "Sorani Kurdish" }, eleven: true,
+    languageNames: { en: "English", ar: "Arabic", ckb: "Kurdish" }, eleven: true,
     dialects: { en: ["British"], ar: ["Iraqi"], ckb: ["Sorani", "Erbil Sorani"] },
   });
   const host = document.createElement("div");
@@ -92,6 +92,7 @@ it("scopes dialects to each actor and clears an incompatible dialect on language
   const [language, dialect] = Array.from(host.querySelectorAll("select"));
   expect(dialect.value).toBe("Iraqi");
   await act(async () => { language.value = "ckb"; language.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(language.selectedOptions[0].textContent).toBe("Kurdish");
   expect(dialect.value).toBe("");
   expect(dialect.textContent).not.toContain("Iraqi");
   expect(dialect.textContent).toContain("Erbil Sorani");

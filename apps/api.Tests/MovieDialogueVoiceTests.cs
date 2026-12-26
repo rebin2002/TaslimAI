@@ -13,6 +13,17 @@ namespace Taslim.Api.Tests;
 public sealed class MovieDialogueVoiceTests
 {
     [Fact]
+    public void Kurdish_is_listed_under_K_and_Sorani_remains_a_dialect()
+    {
+        var languages = MovieSpeech.Languages.Values.ToList();
+        Assert.Equal("Kurdish", MovieSpeech.Languages[MovieSpeech.Code("ku")]);
+        Assert.Single(languages, name => name.Contains("Kurdish", StringComparison.OrdinalIgnoreCase));
+        Assert.True(languages.IndexOf("Korean") < languages.IndexOf("Kurdish"));
+        Assert.True(languages.IndexOf("Kurdish") < languages.IndexOf("Kyrgyz"));
+        Assert.Contains("Sorani", MovieSpeech.Dialects["ckb"]);
+    }
+
+    [Fact]
     public async Task Default_adapter_is_disabled_and_makes_no_external_call()
     {
         var provider = new UnavailableMovieDialogueVoiceProvider();
