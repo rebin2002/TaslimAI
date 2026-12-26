@@ -146,3 +146,5 @@ input, select, textarea { accent-color: var(--ui-accent); }
   .ui-hero--overview { background: var(--ui-canvas); }
   .ui-hero--overview::after { display: none; }
 }
+
+.studio-chat-link:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 3px; }

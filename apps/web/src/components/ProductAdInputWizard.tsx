@@ -226,7 +226,8 @@ export function productAdFileDescriptionIds(
   if (flags.error) ids.push(`${id}-${field}-error`);
   return ids.join(" ");
 }
-export function ProductAdInputWizard({ locale = "en", principal = null }: Readonly<{ locale?: Locale; principal?: ProductAdDraftPrincipal | null }>) {
+export type CampaignInput = {name:string; benefit:string; photo:File; logo:File|null;format:ProductAdFormat};
+export function ProductAdInputWizard({ locale = "en", principal = null, continueAd }: Readonly<{ locale?: Locale; principal?: ProductAdDraftPrincipal | null; continueAd?: {label:string; open:(draft:CampaignInput)=>void} }>) {
   const id = useId();
   const copy = copyByLocale[locale];
   const [productName, setProductName] = useState("");
@@ -522,6 +523,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
             {productPhoto && productPhotoUrl && (
               <div
                 className={`${styles.previewArtwork} ${format === "story" ? styles.previewStory : format === "landscape" ? styles.previewLandscape : styles.previewSquare}`}
+                role="group"
                 aria-label={copy.previewArtworkLabel}
               >
                 {/* File data is only read via revocable browser object URLs. */}
@@ -552,6 +554,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
           <p className={styles.emptyPreview}>{copy.previewEmpty}</p>
         )}
         <p className={styles.localNotice}>{copy.localOnly}</p>
+        {preview && productPhoto && continueAd && <button type="button" className={styles.submitButton} onClick={() => continueAd.open({ name:productName.trim(), benefit, photo: productPhoto, logo: brandLogo,format })}>{continueAd.label}</button>}
       </aside>
     </section>
   );

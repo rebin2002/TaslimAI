@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 450" width="600" height="450"><defs>
+    <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#EFE3D3"/><stop offset="1" stop-color="#DCCBB4"/>
+    </linearGradient>
+    <linearGradient id="table" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#A97E55"/><stop offset="1" stop-color="#8A6440"/>
+    </linearGradient>
+    <linearGradient id="bag" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5A3B2A"/><stop offset="1" stop-color="#3E2718"/>
+    </linearGradient>
+    <linearGradient id="pouch" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F0E4CE"/><stop offset="1" stop-color="#DCC9A9"/>
+    </linearGradient>
+    <linearGradient id="mugBody" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#E9E1D2"/><stop offset=".45" stop-color="#FBF7EF"/><stop offset="1" stop-color="#D8CCB8"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#9DA7A3"/><stop offset="1" stop-color="#6F7A76"/>
+    </linearGradient>
+
+    <!-- NARIN COFFEE -->
+    </defs>
+      <rect width="600" height="450" fill="url(#wall)"/>
+      <rect y="318" width="600" height="132" fill="url(#table)"/>
+      <path d="M0 318h600" stroke="#7A5533" stroke-width="2" opacity=".5"/>
+      <ellipse cx="300" cy="374" rx="160" ry="22" fill="#5C3F26" opacity=".26"/>
+      <g>
+        <path d="M186 118h204a12 12 0 0 1 12 12v168a16 16 0 0 1-16 16H190a16 16 0 0 1-16-16V130a12 12 0 0 1 12-12Z" fill="url(#pouch)"/>
+        <path d="M174 118h228" stroke="#B9A484" stroke-width="3"/>
+        <path d="M186 118h204a12 12 0 0 1 12 12v168a16 16 0 0 1-16 16H190a16 16 0 0 1-16-16V130a12 12 0 0 1 12-12Z" fill="none" stroke="#BFAE90" stroke-width="2"/>
+        <rect x="214" y="150" width="148" height="96" rx="10" fill="#2F4A32" opacity=".92"/>
+        <text x="288" y="188" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="17" font-weight="700" fill="#EDE6D2" letter-spacing="1.6">ZAGROS</text>
+        <text x="288" y="210" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="10" fill="#C8D6C2" letter-spacing="2.4">PISTACHIO · 500 G</text>
+        <rect x="240" y="222" width="96" height="4" rx="2" fill="#C8D6C2" opacity=".6"/>
+        <g fill="#7E9A63">
+          <ellipse cx="248" cy="282" rx="11" ry="8" transform="rotate(-14 248 282)"/>
+          <ellipse cx="272" cy="292" rx="11" ry="8" transform="rotate(10 272 292)"/>
+          <ellipse cx="298" cy="280" rx="11" ry="8" transform="rotate(-6 298 280)"/>
+          <ellipse cx="322" cy="292" rx="11" ry="8" transform="rotate(16 322 292)"/>
+        </g>
+      </g>
+      <g>
+        <path d="M420 330h96a10 10 0 0 1 10 10v14a22 22 0 0 1-22 22h-72a22 22 0 0 1-22-22v-14a10 10 0 0 1 10-10Z" fill="#F6EFE2" stroke="#CBBBA0" stroke-width="2"/>
+        <g fill="#88A46B" stroke="#5F7A48" stroke-width="1.2">
+          <ellipse cx="444" cy="338" rx="12" ry="8" transform="rotate(-12 444 338)"/>
+          <ellipse cx="466" cy="342" rx="12" ry="8" transform="rotate(8 466 342)"/>
+          <ellipse cx="488" cy="336" rx="12" ry="8" transform="rotate(-4 488 336)"/>
+          <ellipse cx="456" cy="328" rx="11" ry="7" transform="rotate(18 456 328)"/>
+        </g>
+      </g>
+      <g opacity=".2" fill="#fff"><path d="M110 30 470 30 290 190Z"/></g>
+    </svg>

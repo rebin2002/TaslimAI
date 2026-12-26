@@ -9,10 +9,10 @@ import { NextResponse, type NextRequest } from "next/server";
 // outlive the server-side auth gate that later lands on the same URL.
 //
 // This middleware is the SSR cache-isolation layer for that defect class:
-// every document or RSC payload route that is not an explicit public form
+// every document or RSC payload route that is not an explicit public
 // page is forced to the same private-response policy the API already applies
 // to its authentication endpoints. Unknown and new routes fail closed.
-const PUBLIC_DOC_PATHNAMES = new Set(["/login", "/register"]);
+const PUBLIC_DOC_PATHNAMES = new Set(["/login", "/register", "/discover"]);
 
 export const PRIVATE_DOC_CACHE_CONTROL = "private, no-cache, no-store, must-revalidate, max-age=0";
 export const PRIVATE_DOC_ROBOTS = "noindex, nofollow, noarchive, nosnippet";
