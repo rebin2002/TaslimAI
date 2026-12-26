@@ -21,6 +21,16 @@ describe("ProductAdInputWizard", () => {
     expect(shouldMaskProductAdDraft(accountA, null)).toBe(true);
   });
 
+  it("uses Simplified Chinese for the draft and generated caption", () => {
+    const html = renderToStaticMarkup(<ProductAdInputWizard locale="zh-CN" />);
+    expect(html).toContain('lang="zh-CN" dir="ltr"');
+    expect(html).toContain("商品照片（必填）");
+    const draft = buildProductAdMockPreview({
+      ...defaultProductAdOutput, productName: "咖啡", benefit: "新鲜烘焙",
+    }, "zh-CN");
+    expect(draft.caption).toBe("新鲜烘焙。立即了解咖啡。");
+  });
+
   it("defaults to an Instagram square post and requires a local product photo but not a logo", () => {
     const html = renderToStaticMarkup(<ProductAdInputWizard />);
 

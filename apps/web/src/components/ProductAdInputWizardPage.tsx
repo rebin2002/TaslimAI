@@ -28,7 +28,8 @@ function ProductDesk({
   user: { id: string };
   workspace: { id: string };
 }) {
-  const { locale, languagePackId } = useLocale();
+  const { locale: baseLocale, languagePackId } = useLocale();
+  const locale = languagePackId === "zh-CN" ? languagePackId : baseLocale;
   const t = inLanguage(languagePackId);
   const [tab, choose] = useState<"quick" | "templates" | "poster" | "cast">(
     "quick",
@@ -67,8 +68,7 @@ function ProductDesk({
       </div>
       <div hidden={tab !== "quick"}>
         <ProductAdInputWizard
-          locale={languagePackId === "zh-CN" ? "zh-CN" : locale}
-          principal={{ userId: user.id, workspaceId: workspace.id }}
+          locale={locale} principal={{ userId: user.id, workspaceId: workspace.id }}
           continueAd={{
             label: t(
               "Use in campaign",
