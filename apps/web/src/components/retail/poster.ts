@@ -34,19 +34,20 @@ export function paint(
   if (!context) throw new Error("Canvas unavailable");
   const ctx = context;
   const tall = p.ratio === "9:16";
-  const w = (canvas.width = tall ? 1080 : 1920),
+  const square = p.ratio === "1:1";
+  const w = (canvas.width = square || tall ? 1080 : 1920),
     h = (canvas.height = tall ? 1920 : 1080);
   const [bg, accent] =
     palettes.find((row) => row[0] === p.color) ?? palettes[0];
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
   const rtl = p.language === "ku" || p.language === "ar";
-  const left = tall ? 60 : rtl ? 940 : 80,
-    tw = tall ? 960 : 900;
-  const x = tall ? 52 : rtl ? 60 : 1040,
-    y = tall ? 52 : 60,
-    pw = tall ? 976 : 820,
-    ph = tall ? 854 : 960;
+  const left = tall ? 60 : square ? (rtl ? 544 : 36) : rtl ? 940 : 80,
+    tw = tall ? 960 : square ? 500 : 900;
+  const x = tall ? 52 : square ? (rtl ? 36 : 580) : rtl ? 60 : 1040,
+    y = tall ? 52 : square ? 116 : 60,
+    pw = tall ? 976 : square ? 464 : 820,
+    ph = tall ? 854 : square ? 848 : 960;
   ctx.fillStyle = "#faf9f4";
   ctx.beginPath();
   ctx.roundRect(x, y, pw, ph, 42);
@@ -90,7 +91,11 @@ export function paint(
     ctx.textAlign = rtl ? "right" : "left";
     ctx.fillStyle = color;
     ctx.textBaseline = "middle";
-    for (let size = font; size >= 26; size -= 2) {
+    for (
+      let size = square ? Math.min(font, 52) : font;
+      size >= (square ? 22 : 26);
+      size -= 2
+    ) {
       ctx.font = "700 " + size + "px Arial, sans-serif";
       const lines: string[] = [];
       let part = "";

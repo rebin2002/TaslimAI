@@ -7,9 +7,9 @@ import {
   type CampaignInput,
 } from "@/components/ProductAdInputWizard";
 import { useMovieOptions } from "@/components/MovieOutput";
-import { usd } from "@/lib/movieOutput";
+import { names, usd } from "@/lib/movieOutput";
 import { Gallery } from "./Gallery";
-import { choices, type AdTemplate } from "./campaign";
+import { campaignRatio, choices, type AdTemplate } from "./campaign";
 import {
   retailLanguage,
   inLanguage,
@@ -78,7 +78,7 @@ export function CampaignStudio({
       product: initial?.name ?? "",
       headline: initial?.benefit ?? "",
       language: retailLanguage(languagePackId),
-      ratio: initial?.format === "landscape" ? "16:9" : "9:16",
+      ratio: campaignRatio(initial?.format),
       offer: "",
       dealer: "",
       cta: "",
@@ -211,7 +211,7 @@ export function CampaignStudio({
       creator: work.by,
       template: template?.id,
       scene: template?.scene,
-      continuousClipSeconds: seconds,
+      continuousClipSeconds: p.ratio === "1:1" ? null : seconds,
       requestedOutput: selected
         ? {
             quality: selected.quality,
@@ -487,6 +487,7 @@ export function CampaignStudio({
                     })
                   }
                 >
+                  <option>1:1</option>
                   <option>9:16</option>
                   <option>16:9</option>
                 </select>
@@ -530,7 +531,12 @@ export function CampaignStudio({
                     }
                   >
                     {[5, 10, 15, 30].map((n) => (
-                      <option key={n}>{n}</option>
+                      <option
+                        key={n}
+                        disabled={!choices(menu, n, p.ratio).length}
+                      >
+                        {n}
+                      </option>
                     ))}
                   </select>
                 </label>
@@ -557,7 +563,9 @@ export function CampaignStudio({
                       const id = row.quality + "/" + row.resolution;
                       return (
                         <option key={id} value={id}>
-                          {row.quality} · {row.resolution}
+                          {names[row.quality as keyof typeof names] ??
+                            row.quality}{" "}
+                          · {row.resolution}
                         </option>
                       );
                     })}
@@ -574,14 +582,21 @@ export function CampaignStudio({
                     ) +
                     " · " +
                     usd(amount)
-                  : !available.length
+                  : p.ratio === "1:1"
                     ? t(
-                        "No live quote. You can still export the poster.",
-                        "لا يوجد تقدير متاح. ما زال تصدير الملصق ممكناً.",
-                        "نرخ بەردەست نییە. دەتوانیت پۆستەر دابگریت.",
-                        "当前没有报价，仍可导出海报。",
+                        "Square is for posters. Choose 9:16 or 16:9 for video planning.",
+                        "المقاس المربع للملصقات. اختر 9:16 أو 16:9 لتخطيط الفيديو.",
+                        "چوارگۆشە بۆ پۆستەرە. بۆ پلانی ڤیدیۆ 9:16 یان 16:9 هەڵبژێرە.",
+                        "正方形适用于海报。请切换到 9:16 或 16:9 来规划视频。",
                       )
-                    : null}
+                    : !available.length
+                      ? t(
+                          "No live quote. You can still export the poster.",
+                          "لا يوجد تقدير متاح. ما زال تصدير الملصق ممكناً.",
+                          "نرخ بەردەست نییە. دەتوانیت پۆستەر دابگریت.",
+                          "当前没有报价，仍可导出海报。",
+                        )
+                      : null}
               </p>
               {template && (
                 <p dir="ltr" lang="en">

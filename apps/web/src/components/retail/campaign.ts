@@ -1,6 +1,12 @@
 import { eligible, type Menu } from "@/lib/movieOutput";
 import type { CopyLanguage } from "./copy";
+import type { ProductAdFormat } from "../ProductAdInputWizard";
 import templates from "./templates.json";
+
+export function campaignRatio(format?: ProductAdFormat) {
+  if (format === "square") return "1:1";
+  return format === "landscape" ? "16:9" : "9:16";
+}
 
 export type AdTemplate = (typeof templates)[number];
 export function findAds(

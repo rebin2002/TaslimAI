@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { findAds, choices } from "./campaign";
+import { campaignRatio, findAds, choices } from "./campaign";
 import { remainingMargin } from "./margin";
 import { retailLanguage } from "./copy";
 import { isPublicDocPath } from "@/middleware";
@@ -33,6 +33,12 @@ describe("Retail release", () => {
     expect(retailLanguage("zh-CN")).toBe("zh");
     expect(findAds("ku", "ADS-001", "GP", "9:16", "10")).toHaveLength(1);
     expect(findAds("ar", "", "", "16:9", "30")).toHaveLength(15);
+  });
+  it("keeps the original Quick Draft format during handoff", () => {
+    expect(campaignRatio("square")).toBe("1:1");
+    expect(campaignRatio("story")).toBe("9:16");
+    expect(campaignRatio("landscape")).toBe("16:9");
+    expect(campaignRatio()).toBe("9:16");
   });
   it("does not split or invent a substitute price for unavailable shots", () => {
     const option = {
