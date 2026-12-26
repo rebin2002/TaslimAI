@@ -249,6 +249,7 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
     setError("");
     try {
       const preview = await api.getMovieProductionPreflight(shotId, { sourceVersionId, targetResolution: intent.targetResolution, qualityTier: intent.qualityTier, ...(intent.generateAudio ? { generateAudio: true } : {}) });
+      const approvedAudio = preview.checks?.some(c => c.key === "dialogue_approval" && c.satisfied && c.detail?.includes("recordings"));
       const regular = readMovieProductionRenderQuote(preview);
       const economy = readEconomyRenderOffer(preview, intent.generateAudio);
       const retry = previousRenderId !== null;
@@ -263,7 +264,7 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
           afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
           title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
           detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: menu?.managed ? (intent.qualityTier==="Fast"?"Preview":intent.qualityTier==="Cinematic"?"Pro":"Standard") : intent.qualityTier })
-            + (menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + legacyNotice,
+            + (approvedAudio ? " · Silent picture with approved voices in preview and export" : menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + legacyNotice,
         });
       };
       choose(regular);

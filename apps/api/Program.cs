@@ -710,6 +710,9 @@ builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new Movie
     services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
     services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
 builder.Services.AddScoped<IMovieDialogueVoiceProvider, RunwayMovieDialogueProvider>();
+builder.Services.AddHttpClient<ElevenMovieVoice>().ConfigurePrimaryHttpMessageHandler(
+    () => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddScoped<IMovieDialogueVoiceProvider>(services => services.GetRequiredService<ElevenMovieVoice>());
 builder.Services.AddScoped<FileValidationService>();
 builder.Services.AddPdfExtractionWorker(builder.Configuration);
 builder.Services.AddScoped<FileProcessingService>();

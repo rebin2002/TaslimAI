@@ -626,6 +626,8 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.Property(item => item.Wardrobe).HasMaxLength(4_000);
             entity.Property(item => item.VoiceReference).HasMaxLength(4_000);
             entity.Property(item => item.CastVoiceId).HasMaxLength(100);
+            entity.Property(item => item.SpeechLanguage).HasMaxLength(16);
+            entity.Property(item => item.SpeechDialect).HasMaxLength(64);
             entity.Property(item => item.PersonalityAndStoryNotes).HasMaxLength(8_000);
             entity.Property(item => item.VoiceAndPerformance).HasMaxLength(4_000);
             entity.Property(item => item.ContinuityNotes).HasMaxLength(4_000);
@@ -1033,6 +1035,13 @@ public sealed class TaslimDbContext(DbContextOptions<TaslimDbContext> options)
             entity.HasOne<ApplicationUser>().WithMany().HasForeignKey(v => v.UserId).OnDelete(DeleteBehavior.Cascade);
             entity.HasOne(v => v.Job).WithMany().HasForeignKey(v => v.JobId).OnDelete(DeleteBehavior.SetNull);
         });
+        builder.Entity<MovieSpeechSettings>(entity =>
+        {
+            entity.ToTable("MovieSpeechSettings");
+            entity.HasKey(s => s.Id);
+            entity.Property(s => s.Revision).IsConcurrencyToken();
+        });
+        builder.Entity<MovieShot>().Property(item => item.NativeSpeechApproval).HasMaxLength(64);
         builder.Entity<MovieDialogueLine>(entity =>
         {
             entity.Ignore(item => item.Project);

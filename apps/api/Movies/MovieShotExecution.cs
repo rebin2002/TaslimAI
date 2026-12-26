@@ -114,6 +114,10 @@ public sealed class MovieShotExecutionService(
             .FirstOrDefaultAsync(item => item.Id == shotId, cancellationToken);
         if (shot is null || !await collaboration.HasPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Generate, cancellationToken)) return null;
 
+        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        if (speech.Error != null || speech.Revision != null)
+            throw new MovieShotExecutionValidationException("DIALOGUE_APPROVAL_REQUIRED",
+                speech.Error ?? "Use Production to render this shot with approved dialogue.");
         var keyframe = await db.MovieProductionVersions
             .Include(item => item.AssetReferences)
             .FirstOrDefaultAsync(item => item.Id == request.KeyframeVersionId && item.MovieShotId == shotId, cancellationToken);

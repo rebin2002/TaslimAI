@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { MovieSpeechSettings } from "./MovieSpeechSettings";
 import { AdminWorkspaceLink } from "./AdminWorkspaceLink";
 import { Clapperboard, Network, RefreshCw } from "lucide-react";
 import { api, ApiError, type ProviderChoice, type ProviderRule, type RoutingOverview } from "@/lib/api";
@@ -98,6 +99,7 @@ export function ProviderRoutingPanel() {
   return <>
     {overview && <AdminWorkspaceLink href="/account/admin/model-tests" icon={Clapperboard} tone="testing"
       title="AI Model Testing Center" description="Compare private video tests, costs and ratings without changing live routing." />}
+    {overview && <MovieSpeechSettings />}
     <details className={styles.panel} lang="en" dir="ltr">
     <summary><Network size={20} aria-hidden /> Provider selection
       <span>{stopped ? "All paused" : (overview?.departments.filter(d => d.state.rule.mode !== "Default").length ?? 0) + " custom rules"}</span>

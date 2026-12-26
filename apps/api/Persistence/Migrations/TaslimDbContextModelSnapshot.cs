@@ -5867,6 +5867,14 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)");
 
+                    b.Property<string>("SpeechDialect")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("SpeechLanguage")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<DateTime>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -9042,6 +9050,10 @@ namespace Taslim.Api.Persistence.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)");
 
+                    b.Property<string>("NativeSpeechApproval")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<string>("ProductionComplexityJson")
                         .HasMaxLength(20000)
                         .HasColumnType("character varying(20000)");
@@ -9593,6 +9605,27 @@ namespace Taslim.Api.Persistence.Migrations
                     b.HasIndex("MovieSoundtrackCueId", "StartOffsetSeconds");
 
                     b.ToTable("MovieSoundtrackDuckingIntents");
+                });
+
+            modelBuilder.Entity("Taslim.Api.Movies.MovieSpeechSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("SettingsJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("MovieSpeechSettings", (string)null);
                 });
 
             modelBuilder.Entity("Taslim.Api.Movies.MovieStory", b =>

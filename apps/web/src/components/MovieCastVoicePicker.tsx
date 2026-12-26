@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import speech from "./MovieSpeech.module.css";
 import { Play, Square } from "lucide-react";
 import { api, type MovieCastVoiceCatalog } from "@/lib/api";
 import { API_URL } from "@/lib/apiBase";
@@ -37,7 +38,12 @@ function VoicePreview({ url, name, personal }: { url: string; name: string; pers
     {failed && <small role="alert">{label("sampleFailed")}</small>}</>;
 }
 
-export function MovieCastVoicePicker({ movieId, value, onChange }: { movieId: string; value: string; onChange: (value: string) => void }) {
+export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech }: {
+  movieId: string; value: string; onChange: (value: string) => void;
+  language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
+}) {
+  const { locale } = useLocale();
+  const [query, setQuery] = useState("");
   const label = useVoiceLabels();
   const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
   const [failed, setFailed] = useState(false);
@@ -54,22 +60,51 @@ export function MovieCastVoicePicker({ movieId, value, onChange }: { movieId: st
   }, [movieId, revision, pending]);
   const personal = catalog?.privateVoices?.find(v => v.id === value);
   const preset = catalog?.voices.find(v => v.id === value);
-  const url = personal ? API_URL + "/api/movie-studio/private-voices/" + encodeURIComponent(personal.id.slice(8)) + "/sample"
+  const accents = catalog?.dialects?.[language] ?? [];
+  const codes = catalog?.languages.filter(code => code === language ||
+    (code + " " + catalog.languageNames?.[code]).toLowerCase().includes(query.trim().toLowerCase())) ?? [];
+  const eleven = value.startsWith("eleven:");
+  const incompatible = value && language && !eleven && catalog?.legacyLanguages && !catalog.legacyLanguages.includes(language);
+  const url = eleven && preset ? API_URL + "/api/movie-studio/dialogue/samples/" + encodeURIComponent(value) : personal ? API_URL + "/api/movie-studio/private-voices/" + encodeURIComponent(personal.id.slice(8)) + "/sample"
     : preset?.id.startsWith("runway:v4:") ? "https://d3phaj0sisr2ct.cloudfront.net/app/magic-tools/text-to-speech-voice-samples/" + encodeURIComponent(preset.id.slice(10)) + ".mp3" : null;
-  return <div className="movie-cast-field is-wide movie-cast-voices"><label>{label("castVoice")}
+  return <div className="movie-cast-field is-wide">
+    {onSpeech && <div className={speech.fields}>
+      <label>{label("language")}
+        <input type="search" placeholder={locale === "ar" ? "ابحث عن لغة" : locale === "ku" ? "گەڕان بەدوای زمان" : "Search languages"} value={query}
+          onChange={e => setQuery(e.target.value)} aria-label="Search languages" />
+        <select aria-label={label("language")} disabled={!catalog} value={language}
+          onChange={e => { setQuery(""); onSpeech(e.target.value, ""); }}>
+          <option value="">Use movie language</option>
+          {language && !codes.includes(language) && <option value={language} disabled>{language} · unavailable</option>}
+          {codes.map(code => <option key={code} value={code}>{catalog?.languageNames?.[code] ?? code}</option>)}
+        </select>
+      </label>
+      <label>{locale === "ar" ? "اللهجة" : locale === "ku" ? "شێوەزار" : "Dialect / accent"}
+        <select value={dialect} disabled={!language || !accents.length} onChange={e => onSpeech(language, e.target.value)}>
+          <option value="">Auto · follow the script</option>
+          {dialect && !accents.includes(dialect) && <option disabled value={dialect}>{dialect} · unavailable</option>}
+          {accents.map(accent => <option key={accent}>{accent}</option>)}
+        </select>
+        <small>{dialect ? "Accent direction is approximate. Check pronunciation in the preview." :
+          "Leave on Auto to preserve the delivery of the written dialogue."}</small>
+      </label>
+    </div>}
+    <div className="movie-cast-voices"><label>{label("castVoice")}
     <select value={value} onChange={e => onChange(e.target.value)} disabled={!catalog}>
       <option value="">{label("pick")}</option>
       {value && !personal && !preset && <option value={value}>{value.startsWith("private:") ? label("privateVoice") : value}</option>}
-      <optgroup label={label("stockVoices")}>{catalog?.voices.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>
+      {catalog?.eleven && <optgroup label="ElevenLabs · v4 · Recommended for recurring characters">{catalog.voices.filter(v => v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
+      <optgroup label={label("stockVoices")}>{catalog?.voices.filter(v => !v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>
       {!!catalog?.privateVoices?.length && <optgroup label={label("myVoices")}>{catalog.privateVoices.map(v =>
         <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
     </select></label>
-    {url && <VoicePreview key={url} url={url} name={personal?.label ?? preset!.label} personal={!!personal} />}
-    <small>{failed ? label("catalogDown") : label("castHelp")}</small>
+    {url && <VoicePreview key={url} url={url} name={personal?.label ?? preset!.label} personal={!!personal || eleven} />}
+    <small>{failed ? label("catalogDown") : incompatible ? "Choose an ElevenLabs voice for this language." :
+      eleven ? "This voice follows the character across scenes. Preview and approve each line in Production → Dialogue & voice. Changing the voice requires new approval." : label("castHelp")}</small>
     {catalog?.canCreatePrivateVoice && <button type="button" className="movie-workspace-button is-secondary" aria-expanded={adding}
       onClick={() => setAdding(!adding)}>{label("addVoice")}</button>}
     {adding && <Enrollment movieId={movieId} onDone={() => { setRevision(n => n + 1); setAdding(false); }} />}
-    {pending && <small role="status">{label("processingHint")}</small>}
+    {pending && <small role="status">{label("processingHint")}</small>}</div>
   </div>;
 }
 

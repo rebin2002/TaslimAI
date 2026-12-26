@@ -29,13 +29,34 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
         var provider = providers.FirstOrDefault(item => item.Key.Equals(settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
         var available = settings.Enabled && provider?.EstimateCost(100) is { IsKnown: true, AmountUsd: > 0m };
         var catalogProvider = settings.Enabled ? settings.ProviderKey : voiceOptions.Value.ProviderKey;
-        var voices = MovieCastVoices.All.Where(v => v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase));
+        var policy = await SpeechPolicy.ReadAsync(db, token);
+        var eleven = policy.ElevenEnabled && providers.Any(p => p.Key == "elevenlabs" && p.EstimateCost(100).IsKnown);
+        var voices = MovieCastVoices.All.Where(v => !policy.DisabledVoices.Contains(v.Id)
+            && (v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase) || (eleven && v.Provider == "elevenlabs")))
+            .OrderByDescending(v => v.Provider == "elevenlabs")
+            .Select(v => new { v.Id, v.Label, v.Provider, v.Locale });
         var personal = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.UserId == userId)
             .OrderBy(v => v.Name).Select(v => new { v.Id, v.Name, v.Ready, Status = v.Job == null ? (GenerationJobStatus?)null : v.Job.Status }).ToListAsync(token);
         var library = personal.Select(v => new { id = MoviePrivateVoices.Prefix + v.Id, label = v.Name,
             status = v.Status == GenerationJobStatus.Succeeded && v.Ready ? "ready"
                 : v.Status is GenerationJobStatus.Pending or GenerationJobStatus.Queued or GenerationJobStatus.Running ? "processing" : "failed" });
-        return Ok(new { available, voices, privateVoices = library, canCreatePrivateVoice = available && catalogProvider == "runway", languages = catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
+        var enabled = MovieSpeech.Languages.Keys.Where(code => policy.Allows(code)).ToArray();
+        return Ok(new { available = available || eleven, voices, privateVoices = library,
+            canCreatePrivateVoice = available && catalogProvider == "runway", languages = enabled,
+            languageNames = MovieSpeech.Languages, dialects = MovieSpeech.Dialects.ToDictionary(
+                x => x.Key, x => x.Value.Where(d => policy.Allows(x.Key, d)).ToArray()),
+            nativeLanguages = policy.NativeLanguages.Intersect(enabled), eleven, legacyLanguages =
+                catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
+    }
+
+    [HttpGet("dialogue/samples/{id}")]
+    [EnableRateLimiting(RateLimiting.ExpensiveAi)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> Sample(string id, [FromServices] ElevenMovieVoice provider, CancellationToken ct)
+    {
+        if (!TryGetUserId(out _)) return Unauthorized();
+        var bytes = await provider.SampleAsync(id, ct);
+        return bytes is null ? NotFound() : File(bytes, "audio/mpeg", enableRangeProcessing: true);
     }
 
     [HttpGet("dialogue/{lineId:guid}/quote")]

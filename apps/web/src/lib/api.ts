@@ -496,8 +496,8 @@ export type MovieCharacterProductionSheetVersion = { id: string; versionNumber: 
 export type MovieCharacterProductionSheet = { id: string; movieCharacterId: string; status: "Draft" | "Approved" | "Locked" | string; currentVersionNumber: number; currentVersion: MovieCharacterProductionSheetVersion | null; versions: MovieCharacterProductionSheetVersion[]; approvedAt: string | null; approvedByUserId: string | null; lockedAt: string | null; lockedByUserId: string | null; updatedAt: string };
 export type MovieCharacterProductionSheetLookInput = { key: string; name: string; wardrobe?: string | null; appearance?: string | null; referenceNotes?: string | null; referenceAssetId?: string | null };
 export type MovieCharacterProductionSheetInput = { canonicalIdentityFaceAssetId?: string | null; bodyReferenceAssetId?: string | null; frontReferenceAssetId?: string | null; sideReferenceAssetId?: string | null; backReferenceAssetId?: string | null; looks: MovieCharacterProductionSheetLookInput[]; provenanceNote?: string | null };
-export type MovieCharacterInput = { castVoiceId?: string | null; name: string; role?: string | null; description: string; appearance?: string | null; physicalDescription?: string | null; wardrobe?: string | null; voiceReference?: string | null; personalityAndStoryNotes?: string | null; voiceAndPerformance?: string | null; continuityNotes?: string | null; referenceAssetId?: string | null; referenceAssetIds?: string[] };
-export type MovieCharacter = { castVoiceId?: string | null; id: string; name: string; role: string | null; description: string; appearance: string | null; physicalDescription: string | null; wardrobe: string | null; voiceReference: string | null; personalityAndStoryNotes: string | null; voiceAndPerformance: string | null; continuityNotes: string | null; referenceAssetId: string | null; referenceAssetIds: string[]; states: MovieCharacterState[]; relationships: MovieCharacterRelationship[]; continuityLocks: MovieCharacterContinuityLock[]; productionSheet?: MovieCharacterProductionSheet | null };
+export type MovieCharacterInput = { speechLanguage?: string | null; speechDialect?: string | null; castVoiceId?: string | null; name: string; role?: string | null; description: string; appearance?: string | null; physicalDescription?: string | null; wardrobe?: string | null; voiceReference?: string | null; personalityAndStoryNotes?: string | null; voiceAndPerformance?: string | null; continuityNotes?: string | null; referenceAssetId?: string | null; referenceAssetIds?: string[] };
+export type MovieCharacter = { speechLanguage?: string | null; speechDialect?: string | null; castVoiceId?: string | null; id: string; name: string; role: string | null; description: string; appearance: string | null; physicalDescription: string | null; wardrobe: string | null; voiceReference: string | null; personalityAndStoryNotes: string | null; voiceAndPerformance: string | null; continuityNotes: string | null; referenceAssetId: string | null; referenceAssetIds: string[]; states: MovieCharacterState[]; relationships: MovieCharacterRelationship[]; continuityLocks: MovieCharacterContinuityLock[]; productionSheet?: MovieCharacterProductionSheet | null };
 export type MovieCastProject = Pick<MovieProject, "id" | "workspaceId" | "projectId" | "mode" | "status" | "title" | "description" | "durationSeconds" | "aspectRatio" | "style" | "language" | "createdAt" | "updatedAt">;
 export type MovieCastCharacter = { id: string; name: string; role: string | null; description: string; appearance: string | null; referenceAssetId: string | null; referenceAssetIds: string[]; referenceAssetCount: number; stateCount: number; latestState: MovieCharacterState | null; relationshipCount: number; relationshipTypes: string[]; lockedFactCount: number; lockedFieldKeys: string[]; updatedAt: string };
 export type MovieCast = { project: MovieCastProject; characters: MovieCastCharacter[] };
@@ -1587,7 +1587,21 @@ export type MovieDialogueTake = {
   selectedAt: string | null;
   approvals: { id: string; userId: string; decision: string; comment: string | null; createdAt: string }[];
 };
-export type MovieCastVoiceCatalog = { privateVoices?: { id: string; label: string; status: "ready" | "processing" | "failed" }[]; canCreatePrivateVoice?: boolean; available: boolean; voices: { id: string; label: string; locale: string | null }[]; languages: string[] };
+export type SpeechPolicy = {
+  disabledLanguages: string[]; disabledDialects: string[]; disabledVoices: string[];
+  nativeLanguages: string[]; elevenEnabled: boolean;
+};
+export type OwnerSpeech = {
+  settings: SpeechPolicy; revision: string; configured: boolean; languages: Record<string,string>;
+  dialects: Record<string,string[]>; voices: { id: string; label: string; provider: string }[];
+};
+export type ShotSpeech = {
+  nativeOffer?: string | null; nativeApproved: boolean; error?: string | null; recorded: boolean;
+  direction?: string; dialogue?: string; narration?: string;
+};
+export type MovieCastVoiceCatalog = {
+  languageNames?: Record<string,string>; dialects?: Record<string,string[]>; eleven?: boolean;
+  legacyLanguages?: string[]; nativeLanguages?: string[]; privateVoices?: { id: string; label: string; status: "ready" | "processing" | "failed" }[]; canCreatePrivateVoice?: boolean; available: boolean; voices: { id: string; label: string; locale: string | null }[]; languages: string[] };
 export type MovieDialogueLine = {
   id: string;
   movieClipId: string | null;
@@ -1782,6 +1796,13 @@ export const api = {
     request<SignupOtpOverview>(signupOtpPath, {
       method: "PUT", body: JSON.stringify({ revision, expectedLimit, dailyLimit }),
     }, true),
+  ownerSpeech: () => request<OwnerSpeech>("/api/admin/owner/movie-speech", { cache: "no-store" }),
+  saveOwnerSpeech: (revision: string, settings: SpeechPolicy) => request<OwnerSpeech>("/api/admin/owner/movie-speech",
+    { method: "PUT", body: JSON.stringify({ revision, settings }) }, true),
+  shotSpeech: (shot: string) => request<ShotSpeech>(`/api/movie-studio/shots/${shot}/speech`, { cache: "no-store" }),
+  approveNative: (shot: string, revision: string, approve: boolean) => request<{approved:boolean}>(`/api/movie-studio/shots/${shot}/speech`,
+    {method:"PUT", body: JSON.stringify({revision, approve})}, true),
+  archiveShotLine: (shot: string, line: string) => request<{archived:boolean}>(`/api/movie-studio/shots/${shot}/speech/lines/${line}/archive`, {method:"POST"}, true),
   providerRouting: (signal?: AbortSignal) => request<RoutingOverview>(routingPath, { cache: "no-store", signal }),
   updateProviderRouting: (task: string, revision: string, rule: ProviderRule) =>
     request<ProviderDepartment>(routingPath + "/" + encodeURIComponent(task), {

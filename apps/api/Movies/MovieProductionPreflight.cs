@@ -150,7 +150,7 @@ public static class MovieProductionQuoteFingerprint
         MovieProductionAdaptivePlan plan,
         MovieGenerationCostEstimate estimate,
         bool legacyProviderQuote = false, Guid? approvedFrameId = null, string? shotPrompt = null,
-        decimal markupPercent = 30m, Guid? routingRevision = null, bool generateAudio = false)
+        decimal markupPercent = 30m, Guid? routingRevision = null, bool generateAudio = false, string? speechRevision = null)
     {
         if (string.IsNullOrWhiteSpace(providerKey)
             || string.IsNullOrWhiteSpace(modelKey)
@@ -199,6 +199,9 @@ public static class MovieProductionQuoteFingerprint
         // Existing admitted jobs retain their original provider-only confirmation during recovery.
         if (approvedFrameId.HasValue)
             providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { providerFingerprint, approvedFrameId, shotPrompt }))).ToLowerInvariant();
+        if (speechRevision != null)
+            providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { providerFingerprint, speechRevision }))).ToLowerInvariant();
         if (generateAudio)
             providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
                 new { providerFingerprint, generateAudio }))).ToLowerInvariant();
@@ -406,8 +409,14 @@ public sealed class MovieProductionPreflightService(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
+        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        var speechError = speech.Error ?? (speech.NativeApproved && (!request.GenerateAudio || MovieOutputProfile.Find(provider.Key) == null)
+            ? "Turn on audio and choose a native speech model, or approve a recording in Dialogue." : null);
+        if (speechError != null || speech.Revision != null)
+            checks.Add(new MovieProductionPreflightCheckDto("dialogue_approval", "Dialogue approval", speechError == null, true,
+                speechError ?? (speech.Recorded ? "Approved recordings will play in the voiced preview and final export." : "Native script approved. The model generates speech at render time.")));
         var (promptFits, providerText) = MovieProductionPrompt.Prepare(provider, shot,
-            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview, request.GenerateAudio);
+            shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview, request.GenerateAudio, speech);
         var promptLimitMessage = provider.SupportsProductionShotPrompt
             ? $"The shot action and locked character details must fit within {provider.SceneClipPromptMaxCharacters} characters for this provider."
             : "Shorten creative directions or character continuity to fit the video adapter.";
@@ -436,7 +445,7 @@ public sealed class MovieProductionPreflightService(
             ? MovieProductionQuoteFingerprint.Create(
                 shot.Id, request.SourceProductionVersionId, shot.Scene.MovieProject.AspectRatio,
                 selectedDuration, provider.Key, providerModelKey, plan, estimate, approvedFrameId: approvedFrameId, shotPrompt: providerText,
-                markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio)
+                markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio, speechRevision: speech.Revision)
             : null;
         var quoteWasProvided = request.ExpectedMaximumAmountUsd.HasValue
             || !string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint);
@@ -485,6 +494,9 @@ public sealed class MovieProductionPreflightService(
             recommendations = recommendations.Concat([
                 new MovieProductionPreflightRecommendationDto("shorten_production_prompt",
                     "Review shot directions", promptLimitMessage)]).ToArray();
+        if (speechError != null)
+            recommendations = recommendations.Prepend(new MovieProductionPreflightRecommendationDto(
+                "review_dialogue", "Review the shot dialogue", speechError)).ToArray();
         var requiredChecksPassed = checks.Where(item => item.Required).All(item => item.Satisfied);
         // An unavailable or incompatible video adapter is a hard production
         // blocker even when reference work is incomplete. Report the actionable
@@ -492,6 +504,7 @@ public sealed class MovieProductionPreflightService(
         // assets alone will make the render executable.
         var decision = requiredChecksPassed
             ? MovieProductionPreflightDecisionCodes.Ready
+            : speechError != null ? "DIALOGUE_APPROVAL_REQUIRED"
             : admissionError?.Code == "MOVIE_PROVIDER_UNAVAILABLE"
                 ? MovieProductionPreflightDecisionCodes.ProviderUnavailable
                 : !clipDurationAccepted
@@ -514,7 +527,7 @@ public sealed class MovieProductionPreflightService(
                                     ? MovieProductionPreflightDecisionCodes.CostConfirmationRequired
                                     : MovieProductionPreflightDecisionCodes.CostGuardrailBlocked;
         var canProceed = requiredChecksPassed;
-        var summary = canProceed
+        var summary = speechError != null ? speechError : canProceed
             ? "Cheap reference work, adaptive quality, provider capability, and server-side cost safety checks are ready for production."
             : decision == MovieProductionPreflightDecisionCodes.ClipDurationUnsupported
                 ? "Create shorter shots or use validated segmentation before production."
@@ -531,7 +544,7 @@ public sealed class MovieProductionPreflightService(
                         : decision == MovieProductionPreflightDecisionCodes.QualityReviewRequired
                             ? "Review the adaptive quality escalation before starting production."
                             : guardrail.RejectionMessage ?? "Review the production preflight before continuing.";
-        var rejectionCode = canProceed ? null
+        var rejectionCode = speechError != null ? "DIALOGUE_APPROVAL_REQUIRED" : canProceed ? null
             : decision == MovieProductionPreflightDecisionCodes.ClipDurationUnsupported
                 ? "MOVIE_CLIP_DURATION_UNSUPPORTED"
                 : decision is MovieProductionPreflightDecisionCodes.ProviderUnavailable or MovieProductionPreflightDecisionCodes.ExecutionIntentUnsupported

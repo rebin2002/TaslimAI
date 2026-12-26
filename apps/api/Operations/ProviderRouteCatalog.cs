@@ -133,7 +133,8 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
             new(Key("byteplus", SeedanceMovieVideoProvider.Model), registry.Resolve("byteplus").IsAvailable, 90, "job", null),
             new(Key("runway", video.Model), runway && registry.Resolve("runway").IsAvailable, 90, "job", null),
             .. (video.Model == "gen4.5" ? new [] { new RouteCandidate("runway/wan3", runway, 65, "job", null) } : Array.Empty<RouteCandidate>())]);
-        yield return new("movie-dialogue", [new(Key(dialogue.Value.ProviderKey,"dialogue"), dialogue.Value.Enabled, 80, "job", null)]);
+        yield return new("movie-dialogue", [new(Key(dialogue.Value.ProviderKey,"dialogue"), dialogue.Value.Enabled, 80, "job", null),
+            new("elevenlabs/eleven_v4", dialogue.Value.Enabled && !string.IsNullOrWhiteSpace(config["ELEVENLABS_API_KEY"]), 95, "characters", .00008m)]);
         yield return new("movie-sound", [new(Key(sound.Value.ProviderKey,sound.Value.Model), sound.Value.Enabled, 80, "job", null)]);
         yield return new("voice-enrollment", [new("runway/voice-clone", runway, 80, "job", null)]);
     }
@@ -289,6 +290,12 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
             || quote.AmountUsd is not > 0 || job.EstimatedProviderCostUsd is not { } cap || quote.AmountUsd > cap)
             throw new RouteBlockedException();
         if (task is "voice" or "music" or "images") key = job.Provider + "/" + job.ProviderModel;
+        if (task == "movie-dialogue")
+        {
+            var voice = JsonSerializer.Deserialize<MovieDialogueVoiceInput>(job.InputJson)?.CastVoiceId;
+            key = ElevenMovieVoice.Provider(voice, dialogue.Value.ProviderKey) == "elevenlabs"
+                ? "elevenlabs/eleven_v4" : Key(dialogue.Value.ProviderKey, "dialogue");
+        }
         if (task == "web-search")
         {
             var researchQuote = JsonSerializer.Deserialize<GenerationCostEstimate>(job.CostEstimateJson ?? "null");
