@@ -13,6 +13,12 @@ public static class MovieCastVoices
     // must never silently substitute a different performer for a cast character.
     public static IReadOnlyList<MovieCastVoice> All { get; } =
     [
+        new("eleven:Talia", "elevenlabs", "OZ0L6eISlOejga3XjDFt", "Talia · Warm and gentle"),
+        new("eleven:Maisie", "elevenlabs", "QtY3JBOUKEB5xzrRfOKc", "Maisie · Friendly and casual"),
+        new("eleven:Jade", "elevenlabs", "g7LVvkPWALzPxOQbF6OE", "Jade · Upbeat and natural"),
+        new("eleven:Warren", "elevenlabs", "7QN34D2r3hCNwbOYIeK0", "Warren · Relaxed"),
+        new("eleven:Eddie", "elevenlabs", "l7kNoIfnJKPg7779LI2t", "Eddie · Natural and helpful"),
+        new("eleven:Caleb", "elevenlabs", "AaOhDHYJ1XLZk74lXhdE", "Caleb · Clear and steady"),
         new("runway:v4:Maya", "runway", "Maya", "Maya"),
         new("runway:v4:Arjun", "runway", "Arjun", "Arjun"),
         new("runway:v4:Serene", "runway", "Serene", "Serene"),

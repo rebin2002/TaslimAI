@@ -94,6 +94,84 @@ public sealed class MovieDialogueVoiceTests
         Assert.Equal(MovieDialogueTakeStatuses.Selected, selected!.Takes.Single(item => item.Id == takeId).Status);
     }
 
+    [Fact]
+    public async Task Speech_profiles_bind_approval_to_the_selected_recording_script_and_cast()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var (user, _, _) = await SeedReadyTakeAsync(db);
+        var movie = await db.MovieProjects.SingleAsync();
+        var scene = new MovieScene { Id = Guid.NewGuid(), MovieProject = movie, Title = "Door", Sequence = 1 };
+        var actor = new MovieCharacter { Id = Guid.NewGuid(), MovieProjectId = movie.Id, Name = "Mara", CastVoiceId = "eleven:Talia" };
+        var shot = new MovieShot { Id = Guid.NewGuid(), Scene = scene, Sequence = 1, DurationSeconds = 5, Description = "Arrival" };
+        db.AddRange(actor, shot);
+        await db.SaveChangesAsync();
+        Task<SpeechReview> Read() => MovieSpeech.ReviewAsync(db, shot, default);
+        Assert.Null((await Read()).Error);
+        shot.Dialogue = "Mara: Back so soon?";
+        Assert.NotNull((await Read()).Error);
+        shot.NativeSpeechApproval = (await Read()).NativeOffer;
+        Assert.True((await Read()).NativeApproved);
+        shot.Dialogue = "Mara: Already?";
+        Assert.False((await Read()).NativeApproved);
+        await MovieSpeech.ApplyAsync(db, actor, "ckb", "Sorani", default);
+        await Assert.ThrowsAsync<MovieStudioValidationException>(() => MovieSpeech.ApplyAsync(db, actor, "ckb", "Iraqi", default));
+        var line = await db.MovieDialogueLines.SingleAsync();
+        var take = await db.MovieDialogueTakes.SingleAsync();
+        shot.Dialogue = line.Text = "بەڕاستی؟";
+        line.MovieClipId = take.MovieClipId = null;
+        line.MovieShotId = shot.Id;
+        line.MovieCharacterId = actor.Id;
+        line.Language = "ckb";
+        take.GenerationJob = new GenerationJob
+        {
+            Id = Guid.NewGuid(), CreatedByUserId = user, WorkspaceId = movie.WorkspaceId, JobType = GenerationJobTypes.MovieDialogueVoiceGenerate,
+            Status = GenerationJobStatus.Succeeded,
+            InputJson = System.Text.Json.JsonSerializer.Serialize(new MovieDialogueVoiceInput(line.Id, null, movie.Id, actor.Id,
+                actor.Name, line.Text, line.Language, 0, 1000, null, take.Id, actor.CastVoiceId, shot.Id, actor.SpeechDialect, MovieSpeech.Script(shot), actor.SpeechLanguage))
+        };
+        await db.SaveChangesAsync();
+        Assert.NotNull((await Read()).Error);
+        Assert.Null((await Read()).NativeOffer);
+        take.ApprovedAt = take.SelectedAt = DateTime.UtcNow;
+        take.Status = MovieDialogueTakeStatuses.Selected;
+        line.SelectedTakeId = take.Id;
+        await db.SaveChangesAsync();
+        var approved = await Read();
+        Assert.True(approved.Recorded, approved.Error);
+        Assert.NotNull(approved.Revision);
+        Assert.Contains(line.Text, approved.Direction);
+        actor.SpeechDialect = "Erbil Sorani";
+        await db.SaveChangesAsync();
+        Assert.NotNull((await Read()).Error);
+        actor.SpeechDialect = "Sorani";
+        actor.CastVoiceId = "eleven:Jade";
+        await db.SaveChangesAsync();
+        Assert.NotNull((await Read()).Error);
+        actor.CastVoiceId = "eleven:Talia";
+        await db.SaveChangesAsync();
+        shot.Dialogue += "!";
+        Assert.NotNull((await Read()).Error);
+    }
+
+    [Fact]
+    public void Only_catalog_choices_are_available_and_auto_preserves_sorani()
+    {
+        var policy = SpeechPolicy.Default;
+        Assert.True(policy.Valid());
+        Assert.True(MovieSpeech.Languages.Count >= 100);
+        Assert.True(policy.Allows("ckb","Sorani"));
+        Assert.True(policy.Allows("ar","Iraqi"));
+        Assert.False(policy.Allows("ja","Iraqi"));
+        Assert.False((policy with { DisabledDialects = ["ar:Iraqi"] }).Allows("ar","Iraqi"));
+        Assert.False((policy with { NativeLanguages = ["made-up"] }).Valid());
+        Assert.Equal("بەڕاستی؟", ElevenMovieVoice.Spoken("بەڕاستی؟","Sorani","eleven:Talia"));
+        Assert.Equal("[strong Iraqi accent] باچر؟", ElevenMovieVoice.Spoken("باچر؟","Iraqi","eleven:Talia"));
+        Assert.Equal(48044, ElevenMovieVoice.Wave(new byte[48000]).Length);
+    }
+
     private static async Task<(Guid UserId, Guid TakeId, Guid StoredFileId)> SeedReadyTakeAsync(TaslimDbContext db)
     {
         var now = DateTime.UtcNow;

@@ -74,3 +74,27 @@ it("accepts a recording and requires both consent and a second click on the quot
   expect(api.createMoviePrivateVoice).toHaveBeenCalledWith("movie", expect.any(String), "My actor", 0.5, wav);
   vi.unstubAllGlobals();
 });
+
+it("scopes dialects to each actor and clears an incompatible dialect on language change", async () => {
+  vi.mocked(api.getMovieCastVoices).mockResolvedValue({
+    available: true, languages: ["en", "ar", "ckb"], voices: [{ id: "eleven:Talia", label: "Talia", locale: null }],
+    languageNames: { en: "English", ar: "Arabic", ckb: "Sorani Kurdish" }, eleven: true,
+    dialects: { en: ["British"], ar: ["Iraqi"], ckb: ["Sorani", "Erbil Sorani"] },
+  });
+  const host = document.createElement("div");
+  root = createRoot(host);
+  function Cast() {
+    const [profile, set] = useState(["ar", "Iraqi"]);
+    return <MovieCastVoicePicker movieId="movie" value="eleven:Talia" onChange={() => {}}
+      language={profile[0]} dialect={profile[1]} onSpeech={(language, accent) => set([language, accent])} />;
+  }
+  await act(async () => root.render(<Cast />));
+  const [language, dialect] = Array.from(host.querySelectorAll("select"));
+  expect(dialect.value).toBe("Iraqi");
+  await act(async () => { language.value = "ckb"; language.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(dialect.value).toBe("");
+  expect(dialect.textContent).not.toContain("Iraqi");
+  expect(dialect.textContent).toContain("Erbil Sorani");
+  expect(host.querySelector("audio")?.src).toContain("dialogue/samples/eleven%3ATalia");
+  expect(api.quoteMoviePrivateVoice).not.toHaveBeenCalled();
+});

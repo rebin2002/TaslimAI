@@ -880,6 +880,19 @@ public sealed class MovieVideoGenerationJobHandler(
                     var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken);
                     request = request with { SourceImageUri = image };
                 }
+                // Legacy picture-only jobs can precede audio editing. Recheck all production renders and cast-bound jobs.
+                if (input.MovieShotId is Guid spokenShot && (approvedProduction || input.GenerateAudio ||
+                    input.SpeechRevision != null || await MovieSpeech.HasCastAsync(db, spokenShot, input.MovieProjectId, cancellationToken)))
+                {
+                    var spoken = await db.MovieShots.AsNoTracking().Include(s => s.Scene).ThenInclude(s => s.MovieProject)
+                        .SingleOrDefaultAsync(s => s.Id == spokenShot && s.Scene.MovieProjectId == input.MovieProjectId, cancellationToken);
+                    if (spoken == null) throw MovieApprovedRenderFrame.Missing();
+                    var speech = await MovieSpeech.ReviewAsync(db, spoken, cancellationToken);
+                    if (speech.Error != null || speech.Revision != input.SpeechRevision || (speech.NativeApproved && !input.GenerateAudio))
+                        throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
+                    // Avoid a second voice in the bed when preview and assembly mix in the selected assets.
+                    if (speech.Recorded) request = request with { GenerateAudio = false };
+                }
                 // Persist the irreversible submit attempt before any outbound call.
                 // A fresh worker can poll a known provider id but cannot safely
                 // re-submit after an ambiguous crash or lost HTTP response.

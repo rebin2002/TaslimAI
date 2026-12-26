@@ -2,12 +2,13 @@
 
 import { movieShotLabel } from "@/lib/movieShotTitle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProject, type MovieShot } from "@/lib/api";
+import { api, type ShotSpeech, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProject, type MovieShot } from "@/lib/api";
 import { useLocale } from "./LocaleProvider";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { assetFileUrl } from "@/lib/apiBase";
 import { MovieVoicedPreview } from "./MovieVoicedPreview";
 import { ChevronDown } from "lucide-react";
+import style from "./MovieSpeech.module.css";
 import picker from "./MovieDialogueRoom.module.css";
 
 function useLabels() {
@@ -105,10 +106,13 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
   const [text, setText] = useState(seed.text);
   const [notes, setNotes] = useState(seed.notes);
   const [character, setCharacter] = useState("");
-  const [lang, setLang] = useState(({ arabic: "ar", english: "en", chinese: "zh", kurdish: "ku" } as Record<string, string>)[movie.language.toLowerCase()] ?? movie.language.split("-")[0].toLowerCase());
+  const [lang, setLang] = useState(({ arabic: "ar", english: "en", chinese: "zh", kurdish: "ckb", ku: "ckb" } as Record<string, string>)[movie.language.toLowerCase()] ?? movie.language.split("-")[0].toLowerCase());
   const [start, setStart] = useState(0);
   const [end, setEnd] = useState(shot.durationSeconds || 5);
   const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
+  const [speech, setSpeech] = useState<ShotSpeech>();
+  const [heard, setHeard] = useState<Set<string>>(new Set());
+  const [archive, setArchive] = useState("");
   const [lines, setLines] = useState<MovieDialogueLine[]>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -129,12 +133,16 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
       try {
         const result = await api.getMovieShotDialogue(shot.id);
         if (live) setLines(result);
+        if (catalog?.languageNames) {
+          const review = await api.shotSpeech(shot.id);
+          if (live) setSpeech(review);
+        }
       } catch (e) { if (live) setError(e instanceof Error ? e.message : label("loadError")); }
       if (live && active) timer = setTimeout(refresh, 3500);
     }
     void refresh();
     return () => { live = false; clearTimeout(timer); };
-  }, [shot.id, revision, active, label]);
+  }, [shot.id, shot.dialogue, shot.narration, revision, active, label, catalog, movie.characters]);
 
   const operate = async (action: () => Promise<void>) => {
     setBusy(true); setError("");
@@ -166,10 +174,26 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
   };
   return <div className={picker.editor}>
     <p className={picker.instructions}>{label("instructions")}</p>
+    {speech && <div className={style.review}>
+      <strong>{speech.nativeApproved ? "Native script approved" : speech.recorded ? "Approved voice takes selected" : "Review before rendering"}</strong>
+      <p>{speech.error ?? (speech.recorded ? "Render uses a silent performance. Hear the approved recordings in the voiced preview and final export."
+        : speech.nativeApproved ? "Keep audio on. The model will perform this script during generation." : "Save a line, review the price and listen before approving it.")}</p>
+      {speech.nativeOffer && <>
+        <p><bdi>{speech.dialogue}</bdi> <bdi>{speech.narration}</bdi></p><small>{speech.direction}</small>
+        <p>Optional native speech uses the video model. No separate voice fee. You cannot hear or lock the exact performance before paying for video.</p>
+        <button type="button" className="movie-workspace-button is-secondary" disabled={busy}
+          onClick={() => void operate(async () => { await api.approveNative(shot.id, speech.nativeOffer!, !speech.nativeApproved); })}>
+          {speech.nativeApproved ? "Withdraw native approval" : "Approve this script for native speech"}</button>
+      </>}
+    </div>}
     <div className={picker.fields}>
       <label>
         <span>{label("speaker")}</span>
-        <select value={character} onChange={e => setCharacter(e.target.value)}>
+        <select value={character} onChange={e => {
+          setCharacter(e.target.value);
+          const actor = movie.characters.find(c => c.id === e.target.value);
+          setLang(actor?.speechLanguage || (({ arabic: "ar", english: "en", chinese: "zh", kurdish: "ckb", ku: "ckb" } as Record<string, string>)[movie.language.toLowerCase()] ?? movie.language.split("-")[0].toLowerCase()));
+        }}>
           <option value="">{label("chooseActor")}</option>
           {movie.characters.map(c => <option value={c.id} key={c.id}>{c.name}</option>)}
         </select>
@@ -179,11 +203,13 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
         <select value={lang} onChange={e => setLang(e.target.value)}>
           <option value="">{label("chooseLanguage")}</option>
           {(catalog?.languages ?? ["en", "ar"]).map(code =>
-            <option key={code} value={code}>{languageName(code, languageNames)}</option>)}
+            <option key={code} value={code}>{catalog?.languageNames?.[code] ?? languageName(code, languageNames)}</option>)}
         </select>
       </label>
       <label>
         <span>{label("words")}</span>
+        {movie.characters.filter(c => c.id === character && c.speechLanguage === lang && c.speechDialect).map(c =>
+          <small key={c.id}>{c.speechDialect} · Check the accent in the preview</small>)}
         <textarea dir="auto" rows={3} value={text} onChange={e => setText(e.target.value)} />
       </label>
       <label>
@@ -208,11 +234,22 @@ function DialogueEditor({ movie, shot, picture }: { movie: MovieProject; shot: M
         <bdi dir="ltr">{l.startMilliseconds / 1000}–{l.endMilliseconds / 1000}s</bdi>
       </header>
       <p dir="auto" className={picker.spokenText}>{l.text}</p>
+      <small>{catalog?.languageNames?.[l.language] ?? languageName(l.language, languageNames)}</small>
+      {catalog?.languageNames && !l.movieClipId && <button type="button" className="movie-workspace-button is-secondary"
+        disabled={busy || active} onClick={() => {
+          if (archive !== l.id) { setArchive(l.id); return; }
+          void operate(async () => {
+            await api.archiveShotLine(shot.id, l.id);
+            setArchive(""); setQuote(undefined);
+          });
+        }}>{archive === l.id ? "Confirm removal from this shot" : "Remove line"}</button>}
+      {archive === l.id && <button type="button" onClick={() => setArchive("")}>{label("cancel")}</button>}
       {l.takes.map(t => <div key={t.id} className={picker.take}>
         <span>{t.label} · {t.status}</span>
-        {t.assetId && <audio controls preload="none" src={assetFileUrl(t.assetId, true)} aria-label={l.speakerName + " " + t.label} />}
-        {t.status === "Succeeded" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}
-        {t.status === "Approved" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => void operate(async () => { await api.selectMovieDialogueTake(t.id); })}>{label("select")}</button>}
+        {t.assetId && <audio controls preload="none" onEnded={() => setHeard(old => new Set([...old, t.id]))} src={assetFileUrl(t.assetId, true)} aria-label={l.speakerName + " " + t.label} />}
+        {t.status === "Succeeded" && !heard.has(t.id) && <small>Listen to the complete take to enable approval.</small>}
+        {t.status === "Succeeded" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy || !heard.has(t.id)} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}
+        {t.status === "Approved" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => void operate(async () => { await api.selectMovieDialogueTake(t.id); })}>{label("select")} · Use for video</button>}
       </div>)}
       {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
         <div className={picker.actions}>

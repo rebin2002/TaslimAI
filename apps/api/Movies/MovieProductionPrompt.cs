@@ -7,7 +7,7 @@ namespace Taslim.Api.Movies;
 internal static class MovieProductionPrompt
 {
     public static (bool Fits, string? Text) Prepare(IMovieVideoProvider provider, MovieShot shot,
-        string renderTitle, long structuredLength, MovieCharacterContinuitySnapshotDto snapshot, bool generateAudio = false)
+        string renderTitle, long structuredLength, MovieCharacterContinuitySnapshotDto snapshot, bool generateAudio = false, SpeechReview? speech = null)
     {
         if (!provider.SupportsProductionShotPrompt)
             return (provider.SceneClipPromptMaxCharacters is not { } maximum || structuredLength + snapshot.SnapshotJson.Trim().Length <= maximum, null);
@@ -35,7 +35,8 @@ internal static class MovieProductionPrompt
         foreach (var sentence in Sentences(shot.Description))
             if (!Add(sentence)) return (false, null);
 
-        if (generateAudio && MovieOutputProfile.Find(provider.Key) != null)
+        if (!Add(speech?.Direction)) return (false, null);
+        if (generateAudio && speech?.Recorded != true && MovieOutputProfile.Find(provider.Key) != null)
         {
             if (!string.IsNullOrWhiteSpace(shot.Dialogue) && !Add($"Spoken dialogue, verbatim: {shot.Dialogue}")) return (false, null);
             if (!string.IsNullOrWhiteSpace(shot.Narration) && !Add($"Voice-over, verbatim: {shot.Narration}")) return (false, null);

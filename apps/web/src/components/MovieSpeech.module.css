@@ -1,0 +1,39 @@
+.fields, .options {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));
+  gap: .85rem;
+  align-items:start;
+  min-width:0;
+}
+.fields label, .fields input, .fields select, .fields small {
+  display:block;
+  width:100%;
+  margin-block:.35rem;
+  min-width:0;
+}
+.fields input, .fields select {
+  padding:.65rem;
+  color:inherit;
+  background:color-mix(in srgb,currentColor 5%,transparent);
+  border:1px solid color-mix(in srgb,currentColor 22%,transparent);
+  border-radius:.55rem;
+  font:inherit;
+}
+.fields option { color:CanvasText; background:Canvas; }
+.review {
+  padding:1rem;
+  background:color-mix(in srgb,#46b5a7 9%,transparent);
+  border:1px solid color-mix(in srgb,#46b5a7 40%,transparent);
+  border-radius:.9rem;
+  margin-block:.65rem;
+  overflow-wrap:anywhere;
+  line-height:1.5;
+}
+.review p { margin:.4rem 0 .8rem; }
+.options label, .actions { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap; }
+.options label { padding:.4rem 0; }
+.options input[type=checkbox] { width:1.15rem; height:1.15rem; accent-color:#138d86; }
+.actions { margin-block:.9rem; }
+.actions button { border:1px solid currentColor; padding:.65rem 1rem; background:none; border-radius:.6rem; color:inherit; cursor:pointer; }
+.actions button:first-child { color:white; background:#106962; border-color:#106962; }
+.actions button:disabled { opacity:.55; cursor:auto; }

@@ -193,7 +193,7 @@ internal static class MovieVideoBudgetAttempt
         var quote = MovieProductionQuoteFingerprint.Create(shot.Id, input.SourceProductionVersionId,
             shot.Scene.MovieProject.AspectRatio, input.DurationSeconds, input.SelectedProviderKey, input.SelectedProviderModelKey, plan, current,
             legacyProviderQuote: input.ConfirmedCustomerMaximumUsd is null, approvedFrameId: input.ApprovedFrameAssetId, shotPrompt: input.ProductionShotPrompt,
-            markupPercent: input.RoutingMarkup, routingRevision: input.RoutingRevision, generateAudio: input.GenerateAudio);
+            markupPercent: input.RoutingMarkup, routingRevision: input.RoutingRevision, generateAudio: input.GenerateAudio, speechRevision: input.SpeechRevision);
         return input.QuoteFingerprint == input.SelectedProviderQuoteFingerprint
             && MovieProductionQuoteFingerprint.Matches(quote, input.ConfirmedCustomerMaximumUsd ?? job.EstimatedProviderCostUsd, input.QuoteFingerprint);
     }
