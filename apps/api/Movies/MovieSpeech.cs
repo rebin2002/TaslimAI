@@ -14,7 +14,7 @@ public sealed class MovieSpeechSettings
 public sealed record SpeechPolicy(string[] DisabledLanguages, string[] DisabledDialects,
     string[] NativeLanguages, bool ElevenEnabled, string[] DisabledVoices)
 {
-    public static SpeechPolicy Default => new([], [], ["en","zh","es","id","ms","th","pt","vi","ja","ko"], true, []);
+    public static SpeechPolicy Default => new([], [], [], true, []);
 
     public bool Allows(string? lang, string? dialect = null) =>
         lang != null && MovieSpeech.Languages.ContainsKey(lang) && !DisabledLanguages.Contains(lang) &&

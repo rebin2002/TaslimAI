@@ -37,6 +37,10 @@ public static partial class MovieSpeech
             var ids = MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson);
             var cast = await db.MovieCharacters.AsNoTracking().Where(c => c.MovieProjectId == movie.Id)
                 .OrderBy(c => c.Id).Select(c => new { c.Id, c.Name, c.SpeechLanguage, c.SpeechDialect, c.CastVoiceId }).ToListAsync(ct);
+            // A free-text script can contain unnamed or off-camera speakers. Never let a native
+            // render invent their voices once the director has assigned a voice in this movie.
+            if (cast.Any(c => !string.IsNullOrWhiteSpace(c.CastVoiceId)))
+                return new(Error: "This movie has saved character voices. Add and approve the spoken lines in Dialogue before rendering.");
             var actors = cast.Where(c => ids.Contains(c.Id) || shot.Dialogue?.Contains(c.Name, StringComparison.OrdinalIgnoreCase) == true).ToList();
             var fallback = movie.Language.ToLowerInvariant().Split('-')[0] switch
             {
@@ -70,7 +74,7 @@ public static partial class MovieSpeech
             MovieDialogueVoiceInput? input;
             try { input = JsonSerializer.Deserialize<MovieDialogueVoiceInput>(take.GenerationJob.InputJson); }
             catch (JsonException) { input = null; }
-            if (input == null || input.MovieDialogueTakeId != take.Id || input.MovieShotId != shot.Id ||
+            if (string.IsNullOrWhiteSpace(actor?.CastVoiceId) || input == null || input.MovieDialogueTakeId != take.Id || input.MovieShotId != shot.Id ||
                 input.MovieDialogueLineId != line.Id || input.MovieCharacterId != line.MovieCharacterId ||
                 input.ActorLanguage != actor?.SpeechLanguage || input.CastVoiceId != actor?.CastVoiceId || input.Dialect != dialect || input.Language != line.Language ||
                 input.StartMilliseconds != line.StartMilliseconds || input.EndMilliseconds != line.EndMilliseconds ||

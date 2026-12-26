@@ -93,14 +93,14 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
     <select value={value} onChange={e => onChange(e.target.value)} disabled={!catalog}>
       <option value="">{label("pick")}</option>
       {value && !personal && !preset && <option value={value}>{value.startsWith("private:") ? label("privateVoice") : value}</option>}
-      {catalog?.eleven && <optgroup label="ElevenLabs · v4">{catalog.voices.filter(v => v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
+      {catalog?.eleven && <optgroup label="ElevenLabs · v4 · Recommended for recurring characters">{catalog.voices.filter(v => v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
       <optgroup label={label("stockVoices")}>{catalog?.voices.filter(v => !v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>
       {!!catalog?.privateVoices?.length && <optgroup label={label("myVoices")}>{catalog.privateVoices.map(v =>
         <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
     </select></label>
     {url && <VoicePreview key={url} url={url} name={personal?.label ?? preset!.label} personal={!!personal || eleven} />}
     <small>{failed ? label("catalogDown") : incompatible ? "Choose an ElevenLabs voice for this language." :
-      eleven ? "Sample only. Preview and approve your actual line in Production → Dialogue & voice." : label("castHelp")}</small>
+      eleven ? "This voice follows the character across scenes. Preview and approve each line in Production → Dialogue & voice. Changing the voice requires new approval." : label("castHelp")}</small>
     {catalog?.canCreatePrivateVoice && <button type="button" className="movie-workspace-button is-secondary" aria-expanded={adding}
       onClick={() => setAdding(!adding)}>{label("addVoice")}</button>}
     {adding && <Enrollment movieId={movieId} onDone={() => { setRevision(n => n + 1); setAdding(false); }} />}

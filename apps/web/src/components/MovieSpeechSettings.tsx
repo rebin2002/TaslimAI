@@ -38,7 +38,7 @@ export function MovieSpeechSettings() {
     <div className={panel.body}>
       {data && policy && <>
         <strong>Dialogue approval</strong>
-        <p>Directors preview, approve and select their recordings before production. For languages you allow below, they can explicitly approve the script alone and let the video model generate speech.</p>
+        <p>Directors approve recorded lines before rendering. Saving a character voice keeps it consistent across scenes and disables native speech for the whole movie. For movies without assigned voices, you can allow script-only approval per language.</p>
         <div className={style.options}>
           <label><input type="checkbox" disabled={busy} checked={policy.elevenEnabled}
             onChange={e => { setDraft({ ...policy, elevenEnabled:e.target.checked }); setNotice(""); }} />
@@ -57,7 +57,7 @@ export function MovieSpeechSettings() {
             <label><input type="checkbox" disabled={busy} checked={!policy.disabledLanguages.includes(selected)}
               onChange={() => toggle("disabledLanguages",selected)} />Available to directors</label>
             <label><input type="checkbox" disabled={busy || policy.disabledLanguages.includes(selected)} checked={policy.nativeLanguages.includes(selected)}
-              onChange={() => toggle("nativeLanguages",selected)} />Allow native speech with script approval</label>
+              onChange={() => toggle("nativeLanguages",selected)} />Allow native speech with script approval in movies without assigned voices</label>
           </div>
           <p>Dialect directions are approximate. Auto follows the script and voice.</p>
           <div className={style.options}>{data.dialects[selected]?.map(d => <label key={d}>

@@ -104,7 +104,7 @@ public sealed class MovieDialogueVoiceTests
         var (user, _, _) = await SeedReadyTakeAsync(db);
         var movie = await db.MovieProjects.SingleAsync();
         var scene = new MovieScene { Id = Guid.NewGuid(), MovieProject = movie, Title = "Door", Sequence = 1 };
-        var actor = new MovieCharacter { Id = Guid.NewGuid(), MovieProjectId = movie.Id, Name = "Mara", CastVoiceId = "eleven:Talia" };
+        var actor = new MovieCharacter { Id = Guid.NewGuid(), MovieProjectId = movie.Id, Name = "Mara" };
         var shot = new MovieShot { Id = Guid.NewGuid(), Scene = scene, Sequence = 1, DurationSeconds = 5, Description = "Arrival" };
         db.AddRange(actor, shot);
         await db.SaveChangesAsync();
@@ -112,10 +112,23 @@ public sealed class MovieDialogueVoiceTests
         Assert.Null((await Read()).Error);
         shot.Dialogue = "Mara: Back so soon?";
         Assert.NotNull((await Read()).Error);
+        Assert.Null((await Read()).NativeOffer);
+        db.Add(new MovieSpeechSettings
+        {
+            SettingsJson = System.Text.Json.JsonSerializer.Serialize(SpeechPolicy.Default with { NativeLanguages = ["en"] })
+        });
+        await db.SaveChangesAsync();
         shot.NativeSpeechApproval = (await Read()).NativeOffer;
         Assert.True((await Read()).NativeApproved);
         shot.Dialogue = "Mara: Already?";
         Assert.False((await Read()).NativeApproved);
+        shot.Dialogue = "Mara: Back so soon?";
+        actor.CastVoiceId = "eleven:Talia";
+        await db.SaveChangesAsync();
+        Assert.False((await Read()).NativeApproved);
+        Assert.Null((await Read()).NativeOffer);
+        shot.Dialogue = "Back so soon?";
+        Assert.Null((await Read()).NativeOffer);
         await MovieSpeech.ApplyAsync(db, actor, "ckb", "Sorani", default);
         await Assert.ThrowsAsync<MovieStudioValidationException>(() => MovieSpeech.ApplyAsync(db, actor, "ckb", "Iraqi", default));
         var line = await db.MovieDialogueLines.SingleAsync();
