@@ -71,7 +71,38 @@ type ProductAdCopy = {
   captionWithoutBenefit: (productName: string) => string;
 };
 
-const copyByLocale: Record<Locale, ProductAdCopy> = {
+type AdLocale = Locale | "zh-CN";
+const copyByLocale: Record<AdLocale, ProductAdCopy> = {
+  "zh-CN": {
+    eyebrow: "商品广告",
+    title: "从你的商品开始。",
+    intro: "添加一张商品照片和简短介绍。草稿仅在本机预览，文件不会上传，也不会发送给 AI 服务商。",
+    productName: "商品名称",
+    productNamePlaceholder: "例如 雪松丝滑护手霜",
+    benefit: "主要卖点（选填）",
+    benefitPlaceholder: "介绍商品特色、优惠或购买理由",
+    productPhoto: "商品照片（必填）",
+    photoHelp: "选择一张 JPEG、PNG 或 WebP 图片，大小不超过 10 MB。",
+    brandLogo: "品牌标志（选填）",
+    logoHelp: "可添加品牌标志，图片仅在本机预览。",
+    channel: "发布渠道",
+    format: "广告比例",
+    channels: { instagram: "Instagram", facebook: "Facebook", tiktok: "TikTok" },
+    formats: { square: "动态 · 1:1", story: "快拍 · 9:16", landscape: "横屏 · 16:9" },
+    createPreview: "预览草稿",
+    fileError: "请选择不超过 10 MB 的有效图片。",
+    previewTitle: "草稿预览",
+    previewReady: (channel, format) => `${channel} 的${format}草稿已可预览。`,
+    previewCleared: "草稿预览已清除，编辑完成后请重新预览。",
+    previewEmptyTitle: "草稿预览将显示在这里",
+    previewEmpty: "添加商品名称和照片即可预览广告。",
+    mockBadge: "效果预览",
+    localOnly: "仅在本机预览，不会上传文件、调用 AI 服务或发布内容。",
+    maskRestoring: "正在恢复商品广告草稿…",
+    previewArtworkLabel: "本地商品照片预览",
+    captionWithBenefit: (benefit, productName) => `${benefit}。立即了解${productName}。`,
+    captionWithoutBenefit: (productName) => `认识一下适合日常使用的${productName}。`,
+  },
   en: {
     eyebrow: "Product advertisement",
     title: "Start with your product.",
@@ -176,7 +207,7 @@ export function isSupportedProductAdImage(file: Pick<File, "type" | "size">): bo
     && Number.isFinite(file.size) && file.size > 0 && file.size <= MAX_PRODUCT_AD_IMAGE_BYTES;
 }
 
-export function buildProductAdMockPreview(input: ProductAdDraftInput, locale: Locale): ProductAdMockPreview {
+export function buildProductAdMockPreview(input: ProductAdDraftInput, locale: AdLocale): ProductAdMockPreview {
   const copy = copyByLocale[locale];
   const productName = input.productName.trim();
   const benefit = input.benefit.trim();
@@ -191,7 +222,7 @@ export function buildProductAdMockPreview(input: ProductAdDraftInput, locale: Lo
 
 export function buildProductAdPreviewAnnouncement(
   status: ProductAdPreviewStatus,
-  locale: Locale,
+  locale: AdLocale,
   output: Readonly<{ channel: ProductAdChannel; format: ProductAdFormat }> = defaultProductAdOutput,
 ): string {
   const copy = copyByLocale[locale];
@@ -226,7 +257,8 @@ export function productAdFileDescriptionIds(
   if (flags.error) ids.push(`${id}-${field}-error`);
   return ids.join(" ");
 }
-export function ProductAdInputWizard({ locale = "en", principal = null }: Readonly<{ locale?: Locale; principal?: ProductAdDraftPrincipal | null }>) {
+export type CampaignInput = {name:string; benefit:string; photo:File; logo:File|null;format:ProductAdFormat};
+export function ProductAdInputWizard({ locale = "en", principal = null, continueAd }: Readonly<{ locale?: AdLocale; principal?: ProductAdDraftPrincipal | null; continueAd?: {label:string; open:(draft:CampaignInput)=>void} }>) {
   const id = useId();
   const copy = copyByLocale[locale];
   const [productName, setProductName] = useState("");
@@ -400,7 +432,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
   // the mask stays an early return of its own tree because the user-flow contract
   // test pins that exact form.
   if (shouldMaskProductAdDraft(key, hydratedKey)) return (
-    <section className={styles.shell} lang={localeTag(locale)} dir={localeDirection(locale)} aria-labelledby={`${id}-title`}>
+    <section className={styles.shell} lang={locale === "zh-CN" ? locale : localeTag(locale)} dir={locale === "zh-CN" ? "ltr" : localeDirection(locale)} aria-labelledby={`${id}-title`}>
       {wizardHeader}
       <div className={styles.formPanel}>
         <p role="status">{copy.maskRestoring}</p>
@@ -409,7 +441,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
   );
 
   return (
-    <section className={styles.shell} lang={localeTag(locale)} dir={localeDirection(locale)} aria-labelledby={`${id}-title`}>
+    <section className={styles.shell} lang={locale === "zh-CN" ? locale : localeTag(locale)} dir={locale === "zh-CN" ? "ltr" : localeDirection(locale)} aria-labelledby={`${id}-title`}>
       {wizardHeader}
       <div className={styles.formPanel}>
 
@@ -522,6 +554,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
             {productPhoto && productPhotoUrl && (
               <div
                 className={`${styles.previewArtwork} ${format === "story" ? styles.previewStory : format === "landscape" ? styles.previewLandscape : styles.previewSquare}`}
+                role="group"
                 aria-label={copy.previewArtworkLabel}
               >
                 {/* File data is only read via revocable browser object URLs. */}
@@ -552,6 +585,7 @@ export function ProductAdInputWizard({ locale = "en", principal = null }: Readon
           <p className={styles.emptyPreview}>{copy.previewEmpty}</p>
         )}
         <p className={styles.localNotice}>{copy.localOnly}</p>
+        {preview && productPhoto && continueAd && <button type="button" className={styles.submitButton} onClick={() => continueAd.open({ name:productName.trim(), benefit, photo: productPhoto, logo: brandLogo,format })}>{continueAd.label}</button>}
       </aside>
     </section>
   );

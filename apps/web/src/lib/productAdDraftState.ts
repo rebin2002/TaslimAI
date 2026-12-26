@@ -478,7 +478,12 @@ type ProductAdDraftCopy = {
 };
 
 /** Every wizard locale must be able to describe a restored draft. */
-const copyByLocale: Record<(typeof locales)[number], ProductAdDraftCopy> = {
+const copyByLocale: Record<(typeof locales)[number] | "zh-CN", ProductAdDraftCopy> = {
+  "zh-CN": {
+    restored: (productName) => `已恢复“${productName}”的草稿。`,
+    reattachPhoto: "请重新选择商品照片以继续。",
+    reattachPhotoAndLogo: "请重新选择商品照片和品牌标志以继续。",
+  },
   en: {
     restored: (productName) => `Draft restored: ${productName}.`,
     reattachPhoto: "Re-attach the product photo to continue.",
@@ -494,7 +499,7 @@ const copyByLocale: Record<(typeof locales)[number], ProductAdDraftCopy> = {
     reattachPhoto: "بۆ بەردەوامبوون وێنەی بەرهەم دووبارە لەگەڵدا بخە.",
     reattachPhotoAndLogo: "بۆ بەردەوامبوون وێنەی بەرهەم و لۆگۆی براند دووبارە لەگەڵدا بخە.",
   },
-} satisfies Record<Locale, ProductAdDraftCopy>;
+} satisfies Record<Locale | "zh-CN", ProductAdDraftCopy>;
 
 /**
  * Tells the truth about a reload: the wizard stores descriptors only, so the chosen
@@ -509,7 +514,7 @@ const copyByLocale: Record<(typeof locales)[number], ProductAdDraftCopy> = {
  */
 export function buildProductAdDraftRestoredNotice(
   state: ProductAdDraftState | null | undefined,
-  locale: Locale = "en",
+  locale: Locale | "zh-CN" = "en",
   attached: ProductAdAttachedAssets = noAttachedAssets,
 ): string {
   if (!state) return "";

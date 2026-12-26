@@ -54,6 +54,7 @@ describe("Finance workspace", () => {
     await click("W-203");
     expect(container.textContent).toContain("Wayl statement");
     expect(container.querySelector(`a[href="${draftUrl}"]`)?.textContent).toBe(draftName);
+    expect(container.querySelector("[data-plan-simulator]")).toBeNull();
     expect(container.querySelector("form")).toBeNull();
     expect(container.querySelector('a[href="/account"]')).not.toBeNull();
     expect(container.querySelector('a[href="/account/admin/finance/reports"]')).toBeNull();
@@ -96,6 +97,7 @@ describe("Finance workspace", () => {
     await render({ ...viewOnly, canManageAccess: true }, []);
     expect(container.querySelector('a[href="/account/admin/finance/reports"]')?.textContent).toBe("Profit and loss");
     expect(container.querySelector('a[href="/account/admin/finance/capital"]')?.textContent).toBe("Owner capital");
+    expect(container.querySelector("[data-plan-simulator]")).not.toBeNull();
     const account: FinanceAccess = {
       email: "finance@example.test", userId: "42", isOwner: false, isEligible: true,
       canView: true, canReconcile: false, canCreateDrafts: false,

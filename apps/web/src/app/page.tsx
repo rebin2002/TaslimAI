@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, FolderKanban, LibraryBig, LoaderCircle, MessageSquare, Sparkles } from "lucide-react";
+import { RetailHome } from "@/components/retail/RetailHome";
 import { ProtectedPage } from "@/components/ProtectedPage";
 import { HomeComposer } from "@/components/HomeComposer";
 import { useAuth } from "@/components/AuthProvider";
@@ -28,6 +29,8 @@ function formatDate(value: string, locale: Locale) {
 }
 
 export default function HomePage() {
+  const { user, loading, sessionInvalidatedPathname } = useAuth();
+  if (!loading && !user && !sessionInvalidatedPathname) return <RetailHome />;
   return <ProtectedPage><IdentityScopedHomeDashboard /></ProtectedPage>;
 }
 

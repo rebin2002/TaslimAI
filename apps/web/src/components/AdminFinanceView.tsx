@@ -7,6 +7,7 @@ import { FinancePageHeader } from "./FinancePageHeader";
 import { ApiError } from "@/lib/api";
 import { financeApi, type FinanceCapabilities, type FinancePayment, type FinancePayments } from "@/lib/adminFinanceApi";
 import { languagePackTag } from "@/lib/languagePackRegistry";
+import { PlanningPanel } from "./retail/PlanningPanel";
 import { AdminFinanceAccess } from "./AdminFinanceAccess";
 import { useAuth } from "./AuthProvider";
 import { useLocale } from "./LocaleProvider";
@@ -86,6 +87,7 @@ function FinanceWorkspace({ isAdmin }: { isAdmin: boolean }) {
           <span>{label}</span><ArrowUpRight className="finance-destination-arrow" size={16} aria-hidden="true" />
         </Link>)}
       </nav>
+      {report.capabilities.canManageAccess && <PlanningPanel pack={languagePackId} />}
       <section className="ui-panel finance-panel" aria-labelledby="finance-payments-title">
         <div className="finance-heading">
           <h2 id="finance-payments-title">{t("finance.payments")}</h2>

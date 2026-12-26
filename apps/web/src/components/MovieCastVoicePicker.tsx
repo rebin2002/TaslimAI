@@ -42,7 +42,8 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
   movieId: string; value: string; onChange: (value: string) => void;
   language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { locale, languagePackId } = useLocale();
+  const searchLabel = languagePackId === "zh-CN" ? "搜索语言" : locale === "ar" ? "ابحث عن لغة" : locale === "ku" ? "گەڕان بەدوای زمان" : "Search languages";
   const [query, setQuery] = useState("");
   const label = useVoiceLabels();
   const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
@@ -70,8 +71,8 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
   return <div className="movie-cast-field is-wide">
     {onSpeech && <div className={speech.fields}>
       <label>{label("language")}
-        <input type="search" placeholder={locale === "ar" ? "ابحث عن لغة" : locale === "ku" ? "گەڕان بەدوای زمان" : "Search languages"} value={query}
-          onChange={e => setQuery(e.target.value)} aria-label="Search languages" />
+        <input type="search" placeholder={searchLabel} value={query}
+          onChange={e => setQuery(e.target.value)} aria-label={searchLabel} />
         <select aria-label={label("language")} disabled={!catalog} value={language}
           onChange={e => { setQuery(""); onSpeech(e.target.value, ""); }}>
           <option value="">Use movie language</option>
