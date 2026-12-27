@@ -617,7 +617,8 @@ public sealed class MovieVideoGenerationJobHandler(
     IOptions<MovieVideoOptions> options,
     ILogger<MovieVideoGenerationJobHandler> logger,
     IMovieVideoProviderRegistry? providerRegistry = null, IAssetService? frameAssets = null,
-    Taslim.Api.Files.IFileStorageService? frameStorage = null) : IGenerationJobHandler
+    Taslim.Api.Files.IFileStorageService? frameStorage = null,
+    IOptions<MovieFinalAssemblyOptions>? assembly = null) : IGenerationJobHandler
 {
     private readonly MovieVideoOptions settings = options.Value;
 
@@ -880,6 +881,15 @@ public sealed class MovieVideoGenerationJobHandler(
                     var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken);
                     request = request with { SourceImageUri = image };
                 }
+                if (input.Operation == MovieStudioOperations.QuickMovie && input.QuickDialogue != null)
+                {
+                    var speech = await QuickMovieSpeech.ReviewAsync(db, clip.MovieProjectId, input.DurationSeconds, cancellationToken);
+                    if (!speech.Recorded || speech.Revision != input.SpeechRevision || speech.Cues == null ||
+                        !speech.Cues.SequenceEqual(input.QuickDialogue) || input.GenerateAudio ||
+                        frameAssets == null || frameStorage == null || assembly == null)
+                        throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false,
+                            "The approved recordings changed. Review the voice and cost again.");
+                }
                 // Legacy picture-only jobs can precede audio editing. Recheck all production renders and cast-bound jobs.
                 if (input.MovieShotId is Guid spokenShot && (approvedProduction || input.GenerateAudio ||
                     input.SpeechRevision != null || await MovieSpeech.HasCastAsync(db, spokenShot, input.MovieProjectId, cancellationToken)))
@@ -978,6 +988,20 @@ public sealed class MovieVideoGenerationJobHandler(
             catch (MovieVideoProviderOutputException exception)
             {
                 throw new MovieVideoProviderOutputException(usage, exception);
+            }
+            if (input.Operation == MovieStudioOperations.QuickMovie && input.QuickDialogue is { } cues)
+            {
+                try
+                {
+                    if (cues.Length is < 1 or > 24 || frameAssets == null || frameStorage == null || assembly == null)
+                        throw new MovieVideoProviderOutputException();
+                    output = await QuickMovieSpeech.MixAsync(output, cues, clip.MovieProject, frameAssets,
+                        frameStorage, assembly.Value, settings.MaxOutputBytes, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    throw new MovieVideoProviderOutputException(usage, ex);
+                }
             }
             progress.Report(92);
             var metadata = JsonSerializer.Serialize(new

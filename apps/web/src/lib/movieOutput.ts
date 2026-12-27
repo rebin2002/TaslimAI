@@ -3,7 +3,11 @@ import { request, type GenerationJob } from "./api";
 export const resolutions = ["480p","720p","1080p","2160p"] as const;
 export const levels = ["Fast","Standard","Cinematic"] as const;
 export const names = { Fast: "Preview", Standard: "Standard", Cinematic: "Pro" };
-export type Output = { resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
+export type QuickSpeaker = {
+  name:string; voice:string; language:string; dialect:string; text:string;
+  startMilliseconds:number; endMilliseconds:number;
+};
+export type Output = { voiceover?:boolean; resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
 export type Menu = { managed: boolean; options: {resolution: string; quality: string; maximum: number; amounts: Record<string,number>}[] };
 export const defaults: Output = {resolution:"720p",quality:"Standard",audio:true};
 // An untouched project in a workspace without tier routing keeps its existing

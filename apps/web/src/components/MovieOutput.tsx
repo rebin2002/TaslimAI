@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { DialogueEditor } from "./MovieShotDialogue";
+import { useCallback, useEffect, useState } from "react";
 import { Check, CircleCheck, Clapperboard, LoaderCircle, Sparkles } from "lucide-react";
 import { request, type GenerationJob, type MovieProject } from "@/lib/api";
 import { base, eligible, levels, names, price, resolutions, reviewQuick, timing, usd,
@@ -32,7 +33,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
   return <fieldset className={s.settings} disabled={locked}>
     <legend>{seconds===undefined?"Project output defaults":"Video settings"}</legend>
     <div className={s.heading}><strong>{seconds===undefined?"Applies to new shots":seconds+" seconds"}</strong>
-      <label><input type="checkbox" checked={value.audio} onChange={e=>onChange({...value,audio:e.target.checked})}/>Generate sound</label></div>
+      {!onSeconds && <label><input type="checkbox" checked={value.audio} onChange={e=>onChange({...value,audio:e.target.checked})}/>Generate sound</label>}</div>
     {onSeconds && <div className={s.presets} role="group" aria-label="Duration presets">{[5,10,15,20,30].map(n=>
       <button key={n} type="button" disabled={!eligible(menu,{},n,ratio).length} aria-pressed={seconds===n} onClick={()=>onSeconds(n)}>{n}s</button>)}</div>}
     <div className={s.heading}><strong>Native resolution</strong><small>{limit>0 && "Up to "+limit+"s per clip"}</small></div>
@@ -55,7 +56,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
           allowed.some(x=>x.resolution===value.resolution)?"Choose an available quality level to keep this resolution.":"Choose an available resolution."}</div>
         : <div className={s.summary}><CircleCheck size={19}/><div>
           {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
-          <small>{ratio} · {value.audio?"With audio":"Silent"}{sale?" · Estimated "+usd(sale):""}</small>
+          <small>{ratio} · {value.voiceover?"ElevenLabs":value.audio?"With audio":"Silent"}{sale?" · Estimated "+usd(sale):""}</small>
         </div></div>}
       {menu && !menu.managed && limit>0 && <small>Planning only. Live quality routing has not been enabled.</small>}
       {seconds===undefined && <small>Each shot is checked separately. Your total movie length stays unchanged.</small>}
@@ -121,7 +122,14 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
   const [error,setError]=useState("");
   const [reviewed,setReviewed]=useState(!!checked);
   const menu=useMovieOptions();
-  const available=menu?.managed && output && eligible(menu,output,project.durationSeconds,project.aspectRatio).length>0;
+  const track=output?.voiceover ? project.scenes[0]?.shots[0] : undefined;
+  const [voiceReady,setVoiceReady]=useState(false);
+  const onReady=useCallback((ready:boolean)=>{
+    setVoiceReady(ready);
+    if(!ready)setQuote(undefined);
+  },[]);
+  const routable=menu?.managed && output && eligible(menu,output,project.durationSeconds,project.aspectRatio).length>0;
+  const available=routable && (!output?.voiceover || voiceReady);
   async function review(approved?:Quote) {
     if (busy) return;
     setBusy(true);setError("");
@@ -133,8 +141,14 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     finally {setBusy(false);}
   }
   return <div className={s.review}>
-    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {output.audio?"With audio":"Silent"}</strong>}
-    {!available && <small>{!menu?"Checking settings…":"Draft saved. This exact output is not available for rendering."}</small>}
+    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {output.voiceover?"ElevenLabs":output.audio?"With audio":"Silent"}</strong>}
+    {output?.voiceover && <>
+      <strong>ElevenLabs · Review your dialogue</strong>
+      <small>Recordings are priced separately. Listen to each full take, approve it and select it for the video. Editing a copy requires new recordings.</small>
+      {track ? <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!!routable&&!busy}/>
+        : <p role="alert">Reopen your saved brief to load the dialogue.</p>}
+    </>}
+    {!routable && <small>{!menu?"Checking settings…":"Draft saved. This exact output is not available for rendering."}</small>}
     {available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
       seconds:project.durationSeconds,language:project.language,context:project.additionalInstructions??""}} output={output} menu={menu} ratio={project.aspectRatio}
       accept={()=>setReviewed(true)}/>}

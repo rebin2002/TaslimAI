@@ -4,7 +4,7 @@ using Taslim.Api.Usage;
 
 namespace Taslim.Api.Movies;
 
-public sealed record MovieOutputSettings(string Resolution, string Quality, bool Audio)
+public sealed record MovieOutputSettings(string Resolution, string Quality, bool Audio, bool Voiceover = false)
 {
     public bool Valid => Resolution is "480p" or "720p" or "1080p" or "2160p"
         && Quality is "Fast" or "Standard" or "Cinematic";

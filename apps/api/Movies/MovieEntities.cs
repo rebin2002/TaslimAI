@@ -971,7 +971,9 @@ public sealed record MovieGenerationInput(
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     bool GenerateAudio = false,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    string? SpeechRevision = null);
+    string? SpeechRevision = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    MovieAssemblyDialogueCue[]? QuickDialogue = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -1030,6 +1032,7 @@ public sealed record MovieGuideHistoryResponse(Guid MovieGuideId, int CurrentRev
 public sealed class MovieStudioCreateRequest
 {
     public MovieOutputSettings? OutputSettings { get; set; }
+    public QuickSpeaker[]? QuickSpeakers { get; set; }
     public Guid WorkspaceId { get; set; }
     public Guid? ProjectId { get; set; }
     public string Mode { get; set; } = MovieProjectModes.Full;

@@ -1,0 +1,30 @@
+.panel {
+  display:grid;grid-template-columns:minmax(0,1fr);gap:1rem;min-width:0;
+  padding:clamp(.75rem,2vw,1.2rem);margin:1rem 0;border-radius:16px;
+  border:1px solid light-dark(#c5d6e0,#41596c);background:light-dark(#fbfdfe,#192b3c);
+  color:light-dark(#1a354c,#edf6fb);font-size:.93rem;text-align:start;overflow-wrap:anywhere;
+}
+.panel legend {font-size:1rem;font-weight:700;padding:0 .4rem}
+.panel p,.panel small {margin:0;line-height:1.5;color:light-dark(#496276,#b5cce0)}
+.panel button,.shortcut {
+  display:inline-flex;align-items:center;justify-content:center;gap:.5rem;padding:.65rem .8rem;min-height:44px;
+  font:inherit;color:inherit;font-weight:650;cursor:pointer;background:light-dark(#f5f9fb,#122535);
+  border:1px solid light-dark(#c5d6e0,#41596c);border-radius:12px
+}
+.shortcut{width:100%;margin:1rem 0;justify-content:space-between;flex-wrap:wrap}
+.panel button[aria-pressed=true],.panel button:hover,.shortcut:hover {
+  border-color:light-dark(#37817e,#79bab5);color:light-dark(#08625f,#abe2dc);background:light-dark(#e1f2ef,#1d3c4e)
+}
+.panel button:disabled,.shortcut:disabled {opacity:.6;cursor:default}
+.panel :focus-visible,.shortcut:focus-visible {outline:2px solid light-dark(#08625f,#abe2dc);outline-offset:2px}
+.line {min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:.85rem;
+  border-block-start:1px solid light-dark(#c5d6e0,#41596c);padding-top:1rem}
+.panel label {display:grid;gap:.4rem;min-width:0;font-weight:550}
+.panel :is(select,input,textarea) {
+  min-width:0;box-sizing:border-box;width:100%;border:1px solid light-dark(#c5d6e0,#41596c);border-radius:10px;
+  font:inherit;font-size:1rem;font-weight:400;padding:.68rem;color:inherit;background:light-dark(#f5f9fb,#122535)
+}
+.panel audio {width:100%;min-width:0}
+.row,.tabs {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.55rem}
+.tabs button {flex:1 1 6rem}
+.pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}

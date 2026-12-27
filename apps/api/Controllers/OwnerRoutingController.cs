@@ -12,6 +12,7 @@ using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Controllers;
 
+public sealed record MovieRouteProbe(RoutingRule Rule, int Seconds, string Ratio, string Resolution);
 public sealed record ChangeRouting(Guid Revision, RoutingRule Rule);
 public sealed record PreviewRouting(RoutingRule Rule, Dictionary<string,decimal> Estimates);
 public sealed record RoutingView(RoutingSnapshot State, RouteCandidate[] Candidates);
@@ -44,6 +45,35 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
         return Ok(new { movieModels = MovieOutputProfile.All.Select(p => new { key = p.Route,p.Name,p.MaximumSeconds,
             resolutions = MovieOutputProfile.Resolutions.Where(r => p.PerSecond(r).HasValue), priorities = p.Suggested }),
             departments = catalog.Departments().Select(d => ViewFor(d,rows.GetValueOrDefault(d.Name))).ToList(), history });
+    }
+
+    // Run the same ranking as the customer menu against the proposed owner rule.
+    // No submission, reservation, settings write or external network request.
+    [HttpPost("movie-video/check")]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimiting.OwnerRoutingControl)]
+    public async Task<IActionResult> CheckMovie(MovieRouteProbe request, [FromServices] MovieRouteSelector routes, CancellationToken ct)
+    {
+        var department = catalog.Departments().Single(d => d.Name == "movie-video");
+        var rule = request.Rule;
+        if (request.Seconds is < 4 or > 30 || request.Ratio is not ("16:9" or "9:16") ||
+            !MovieOutputProfile.Resolutions.Contains(request.Resolution) || rule.Mode is "Default" or "Paused" ||
+            !RouteRanking.Valid(rule,department.Candidates.Select(c => c.Key).ToArray())) return BadRequest();
+        var global = await db.ProviderRoutePolicies.AsNoTracking().SingleOrDefaultAsync(x => x.Department == "all",ct);
+        if (global != null && ProviderRouting.Decode(global).Mode == "Paused") return Ok(new { paused = true });
+        var row = await db.ProviderRoutePolicies.AsNoTracking().SingleOrDefaultAsync(x => x.Department == department.Name,ct);
+        var state = ViewFor(department,row).State with { Rule = rule };
+        var results = new List<object>();
+        foreach (var quality in MovieOutputProfile.Levels)
+        {
+            var selected = routes.Pick(state,request.Seconds,request.Ratio,request.Resolution,quality);
+            if (selected == null) { results.Add(new { quality }); continue; }
+            var model = MovieOutputProfile.Find(selected.Provider.Key)!;
+            var cost = model.Price(new(request.Seconds,request.Resolution,request.Resolution,quality,"native"),
+                rule.MaxRequestUsd).MaximumAmountUsd!.Value;
+            results.Add(new { quality, model = model.Name, cost, maximum = MovieOutputController.Sale(cost,selected.Markup) });
+        }
+        return Ok(new { paused = false, results });
     }
 
     [HttpPost("{task}/preview")]

@@ -11,6 +11,7 @@ import { readShotNotes, writeShotNotes, type ShotNotes } from "@/lib/movieShotNo
 import { MovieSceneOutline } from "./MovieSceneOutline";
 import { movieNavigationKey, readMovieSceneSelection, saveMovieSceneSelection } from "@/lib/movieSceneSelection";
 import layout from "./MovieScenesWorkspace.module.css";
+import { inLanguage } from "./retail/copy";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlertCircle,
@@ -105,7 +106,9 @@ const roomGroups = [
   { title: "finish", rooms: ["edit", "audio", "qc", "exports"] },
 ] as const satisfies ReadonlyArray<{ title: string; rooms: readonly ModuleSlug[] }>;
 
-function ProjectNavigation({ workspace, activeModule }: { workspace: { id: string }; activeModule: ModuleSlug }) {
+function ProjectNavigation({ workspace, activeModule, preview }: {
+  activeModule: ModuleSlug;
+} & ({workspace:{id:string};preview?:never}|{workspace?:never;preview:(slug:ModuleSlug)=>void})) {
   const { t } = useLocale();
   return <nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}>
     <div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div>
@@ -115,6 +118,10 @@ function ProjectNavigation({ workspace, activeModule }: { workspace: { id: strin
         {group.rooms.map((slug) => {
           const item = fullMovieModules.find((room) => room.slug === slug)!;
           const Icon = item.icon;
+          if(preview) return <button key={slug} type="button" onClick={()=>preview(slug)}
+            aria-pressed={activeModule===slug} className={`movie-workspace-nav-item ${activeModule===slug?"is-active":""}`}>
+            <Icon size={15}/><span>{t(`movieModule.${item.slug}.label`)}</span>
+          </button>;
           return <Link key={slug} href={`/create/movie/${workspace.id}/${item.slug}`}
             aria-label={t(`movieModule.${item.slug}.label`)}
             className={`movie-workspace-nav-item ${activeModule === slug ? "is-active" : ""}`}
@@ -124,7 +131,7 @@ function ProjectNavigation({ workspace, activeModule }: { workspace: { id: strin
         })}
       </div>
     ))}</div>
-    <div className="movie-workspace-nav-foot"><span className="movie-live-dot" /> {t("movieShell.planSaved")}</div>
+    {!preview && <div className="movie-workspace-nav-foot"><span className="movie-live-dot" /> {t("movieShell.planSaved")}</div>}
   </nav>;
 }
 
@@ -149,6 +156,38 @@ const verifiedMovieClipProfile = {
   qualityTier: "Standard",
   processingPath: "native",
 } as const;
+
+export function FullMoviePreview({start,back}:{start:()=>void;back:()=>void}) {
+  const { t,languagePackId }=useLocale();
+  const copy=inLanguage(languagePackId);
+  const [room,setRoom]=useState<ModuleSlug>("overview");
+  return <div className="movie-studio-page movie-full-workspace">
+    <header className="movie-workspace-header ui-hero">
+      <button type="button" className="movie-workspace-button is-secondary" onClick={back}><ArrowLeft size={14}/>{t("movie.quick")}</button>
+      <div className="movie-workspace-heading">
+        <div>
+          <span className="movie-workspace-kicker">{t("movieBody.quick.preview")}</span>
+          <h1>{t("movie.full")}</h1>
+          <p>{copy("Explore the project map before you start. No project is saved and no credits are used.",
+          "استكشف خريطة المشروع قبل البدء. لن يتم حفظ مشروع أو استهلاك رصيد.",
+          "پێش دەستپێکردن نەخشەی پڕۆژەکە ببینە. هیچ پڕۆژەیەک پاشەکەوت ناکرێت و هیچ کرێدیتێک بەکارناهێنرێت.",
+          "先浏览项目地图。不会保存项目或消耗点数。")}</p>
+        </div>
+        <button type="button" className="movie-workspace-button is-primary" onClick={start}>
+          <Clapperboard size={16}/>{copy("Start a full movie","ابدأ فيلماً كاملاً","دەست بە فیلمێکی تەواو بکە","开始完整电影")}
+        </button>
+      </div>
+    </header>
+    <div className="movie-workspace-layout">
+      <ProjectNavigation activeModule={room} preview={setRoom}/>
+      <section className="movie-workspace-main" aria-live="polite">
+        <span className="movie-workspace-kicker">{t(`movieModule.${room}.eyebrow`)}</span>
+        <h2>{t(`movieModule.${room}.title`)}</h2>
+        <p>{t(`movieModule.${room}.description`)}</p>
+      </section>
+    </div>
+  </div>;
+}
 
 export function FullMovieWorkspaceView({ projectId, module }: { projectId: string; module: string }) {
   if (moduleFromSlug(module) === "world") return <WorldOnlyWorkspace projectId={projectId} />;
