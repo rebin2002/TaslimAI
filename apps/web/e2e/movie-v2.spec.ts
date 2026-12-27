@@ -130,6 +130,11 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await editor.getByLabel("Production requirements").fill("Canvas bag and restrained crossing performance.");
     await editor.locator("summary").filter({ hasText: "Cinematography" }).click();
     await editor.getByLabel("Camera / framing").fill("Medium-wide, eye level");
+    await editor.getByRole("button", { name: /Camera movement/i }).click();
+    const camera = page.getByRole("dialog", { name: "Camera movement" });
+    await camera.getByRole("button", { name: "Pan left" }).click();
+    await camera.getByRole("button", { name: "Apply" }).click();
+    await expect(editor.getByRole("textbox", { name: "Camera movement" })).toHaveValue(/Pan the camera left/);
     await editor.locator("summary").filter({ hasText: /^Continuity$/ }).click();
     await editor.getByLabel("Continuity references").fill("Cool dawn palette; follows the empty street.");
     await editor.getByRole("button", { name: "Add planned shot", exact: true }).click();
@@ -180,6 +185,11 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await page.getByLabel("Movie title").fill("Provider-free Quick Movie brief");
     await page.getByLabel("Describe your movie").fill("A safe metadata-only movie project with no generated footage.");
 
+    await page.getByRole("button", { name: /Camera movement/i }).click();
+    const gallery = page.getByRole("dialog", { name: "Camera movement" });
+    await gallery.getByRole("button", { name: "Dolly in" }).click();
+    await gallery.getByLabel("Camera speed").selectOption("slow");
+    await gallery.getByRole("button", { name: "Apply" }).click();
     const createResponse = page.waitForResponse(
       (response) => response.url().endsWith("/api/movie-studio/projects") &&
         response.request().method() === "POST",
@@ -189,6 +199,7 @@ test.describe("Movie Studio V2 browser smoke", () => {
     expect(response.status()).toBe(202);
     const payload = await response.json();
     expect(payload.project.mode).toBe("Quick");
+    expect(payload.project.guide.cameraLanguage).toMatch(/Dolly in.*slowly and smoothly/);
     expect(payload.job).toBeNull();
     await expect(page.getByText("Brief saved", { exact: true })).toBeVisible();
     await expect(page.locator("video")).toHaveCount(0);
@@ -209,6 +220,11 @@ test.describe("Movie Studio V2 browser smoke", () => {
 
     await expect(durationField).toHaveAttribute("max", "3600");
     await durationField.fill("90");
+    const cameraPicker = page.getByRole("button", { name: /Camera movement/i });
+    await cameraPicker.click();
+    const cameraDialog = page.getByRole("dialog", { name: "Camera movement" });
+    await cameraDialog.getByRole("button", { name: "Static" }).click();
+    await cameraDialog.getByRole("button", { name: "Apply" }).click();
     await fullTab.click();
     await expect(durationField).toHaveValue("30");
     await expect(durationField).toHaveAttribute("max", "7200");
@@ -219,6 +235,7 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await quickTab.click();
     await expect(durationField).toHaveAttribute("max", "3600");
     await expect(durationField).toHaveValue("90");
+    await expect(cameraPicker).toContainText("Static");
     await fullTab.click();
     await expect(durationField).toHaveValue("7200");
 

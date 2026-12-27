@@ -54,6 +54,10 @@ internal static class MovieProductionPrompt
                 if (!Add($"{character.Name} — {fact.FieldKey}: {fact.LockedValue}.")) return (false, null);
         }
 
+        // Explicit movement is part of the shot. Fail preflight if it cannot fit
+        // instead of quietly dropping all or part of the director's instruction.
+        if (!Add(shot.CameraMotion)) return (false, null);
+
         void AddDetails(string? direction)
         {
             foreach (var sentence in Sentences(direction))
@@ -62,7 +66,6 @@ internal static class MovieProductionPrompt
 
         AddDetails(shot.Subjects);
         AddDetails(shot.CameraAndFraming);
-        AddDetails(shot.CameraMotion);
         AddDetails(shot.LocationSet);
         AddDetails(shot.VisualContinuityNotes);
         foreach (var character in characters)

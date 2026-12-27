@@ -13,6 +13,18 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieOutputTests
 {
+    [Fact]
+    public void Quick_movement_is_separate_from_the_brief_and_voice_and_can_be_cleared()
+    {
+        var movie = new MovieProject { Description = "Evening street.", AdditionalInstructions = "Warm light.",
+            Guide = new() { CameraLanguage = "Pan left. Keep the tripod fixed." } };
+        var speech = new SpeechReview(Direction:"Spoken line.");
+        var text = Controllers.MovieOutputController.QuickPrompt(movie, speech);
+        Assert.Contains("Evening street.\nWarm light.\nCamera movement: Pan left. Keep the tripod fixed.\nSpoken line.", text);
+        movie.Guide.CameraLanguage = "";
+        Assert.DoesNotContain("Camera movement", Controllers.MovieOutputController.QuickPrompt(movie, speech));
+    }
+
     [Theory]
     [InlineData("Aerial view of Erbil", "landscape")]
     [InlineData("A man driving through the city", "action")]

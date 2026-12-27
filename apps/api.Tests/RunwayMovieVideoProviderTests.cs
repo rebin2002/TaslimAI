@@ -513,7 +513,7 @@ public sealed class RunwayMovieVideoProviderTests
         var handler = new RecordingHandler(_ => JsonResponse(JsonSerializer.Serialize(new { id = TaskId })));
         var provider = CreateProvider(handler, EnabledOptions()).ForProductionProfile(resolution, tier);
         const string frame = "data:image/png;base64,iVBORw0KGgo=";
-        var shot = new MovieShot { Description = "A child places the fourth plate.", CameraAndFraming = "Locked overhead.",
+        var shot = new MovieShot { Description = "A child places the fourth plate.", CameraAndFraming = "Locked overhead.", CameraMotion = "Keep the camera still.",
             Scene = new MovieScene { Summary = "Next comes a refrigerator.", MovieProject = new MovieProject { AdditionalInstructions = "Finish with the GREEN end card." } } };
         var laterCharacter = new MovieCharacterContinuityCharacterDto(Guid.NewGuid(), "Grandmother", null, "Arrives in the final scene",
             "silver hair", null, null, null, null, null, null, [], null, [], []);
@@ -533,6 +533,9 @@ public sealed class RunwayMovieVideoProviderTests
         var sent = body.RootElement.GetProperty("promptText").GetString()!;
         Assert.Contains(shot.Description, sent);
         Assert.Contains("Locked overhead.", sent);
+        Assert.Contains("Keep the camera still.", sent);
+        shot.CameraMotion = new string('z', provider.SceneClipPromptMaxCharacters!.Value);
+        Assert.False(MovieProductionPrompt.Prepare(provider, shot, "Whole film", 30, snapshot).Fits);
         Assert.DoesNotContain("Grandmother", sent);
         Assert.DoesNotContain("refrigerator", sent);
         Assert.DoesNotContain("end card", sent);
