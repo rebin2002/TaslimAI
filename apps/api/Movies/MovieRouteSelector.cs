@@ -5,7 +5,7 @@ using Taslim.Api.Usage;
 
 namespace Taslim.Api.Movies;
 
-public sealed record MovieRoute(IMovieVideoProvider Provider, decimal Markup = 30m, Guid? Revision = null);
+public sealed record MovieRoute(IMovieVideoProvider Provider, decimal Markup = 30m, Guid? Revision = null, bool VoiceSync = false);
 
 // Reserve a distinct key for offline work. An owner ranking mode named
 // "Economy" is a price preference, never permission to put a shot in a batch.
@@ -43,8 +43,9 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
         QualityTier = plan.QualityTier == "Studio" ? "Cinematic" : plan.QualityTier
     };
 
-    internal MovieRoute? Pick(RoutingSnapshot state, int duration, string ratio, string resolution, string tier)
+    internal MovieRoute? Pick(RoutingSnapshot state, int duration, string ratio, string resolution, string tier, string? scene = null)
     {
+        var preferred = scene == null ? null : state.Rule.MovieSceneModels?.GetValueOrDefault(scene);
         var qualified = new List<(int Priority, RouteOption Option, IMovieVideoProvider Provider)>();
         foreach (var c in state.Rule.Choices)
         {
@@ -55,7 +56,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
             if (MovieEconomyRender.IsBatch(provider.Key) || !provider.IsAvailable || provider.SceneClipPricingModelKey != p.Model) continue;
             var estimate = p.Price(new(duration,resolution,resolution,tier,"native"),state.Rule.MaxRequestUsd);
             if (estimate.MaximumAmountUsd is not > 0) continue;
-            qualified.Add((rank,new(c.Key,estimate.MaximumAmountUsd.Value),provider));
+            qualified.Add((preferred == c.Key ? 101 : rank,new(c.Key,estimate.MaximumAmountUsd.Value),provider));
         }
         // An owner's priority is per tier. Ranking breaks ties after price, health,
         // manual pins, margin and spending limits have been applied.
@@ -65,7 +66,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
             {
                 var decision = RouteRanking.Choose(state,group.Select(x=>x.Option));
                 return new(group.Single(x=>x.Option.Key == decision.Key).Provider,
-                    state.Rule.Choices.Single(c => c.Key == decision.Key).MarkupPercent,state.Revision);
+                    state.Rule.Choices.Single(c => c.Key == decision.Key).MarkupPercent,state.Revision, state.Rule.MovieVoiceSync && MovieOutputProfile.ByRoute(decision.Key)?.Sand == true);
             }
             catch (RouteBlockedException) { }
         }
@@ -76,7 +77,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
         { IsAvailable: true, SupportsApprovedProductionFrame: true, SupportsProductionShotPrompt: true };
 
     public async Task<MovieRoute> SelectAsync(IMovieVideoProvider fallback, MovieProductionAdaptivePlan plan,
-        int duration, string ratio, CancellationToken ct, Guid? userId = null, bool economyRender = false)
+        int duration, string ratio, CancellationToken ct, Guid? userId = null, bool economyRender = false, string? scene = null)
     {
         var state = ProviderRouting.Read(db, "movie-video");
         if (state == null) return MovieEconomyRender.Fallback(fallback, plan, economyRender);
@@ -86,7 +87,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
         // Owner tier priorities apply to real-time choices only. A separately
         // confirmed Economy request can never fall through to a real-time job.
         if (!economyRender && Managed(state))
-            return Pick(state,duration,ratio,plan.TargetResolution,Native(plan).QualityTier)
+            return Pick(state,duration,ratio,plan.TargetResolution,Native(plan).QualityTier,scene)
                 ?? new MovieRoute(new UnavailableMovieVideoProvider());
         var eligible = new Dictionary<string, IMovieVideoProvider>();
         var prices = new List<RouteOption>();

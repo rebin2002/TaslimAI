@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { MovieSceneRules } from "./MovieSceneRules";
 import { MovieRouteCheck } from "./MovieRouteCheck";
 import entry from "./MovieEntry.module.css";
 import { MovieSpeechSettings } from "./MovieSpeechSettings";
@@ -151,6 +152,7 @@ export function ProviderRoutingPanel() {
             <p>Quality and priority use a 0–100 scale. Success is checked after five completed attempts this month. Margin uses the target price before fees. Credit plans and separate billing rules still apply.</p>
           </>}
           {movieModels && <section className={styles.tiers}>
+            <MovieSceneRules rule={rule} models={movieModels} ready={ready} edit={edit}/>
             <strong>Movie quality routing</strong>
             <p>Choose a selection mode and set limits above. Each column controls a quality level in Quick Movie and Full Movie. A priority of 0 excludes a model. Higher values run first. The selection mode breaks ties between compatible models.</p>
             <p>Enable at least one model below to use native output settings. Customer quotes use regular provider rates and your target markup. Temporary discounts do not change quotes. Legacy adapters stay available for earlier work. MAGI-2 uses real-time billing.</p>

@@ -264,7 +264,8 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
           afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
           title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
           detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: menu?.managed ? (intent.qualityTier==="Fast"?"Preview":intent.qualityTier==="Cinematic"?"Pro":"Standard") : intent.qualityTier })
-            + (approvedAudio ? " · Silent picture with approved voices in preview and export" : menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + legacyNotice,
+            + (approvedAudio ? " · Silent picture with approved voices in preview and export" : menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + (!renderQuote.economyRender && preview.checks?.find(c => c.key === "scene_route")?.detail
+              ? " · " + preview.checks.find(c => c.key === "scene_route")?.detail : "") + legacyNotice,
         });
       };
       choose(regular);

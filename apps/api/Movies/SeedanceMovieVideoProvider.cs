@@ -76,7 +76,16 @@ public sealed class SeedanceMovieVideoProvider(HttpClient http, IConfiguration c
             throw MovieApprovedRenderFrame.Missing();
 
         var content = new List<object> { new { type = "text", text = prompt } };
-        if (!quick) content.Add(new { type = "image_url", image_url = new { url = request.SourceImageUri }, role = "first_frame" });
+        // Sand's audio references can accompany a general image, never a locked first frame.
+        var sync = request.VoiceReferenceData != null;
+        if (!quick) content.Add(new { type = "image_url", image_url = new { url = request.SourceImageUri },
+            role = sync ? "reference_image" : "first_frame" });
+        if (request.VoiceReferenceData is { } audio)
+        {
+            if (Profile?.Sand != true || request.GenerateAudio || audio.Length > 2500000 ||
+                !audio.StartsWith("data:audio/wav;base64,UklGR", StringComparison.Ordinal)) throw Failure();
+            content.Add(new { type = "audio_url", role = "reference_audio", audio_url = new { url = audio } });
+        }
         using var msg = new HttpRequestMessage(HttpMethod.Post, Tasks) { Content = JsonContent.Create(new
         {
             model = SceneClipPricingModelKey, duration = request.DurationSeconds,

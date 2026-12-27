@@ -1622,7 +1622,8 @@ function ProductionShotGroup({ submitRender, sceneTitle, sceneSequence, shot, bu
     const amount = formatMovieProductionRenderQuote(quote, locale);
     const retry = Boolean(render);
     const prompt = `${t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass")}\n${t("movieBody.production.maximumEstimatedPrice")}: ${amount}\n${t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: intent.qualityTier })}`;
-    if (!window.confirm(prompt)) return;
+    const scene = preflight.checks?.find(c => c.key === "scene_route")?.detail;
+    if (!window.confirm(scene ? prompt + "\n" + scene : prompt)) return;
     return submitRender.submit(target, quote, dispatch, true);
   }
 

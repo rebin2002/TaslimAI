@@ -8,7 +8,15 @@ namespace Taslim.Api.Movies;
 
 public sealed record SpeechReview(string? Revision = null, string? Error = null, string? Direction = null,
     bool Recorded = false, string? NativeOffer = null, bool NativeApproved = false,
-    [property: System.Text.Json.Serialization.JsonIgnore] MovieAssemblyDialogueCue[]? Cues = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] MovieAssemblyDialogueCue[]? Cues = null)
+{
+    public SpeechReview WithReference(bool hasImage) => this with
+    {
+        Direction = (hasImage ? "Use the supplied image for the opening composition, identity and setting. " : "")
+            + "Use the supplied recording as the exact speaking rhythm. Match every syllable, pause and speaker. Keep resting lips still during silence. "
+            + Direction
+    };
+}
 
 public static partial class MovieSpeech
 {

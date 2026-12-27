@@ -6,7 +6,8 @@ namespace Taslim.Api.Operations;
 
 public sealed record RouteChoice(string Key, bool Enabled, int Quality, int Priority, decimal MarkupPercent, int[]? MoviePriorities = null);
 public sealed record RoutingRule(string Mode, string? Pinned, decimal MaxRequestUsd, decimal DayUsd, decimal MonthUsd,
-    int MinQuality, decimal MinMarginPercent, int MinSuccessPercent, RouteChoice[] Choices);
+    int MinQuality, decimal MinMarginPercent, int MinSuccessPercent, RouteChoice[] Choices,
+    Dictionary<string,string>? MovieSceneModels = null, bool MovieVoiceSync = false);
 public sealed record RouteOption(string Key, decimal CostUsd);
 public sealed record RouteHealth(int Completed, int Failed, int Pending, double? AverageMs, decimal ExposureUsd, decimal VerifiedUsd)
 {
@@ -27,7 +28,7 @@ public static class RouteRanking
 
     public static bool Valid(RoutingRule rule, IReadOnlyCollection<string> known)
     {
-        if (rule == null || !Modes.Contains(rule.Mode) || rule.DayUsd is < 0 or > 10000000 || rule.MonthUsd < rule.DayUsd
+        if (rule == null || !Taslim.Api.Movies.MovieSceneRouting.Valid(rule.MovieSceneModels) || !Modes.Contains(rule.Mode) || rule.DayUsd is < 0 or > 10000000 || rule.MonthUsd < rule.DayUsd
             || rule.MonthUsd > 100000000 || rule.MaxRequestUsd < 0 || rule.MaxRequestUsd > rule.DayUsd
             || rule.MinQuality is < 0 or > 100 || rule.MinMarginPercent is < 0 or >= 100
             || rule.MinSuccessPercent is < 0 or > 100 || rule.Choices is null || rule.Choices.Length > 128

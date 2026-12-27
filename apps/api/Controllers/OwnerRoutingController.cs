@@ -12,7 +12,7 @@ using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Controllers;
 
-public sealed record MovieRouteProbe(RoutingRule Rule, int Seconds, string Ratio, string Resolution);
+public sealed record MovieRouteProbe(RoutingRule Rule, int Seconds, string Ratio, string Resolution, string? Scene = null);
 public sealed record ChangeRouting(Guid Revision, RoutingRule Rule);
 public sealed record PreviewRouting(RoutingRule Rule, Dictionary<string,decimal> Estimates);
 public sealed record RoutingView(RoutingSnapshot State, RouteCandidate[] Candidates);
@@ -56,7 +56,7 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
     {
         var department = catalog.Departments().Single(d => d.Name == "movie-video");
         var rule = request.Rule;
-        if (request.Seconds is < 4 or > 30 || request.Ratio is not ("16:9" or "9:16") ||
+        if ((request.Scene != null && !MovieSceneRouting.Kinds.Contains(request.Scene)) || request.Seconds is < 4 or > 30 || request.Ratio is not ("16:9" or "9:16") ||
             !MovieOutputProfile.Resolutions.Contains(request.Resolution) || rule.Mode is "Default" or "Paused" ||
             !RouteRanking.Valid(rule,department.Candidates.Select(c => c.Key).ToArray())) return BadRequest();
         var global = await db.ProviderRoutePolicies.AsNoTracking().SingleOrDefaultAsync(x => x.Department == "all",ct);
@@ -66,7 +66,7 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
         var results = new List<object>();
         foreach (var quality in MovieOutputProfile.Levels)
         {
-            var selected = routes.Pick(state,request.Seconds,request.Ratio,request.Resolution,quality);
+            var selected = routes.Pick(state,request.Seconds,request.Ratio,request.Resolution,quality,request.Scene);
             if (selected == null) { results.Add(new { quality }); continue; }
             var model = MovieOutputProfile.Find(selected.Provider.Key)!;
             var cost = model.Price(new(request.Seconds,request.Resolution,request.Resolution,quality,"native"),
@@ -108,6 +108,7 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
         if (department == null) return NotFound();
         var rule = request.Rule;
         if (!RouteRanking.Valid(rule,department.Candidates.Select(c => c.Key).ToArray())
+            || (task != "movie-video" && (rule.MovieVoiceSync || rule.MovieSceneModels != null))
             || rule.Choices.Any(c => c.Enabled && MovieOutputProfile.ByRoute(c.Key) != null && c.MoviePriorities?.Any(p => p > 0) != true)
             || (task == "all" && rule.Mode is not ("Default" or "Paused"))) return BadRequest();
         if (rule.Mode is not ("Default" or "Paused") &&

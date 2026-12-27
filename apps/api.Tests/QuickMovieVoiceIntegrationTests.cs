@@ -98,6 +98,11 @@ public sealed class QuickMovieVoiceIntegrationTests
             var video = new MovieVideoProviderOutput("video/mp4", "silent.mp4", new FileInfo(picture).Length,
                 _ => Task.FromResult<Stream>(File.OpenRead(picture)), 5, null, null, null, null, null, null);
             var movie = await db.MovieProjects.SingleAsync(x => x.Id == response.Project.Id);
+            var reference = await MovieVoiceTiming.ReferenceAsync(movie.CreatedByUserId, movie, 5, review.Cues!,
+                scope.ServiceProvider.GetRequiredService<IAssetService>(),
+                scope.ServiceProvider.GetRequiredService<IFileStorageService>(), config.Value, default);
+            Assert.True(reference.AsSpan().StartsWith("RIFF"u8));
+            Assert.InRange(reference.Length, 5 * 48000 + 44, 5 * 48000 + 128);
             var final = await QuickMovieSpeech.MixAsync(video, review.Cues!, movie,
                 scope.ServiceProvider.GetRequiredService<IAssetService>(),
                 scope.ServiceProvider.GetRequiredService<IFileStorageService>(), config.Value, 10485760, default);

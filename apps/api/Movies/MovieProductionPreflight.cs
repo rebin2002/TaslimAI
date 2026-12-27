@@ -325,10 +325,13 @@ public sealed class MovieProductionPreflightService(
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, request.TargetResolution, request.QualityTier);
         var selectedDuration = shot.DurationSeconds ?? shot.Scene.DurationSeconds
             ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
+        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        var sceneKind = MovieSceneRouting.Shot(shot, speech);
         var route = routes == null ? MovieEconomyRender.Fallback(configuredProvider, plan, request.EconomyRender)
             : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio,
-                cancellationToken, userId, request.EconomyRender);
+                cancellationToken, userId, request.EconomyRender, sceneKind);
         var provider = route.Provider;
+        if (route.VoiceSync && speech.Recorded) speech = speech.WithReference(true);
         if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
         else if (request.GenerateAudio || shot.Scene.MovieProject.OutputSettingsJson != null) provider = new UnavailableMovieVideoProvider();
         var package = await references.GetForShotAsync(userId, shotId, cancellationToken);
@@ -409,7 +412,10 @@ public sealed class MovieProductionPreflightService(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        if (MovieOutputProfile.Find(provider.Key) is { } profile)
+            checks.Add(new MovieProductionPreflightCheckDto("scene_route", "Scene direction", true, false,
+                $"Detected {sceneKind} · {profile.Name}" + (route.VoiceSync && speech.Recorded
+                ? ". The approved recording goes to MAGI-2 for timing. Your approved frame guides the image but is not locked to the first frame. Review mouth timing after rendering." : ".")));
         var speechError = speech.Error ?? (speech.NativeApproved && (!request.GenerateAudio || MovieOutputProfile.Find(provider.Key) == null)
             ? "Turn on audio and choose a native speech model, or approve a recording in Dialogue." : null);
         if (speechError != null || speech.Revision != null)
