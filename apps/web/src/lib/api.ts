@@ -1767,6 +1767,7 @@ export type MovieCollaboration = { movieProjectId: string; team: MovieTeamMember
 
 export type ProviderChoice = { key: string; moviePriorities?: number[] | null; enabled: boolean; quality: number; priority: number; markupPercent: number };
 export type ProviderRule = {
+  movieSceneModels?: Record<string,string> | null; movieVoiceSync?: boolean;
   mode: string; pinned: string | null; choices: ProviderChoice[];
   maxRequestUsd: number; dayUsd: number; monthUsd: number;
   minQuality: number; minSuccessPercent: number; minMarginPercent: number;
@@ -1803,9 +1804,9 @@ export const api = {
   approveNative: (shot: string, revision: string, approve: boolean) => request<{approved:boolean}>(`/api/movie-studio/shots/${shot}/speech`,
     {method:"PUT", body: JSON.stringify({revision, approve})}, true),
   archiveShotLine: (shot: string, line: string) => request<{archived:boolean}>(`/api/movie-studio/shots/${shot}/speech/lines/${line}/archive`, {method:"POST"}, true),
-  checkMovieRoute: (rule:ProviderRule,seconds:number,ratio:string,resolution:string) =>
+  checkMovieRoute: (rule:ProviderRule,seconds:number,ratio:string,resolution:string,scene?:string) =>
     request<{paused:boolean;results?:{quality:string;model?:string;cost?:number;maximum?:number}[]}>(
-      routingPath+"/movie-video/check",{method:"POST",body:JSON.stringify({rule,seconds,ratio,resolution})},true),
+      routingPath+"/movie-video/check",{method:"POST",body:JSON.stringify({rule,seconds,ratio,resolution,scene})},true),
   providerRouting: (signal?: AbortSignal) => request<RoutingOverview>(routingPath, { cache: "no-store", signal }),
   updateProviderRouting: (task: string, revision: string, rule: ProviderRule) =>
     request<ProviderDepartment>(routingPath + "/" + encodeURIComponent(task), {

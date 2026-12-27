@@ -862,6 +862,7 @@ public sealed class MovieVideoGenerationJobHandler(
         var started = Stopwatch.GetTimestamp();
         var providerOperationMayBeActive = !string.IsNullOrWhiteSpace(execution.ProviderJobId);
         var submittedHere = false;
+        byte[]? referenceAudio = null;
         progress.Report(5);
 
         try
@@ -881,6 +882,7 @@ public sealed class MovieVideoGenerationJobHandler(
                     var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken);
                     request = request with { SourceImageUri = image };
                 }
+                MovieAssemblyDialogueCue[]? approvedCues = null;
                 if (input.Operation == MovieStudioOperations.QuickMovie && input.QuickDialogue != null)
                 {
                     var speech = await QuickMovieSpeech.ReviewAsync(db, clip.MovieProjectId, input.DurationSeconds, cancellationToken);
@@ -889,6 +891,7 @@ public sealed class MovieVideoGenerationJobHandler(
                         frameAssets == null || frameStorage == null || assembly == null)
                         throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false,
                             "The approved recordings changed. Review the voice and cost again.");
+                    approvedCues = speech.Cues;
                 }
                 // Legacy picture-only jobs can precede audio editing. Recheck all production renders and cast-bound jobs.
                 if (input.MovieShotId is Guid spokenShot && (approvedProduction || input.GenerateAudio ||
@@ -902,6 +905,16 @@ public sealed class MovieVideoGenerationJobHandler(
                         throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
                     // Avoid a second voice in the bed when preview and assembly mix in the selected assets.
                     if (speech.Recorded) request = request with { GenerateAudio = false };
+                    if (approvedProduction) approvedCues = speech.Cues;
+                }
+                if (input.SyncDialogue is { } sync)
+                {
+                    if (executionProvider.Key != "sand" || approvedCues == null || !approvedCues.SequenceEqual(sync)
+                        || request.GenerateAudio || frameAssets == null || frameStorage == null || assembly == null)
+                        throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
+                    referenceAudio = await MovieVoiceTiming.ReferenceAsync(job.CreatedByUserId, clip.MovieProject,
+                        input.DurationSeconds, sync, frameAssets, frameStorage, assembly.Value, cancellationToken);
+                    request = request with { VoiceReferenceData = "data:audio/wav;base64," + Convert.ToBase64String(referenceAudio) };
                 }
                 // Persist the irreversible submit attempt before any outbound call.
                 // A fresh worker can poll a known provider id but cannot safely
@@ -989,6 +1002,24 @@ public sealed class MovieVideoGenerationJobHandler(
             {
                 throw new MovieVideoProviderOutputException(usage, exception);
             }
+            var timing = "off";
+            if (input.SyncDialogue is { } synced && executionProvider.Key == "sand" && assembly != null &&
+                frameAssets != null && frameStorage != null)
+            {
+                timing = "reference";
+                try
+                {
+                    referenceAudio ??= await MovieVoiceTiming.ReferenceAsync(job.CreatedByUserId, clip.MovieProject,
+                        input.DurationSeconds, synced, frameAssets, frameStorage, assembly.Value, cancellationToken);
+                    var aligned = await MovieVoiceTiming.AlignAsync(output, referenceAudio, input.DurationSeconds,
+                        assembly.Value, settings.MaxOutputBytes, cancellationToken);
+                    if (aligned != null) { output = aligned; timing = "picture-adjusted"; }
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning("Picture timing skipped for job {JobId} ({Reason})", job.Id, ex.GetType().Name);
+                }
+            }
             if (input.Operation == MovieStudioOperations.QuickMovie && input.QuickDialogue is { } cues)
             {
                 try
@@ -1009,6 +1040,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 assetType = AssetTypes.Video,
                 contentType = output.ContentType,
                 durationSeconds = output.DurationSeconds,
+                voiceTiming = timing,
                 referenceImageApplied = input.ApprovedFrameAssetId.HasValue || !string.IsNullOrWhiteSpace(input.SourceImageUri),
                 unsupportedFeatures = new[] { "continuation" },
             });

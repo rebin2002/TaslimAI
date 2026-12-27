@@ -183,10 +183,13 @@ public sealed class MovieProductionGenerationOrchestrator(
         // not the total movie duration. Fail before cost preflight, continuity
         // persistence, clip/job creation or any usage reservation.
         var plan = BuildPlan(shot, request);
+        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        var sceneKind = MovieSceneRouting.Shot(shot, speech);
         var route = routes == null ? MovieEconomyRender.Fallback(configuredProvider, plan, request.EconomyRender)
             : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio,
-                cancellationToken, userId, request.EconomyRender);
+                cancellationToken, userId, request.EconomyRender, sceneKind);
         var provider = route.Provider;
+        if (route.VoiceSync && speech.Recorded) speech = speech.WithReference(true);
         if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
         else if (shot.Scene.MovieProject.OutputSettingsJson != null)
             throw new MovieProductionValidationException("MOVIE_PROFILE_UNAVAILABLE","No active model can generate that exact shot within the current limits.");
@@ -212,7 +215,6 @@ public sealed class MovieProductionGenerationOrchestrator(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
         if (speech.Error != null || (speech.NativeApproved && (!request.GenerateAudio || MovieOutputProfile.Find(provider.Key) == null)))
             throw new MovieProductionValidationException("DIALOGUE_APPROVAL_REQUIRED", speech.Error ?? "Enable native audio or approve a recording in Dialogue.");
         if (!MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview, request.GenerateAudio, speech).Fits)
@@ -411,7 +413,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             ApprovedFrameAssetId: approvedFrameId,
             ProductionShotPrompt: providerPrompt.Text,
             ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd,
-            RoutingMarkup: route.Markup, RoutingRevision: route.Revision, GenerateAudio: request.GenerateAudio, SpeechRevision: speech.Revision);
+            RoutingMarkup: route.Markup, RoutingRevision: route.Revision, GenerateAudio: request.GenerateAudio, SpeechRevision: speech.Revision, SyncDialogue: route.VoiceSync && speech.Recorded ? speech.Cues : null);
 
         // Preallocate the canonical job ID so every durable link can be staged in
         // the same transaction that creates the unpublished, not-yet-queued job.

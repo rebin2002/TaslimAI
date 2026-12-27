@@ -278,7 +278,8 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
                 throw new RouteBlockedException();
             key = input.SelectedProviderKey + "/" + input.SelectedProviderModelKey;
             if (MovieOutputProfile.Find(input.SelectedProviderKey) is { } profile &&
-                (input.RoutingRevision == null || profile.Route != key || state?.Rule.Choices.SingleOrDefault(c => c.Key == key) is not { } allowed ||
+                (input.SyncDialogue != null && (!profile.Sand || state?.Rule.MovieVoiceSync != true) ||
+                 input.RoutingRevision == null || profile.Route != key || state?.Rule.Choices.SingleOrDefault(c => c.Key == key) is not { } allowed ||
                  MovieOutputProfile.Priority(allowed,input.QualityTier ?? "") == 0 ||
                  !profile.Supports(input.DurationSeconds,input.AspectRatio,input.TargetResolution ?? "")))
                 throw new RouteBlockedException();

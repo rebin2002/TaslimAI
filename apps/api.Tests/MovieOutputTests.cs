@@ -13,6 +13,80 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieOutputTests
 {
+    [Theory]
+    [InlineData("Aerial view of Erbil", "landscape")]
+    [InlineData("A man driving through the city", "action")]
+    [InlineData("A close-up of a luxury product", "product")]
+    [InlineData("Emotional reunion", "performance")]
+    [InlineData("دەڵێت", "dialogue")]
+    [InlineData("تقول بصوت منخفض", "dialogue")]
+    [InlineData("Silent portrait, no dialogue", "performance")]
+    [InlineData("An ordinary building", "general")]
+    public void Recognizes_scene_without_a_paid_classifier(string prompt, string scene)
+    {
+        Assert.Equal(scene, MovieSceneRouting.Classify(prompt));
+        Assert.Equal("dialogue", MovieSceneRouting.Classify(prompt, dialogue:true));
+    }
+
+    [Fact]
+    public void Scene_preferences_respect_all_admission_gates()
+    {
+        using var http = new HttpClient(new Recorder());
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["ProviderRouting:Seedance:ApiKey"]="seed-test",["SAND_API_KEY"]="sand-test" }).Build();
+        var adapter = new SeedanceMovieVideoProvider(http,config,Options.Create(new MovieVideoOptions {Enabled=true}),new Recorder());
+        var selector = new MovieRouteSelector(null!,new MovieVideoProviderRegistry(MovieOutputProfile.All.Select(adapter.ForModel)),null!);
+        var sand = MovieOutputProfile.Find("sand")!.Route;
+        var seed = MovieOutputProfile.Find("sd26")!.Route;
+        var rule = new RoutingRule("Smart",null,10,25,100,60,0,70,[
+            new(sand,true,90,50,30,[0,60,75]), new(seed,true,90,50,30,[90,90,90])],
+            new() { ["dialogue"]=sand, ["action"]=seed },true);
+        var state = new RoutingSnapshot("movie-video",Guid.NewGuid(),rule,0,0,[],null);
+        Assert.True(RouteRanking.Valid(rule,[sand,seed]));
+        Assert.False(RouteRanking.Valid(rule with {MovieSceneModels=new(){ ["dialogue"]="bad" }},[sand,seed]));
+        Assert.False(RouteRanking.Valid(rule with {MovieSceneModels=new(){ ["unknown"]=sand }},[sand,seed]));
+        Assert.True(selector.Pick(state,5,"16:9","1080p","Standard","dialogue")?.VoiceSync);
+        Assert.Equal("sand",selector.Pick(state,5,"9:16","1080p","Cinematic","dialogue")?.Provider.Key);
+        Assert.Equal("sd26",selector.Pick(state,5,"16:9","1080p","Standard","action")?.Provider.Key);
+        Assert.Equal("sd26",selector.Pick(state,5,"16:9","720p","Standard","dialogue")?.Provider.Key);
+        Assert.Equal("sd26",selector.Pick(state,5,"16:9","1080p","Fast","dialogue")?.Provider.Key);
+        Assert.Null(selector.Pick(state with {TodayUsd=25},5,"16:9","1080p","Standard","dialogue"));
+        Assert.Equal("sd26",selector.Pick(state with {Rule=rule with {Mode="Manual",Pinned=seed}},5,"16:9","1080p","Standard","dialogue")?.Provider.Key);
+        var history = new Dictionary<string,RouteHealth> { [sand] = new(0,6,0,null,0,0) };
+        Assert.Equal("sd26",selector.Pick(state with {Health=history},5,"16:9","1080p","Standard","dialogue")?.Provider.Key);
+        Assert.Equal("sd26",selector.Pick(state with {Rule=rule with {Choices=[rule.Choices[0] with {Enabled=false},rule.Choices[1]]}},5,"16:9","1080p","Standard","dialogue")?.Provider.Key);
+    }
+
+    [Fact]
+    public async Task Reference_audio_is_sent_only_to_sand_with_image_reference_and_silent_output()
+    {
+        var recorder = new Recorder();
+        using var client = new HttpClient(recorder);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["ProviderRouting:Seedance:ApiKey"]="seed-test",["SAND_API_KEY"]="sand-test" }).Build();
+        var adapter = new SeedanceMovieVideoProvider(client,config,Options.Create(new MovieVideoOptions {Enabled=true}),recorder);
+        var price = new MovieGenerationCostRequest(5,"1080p","1080p","Standard","native");
+        var req = new MovieVideoGenerationRequest(MovieStudioOperations.QuickMovie,Guid.NewGuid(),Guid.NewGuid(),
+            Guid.NewGuid(),null,null,"Follow the approved voice.",5,"16:9","film","en",null,null,null,null,
+            SourceResolution:"1080p",TargetResolution:"1080p",QualityTier:"Standard",ProcessingPath:"native",
+            SelectedProviderKey:"sand",SelectedProviderModelKey:"magi-2",ExpectedPriceIntent:price,
+            QuoteFingerprint:"approved",VoiceReferenceData:"data:audio/wav;base64,UklGRg==");
+        var sand=adapter.ForModel(MovieOutputProfile.Find("sand")!);
+        Assert.DoesNotContain("UklGR",JsonSerializer.Serialize(req));
+        await sand.SubmitAsync(req,default);
+        await sand.SubmitAsync(req with {Operation=MovieStudioOperations.SceneClip,MovieShotId=Guid.NewGuid(),
+            ApprovedFrameAssetId=Guid.NewGuid(),ProductionShotPrompt="A speaking actor.",
+            SourceImageUri="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAIAAACwpMoFAAAAQElEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8GOpGgABimw4TgAAAABJRU5ErkJggg=="},default);
+        Assert.Equal("reference_audio",recorder.Posts[0].GetProperty("content")[1].GetProperty("role").GetString());
+        Assert.Equal("reference_image",recorder.Posts[1].GetProperty("content")[1].GetProperty("role").GetString());
+        Assert.Equal("reference_audio",recorder.Posts[1].GetProperty("content")[2].GetProperty("role").GetString());
+        Assert.False(recorder.Posts[1].GetProperty("generate_audio").GetBoolean());
+        var seed=MovieOutputProfile.Find("sd26")!;
+        await Assert.ThrowsAsync<MovieVideoProviderException>(() => adapter.ForModel(seed).SubmitAsync(
+            req with {SelectedProviderKey=seed.Key,SelectedProviderModelKey=seed.Model}, default));
+        Assert.Equal(2,recorder.Posts.Count);
+    }
+
     private sealed class Recorder : HttpMessageHandler, IProviderUrlPolicy
     {
         public readonly List<JsonElement> Posts = [];

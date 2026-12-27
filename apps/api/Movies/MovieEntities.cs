@@ -777,7 +777,8 @@ public sealed record MovieVideoGenerationRequest(
     MovieGenerationCostRequest? ExpectedPriceIntent = null,
     string? QuoteFingerprint = null,
     string? ProductionShotPrompt = null,
-    Guid? ApprovedFrameAssetId = null, bool GenerateAudio = false);
+    Guid? ApprovedFrameAssetId = null, bool GenerateAudio = false,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? VoiceReferenceData = null);
 public sealed record MovieVideoReferenceImage(string Uri, string? Role = null);
 
 public sealed record MovieVideoSubmission(string ProviderJobId);
@@ -973,7 +974,8 @@ public sealed record MovieGenerationInput(
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     string? SpeechRevision = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    MovieAssemblyDialogueCue[]? QuickDialogue = null);
+    MovieAssemblyDialogueCue[]? QuickDialogue = null,
+    MovieAssemblyDialogueCue[]? SyncDialogue = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 

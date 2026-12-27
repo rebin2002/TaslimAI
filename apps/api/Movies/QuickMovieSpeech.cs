@@ -107,7 +107,7 @@ internal static class QuickMovieSpeech
         }
     }
 
-    private static async Task CopyExactAsync(Stream source, string path, long remaining, CancellationToken ct)
+    internal static async Task CopyExactAsync(Stream source, string path, long remaining, CancellationToken ct)
     {
         await using var output = File.Create(path);
         var buffer = new byte[81920];

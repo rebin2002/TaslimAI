@@ -56,7 +56,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
           allowed.some(x=>x.resolution===value.resolution)?"Choose an available quality level to keep this resolution.":"Choose an available resolution."}</div>
         : <div className={s.summary}><CircleCheck size={19}/><div>
           {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
-          <small>{ratio} · {value.voiceover?"ElevenLabs":value.audio?"With audio":"Silent"}{sale?" · Estimated "+usd(sale):""}</small>
+          <small>{ratio} · {value.voiceover?"ElevenLabs":value.audio?"With audio":"Silent"}{menu?.sceneBased?" · Price confirmed after scene review":sale?" · Estimated "+usd(sale):""}</small>
         </div></div>}
       {menu && !menu.managed && limit>0 && <small>Planning only. Live quality routing has not been enabled.</small>}
       {seconds===undefined && <small>Each shot is checked separately. Your total movie length stays unchanged.</small>}
@@ -76,8 +76,8 @@ export function DirectorCheck({input,menu,output,ratio,apply,accept,disabled=fal
   const different=advice && advice.seconds!==input.seconds;
   const changesAllowed=input.scope==="Full" ? !!advice && advice.seconds<=7200 :
     !!advice && (!!menu ? eligible(menu,output??{},advice.seconds,ratio).length>0 : advice.seconds>=4 && advice.seconds<=30);
-  const suggested=advice && menu && output && ratio && input.scope!=="Full" && price(menu,output,advice.seconds,ratio);
-  const original=menu && output && ratio && input.scope!=="Full" && price(menu,output,input.seconds,ratio);
+  const suggested=advice && menu && !menu.sceneBased && output && ratio && input.scope!=="Full" && price(menu,output,advice.seconds,ratio);
+  const original=menu && !menu.sceneBased && output && ratio && input.scope!=="Full" && price(menu,output,input.seconds,ratio);
   async function check() {
     if (busy) return;
     setBusy(true);
@@ -155,7 +155,9 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
       seconds:project.durationSeconds,language:project.language,context:project.additionalInstructions??""}} output={output} menu={menu} ratio={project.aspectRatio}
       accept={()=>setReviewed(true)}/>}
     {reviewed && available && <div className={s.row}>
-      {quote?<><strong>One video · maximum {usd(quote.maximumUsd)}</strong>
+      {quote?<><div><strong>One video · maximum {usd(quote.maximumUsd)}</strong>
+          {quote.scene && <small>Detected scene · {quote.scene}</small>}
+          {quote.sync && <small>Your approved dialogue will be sent to MAGI-2 to guide mouth movement. Check timing after rendering.</small>}</div>
         <button type="button" className={s.action} disabled={busy} onClick={()=>void review(quote)}>Confirm paid render</button>
         <button type="button" disabled={busy} onClick={()=>setQuote(undefined)}>Cancel</button></>
         :<button type="button" className={s.action} disabled={busy} onClick={()=>void review()}><Clapperboard size={16}/>Review cost</button>}
