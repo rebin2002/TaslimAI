@@ -1,6 +1,9 @@
 "use client";
 
 import { DialogueEditor } from "./MovieShotDialogue";
+import { cameraContext, cameraSelection } from "@/lib/cameraMoves";
+import { useLocale } from "./LocaleProvider";
+import { inLanguage } from "./retail/copy";
 import { useCallback, useEffect, useState } from "react";
 import { Check, CircleCheck, Clapperboard, LoaderCircle, Sparkles } from "lucide-react";
 import { request, type GenerationJob, type MovieProject } from "@/lib/api";
@@ -140,7 +143,10 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     } catch(e) {setError(e instanceof Error?e.message:"Unable to check this video.");setQuote(undefined);}
     finally {setBusy(false);}
   }
+  const {languagePackId:pack}=useLocale();
+  const camera=project.guide?.cameraLanguage;
   return <div className={s.review}>
+    {camera && <small>{inLanguage(pack)("Camera movement","حركة الكاميرا","جوڵەی کامێرا","镜头运动")} · {cameraSelection(camera,pack).name} · <bdi>{camera}</bdi></small>}
     {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {output.voiceover?"ElevenLabs":output.audio?"With audio":"Silent"}</strong>}
     {output?.voiceover && <>
       <strong>ElevenLabs · Review your dialogue</strong>
@@ -152,7 +158,7 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
       "Draft saved. Voice recording is paused until this video format is available. You can still listen to voice samples in the brief.":
       "Draft saved. This exact output is not available for rendering."}</small>}
     {available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
-      seconds:project.durationSeconds,language:project.language,context:project.additionalInstructions??""}} output={output} menu={menu} ratio={project.aspectRatio}
+      seconds:project.durationSeconds,language:project.language,context:cameraContext(camera,project.additionalInstructions)}} output={output} menu={menu} ratio={project.aspectRatio}
       accept={()=>setReviewed(true)}/>}
     {reviewed && available && <div className={s.row}>
       {quote?<><div><strong>One video · maximum {usd(quote.maximumUsd)}</strong>

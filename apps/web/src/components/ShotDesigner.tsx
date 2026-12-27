@@ -1,5 +1,6 @@
 "use client";
 
+import { CameraMovement } from "./MovieCameraMovement";
 import { movieShotName, movieShotTitleLimit } from "@/lib/movieShotTitle";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -356,6 +357,9 @@ export function ShotDesigner({
           id={issueId("description")}
         />
       </label>
+
+      <CameraMovement value={draft.cinematography.cameraMovement ?? ""} disabled={saving}
+        onChange={value => updateControl("cameraMovement", value)} />
 
       {mode === "simple" ? (
         <div className="movie-shot-simple-summary">

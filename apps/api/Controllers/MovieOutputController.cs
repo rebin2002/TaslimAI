@@ -28,6 +28,17 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
     MovieRouteSelector routes, IMovieVideoProviderRegistry registry, IMovieGenerationCostEstimator pricing,
     IGenerationJobService jobs, IChatCompletionService text) : ControllerBase
 {
+    // The Quick guide belongs to this one take. Include it in the text reviewed,
+    // quoted and dispatched, without changing the brief or the spoken lines.
+    internal static string QuickPrompt(MovieProject movie, SpeechReview? voice)
+    {
+        var movement = movie.Guide?.CameraLanguage?.Trim();
+        return string.Join("\n", new[] { movie.Description, movie.AdditionalInstructions,
+            string.IsNullOrEmpty(movement) ? null : $"Camera movement: {movement}", voice?.Direction,
+            $"Style: {movie.Style}. Language: {movie.Language}. One continuous take, no cuts."
+        }.Where(s => !string.IsNullOrWhiteSpace(s)));
+    }
+
     private Guid Actor => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
 
     // One capability response per screen. No provider keys, internal prices or credentials leave the API.
@@ -112,7 +123,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         var query = request.Confirm && db.Database.IsNpgsql()
             ? db.MovieProjects.FromSqlInterpolated($"SELECT * FROM \"MovieProjects\" WHERE \"Id\" = {id} FOR UPDATE")
             : db.MovieProjects.AsQueryable();
-        var movie = await query.SingleOrDefaultAsync(m=>m.Id == id && m.CreatedByUserId == Actor &&
+        var movie = await query.Include(m => m.Guide).SingleOrDefaultAsync(m=>m.Id == id && m.CreatedByUserId == Actor &&
             m.Mode == MovieProjectModes.Quick && m.ArchivedAt == null,ct);
         if (movie == null || !await access.IsMemberAsync(Actor,movie.WorkspaceId,ct)) return NotFound();
         var key = $"quick-output-{id:N}";
@@ -138,8 +149,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
             if (voice.Error != null)
                 return ApiResults.Error(this,409,"QUICK_SPEECH",voice.Error);
         }
-        var prompt = string.Join("\n",new[] {movie.Description,movie.AdditionalInstructions,voice?.Direction,
-            $"Style: {movie.Style}. Language: {movie.Language}. One continuous take, no cuts."}.Where(s=>!string.IsNullOrWhiteSpace(s)));
+        var prompt = QuickPrompt(movie, voice);
         if (prompt.Length > provider.SceneClipPromptMaxCharacters || prompt.Contains("--",StringComparison.Ordinal))
             return ApiResults.Error(this,400,"QUICK_PROMPT","Shorten the combined directions to fit the model and remove double hyphens.");
         var intent = new MovieGenerationCostRequest(duration,settings.Resolution,settings.Resolution,settings.Quality,"native");

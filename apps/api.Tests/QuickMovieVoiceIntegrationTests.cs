@@ -54,11 +54,12 @@ public sealed class QuickMovieVoiceIntegrationTests
         using var client = factory.CreateClient();
         var owner=await MovieOperationalFixtures.RegisterAsync(client, "Local filmmaker");
         var response=await MovieOperationalFixtures.PostAsync<MovieStudioProjectResponse>(client,"/api/movie-studio/projects",new {
-            workspaceId=owner.PersonalWorkspace.Id, mode="Quick", title="A test",description="A person stands by a sign.",
+            workspaceId=owner.PersonalWorkspace.Id, mode="Quick", title="A test",description="A person stands by a sign.",cameraLanguage="Slow dolly in.",
             durationSeconds=5,aspectRatio="16:9",style="cinematic",language="en",
             outputSettings=new {quality="Standard",resolution="720p",audio=false,voiceover=true},
             quickSpeakers=new[]{new QuickSpeaker("Narrator","eleven:Caleb","en",null,"Welcome back.",0,4900)}
         });
+        Assert.Equal("Slow dolly in.", response.Project.Guide.CameraLanguage);
         var shot=response.Project.Scenes.Single().Shots.Single();
         var line=(await client.GetFromJsonAsync<MovieDialogueLineDto[]>($"/api/movie-studio/shots/{shot.Id}/dialogue"))!.Single();
         var path=$"/api/movie-studio/dialogue/{line.Id}";

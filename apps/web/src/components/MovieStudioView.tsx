@@ -9,6 +9,8 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Check, Clapperboard, Download, Film, Sparkles, WandSparkles, XCircle } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
+import { CameraMovement } from "./MovieCameraMovement";
+import { cameraContext } from "@/lib/cameraMoves";
 import { DirectorCheck, MovieSettings, QuickReview, useMovieOptions } from "./MovieOutput";
 import { briefOutput, defaults, eligible, type Output } from "@/lib/movieOutput";
 import { SavedMovies } from "@/components/SavedMovies";
@@ -179,10 +181,12 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     style: initial?.style??"cinematic", language: initial?.language??"en", projectId: initial?.projectId??searchParams.get("projectId")??"",
     additionalInstructions: initial?.additionalInstructions??"", visualLanguage: "", cameraLanguage: "", colorAndLighting: "", soundAndNarration: "", continuityRules: "" });
 
+  const [quickCamera,setQuickCamera]=useState(initial?.guide?.cameraLanguage??"");
+  const camera = mode==="Quick" ? quickCamera : form.cameraLanguage;
   const duration=durationByMode[mode];
   const quickLimit = Math.max(0,...(menu?.options.map(item=>item.maximum)??[]));
   const selection=eligible(menu,output,mode==="Quick"?duration:undefined,form.aspectRatio);
-  const scopeKey=JSON.stringify([mode,duration,form.description,form.additionalInstructions,form.language,voiced?speakers:null]);
+  const scopeKey=JSON.stringify([mode,duration,form.description,form.additionalInstructions,camera,form.language,voiced?speakers:null]);
   const [checked,setChecked]=useState("");
   function setLength(seconds:number){
     if(mode==="Quick" && seconds>=4) setSpeakers(items=>items.map(l=>l.endMilliseconds===duration*1000 && l.startMilliseconds<seconds*1000?
@@ -239,7 +243,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
         language: form.language,
         additionalInstructions: form.additionalInstructions || null,
         visualLanguage: form.visualLanguage || null,
-        cameraLanguage: form.cameraLanguage || null,
+        cameraLanguage: camera || null,
         colorAndLighting: form.colorAndLighting || null,
         soundAndNarration: form.soundAndNarration || null,
         continuityRules: form.continuityRules || null,
@@ -259,7 +263,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   }
 
   function reset() {
-    setSpeakers([]); setChecked(""); setChoices(all=>({...all,Quick:defaults}));
+    setQuickCamera(""); setSpeakers([]); setChecked(""); setChoices(all=>({...all,Quick:defaults}));
     setSaved(null);
     setJob(null);
     setError("");
@@ -370,6 +374,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
             if(mode==="Full") setHasProjectDefaults(true);
             setChoices(all=>({...all,[mode]:next}));
           }}/>
+        {mode==="Quick" && <CameraMovement value={quickCamera} onChange={setQuickCamera} disabled={working}/>}
         {mode==="Quick" && <QuickVoices value={output} seconds={duration} language={form.language}
           lines={speakers} onLines={setSpeakers} locked={working||copying} onChange={Quick=>setChoices(all=>({...all,Quick}))}/>}
         {mode==="Full" && menu && !menu.managed && !hasProjectDefaults && <small className="movie-field-note">Choose a project default above, or keep the existing finish controls in Production.</small>}
@@ -377,7 +382,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
         <label className="movie-field"><span>{t("movie.instructions")}</span><textarea value={form.additionalInstructions} onChange={(event) => setForm({ ...form, additionalInstructions: event.target.value })} placeholder={t("movie.instructionsPlaceholder")} rows={3} maxLength={8000} /></label>
         {mode === "Full" && <div className="movie-continuity-form"><div className="movie-section-heading"><span className="movie-step-index">02</span><div><p className="section-eyebrow">{t("movie.guideEyebrow")}</p><h2>{t("movie.guideTitle")}</h2></div></div><p className="movie-field-note">{t("movie.guideIntro")}</p><div className="movie-control-grid"><label className="movie-field"><span>{t("movie.visualLanguage")}</span><input value={form.visualLanguage} onChange={(event) => setForm({ ...form, visualLanguage: event.target.value })} placeholder={t("movie.visualLanguagePlaceholder")} /></label><label className="movie-field"><span>{t("movie.cameraLanguage")}</span><input value={form.cameraLanguage} onChange={(event) => setForm({ ...form, cameraLanguage: event.target.value })} placeholder={t("movie.cameraLanguagePlaceholder")} /></label><label className="movie-field"><span>{t("movie.colorLighting")}</span><input value={form.colorAndLighting} onChange={(event) => setForm({ ...form, colorAndLighting: event.target.value })} placeholder={t("movie.colorLightingPlaceholder")} /></label><label className="movie-field"><span>{t("movie.soundNarration")}</span><input value={form.soundAndNarration} onChange={(event) => setForm({ ...form, soundAndNarration: event.target.value })} placeholder={t("movie.soundNarrationPlaceholder")} /></label></div><label className="movie-field"><span>{t("movie.continuityRules")}</span><textarea value={form.continuityRules} onChange={(event) => setForm({ ...form, continuityRules: event.target.value })} placeholder={t("movie.continuityRulesPlaceholder")} rows={3} /></label></div>}
         {workspace && <DirectorCheck input={{scope:mode,workspaceId:workspace.id,seconds:duration,prompt:form.description,
-          context:voiced ? [form.additionalInstructions,...speakers.map(l=>l.name+" ("+l.startMilliseconds+"–"+l.endMilliseconds+" ms) "+l.text)].join("\n").slice(0,8000) : form.additionalInstructions,language:form.language}} menu={menu} output={output} ratio={form.aspectRatio}
+          context:cameraContext(camera,form.additionalInstructions,...(voiced ? speakers.map(l=>l.name+" ("+l.startMilliseconds+"–"+l.endMilliseconds+" ms) "+l.text) : [])),language:form.language}} menu={menu} output={output} ratio={form.aspectRatio}
           disabled={working} accept={()=>setChecked(scopeKey)}
           apply={(seconds,description)=>{setLength(seconds);setForm(f=>({...f,description}));}}/>}
         {menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
