@@ -1173,14 +1173,15 @@ public static class MovieStudioValidation
     public const int MovieDescriptionMaxLength = 8_000;
     public const int NewRootProjectDescriptionMaxLength = 2_000;
 
-    public static string? Validate(MovieStudioCreateRequest request)
+    public static string? Validate(MovieStudioCreateRequest request, bool fullWorkspace = false)
     {
         if (string.IsNullOrWhiteSpace(request.Title) || request.Title.Trim().Length > 160) return "Add a movie title.";
         if (request.OutputSettings is { Valid: false }) return "Choose a valid video quality and resolution.";
-        var descriptionMaxLength = request.Mode == MovieProjectModes.Full && request.ProjectId is null
+        var descriptionMaxLength = !fullWorkspace && request.Mode == MovieProjectModes.Full && request.ProjectId is null
             ? NewRootProjectDescriptionMaxLength
             : MovieDescriptionMaxLength;
-        if (string.IsNullOrWhiteSpace(request.Description) || request.Description.Trim().Length > descriptionMaxLength)
+        if ((!fullWorkspace || request.Mode != MovieProjectModes.Full) && string.IsNullOrWhiteSpace(request.Description)
+            || request.Description is null || request.Description.Trim().Length > descriptionMaxLength)
             return $"Describe the movie in 1–{descriptionMaxLength:N0} characters.";
         if (request.Mode is not (MovieProjectModes.Quick or MovieProjectModes.Full)) return "Choose Quick Movie or Full Movie Project.";
         var maxDurationSeconds = request.Mode == MovieProjectModes.Full ? MaxProjectDurationSeconds : MaxQuickDurationSeconds;

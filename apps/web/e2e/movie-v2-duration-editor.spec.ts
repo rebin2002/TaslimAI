@@ -46,9 +46,7 @@ test.describe("Full Movie draft runtime browser acceptance", () => {
     await page.goto("/create/movie");
     await page.getByRole("tab", { name: /full movie/i }).first().click();
     await page.getByLabel("Movie title").fill("E2E Malformed Duration Preview");
-    await page.getByLabel("Describe your movie").fill(
-      "Provider-free rejection of an invalid read-only timeline preview.",
-    );
+    await expect(page.getByLabel("Describe your movie")).toHaveCount(0);
     await page.getByRole("button", { name: /create full project/i }).click();
     await expect(page).toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
 
@@ -102,9 +100,7 @@ test.describe("Full Movie draft runtime browser acceptance", () => {
     await page.goto("/create/movie");
     await page.getByRole("tab", { name: /full movie/i }).first().click();
     await page.getByLabel("Movie title").fill("E2E Read-only Preview Retry");
-    await page.getByLabel("Describe your movie").fill(
-      "Synthetic, provider-free transport recovery in the long-film planning view.",
-    );
+    await expect(page.getByLabel("Describe your movie")).toHaveCount(0);
     await page.getByRole("button", { name: /create full project/i }).click();
     await expect(page).toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
 
@@ -136,9 +132,7 @@ test.describe("Full Movie draft runtime browser acceptance", () => {
     await page.goto("/create/movie");
     await page.getByRole("tab", { name: /full movie/i }).first().click();
     await page.getByLabel("Movie title").fill("E2E Draft Runtime Lock");
-    await page.getByLabel("Describe your movie").fill(
-      "Provider-free acceptance test for a long-form project runtime.",
-    );
+    await expect(page.getByLabel("Describe your movie")).toHaveCount(0);
     await page.getByRole("button", { name: /create full project/i }).click();
     await expect(page).toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
 

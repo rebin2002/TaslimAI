@@ -21,6 +21,9 @@ public sealed record MovieStudioProjectDurationRequest(int DurationSeconds);
 
 public interface IMovieStudioService
 {
+    Task<MovieStudioProjectResponse?> StartFullDraftAsync(Guid userId, FullMovieDraftRequest request, CancellationToken ct);
+    Task<FullMovieSettings?> ReadFullSettingsAsync(Guid userId, Guid id, CancellationToken ct);
+    Task<FullMovieSettings?> SaveFullSettingsAsync(Guid userId, Guid id, FullMovieSettings request, CancellationToken ct);
     Task<MovieStudioProjectResponse?> CreateAsync(Guid userId, MovieStudioCreateRequest request, CancellationToken cancellationToken, string? idempotencyKey = null);
     Task<MovieStudioProjectDto?> GetAsync(Guid userId, Guid id, CancellationToken cancellationToken);
     Task<MovieStudioProjectDto?> UpdateProjectDurationAsync(Guid userId, Guid id, int durationSeconds, CancellationToken cancellationToken);
@@ -94,14 +97,23 @@ internal static class MovieShotPlanningWriteCoordination
     }
 }
 
-public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger, IImagePromptBuilder imagePromptBuilder, IOptions<ImageGenerationOptions> imageOptions, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IMovieStudioService
+public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAccessService access, MovieCollaborationAccess collaboration, IGenerationJobService jobs, IMovieVideoProvider provider, IMovieCharacterContinuityService continuity, MovieWorldContinuityProjector worldContinuity, IMovieGenerationCostEstimator movieCostEstimator, IGenerationCostGuardrailService costGuardrails, IMovieProductionGenerationOrchestrator productionOrchestrator, IMovieReferenceReadinessService referenceReadiness, ILogger<MovieStudioService> logger, IImagePromptBuilder imagePromptBuilder, IOptions<ImageGenerationOptions> imageOptions, Taslim.Api.Operations.ProviderRouteCatalog? routes = null) : IMovieStudioService
 {
     // Persisted only while best-effort deletion is pending; all MovieStudio read DTOs exclude it.
     internal const string SpeculativeCleanupPendingStatus = "CleanupPending";
 
-    public async Task<MovieStudioProjectResponse?> CreateAsync(Guid userId, MovieStudioCreateRequest request, CancellationToken cancellationToken, string? idempotencyKey = null)
+    public Task<MovieStudioProjectResponse?> CreateAsync(Guid userId, MovieStudioCreateRequest request, CancellationToken cancellationToken, string? idempotencyKey = null)
+        => CreateCoreAsync(userId, request, false, cancellationToken);
+
+    public Task<MovieStudioProjectResponse?> StartFullDraftAsync(Guid userId, FullMovieDraftRequest request, CancellationToken ct)
+        => CreateCoreAsync(userId, new MovieStudioCreateRequest
+        {
+            WorkspaceId = request.WorkspaceId, Title = request.Title, Mode = MovieProjectModes.Full, DurationSeconds = 30,
+        }, true, ct);
+
+    private async Task<MovieStudioProjectResponse?> CreateCoreAsync(Guid userId, MovieStudioCreateRequest request, bool standaloneDraft, CancellationToken cancellationToken)
     {
-        var validation = MovieStudioValidation.Validate(request);
+        var validation = MovieStudioValidation.Validate(request, standaloneDraft);
         if (validation is not null) throw new MovieStudioValidationException(validation);
         if (!await access.IsMemberAsync(userId, request.WorkspaceId, cancellationToken)) return null;
         if (request.ProjectId.HasValue && !await db.Projects.AnyAsync(project => project.Id == request.ProjectId && project.WorkspaceId == request.WorkspaceId, cancellationToken))
@@ -109,7 +121,9 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
 
         var now = DateTime.UtcNow;
         Guid? projectId = request.ProjectId;
-        if (request.Mode == MovieProjectModes.Full && !projectId.HasValue)
+        // A title-only draft lives in Saved Movies until its owner optionally links it.
+        // Creating a parent now would leave an empty duplicate when linking later.
+        if (!standaloneDraft && request.Mode == MovieProjectModes.Full && !projectId.HasValue)
         {
             var rootProject = new Project
             {

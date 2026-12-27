@@ -79,9 +79,7 @@ async function createFullMovieProject(page: Page) {
   await expect(page.getByRole("heading", { name: /movie studio/i })).toBeVisible();
   await page.getByRole("tab", { name: /full movie/i }).first().click();
   await page.getByLabel("Movie title").fill("E2E RTL Full Movie");
-  await page
-    .getByLabel("Describe your movie")
-    .fill("An RTL layout acceptance journey across the Full Movie workspace.");
+  await expect(page.getByLabel("Describe your movie")).toHaveCount(0);
   await page.getByRole("button", { name: /create full project/i }).click();
   await expect(page).toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
   const projectId = page.url().match(/\/create\/movie\/([0-9a-f-]+)\/overview$/i)?.[1];

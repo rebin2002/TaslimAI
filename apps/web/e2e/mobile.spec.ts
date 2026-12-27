@@ -46,7 +46,7 @@ test.describe("mobile navigation", () => {
     await page.goto("/create/movie");
     await page.getByRole("tab", { name: /full movie/i }).first().click();
     await page.getByLabel("Movie title").fill("Mobile Movie Workspace");
-    await page.getByLabel("Describe your movie").fill("A responsive module coverage project.");
+    await expect(page.getByLabel("Describe your movie")).toHaveCount(0);
     await page.getByRole("button", { name: /create full project/i }).click();
     await expect(page).toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
     const projectId = page.url().match(/\/create\/movie\/([0-9a-f-]+)\/overview$/i)?.[1];

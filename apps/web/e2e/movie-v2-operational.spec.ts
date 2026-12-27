@@ -21,11 +21,7 @@ test.describe("Movie Studio V2 operational browser contracts", () => {
       .first()
       .click();
     await page.getByLabel("Movie title").fill("E2E Operational Full Movie");
-    await page
-      .getByLabel("Describe your movie")
-      .fill(
-        "A deterministic Full Movie operational journey with real persisted records.",
-      );
+    await expect(page.getByLabel("Describe your movie")).toHaveCount(0);
     await page.getByRole("button", { name: /create full project/i }).click();
     await expect(page).toHaveURL(/\/create\/movie\/[0-9a-f-]+\/overview$/i);
 

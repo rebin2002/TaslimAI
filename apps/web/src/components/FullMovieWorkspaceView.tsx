@@ -71,6 +71,7 @@ import { MovieAudioWorkspace } from "@/components/MovieAudioWorkspace";
 import { MovieQualityWorkspace } from "@/components/MovieQualityWorkspace";
 import { MovieExportsWorkspace } from "@/components/MovieExportsWorkspace";
 import { MovieClipSegmentationPanel } from "@/components/MovieClipSegmentationPanel";
+import { FullMovieSettingsPanel } from "./FullMovieSettingsPanel";
 import { MovieProjectDurationEditor } from "@/components/MovieProjectDurationEditor";
 import { MovieTeamWorkspace } from "@/components/MovieTeamWorkspace";
 import { useAuth } from "@/components/AuthProvider";
@@ -165,7 +166,7 @@ const verifiedMovieClipProfile = {
   processingPath: "native",
 } as const;
 
-export function FullMoviePreview({start,back}:{start:()=>void;back:()=>void}) {
+export function FullMoviePreview() {
   const { t,languagePackId }=useLocale();
   const copy=inLanguage(languagePackId);
   const [room,setRoom]=useState<ModuleSlug>("overview");
@@ -190,19 +191,15 @@ export function FullMoviePreview({start,back}:{start:()=>void;back:()=>void}) {
   };
   return <div className="movie-studio-page movie-full-workspace">
     <header className="movie-workspace-header ui-hero">
-      <button type="button" className="movie-workspace-button is-secondary" onClick={back}><ArrowLeft size={14}/>{t("movie.quick")}</button>
       <div className="movie-workspace-heading">
         <div>
-          <span className="movie-workspace-kicker">{copy("Workspace preview","معاينة مساحة العمل","پێشبینینی شوێنی کار","工作区预览")}</span>
-          <h1>{t("movie.full")}</h1>
-          <p>{copy("Explore the project map before you start. No project is saved and no credits are used.",
-          "استكشف خريطة المشروع قبل البدء. لن يتم حفظ مشروع أو استهلاك رصيد.",
-          "پێش دەستپێکردن نەخشەی پڕۆژەکە ببینە. هیچ پڕۆژەیەک پاشەکەوت ناکرێت و هیچ کرێدیتێک بەکارناهێنرێت.",
-          "先浏览项目地图。不会保存项目或消耗点数。")}</p>
+          <span className="movie-workspace-kicker">{t("movie.full")}</span>
+          <h1>{copy("Workspace preview","معاينة مساحة العمل","پێشبینینی شوێنی کار","工作区预览")}</h1>
+          <p>{copy("Explore the rooms with a sample film before you start.",
+            "استكشف أقسام العمل بمثال لفيلم قبل البدء.",
+            "پێش دەستپێکردن بە فیلمێکی نموونە بەشەکان ببینە.",
+            "通过示例影片了解各个工作区。")}</p>
         </div>
-        <button type="button" className="movie-workspace-button is-primary" onClick={start}>
-          <Clapperboard size={16}/>{copy("Start a full movie","ابدأ فيلماً كاملاً","دەست بە فیلمێکی تەواو بکە","开始完整电影")}
-        </button>
       </div>
     </header>
     <div className="movie-workspace-layout">
@@ -409,6 +406,8 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
 
 function OverviewModule({ overview, budgetEstimate, outputAssetId, onRefresh }: { overview: MovieOverview; budgetEstimate: MovieBudgetDirectorEstimate | null; outputAssetId: string | null; onRefresh: () => Promise<void> }) {
   const project = overview.project;
+  const [editing, setEditing] = useState(false);
+  const copy = inLanguage(useLocale().languagePackId);
   const action = overview.nextActions[0];
   const progressItems = [
     ["Storyboard", overview.progress.storyboard],
@@ -423,6 +422,14 @@ function OverviewModule({ overview, budgetEstimate, outputAssetId, onRefresh }: 
     ["Director proposals", overview.approvals.directorProposals],
   ] as const;
   return <div className="movie-overview-command">
+    <section>
+      <button type="button" className={entry.shortcut} aria-expanded={editing} onClick={()=>setEditing(open=>!open)}>
+        {copy("Project settings","إعدادات المشروع","ڕێکخستنەکانی پڕۆژە","项目设置")}
+        <span aria-hidden="true">{editing ? "−" : "+"}</span>
+      </button>
+      {editing && <FullMovieSettingsPanel key={project.id} id={project.id} workspaceId={project.workspaceId}
+        onRefresh={onRefresh} close={()=>setEditing(false)}/>}
+    </section>
     <section className="movie-command-hero">
       <div className="movie-command-hero-copy"><span className="movie-workspace-kicker">Production command</span><h3>{project.productionStatus === "Draft" ? "The plan is taking shape." : `The film is in ${formatStatus(project.productionStatus)}.`}</h3><p>{project.description || "No project description has been written yet."}</p><div className="movie-command-tags"><span>{formatStatus(project.productionStatus)}</span><span>{project.qualityLevel} quality</span><span>{project.autoDirectorEnabled ? "Auto Director on" : "Auto Director off"}</span></div></div>
       <div className="movie-command-hero-stat"><span>Production</span><strong>{formatPercent(overview.progress.production.percent)}</strong><small>{overview.progress.production.completed} of {overview.progress.production.total || "no"} shots reviewable</small></div>
@@ -448,7 +455,7 @@ function OverviewModule({ overview, budgetEstimate, outputAssetId, onRefresh }: 
     </div>
 
     <BudgetDirectorCard estimate={budgetEstimate} />
-    <MovieProjectDurationEditor key={`${project.id}-${project.durationSeconds}`} projectId={project.id} durationSeconds={project.durationSeconds} canEditDraft={project.status === "Draft" && overview.scenes.total === 0 && overview.shots.total === 0} onUpdated={onRefresh} />
+    {!editing && <MovieProjectDurationEditor key={`${project.id}-${project.durationSeconds}`} projectId={project.id} durationSeconds={project.durationSeconds} canEditDraft={project.status === "Draft" && overview.scenes.total === 0 && overview.shots.total === 0} onUpdated={onRefresh} />}
     <MovieClipSegmentationPanel key={`${project.id}-${project.durationSeconds}`} projectId={project.id} totalDurationSeconds={project.durationSeconds} />
 
     <div className="movie-command-grid movie-command-grid-bottom"><section className="movie-command-section"><CommandSectionTitle eyebrow="Warnings & blockers" title={overview.warnings.length ? `${overview.warnings.length} signals need attention` : "No active warnings"} detail="Continuity and production" />{overview.warnings.length ? <div className="movie-warning-list">{overview.warnings.map((warning) => <div className={`movie-warning-row is-${warning.severity}`} key={warning.key}><CircleAlert size={14} /><div><strong>{warning.label}</strong><p>{warning.detail}</p></div></div>)}</div> : <HonestEmpty text="No unresolved warnings have been recorded for this project." />}</section><section className="movie-command-section"><CommandSectionTitle eyebrow="Recent activity" title="Meaningful changes" detail="Latest persisted records" />{overview.recentActivity.length ? <div className="movie-activity-list">{overview.recentActivity.map((item) => <div className="movie-activity-row" key={item.key}><Clock3 size={14} /><div><strong>{item.label}</strong><span>{item.detail}</span></div><time dateTime={item.occurredAt}>{formatRelativeDate(item.occurredAt)}</time></div>)}</div> : <HonestEmpty text="Activity will appear after a project record changes." />}</section></div>

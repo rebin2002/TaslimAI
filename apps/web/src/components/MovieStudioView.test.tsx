@@ -96,10 +96,11 @@ describe("Movie Studio project duration controls", () => {
     expect(source).toContain("return movieDraftDurationLimit(mode)");
   });
 
-  it("preserves each mode\u0027s chosen duration for the draft-only create request", () => {
-    expect(source).toContain("useState<Record<MovieMode, number>>({ Quick: initial?.durationSeconds ?? 30, Full: 30 })");
-    expect(source).toContain('value={durationByMode[mode]||""}');
-    expect(source).toContain("[mode]: Number(event.target.value)");
-    expect(source).toContain("durationSeconds: durationByMode[mode],");
+  it("keeps the full draft request independent of the Quick brief and its chosen duration", () => {
+    expect(source).toContain("await api.startFullMovie({ workspaceId: workspace.id, title })");
+    expect(source).toContain("const title = fullTitle.trim()");
+    expect(source).toContain("durationSeconds: duration,");
+    expect(source).toContain("setDuration(Number(event.target.value))");
+    expect(source).not.toContain("movie-continuity-form");
   });
 });
