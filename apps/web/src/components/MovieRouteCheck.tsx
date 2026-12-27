@@ -24,7 +24,8 @@ export function MovieRouteCheck({rule,valid}:{rule:ProviderRule;valid:boolean}) 
     <small>Test the draft rule for one clip. No render, charge or settings change. Final eligibility is checked again at checkout.</small>
     <div className={s.pair}>
       <label>Test duration (seconds)
-        <input type="number" value={Number.isFinite(seconds)?seconds:""} onChange={e=>setSeconds(e.target.valueAsNumber)}/>
+        <input type="number" value={Number.isFinite(seconds)?seconds:""}
+          onKeyDown={event=>{if(event.key==="Enter")event.preventDefault();}} onChange={e=>setSeconds(e.target.valueAsNumber)}/>
       </label>
       <label>Test format<select value={ratio} onChange={e=>setRatio(e.target.value)}>
         <option>16:9</option><option>9:16</option>

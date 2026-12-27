@@ -106,7 +106,10 @@ export function ProviderRoutingPanel() {
     {video && <button type="button" className={entry.shortcut} disabled={busy||!!dirty} onClick={()=>{
       reset();setTask("movie-video");
       const panel=document.querySelector<HTMLDetailsElement>("#owner-provider-selection");
-      if(panel){panel.open=true;panel.scrollIntoView?.({block:"start"});}
+      if(panel){
+        panel.open=true;
+        panel.scrollIntoView?.({block:"start"});
+      }
     }}><Clapperboard size={18}/>Video model routing
       <span>{stopped?"All paused":video.mode==="Default"?"Default":video.mode}</span>
     </button>}
