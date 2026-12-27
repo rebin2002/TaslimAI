@@ -44,3 +44,22 @@
 .example span {display:flex;align-items:center;gap:.5rem}
 .example h3 {font-size:clamp(1.2rem,2vw,1.6rem);font-weight:650;letter-spacing:-.02em;margin:.6rem 0}
 .example p {max-width:50ch;font-size:1rem;line-height:1.6;color:light-dark(#335668,#c4d7e4)}
+.start {width:min(100%,960px);margin-inline:auto}
+.titleOnly {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1rem 1.5rem;align-items:end;margin-block-start:1.5rem}
+.titleOnly > small,.titleOnly > div {grid-column:1/-1}
+.titleOnly input {font-size:1.1rem}
+.titleOnly button {min-height:48px;white-space:normal}
+@media (max-width:640px) {
+  .titleOnly {grid-template-columns:minmax(0,1fr)}
+  .titleOnly button {width:100%}
+}
+.settings {border:1px solid var(--movie-line);border-radius:1rem;background:var(--ui-panel);padding:clamp(.9rem,2vw,1.6rem);min-width:0}
+.fields,.grid {display:grid;grid-template-columns:minmax(0,1fr);min-inline-size:0;gap:1.15rem;border:0;padding:0;margin:0}
+.grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))}
+.settings label {min-width:0;margin:0}
+.settings :is(input,select,textarea) {max-width:100%;min-width:0}
+.settings button {white-space:normal;height:auto;min-height:44px;justify-self:start}
+.guide {min-width:0;border-block:1px solid var(--movie-line);padding-block:.8rem}
+.guide summary {cursor:pointer;font-weight:650;line-height:2}
+.guide > fieldset {margin-block:1rem}
+.settings .steps {margin-block-end:0}

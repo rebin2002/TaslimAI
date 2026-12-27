@@ -624,6 +624,9 @@ export type MovieCapabilityResponse = { movieProjectId: string; permissions: str
 export function canMovieAction(capabilities: MovieCapabilityResponse | null | undefined, action: MovieOperationalAction): boolean { return capabilities?.capabilities[action] === true; }
 export type MovieProviderReadiness = { ready: boolean; supportedOperations: string[] };
 export type MovieStudioResponse = { project: MovieProject; job: GenerationJob | null };
+export type FullMovieSettings = Pick<MovieProject, "projectId" | "description" | "durationSeconds" | "aspectRatio" | "style" | "language" | "additionalInstructions" | "outputSettings" | "updatedAt">
+  & Pick<MovieGuide, "visualLanguage" | "cameraLanguage" | "colorAndLighting" | "soundAndNarration" | "continuityRules">
+  & { guideRevision: number; guideLocked: boolean; canEditRuntime: boolean; canLink: boolean; canEdit: boolean };
 export type MovieStudioCreateInput = { quickSpeakers?:import("./movieOutput").QuickSpeaker[]; outputSettings?: import("./movieOutput").Output; workspaceId: string; projectId?: string | null; mode: "Quick" | "Full"; title: string; description: string; durationSeconds: number; aspectRatio: string; style: string; language: string; additionalInstructions?: string | null; visualLanguage?: string | null; cameraLanguage?: string | null; colorAndLighting?: string | null; soundAndNarration?: string | null; continuityRules?: string | null; cinematography?: CinematographyIntentSelection | null };
 export type DirectorQualityLevel = "Fast" | "Standard" | "Cinematic" | "Studio";
 export type DirectorSelectionMode = DirectorQualityLevel | "Auto";
@@ -1952,6 +1955,9 @@ export const api = {
   getCinematographyPlanningValues: () => request<{ shotSizes: string[]; framings: string[]; cameraAngles: string[]; cameraPositions: string[]; cameraMovements: string[]; compositionIntents: string[]; lensLookIntents: string[]; focalLengthIntents: string[]; depths: string[]; focusIntents: string[]; lightingIntents: string[]; subjectEmphases: string[]; visualTransitionIntents: string[]; exposureLooks: string[] }>("/api/movie-studio/cinematography/planning-values"),
   planMovieCinematography: (shotId: string, input: { characterEmotionalPurpose?: string | null; creativeNotes?: string | null; overrides?: CinematographyShotPlan | null; cameraProfile?: CinematographyCameraProfileOverride | null }) => request<MovieCinematographyPlanResponse>(`/api/movie-studio/shots/${shotId}/cinematography/plan`, { method: "POST", body: JSON.stringify(input) }, true),
   planMovieCameraProfile: (shotId: string, input: { characterEmotionalPurpose?: string | null; creativeNotes?: string | null; overrides?: CinematographyShotPlan | null; cameraProfile?: CinematographyCameraProfileOverride | null }) => request<MovieCinematographyPlanResponse>(`/api/movie-studio/shots/${shotId}/camera-profile`, { method: "POST", body: JSON.stringify(input) }, true),
+  startFullMovie: (input: { workspaceId: string; title: string }) => request<MovieStudioResponse>("/api/movie-studio/projects/full-draft", { method: "POST", body: JSON.stringify(input) }, true),
+  fullMovieSettings: (id: string) => request<FullMovieSettings>(`/api/movie-studio/projects/${id}/settings`),
+  saveFullMovieSettings: (id: string, input: FullMovieSettings) => request<FullMovieSettings>(`/api/movie-studio/projects/${id}/settings`, { method: "PUT", body: JSON.stringify(input) }, true),
   createMovieProject: (input: MovieStudioCreateInput) => request<MovieStudioResponse>("/api/movie-studio/projects", { method: "POST", body: JSON.stringify(input) }, true),
   getMovieOverview: (id: string) => request<MovieOverview>(`/api/movie-studio/projects/${id}/overview`),
   getMovieClipSegmentationPreview: (id: string) => request<MovieClipSegmentationPreview>(`/api/movie-studio/projects/${id}/clip-segmentation-preview`),

@@ -39,6 +39,41 @@ public sealed class MovieStudioController(IMovieStudioService movies, IMovieProd
         catch (GenerationJobValidationException exception) { return ApiResults.Error(this, 400, exception.Code, exception.Message); }
     }
 
+    [HttpPost("projects/full-draft")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> StartFullDraft(FullMovieDraftRequest request, CancellationToken ct)
+    {
+        if (!ModelState.IsValid) return ApiResults.Validation(this);
+        try
+        {
+            var result = await movies.StartFullDraftAsync(GetUserId(), request, ct);
+            return result is null ? Forbid() : Accepted(result);
+        }
+        catch (MovieStudioValidationException error) { return ApiResults.Error(this, 400, "MOVIE_REQUEST_INVALID", error.Message); }
+    }
+
+    [HttpGet("projects/{id:guid}/settings")]
+    public async Task<IActionResult> ReadFullSettings(Guid id, CancellationToken ct)
+    {
+        var result = await movies.ReadFullSettingsAsync(GetUserId(), id, ct);
+        return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
+    }
+
+    [HttpPut("projects/{id:guid}/settings")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> SaveFullSettings(Guid id, FullMovieSettings request, CancellationToken ct)
+    {
+        if (!ModelState.IsValid) return ApiResults.Validation(this);
+        try
+        {
+            var result = await movies.SaveFullSettingsAsync(GetUserId(), id, request, ct);
+            return result is null ? ApiResults.Error(this, 404, "MOVIE_PROJECT_NOT_FOUND", "Movie project not found.") : Ok(result);
+        }
+        catch (MovieGuideLockedException error) { return ApiResults.Error(this, 409, "MOVIE_GUIDE_LOCKED", error.Message); }
+        catch (FullMovieSettingsConflict error) { return ApiResults.Error(this, 409, "MOVIE_SETTINGS_CHANGED", error.Message); }
+        catch (MovieStudioValidationException error) { return ApiResults.Error(this, 400, "MOVIE_REQUEST_INVALID", error.Message); }
+    }
+
     [HttpGet("projects/{id:guid}")]
     public async Task<IActionResult> Get(Guid id, CancellationToken cancellationToken)
     {
