@@ -80,7 +80,8 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
         Assert.Contains(shotPlan.Shots, item => item.Id == shotId);
         Assert.True(shotPlan.ReadyShotCount >= 1);
 
-        var plannedShot = await SendJsonAsync<MovieShotDto>(client, HttpMethod.Patch, $"/api/movie-studio/shots/{shotId}", new
+        var shotPath = $"/api/movie-studio/shots/{shotId}";
+        var scriptedPlan = new
         {
             description = "The young farmer closes a hand around the last seed as the first rain arrives.",
             purpose = "Protect the last seed and make the irreversible choice visible.",
@@ -114,7 +115,28 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
             continuitySensitivity = MovieShotContinuitySensitivities.Locked,
             upscaleSuitability = MovieShotUpscaleSuitabilities.Preferred,
             targetOutputRequirements = new { aspectRatio = "16:9", resolutionIntent = "uhd", frameRateIntent = "24 fps", audioIntent = "dialogue and ambience" },
-        });
+        };
+        var scriptedShot = await SendJsonAsync<MovieShotDto>(client, HttpMethod.Patch, shotPath, scriptedPlan);
+        Assert.True(scriptedShot.Readiness.Ready);
+
+        // Even a confirmed quote must not queue unreviewed speech through the legacy render route.
+        var jobsBefore = await CountGenerationJobsAsync(projectId);
+        var movieCallsBefore = factory.Calls.Calls(FakeProviderKind.Movie);
+        using (var blocked = await MovieOperationalFixtures.SendWithConfirmedMovieQuoteAsync(
+            factory, client, HttpMethod.Post, $"{shotPath}/generate",
+            new { title = "Last Seed unreviewed script" }, idempotencyKey: "last-seed-unreviewed"))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, blocked.StatusCode);
+            var error = (await blocked.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error");
+            Assert.Equal("MOVIE_SHOT_NOT_READY", error.GetProperty("code").GetString());
+            Assert.Contains("approve", error.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+        }
+        Assert.Equal(jobsBefore, await CountGenerationJobsAsync(projectId));
+        Assert.Equal(movieCallsBefore, factory.Calls.Calls(FakeProviderKind.Movie));
+
+        // This journey renders silent picture and adds dialogue as a separate timeline asset below.
+        var plannedShot = await SendJsonAsync<MovieShotDto>(client, HttpMethod.Patch, shotPath,
+            scriptedPlan with { narration = string.Empty, dialogue = string.Empty });
         Assert.Equal(projectId, (await MovieOperationalFixtures.GetAsync<MovieStudioProjectDto>(client, $"/api/movie-studio/projects/{projectId}")).Id);
         Assert.Equal(shotId, plannedShot.Id);
         Assert.True(plannedShot.Readiness.Ready);
@@ -281,7 +303,7 @@ public sealed class MovieLastSeedIntegratedAcceptanceTests : IClassFixture<Movie
         var voiceResponse = await MovieOperationalFixtures.PostAsync<CreateVoiceGenerationResponse>(client, "/api/voice-generation/jobs", new
         {
             workspaceId = fixture.Owner.PersonalWorkspace.Id,
-            text = "We can still begin.",
+            text = scriptedPlan.dialogue,
             language = "en",
             voiceStyle = "neutral",
             speakingStyle = "clear",
