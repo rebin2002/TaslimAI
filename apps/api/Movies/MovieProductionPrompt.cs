@@ -36,11 +36,6 @@ internal static class MovieProductionPrompt
             if (!Add(sentence)) return (false, null);
 
         if (!Add(speech?.Direction)) return (false, null);
-        if (generateAudio && speech?.Recorded != true && MovieOutputProfile.Find(provider.Key) != null)
-        {
-            if (!string.IsNullOrWhiteSpace(shot.Dialogue) && !Add($"Spoken dialogue, verbatim: {shot.Dialogue}")) return (false, null);
-            if (!string.IsNullOrWhiteSpace(shot.Narration) && !Add($"Voice-over, verbatim: {shot.Narration}")) return (false, null);
-        }
 
         var linkedCharacters = MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson);
         var characters = snapshot.Characters.Where(c => linkedCharacters.Contains(c.Id) ||

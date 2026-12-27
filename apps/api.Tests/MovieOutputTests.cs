@@ -14,6 +14,17 @@ namespace Taslim.Api.Tests;
 public sealed class MovieOutputTests
 {
     [Fact]
+    public void Director_extracts_only_real_lines_in_order_including_repeated_words()
+    {
+        var line = new Controllers.DialogueExcerpt("Mara", "بەڕاستی؟", "ckb", "Sorani");
+        Assert.Empty(Controllers.MovieOutputController.ExactExcerpts("No dialogue", [line]));
+        Assert.Empty(Controllers.MovieOutputController.ExactExcerpts("بەڕاستی؟", [line, line]));
+        Assert.Equal(2, Controllers.MovieOutputController.ExactExcerpts("بەڕاستی؟ بەڕاستی؟", [line, line]).Length);
+        Assert.True(MovieSpeech.EmbeddedSpeech("She whispers “بەڕاستی؟”"));
+        Assert.False(MovieSpeech.EmbeddedSpeech("She reads a street sign."));
+    }
+
+    [Fact]
     public void Scene_confirmation_shows_the_scene_and_only_discloses_recording_use_for_sync()
     {
         Assert.Equal("Detected dialogue.", MovieProductionPreflightService.SceneDirection("dialogue", false));

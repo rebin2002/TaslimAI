@@ -40,8 +40,9 @@ function VoicePreview({ url, name, personal }: { url: string; name: string; pers
     {failed && <small role="alert">{label("sampleFailed")}</small>}</>;
 }
 
-export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, elevenOnly = false }: {
+export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, elevenOnly = false, sharedCatalog }: {
   movieId: string; value: string; onChange: (value: string) => void;
+  sharedCatalog?: MovieCastVoiceCatalog | null;
   elevenOnly?: boolean; language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
 }) {
   const { locale, languagePackId } = useLocale();
@@ -49,19 +50,21 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
   const searchLabel = languagePackId === "zh-CN" ? "搜索语言" : locale === "ar" ? "ابحث عن لغة" : locale === "ku" ? "گەڕان بەدوای زمان" : "Search languages";
   const [query, setQuery] = useState("");
   const label = useVoiceLabels();
-  const [catalog, setCatalog] = useState<MovieCastVoiceCatalog>();
+  const [localCatalog, setCatalog] = useState<MovieCastVoiceCatalog>();
+  const catalog = sharedCatalog ?? localCatalog;
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
   const [adding, setAdding] = useState(false);
   const pending = catalog?.privateVoices?.some(v => v.status === "processing");
   useEffect(() => {
+    if (sharedCatalog !== undefined) return;
     let live = true;
     const refresh = () => api.getMovieCastVoices().then(c => { if (live) { setCatalog(c); setFailed(false); } })
       .catch(() => { if (live) setFailed(true); });
     void refresh();
     const timer = pending ? window.setInterval(refresh, 5000) : undefined;
     return () => { live = false; clearInterval(timer); };
-  }, [movieId, revision, pending]);
+  }, [movieId, revision, pending, sharedCatalog]);
   const personal = catalog?.privateVoices?.find(v => v.id === value);
   const preset = catalog?.voices.find(v => v.id === value);
   const accents = catalog?.dialects?.[language] ?? [];

@@ -16,6 +16,26 @@ namespace Taslim.Api.Tests;
 
 public sealed class QuickMovieVoiceIntegrationTests
 {
+    [Fact]
+    public async Task Repeated_lines_reuse_the_same_cast_and_conflicting_voices_or_overlaps_are_rejected()
+    {
+        using var factory = new Fixture();
+        using var client = factory.CreateClient();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        var line = new QuickSpeaker("Mara", "eleven:Talia", "ckb", "Sorani", "بەڕاستی؟", 0, 2000);
+        var reply = line with { StartMilliseconds = 2000, EndMilliseconds = 4900, Name = "mara" };
+        MovieProject Draft() => new() { Id = Guid.NewGuid(), Mode = MovieProjectModes.Quick, DurationSeconds = 5 };
+        var movie = Draft();
+        await QuickMovieSpeech.InitializeAsync(db, movie, [line, reply], DateTime.UtcNow, default);
+        Assert.Single(movie.Characters);
+        Assert.Equal(2, db.MovieDialogueLines.Local.Count);
+        await Assert.ThrowsAsync<MovieStudioValidationException>(() => QuickMovieSpeech.InitializeAsync(db, Draft(),
+            [line, reply with { Voice = "eleven:Caleb" }], DateTime.UtcNow, default));
+        await Assert.ThrowsAsync<MovieStudioValidationException>(() => QuickMovieSpeech.InitializeAsync(db, Draft(),
+            [line, reply with { StartMilliseconds = 1999 }], DateTime.UtcNow, default));
+    }
+
     private sealed class Mock : HttpMessageHandler
     {
         public int Calls;
@@ -106,6 +126,13 @@ public sealed class QuickMovieVoiceIntegrationTests
             await ff.RunFfmpegAsync(["-loglevel","error","-f","lavfi","-i","color=size=128x96:duration=5","-c:v","mpeg4",picture],default);
             var video = new MovieVideoProviderOutput("video/mp4", "silent.mp4", new FileInfo(picture).Length,
                 _ => Task.FromResult<Stream>(File.OpenRead(picture)), 5, null, null, null, null, null, null);
+            foreach (var sound in new[] { "room", "wind", "rain", "street" })
+            {
+                var output = Path.Combine(dir.FullName, sound + ".mp4");
+                await ff.RunFfmpegAsync(MovieDialogueDub.Build(picture, false, 5, [], new Dictionary<Guid,string>(),
+                    output, sound), default);
+                Assert.True(new FileInfo(output).Length > new FileInfo(picture).Length);
+            }
             var movie = await db.MovieProjects.SingleAsync(x => x.Id == response.Project.Id);
             var reference = await MovieVoiceTiming.ReferenceAsync(movie.CreatedByUserId, movie, 5, review.Cues!,
                 scope.ServiceProvider.GetRequiredService<IAssetService>(),

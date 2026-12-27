@@ -215,8 +215,8 @@ public sealed class MovieProductionGenerationOrchestrator(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        if (speech.Error != null || (speech.NativeApproved && (!request.GenerateAudio || MovieOutputProfile.Find(provider.Key) == null)))
-            throw new MovieProductionValidationException("DIALOGUE_APPROVAL_REQUIRED", speech.Error ?? "Enable native audio or approve a recording in Dialogue.");
+        if (speech.Error != null || request.GenerateAudio)
+            throw new MovieProductionValidationException("DIALOGUE_APPROVAL_REQUIRED", speech.Error ?? "Use Dialogue for speech and the sound editor for effects.");
         if (!MovieProductionPrompt.Prepare(provider, shot, renderDescription, minimumCreativePromptLength, continuityPreview, request.GenerateAudio, speech).Fits)
             throw new MovieProductionValidationException(
                 "MOVIE_CLIP_PROMPT_UNSUPPORTED", "The shot directions and required continuity exceed this provider's prompt limit.");

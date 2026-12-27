@@ -4,7 +4,7 @@ import { DialogueEditor } from "./MovieShotDialogue";
 import { cameraContext, cameraSelection } from "@/lib/cameraMoves";
 import { useLocale } from "./LocaleProvider";
 import { inLanguage } from "./retail/copy";
-import { soundLabels, soundMode } from "./movieSoundLabels";
+import { soundSummary } from "./movieSoundLabels";
 import { useCallback, useEffect, useState } from "react";
 import { Check, CircleCheck, Clapperboard, LoaderCircle, Sparkles } from "lucide-react";
 import { request, type GenerationJob, type MovieProject } from "@/lib/api";
@@ -38,7 +38,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
   return <fieldset className={s.settings} disabled={locked}>
     <legend>{seconds===undefined?"Project output defaults":"Video settings"}</legend>
     <div className={s.heading}><strong>{seconds===undefined?"Applies to new shots":seconds+" seconds"}</strong>
-      {!onSeconds && <label><input type="checkbox" checked={value.audio} onChange={e=>onChange({...value,audio:e.target.checked})}/>Generate sound</label>}</div>
+      {!onSeconds && <small>Review voices in Dialogue and add effects in Sound.</small>}</div>
     {onSeconds && <div className={s.presets} role="group" aria-label="Duration presets">{[5,10,15,20,30].map(n=>
       <button key={n} type="button" disabled={!eligible(menu,{},n,ratio).length} aria-pressed={seconds===n} onClick={()=>onSeconds(n)}>{n}s</button>)}</div>}
     <div className={s.heading}><strong>Native resolution</strong><small>{limit>0 && "Up to "+limit+"s per clip"}</small></div>
@@ -61,7 +61,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
           allowed.some(x=>x.resolution===value.resolution)?"Choose an available quality level to keep this resolution.":"Choose an available resolution."}</div>
         : <div className={s.summary}><CircleCheck size={19}/><div>
           {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
-          <small>{ratio} · {soundLabels(pack)[soundMode(value)]}{menu?.sceneBased?" · Price confirmed after scene review":sale?" · Estimated "+usd(sale):""}</small>
+          <small>{ratio} · {soundSummary(pack,value)}{menu?.sceneBased?" · Price confirmed after scene review":sale?" · Estimated "+usd(sale):""}</small>
         </div></div>}
       {menu && !menu.managed && limit>0 && <small>{inLanguage(pack)(
         "You can save these settings for planning only.",
@@ -74,9 +74,9 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
   </fieldset>;
 }
 
-export function DirectorCheck({input,menu,output,ratio,apply,accept,disabled=false}:{
+export function DirectorCheck({input,menu,output,ratio,apply,accept,onAdvice,disabled=false}:{
   input:Timing;menu?:Menu|null;output?:Output;ratio?:string;
-  apply?:(seconds:number,prompt:string)=>void;accept?:()=>void;disabled?:boolean;
+  apply?:(seconds:number,prompt:string)=>void;accept?:()=>void;onAdvice?:(answer:Advice)=>void;disabled?:boolean;
 }) {
   const [busy,setBusy]=useState(false);
   const [result,setResult]=useState<{key:string;answer?:Advice;kept?:boolean}>();
@@ -94,6 +94,7 @@ export function DirectorCheck({input,menu,output,ratio,apply,accept,disabled=fal
     try {
       const answer=await timing(input);
       setResult({key,answer});
+      onAdvice?.(answer);
       if (answer.seconds===input.seconds) accept?.();
     } catch { setResult({key}); } finally { setBusy(false); }
   }
@@ -134,17 +135,18 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
   const menu=useMovieOptions();
   const track=output?.voiceover ? project.scenes[0]?.shots[0] : undefined;
   const [voiceReady,setVoiceReady]=useState(false);
+  const [silent,setSilent]=useState(false);
   const onReady=useCallback((ready:boolean)=>{
     setVoiceReady(ready);
     if(!ready)setQuote(undefined);
   },[]);
   const routable=menu?.managed && output && eligible(menu,output,project.durationSeconds,project.aspectRatio).length>0;
-  const available=routable && (!output?.voiceover || voiceReady);
+  const available=routable && (output?.voiceover ? voiceReady : silent);
   async function review(approved?:Quote) {
     if (busy) return;
     setBusy(true);setError("");
     try {
-      const response=await reviewQuick(project.id,approved);
+      const response=await reviewQuick(project.id,approved,!output?.voiceover && silent);
       if ("job" in response) started(response.job);
       else setQuote(response);
     } catch(e) {setError(e instanceof Error?e.message:"Unable to check this video.");setQuote(undefined);}
@@ -154,7 +156,14 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
   const camera=project.guide?.cameraLanguage;
   return <div className={s.review}>
     {camera && <small>{inLanguage(pack)("Camera movement","حركة الكاميرا","جوڵەی کامێرا","镜头运动")} · {cameraSelection(camera,pack).name} · <bdi>{camera}</bdi></small>}
-    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {soundLabels(pack)[soundMode(output)]}</strong>}
+    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {soundSummary(pack,output)}</strong>}
+    {output && !output.voiceover && <label>
+      <input type="checkbox" disabled={busy} checked={silent} onChange={e=>{setSilent(e.target.checked);setQuote(undefined);}}/>{" "}
+      {inLanguage(pack)("I want this video without speech, even if my prompt includes dialogue.",
+        "أريد الفيديو بدون كلام حتى لو تضمن الوصف حواراً.",
+        "تەنانەت ئەگەر لە وەسفەکەمدا دیالۆگ هەبێت، ڤیدیۆکە بەبێ قسە دەوێت.",
+        "即使描述包含对白，我也确认视频无需人声。")}
+    </label>}
     {output?.voiceover && <>
       <strong>{inLanguage(pack)("Review your dialogue","راجع الحوار","دیالۆگەکەت بپشکنەوە","检查对白")}</strong>
       <small>Recordings are priced separately. Listen to each full take, approve it and select it for the video. Editing a copy requires new recordings.</small>

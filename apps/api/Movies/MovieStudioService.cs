@@ -1829,12 +1829,6 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
     {
         var shot = await db.MovieShots.Include(item => item.Scene).ThenInclude(item => item.MovieProject).ThenInclude(item => item.Guide).FirstOrDefaultAsync(item => item.Id == shotId, cancellationToken);
         if (shot is null || !await collaboration.HasPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Generate, cancellationToken)) return null;
-        if (await MovieSpeech.HasCastAsync(db, shotId, shot.Scene.MovieProjectId, cancellationToken))
-        {
-            var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
-            if (speech.Error != null || speech.Revision != null)
-                throw new MovieStudioValidationException(speech.Error ?? "Use Production to render a shot with approved dialogue.");
-        }
         return await QueueClipAsync(userId, shot.Scene.MovieProject, shot.Scene, shot, request, cancellationToken, idempotencyKey);
     }
 
@@ -1977,6 +1971,17 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
                     MovieStudioClipIdempotency.MissingTargetCode,
                     MovieStudioClipIdempotency.MissingTargetMessage);
 
+        }
+        // A replay has already been resolved above. New spoken shots require the reviewed production path.
+        if (shot == null && (!string.IsNullOrWhiteSpace(scene.Dialogue) || !string.IsNullOrWhiteSpace(scene.Narration)))
+            throw new MovieStudioValidationException("Review the spoken lines on each shot and render in Production.");
+        if (shot != null && (!string.IsNullOrWhiteSpace(shot.Dialogue) || !string.IsNullOrWhiteSpace(shot.Narration)
+            || MovieSpeech.EmbeddedSpeech(shot.Description)
+            || await MovieSpeech.HasCastAsync(db, shot.Id, movie.Id, cancellationToken)))
+        {
+            var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+            if (speech.Error != null || speech.Revision != null)
+                throw new MovieStudioValidationException(speech.Error ?? "Use Production to render a shot with approved dialogue.");
         }
         // Resolve a claimed key before reporting unsupported execution options:
         // a changed priced intent is a replay conflict, not a fresh-request error.

@@ -7,9 +7,9 @@ export type QuickSpeaker = {
   name:string; voice:string; language:string; dialect:string; text:string;
   startMilliseconds:number; endMilliseconds:number;
 };
-export type Output = { voiceover?:boolean; resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
+export type Output = { ambience?: "rain"|"wind"|"room"|"street"|null; voiceover?:boolean; resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
 export type Menu = { sceneBased?:boolean; managed: boolean; options: {resolution: string; quality: string; maximum: number; amounts: Record<string,number>}[] };
-export const defaults: Output = {resolution:"720p",quality:"Standard",audio:true};
+export const defaults: Output = {resolution:"720p",quality:"Standard",audio:false};
 // An untouched project in a workspace without tier routing keeps its existing
 // finish-level workflow. Persist any explicit choice, even if later unavailable.
 export function briefOutput(mode:"Full"|"Quick",menu:Menu|null,output:Output,explicit:boolean) {
@@ -17,7 +17,7 @@ export function briefOutput(mode:"Full"|"Quick",menu:Menu|null,output:Output,exp
 }
 
 export const base = "/api/movie-studio/output";
-export type Advice = { seconds: number; reason: string; rewrite?: string | null };
+export type Advice = { dialogue?: import("./dialoguePlan").Excerpt[]; seconds: number; reason: string; rewrite?: string | null };
 export type Timing = { workspaceId:string; prompt:string; seconds:number; scope:"Quick"|"Full"|"Shot"; context?:string; language:string };
 export type Quote = { maximumUsd:number; fingerprint:string; scene?:string; sync?:boolean };
 
@@ -33,7 +33,10 @@ export function price(menu: Menu | null, output: Output, seconds:number, ratio: 
   const value=eligible(menu,output,seconds,ratio)[0]?.amounts[seconds];
   return value ? usd(value) : null;
 }
-export const reviewQuick = (id: string, quote?: Quote) => request<Quote | { job:GenerationJob }>(
-  base+"/"+encodeURIComponent(id)+"/quick",{method:"POST",body:JSON.stringify({ ...quote, confirm:!!quote })},true,false,false);
+export const reviewQuick = (id: string, quote?: Quote, confirmNoSpeech?: boolean) => request<Quote | { job:GenerationJob }>(
+  base+"/"+encodeURIComponent(id)+"/quick",{method:"POST",body:JSON.stringify({ ...quote, confirm:!!quote, confirmNoSpeech })},true,false,false);
 export const timing = (input:Timing) => request<Advice>(base+"/director-check",
   { method:"POST",body:JSON.stringify(input) },true,true,false);
+
+export const shortenDialogue = (workspaceId: string, seconds: number, lines: string[]) =>
+  request<string[]>(base+"/shorten",{method:"POST",body:JSON.stringify({workspaceId,seconds,lines})},true,true,false);

@@ -882,6 +882,16 @@ public sealed class MovieVideoGenerationJobHandler(
                     var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken);
                     request = request with { SourceImageUri = image };
                 }
+                // A legacy draft must never send an automatic speech request.
+                if (input.GenerateAudio)
+                    throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
+                if (input.Operation == MovieStudioOperations.QuickMovie && clip.MovieProject.OutputSettingsJson != null)
+                {
+                    var plan = JsonSerializer.Deserialize<MovieOutputSettings>(clip.MovieProject.OutputSettingsJson);
+                    if (plan is not { Valid: true } || plan.Voiceover != (input.QuickDialogue is { Length: > 0 })
+                        || frameAssets == null || frameStorage == null || assembly == null)
+                        throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
+                }
                 MovieAssemblyDialogueCue[]? approvedCues = null;
                 if (input.Operation == MovieStudioOperations.QuickMovie && input.QuickDialogue != null)
                 {
@@ -1020,11 +1030,13 @@ public sealed class MovieVideoGenerationJobHandler(
                     logger.LogWarning("Picture timing skipped for job {JobId} ({Reason})", job.Id, ex.GetType().Name);
                 }
             }
-            if (input.Operation == MovieStudioOperations.QuickMovie && input.QuickDialogue is { } cues)
+            if (input.Operation == MovieStudioOperations.QuickMovie &&
+                (input.QuickDialogue != null || clip.MovieProject.OutputSettingsJson != null))
             {
                 try
                 {
-                    if (cues.Length is < 1 or > 24 || frameAssets == null || frameStorage == null || assembly == null)
+                    var cues = input.QuickDialogue ?? [];
+                    if (cues.Length > 24 || frameAssets == null || frameStorage == null || assembly == null)
                         throw new MovieVideoProviderOutputException();
                     output = await QuickMovieSpeech.MixAsync(output, cues, clip.MovieProject, frameAssets,
                         frameStorage, assembly.Value, settings.MaxOutputBytes, cancellationToken);

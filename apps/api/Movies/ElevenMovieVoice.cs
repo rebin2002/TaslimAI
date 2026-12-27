@@ -64,7 +64,7 @@ public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
         await content.LoadIntoBufferAsync(limit - 44);
         var pcm = await content.ReadAsByteArrayAsync(timeout.Token);
         var duration = (pcm.Length + 47) / 48;
-        if (duration <= 0 || pcm.Length % 2 != 0 || duration > request.EndMilliseconds - request.StartMilliseconds)
+        if (duration <= 0 || pcm.Length % 2 != 0 || duration > settings.Value.MaxDurationMilliseconds)
             throw new MovieDialogueVoiceOutputInvalidException(new(Key, "eleven_v4", text.Length, null, pcm.Length, cost,
                 null, (int)clock.ElapsedMilliseconds, "duration_invalid", false, Currency: UsageCurrencies.Usd, CostBasis: UsageCostBasis.Estimated));
         var wav = Wave(pcm);

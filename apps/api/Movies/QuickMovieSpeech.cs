@@ -29,20 +29,31 @@ internal static class QuickMovieSpeech
         movie.Scenes.Add(scene);
         scene.Shots.Add(shot);
         var index = 0;
+        var cast = new Dictionary<string, MovieCharacter>(StringComparer.OrdinalIgnoreCase);
+        var previousEnd = 0;
         foreach (var line in speakers)
         {
             if (line == null || string.IsNullOrWhiteSpace(line.Name) || line.Name.Length > 120 ||
                 string.IsNullOrWhiteSpace(line.Text) || line.Text.Length > 2000 ||
-                line.StartMilliseconds < 0 || line.EndMilliseconds <= line.StartMilliseconds ||
+                line.StartMilliseconds < previousEnd || line.EndMilliseconds <= line.StartMilliseconds ||
                 line.EndMilliseconds > movie.DurationSeconds * 1000 ||
                 !policy.ElevenEnabled || !policy.Allows(line.Language, line.Dialect) ||
                 policy.DisabledVoices.Contains(line.Voice) || MovieCastVoices.Find(line.Voice)?.Provider != "elevenlabs" ||
                 ElevenMovieVoice.Spoken(line.Text.Trim(), line.Dialect, line.Voice).Length > 2000)
                 throw new MovieStudioValidationException("Check each character, voice, language, script and time range.");
-            var actor = new MovieCharacter { Id = Guid.NewGuid(), Name = line.Name.Trim(), MovieProjectId = movie.Id,
-                Description = "Quick Movie speaker", SpeechLanguage = line.Language, SpeechDialect = MovieStudioHelpers.Clean(line.Dialect),
-                CastVoiceId = line.Voice, CreatedAt = now, UpdatedAt = now };
-            movie.Characters.Add(actor);
+            previousEnd = line.EndMilliseconds;
+            var name = line.Name.Trim();
+            var dialect = MovieStudioHelpers.Clean(line.Dialect);
+            if (!cast.TryGetValue(name, out var actor))
+            {
+                actor = new MovieCharacter { Id = Guid.NewGuid(), Name = name, MovieProjectId = movie.Id,
+                    Description = "Quick Movie speaker", SpeechLanguage = line.Language, SpeechDialect = dialect,
+                    CastVoiceId = line.Voice, CreatedAt = now, UpdatedAt = now };
+                cast.Add(name, actor);
+                movie.Characters.Add(actor);
+            }
+            else if (actor.CastVoiceId != line.Voice || actor.SpeechLanguage != line.Language || actor.SpeechDialect != dialect)
+                throw new MovieStudioValidationException("Use the same voice, language and dialect for every line by this character.");
             db.MovieDialogueLines.Add(new MovieDialogueLine { Id = Guid.NewGuid(), MovieShotId = shot.Id,
                 MovieCharacterId = actor.Id, Sequence = ++index, SpeakerName = actor.Name, Language = line.Language,
                 Text = line.Text.Trim(), StartMilliseconds = line.StartMilliseconds, EndMilliseconds = line.EndMilliseconds,
@@ -89,7 +100,9 @@ internal static class QuickMovieSpeech
                     ?? throw new MovieVideoProviderOutputException();
                 await CopyExactAsync(input, path, file.StoredFile.SizeBytes, ct);
             }
-            var args = MovieDialogueDub.Build(picture, false, movie.DurationSeconds, cues, paths, output);
+            var ambient = movie.OutputSettingsJson == null ? null
+                : System.Text.Json.JsonSerializer.Deserialize<MovieOutputSettings>(movie.OutputSettingsJson)?.Ambience;
+            var args = MovieDialogueDub.Build(picture, false, movie.DurationSeconds, cues, paths, output, ambient);
             await new FfmpegMovieFinalAssemblyExecutor(Options.Create(options)).RunFfmpegAsync(args, ct);
             var length = new FileInfo(output).Length;
             if (length <= 0 || length > maxBytes) throw new MovieVideoProviderOutputException();
