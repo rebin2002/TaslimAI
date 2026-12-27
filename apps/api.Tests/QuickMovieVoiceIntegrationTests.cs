@@ -74,7 +74,15 @@ public sealed class QuickMovieVoiceIntegrationTests
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
         while(true) {
           var job=await db.GenerationJobs.AsNoTracking().SingleAsync(timeout.Token);
-          if(job.Status==GenerationJobStatus.Succeeded)break;
+          // The worker commits job success before publishing the take. Like the editor,
+          // wait for the take itself to be ready before requesting approval.
+          if (job.Status == GenerationJobStatus.Succeeded)
+          {
+              var status = await db.MovieDialogueTakes.AsNoTracking()
+                  .Where(t => t.GenerationJobId == job.Id).Select(t => t.Status).SingleAsync(timeout.Token);
+              if (status == MovieDialogueTakeStatuses.Succeeded) break;
+              Assert.True(status is MovieDialogueTakeStatuses.Queued or MovieDialogueTakeStatuses.Running, status);
+          }
           Assert.True(job.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled),$"{job.ErrorCode} calls {factory.Fake.Calls} estimate {job.EstimatedProviderCostUsd}");
           await Task.Delay(100,timeout.Token);
         }
