@@ -7,7 +7,8 @@ using Taslim.Api.Persistence;
 namespace Taslim.Api.Movies;
 
 public sealed record SpeechReview(string? Revision = null, string? Error = null, string? Direction = null,
-    bool Recorded = false, string? NativeOffer = null, bool NativeApproved = false);
+    bool Recorded = false, string? NativeOffer = null, bool NativeApproved = false,
+    [property: System.Text.Json.Serialization.JsonIgnore] MovieAssemblyDialogueCue[]? Cues = null);
 
 public static partial class MovieSpeech
 {
@@ -66,6 +67,11 @@ public static partial class MovieSpeech
             var actor = line.MovieCharacter;
             var language = Code(line.Language);
             var dialect = actor?.SpeechLanguage == language ? actor?.SpeechDialect : null;
+            if (movie.Mode == MovieProjectModes.Quick && (!policy.ElevenEnabled ||
+                MovieCastVoices.Find(actor?.CastVoiceId)?.Provider != "elevenlabs" ||
+                actor?.MovieProjectId != movie.Id || actor.SpeechLanguage != language ||
+                take?.DurationMilliseconds is not > 0))
+                return new(Error: "Choose an enabled ElevenLabs voice and approve a timed take for each line.");
             if (take is not { Status: MovieDialogueTakeStatuses.Selected, ApprovedAt: not null, SelectedAt: not null,
                     Asset: { Status: AssetStatus.Active, AssetType: AssetTypes.Audio, StoredFile.Status: StoredFileStatus.Ready } asset }
                 || take.MovieDialogueLineId != line.Id || take.StoredFileId != asset.StoredFileId
@@ -87,6 +93,8 @@ public static partial class MovieSpeech
             instructions.Add($"{line.StartMilliseconds}-{end} ms, {line.SpeakerName}, {Languages[language]} {dialect}: “{line.Text}”");
         }
         var revision = Digest(new { script, takes = lines.Select(l => new { l.Id, l.SelectedTakeId, l.SelectedTake!.AssetId, Language = l.MovieCharacter?.SpeechLanguage, Dialect = l.MovieCharacter?.SpeechDialect }) });
-        return new(revision, Direction: "Silent performance. Match mouth movement to this dialogue timing. No captions.\n" + string.Join("\n", instructions), Recorded: true);
+        return new(revision, Direction: "Silent performance. Match mouth movement to this dialogue timing. No captions.\n" + string.Join("\n", instructions), Recorded: true,
+            Cues: lines.Select(l => new MovieAssemblyDialogueCue(l.SelectedTake!.Id, l.SelectedTake.AssetId!.Value,
+                l.StartMilliseconds, l.EndMilliseconds)).ToArray());
     }
 }

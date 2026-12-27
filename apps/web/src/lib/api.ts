@@ -624,7 +624,7 @@ export type MovieCapabilityResponse = { movieProjectId: string; permissions: str
 export function canMovieAction(capabilities: MovieCapabilityResponse | null | undefined, action: MovieOperationalAction): boolean { return capabilities?.capabilities[action] === true; }
 export type MovieProviderReadiness = { ready: boolean; supportedOperations: string[] };
 export type MovieStudioResponse = { project: MovieProject; job: GenerationJob | null };
-export type MovieStudioCreateInput = { outputSettings?: import("./movieOutput").Output; workspaceId: string; projectId?: string | null; mode: "Quick" | "Full"; title: string; description: string; durationSeconds: number; aspectRatio: string; style: string; language: string; additionalInstructions?: string | null; visualLanguage?: string | null; cameraLanguage?: string | null; colorAndLighting?: string | null; soundAndNarration?: string | null; continuityRules?: string | null; cinematography?: CinematographyIntentSelection | null };
+export type MovieStudioCreateInput = { quickSpeakers?:import("./movieOutput").QuickSpeaker[]; outputSettings?: import("./movieOutput").Output; workspaceId: string; projectId?: string | null; mode: "Quick" | "Full"; title: string; description: string; durationSeconds: number; aspectRatio: string; style: string; language: string; additionalInstructions?: string | null; visualLanguage?: string | null; cameraLanguage?: string | null; colorAndLighting?: string | null; soundAndNarration?: string | null; continuityRules?: string | null; cinematography?: CinematographyIntentSelection | null };
 export type DirectorQualityLevel = "Fast" | "Standard" | "Cinematic" | "Studio";
 export type DirectorSelectionMode = DirectorQualityLevel | "Auto";
 export type DirectorQualityRecommendation = { qualityLevel: DirectorQualityLevel; selectionMode: DirectorSelectionMode; importanceScore: number; complexityScore: number; budgetSensitivityScore: number; estimatedCostUsd: number | null; reasons: string[]; budgetConstrained: boolean };
@@ -1803,6 +1803,9 @@ export const api = {
   approveNative: (shot: string, revision: string, approve: boolean) => request<{approved:boolean}>(`/api/movie-studio/shots/${shot}/speech`,
     {method:"PUT", body: JSON.stringify({revision, approve})}, true),
   archiveShotLine: (shot: string, line: string) => request<{archived:boolean}>(`/api/movie-studio/shots/${shot}/speech/lines/${line}/archive`, {method:"POST"}, true),
+  checkMovieRoute: (rule:ProviderRule,seconds:number,ratio:string,resolution:string) =>
+    request<{paused:boolean;results?:{quality:string;model?:string;cost?:number;maximum?:number}[]}>(
+      routingPath+"/movie-video/check",{method:"POST",body:JSON.stringify({rule,seconds,ratio,resolution})},true),
   providerRouting: (signal?: AbortSignal) => request<RoutingOverview>(routingPath, { cache: "no-store", signal }),
   updateProviderRouting: (task: string, revision: string, rule: ProviderRule) =>
     request<ProviderDepartment>(routingPath + "/" + encodeURIComponent(task), {

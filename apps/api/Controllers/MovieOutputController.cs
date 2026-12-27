@@ -101,7 +101,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         return ApiResults.Error(this,503,"DIRECTOR_UNAVAILABLE","Timing advice is unavailable. Your settings are unchanged.");
     }
 
-    private static decimal Sale(decimal cost, decimal markup) =>
+    internal static decimal Sale(decimal cost, decimal markup) =>
         decimal.Round(cost * (1 + markup / 100m),8,MidpointRounding.AwayFromZero);
 
     [HttpPost("{id:guid}/quick"), ValidateAntiForgeryToken, EnableRateLimiting(RateLimiting.Generation)]
@@ -129,7 +129,14 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
             return ApiResults.Error(this,409,"QUICK_PROFILE","No active model can generate that exact video within the current limits.");
         var provider = route.Provider;
         var model = provider.SceneClipPricingModelKey!;
-        var prompt = string.Join("\n",new[] {movie.Description,movie.AdditionalInstructions,
+        SpeechReview? voice = null;
+        if (settings.Voiceover)
+        {
+            voice = await QuickMovieSpeech.ReviewAsync(db, movie.Id, duration, ct);
+            if (voice.Error != null)
+                return ApiResults.Error(this,409,"QUICK_SPEECH",voice.Error);
+        }
+        var prompt = string.Join("\n",new[] {movie.Description,movie.AdditionalInstructions,voice?.Direction,
             $"Style: {movie.Style}. Language: {movie.Language}. One continuous take, no cuts."}.Where(s=>!string.IsNullOrWhiteSpace(s)));
         if (prompt.Length > provider.SceneClipPromptMaxCharacters || prompt.Contains("--",StringComparison.Ordinal))
             return ApiResults.Error(this,400,"QUICK_PROMPT","Shorten the combined directions to fit the model and remove double hyphens.");
@@ -141,7 +148,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         var maximumUsd = Sale(cost,route.Markup);
         var quote = MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key,model,intent,cost);
         var fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { Actor, id, prompt, movie.AspectRatio, quote, maximumUsd, settings.Audio, route.Revision })));
+            new { Actor, id, prompt, movie.AspectRatio, quote, maximumUsd, settings.Audio, route.Revision, voiceRevision = voice?.Revision })));
         if (!request.Confirm) return Ok(new { fingerprint,maximumUsd });
         if (request.Fingerprint != fingerprint || request.MaximumUsd != maximumUsd)
             return ApiResults.Error(this,409,"QUICK_STALE","The video settings or price changed. Review the cost again.");
@@ -153,7 +160,8 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
             SourceResolution:settings.Resolution,TargetResolution:settings.Resolution,ProcessingPath:"native",
             QualityTier:settings.Quality,SelectedProviderKey:provider.Key,SelectedProviderModelKey:model,
             ExpectedPriceIntent:intent,QuoteFingerprint:quote,ConfirmedCustomerMaximumUsd:maximumUsd,
-            RoutingMarkup:route.Markup,RoutingRevision:route.Revision,GenerateAudio:settings.Audio);
+            RoutingMarkup:route.Markup,RoutingRevision:route.Revision,GenerateAudio:settings.Audio && voice == null,
+            SpeechRevision:voice?.Revision,QuickDialogue:voice?.Cues);
         db.MovieClips.Add(clip);
         try
         {

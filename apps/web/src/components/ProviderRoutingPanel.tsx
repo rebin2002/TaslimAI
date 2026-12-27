@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { MovieRouteCheck } from "./MovieRouteCheck";
+import entry from "./MovieEntry.module.css";
 import { MovieSpeechSettings } from "./MovieSpeechSettings";
 import { AdminWorkspaceLink } from "./AdminWorkspaceLink";
 import { Clapperboard, Network, RefreshCw } from "lucide-react";
@@ -95,12 +97,23 @@ export function ProviderRoutingPanel() {
         "Settings changed elsewhere. Discard your draft and refresh before editing." : "Request failed. Review your values and try again.");
     } finally { setBusy(false); }
   }
+  const video=overview?.departments.find(d=>d.state.department==="movie-video")?.state.rule;
   if (hidden || (!overview && !notice)) return null;
   return <>
     {overview && <AdminWorkspaceLink href="/account/admin/model-tests" icon={Clapperboard} tone="testing"
       title="AI Model Testing Center" description="Compare private video tests, costs and ratings without changing live routing." />}
     {overview && <MovieSpeechSettings />}
-    <details className={styles.panel} lang="en" dir="ltr">
+    {video && <button type="button" className={entry.shortcut} disabled={busy||!!dirty} onClick={()=>{
+      reset();setTask("movie-video");
+      const panel=document.querySelector<HTMLDetailsElement>("#owner-provider-selection");
+      if(panel){
+        panel.open=true;
+        panel.scrollIntoView?.({block:"start"});
+      }
+    }}><Clapperboard size={18}/>Video model routing
+      <span>{stopped?"All paused":video.mode==="Default"?"Default":video.mode}</span>
+    </button>}
+    <details id="owner-provider-selection" className={styles.panel} lang="en" dir="ltr">
     <summary><Network size={20} aria-hidden /> Provider selection
       <span>{stopped ? "All paused" : (overview?.departments.filter(d => d.state.rule.mode !== "Default").length ?? 0) + " custom rules"}</span>
     </summary>
@@ -160,6 +173,7 @@ export function ProviderRoutingPanel() {
                 </div>;
               })}
             </div>
+            {active && <MovieRouteCheck rule={rule} valid={!!valid}/>}
             {!movieValid && <p role="alert">Enter priorities from 0 to 100. Each enabled model needs at least one active quality level.</p>}
           </section>}
           {task !== "all" && !rule.choices.length && <p>No models configured for this activity.</p>}

@@ -206,6 +206,17 @@ public sealed class ProviderRoutingTests : IClassFixture<MusicOwnerMarginApiFact
         var choice = movie.GetProperty("rule").GetProperty("choices").EnumerateArray()
             .Single(c => c.GetProperty("key").GetString() == key);
         Assert.False(choice.GetProperty("enabled").GetBoolean());
+        var testPath = url + "/movie-video/check";
+        var draft = Rule("Smart") with { Choices = [new(key!, true, 85, 70, 30, [90, 0, 0])] };
+        var probe = new { rule = draft, seconds = 5, ratio = "16:9", resolution = "720p" };
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(testPath, probe)).StatusCode);
+        var routes = await SendWithCsrfAsync(client, HttpMethod.Post, testPath, probe);
+        Assert.True(routes.IsSuccessStatusCode, await routes.Content.ReadAsStringAsync());
+        var result = await routes.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(3, result.GetProperty("results").GetArrayLength());
+        Assert.All(result.GetProperty("results").EnumerateArray().Skip(1), row => Assert.False(row.TryGetProperty("model", out _)));
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post, testPath,
+            new { rule = draft, seconds = 31, ratio = "9:16", resolution = "720p" })).StatusCode);
         var rule = Rule("Paused") with { Choices = [] };
         var input = new { revision = Guid.Empty, rule };
         var path = url + "/chat";

@@ -141,6 +141,8 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         };
         guide.Revisions.Add(MovieGuideService.CreateInitialRevision(guide, userId, now, request));
         movie.Guide = guide;
+        if (request.OutputSettings?.Voiceover == true)
+            await QuickMovieSpeech.InitializeAsync(db, movie, request.QuickSpeakers, now, cancellationToken);
         db.MovieProjects.Add(movie);
         db.MovieTeamMembers.Add(new MovieTeamMember
         {
