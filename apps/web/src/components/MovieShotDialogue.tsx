@@ -106,7 +106,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
   const label = useLabels();
   const { locale } = useLocale();
   const languageNames = useMemo(() => new Intl.DisplayNames(locale === "ku" ? "ckb" : locale, { type: "language" }), [locale]);
-  const seed = initialLine(shot);
+  const seed = quick ? {text:"",notes:""} : initialLine(shot);
   const [text, setText] = useState(seed.text);
   const [notes, setNotes] = useState(seed.notes);
   const [character, setCharacter] = useState("");
@@ -185,7 +185,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
     {!quick && <p className={picker.instructions}>{label("instructions")}</p>}
     {speech && <div className={style.review}>
       <strong>{speech.nativeApproved ? "Native script approved" : speech.recorded ? "Approved voice takes selected" : "Review before rendering"}</strong>
-      <p>{speech.error ?? (speech.recorded ? "Render uses a silent performance. Hear the approved recordings in the voiced preview and final export."
+      <p>{speech.error ?? (quick && speech.recorded ? "Your approved audio will be added to the final clip." : speech.recorded ? "Render uses a silent performance. Hear the approved recordings in the voiced preview and final export."
         : speech.nativeApproved ? "Keep audio on. The model will perform this script during generation." : "Save a line, review the price and listen before approving it.")}</p>
       {!quick && speech.nativeOffer && <>
         <p><bdi>{speech.dialogue}</bdi> <bdi>{speech.narration}</bdi></p><small>{speech.direction}</small>
@@ -195,7 +195,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
           {speech.nativeApproved ? "Withdraw native approval" : "Approve this script for native speech"}</button>
       </>}
     </div>}
-    <div hidden={quick}>
+    {!quick && <>
     <div className={picker.fields}>
       <label>
         <span>{label("speaker")}</span>
@@ -236,7 +236,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
       </label>
     </div>
     <button type="button" className="movie-workspace-button is-primary" disabled={busy || !catalog?.languages.includes(lang) || !character || !text.trim() || !(start >= 0 && end > start) || (!!shot.durationSeconds && end > shot.durationSeconds)} onClick={() => void operate(save)}>{label("save")}</button>
-    </div>
+    </>}
     {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(i => i+1)}>{label("retry")}</button></p>}
     {!lines && <p role="status">{label("loading")}</p>}
     {lines?.map(l => <section key={l.id} className={picker.line}>
@@ -256,7 +256,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
         }}>{archive === l.id ? "Confirm removal from this shot" : "Remove line"}</button>}
       {archive === l.id && <button type="button" onClick={() => setArchive("")}>{label("cancel")}</button>}
       {l.takes.map(t => <div key={t.id} className={picker.take}>
-        <span>{t.label} · {t.status}{l.selectedTakeId===t.id && " · Selected for video"}</span>
+        <span>{t.label} · {l.selectedTakeId===t.id ? "Selected for video" : t.status}</span>
         {t.assetId && <audio controls preload="none" onEnded={() => setHeard(old => new Set([...old, t.id]))} src={assetFileUrl(t.assetId, true)} aria-label={l.speakerName + " " + t.label} />}
         {t.status === "Succeeded" && !heard.has(t.id) && <small>Listen to the complete take to enable approval.</small>}
         {t.status === "Succeeded" && <button type="button" className="movie-workspace-button is-secondary" disabled={busy || !heard.has(t.id)} onClick={() => void operate(async () => { await api.approveMovieDialogueTake(t.id, { decision: "Approved" }); })}>{label("approve")}</button>}

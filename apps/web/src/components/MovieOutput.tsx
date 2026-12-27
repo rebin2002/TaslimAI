@@ -148,7 +148,9 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
       {track ? <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!!routable&&!busy}/>
         : <p role="alert">Reopen your saved brief to load the dialogue.</p>}
     </>}
-    {!routable && <small>{!menu?"Checking settings…":"Draft saved. This exact output is not available for rendering."}</small>}
+    {!routable && <small>{!menu?"Checking settings…":output?.voiceover?
+      "Draft saved. Voice recording is paused until this video format is available. You can still listen to voice samples in the brief.":
+      "Draft saved. This exact output is not available for rendering."}</small>}
     {available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
       seconds:project.durationSeconds,language:project.language,context:project.additionalInstructions??""}} output={output} menu={menu} ratio={project.aspectRatio}
       accept={()=>setReviewed(true)}/>}

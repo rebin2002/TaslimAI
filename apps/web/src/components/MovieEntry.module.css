@@ -28,3 +28,19 @@
 .row,.tabs {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.55rem}
 .tabs button {flex:1 1 6rem}
 .pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}
+.groups {display:none}
+.steps {display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-block:1rem}
+.steps span {font-size:.86rem;font-weight:650;color:var(--movie-teal)}
+@media (max-width:720px) {
+  .groups {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.2rem;margin-block-end:.72rem}
+  .groups button {border-radius:.5rem;min-height:44px;font-weight:700;font-size:.78rem;overflow-wrap:anywhere;cursor:pointer}
+  .groups button[aria-pressed=true] {background:light-dark(#dcefed,#1e424c);color:light-dark(#08625f,#abe2dc)}
+  .groups + div {display:block;overflow:visible}
+  .groups + div [data-tour=closed],.groups + div [data-tour=open] strong {display:none}
+  .groups + div [data-tour=open] {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:auto;grid-auto-flow:row}
+  .groups + div [data-tour=open] button {width:100%;min-height:40px;white-space:normal;text-align:start}
+}
+.example {padding:clamp(1rem,3vw,2rem);border-radius:1rem;border:1px solid var(--movie-line);background:light-dark(#eff7f7,#192e40)}
+.example span {display:flex;align-items:center;gap:.5rem}
+.example h3 {font-size:clamp(1.2rem,2vw,1.6rem);font-weight:650;letter-spacing:-.02em;margin:.6rem 0}
+.example p {max-width:50ch;font-size:1rem;line-height:1.6;color:light-dark(#335668,#c4d7e4)}

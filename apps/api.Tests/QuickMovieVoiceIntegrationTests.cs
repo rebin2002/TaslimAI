@@ -1,0 +1,110 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Taslim.Api.Domain;
+using Taslim.Api.Assets;
+using Taslim.Api.Files;
+using Microsoft.Extensions.Options;
+using Taslim.Api.Movies;
+using Taslim.Api.Persistence;
+using Xunit;
+
+namespace Taslim.Api.Tests;
+
+public sealed class QuickMovieVoiceIntegrationTests
+{
+    private sealed class Mock : HttpMessageHandler
+    {
+        public int Calls;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("api.elevenlabs.io",request.RequestUri!.Host);
+            Assert.Equal("/v1/text-to-dialogue",request.RequestUri.AbsolutePath);
+            var json = await request.Content!.ReadAsStringAsync(ct);
+            Assert.Contains("Welcome", json);
+            Calls++;
+            var content = new ByteArrayContent(new byte[48000]);
+            content.Headers.ContentType = new("audio/pcm");
+            return new(HttpStatusCode.OK) { Content = content };
+        }
+    }
+
+    private sealed class Fixture : MovieOperationalApiFactory
+    {
+        public readonly Mock Fake = new();
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("ELEVENLABS_API_KEY","test-only");
+            builder.ConfigureServices(services =>
+            {
+                services.PostConfigure<MovieDialogueVoiceOptions>(o=>{o.Enabled=true; o.ProviderKey="runway";});
+                services.AddHttpClient<ElevenMovieVoice>().ConfigurePrimaryHttpMessageHandler(()=>Fake);
+            });
+        }
+    }
+
+    [Fact]
+    public async Task RecordApproveSelectAndReview()
+    {
+        using var factory = new Fixture();
+        using var client = factory.CreateClient();
+        var owner=await MovieOperationalFixtures.RegisterAsync(client, "Local filmmaker");
+        var response=await MovieOperationalFixtures.PostAsync<MovieStudioProjectResponse>(client,"/api/movie-studio/projects",new {
+            workspaceId=owner.PersonalWorkspace.Id, mode="Quick", title="A test",description="A person stands by a sign.",
+            durationSeconds=5,aspectRatio="16:9",style="cinematic",language="en",
+            outputSettings=new {quality="Standard",resolution="720p",audio=false,voiceover=true},
+            quickSpeakers=new[]{new QuickSpeaker("Narrator","eleven:Caleb","en",null,"Welcome back.",0,4900)}
+        });
+        var shot=response.Project.Scenes.Single().Shots.Single();
+        var line=(await client.GetFromJsonAsync<MovieDialogueLineDto[]>($"/api/movie-studio/shots/{shot.Id}/dialogue"))!.Single();
+        var path=$"/api/movie-studio/dialogue/{line.Id}";
+        var quote=await client.GetFromJsonAsync<JsonElement>(path+"/quote");
+        Assert.Equal("eleven:Caleb",quote.GetProperty("castVoiceId").GetString());
+        var queued=await MovieOperationalFixtures.SendWithCsrfAsync(client,HttpMethod.Post,path+"/takes",new {
+          maximumEstimatedUsd=quote.GetProperty("estimatedUsd").GetDecimal(),expectedCastVoiceId="eleven:Caleb"
+        },idempotencyKey:Guid.NewGuid().ToString());
+        Assert.True(queued.IsSuccessStatusCode,await queued.Content.ReadAsStringAsync());
+        using var scope=factory.Services.CreateScope();
+        var db=scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        while(true) {
+          var job=await db.GenerationJobs.AsNoTracking().SingleAsync(timeout.Token);
+          if(job.Status==GenerationJobStatus.Succeeded)break;
+          Assert.True(job.Status is not (GenerationJobStatus.Failed or GenerationJobStatus.Cancelled),$"{job.ErrorCode} calls {factory.Fake.Calls} estimate {job.EstimatedProviderCostUsd}");
+          await Task.Delay(100,timeout.Token);
+        }
+        Assert.Equal(1,factory.Fake.Calls);
+        var take=await db.MovieDialogueTakes.AsNoTracking().SingleAsync();
+        var takePath=$"/api/movie-studio/dialogue/takes/{take.Id}";
+        var approved=await MovieOperationalFixtures.SendWithCsrfAsync(client,HttpMethod.Post,takePath+"/approval",new{decision="Approved"});
+        Assert.True(approved.IsSuccessStatusCode,await approved.Content.ReadAsStringAsync());
+        var selected=await MovieOperationalFixtures.SendWithCsrfAsync(client,HttpMethod.Post,takePath+"/select",null);
+        Assert.True(selected.IsSuccessStatusCode,await selected.Content.ReadAsStringAsync());
+        var review=await QuickMovieSpeech.ReviewAsync(db,response.Project.Id,5,default);
+        Assert.True(review.Recorded,review.Error);
+        Assert.Single(review.Cues!);
+        if (!File.Exists("/usr/bin/ffmpeg")) return;
+        var dir = Directory.CreateTempSubdirectory("quick-voice-publish-");
+        try
+        {
+            var picture = Path.Combine(dir.FullName, "silent.mp4");
+            var config = Options.Create(new MovieFinalAssemblyOptions());
+            var ff = new FfmpegMovieFinalAssemblyExecutor(config);
+            await ff.RunFfmpegAsync(["-loglevel","error","-f","lavfi","-i","color=size=128x96:duration=5","-c:v","mpeg4",picture],default);
+            var video = new MovieVideoProviderOutput("video/mp4", "silent.mp4", new FileInfo(picture).Length,
+                _ => Task.FromResult<Stream>(File.OpenRead(picture)), 5, null, null, null, null, null, null);
+            var movie = await db.MovieProjects.SingleAsync(x => x.Id == response.Project.Id);
+            var final = await QuickMovieSpeech.MixAsync(video, review.Cues!, movie,
+                scope.ServiceProvider.GetRequiredService<IAssetService>(),
+                scope.ServiceProvider.GetRequiredService<IFileStorageService>(), config.Value, 10485760, default);
+            await using var stream = await final.OpenReadAsync(default);
+            Assert.Equal(final.SizeBytes, stream.Length);
+            Assert.True(stream.Length > 0);
+        }
+        finally { dir.Delete(true); }
+    }
+}

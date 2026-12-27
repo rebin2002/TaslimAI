@@ -12,6 +12,7 @@ import { MovieSceneOutline } from "./MovieSceneOutline";
 import { movieNavigationKey, readMovieSceneSelection, saveMovieSceneSelection } from "@/lib/movieSceneSelection";
 import layout from "./MovieScenesWorkspace.module.css";
 import { inLanguage } from "./retail/copy";
+import entry from "./MovieEntry.module.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   AlertCircle,
@@ -112,8 +113,14 @@ function ProjectNavigation({ workspace, activeModule, preview }: {
   const { t } = useLocale();
   return <nav className="movie-workspace-nav" aria-label={t("movieShell.navAria")}>
     <div className="movie-workspace-nav-label">{t("movieShell.projectMap")}</div>
+    {preview && <div className={entry.groups}>
+      {roomGroups.map(group=><button key={group.title} type="button"
+        aria-pressed={group.rooms.some(room=>room===activeModule)}
+        onClick={()=>preview(group.rooms[0])}>{t(`movieBody.group.${group.title}`)}</button>)}
+    </div>}
     <div className={layout.roomGroups}>{roomGroups.map((group) => (
-      <div key={group.title} className={layout.roomGroup} role="group" aria-label={t(`movieBody.group.${group.title}`)}>
+      <div key={group.title} className={layout.roomGroup}
+        data-tour={preview ? (group.rooms.some(room=>room===activeModule)?"open":"closed") : undefined} role="group" aria-label={t(`movieBody.group.${group.title}`)}>
         <strong>{t(`movieBody.group.${group.title}`)}</strong>
         {group.rooms.map((slug) => {
           const item = fullMovieModules.find((room) => room.slug === slug)!;
@@ -161,12 +168,31 @@ export function FullMoviePreview({start,back}:{start:()=>void;back:()=>void}) {
   const { t,languagePackId }=useLocale();
   const copy=inLanguage(languagePackId);
   const [room,setRoom]=useState<ModuleSlug>("overview");
+  const order:ModuleSlug[]=roomGroups.flatMap(group=>[...group.rooms]);
+  const index=order.indexOf(room);
+  const next=order[(index+1)%order.length];
+  const example:Record<ModuleSlug,string>={
+    overview:copy("A photographer catches the last train. Through the window she spots the friend she came to meet.","تلحق مصورة بآخر قطار. من النافذة تلمح صديقتها التي جاءت للقائها.","وێنەگرێک بە دوا شەمەندەفەر دەگات. لە پەنجەرەکەوە ئەو هاوڕێیەی دەبینێت کە بۆ دیداری هاتبوو.","摄影师赶上末班车，却从车窗看到了她要见的朋友。"),
+    "production-kit":copy("Keep the red scarf, brass camera and worn leather bag consistent across shots.","حافظ على الوشاح الأحمر والكاميرا النحاسية والحقيبة الجلدية في كل اللقطات.","شاڵی سوور و کامێرا و جانتای چەرمی لە هەموو گرتەکاندا یەکسان بن.","确保红围巾、黄铜相机和旧皮包在镜头间一致。"),
+    story:copy("The doors close. A familiar wave changes her mind. She reaches for the door.","تغلق الأبواب. ترى تلويحة مألوفة فتغير رأيها وتمد يدها إلى الباب.","دەرگاکان دادەخرێن. ئاماژەیەکی ئاشنا بڕیاری دەگۆڕێت. دەستی بۆ دەرگاکە دەبات.","车门关闭。熟悉的挥手让她改变主意，她伸手去开门。"),
+    cast:copy("Lina, photographer · Soft, hurried delivery. Approve her recording before production.","لينا، مصورة · نبرة هادئة ومستعجلة. اعتمد تسجيلها قبل الإنتاج.","لینا، وێنەگر · بە دەنگێکی هێمن و بەپەلە. پێش بەرهەمهێنان دەنگەکەی پەسەند بکە.","摄影师莉娜 · 语调轻柔而急促。制作前确认录音。"),
+    world:copy("Platform 4 at dusk. Rain on the windows, warm light inside the carriage.","الرصيف الرابع عند الغسق. مطر على الزجاج وإضاءة دافئة في العربة.","سەکۆی چوارەم لە ئێوارەدا. باران لەسەر پەنجەرەکان و ڕووناکی گەرم لە ناو شەمەندەفەر.","黄昏的四号站台，雨打车窗，车厢内灯光温暖。"),
+    team:copy("The director approves performances. The editor compares takes and locks the final cut.","يعتمد المخرج الأداء ويقارن المونتير اللقطات ويثبت النسخة النهائية.","دەرهێنەر ئەدا پەسەند دەکات و مۆنتاژکار گرتەکان بەراورد دەکات.","导演确认表演，剪辑师比较镜次并锁定最终剪辑。"),
+    scenes:copy("Scene 1 · On the platform. Scene 2 · Inside the carriage.","المشهد الأول على الرصيف. المشهد الثاني داخل العربة.","دیمەنی یەکەم لە سەکۆکە. دیمەنی دووەم لە ناو شەمەندەفەر.","场景一 · 站台。场景二 · 车厢内。"),
+    storyboard:copy("Wide view of the station → hand on the glass → a wave through the rain.","لقطة واسعة للمحطة، يد على الزجاج، ثم تلويحة عبر المطر.","وێنەی گشتی وێستگەکە، دەست لەسەر شووشە، ئاماژەیەک لەناو باران.","车站全景 → 玻璃上的手 → 雨中挥手。"),
+    production:copy("Shot 2 · Start on the approved frame. Move slowly toward Lina’s reflection.","اللقطة الثانية · ابدأ بالإطار المعتمد ثم اقترب ببطء من انعكاس لينا.","گرتەی دووەم · لە چوارچێوەی پەسەندکراوەوە دەست پێ بکە و بە هێواشی نزیک ببەوە.","镜头二 · 从确认的画面开始，缓慢推向莉娜的倒影。"),
+    selects:copy("Compare the two performances and choose the take with the clearest reaction.","قارن الأداءين واختر اللقطة التي تظهر رد الفعل بوضوح.","هەردوو ئەداکە بەراورد بکە و گرتەی ڕوونتر هەڵبژێرە.","比较两次表演，选择反应最清晰的一次。"),
+    edit:copy("Hold the close-up for one beat before cutting to the platform.","تريّث لحظة في اللقطة القريبة قبل الانتقال إلى الرصيف.","پێش گواستنەوە بۆ سەکۆکە کەمێک لە گرتەی نزیکدا بمێنەوە.","特写停留片刻后再切回站台。"),
+    audio:copy("Bring down the train noise under Lina’s approved dialogue.","اخفض ضجيج القطار أثناء حوار لينا المعتمد.","لە کاتی دیالۆگی پەسەندکراوی لینادا دەنگی شەمەندەفەرەکە کەم بکەوە.","莉娜的对白响起时降低列车噪声。"),
+    qc:copy("Check voice timing, subtitle readability and the red scarf in every shot.","راجع توقيت الصوت ووضوح الترجمة والوشاح الأحمر في كل لقطة.","کاتی دەنگ و ڕوونی ژێرنووس و شاڵە سوورەکە لە هەر گرتەیەک بپشکنە.","逐镜检查配音时间、字幕可读性和红围巾。"),
+    exports:copy("Review the final 16∶9 movie and download the approved version.","راجع الفيلم النهائي بنسبة 16∶9 ونزّل النسخة المعتمدة.","فیلمی کۆتایی بە ڕێژەی 16∶9 ببینە و وەشانی پەسەندکراو دابگرە.","检查最终的 16∶9 影片并下载确认版本。"),
+  };
   return <div className="movie-studio-page movie-full-workspace">
     <header className="movie-workspace-header ui-hero">
       <button type="button" className="movie-workspace-button is-secondary" onClick={back}><ArrowLeft size={14}/>{t("movie.quick")}</button>
       <div className="movie-workspace-heading">
         <div>
-          <span className="movie-workspace-kicker">{t("movieBody.quick.preview")}</span>
+          <span className="movie-workspace-kicker">{copy("Workspace preview","معاينة مساحة العمل","پێشبینینی شوێنی کار","工作区预览")}</span>
           <h1>{t("movie.full")}</h1>
           <p>{copy("Explore the project map before you start. No project is saved and no credits are used.",
           "استكشف خريطة المشروع قبل البدء. لن يتم حفظ مشروع أو استهلاك رصيد.",
@@ -181,9 +207,26 @@ export function FullMoviePreview({start,back}:{start:()=>void;back:()=>void}) {
     <div className="movie-workspace-layout">
       <ProjectNavigation activeModule={room} preview={setRoom}/>
       <section className="movie-workspace-main" aria-live="polite">
-        <span className="movie-workspace-kicker">{t(`movieModule.${room}.eyebrow`)}</span>
-        <h2>{t(`movieModule.${room}.title`)}</h2>
-        <p>{t(`movieModule.${room}.description`)}</p>
+        <div className="movie-module-heading">
+          <div>
+            <span className="movie-workspace-kicker">{t(`movieModule.${room}.eyebrow`)}</span>
+            <h2>{t(`movieModule.${room}.title`)}</h2>
+            <p>{t(`movieModule.${room}.description`)}</p>
+          </div>
+        </div>
+        <article className={entry.example}>
+          <span className="movie-workspace-kicker"><Clapperboard size={15}/>
+            {copy("Example project","مشروع تجريبي","پڕۆژەی نموونە","示例项目")}
+          </span>
+          <h3>{copy("The Last Train","آخر قطار","دوا شەمەندەفەر","末班车")}</h3>
+          <p>{example[room]}</p>
+        </article>
+        <div className={entry.steps}>
+          <span dir="ltr">{index+1} / {order.length}</span>
+          <button type="button" className="movie-workspace-button is-secondary" onClick={()=>setRoom(next)}>
+            {copy("Next","التالي","دواتر","下一步")} · {t(`movieModule.${next}.label`)}
+          </button>
+        </div>
       </section>
     </div>
   </div>;
