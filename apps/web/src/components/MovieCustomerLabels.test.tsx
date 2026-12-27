@@ -19,15 +19,15 @@ vi.mock("@/lib/api", () => ({ api: {
 function checkVisibleCopy(host: HTMLElement) {
   const labels = Array.from(host.querySelectorAll("[label], [aria-label], [title]"),
     e => [e.getAttribute("label"), e.getAttribute("aria-label"), e.getAttribute("title")].join(" "));
-  expect([host.textContent, ...labels].join(" ")).not.toMatch(/eleven|runway|magi[- ]?2|seedance|\bmodel\b|نموذج|مۆدێل|模型/i);
+  expect([host.textContent, ...labels].join(" ")).not.toMatch(/automatic sound|eleven|runway|magi[- ]?2|seedance|\bmodel\b|نموذج|مۆدێل|模型/i);
 }
 
 it.each([
-  ["en", "Automatic sound", "Character voices"],
-  ["ar", "صوت تلقائي", "أصوات الشخصيات"],
-  ["ku", "دەنگی خۆکار", "دەنگی کەسایەتییەکان"],
-  ["zh-CN", "自动配声", "角色配音"],
-])("uses the same customer labels in the sound tabs and summary in %s", async (pack, automatic, cast) => {
+  ["en", "Silent", "Character voices"],
+  ["ar", "صامت", "أصوات الشخصيات"],
+  ["ku", "بێدەنگ", "دەنگی کەسایەتییەکان"],
+  ["zh-CN", "静音", "角色配音"],
+])("uses the same customer labels in the sound tabs and summary in %s", async (pack, silent, cast) => {
   state.pack = pack;
   state.available = true;
   const host = document.createElement("div");
@@ -45,8 +45,8 @@ it.each([
   };
   try {
     await render(false);
-    expect(host.querySelector("[aria-live]")?.textContent).toContain(automatic);
-    expect(Array.from(host.querySelectorAll("button[aria-pressed=true]"), b => b.textContent)).toContain(automatic);
+    expect(host.querySelector("[aria-live]")?.textContent).toContain(silent);
+    expect(Array.from(host.querySelectorAll("button[aria-pressed=true]"), b => b.textContent)).toContain(silent);
     checkVisibleCopy(host);
     const button = Array.from(host.querySelectorAll("button")).find(b => b.textContent === cast)!;
     await act(async () => button.click());

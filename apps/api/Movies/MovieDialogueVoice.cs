@@ -686,6 +686,9 @@ public sealed class MovieDialogueProductionService(
         var decision = request.Decision?.Trim() ?? string.Empty;
         if (decision is not (MovieDialogueApprovalDecisions.Approved or MovieDialogueApprovalDecisions.Rejected) || request.Comment?.Length > 4_000)
             throw new MovieDialogueValidationException("MOVIE_DIALOGUE_APPROVAL_INVALID", "Choose an approval decision and keep the comment within 4,000 characters.");
+        if (decision == MovieDialogueApprovalDecisions.Approved && take.DialogueLine.MovieShotId != null
+            && (take.DurationMilliseconds is not > 0 || take.DurationMilliseconds > take.DialogueLine.EndMilliseconds - take.DialogueLine.StartMilliseconds))
+            throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TOO_LONG", "This recording does not fit the line. Increase the time or shorten the dialogue.");
         if (!MovieDialogueTakeLifecycle.CanApprove(take.Status)) throw new MovieDialogueValidationException("MOVIE_DIALOGUE_TAKE_NOT_REVIEWABLE", "Only a completed dialogue take can be approved.");
         if (decision == MovieDialogueApprovalDecisions.Approved) await EnsureReadyOutputAsync(take, cancellationToken);
         var now = DateTime.UtcNow;

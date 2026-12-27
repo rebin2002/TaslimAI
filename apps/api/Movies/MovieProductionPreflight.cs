@@ -420,11 +420,11 @@ public sealed class MovieProductionPreflightService(
         if (MovieOutputProfile.Find(provider.Key) != null)
             checks.Add(new MovieProductionPreflightCheckDto("scene_route", "Scene direction", true, false,
                 SceneDirection(sceneKind, route.VoiceSync && speech.Recorded)));
-        var speechError = speech.Error ?? (speech.NativeApproved && (!request.GenerateAudio || MovieOutputProfile.Find(provider.Key) == null)
-            ? "Turn on automatic sound or approve a recording in Dialogue." : null);
+        var speechError = speech.Error ?? (request.GenerateAudio
+            ? "Use Dialogue for speech and the sound editor for effects." : null);
         if (speechError != null || speech.Revision != null)
             checks.Add(new MovieProductionPreflightCheckDto("dialogue_approval", "Dialogue approval", speechError == null, true,
-                speechError ?? (speech.Recorded ? "Approved recordings will play in the voiced preview and final export." : "Script approved. Speech will be created with the video.")));
+                speechError ?? "Approved recordings will play in the voiced preview and final export."));
         var (promptFits, providerText) = MovieProductionPrompt.Prepare(provider, shot,
             shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview, request.GenerateAudio, speech);
         var promptLimitMessage = provider.SupportsProductionShotPrompt

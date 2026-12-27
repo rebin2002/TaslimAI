@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import dynamic from "next/dynamic";
 import entry from "./MovieEntry.module.css";
 import { newSpeaker, QuickVoices, speakersReady } from "./QuickVoices";
 import type { QuickSpeaker } from "@/lib/movieOutput";
+import { extractDialogue, mentionsSpeech, requiredSeconds, suggestLines, type Excerpt } from "@/lib/dialoguePlan";
+import { DialogueTiming } from "./DialogueTiming";
 import { inLanguage } from "./retail/copy";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -16,7 +18,7 @@ import { DirectorCheck, MovieSettings, QuickReview, useMovieOptions } from "./Mo
 import { briefOutput, defaults, eligible, type Output } from "@/lib/movieOutput";
 import { SavedMovies } from "@/components/SavedMovies";
 import { useLocale } from "@/components/LocaleProvider";
-import { ApiError, api, type GenerationJob, type MovieProject, type MovieProviderReadiness, type Project } from "@/lib/api";
+import { ApiError, api, type GenerationJob, type MovieCastVoiceCatalog, type MovieProject, type MovieProviderReadiness, type Project } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
 import {
   isMovieQuickJobTerminal,
@@ -148,11 +150,16 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const [fullTitle, setFullTitle] = useState("");
   const [fullError, setFullError] = useState("");
   const starting = useRef(false);
-  const [output,setOutput]=useState<Output>(initial?.outputSettings ?? defaults);
+  const [options,setOutput]=useState<Output>({...initial?.outputSettings??defaults,audio:false});
   const copyText=inLanguage(useLocale().languagePackId);
-  const voiced=mode==="Quick" && !!output.voiceover;
-  const [speakers,setSpeakers]=useState<QuickSpeaker[]>(()=>initial?.outputSettings?.voiceover ?
-    [newSpeaker(initial.language,initial.durationSeconds)] : []);
+  const [manual,setManual]=useState<QuickSpeaker[]|null>(initial?.outputSettings?.voiceover ?
+    [newSpeaker(initial.language,initial.durationSeconds)] : null);
+  const [catalog,setCatalog]=useState<MovieCastVoiceCatalog>();
+  const [catalogDown,setCatalogDown]=useState(false);
+  const [director,setDirector]=useState<{source:string;lines:Excerpt[]}>();
+  const [confirmed,setConfirmed]=useState("");
+  const [silentSource,setSilentSource]=useState("");
+  const fullTransfer=useRef<string | null>(null);
   const modeTabRefs = useRef<Record<MovieMode, HTMLButtonElement | null>>({ Quick: null, Full: null });
   const [projects, setProjects] = useState<Project[]>([]);
   const [provider, setProvider] = useState<MovieProviderReadiness | null>(null);
@@ -166,7 +173,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     let live=true;
     void api.getMovieShotDialogue(sourceShot).then(lines=>{
       if(!live || !lines.length)return;
-      setSpeakers(lines.map(l=>{
+      setManual(lines.map(l=>{
         const actor=initial.characters.find(c=>c.id===l.movieCharacterId);
         return {name:l.speakerName,language:l.language,dialect:actor?.speechDialect??"",voice:actor?.castVoiceId??"",
           text:l.text,startMilliseconds:l.startMilliseconds,endMilliseconds:l.endMilliseconds};
@@ -184,12 +191,77 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
 
   const [quickCamera,setQuickCamera]=useState(initial?.guide?.cameraLanguage??"");
   const camera = quickCamera;
-  const quickLimit = Math.max(0,...(menu?.options.map(item=>item.maximum)??[]));
+  const source=form.description+"\n"+form.additionalInstructions;
+  const found=useMemo(()=>{
+    if (director?.source===source) return director.lines;
+    return extractDialogue(source);
+  },[source,director]);
+  const hasVoice=!!found.length || !!manual?.length;
+  const voiced=mode==="Quick" && silentSource!==source && (!!options.voiceover || hasVoice);
+  const output={...options,voiceover:voiced,audio:false};
+  const needsVoiceList=!!found.length || voiced;
+  useEffect(()=>{
+    if (!needsVoiceList || catalog || catalogDown) return;
+    let live=true;
+    void api.getMovieCastVoices().then(data=>{if(live)setCatalog(data);}).catch(()=>{if(live)setCatalogDown(true);});
+    return ()=>{live=false;};
+  },[needsVoiceList,catalog,catalogDown]);
+  const suggested=useMemo(()=>suggestLines(found,duration,form.language,source,catalog),[found,duration,form.language,source,catalog]);
+  // Selecting Character voices before pasting a script creates a blank row, not an edit.
+  const speakers=manual && (!suggested.length || manual.some(l=>l.name || l.text || l.voice)) ? manual : suggested;
+  const speechHint=!!found.length || mentionsSpeech(source);
+  const decision=JSON.stringify([source,voiced,speakers.map(l=>[l.name,l.text])]);
+  const scriptDiffers=voiced && found.length>0 && (found.length!==speakers.length ||
+    found.some((l,i)=>l.text!==speakers[i]?.text));
+  const needsDecision=scriptDiffers || (!voiced && speechHint);
+  const dialogueReady=(!needsDecision || confirmed===decision) &&
+    (!voiced || (!copying && catalog?.eleven && speakersReady(speakers,duration) &&
+      speakers.every(l=>catalog.languages.includes(l.language) && catalog.voices.some(v=>v.id===l.voice) &&
+        (!l.dialect || catalog.dialects?.[l.language]?.includes(l.dialect)))));
+  const quickLimit = Math.min(30,Math.max(0,...(menu?.options.map(item=>item.maximum)??[])));
+  function chooseOutput(next:Output) {
+    if(next.voiceover!==output.voiceover){
+      setSilentSource(next.voiceover?"":source);
+      setConfirmed("");
+    }
+    setOutput({...next,audio:false});
+  }
+
+  async function continueFull() {
+    if(!workspace || working || starting.current)return;
+    if(!form.title.trim() || form.description.trim().length<3){
+      setError("Add a title and description first.");
+      document.getElementById("movie-new-brief")?.focus();
+      return;
+    }
+    const script=speakers.map(l=>l.name+": "+l.text).join("\n");
+    const notes=script.length<=4000?script:"";
+    const extra=[form.additionalInstructions,notes?"":script].filter(Boolean).join("\n");
+    if(extra.length>8000 || requiredSeconds(speakers)>7200) {
+      setError("This script exceeds the Full Movie brief limit. Save the script separately before moving to Full Movie.");
+      return;
+    }
+    setError(""); starting.current=true;setWorking(true);
+    try {
+      if(!fullTransfer.current) fullTransfer.current=(await api.startFullMovie({workspaceId:workspace.id,title:form.title.trim()})).project.id;
+      const id=fullTransfer.current;
+      const current=await api.fullMovieSettings(id);
+      await api.saveFullMovieSettings(id,{...current,description:form.description,style:form.style,
+        language:form.language,aspectRatio:form.aspectRatio,projectId:form.projectId||null,
+        durationSeconds:Math.max(duration,requiredSeconds(speakers)),additionalInstructions:extra||null,
+        soundAndNarration:notes,cameraLanguage:camera,outputSettings:null});
+      router.push('/create/movie/'+id+'/overview');
+    } catch(cause) {
+      setError(cause instanceof Error?cause.message:t("movie.error"));
+      starting.current=false;setWorking(false);
+    }
+  }
+
   const selection=eligible(menu,output,mode==="Quick"?duration:undefined,form.aspectRatio);
   const scopeKey=JSON.stringify([mode,duration,form.description,form.additionalInstructions,camera,form.language,voiced?speakers:null]);
   const [checked,setChecked]=useState("");
   function setLength(seconds:number){
-    if(mode==="Quick" && seconds>=4) setSpeakers(items=>items.map(l=>l.endMilliseconds===duration*1000 && l.startMilliseconds<seconds*1000?
+    if(mode==="Quick" && seconds>=4) setManual(items=>items && items.map(l=>l.endMilliseconds===duration*1000 && l.startMilliseconds<seconds*1000?
       {...l,endMilliseconds:seconds*1000}:l));
     setDuration(seconds);
   }
@@ -239,7 +311,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
       return;
     }
     if (!workspace || !shouldSubmitMovieQuickGeneration(working, job)) return;
-    if(voiced && (copying || !speakersReady(speakers,duration)))return;
+    if(!dialogueReady)return;
     setWorking(true);
     setError("");
     try {
@@ -273,7 +345,8 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   }
 
   function reset() {
-    setQuickCamera(""); setSpeakers([]); setChecked(""); setOutput(defaults);
+    setQuickCamera(""); setManual(null); setChecked(""); setOutput(defaults);
+    setConfirmed("");setSilentSource("");setDirector(undefined);fullTransfer.current=null;
     setSaved(null);
     setJob(null);
     setError("");
@@ -282,8 +355,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
 
   // Derived from the same guard createMovie applies, so the control and the handler can never
   // disagree about whether a brief is already generating.
-  const canSubmit = shouldSubmitMovieQuickGeneration(working, job) &&
-    (!voiced || (!copying && speakersReady(speakers,duration)));
+  const canSubmit = shouldSubmitMovieQuickGeneration(working, job) && dialogueReady;
 
   // The quick-result poll reads one frame at a time and every scheduling choice comes from
   // nextMovieQuickPoll, so the loop terminates on a terminal frame, on a detail read that reports
@@ -367,7 +439,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     {mode==="Quick" && <header className="movie-studio-header ui-hero"><div className="movie-studio-header-copy"><div className="movie-breadcrumb"><span>01</span><span className="movie-breadcrumb-line" />{t("movie.eyebrow")}</div><h1>{t("movie.title")}</h1><p>{t("movie.subtitle")}</p></div><div className="movie-header-emblem" aria-hidden="true"><Film size={23} /><span>STORY / MOTION</span></div></header>}
     {mode==="Quick" && workspace && <SavedMovies workspaceId={workspace.id} />}
     <form className={mode==="Full" ? entry.start : "movie-creation-layout"} onSubmit={createMovie}>
-      <section className="movie-brief-card" id="movie-brief-panel" role="tabpanel" aria-labelledby={`movie-mode-tab-${mode.toLowerCase()}`}><div className="movie-card-topline"><span>{t("movie.workspaceEyebrow")}</span><a href="#saved-movies-heading">{t("movieLibrary.saved")}</a></div><div className="movie-mode-switch" role="tablist" aria-label={t("movie.workflowLabel")}><button id="movie-mode-tab-quick" type="button" role="tab" aria-selected={mode === "Quick"} aria-controls="movie-brief-panel" tabIndex={mode === "Quick" ? 0 : -1} ref={(element) => { modeTabRefs.current.Quick = element; }} className={mode === "Quick" ? "is-active" : ""} disabled={working} onClick={() => showWorkspace("Quick",false)} onKeyDown={(event) => handleModeKeyDown(event, "Quick")}><WandSparkles size={17} /><span><strong>{t("movie.quick")}</strong><small>{t("movieBody.quick.oneBrief")}</small></span><Check size={14} className="movie-mode-check" /></button><button id="movie-mode-tab-full" type="button" role="tab" aria-selected={mode === "Full"} aria-controls="movie-brief-panel" tabIndex={mode === "Full" ? 0 : -1} ref={(element) => { modeTabRefs.current.Full = element; }} className={mode === "Full" ? "is-active" : ""} disabled={working} onClick={() => showWorkspace("Full")} onKeyDown={(event) => handleModeKeyDown(event, "Full")}><Clapperboard size={17} /><span><strong>{t("movie.full")}</strong><small>{t("movieBody.quick.planProduction")}</small></span><Check size={14} className="movie-mode-check" /></button></div>
+      <section className={"movie-brief-card "+entry.briefFields} id="movie-brief-panel" role="tabpanel" aria-labelledby={`movie-mode-tab-${mode.toLowerCase()}`}><div className="movie-card-topline"><span>{t("movie.workspaceEyebrow")}</span><a href="#saved-movies-heading">{t("movieLibrary.saved")}</a></div><div className="movie-mode-switch" role="tablist" aria-label={t("movie.workflowLabel")}><button id="movie-mode-tab-quick" type="button" role="tab" aria-selected={mode === "Quick"} aria-controls="movie-brief-panel" tabIndex={mode === "Quick" ? 0 : -1} ref={(element) => { modeTabRefs.current.Quick = element; }} className={mode === "Quick" ? "is-active" : ""} disabled={working} onClick={() => showWorkspace("Quick",false)} onKeyDown={(event) => handleModeKeyDown(event, "Quick")}><WandSparkles size={17} /><span><strong>{t("movie.quick")}</strong><small>{t("movieBody.quick.oneBrief")}</small></span><Check size={14} className="movie-mode-check" /></button><button id="movie-mode-tab-full" type="button" role="tab" aria-selected={mode === "Full"} aria-controls="movie-brief-panel" tabIndex={mode === "Full" ? 0 : -1} ref={(element) => { modeTabRefs.current.Full = element; }} className={mode === "Full" ? "is-active" : ""} disabled={working} onClick={() => showWorkspace("Full")} onKeyDown={(event) => handleModeKeyDown(event, "Full")}><Clapperboard size={17} /><span><strong>{t("movie.full")}</strong><small>{t("movieBody.quick.planProduction")}</small></span><Check size={14} className="movie-mode-check" /></button></div>
         {mode === "Full" ? <div className={entry.titleOnly}>
           <label className="movie-field">
             <span>{t("movie.titleLabel")}</span>
@@ -385,23 +457,44 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
           {fullError && <div className="form-error" role="alert">{fullError}</div>}
         </div> : <>
         <div className="movie-section-heading"><span className="movie-step-index">01</span><div><p className="section-eyebrow">{t("movie.briefEyebrow")}</p><h2>{t("movieBody.quick.focused")}</h2></div></div>
-        <label className="movie-field"><span>{t("movie.titleLabel")}</span><input id="movie-new-brief" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
-        <label className="movie-field movie-field-large"><span>{t("movie.descriptionLabel")}</span><textarea value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder={t("movie.descriptionPlaceholder")} rows={6} maxLength={8000} required /><small>{form.description.length}/8000</small></label>
+        <label className="movie-field"><span>{t("movie.titleLabel")}</span><input id="movie-new-brief" dir="auto" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
+        <label className="movie-field movie-field-large"><span>{t("movie.descriptionLabel")}</span><textarea dir="auto" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder={t("movie.descriptionPlaceholder")} rows={6} maxLength={8000} required /><small>{form.description.length}/8000</small></label>
         <div className="movie-control-grid"><label className="movie-field"><span>{t("movie.duration")}</span><div className="movie-input-with-suffix"><input type="number" min={mode==="Quick" && quickLimit ? 4 : 1}
           max={mode==="Quick" && quickLimit ? quickLimit : movieModeDurationLimit(mode)} value={duration||""} onChange={(event) => {
             if(voiced) setLength(Number(event.target.value));
             else setDuration(Number(event.target.value));
           }} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item} disabled={mode==="Quick" && !!quickLimit && !eligible(menu,{},undefined,item).length}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
         <MovieSettings menu={menu} value={output} ratio={form.aspectRatio} locked={working}
-          seconds={duration} onSeconds={setLength} onChange={setOutput}/>
+          seconds={duration} onSeconds={setLength} onChange={o=>setOutput({...options,quality:o.quality,resolution:o.resolution})}/>
         <CameraMovement value={quickCamera} onChange={setQuickCamera} disabled={working}/>
         <QuickVoices value={output} seconds={duration} language={form.language}
-          lines={speakers} onLines={setSpeakers} locked={working||copying} onChange={setOutput}/>
+          lines={speakers} onLines={setManual} catalog={catalog??null} locked={working||copying} onChange={chooseOutput}>
+          {voiced && catalogDown && <button type="button" onClick={()=>setCatalogDown(false)}>{copyText("Retry loading voices","أعد تحميل الأصوات","دەنگەکان دووبارە باربکەوە","重新加载声音")}</button>}
+          {voiced && !!found.length && <small>{copyText(
+            "Dialogue found. Check the speakers, languages and words. The same character keeps the same voice.",
+            "تم العثور على حوار. راجع الشخصيات واللغات والنص. تحتفظ كل شخصية بصوتها.",
+            "دیالۆگ دۆزرایەوە. کەسایەتی و زمان و دەق بپشکنەوە. هەر کەسایەتییەک دەنگی خۆی دەپارێزێت.",
+            "已识别对白。请检查角色、语言和台词。同一角色沿用同一声音。")} · {found.length}</small>}
+          {needsDecision && <div className={entry.timing}>
+            {scriptDiffers && <button type="button" onClick={()=>{setManual(null);setConfirmed("");}}>
+              {copyText("Restore lines from prompt","استرجع الحوار من الوصف","گەڕاندنەوەی ڕستەکانی وەسف","恢复原文台词")}</button>}
+            <label className={entry.toggle}><input type="checkbox" checked={confirmed===decision}
+              onChange={e=>setConfirmed(e.target.checked?decision:"")}/>
+              {voiced ? copyText("Use only the edited lines below for speech.","استخدم فقط الجمل المعدّلة أدناه.","تەنیا ڕستە دەستکاریکراوەکانی خوارەوە بەکاربهێنە.","仅使用下方编辑后的台词。"):
+              copyText("My prompt may contain dialogue. Leave out all speech.","قد يتضمن الوصف حواراً. احذف كل الكلام.","لەوانەیە وەسفەکەم دیالۆگی تێدا بێت. هەموو قسەکان لاببە.","描述可能包含对白。确认不生成人声。")}</label>
+          </div>}
+          {voiced && <DialogueTiming lines={speakers} seconds={duration} workspace={workspace?.id}
+            limit={quickLimit||30} edit={setManual} extend={setLength} full={()=>void continueFull()}/>}
+        </QuickVoices>
         <label className="movie-field"><span>{t("movie.project")}</span><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}><option value="">{t("movie.noProject")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><small>{t("movie.projectHint")}</small></label>
-        <label className="movie-field"><span>{t("movie.instructions")}</span><textarea value={form.additionalInstructions} onChange={(event) => setForm({ ...form, additionalInstructions: event.target.value })} placeholder={t("movie.instructionsPlaceholder")} rows={3} maxLength={8000} /></label>
+        <label className="movie-field"><span>{t("movie.instructions")}</span><textarea dir="auto" value={form.additionalInstructions} onChange={(event) => setForm({ ...form, additionalInstructions: event.target.value })} placeholder={t("movie.instructionsPlaceholder")} rows={3} maxLength={8000} /></label>
         {workspace && <DirectorCheck input={{scope:mode,workspaceId:workspace.id,seconds:duration,prompt:form.description,
           context:cameraContext(camera,form.additionalInstructions,...(voiced ? speakers.map(l=>l.name+" ("+l.startMilliseconds+"–"+l.endMilliseconds+" ms) "+l.text) : [])),language:form.language}} menu={menu} output={output} ratio={form.aspectRatio}
           disabled={working} accept={()=>setChecked(scopeKey)}
+          onAdvice={answer=>{
+            if(answer.dialogue?.length && answer.dialogue.length>extractDialogue(form.description).length)
+              setDirector({source,lines:[...answer.dialogue,...extractDialogue(form.additionalInstructions)]});
+          }}
           apply={(seconds,description)=>{setLength(seconds);setForm(f=>({...f,description}));}}/>}
         {menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
         {error && <div className="form-error"><XCircle size={15} /> {error}</div>}<div className="movie-submit-row"><span>{menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : voiced ? copyText("Save & review voices","حفظ ومراجعة الأصوات","پاشەکەوتکردن و پێداچوونەوەی دەنگەکان","保存并审核配音") : t("movie.createQuick")}</button></div>

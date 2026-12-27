@@ -425,7 +425,7 @@ function ProductionShotCard({ menu, settings, change, movie, item, busyKey, subm
   const [checked,setChecked] = useState("");
   const ready = !useProfiles || (menu?.managed && eligible(menu,settings,seconds,movie.aspectRatio).length>0 && checked===checkKey);
   const renderIntent = useProfiles
-    ? {targetResolution:settings.resolution, qualityTier:settings.quality, generateAudio:settings.audio}
+    ? {targetResolution:settings.resolution, qualityTier:settings.quality, generateAudio:false}
     : productionIntentForTier(selectedTier);
   const renderTarget = { shotId: shot.id, sourceVersionId: item.motion?.id ?? "", previousRenderId: item.render?.id ?? null, ...renderIntent };
   const savedRender = useSyncExternalStore(submitRender.subscribe, () => submitRender.status(renderTarget), () => "none");

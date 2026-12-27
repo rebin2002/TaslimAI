@@ -130,7 +130,9 @@ public sealed class MovieDialogueVoiceTests
         });
         await db.SaveChangesAsync();
         shot.NativeSpeechApproval = (await Read()).NativeOffer;
-        Assert.True((await Read()).NativeApproved);
+        Assert.False((await Read()).NativeApproved);
+        Assert.Null((await Read()).NativeOffer);
+        Assert.NotNull((await Read()).Error);
         shot.Dialogue = "Mara: Already?";
         Assert.False((await Read()).NativeApproved);
         shot.Dialogue = "Mara: Back so soon?";
@@ -168,6 +170,14 @@ public sealed class MovieDialogueVoiceTests
         Assert.True(approved.Recorded, approved.Error);
         Assert.NotNull(approved.Revision);
         Assert.Contains(line.Text, approved.Direction);
+        movie.Mode = MovieProjectModes.Full;
+        shot.Dialogue = "Mara: “بەڕاستی؟” Aram: “بەڵێ.”";
+        Assert.Contains("remaining dialogue", (await Read()).Error);
+        shot.Dialogue = line.Text;
+        take.DurationMilliseconds = 1001;
+        await db.SaveChangesAsync();
+        Assert.Contains("does not fit", (await Read()).Error);
+        take.DurationMilliseconds = 1000;
         actor.SpeechDialect = "Erbil Sorani";
         await db.SaveChangesAsync();
         Assert.NotNull((await Read()).Error);
