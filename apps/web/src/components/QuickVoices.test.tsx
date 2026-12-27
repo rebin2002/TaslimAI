@@ -43,6 +43,9 @@ it("keeps the video quote locked until listening, approval and selection are com
   const button=(label:string)=>Array.from(host.querySelectorAll("button")).find(b=>b.textContent?.includes(label));
   try {
     await act(async()=>root.render(<QuickReview project={movie} checked started={vi.fn()}/>));
+    expect(host.textContent).toContain("Character voices");
+    expect(host.textContent).toContain("Review your dialogue");
+    expect(host.textContent).not.toMatch(/eleven|magi[- ]?2|runway/i);
     expect(button("Review cost")).toBeUndefined();
     expect(button("Approve voice take")?.disabled).toBe(true);
     await act(async()=>{host.querySelector("audio")!.dispatchEvent(new Event("ended"));});

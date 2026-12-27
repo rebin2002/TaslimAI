@@ -88,7 +88,7 @@ function CameraGallery({value,onChange,title,dismiss}:Props & {title:string;dism
       <div className={s.tools}>
         <button type="button" aria-pressed={choice==="auto"} onClick={()=>setChoice("auto")}><Sparkles size={15}/>{auto}</button>
         <button type="button" aria-pressed={choice==="custom"} onClick={()=>setChoice("custom")}><PencilLine size={15}/>{customLabel}</button>
-        <small>{l("Select a move to preview it. The final shot may vary by model.","اختر حركة لمعاينتها. قد تختلف النتيجة حسب النموذج.","جوڵەیەک هەڵبژێرە بۆ پێشبینین. ئەنجامەکە بە پێی مۆدێل دەگۆڕێت.","选择运镜查看预览。实际效果因模型而异。")}</small>
+        <small>{l("Select a move to preview it. The final shot may look different.","اختر حركة لمعاينتها. قد تختلف اللقطة النهائية.","جوڵەیەک هەڵبژێرە بۆ پێشبینین. لەوانەیە گرتەی کۆتایی جیاواز بێت.","选择运镜查看预览。最终效果可能有所不同。")}</small>
       </div>
       {choice==="custom" && <textarea className={s.custom} dir="auto" aria-label={l("Custom movement","حركة مخصّصة","جوڵەی تایبەت","自定义运镜")}
         placeholder={l("Describe how the camera should move","صِف حركة الكاميرا","جوڵەی کامێرا وەسف بکە","描述镜头如何移动")}

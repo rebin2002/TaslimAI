@@ -14,6 +14,18 @@ namespace Taslim.Api.Tests;
 public sealed class MovieOutputTests
 {
     [Fact]
+    public void Scene_confirmation_shows_the_scene_and_only_discloses_recording_use_for_sync()
+    {
+        Assert.Equal("Detected dialogue.", MovieProductionPreflightService.SceneDirection("dialogue", false));
+        var synced = MovieProductionPreflightService.SceneDirection("dialogue", true);
+        Assert.StartsWith("Detected dialogue.", synced);
+        Assert.Contains("sent to the video service", synced);
+        Assert.Contains("first frame", synced);
+        Assert.Contains("Check timing", synced);
+        Assert.DoesNotContain("MAGI", synced, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Quick_movement_is_separate_from_the_brief_and_voice_and_can_be_cleared()
     {
         var movie = new MovieProject { Description = "Evening street.", AdditionalInstructions = "Warm light.",

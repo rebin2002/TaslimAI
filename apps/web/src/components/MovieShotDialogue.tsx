@@ -4,6 +4,7 @@ import { movieShotLabel } from "@/lib/movieShotTitle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ShotSpeech, type MovieCastVoiceCatalog, type MovieDialogueLine, type MovieProject, type MovieShot } from "@/lib/api";
 import { useLocale } from "./LocaleProvider";
+import { savedVoiceLabel } from "./movieSoundLabels";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { assetFileUrl } from "@/lib/apiBase";
 import { MovieVoicedPreview } from "./MovieVoicedPreview";
@@ -104,7 +105,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
 }) {
   const quick = movie.mode === "Quick";
   const label = useLabels();
-  const { locale } = useLocale();
+  const { locale, languagePackId } = useLocale();
   const languageNames = useMemo(() => new Intl.DisplayNames(locale === "ku" ? "ckb" : locale, { type: "language" }), [locale]);
   const seed = quick ? {text:"",notes:""} : initialLine(shot);
   const [text, setText] = useState(seed.text);
@@ -184,15 +185,15 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
   return <div className={picker.editor}>
     {!quick && <p className={picker.instructions}>{label("instructions")}</p>}
     {speech && <div className={style.review}>
-      <strong>{speech.nativeApproved ? "Native script approved" : speech.recorded ? "Approved voice takes selected" : "Review before rendering"}</strong>
+      <strong>{speech.nativeApproved ? "Script approved" : speech.recorded ? "Approved voice takes selected" : "Review before rendering"}</strong>
       <p>{speech.error ?? (quick && speech.recorded ? "Your approved audio will be added to the final clip." : speech.recorded ? "Render uses a silent performance. Hear the approved recordings in the voiced preview and final export."
-        : speech.nativeApproved ? "Keep audio on. The model will perform this script during generation." : "Save a line, review the price and listen before approving it.")}</p>
+        : speech.nativeApproved ? "Keep sound on. Speech will be created with the video." : "Save a line, review the price and listen before approving it.")}</p>
       {!quick && speech.nativeOffer && <>
         <p><bdi>{speech.dialogue}</bdi> <bdi>{speech.narration}</bdi></p><small>{speech.direction}</small>
-        <p>Optional native speech uses the video model. No separate voice fee. You cannot hear or lock the exact performance before paying for video.</p>
+        <p>Automatic speech is included in the video price. You cannot preview or lock the voice before paying for the video.</p>
         <button type="button" className="movie-workspace-button is-secondary" disabled={busy}
           onClick={() => void operate(async () => { await api.approveNative(shot.id, speech.nativeOffer!, !speech.nativeApproved); })}>
-          {speech.nativeApproved ? "Withdraw native approval" : "Approve this script for native speech"}</button>
+          {speech.nativeApproved ? "Withdraw script approval" : "Approve this script for automatic speech"}</button>
       </>}
     </div>}
     {!quick && <>
@@ -265,7 +266,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
       {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
         <div className={picker.actions}>
           {quote?.line === l.id ? <>
-            <button type="button" className="movie-workspace-button is-primary" disabled={busy || !canRecord} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? quote.voice} · USD {quote.usd}</button>
+            <button type="button" className="movie-workspace-button is-primary" disabled={busy || !canRecord} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? savedVoiceLabel(languagePackId ?? locale)} · USD {quote.usd}</button>
             <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button>
           </> : <button type="button" className="movie-workspace-button is-secondary" disabled={busy || !canRecord || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
         </div>}

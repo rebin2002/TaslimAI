@@ -111,7 +111,8 @@ test.describe("Movie Studio V2 operational browser contracts", () => {
         ).toBeVisible();
       }
       if (room === "Exports") {
-        await expect(page.getByText("Provider-neutral delivery", { exact: true })).toBeVisible();
+        await expect(page.getByText("Export from saved files", { exact: true })).toBeVisible();
+        await expect(page.getByText("Provider-neutral delivery", { exact: true })).toHaveCount(0);
         await expect(page.getByText("No export yet", { exact: true })).toBeVisible();
         await expect(page.getByRole("button", { name: /assemble/i })).toBeDisabled();
         await expect(page.getByText(/select and finalize a take first/i)).toBeVisible();

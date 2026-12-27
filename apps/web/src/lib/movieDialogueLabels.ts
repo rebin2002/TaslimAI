@@ -87,9 +87,9 @@ const labels = {
     "ku": "نموونەی دەنگەکەت"
   },
   "voiceConsent": {
-    "en": "I own this voice or have the speaker’s permission to send this recording to Runway and create a private voice.",
-    "ar": "هذا صوتي أو لدي إذن المتحدث لإرسال التسجيل إلى Runway وإنشاء صوت خاص.",
-    "ku": "ئەم دەنگە هی منە یان مۆڵەتی قسەکەرم هەیە بۆ ناردنی تۆمارەکە بۆ Runway و دروستکردنی دەنگێکی تایبەت."
+    "en": "I own this voice or have the speaker’s permission to share this recording with an external voice service to create a private voice.",
+    "ar": "هذا صوتي أو لدي إذن المتحدث لمشاركة التسجيل مع خدمة صوتية خارجية لإنشاء صوت خاص.",
+    "ku": "ئەم دەنگە هی منە یان مۆڵەتی قسەکەرم هەیە بۆ ناردنی تۆمارەکە بۆ خزمەتگوزارییەکی دەرەکیی دەنگ بۆ دروستکردنی دەنگێکی تایبەت."
   },
   "voicePrice": {
     "en": "Review creation price",

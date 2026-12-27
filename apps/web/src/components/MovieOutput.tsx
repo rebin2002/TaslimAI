@@ -4,6 +4,7 @@ import { DialogueEditor } from "./MovieShotDialogue";
 import { cameraContext, cameraSelection } from "@/lib/cameraMoves";
 import { useLocale } from "./LocaleProvider";
 import { inLanguage } from "./retail/copy";
+import { soundLabels, soundMode } from "./movieSoundLabels";
 import { useCallback, useEffect, useState } from "react";
 import { Check, CircleCheck, Clapperboard, LoaderCircle, Sparkles } from "lucide-react";
 import { request, type GenerationJob, type MovieProject } from "@/lib/api";
@@ -29,6 +30,7 @@ const descriptions = {Fast:"Low-cost drafts", Standard:"Balance detail and cost"
 export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locked=false}:{
   menu:Menu|null;value:Output;onChange:(o:Output)=>void;seconds?:number;ratio:string;onSeconds?:(n:number)=>void;locked?:boolean;
 }) {
+  const {languagePackId:pack}=useLocale();
   const limit=Math.max(0,...(menu?.options.map(o=>o.maximum)??[]));
   const match=eligible(menu,value,seconds,ratio)[0];
   const allowed=eligible(menu,{},seconds,ratio);
@@ -59,9 +61,14 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
           allowed.some(x=>x.resolution===value.resolution)?"Choose an available quality level to keep this resolution.":"Choose an available resolution."}</div>
         : <div className={s.summary}><CircleCheck size={19}/><div>
           {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
-          <small>{ratio} · {value.voiceover?"ElevenLabs":value.audio?"With audio":"Silent"}{menu?.sceneBased?" · Price confirmed after scene review":sale?" · Estimated "+usd(sale):""}</small>
+          <small>{ratio} · {soundLabels(pack)[soundMode(value)]}{menu?.sceneBased?" · Price confirmed after scene review":sale?" · Estimated "+usd(sale):""}</small>
         </div></div>}
-      {menu && !menu.managed && limit>0 && <small>Planning only. Live quality routing has not been enabled.</small>}
+      {menu && !menu.managed && limit>0 && <small>{inLanguage(pack)(
+        "You can save these settings for planning only.",
+        "يمكنك حفظ هذه الإعدادات للتخطيط فقط.",
+        "دەتوانیت ئەم ڕێکخستنانە تەنیا بۆ پلاندانان پاشەکەوت بکەیت.",
+        "这些设置仅可保存用于规划。"
+      )}</small>}
       {seconds===undefined && <small>Each shot is checked separately. Your total movie length stays unchanged.</small>}
     </div>
   </fieldset>;
@@ -147,9 +154,9 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
   const camera=project.guide?.cameraLanguage;
   return <div className={s.review}>
     {camera && <small>{inLanguage(pack)("Camera movement","حركة الكاميرا","جوڵەی کامێرا","镜头运动")} · {cameraSelection(camera,pack).name} · <bdi>{camera}</bdi></small>}
-    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {output.voiceover?"ElevenLabs":output.audio?"With audio":"Silent"}</strong>}
+    {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {soundLabels(pack)[soundMode(output)]}</strong>}
     {output?.voiceover && <>
-      <strong>ElevenLabs · Review your dialogue</strong>
+      <strong>{inLanguage(pack)("Review your dialogue","راجع الحوار","دیالۆگەکەت بپشکنەوە","检查对白")}</strong>
       <small>Recordings are priced separately. Listen to each full take, approve it and select it for the video. Editing a copy requires new recordings.</small>
       {track ? <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!!routable&&!busy}/>
         : <p role="alert">Reopen your saved brief to load the dialogue.</p>}
@@ -163,7 +170,12 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     {reviewed && available && <div className={s.row}>
       {quote?<><div><strong>One video · maximum {usd(quote.maximumUsd)}</strong>
           {quote.scene && <small>Detected scene · {quote.scene}</small>}
-          {quote.sync && <small>Your approved dialogue will be sent to MAGI-2 to guide mouth movement. Check timing after rendering.</small>}</div>
+          {quote.sync && <small>{inLanguage(pack)(
+            "Your approved recording will be sent to the video service to guide lip movements. Check timing after rendering.",
+            "سنرسل التسجيل المعتمد إلى خدمة الفيديو لمزامنة حركة الشفاه. راجع التوقيت بعد التصيير.",
+            "تۆمارە پەسەندکراوەکەت بۆ هاوکاتکردنی جوڵەی لێو دەنێردرێت بۆ خزمەتگوزاریی ڤیدیۆ. دوای ڕێندەرکردن کاتەکە بپشکنەوە.",
+            "已确认的录音将发送至视频服务以同步口型。渲染后请检查同步效果。"
+          )}</small>}</div>
         <button type="button" className={s.action} disabled={busy} onClick={()=>void review(quote)}>Confirm paid render</button>
         <button type="button" disabled={busy} onClick={()=>setQuote(undefined)}>Cancel</button></>
         :<button type="button" className={s.action} disabled={busy} onClick={()=>void review()}><Clapperboard size={16}/>Review cost</button>}
