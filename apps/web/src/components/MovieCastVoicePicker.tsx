@@ -8,6 +8,8 @@ import { API_URL } from "@/lib/apiBase";
 import { prepareVoiceRecording } from "@/lib/movieVoiceRecording";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { useLocale } from "./LocaleProvider";
+import { inLanguage } from "./retail/copy";
+import { savedVoiceLabel } from "./movieSoundLabels";
 
 function useVoiceLabels() {
   const { locale } = useLocale();
@@ -43,6 +45,7 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
   elevenOnly?: boolean; language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
 }) {
   const { locale, languagePackId } = useLocale();
+  const t = inLanguage(languagePackId ?? locale);
   const searchLabel = languagePackId === "zh-CN" ? "搜索语言" : locale === "ar" ? "ابحث عن لغة" : locale === "ku" ? "گەڕان بەدوای زمان" : "Search languages";
   const [query, setQuery] = useState("");
   const label = useVoiceLabels();
@@ -93,14 +96,22 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
     <div className="movie-cast-voices"><label>{label("castVoice")}
     <select value={value} onChange={e => onChange(e.target.value)} disabled={!catalog}>
       <option value="">{label("pick")}</option>
-      {value && !personal && !preset && <option value={value}>{value.startsWith("private:") ? label("privateVoice") : value}</option>}
-      {catalog?.eleven && <optgroup label="ElevenLabs · v4 · Recommended for recurring characters">{catalog.voices.filter(v => v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
+      {value && !personal && !preset && <option value={value}>{value.startsWith("private:") ? label("privateVoice") : savedVoiceLabel(languagePackId ?? locale)}</option>}
+      {catalog?.eleven && <optgroup label={t("Recommended for recurring characters", "موصى بها للشخصيات المتكررة", "پێشنیارکراو بۆ کەسایەتییە دووبارەکان", "推荐用于多次出场的角色")}>{catalog.voices.filter(v => v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
       {!elevenOnly && <optgroup label={label("stockVoices")}>{catalog?.voices.filter(v => !v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
       {!elevenOnly && !!catalog?.privateVoices?.length && <optgroup label={label("myVoices")}>{catalog.privateVoices.map(v =>
         <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
     </select></label>
     {url && <VoicePreview key={url} url={url} name={personal?.label ?? preset!.label} personal={!!personal || eleven} />}
-    <small>{failed ? label("catalogDown") : elevenOnly ? (catalog && !catalog.eleven ? "ElevenLabs is unavailable. Select another sound option." : null) : incompatible ? "Choose an ElevenLabs voice for this language." :
+    <small>{failed ? label("catalogDown") : elevenOnly ? (catalog && !catalog.eleven ? t(
+      "Character voices are currently unavailable. Choose another sound option.",
+      "أصوات الشخصيات غير متاحة حالياً. اختر خيار صوت آخر.",
+      "دەنگی کەسایەتییەکان لە ئێستادا بەردەست نییە. بژاردەیەکی تری دەنگ هەڵبژێرە.",
+      "暂时无法使用角色配音。请选择其他配声方式。"
+    ) : null) : incompatible ? t(
+      "Choose a recommended voice for this language.", "اختر صوتاً موصى به لهذه اللغة.",
+      "دەنگێکی پێشنیارکراو بۆ ئەم زمانە هەڵبژێرە.", "请为此语言选择推荐的声音。"
+    ) :
       eleven ? "This voice follows the character across scenes. Preview and approve each line in Production → Dialogue & voice. Changing the voice requires new approval." : label("castHelp")}</small>
     {!elevenOnly && catalog?.canCreatePrivateVoice && <button type="button" className="movie-workspace-button is-secondary" aria-expanded={adding}
       onClick={() => setAdding(!adding)}>{label("addVoice")}</button>}

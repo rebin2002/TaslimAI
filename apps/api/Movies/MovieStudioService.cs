@@ -1610,7 +1610,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         if (string.IsNullOrWhiteSpace(provider.SceneClipPricingModelKey))
             throw new MovieProductionValidationException(
                 "MOVIE_PROVIDER_MODEL_UNVERIFIED",
-                "The selected video adapter has not declared an exact model key for pricing this regeneration.");
+                "A verified price is unavailable for this regeneration.");
         // The final provider prompt preserves all three creative sections.
         // Their combined trimmed lengths form a conservative lower bound:
         // headings and continuity context can only increase it. Enforce this
@@ -1768,7 +1768,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 "This provider cannot guarantee the requested resolution, quality and processing profile. Choose a supported output profile.");
         if (string.IsNullOrWhiteSpace(providerModelKey))
             return Reject("MOVIE_PROVIDER_MODEL_UNVERIFIED",
-                "The selected video adapter has not declared an exact model key for pricing this Movie clip.");
+                "A verified price is unavailable for this clip.");
 
         var pricedIntent = MovieClipPricedIntent.FromRequest(request, movie.QualityLevel);
         var costIntent = new MovieGenerationCostRequest(
@@ -2039,7 +2039,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
         if (string.IsNullOrWhiteSpace(providerModelKey))
             throw new GenerationJobValidationException(
                 "MOVIE_PROVIDER_MODEL_UNVERIFIED",
-                "The selected video adapter has not declared an exact model key for pricing this Movie clip.");
+                "A verified price is unavailable for this clip.");
         if ((!string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
                 || !string.IsNullOrWhiteSpace(request.ExpectedProviderModelKey))
             && (string.IsNullOrWhiteSpace(request.ExpectedProviderKey)
@@ -2048,7 +2048,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 || !string.Equals(request.ExpectedProviderModelKey.Trim(), providerModelKey, StringComparison.OrdinalIgnoreCase)))
             throw new GenerationJobValidationException(
                 "MOVIE_SCENE_QUOTE_STALE",
-                "The selected video adapter or model changed after the price preview. Preview and confirm the current quote again.");
+                "The render settings changed. Preview and confirm the current quote again.");
         // Scene and shot JSON are also sent to the video adapter. Checking only
         // the readable description could reserve usage for a request whose
         // required structured direction already exceeds the provider limit.
@@ -2093,7 +2093,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
             || !request.ExpectedProviderCostUsd.HasValue)
             throw new GenerationJobValidationException(
                 "MOVIE_SCENE_QUOTE_REQUIRED",
-                "Preview and confirm the current provider, model and maximum USD price before queueing a new scene or shot clip.");
+                "Preview and confirm the current render settings and maximum USD price before queueing a new scene or shot clip.");
         if (!request.ConfirmationAccepted)
             throw new GenerationJobValidationException(
                 "MOVIE_SCENE_QUOTE_CONFIRMATION_REQUIRED",
@@ -2122,7 +2122,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                 || string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint))
                 throw new GenerationJobValidationException(
                     "MOVIE_SCENE_QUOTE_REQUIRED",
-                    "A confirmed quote must include the selected provider, model, maximum USD price, priced intent and quote fingerprint.");
+                    "This quote is incomplete. Preview and confirm the price again.");
             if (!request.ConfirmationAccepted)
                 throw new GenerationJobValidationException(
                     "MOVIE_SCENE_QUOTE_CONFIRMATION_REQUIRED",
@@ -2138,7 +2138,7 @@ public sealed class MovieStudioService(TaslimDbContext db, WorkspaceAccessServic
                     StringComparison.Ordinal))
                 throw new GenerationJobValidationException(
                     "MOVIE_SCENE_QUOTE_STALE",
-                    "The confirmed quote does not match this clip's provider, model, price and execution intent.");
+                    "The confirmed quote does not match the current price and render settings. Preview and confirm the price again.");
         }
         var estimate = await movieCostEstimator.EstimateAsync(
             costRequest,

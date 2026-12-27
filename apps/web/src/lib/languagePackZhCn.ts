@@ -381,7 +381,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     "account.defaultGenerationLanguage": "默认生成语言",
     "account.timezone": "时区",
     "account.economyRender": "在电影工作室显示经济渲染选项",
-    "account.economyRenderHint": "默认选择实时渲染。可用时，MAGI-2 经济渲染价格更低，最长可能需要 72 小时。每个镜头都需单独选择并确认价格。目前不支持需要精确匹配首帧的镜头。",
+    "account.economyRenderHint": "默认选择实时渲染。可用时，经济渲染价格更低，最长可能需要 72 小时。每个镜头都需单独选择并确认价格。目前不支持需要精确匹配首帧的镜头。",
     "movieBody.production.realTimeRender": "实时渲染",
     "movieBody.production.economyRender": "经济渲染 · 最长 72 小时",
     "movieBody.production.realTimeOnly": "此镜头仅支持实时渲染。",

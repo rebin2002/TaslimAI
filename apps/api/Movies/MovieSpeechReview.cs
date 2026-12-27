@@ -79,7 +79,7 @@ public static partial class MovieSpeech
                 MovieCastVoices.Find(actor?.CastVoiceId)?.Provider != "elevenlabs" ||
                 actor?.MovieProjectId != movie.Id || actor.SpeechLanguage != language ||
                 take?.DurationMilliseconds is not > 0))
-                return new(Error: "Choose an enabled ElevenLabs voice and approve a timed take for each line.");
+                return new(Error: "Choose an available character voice and approve a timed take for each line.");
             if (take is not { Status: MovieDialogueTakeStatuses.Selected, ApprovedAt: not null, SelectedAt: not null,
                     Asset: { Status: AssetStatus.Active, AssetType: AssetTypes.Audio, StoredFile.Status: StoredFileStatus.Ready } asset }
                 || take.MovieDialogueLineId != line.Id || take.StoredFileId != asset.StoredFileId

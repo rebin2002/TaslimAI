@@ -192,7 +192,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         if (route.VoiceSync && speech.Recorded) speech = speech.WithReference(true);
         if (MovieOutputProfile.Find(provider.Key) != null) plan = MovieRouteSelector.Native(plan);
         else if (shot.Scene.MovieProject.OutputSettingsJson != null)
-            throw new MovieProductionValidationException("MOVIE_PROFILE_UNAVAILABLE","No active model can generate that exact shot within the current limits.");
+            throw new MovieProductionValidationException("MOVIE_PROFILE_UNAVAILABLE","This shot cannot be generated within the current limits.");
         else if (request.GenerateAudio) throw new MovieProductionValidationException("MOVIE_AUDIO_UNSUPPORTED","This profile does not support native audio.");
         ValidateProductionClipAdmission(provider, durationSeconds, plan.SourceResolution,
             plan.TargetResolution, plan.QualityTier, plan.ProcessingPath,
@@ -201,7 +201,7 @@ public sealed class MovieProductionGenerationOrchestrator(
         if (string.IsNullOrWhiteSpace(providerModelKey))
             throw new MovieProductionValidationException(
                 "MOVIE_PROVIDER_MODEL_UNVERIFIED",
-                "The selected video adapter has not declared an exact model key for pricing this production clip.");
+                "A verified price is unavailable for this clip.");
         // Share the conservative prompt floor with the read-only preflight.
         // Queue admission still validates an optional custom render title.
         var renderDescription = string.IsNullOrWhiteSpace(request.Title)
@@ -265,7 +265,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             || !provider.SupportedOperations.Contains(MovieStudioOperations.SceneClip, StringComparer.OrdinalIgnoreCase))
             throw new MovieProductionValidationException("MOVIE_PROVIDER_UNAVAILABLE", "The selected video provider cannot generate this production clip.");
         if (string.IsNullOrWhiteSpace(providerModelKey))
-            throw new MovieProductionValidationException("MOVIE_PROVIDER_MODEL_UNVERIFIED", "The selected video adapter has not declared a model key for production pricing.");
+            throw new MovieProductionValidationException("MOVIE_PROVIDER_MODEL_UNVERIFIED", "A verified price is unavailable for these render settings.");
         if (!provider.SupportsSceneClipCostIntent(
                 plan.SourceResolution,
                 plan.TargetResolution,
@@ -275,7 +275,7 @@ public sealed class MovieProductionGenerationOrchestrator(
                 shot.Scene.MovieProject.AspectRatio))
             throw new MovieProductionValidationException(
                 "MOVIE_CLIP_EXECUTION_INTENT_UNSUPPORTED",
-                "The selected provider model cannot honor this production profile and clip duration.");
+                "This combination of render settings and clip duration is unavailable.");
         var approvedFrameId = await MovieApprovedRenderFrame.ResolveAsync(db, shot.Scene.MovieProject, shot.Id, source!.Id, cancellationToken);
         if (approvedFrameId is null || !provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt)
             throw new MovieProductionValidationException("MOVIE_SOURCE_IMAGE_REQUIRED", "Approve a source image and choose a profile that supports image-to-video.");
@@ -306,7 +306,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             throw new MovieProductionValidationException(
                 priceIntent is null ? "MOVIE_PRODUCTION_PRICE_UNAVAILABLE" : "MOVIE_PRODUCTION_QUOTE_STALE",
                 priceIntent is null
-                    ? "No exact model-specific USD price route is available for this production render."
+                    ? "A verified USD price is unavailable for this render."
                     : "The selected adapter or maximum USD price changed after preview. Refresh the quote before queueing.");
         // Preserve the #1315 field while using #269's stronger amount/provider/model/profile-bound identity.
         var quoteFingerprint = priceIntent.QuoteFingerprint;

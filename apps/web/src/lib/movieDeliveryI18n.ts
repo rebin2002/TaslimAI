@@ -190,9 +190,9 @@ const catalogs: Record<Locale, Catalog> = {
     takesCount: "{count} take(s)",
     qcFootnote:
       "QC is advisory review data. It never blocks a request silently—the delivery verdict is shown to the customer so the next action stays explicit.",
-    providerNeutralDelivery: "Provider-neutral delivery",
+    providerNeutralDelivery: "Export from saved files",
     providerNeutralDescription:
-      "The export is produced locally from persisted sources. No provider URL, storage key or internal model name is ever exposed to the browser.",
+      "Your export is assembled from the files saved in this project.",
     fastDelivery: "fastest delivery",
     masterDelivery: "master delivery",
     newExport: "New export",
@@ -304,9 +304,9 @@ const catalogs: Record<Locale, Catalog> = {
     takesCount: "{count} محاولة",
     qcFootnote:
       "بيانات ضبط الجودة للمراجعة الإرشادية. لا تمنع طلبًا بصمت؛ بل تعرض نتيجة التسليم للعميل ليبقى الإجراء التالي واضحًا.",
-    providerNeutralDelivery: "تسليم محايد للمزوّد",
+    providerNeutralDelivery: "التصدير من الملفات المحفوظة",
     providerNeutralDescription:
-      "يُنتج التصدير محليًا من المصادر المحفوظة. لا يُكشف للمتصفح أي عنوان مزوّد أو مفتاح تخزين أو اسم نموذج داخلي.",
+      "يُجهّز الفيديو للتصدير باستخدام الملفات المحفوظة في هذا المشروع.",
     fastDelivery: "أسرع تسليم",
     masterDelivery: "تسليم النسخة النهائية",
     newExport: "تصدير جديد",
@@ -419,9 +419,9 @@ const catalogs: Record<Locale, Catalog> = {
     takesCount: "{count} هەوڵ",
     qcFootnote:
       "داتای پێداچوونەوەی کۆنترۆڵی کوالێتییە. بەبێ دەنگ داواکاری ناوەستێنێت؛ ئەنجامی گەیاندن بە کڕیار نیشان دەدات تا کردارەکەی داهاتوو ڕوون بێت.",
-    providerNeutralDelivery: "گەیاندنی بێلایەنی دابینکەر",
+    providerNeutralDelivery: "هەناردەکردن لە فایلە پاشەکەوتکراوەکان",
     providerNeutralDescription:
-      "هەناردەکە بە شێوەی ناوخۆیی لە سەرچاوە تۆمارکراوەکان دروست دەکرێت. هیچ ناونیشانی دابینکەر، کلیلی هەڵگرتن یان ناوی مۆدێلی ناوخۆیی بۆ وێبگەڕ نادرێت.",
+      "ڤیدیۆکەت لەو فایلانەی لەم پڕۆژەیەدا پاشەکەوت کراون بۆ هەناردەکردن ئامادە دەکرێت.",
     fastDelivery: "خێراترین گەیاندن",
     masterDelivery: "گەیاندنی وەشانی سەرەکی",
     newExport: "هەناردەی نوێ",

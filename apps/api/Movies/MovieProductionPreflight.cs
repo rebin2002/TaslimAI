@@ -283,6 +283,11 @@ public sealed class MovieProductionPreflightService(
     IMovieGenerationCostEstimator costEstimator,
     IGenerationCostGuardrailService costGuardrails, MovieRouteSelector? routes = null) : IMovieProductionPreflightService
 {
+    internal static string SceneDirection(string sceneKind, bool syncRecording) =>
+        $"Detected {sceneKind}." + (syncRecording
+            ? " Your approved recording will be sent to the video service to guide lip movements. The first frame may differ from your approved image. Check timing after rendering."
+            : "");
+
     public async Task<MovieProductionPreflightDto?> EvaluateAsync(
         Guid userId,
         Guid shotId,
@@ -412,15 +417,14 @@ public sealed class MovieProductionPreflightService(
         var continuityPreview = await continuity.BuildSnapshotForTargetAsync(
             shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id,
             persist: false, cancellationToken);
-        if (MovieOutputProfile.Find(provider.Key) is { } profile)
+        if (MovieOutputProfile.Find(provider.Key) != null)
             checks.Add(new MovieProductionPreflightCheckDto("scene_route", "Scene direction", true, false,
-                $"Detected {sceneKind} · {profile.Name}" + (route.VoiceSync && speech.Recorded
-                ? ". The approved recording goes to MAGI-2 for timing. Your approved frame guides the image but is not locked to the first frame. Review mouth timing after rendering." : ".")));
+                SceneDirection(sceneKind, route.VoiceSync && speech.Recorded)));
         var speechError = speech.Error ?? (speech.NativeApproved && (!request.GenerateAudio || MovieOutputProfile.Find(provider.Key) == null)
-            ? "Turn on audio and choose a native speech model, or approve a recording in Dialogue." : null);
+            ? "Turn on automatic sound or approve a recording in Dialogue." : null);
         if (speechError != null || speech.Revision != null)
             checks.Add(new MovieProductionPreflightCheckDto("dialogue_approval", "Dialogue approval", speechError == null, true,
-                speechError ?? (speech.Recorded ? "Approved recordings will play in the voiced preview and final export." : "Native script approved. The model generates speech at render time.")));
+                speechError ?? (speech.Recorded ? "Approved recordings will play in the voiced preview and final export." : "Script approved. Speech will be created with the video.")));
         var (promptFits, providerText) = MovieProductionPrompt.Prepare(provider, shot,
             shot.Scene.MovieProject.Title, minimumPromptCharacters, continuityPreview, request.GenerateAudio, speech);
         var promptLimitMessage = provider.SupportsProductionShotPrompt
@@ -461,14 +465,14 @@ public sealed class MovieProductionPreflightService(
         var priceIntentSatisfied = priceIntent is not null && quoteMatches;
         checks.Add(new MovieProductionPreflightCheckDto(
             MovieProductionPreflightCheckKeys.PriceIntent,
-            "Exact model price quote",
+            "Render price",
             priceIntentSatisfied,
             true,
             priceIntent is null
-                ? "No exact model-specific USD price route is available for this executable profile."
+                ? "A verified USD price is unavailable for these settings."
                 : quoteMatches
-                    ? "The maximum USD estimate is bound to the currently selected adapter, model and execution profile."
-                    : "The adapter, model, price or execution profile changed after preview; refresh the quote before queueing."));
+                    ? "The maximum USD estimate covers the selected render settings."
+                    : "The price or render settings changed. Refresh the quote before rendering."));
         var guardrail = await costGuardrails.EvaluateAsync(
             userId,
             shot.Scene.MovieProject.WorkspaceId,
@@ -483,8 +487,8 @@ public sealed class MovieProductionPreflightService(
             true,
             guardrail.CanProceed
                 ? priceIntent is not null
-                    ? "The exact model-specific estimate is within the configured safety envelope."
-                    : "The request has no exact model-specific USD quote and cannot be queued."
+                    ? "The estimate is within the configured spending limits."
+                    : "The request needs a verified USD quote before it can be queued."
                 : guardrail.RejectionMessage ?? "Review the server-side cost safety decision before continuing."));
 
         var recommendations = BuildRecommendations(readiness, approvedStoryboard, approvedFrameId.HasValue, approvedMotionPreview, source, package, blockingPackageWarnings, plan, guardrail, request.ConfirmationAccepted, priceIntent, quoteMatches);
@@ -544,7 +548,7 @@ public sealed class MovieProductionPreflightService(
                     : decision == MovieProductionPreflightDecisionCodes.PriceQuoteStale
                         ? "The selected adapter or maximum price changed after preview. Refresh the quote and review it again."
                         : decision == MovieProductionPreflightDecisionCodes.PriceIntentUnsupported
-                            ? "Production is blocked until this exact adapter/model profile has a verified USD price route."
+                            ? "Production requires a verified USD price for these settings."
                     : decision is MovieProductionPreflightDecisionCodes.ProviderUnavailable or MovieProductionPreflightDecisionCodes.ExecutionIntentUnsupported
                         ? admissionError!.Message
                         : decision == MovieProductionPreflightDecisionCodes.QualityReviewRequired
@@ -665,7 +669,7 @@ public sealed class MovieProductionPreflightService(
                 ? "The selected source does not meet the adaptive quality floor; review QC before production."
                 : $"Review {plan.Recommendation.Escalation.EscalateToSourceResolution} as the higher-source option before production."));
         if (priceIntent is null)
-            recommendations.Add(new("verify_model_price", "Verify the model price", "Production needs an active USD pricing route for the adapter's exact declared model and output profile."));
+            recommendations.Add(new("verify_model_price", "Verify the render price", "Check the USD price for the selected settings before rendering."));
         else if (!quoteMatches)
             recommendations.Add(new("refresh_price_quote", "Refresh the production quote", "Re-run the read-only preflight and confirm the current maximum USD estimate."));
         if (!guardrail.CanProceed)

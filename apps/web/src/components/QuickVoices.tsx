@@ -3,6 +3,7 @@
 import { useLocale } from "./LocaleProvider";
 import { MovieCastVoicePicker } from "./MovieCastVoicePicker";
 import { inLanguage } from "./retail/copy";
+import { soundLabels, soundMode } from "./movieSoundLabels";
 import type { Output, QuickSpeaker } from "@/lib/movieOutput";
 import s from "./MovieEntry.module.css";
 
@@ -25,21 +26,22 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
 }) {
  const {languagePackId}=useLocale();
  const t=inLanguage(languagePackId);
- const mode=value.voiceover?"eleven":value.audio?"native":"silent";
- const modes=[
-   ["silent",t("Silent","صامت","بێدەنگ","静音")],
-   ["native",t("Video model sound","صوت نموذج الفيديو","دەنگی مۆدێلی ڤیدیۆ","模型原声")],
-   ["eleven","ElevenLabs"]
- ];
+ const mode=soundMode(value);
+ const labels=soundLabels(languagePackId);
  return <fieldset className={s.panel} disabled={locked}>
    <legend>{t("Voice & dialogue","الصوت والحوار","دەنگ و دیالۆگ","配音与对白")}</legend>
-   <div className={s.tabs}>{modes.map(([key,label])=><button key={key} type="button" aria-pressed={mode===key}
+   <div className={s.tabs}>{Object.entries(labels).map(([key,label])=><button key={key} type="button" aria-pressed={mode===key}
     onClick={()=>{
-      if(key==="eleven"&&!lines.length)onLines([newSpeaker(language,seconds)]);
-      onChange({...value,audio:key==="native",voiceover:key==="eleven"});
+      if(key==="cast"&&!lines.length)onLines([newSpeaker(language,seconds)]);
+      onChange({...value,audio:key==="automatic",voiceover:key==="cast"});
     }}>{label}</button>)}</div>
-   {mode==="native" && <p>{t("The video model creates the audio. Choose ElevenLabs to hear and approve each line first.","ينشئ نموذج الفيديو الصوت. اختر ElevenLabs لسماع كل جملة واعتمادها أولاً.","مۆدێلی ڤیدیۆ دەنگ دروست دەکات. بۆ گوێگرتن و پەسەندکردنی هەر ڕستەیەک ElevenLabs هەڵبژێرە.","视频模型生成原声。如需逐句试听并确认，请选择 ElevenLabs。")}</p>}
-   {mode==="eleven" && <>
+   {mode==="automatic" && <p>{t(
+     "Sound is created with the video. Choose Character voices to preview and approve each line first.",
+     "يُنشأ الصوت مع الفيديو. اختر «أصوات الشخصيات» للاستماع إلى كل جملة واعتمادها أولاً.",
+     "دەنگ لەگەڵ ڤیدیۆکە دروست دەکرێت. بۆ ئەوەی پێشتر گوێ لە هەر ڕستەیەک بگریت و پەسەندی بکەیت، «دەنگی کەسایەتییەکان» هەڵبژێرە.",
+     "声音将随视频一起生成。选择“角色配音”可提前逐句试听并确认。"
+   )}</p>}
+   {mode==="cast" && <>
      <p>{t("Choose a sample here. Save your brief to review the voice price, record the script and approve the take before video. The final clip uses your recording. Mouth movements may vary.","اختر عينة ثم احفظ الموجز لمراجعة السعر وتسجيل الجملة واعتمادها قبل الفيديو. سيُستخدم التسجيل المعتمد وقد تختلف حركة الشفاه.","نموونەی دەنگ هەڵبژێرە و پوختەکە پاشەکەوت بکە. نرخەکە ببینە و پێش ڤیدیۆ دەنگەکە پەسەند بکە. جوڵەی لێو لەوانەیە جیاواز بێت.","先试听样音。保存后查看录音费用，生成并确认台词，再制作视频。成片使用已确认的录音，口型可能有差异。")}</p>
      {lines.map((line,i)=>{
        const edit=(patch:Partial<QuickSpeaker>)=>onLines(lines.map((l,j)=>j===i?{...l,...patch}:l));

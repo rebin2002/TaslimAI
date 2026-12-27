@@ -138,7 +138,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         var scene = MovieSceneRouting.Classify(movie.Description + " " + movie.AdditionalInstructions, settings?.Voiceover == true);
         if (settings is not { Valid:true } || state == null ||
             routes.Pick(state,duration,movie.AspectRatio,settings.Resolution,settings.Quality,scene) is not { } route)
-            return ApiResults.Error(this,409,"QUICK_PROFILE","No active model can generate that exact video within the current limits.");
+            return ApiResults.Error(this,409,"QUICK_PROFILE","Video generation is unavailable for these settings. Try a shorter clip or a different resolution.");
         var provider = route.Provider;
         var model = provider.SceneClipPricingModelKey!;
         SpeechReview? voice = null;
@@ -151,7 +151,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         }
         var prompt = QuickPrompt(movie, voice);
         if (prompt.Length > provider.SceneClipPromptMaxCharacters || prompt.Contains("--",StringComparison.Ordinal))
-            return ApiResults.Error(this,400,"QUICK_PROMPT","Shorten the combined directions to fit the model and remove double hyphens.");
+            return ApiResults.Error(this,400,"QUICK_PROMPT","Shorten the combined directions and remove double hyphens.");
         var intent = new MovieGenerationCostRequest(duration,settings.Resolution,settings.Resolution,settings.Quality,"native");
         var estimate = await pricing.EstimateAsync(intent,provider.Key,model,ct);
         if (!estimate.IsEstimated || estimate.MaximumAmountUsd is not > 0 || estimate.Currency != UsageCurrencies.Usd)
