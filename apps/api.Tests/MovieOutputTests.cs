@@ -22,6 +22,10 @@ public sealed class MovieOutputTests
         Assert.Equal(2, Controllers.MovieOutputController.ExactExcerpts("بەڕاستی؟ بەڕاستی؟", [line, line]).Length);
         Assert.True(MovieSpeech.EmbeddedSpeech("She whispers “بەڕاستی؟”"));
         Assert.False(MovieSpeech.EmbeddedSpeech("She reads a street sign."));
+        Assert.False(MovieSpeech.EmbeddedSpeech("Camera: slow pan\nTitle: “Doorstep”"));
+        Assert.True(MovieSpeech.EmbeddedSpeech("هێمن:\nدەرگاکە بکەرەوە."));
+        Assert.Equal(2, MovieSpeech.ScriptTurns("Sara: “بەڕاستی؟” Aram: “بەڵێ.”", directions: true));
+        Assert.Equal(1, MovieSpeech.ScriptTurns("Sara:\n“دایە، ئەمڕۆ هەواڵێکی زۆر خۆشم بیست.\n\nدایە... منیش دەبمە دایک.”"));
     }
 
     [Fact]

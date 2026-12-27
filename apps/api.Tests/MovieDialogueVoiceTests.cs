@@ -170,6 +170,10 @@ public sealed class MovieDialogueVoiceTests
         Assert.True(approved.Recorded, approved.Error);
         Assert.NotNull(approved.Revision);
         Assert.Contains(line.Text, approved.Direction);
+        movie.Mode = MovieProjectModes.Full;
+        shot.Dialogue = "Mara: “بەڕاستی؟” Aram: “بەڵێ.”";
+        Assert.Contains("remaining dialogue", (await Read()).Error);
+        shot.Dialogue = line.Text;
         take.DurationMilliseconds = 1001;
         await db.SaveChangesAsync();
         Assert.Contains("does not fit", (await Read()).Error);

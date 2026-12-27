@@ -14,8 +14,8 @@ const male = /(?:\b(?:man|boy|husband|father|son|brother|he|male|his)\b|پیاو
 // Do not rewrite the dialogue. Labels and direction text are only speaker hints.
 function speakerName(prefix: string, previous: Excerpt[], index: number): string {
   const context = prefix.trim().split(/[.!?؟。]\s*/u).pop()!.trim();
-  const tag = context.match(/^([^:：]{1,48})\s*[:：]\s*$/u)?.[1];
-  if (tag && !spoken.test(tag)) return tag.split(",")[0].trim();
+  const tag = context.match(/(?:^|[,،;؛]\s*)([^:：,،;؛]{1,48})\s*[:：]\s*$/u)?.[1];
+  if (tag && !spoken.test(tag)) return tag.trim();
   const hint = context.split(spoken)[0].trim().replace(/[,،:：]\s*$/u,"");
   const role = [...hint.matchAll(/\b(woman|man|mother|father|girl|boy|wife|husband|sister|brother|narrator|she|he)\b/giu)].at(-1)?.[0];
   if (role) {
@@ -33,11 +33,40 @@ function speakerName(prefix: string, previous: Excerpt[], index: number): string
   return "Speaker "+(index+1);
 }
 
+// A line break inside a quotation belongs to the speaker. A break after a name
+// introduces their next line. Preserve the original punctuation and paragraph breaks.
+function scriptRows(source:string) {
+  const rows:string[]=[];
+  let start=0;
+  let cursor=0;
+  const consumeUntil=(end:number)=>{
+    for(;cursor<end;cursor++) if(source[cursor]==="\n") {
+      rows.push(source.slice(start,cursor).trim());
+      start=cursor+1;
+    }
+  };
+  for(const match of source.matchAll(quotes)){
+    consumeUntil(match.index!);
+    cursor=match.index!+match[0].length;
+  }
+  consumeUntil(source.length);
+  rows.push(source.slice(start).trim());
+  return rows;
+}
+
 export function extractDialogue(source: string, script=false): Excerpt[] {
   const lines: Excerpt[] = [];
-  for (const row of source.split(/\r?\n/u)) {
-    const value = row.trim().replace(/^[-–—•]\s*/u,"");
+  let heading="";
+  for (const row of scriptRows(source)) {
+    let value = row.replace(/^[-–—•]\s*/u,"");
     if (!value) continue;
+    const header = /^([\p{L}\p{M}][\p{L}\p{M}\p{N} ._’'-]{0,48})\s*[:：]$/u.exec(value);
+    if (header) {
+      heading=visual.test(header[1].trim())?"":value;
+      continue;
+    }
+    if(heading && !actorLine.test(value))value=heading+" "+value;
+    heading="";
     const labelled = actorLine.exec(value);
     if (labelled && visual.test(labelled[1].trim()) && !spoken.test(labelled[2])) continue;
     const matches = Array.from(value.matchAll(quotes));

@@ -26,6 +26,16 @@ describe("Movie Studio script breakdown",()=>{
     expect(extractDialogue('Title: "Hello"\nA car crosses a bridge.')).toEqual([]);
     expect(mentionsSpeech("They have a conversation")).toBe(true);
   });
+  it("keeps a multi-paragraph monologue intact and separates the next cue",()=>{
+    const monologue="دایە، ئەمڕۆ هەواڵێکی زۆر خۆشم بیست.\n\nدایە... منیش دەبمە دایک.";
+    expect(extractDialogue('Sara:\n“'+monologue+'”\nAram:\nHello.')).toEqual([
+      {speaker:"Sara",text:monologue},{speaker:"Aram",text:"Hello."}
+    ]);
+    expect(extractDialogue('Mara: "Ready?" Aram: "Yes."')).toEqual([
+      {speaker:"Mara",text:"Ready?"},{speaker:"Aram",text:"Yes."}
+    ]);
+    expect(extractDialogue("Camera:\nA wide shot of Erbil.")).toEqual([]);
+  });
   it("keeps a long script intact beyond the Quick duration",()=>{
     const text="one two three four five ".repeat(20).trim();
     const lines=suggestLines(extractDialogue("Mara: "+text),5,"en","",catalog);

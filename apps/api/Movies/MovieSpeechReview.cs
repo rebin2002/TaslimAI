@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Domain;
 using Taslim.Api.Persistence;
@@ -32,11 +33,43 @@ public static partial class MovieSpeech
         await db.MovieDialogueLines.AnyAsync(l => l.MovieShotId == shotId && l.Status != MovieDialogueLineStatuses.Archived, ct)
         || await db.MovieCharacters.AnyAsync(c => c.MovieProjectId == projectId && (c.SpeechLanguage != null || c.CastVoiceId != null), ct);
 
-    // Catch direct speech in shot directions even if the separate dialogue field is blank.
-    internal static bool EmbeddedSpeech(string? text) => text != null &&
-        System.Text.RegularExpressions.Regex.IsMatch(text,
-            """(?i)(?:\b(?:says?|asks?|replies|whispers?|shouts?|narrates?|voice[ -]?over|dialogue|narrator)\b|دەڵێت|دەڵێ|وەڵام دەدات|تقول|يقول|قالت?|يگول|تگول|说道|说|旁白)[^.!?\r\n]{0,60}[:：«“"「]|(?m:^\s*[\p{L} ]{1,40}[:：]\s*[«“"「])""",
-            System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    // Count the spoken turns separately from the number of saved recordings.
+    // One quotation may span several paragraphs or share a row with another speaker.
+    private static readonly Regex QuotedTurn = new(
+        """“[^”]+”|«[^»]+»|「[^」]+」|"[^"]+"|‘[^’]+’""",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex SpeakerLabel = new(
+        """^[\p{L}\p{M}][\p{L}\p{M}\p{N} ._’'-]{0,48}[:：]""",
+        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex VisualHeading = new(
+        """^(?:camera|shot|scene|action|style|time|setting|location|lighting|background|music|sound|duration|audio|visuals?|mood|notes?|title|prompt|language|dialect|description|text|negative prompt|camera movement|المشهد|الكاميرا|النص|مدة|دیمەن|کامێرا|镜头|场景|画面)\s*[:：]""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex SpeechCue = new(
+        """(?:\b(?:says?|said|asks?|replies|whispers?|shouts?|narrates?|voice[ -]?over|dialogue|narrator)\b|دەڵێت?|وەڵام دەدات|تقول|يقول|قالت?|يگول|تگول|说道|说|旁白)[^.!?\r\n]{0,60}[:：«“"「‘']""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+
+    internal static int ScriptTurns(string? text, bool directions = false)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return 0;
+        var count = 0;
+        var pendingSpeaker = false;
+        foreach (var row in QuotedTurn.Replace(text, "\"…\"").Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        {
+            var label = SpeakerLabel.Match(row);
+            var visual = VisualHeading.IsMatch(row);
+            if (label.Success && label.Length == row.Length)
+            {
+                pendingSpeaker = !visual;
+                continue;
+            }
+            if (!directions || pendingSpeaker || (label.Success && !visual) || SpeechCue.IsMatch(row) || row.StartsWith("\"…\"", StringComparison.Ordinal))
+                count += Math.Max(1, QuotedTurn.Count(row));
+            pendingSpeaker = false;
+        }
+        return count;
+    }
+
+    internal static bool EmbeddedSpeech(string? text) => ScriptTurns(text, directions: true) > 0;
 
     public static async Task<SpeechReview> ReviewAsync(TaslimDbContext db, MovieShot shot, CancellationToken ct)
     {
@@ -54,8 +87,8 @@ public static partial class MovieSpeech
         }
         if (movie.Mode == MovieProjectModes.Full)
         {
-            var scripted = new[] { shot.Dialogue, shot.Narration }.Where(s => !string.IsNullOrWhiteSpace(s))
-                .Sum(s => s!.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length);
+            var scripted = ScriptTurns(shot.Dialogue) + ScriptTurns(shot.Narration);
+            if (scripted == 0) scripted = ScriptTurns(shot.Description, directions: true);
             if (lines.Count < scripted)
                 return new(Error: "Add and approve the remaining dialogue and narration before rendering.");
         }

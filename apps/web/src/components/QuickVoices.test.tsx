@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { newSpeaker, speakersReady } from "./QuickVoices";
 import { QuickReview } from "./MovieOutput";
 import { MovieRouteCheck } from "./MovieRouteCheck";
-import { api, type MovieProject, type ProviderRule } from "@/lib/api";
+import { api, request, type MovieProject, type ProviderRule } from "@/lib/api";
 
 const state = vi.hoisted(()=>({status:"Succeeded"}));
 vi.mock("./LocaleProvider",()=>({useLocale:()=>({locale:"en",languagePackId:"en"})}));
@@ -55,6 +55,29 @@ it("keeps the video quote locked until listening, approval and selection are com
     await act(async()=>button("Select for movie")!.click());
     expect(button("Review cost")?.disabled).toBe(false);
     expect(button("Confirm paid render")).toBeUndefined();
+  } finally {await act(async()=>root.unmount());}
+});
+
+it("requires explicit silence even on older automatic-audio drafts before asking for a video quote",async()=>{
+  const movie={id:"m",durationSeconds:10,language:"en",mode:"Quick",aspectRatio:"16:9",
+    outputSettings:{voiceover:false,quality:"Standard",audio:true,resolution:"720p"}} as unknown as MovieProject;
+  const host=document.createElement("div");
+  const root=createRoot(host);
+  const cost=()=>Array.from(host.querySelectorAll("button")).find(b=>b.textContent?.includes("Review cost"));
+  try {
+    await act(async()=>root.render(<QuickReview project={movie} checked started={vi.fn()}/>));
+    expect(host.textContent).not.toMatch(/automatic sound/i);
+    expect(cost()).toBeUndefined();
+    const confirm=host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async()=>confirm.click());
+    expect(cost()?.disabled).toBe(false);
+    vi.mocked(request).mockResolvedValueOnce({maximumUsd:1,fingerprint:"silence"});
+    await act(async()=>cost()!.click());
+    expect(request).toHaveBeenLastCalledWith("/api/movie-studio/output/m/quick",
+      expect.objectContaining({body:JSON.stringify({confirm:false,confirmNoSpeech:true})}),true,false,false);
+    expect(host.textContent).toContain("Confirm paid render");
+    await act(async()=>confirm.click());
+    expect(host.textContent).not.toContain("Confirm paid render");
   } finally {await act(async()=>root.unmount());}
 });
 
