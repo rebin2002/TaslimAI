@@ -56,7 +56,8 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
     {
         if (!TryGetUserId(out _)) return Unauthorized();
         var bytes = await provider.SampleAsync(id, ct);
-        return bytes is null ? NotFound() : File(bytes, "audio/mpeg", enableRangeProcessing: true);
+        return bytes is not null && ElevenMovieVoice.SampleType(bytes) is { } contentType
+            ? File(bytes, contentType, enableRangeProcessing: true) : NotFound();
     }
 
     [HttpGet("dialogue/{lineId:guid}/quote")]

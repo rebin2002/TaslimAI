@@ -11,7 +11,8 @@ using Taslim.Api.Usage;
 namespace Taslim.Api.Movies;
 
 public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
-    IOptions<MovieDialogueVoiceOptions> settings, TaslimDbContext db, IMemoryCache? samples = null) : IMovieDialogueVoiceProvider
+    IOptions<MovieDialogueVoiceOptions> settings, TaslimDbContext db, IMemoryCache? samples = null,
+    ILogger<ElevenMovieVoice>? logger = null) : IMovieDialogueVoiceProvider
 {
     public string Key => "elevenlabs";
     internal static string Provider(string? id, string fallback) =>
@@ -88,9 +89,12 @@ public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
         // Library voices can be usable without belonging to the account's saved voices.
-        // Search by the server's stock name only, and require the precise synthesizer ID.
+        // A name-only search can bury the chosen voice behind many namesakes.
         var name = Uri.EscapeDataString(voice.Id["eleven:".Length..]);
+        var tried = new HashSet<Uri>();
         string[] paths = [
+            $"v1/shared-voices?search={voice.Voice}&page_size=10",
+            $"v1/shared-voices?category=high_quality&search={name}&page_size=100",
             $"v1/shared-voices?search={name}&page_size=100",
             $"v2/voices?high_quality=true&search={name}&page_size=100",
             $"v1/voices/{voice.Voice}"
@@ -106,41 +110,71 @@ public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
                 if (!metadata.IsSuccessStatusCode) continue;
                 await metadata.Content.LoadIntoBufferAsync(2 * 1024 * 1024);
                 using var json = JsonDocument.Parse(await metadata.Content.ReadAsByteArrayAsync(token));
-                var sample = PreviewUrl(json.RootElement, voice.Voice);
-                if (sample is null) continue;
-
-                // The typed client disallows redirects. Never send credentials to the CDN.
-                using var audio = await client.GetAsync(sample, HttpCompletionOption.ResponseHeadersRead, token);
-                if (!audio.IsSuccessStatusCode || audio.Content.Headers.ContentType?.MediaType is not
-                    ("audio/mpeg" or "audio/mp3" or "application/octet-stream" or "audio/x-mpeg")) continue;
-                await audio.Content.LoadIntoBufferAsync(3 * 1024 * 1024);
-                var bytes = await audio.Content.ReadAsByteArrayAsync(token);
-                if (bytes.Length < 3 || !(bytes.AsSpan(0, 3).SequenceEqual("ID3"u8) ||
-                    (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0))) continue;
-                samples?.Set(cacheKey, bytes, TimeSpan.FromMinutes(20));
-                return bytes;
+                foreach (var sample in PreviewUrls(json.RootElement, voice.Voice))
+                {
+                    if (tried.Count >= 4) break;
+                    if (!tried.Add(sample)) continue;
+                    // The client disallows redirects. Never send the API key to the CDN.
+                    using var audio = await client.GetAsync(sample, HttpCompletionOption.ResponseHeadersRead, token);
+                    if (!audio.IsSuccessStatusCode || audio.Content.Headers.ContentLength > 3 * 1024 * 1024) continue;
+                    await audio.Content.LoadIntoBufferAsync(3 * 1024 * 1024);
+                    var bytes = await audio.Content.ReadAsByteArrayAsync(token);
+                    if (SampleType(bytes) is null)
+                    {
+                        logger?.LogWarning("Unrecognized stock voice sample {Voice} ({MediaType}, {Size} bytes)",
+                            voice.Id, audio.Content.Headers.ContentType?.MediaType, bytes.Length);
+                        continue;
+                    }
+                    samples?.Set(cacheKey, bytes, TimeSpan.FromMinutes(20));
+                    return bytes;
+                }
+                if (tried.Count >= 4) break;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
             catch (Exception ex) when (ex is JsonException or HttpRequestException or IOException) { continue; }
         }
+        logger?.LogWarning("No playable stock preview for {Voice}. Tried {Count} recordings.", voice.Id, tried.Count);
         return null;
     }
 
-    internal static Uri? PreviewUrl(JsonElement root, string voiceId)
+    // Validate media bytes rather than trusting the CDN's file suffix or Content-Type.
+    internal static string? SampleType(ReadOnlySpan<byte> bytes)
     {
-        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (bytes.StartsWith("ID3"u8) || (bytes.Length >= 4 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0))
+            return "audio/mpeg";
+        if (bytes.Length >= 12 && bytes.StartsWith("RIFF"u8) && bytes.Slice(8, 4).SequenceEqual("WAVE"u8))
+            return "audio/wav";
+        if (bytes.StartsWith("OggS"u8)) return "audio/ogg";
+        if (bytes.StartsWith("fLaC"u8)) return "audio/flac";
+        if (bytes.Length >= 12 && bytes.Slice(4, 8).SequenceEqual("ftypM4A "u8)) return "audio/mp4";
+        return null;
+    }
+
+    internal static IEnumerable<Uri> PreviewUrls(JsonElement root, string voiceId)
+    {
+        if (root.ValueKind != JsonValueKind.Object) yield break;
         if (root.TryGetProperty("voices", out var list) && list.ValueKind == JsonValueKind.Array)
         {
             foreach (var entry in list.EnumerateArray())
-                if (Match(entry) is { } preview) return preview;
-            return null;
+                foreach (var url in Match(entry)) yield return url;
         }
-        return Match(root);
+        else foreach (var url in Match(root)) yield return url;
 
-        Uri? Match(JsonElement entry)
+        IEnumerable<Uri> Match(JsonElement entry)
         {
             if (entry.ValueKind != JsonValueKind.Object ||
-                !entry.TryGetProperty("voice_id", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != voiceId ||
+                !entry.TryGetProperty("voice_id", out var id) || id.ValueKind != JsonValueKind.String ||
+                id.GetString() != voiceId) yield break;
+            if (TrustedUrl(entry) is { } primary) yield return primary;
+            // Verified language variants are recordings of this same library voice.
+            if (entry.TryGetProperty("verified_languages", out var variants) && variants.ValueKind == JsonValueKind.Array)
+                foreach (var variant in variants.EnumerateArray())
+                    if (TrustedUrl(variant) is { } recording) yield return recording;
+        }
+
+        static Uri? TrustedUrl(JsonElement entry)
+        {
+            if (entry.ValueKind != JsonValueKind.Object ||
                 !entry.TryGetProperty("preview_url", out var url) || url.ValueKind != JsonValueKind.String ||
                 !Uri.TryCreate(url.GetString(), UriKind.Absolute, out var sample) || sample.Scheme != "https" ||
                 !sample.IsDefaultPort || sample.UserInfo.Length != 0) return null;

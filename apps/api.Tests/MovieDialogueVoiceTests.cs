@@ -203,7 +203,7 @@ public sealed class MovieDialogueVoiceTests
             {
                 Assert.True(request.Headers.Contains("xi-api-key"));
                 Assert.Equal("/v1/shared-voices", uri.AbsolutePath);
-                Assert.Contains("search=Talia", uri.Query);
+                Assert.Contains("search=" + MovieCastVoices.Find("eleven:Talia")!.Voice, uri.Query);
                 return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
                 {
                     Content = System.Net.Http.Json.JsonContent.Create(new { voices = new[] {
@@ -247,7 +247,32 @@ public sealed class MovieDialogueVoiceTests
     public void Stock_sample_rejects_untrusted_urls(string url)
     {
         var payload = System.Text.Json.JsonSerializer.SerializeToElement(new { voice_id = "v", preview_url = url });
-        Assert.Null(ElevenMovieVoice.PreviewUrl(payload, "v"));
+        Assert.Empty(ElevenMovieVoice.PreviewUrls(payload, "v"));
+    }
+
+    [Fact]
+    public void Stock_samples_detect_the_media_and_ignore_non_audio_payloads()
+    {
+        Assert.Equal("audio/wav", ElevenMovieVoice.SampleType("RIFF1234WAVEfmt "u8));
+        Assert.Equal("audio/mpeg", ElevenMovieVoice.SampleType("ID3sample"u8));
+        Assert.Equal("audio/mpeg", ElevenMovieVoice.SampleType(new byte[] { 255, 251, 96, 4 }));
+        Assert.Null(ElevenMovieVoice.SampleType("RIFF1234WEBP"u8));
+        Assert.Null(ElevenMovieVoice.SampleType("<html>invalid</html>"u8));
+        Assert.Null(ElevenMovieVoice.SampleType(Array.Empty<byte>()));
+    }
+
+    [Fact]
+    public void Only_the_selected_voice_can_supply_alternate_library_samples()
+    {
+        var data = System.Text.Json.JsonSerializer.SerializeToElement(new { voices = new[] {
+            new { voice_id = "a", preview_url = "https://cdn.elevenlabs.io/a.mp3", verified_languages = new[] {
+                new { preview_url = "https://cdn.elevenlabs.io/wrong.mp3" } } },
+            new { voice_id = "b", preview_url = "https://cdn.elevenlabs.io/b.mp3", verified_languages = new[] {
+                new { preview_url = "https://untrusted.example/b.wav" },
+                new { preview_url = "https://cdn.elevenlabs.io/second.wav" } } }
+        } });
+        var previews = ElevenMovieVoice.PreviewUrls(data, "b").Select(url => url.AbsolutePath).ToArray();
+        Assert.Equal(new[] { "/b.mp3", "/second.wav" }, previews);
     }
 
     [Fact]
