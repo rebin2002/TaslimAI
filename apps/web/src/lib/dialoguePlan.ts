@@ -1,7 +1,7 @@
 import type { QuickSpeaker } from "./movieOutput";
 
 export type Excerpt = { speaker: string | null; text: string; language?: string | null; dialect?: string | null };
-export type VoiceMenu = { languages: string[]; dialects?: Record<string,string[]>; voices: { id: string }[] };
+export type VoiceMenu = { languages: string[]; dialects?: Record<string,string[]>; voices: { id: string; gender?: string | null }[] };
 
 const spoken = /(?:\b(?:say[s]?|said|asks?|repl(?:y|ies)|whispers?|shouts?|narrates?|voice[ -]?over|dialogue|speaker|narrator)\b|دەڵێت?|وەڵام دەدات|دەپرسی|يقول|تقول|تگول|يگول|قالت?|يرد|ترد|旁白|说道|说)/iu;
 const quotes = /“([^”]+)”|«([^»]+)»|「([^」]+)」|"([^"]+)"|‘([^’]+)’|(?:^|[\s:])'([^'\n]+)'(?=$|[.,!?\s])/gu;
@@ -138,15 +138,20 @@ function speechProfile(excerpt:Excerpt, fallback:string, context:string, catalog
 
 export function suggestLines(excerpts:Excerpt[],seconds:number,language:string,context:string,catalog?:VoiceMenu) {
   const actors=new Map<string,Pick<QuickSpeaker,"language"|"dialect"|"voice">>();
-  const voices=catalog?.voices.map(v=>v.id).filter(id=>id.startsWith("eleven:"))??[];
+  const choices=catalog?.voices.filter(v=>v.id.startsWith("eleven:"))??[];
+  const voices=choices.map(v=>v.id);
   const lines=excerpts.map((item,i)=>{
     const name=item.speaker?.trim() || "Speaker "+(i+1);
     const key=name.toLowerCase();
     let profile=actors.get(key);
     if (!profile) {
       const used=new Set(Array.from(actors.values(),p=>p.voice));
-      const preferred=voices.filter(id=>female.test(name)?/Talia|Maisie|Jade/i.test(id):male.test(name)?/Warren|Eddie|Caleb/i.test(id):true);
-      const voice=[...preferred,...voices].find(v=>!used.has(v))??preferred[0]??voices[0]??"";
+      const gender=female.test(name)?"female":male.test(name)?"male":null;
+      const preferred=choices.filter(v=>!gender || (v.gender ?? (
+        /Talia|Maisie|Jade/i.test(v.id)?"female":/Warren|Eddie|Caleb/i.test(v.id)?"male":null
+      ))===gender).map(v=>v.id);
+      const pool=preferred.length?preferred:voices;
+      const voice=pool.find(v=>!used.has(v))??pool[0]??"";
       profile={voice,...speechProfile(item,language,context,catalog)};
       actors.set(key,profile);
     }
@@ -165,4 +170,59 @@ export function editLine(lines:QuickSpeaker[],index:number,patch:Partial<QuickSp
   }
   return lines.map((line,i)=> i===index?changed:same(line)?
     {...line,language:changed.language,dialect:changed.dialect,voice:changed.voice}:line);
+}
+
+// Keep an edit alongside the script it was made against. A cast or timing edit must
+// never make the draft's old words authoritative for a later version of the prompt.
+export type DialogueEdits = { script: Excerpt[]; lines: QuickSpeaker[] };
+
+export function syncDialogue(edits: DialogueEdits | null, script: Excerpt[], suggested: QuickSpeaker[], seconds: number) {
+  if (!edits) return suggested;
+  const { script: previous, lines } = edits;
+  if (script.length === previous.length && script.every((line,i) =>
+    line.speaker === previous[i].speaker && line.text === previous[i].text)) {
+    return suggested.length && !lines.some(l=>l.name || l.text || l.voice) ? suggested : lines;
+  }
+
+  // Match exact lines first so inserting or moving a line cannot shift another
+  // character's edits. Then match changed words within the same speaker.
+  const key = (name:string) => name.trim().toLowerCase();
+  const original = previous.map((item,i)=>({name:item.speaker?.trim() || "Speaker "+(i+1),text:item.text}));
+  const unused = new Set(lines.map((_,i)=>i));
+  const linked = new Map<number,QuickSpeaker>();
+  function match(kind:"exact"|"speaker"|"position") {
+    original.forEach((item,i)=>{
+      if (linked.has(i)) return;
+      for (const j of unused) {
+        const line = lines[j];
+        if (kind === "position" ? i !== j : key(line.name) !== key(item.name)) continue;
+        if (kind === "exact" && item.text !== line.text) continue;
+        linked.set(i,line);
+        unused.delete(j);
+        break;
+      }
+    });
+  }
+  match("exact");
+  match("speaker");
+  if (original.length === lines.length) match("position");
+
+  const profiles = new Map(lines.filter(l=>l.name.trim()).map(line=>[key(line.name),line]));
+  const remaining = new Set(original.map((_,i)=>i));
+  const updated = suggested.flatMap(line=>{
+    const i = original.findIndex((old,j)=>remaining.has(j) && old.text === line.text && key(old.name) === key(line.name));
+    if (i >= 0) {
+      remaining.delete(i);
+      const existing = linked.get(i);
+      // Preserve an explicit edit or removal only while its source line is unchanged.
+      return existing ? [existing] : [];
+    }
+    const actor = profiles.get(key(line.name));
+    return [actor ? {...line, voice:actor.voice || line.voice, language:actor.language, dialect:actor.dialect} : line];
+  });
+  for (const i of unused) {
+    const extra=lines[i];
+    if (extra.name || extra.text) updated.push(extra);
+  }
+  return schedule(updated,seconds);
 }

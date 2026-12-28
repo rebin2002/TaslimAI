@@ -191,6 +191,77 @@ public sealed class MovieDialogueVoiceTests
         Assert.NotNull((await Read()).Error);
     }
 
+    private sealed class SampleHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var uri = request.RequestUri!;
+            if (uri.Host == "api.elevenlabs.io")
+            {
+                Assert.True(request.Headers.Contains("xi-api-key"));
+                Assert.Equal("/v1/shared-voices", uri.AbsolutePath);
+                Assert.Contains("search=Talia", uri.Query);
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = System.Net.Http.Json.JsonContent.Create(new { voices = new[] {
+                        new { voice_id = "another-talia", preview_url = "https://cdn.elevenlabs.io/wrong.mp3" },
+                        new { voice_id = MovieCastVoices.Find("eleven:Talia")!.Voice, preview_url = "https://storage.googleapis.com/eleven-public-prod/sample.mp3" }
+                    } })
+                });
+            }
+            Assert.False(request.Headers.Contains("xi-api-key"));
+            Assert.Equal("https://storage.googleapis.com/eleven-public-prod/sample.mp3", uri.AbsoluteUri);
+            var content = new ByteArrayContent("ID3sample"u8.ToArray());
+            content.Headers.ContentType = new("audio/mpeg");
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content });
+        }
+    }
+
+    [Fact]
+    public async Task Stock_sample_uses_exact_library_id_without_synthesis_or_sending_the_key_to_storage()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        using var handler = new SampleHandler();
+        using var client = new HttpClient(handler);
+        var config = new Microsoft.Extensions.Configuration.ConfigurationManager { ["ELEVENLABS_API_KEY"] = "offline-fixture" };
+        using var cache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+        var provider = new ElevenMovieVoice(client, config, Options.Create(new MovieDialogueVoiceOptions { Enabled = true }), db, cache);
+        Assert.Null(await provider.SampleAsync("eleven:unknown", default));
+        var sample = await provider.SampleAsync("eleven:Talia", default);
+        Assert.Equal("ID3sample"u8.ToArray(), sample);
+        Assert.Same(sample, await provider.SampleAsync("eleven:Talia", default));
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("https://storage.googleapis.com/unrelated/clip.mp3")]
+    [InlineData("http://cdn.elevenlabs.io/sample.mp3")]
+    [InlineData("https://cdn.elevenlabs.io.other.example/sample.mp3")]
+    [InlineData("https://cdn.elevenlabs.io:444/sample.mp3")]
+    public void Stock_sample_rejects_untrusted_urls(string url)
+    {
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(new { voice_id = "v", preview_url = url });
+        Assert.Null(ElevenMovieVoice.PreviewUrl(payload, "v"));
+    }
+
+    [Fact]
+    public void Recurring_cast_choices_have_distinct_voices_and_gender_labels()
+    {
+        var voices = MovieCastVoices.All.Where(v => v.Provider == "elevenlabs").ToList();
+        Assert.True(voices.Count >= 19);
+        Assert.Equal(voices.Count, voices.Select(v => v.Voice).Distinct().Count());
+        Assert.Equal(voices.Count, voices.Select(v => v.Id).Distinct().Count());
+        Assert.All(voices, v => Assert.True(v.Gender is "male" or "female"));
+        Assert.Equal("female", MovieCastVoices.Find("eleven:Talia")!.Gender);
+        Assert.Equal("male", MovieCastVoices.Find("eleven:Warren")!.Gender);
+    }
+
     private sealed class MockSpeechEndpoint : HttpMessageHandler
     {
         public int Posts { get; private set; }

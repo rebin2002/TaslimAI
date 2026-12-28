@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { editLine, extractDialogue, mentionsSpeech, requiredSeconds, schedule, suggestLines } from "./dialoguePlan";
+import { editLine, extractDialogue, mentionsSpeech, requiredSeconds, schedule, suggestLines, syncDialogue } from "./dialoguePlan";
 
 const catalog = {
   voices: [{id:"eleven:Talia"},{id:"eleven:Warren"}], languages:["en","ckb","ar"],
@@ -45,5 +45,40 @@ describe("Movie Studio script breakdown",()=>{
   it("accepts unquoted lines, different quotes and Chinese punctuation",()=>{
     expect(extractDialogue("Mara says hello there.")[0]).toMatchObject({speaker:"Mara",text:"hello there."});
     expect(extractDialogue("John: «Hi!»\n明：你好。").map(l=>l.text)).toEqual(["Hi!","你好。"]);
+  });
+});
+
+describe("Quick Movie prompt edits",()=>{
+  const prompt='Both speak natural Erbil Sorani.\nWoman: “بەڕاستی؟ گاڵتە دەکەیت یان بە جدیتە؟”\nMan: “دەرگاکە بکەرەوە، خۆت دەیبینیت.”\nWoman: “تۆیت؟”';
+  const script=extractDialogue(prompt);
+  const lines=editLine(suggestLines(script,15,"en",prompt,catalog),0,{voice:"eleven:Maisie"});
+  const refresh=(source:string, edited=lines)=>{
+    const next=extractDialogue(source);
+    return syncDialogue({script,lines:edited},next,suggestLines(next,15,"en",source,catalog),15);
+  };
+  it("updates the third Sorani line after voice and timing changes",()=>{
+    const revised=refresh(prompt.replace("تۆیت؟","ئەوە تۆیت؟"),editLine(lines,0,{endMilliseconds:4000}));
+    expect(revised.map(l=>l.text)).toEqual([lines[0].text,lines[1].text,"ئەوە تۆیت؟"]);
+    expect(revised[2]).toMatchObject({voice:"eleven:Maisie",language:"ckb",dialect:"Erbil Sorani",endMilliseconds:15000});
+    expect(revised[0].voice).toBe(revised[2].voice);
+    expect(revised[1].endMilliseconds).toBe(revised[2].startMilliseconds);
+  });
+  it("keeps manual words on untouched lines and custom timings on visual edits",()=>{
+    const edited=editLine(lines,0,{text:"سڵاو",endMilliseconds:2200});
+    expect(refresh("Outside a house.\n"+prompt,edited)).toEqual(edited);
+    const next=refresh(prompt.replace("تۆیت؟","ئەوە تۆیت؟"),edited);
+    expect(next[0].text).toBe("سڵاو");
+    expect(next[2].text).toBe("ئەوە تۆیت؟");
+  });
+  it("handles inserted, moved and deleted dialogue without reviving stale words",()=>{
+    const next=refresh('Woman: “سڵاو”\n'+prompt.split("\n").reverse().join("\n"));
+    expect(next.map(l=>l.text)).toEqual(["سڵاو",lines[2].text,lines[1].text,lines[0].text]);
+    expect(next.filter(l=>l.name==="Woman").every(l=>l.voice==="eleven:Maisie")).toBe(true);
+    expect(refresh("Outside a house.")).toEqual([]);
+    expect(refresh('Man: “دەرگاکە بکەرەوە، خۆت دەیبینیت.”')).toHaveLength(1);
+  });
+  it("uses catalog gender for new recurring characters",()=>{
+    const expanded={...catalog,voices:[{id:"eleven:Darian",gender:"male"},{id:"eleven:Florence",gender:"female"}]};
+    expect(suggestLines(script,15,"en",prompt,expanded).map(l=>l.voice)).toEqual(["eleven:Florence","eleven:Darian","eleven:Florence"]);
   });
 });

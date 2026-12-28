@@ -37,3 +37,44 @@
 .actions button { border:1px solid currentColor; padding:.65rem 1rem; background:none; border-radius:.6rem; color:inherit; cursor:pointer; }
 .actions button:first-child { color:white; background:#106962; border-color:#106962; }
 .actions button:disabled { opacity:.55; cursor:auto; }
+
+.voiceFilters {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:.5rem;
+  margin-block:.45rem;
+  min-width:0;
+}
+.voiceFilters input[type="search"] {
+  flex:1 1 13rem;
+  min-width:0;
+  border:1px solid color-mix(in srgb,currentColor 32%,transparent);
+  color:inherit;
+  background:color-mix(in srgb,currentColor 5%,transparent);
+  border-radius:.55rem;
+  padding:.6rem .75rem;
+  font:inherit;
+}
+.genderButtons {
+  display:flex;
+  flex:1 1 auto;
+  flex-wrap:wrap;
+  gap:.25rem;
+}
+.genderButtons button[type="button"] {
+  flex:1;
+  color:inherit;
+  background:transparent;
+  padding:.55rem .7rem;
+  border:1px solid color-mix(in srgb,currentColor 28%,transparent);
+  border-radius:.6rem;
+  cursor:pointer;
+  font:inherit;
+}
+.genderButtons button[aria-pressed="true"] {
+  background:#106962;
+  color:#fff;
+  border-color:#64cbc1;
+}
+.voiceFilters small { flex-basis:100%; }

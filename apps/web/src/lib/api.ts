@@ -1604,7 +1604,7 @@ export type ShotSpeech = {
 };
 export type MovieCastVoiceCatalog = {
   languageNames?: Record<string,string>; dialects?: Record<string,string[]>; eleven?: boolean;
-  legacyLanguages?: string[]; nativeLanguages?: string[]; privateVoices?: { id: string; label: string; status: "ready" | "processing" | "failed" }[]; canCreatePrivateVoice?: boolean; available: boolean; voices: { id: string; label: string; locale: string | null }[]; languages: string[] };
+  legacyLanguages?: string[]; nativeLanguages?: string[]; privateVoices?: { id: string; label: string; status: "ready" | "processing" | "failed" }[]; canCreatePrivateVoice?: boolean; available: boolean; voices: { id: string; label: string; locale: string | null; gender?: string | null }[]; languages: string[] };
 export type MovieDialogueLine = {
   id: string;
   movieClipId: string | null;
