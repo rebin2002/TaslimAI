@@ -31,8 +31,11 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
         var catalogProvider = settings.Enabled ? settings.ProviderKey : voiceOptions.Value.ProviderKey;
         var policy = await SpeechPolicy.ReadAsync(db, token);
         var eleven = policy.ElevenEnabled && providers.Any(p => p.Key == "elevenlabs" && p.EstimateCost(100).IsKnown);
-        var voices = MovieCastVoices.All.Where(v => !policy.DisabledVoices.Contains(v.Id)
-            && (v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase) || (eleven && v.Provider == "elevenlabs")))
+        var candidates = MovieCastVoices.All.Where(v => !policy.DisabledVoices.Contains(v.Id)
+            && (v.Provider == "elevenlabs" ? eleven : v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase))).ToArray();
+        var live = eleven && providers.OfType<ElevenMovieVoice>().FirstOrDefault() is { } library
+            ? await library.CheckListingsAsync(candidates, token) : null;
+        var voices = candidates.Where(v => !v.CheckPreview || live?.Contains(v.Id) == true)
             .OrderByDescending(v => v.Provider == "elevenlabs")
             .Select(v => new { v.Id, v.Label, v.Provider, v.Locale, v.Gender });
         var personal = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.UserId == userId)
