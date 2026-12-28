@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import entry from "./MovieEntry.module.css";
 import { newSpeaker, QuickVoices, speakersReady } from "./QuickVoices";
 import type { QuickSpeaker } from "@/lib/movieOutput";
-import { extractDialogue, mentionsSpeech, requiredSeconds, suggestLines, type Excerpt } from "@/lib/dialoguePlan";
+import { extractDialogue, mentionsSpeech, requiredSeconds, suggestLines, syncDialogue, type DialogueEdits, type Excerpt } from "@/lib/dialoguePlan";
 import { DialogueTiming } from "./DialogueTiming";
 import { inLanguage } from "./retail/copy";
 import Link from "next/link";
@@ -152,8 +152,8 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const starting = useRef(false);
   const [options,setOutput]=useState<Output>({...initial?.outputSettings??defaults,audio:false});
   const copyText=inLanguage(useLocale().languagePackId);
-  const [manual,setManual]=useState<QuickSpeaker[]|null>(initial?.outputSettings?.voiceover ?
-    [newSpeaker(initial.language,initial.durationSeconds)] : null);
+  const [edits,setEdits]=useState<DialogueEdits|null>(initial?.outputSettings?.voiceover ?
+    {script:[],lines:[newSpeaker(initial.language,initial.durationSeconds)]} : null);
   const [catalog,setCatalog]=useState<MovieCastVoiceCatalog>();
   const [catalogDown,setCatalogDown]=useState(false);
   const [director,setDirector]=useState<{source:string;lines:Excerpt[]}>();
@@ -173,11 +173,11 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     let live=true;
     void api.getMovieShotDialogue(sourceShot).then(lines=>{
       if(!live || !lines.length)return;
-      setManual(lines.map(l=>{
+      setEdits({script:extractDialogue((initial.description??"")+"\n"+(initial.additionalInstructions??"")),lines:lines.map(l=>{
         const actor=initial.characters.find(c=>c.id===l.movieCharacterId);
         return {name:l.speakerName,language:l.language,dialect:actor?.speechDialect??"",voice:actor?.castVoiceId??"",
           text:l.text,startMilliseconds:l.startMilliseconds,endMilliseconds:l.endMilliseconds};
-      }));
+      })});
     }).catch(()=>{if(live)setError("Unable to copy the dialogue. Reopen the original or enter new lines.");})
       .finally(()=>{if(live)setCopying(false);});
     return ()=>{live=false};
@@ -196,7 +196,13 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     if (director?.source===source) return director.lines;
     return extractDialogue(source);
   },[source,director]);
-  const hasVoice=!!found.length || !!manual?.length;
+  const suggested=useMemo(()=>suggestLines(found,duration,form.language,source,catalog),[found,duration,form.language,source,catalog]);
+  const speakers=useMemo(()=>syncDialogue(edits,found,suggested,duration),[edits,found,suggested,duration]);
+  function setManual(lines:QuickSpeaker[]|null) {
+    setEdits(lines ? {script:found,lines} : null);
+    setConfirmed("");
+  }
+  const hasVoice=!!found.length || !!speakers.length;
   const voiced=mode==="Quick" && silentSource!==source && (!!options.voiceover || hasVoice);
   const output={...options,voiceover:voiced,audio:false};
   const needsVoiceList=!!found.length || voiced;
@@ -206,9 +212,6 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     void api.getMovieCastVoices().then(data=>{if(live)setCatalog(data);}).catch(()=>{if(live)setCatalogDown(true);});
     return ()=>{live=false;};
   },[needsVoiceList,catalog,catalogDown]);
-  const suggested=useMemo(()=>suggestLines(found,duration,form.language,source,catalog),[found,duration,form.language,source,catalog]);
-  // Selecting Character voices before pasting a script creates a blank row, not an edit.
-  const speakers=manual && (!suggested.length || manual.some(l=>l.name || l.text || l.voice)) ? manual : suggested;
   const speechHint=!!found.length || mentionsSpeech(source);
   const decision=JSON.stringify([source,voiced,speakers.map(l=>[l.name,l.text])]);
   const scriptDiffers=voiced && found.length>0 && (found.length!==speakers.length ||
@@ -261,7 +264,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const scopeKey=JSON.stringify([mode,duration,form.description,form.additionalInstructions,camera,form.language,voiced?speakers:null]);
   const [checked,setChecked]=useState("");
   function setLength(seconds:number){
-    if(mode==="Quick" && seconds>=4) setManual(items=>items && items.map(l=>l.endMilliseconds===duration*1000 && l.startMilliseconds<seconds*1000?
+    if(mode==="Quick" && seconds>=4 && edits) setManual(speakers.map(l=>l.endMilliseconds===duration*1000 && l.startMilliseconds<seconds*1000?
       {...l,endMilliseconds:seconds*1000}:l));
     setDuration(seconds);
   }

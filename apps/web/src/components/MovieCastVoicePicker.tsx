@@ -29,12 +29,18 @@ function VoicePreview({ url, name, personal }: { url: string; name: string; pers
     const player = audio.current;
     if (!player) return;
     if (!player.paused) { player.pause(); player.currentTime = 0; return; }
+    if (failed || player.error) player.load();
     setFailed(false);
-    try { await player.play(); } catch { setFailed(true); }
+    try { await player.play(); }
+    catch (error) {
+      if (error instanceof Error && error.name === "AbortError") return;
+      setPlaying(false);
+      setFailed(true);
+    }
   }
   return <><audio ref={audio} src={url} preload="none" crossOrigin={personal ? "use-credentials" : undefined}
     onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
-    onError={() => setFailed(true)} /><button type="button" className="movie-workspace-button" onClick={() => void toggle()}
+    onError={() => { setPlaying(false); setFailed(true); }} /><button type="button" className="movie-workspace-button" onClick={() => void toggle()}
     aria-label={(playing ? label("stopSample") : label("playSample")) + " · " + name}>
     {playing ? <Square size={14} /> : <Play size={14} />}{playing ? label("stopSample") : label("playSample")}</button>
     {failed && <small role="alert">{label("sampleFailed")}</small>}</>;
@@ -49,6 +55,8 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
   const t = inLanguage(languagePackId ?? locale);
   const searchLabel = languagePackId === "zh-CN" ? "搜索语言" : locale === "ar" ? "ابحث عن لغة" : locale === "ku" ? "گەڕان بەدوای زمان" : "Search languages";
   const [query, setQuery] = useState("");
+  const [voiceQuery, setVoiceQuery] = useState("");
+  const [gender, setGender] = useState("all");
   const label = useVoiceLabels();
   const [localCatalog, setCatalog] = useState<MovieCastVoiceCatalog>();
   const catalog = sharedCatalog ?? localCatalog;
@@ -67,6 +75,26 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
   }, [movieId, revision, pending, sharedCatalog]);
   const personal = catalog?.privateVoices?.find(v => v.id === value);
   const preset = catalog?.voices.find(v => v.id === value);
+  const genders = {
+    all: t("All", "الكل", "هەموو", "全部"),
+    female: t("Female", "أنثى", "مێ", "女声"),
+    male: t("Male", "ذكر", "نێر", "男声"),
+  };
+  const voiceSearch = t("Search by name or style", "ابحث بالاسم أو الأسلوب", "گەڕان بە ناو یان شێواز", "搜索名称或风格");
+  const filterLabel = t("Filter voices", "تصفية الأصوات", "پاڵاوتنی دەنگەکان", "筛选声音");
+  const term = voiceQuery.trim().toLowerCase();
+  type Choice = { label: string; gender?: string | null };
+  const voiceLabel = (v: Choice) => {
+    if (v.gender !== "female" && v.gender !== "male") return v.label;
+    const [name, ...style] = v.label.split(" · ");
+    return [name, genders[v.gender], ...style].join(" · ");
+  };
+  const matches = (v: Choice) => (gender === "all" || v.gender === gender) && v.label.toLowerCase().includes(term);
+  const recommended = catalog?.eleven ? catalog.voices.filter(v => v.id.startsWith("eleven:")) : [];
+  const filtered = recommended.filter(matches);
+  const stock = elevenOnly ? [] : catalog?.voices.filter(v => !v.id.startsWith("eleven:") && matches(v)) ?? [];
+  const personalChoices = elevenOnly ? [] : catalog?.privateVoices?.filter(matches) ?? [];
+  const current = personal ?? preset;
   const accents = catalog?.dialects?.[language] ?? [];
   const codes = catalog?.languages.filter(code => code === language ||
     (code + " " + catalog.languageNames?.[code]).toLowerCase().includes(query.trim().toLowerCase())) ?? [];
@@ -96,16 +124,29 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
           "Leave on Auto to preserve the delivery of the written dialogue."}</small>
       </label>
     </div>}
+    {!!recommended.length && <div className={speech.voiceFilters} role="group" aria-label={filterLabel}>
+      <input type="search" value={voiceQuery} placeholder={voiceSearch} aria-label={voiceSearch}
+        onChange={e => setVoiceQuery(e.target.value)} />
+      <div className={speech.genderButtons}>
+        {Object.entries(genders).map(([key, title]) =>
+          <button type="button" key={key} aria-pressed={gender === key} onClick={() => setGender(key)}>{title}</button>)}
+      </div>
+      {!filtered.length && !stock.length && !personalChoices.length && <small role="status">
+        {t("No matching voices. Clear the search or change the filter.", "لا توجد أصوات مطابقة. امسح البحث أو غيّر الفلتر.",
+          "هیچ دەنگێک نەدۆزرایەوە. گەڕان بسڕەوە یان پاڵێوەر بگۆڕە.", "没有匹配的声音。请清空搜索或调整筛选条件。")}
+      </small>}
+    </div>}
     <div className="movie-cast-voices"><label>{label("castVoice")}
-    <select value={value} onChange={e => onChange(e.target.value)} disabled={!catalog}>
+    <select aria-label={label("castVoice")} value={value} onChange={e => onChange(e.target.value)} disabled={!catalog}>
       <option value="">{label("pick")}</option>
       {value && !personal && !preset && <option value={value}>{value.startsWith("private:") ? label("privateVoice") : savedVoiceLabel(languagePackId ?? locale)}</option>}
-      {catalog?.eleven && <optgroup label={t("Recommended for recurring characters", "موصى بها للشخصيات المتكررة", "پێشنیارکراو بۆ کەسایەتییە دووبارەکان", "推荐用于多次出场的角色")}>{catalog.voices.filter(v => v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
-      {!elevenOnly && <optgroup label={label("stockVoices")}>{catalog?.voices.filter(v => !v.id.startsWith("eleven:")).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</optgroup>}
-      {!elevenOnly && !!catalog?.privateVoices?.length && <optgroup label={label("myVoices")}>{catalog.privateVoices.map(v =>
+      {current && !matches(current) && <option hidden value={value}>{voiceLabel(current)}</option>}
+      {!!filtered.length && <optgroup label={t("Recommended for recurring characters", "موصى بها للشخصيات المتكررة", "پێشنیارکراو بۆ کەسایەتییە دووبارەکان", "推荐用于多次出场的角色")}>{filtered.map(v => <option key={v.id} value={v.id}>{voiceLabel(v)}</option>)}</optgroup>}
+      {!!stock.length && <optgroup label={label("stockVoices")}>{stock.map(v => <option key={v.id} value={v.id}>{voiceLabel(v)}</option>)}</optgroup>}
+      {!!personalChoices.length && <optgroup label={label("myVoices")}>{personalChoices.map(v =>
         <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
     </select></label>
-    {url && <VoicePreview key={url} url={url} name={personal?.label ?? preset!.label} personal={!!personal || eleven} />}
+    {url && <VoicePreview key={url} url={url} name={personal?.label ?? voiceLabel(preset!)} personal={!!personal || eleven} />}
     <small>{failed ? label("catalogDown") : elevenOnly ? (catalog && !catalog.eleven ? t(
       "Character voices are currently unavailable. Choose another sound option.",
       "أصوات الشخصيات غير متاحة حالياً. اختر خيار صوت آخر.",

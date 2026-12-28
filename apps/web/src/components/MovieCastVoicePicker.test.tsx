@@ -99,3 +99,33 @@ it("scopes dialects to each actor and clears an incompatible dialect on language
   expect(host.querySelector("audio")?.src).toContain("dialogue/samples/eleven%3ATalia");
   expect(api.quoteMoviePrivateVoice).not.toHaveBeenCalled();
 });
+
+it("labels each voice and filters without silently recasting the character", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const change = vi.fn();
+  const host = document.createElement("div");
+  root = createRoot(host);
+  const catalog = { available:true, eleven:true, languages:["en"], voices:[
+    {id:"eleven:Talia",label:"Talia · Warm",locale:null,gender:"female"},
+    {id:"eleven:Caleb",label:"Caleb · Steady",locale:null,gender:"male"},
+    {id:"eleven:Baxter",label:"Baxter · Calm",locale:null,gender:"male"},
+  ] };
+  await act(async () => root.render(<MovieCastVoicePicker movieId="quick" elevenOnly sharedCatalog={catalog}
+    value="eleven:Talia" onChange={change} />));
+  const select = host.querySelector("select")!;
+  expect(select.selectedOptions[0].textContent).toBe("Talia · Female · Warm");
+  const male = Array.from(host.querySelectorAll("button")).find(b=>b.textContent==="Male")!;
+  await act(async () => male.click());
+  expect(select.value).toBe("eleven:Talia");
+  expect(select.querySelector("optgroup")?.textContent).not.toContain("Talia");
+  const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search,"calm");
+    search.dispatchEvent(new Event("input",{bubbles:true}));
+  });
+  expect(select.querySelector("optgroup")?.textContent).toBe("Baxter · Male · Calm");
+  expect(change).not.toHaveBeenCalled();
+  expect(host.querySelector("audio")?.src).toContain("eleven%3ATalia");
+  await act(async () => { select.value="eleven:Baxter"; select.dispatchEvent(new Event("change",{bubbles:true})); });
+  expect(change).toHaveBeenCalledWith("eleven:Baxter");
+});

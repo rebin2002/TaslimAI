@@ -1,6 +1,6 @@
 namespace Taslim.Api.Movies;
 
-public sealed record MovieCastVoice(string Id, string Provider, string Voice, string Label, string? Locale = null)
+public sealed record MovieCastVoice(string Id, string Provider, string Voice, string Label, string? Locale = null, string? Gender = null)
 {
     public bool Supports(string provider, string language) =>
         string.Equals(Provider, provider, StringComparison.OrdinalIgnoreCase)
@@ -13,12 +13,25 @@ public static class MovieCastVoices
     // must never silently substitute a different performer for a cast character.
     public static IReadOnlyList<MovieCastVoice> All { get; } =
     [
-        new("eleven:Talia", "elevenlabs", "OZ0L6eISlOejga3XjDFt", "Talia · Warm and gentle"),
-        new("eleven:Maisie", "elevenlabs", "QtY3JBOUKEB5xzrRfOKc", "Maisie · Friendly and casual"),
-        new("eleven:Jade", "elevenlabs", "g7LVvkPWALzPxOQbF6OE", "Jade · Upbeat and natural"),
-        new("eleven:Warren", "elevenlabs", "7QN34D2r3hCNwbOYIeK0", "Warren · Relaxed"),
-        new("eleven:Eddie", "elevenlabs", "l7kNoIfnJKPg7779LI2t", "Eddie · Natural and helpful"),
-        new("eleven:Caleb", "elevenlabs", "AaOhDHYJ1XLZk74lXhdE", "Caleb · Clear and steady"),
+        new("eleven:Talia", "elevenlabs", "OZ0L6eISlOejga3XjDFt", "Talia · Warm and gentle", Gender: "female"),
+        new("eleven:Maisie", "elevenlabs", "QtY3JBOUKEB5xzrRfOKc", "Maisie · Friendly and casual", Gender: "female"),
+        new("eleven:Jade", "elevenlabs", "g7LVvkPWALzPxOQbF6OE", "Jade · Upbeat and natural", Gender: "female"),
+        new("eleven:Warren", "elevenlabs", "7QN34D2r3hCNwbOYIeK0", "Warren · Relaxed", Gender: "male"),
+        new("eleven:Eddie", "elevenlabs", "l7kNoIfnJKPg7779LI2t", "Eddie · Natural and helpful", Gender: "male"),
+        new("eleven:Caleb", "elevenlabs", "AaOhDHYJ1XLZk74lXhdE", "Caleb · Clear and steady", Gender: "male"),
+        new("eleven:Darian", "elevenlabs", "gOupLcAkjEnguROwi4oS", "Darian · Warm storytelling", Gender: "male"),
+        new("eleven:Elara", "elevenlabs", "WQP7cQUF5aAS6Axh5yaa", "Elara · Clear studio narration", Gender: "female"),
+        new("eleven:Baxter", "elevenlabs", "jSuBIjxMKhqIfb0wCK1F", "Baxter · Calm Australian", Gender: "male"),
+        new("eleven:Eldrin", "elevenlabs", "6WwXjDDEMyNmFG95zycZ", "Eldrin · British baritone", Gender: "male"),
+        new("eleven:Callum", "elevenlabs", "fs2OqxduwXgp9foh2xjK", "Callum · Husky and playful", Gender: "male"),
+        new("eleven:Elowen", "elevenlabs", "dvbL7qkNGZY1IqPGZAjM", "Elowen · Lively narration", Gender: "female"),
+        new("eleven:Kaelen", "elevenlabs", "10NkTYmU7tSz3Kkl3Lex", "Kaelen · Deep and dramatic", Gender: "male"),
+        new("eleven:Lawrence", "elevenlabs", "ktkP7Nsj67dw2zcplQYt", "Lawrence · Bright and clear", Gender: "male"),
+        new("eleven:Alicia", "elevenlabs", "BFd5oBc2DDna33pSi4Gf", "Alicia · Confident newsreader", Gender: "female"),
+        new("eleven:Sawyer", "elevenlabs", "8dEUmyPMdDdK91vboYih", "Sawyer · Low and intimate", Gender: "male"),
+        new("eleven:Finley", "elevenlabs", "fnYMz3F5gMEDGMWcH1ex", "Finley · Formal British", Gender: "male"),
+        new("eleven:Florence", "elevenlabs", "22N9cF8z0o7y23njdyaY", "Florence · Expressive storytelling", Gender: "female"),
+        new("eleven:Wyatt", "elevenlabs", "FrS6cKLB1wg4WYgPa9GW", "Wyatt · Mature and reassuring", Gender: "male"),
         new("runway:v4:Maya", "runway", "Maya", "Maya"),
         new("runway:v4:Arjun", "runway", "Arjun", "Arjun"),
         new("runway:v4:Serene", "runway", "Serene", "Serene"),

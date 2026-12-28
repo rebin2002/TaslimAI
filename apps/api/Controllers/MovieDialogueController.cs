@@ -34,7 +34,7 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
         var voices = MovieCastVoices.All.Where(v => !policy.DisabledVoices.Contains(v.Id)
             && (v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase) || (eleven && v.Provider == "elevenlabs")))
             .OrderByDescending(v => v.Provider == "elevenlabs")
-            .Select(v => new { v.Id, v.Label, v.Provider, v.Locale });
+            .Select(v => new { v.Id, v.Label, v.Provider, v.Locale, v.Gender });
         var personal = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.UserId == userId)
             .OrderBy(v => v.Name).Select(v => new { v.Id, v.Name, v.Ready, Status = v.Job == null ? (GenerationJobStatus?)null : v.Job.Status }).ToListAsync(token);
         var library = personal.Select(v => new { id = MoviePrivateVoices.Prefix + v.Id, label = v.Name,
@@ -50,7 +50,7 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
     }
 
     [HttpGet("dialogue/samples/{id}")]
-    [EnableRateLimiting(RateLimiting.ExpensiveAi)]
+    [EnableRateLimiting(RateLimiting.Search)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> Sample(string id, [FromServices] ElevenMovieVoice provider, CancellationToken ct)
     {
