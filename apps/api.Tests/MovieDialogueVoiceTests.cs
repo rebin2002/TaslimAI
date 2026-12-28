@@ -191,24 +191,28 @@ public sealed class MovieDialogueVoiceTests
         Assert.NotNull((await Read()).Error);
     }
 
-    private sealed class SampleHandler : HttpMessageHandler
+    private sealed class SampleHandler(string stock = "eleven:Talia") : HttpMessageHandler
     {
-        public int Calls { get; private set; }
+        private int calls;
+        public int Calls => calls;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            Calls++;
+            Interlocked.Increment(ref calls);
             Assert.Equal(HttpMethod.Get, request.Method);
             var uri = request.RequestUri!;
             if (uri.Host == "api.elevenlabs.io")
             {
                 Assert.True(request.Headers.Contains("xi-api-key"));
                 Assert.Equal("/v1/shared-voices", uri.AbsolutePath);
-                Assert.Contains("search=" + MovieCastVoices.Find("eleven:Talia")!.Voice, uri.Query);
+                if (uri.Query.Contains("include_custom_rates=false", StringComparison.Ordinal) &&
+                    !uri.Query.Contains(MovieCastVoices.Find(stock)!.Voice, StringComparison.Ordinal))
+                    return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+                Assert.Contains("search=" + MovieCastVoices.Find(stock)!.Voice, uri.Query);
                 return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
                 {
                     Content = System.Net.Http.Json.JsonContent.Create(new { voices = new[] {
                         new { voice_id = "another-talia", preview_url = "https://cdn.elevenlabs.io/wrong.mp3" },
-                        new { voice_id = MovieCastVoices.Find("eleven:Talia")!.Voice, preview_url = "https://storage.googleapis.com/eleven-public-prod/sample.mp3" }
+                        new { voice_id = MovieCastVoices.Find(stock)!.Voice, preview_url = "https://storage.googleapis.com/eleven-public-prod/sample.mp3" }
                     } })
                 });
             }
@@ -248,6 +252,24 @@ public sealed class MovieDialogueVoiceTests
     {
         var payload = System.Text.Json.JsonSerializer.SerializeToElement(new { voice_id = "v", preview_url = url });
         Assert.Empty(ElevenMovieVoice.PreviewUrls(payload, "v"));
+    }
+
+    [Fact]
+    public async Task Catalog_offers_only_confirmed_optional_samples_and_retains_saved_ids()
+    {
+        await using var db = new TaslimDbContext(new DbContextOptionsBuilder<TaslimDbContext>().UseSqlite("Data Source=:memory:").Options);
+        using var handler = new SampleHandler("eleven:Bella");
+        using var client = new HttpClient(handler);
+        var config = new Microsoft.Extensions.Configuration.ConfigurationManager { ["ELEVENLABS_API_KEY"] = "offline-fixture" };
+        using var cache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+        var provider = new ElevenMovieVoice(client, config, Options.Create(new MovieDialogueVoiceOptions { Enabled = true }), db, cache);
+        var options = new[] { MovieCastVoices.Find("eleven:Talia")!, MovieCastVoices.Find("eleven:Bella")!, MovieCastVoices.Find("eleven:Eddie")! };
+        var available = await provider.CheckListingsAsync(options, default);
+        Assert.Equal("eleven:Bella", Assert.Single(available));
+        Assert.NotNull(MovieCastVoices.Find("eleven:Eddie"));
+        var calls = handler.Calls;
+        Assert.Equal("eleven:Bella", Assert.Single(await provider.CheckListingsAsync(options, default)));
+        Assert.Equal(calls, handler.Calls);
     }
 
     [Fact]

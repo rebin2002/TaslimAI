@@ -83,7 +83,53 @@ public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
         if (voice?.Provider != Key || !policy.ElevenEnabled || policy.DisabledVoices.Contains(id) || !EstimateCost(100).IsKnown)
             return null;
 
-        var cacheKey = "movie:sample:" + voice.Voice;
+        return await ReadRecordingAsync(voice, ct);
+    }
+
+    private static readonly SemaphoreSlim CatalogRefresh = new(1, 1);
+    private static string SampleKey(MovieCastVoice voice) => "movie:sample:" + voice.Voice;
+
+    // Keep existing cast IDs resolvable even if the library has withdrawn a sample.
+    // Only offer an intermittent or new listing after validating its real audio.
+    internal async Task<IReadOnlySet<string>> CheckListingsAsync(IEnumerable<MovieCastVoice> candidates, CancellationToken ct)
+    {
+        var optional = candidates.Where(v => v.Provider == Key && v.CheckPreview).ToArray();
+        var playable = new HashSet<string>(StringComparer.Ordinal);
+        if (samples is null || optional.Length == 0 || !EstimateCost(100).IsKnown) return playable;
+        bool Known(MovieCastVoice v) => samples.TryGetValue(SampleKey(v), out _);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            if (optional.Any(v => !Known(v)))
+            {
+                await CatalogRefresh.WaitAsync(budget.Token);
+                try
+                {
+                    // No scoped database access inside the parallel work. Cache a negative
+                    // result briefly to avoid repeatedly looking up an unavailable ID.
+                    await Parallel.ForEachAsync(optional.Where(v => !Known(v)), new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = 3, CancellationToken = budget.Token
+                    }, async (v, token) =>
+                    {
+                        if (await ReadRecordingAsync(v, token) is null)
+                            samples.Set<byte[]?>(SampleKey(v), null, TimeSpan.FromMinutes(5));
+                    });
+                }
+                finally { CatalogRefresh.Release(); }
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        foreach (var voice in optional)
+            if (samples.TryGetValue(SampleKey(voice), out byte[]? audio) && audio is { Length: > 0 })
+                playable.Add(voice.Id);
+        return playable;
+    }
+
+    private async Task<byte[]?> ReadRecordingAsync(MovieCastVoice voice, CancellationToken ct)
+    {
+        var cacheKey = SampleKey(voice);
         if (samples is not null && samples.TryGetValue(cacheKey, out byte[]? cached)) return cached;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -92,7 +138,8 @@ public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
         // A name-only search can bury the chosen voice behind many namesakes.
         var name = Uri.EscapeDataString(voice.Id["eleven:".Length..]);
         var tried = new HashSet<Uri>();
-        string[] paths = [
+        string[] paths = voice.CheckPreview ?
+            [$"v1/shared-voices?search={voice.Voice}&include_custom_rates=false&page_size=10"] : [
             $"v1/shared-voices?search={voice.Voice}&page_size=10",
             $"v1/shared-voices?category=high_quality&search={name}&page_size=100",
             $"v1/shared-voices?search={name}&page_size=100",
@@ -133,7 +180,7 @@ public sealed class ElevenMovieVoice(HttpClient client, IConfiguration config,
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
             catch (Exception ex) when (ex is JsonException or HttpRequestException or IOException) { continue; }
         }
-        logger?.LogWarning("No playable stock preview for {Voice}. Tried {Count} recordings.", voice.Id, tried.Count);
+        if (!voice.CheckPreview) logger?.LogWarning("No playable stock preview for {Voice}. Tried {Count} recordings.", voice.Id, tried.Count);
         return null;
     }
 
