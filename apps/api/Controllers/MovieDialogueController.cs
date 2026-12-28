@@ -33,8 +33,8 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
         var eleven = policy.ElevenEnabled && providers.Any(p => p.Key == "elevenlabs" && p.EstimateCost(100).IsKnown);
         var candidates = MovieCastVoices.All.Where(v => !policy.DisabledVoices.Contains(v.Id)
             && (v.Provider == "elevenlabs" ? eleven : v.Provider.Equals(catalogProvider, StringComparison.OrdinalIgnoreCase))).ToArray();
-        var live = eleven && providers.OfType<ElevenMovieVoice>().FirstOrDefault() is { } library
-            ? await library.CheckListingsAsync(candidates, token) : null;
+        var live = eleven && providers.OfType<ElevenMovieVoice>().FirstOrDefault() is { } stockProvider
+            ? await stockProvider.CheckListingsAsync(candidates, token) : null;
         var voices = candidates.Where(v => !v.CheckPreview || live?.Contains(v.Id) == true)
             .OrderByDescending(v => v.Provider == "elevenlabs")
             .Select(v => new { v.Id, v.Label, v.Provider, v.Locale, v.Gender });
