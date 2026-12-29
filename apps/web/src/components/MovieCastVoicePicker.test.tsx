@@ -76,16 +76,17 @@ it("accepts a recording and requires both consent and a second click on the quot
 });
 
 it("scopes dialects to each actor and clears an incompatible dialect on language change", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.mocked(api.getMovieCastVoices).mockResolvedValue({
-    available: true, languages: ["en", "ar", "ckb"], voices: [{ id: "eleven:Talia", label: "Talia", locale: null }],
-    languageNames: { en: "English", ar: "Arabic", ckb: "Kurdish" }, eleven: true,
+    available: true, languages: ["en", "ar", "ckb"], voices: [{ id: "cast:01", label: "Nora", locale: null }],
+    languageNames: { en: "English", ar: "Arabic", ckb: "Kurdish" }, scripted: true,
     dialects: { en: ["British"], ar: ["Iraqi"], ckb: ["Sorani", "Erbil Sorani"] },
   });
   const host = document.createElement("div");
   root = createRoot(host);
   function Cast() {
     const [profile, set] = useState(["ar", "Iraqi"]);
-    return <MovieCastVoicePicker movieId="movie" value="eleven:Talia" onChange={() => {}}
+    return <MovieCastVoicePicker movieId="movie" value="cast:01" onChange={() => {}}
       language={profile[0]} dialect={profile[1]} onSpeech={(language, accent) => set([language, accent])} />;
   }
   await act(async () => root.render(<Cast />));
@@ -96,7 +97,7 @@ it("scopes dialects to each actor and clears an incompatible dialect on language
   expect(dialect.value).toBe("");
   expect(dialect.textContent).not.toContain("Iraqi");
   expect(dialect.textContent).toContain("Erbil Sorani");
-  expect(host.querySelector("audio")?.src).toContain("dialogue/samples/eleven%3ATalia");
+  expect(host.querySelector("audio")?.src).toContain("dialogue/samples/cast%3A01");
   expect(api.quoteMoviePrivateVoice).not.toHaveBeenCalled();
 });
 
@@ -105,27 +106,34 @@ it("labels each voice and filters without silently recasting the character", asy
   const change = vi.fn();
   const host = document.createElement("div");
   root = createRoot(host);
-  const catalog = { available:true, eleven:true, languages:["en"], voices:[
-    {id:"eleven:Talia",label:"Talia · Warm",locale:null,gender:"female"},
-    {id:"eleven:Caleb",label:"Caleb · Steady",locale:null,gender:"male"},
-    {id:"eleven:Baxter",label:"Baxter · Calm",locale:null,gender:"male"},
+  const catalog = { available:true, scripted:true, languages:["en"], voices:[
+    {id:"cast:01",label:"Nora · Warm",locale:null,gender:"female"},
+    {id:"cast:06",label:"Omar · Steady",locale:null,gender:"male"},
+    {id:"cast:09",label:"Finn · Calm",locale:null,gender:"male"},
   ] };
-  await act(async () => root.render(<MovieCastVoicePicker movieId="quick" elevenOnly sharedCatalog={catalog}
-    value="eleven:Talia" onChange={change} />));
+  await act(async () => root.render(<MovieCastVoicePicker movieId="quick" scriptedOnly sharedCatalog={catalog}
+    value="cast:01" onChange={change} />));
   const select = host.querySelector("select")!;
-  expect(select.selectedOptions[0].textContent).toBe("Talia · Female · Warm");
+  expect(select.selectedOptions[0].textContent).toBe("Nora · Female · Warm");
+  expect(host.querySelector('button[aria-label="Play sample · Nora · Female · Warm"]')).toBeTruthy();
+  expect(host.innerHTML).not.toMatch(/eleven|Talia|Caleb|Baxter/i);
   const male = Array.from(host.querySelectorAll("button")).find(b=>b.textContent==="Male")!;
   await act(async () => male.click());
-  expect(select.value).toBe("eleven:Talia");
-  expect(select.querySelector("optgroup")?.textContent).not.toContain("Talia");
+  expect(select.value).toBe("cast:01");
+  expect(select.querySelector("optgroup")?.textContent).not.toContain("Nora");
   const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search,"omAr");
+    search.dispatchEvent(new Event("input",{bubbles:true}));
+  });
+  expect(select.querySelector("optgroup")?.textContent).toBe("Omar · Male · Steady");
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search,"calm");
     search.dispatchEvent(new Event("input",{bubbles:true}));
   });
-  expect(select.querySelector("optgroup")?.textContent).toBe("Baxter · Male · Calm");
+  expect(select.querySelector("optgroup")?.textContent).toBe("Finn · Male · Calm");
   expect(change).not.toHaveBeenCalled();
-  expect(host.querySelector("audio")?.src).toContain("eleven%3ATalia");
-  await act(async () => { select.value="eleven:Baxter"; select.dispatchEvent(new Event("change",{bubbles:true})); });
-  expect(change).toHaveBeenCalledWith("eleven:Baxter");
+  expect(host.querySelector("audio")?.src).toContain("cast%3A01");
+  await act(async () => { select.value="cast:09"; select.dispatchEvent(new Event("change",{bubbles:true})); });
+  expect(change).toHaveBeenCalledWith("cast:09");
 });

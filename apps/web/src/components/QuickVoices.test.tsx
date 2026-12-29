@@ -12,7 +12,7 @@ vi.mock("./LocaleProvider",()=>({useLocale:()=>({locale:"en",languagePackId:"en"
 vi.mock("@/lib/api",()=>({
   request:vi.fn(async()=>({managed:true,options:[{quality:"Standard",resolution:"720p",maximum:30,amounts:{10:1}}]})),
   api:{
-    getMovieCastVoices:async()=>({available:true,eleven:true,languages:["en"],languageNames:{en:"English"},voices:[]}),
+    getMovieCastVoices:async()=>({available:true,scripted:true,languages:["en"],languageNames:{en:"English"},voices:[]}),
     getMovieShotDialogue:async()=>[{id:"l",speakerName:"Alex",movieCharacterId:"actor",
       text:"Hello",language:"en",startMilliseconds:0,endMilliseconds:9000,
       selectedTakeId:state.status==="Selected"?"take":null,
@@ -26,7 +26,7 @@ vi.mock("@/lib/api",()=>({
 }));
 
 it("validates the full timing window and voice of every speaker",()=>{
-  const actor={...newSpeaker("ku",10),name:"Alex",text:"Hello",voice:"eleven:Caleb"};
+  const actor={...newSpeaker("ku",10),name:"Alex",text:"Hello",voice:"cast:06"};
   expect(actor.language).toBe("ckb");
   expect(speakersReady([actor],10)).toBe(true);
   expect(speakersReady([actor,{...actor,voice:"other"}],10)).toBe(false);
@@ -37,7 +37,7 @@ it("validates the full timing window and voice of every speaker",()=>{
 it("keeps the video quote locked until listening, approval and selection are complete",async()=>{
   const movie={id:"m",durationSeconds:10,language:"en",mode:"Quick",aspectRatio:"16:9",
     outputSettings:{voiceover:true,quality:"Standard",audio:false,resolution:"720p"},
-    characters:[{id:"actor",castVoiceId:"eleven:Caleb"}],scenes:[{shots:[{id:"clip",durationSeconds:10}]}]} as unknown as MovieProject;
+    characters:[{id:"actor",castVoiceId:"cast:06"}],scenes:[{shots:[{id:"clip",durationSeconds:10}]}]} as unknown as MovieProject;
   const host=document.createElement("div");
   const root=createRoot(host);
   const button=(label:string)=>Array.from(host.querySelectorAll("button")).find(b=>b.textContent?.includes(label));

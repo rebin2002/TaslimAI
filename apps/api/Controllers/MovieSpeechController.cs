@@ -23,7 +23,7 @@ public sealed class OwnerMovieSpeechController(TaslimDbContext db, IEnumerable<I
     {
         revision = row?.Revision ?? Guid.Empty, settings = SpeechPolicy.Decode(row),
         languages = MovieSpeech.Languages, dialects = MovieSpeech.Dialects,
-        voices = MovieCastVoices.All.Select(v => new { v.Id, v.Label, v.Provider }),
+        voices = MovieCastVoices.All.Select(v => new { v.Id, label = v.OwnerLabel, v.Provider }),
         configured = providers.Any(p => p.Key == "elevenlabs" && p.EstimateCost(100).IsKnown)
     };
 

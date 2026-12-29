@@ -17,6 +17,30 @@ namespace Taslim.Api.Tests;
 public sealed class QuickMovieVoiceIntegrationTests
 {
     [Fact]
+    public void Catalog_keys_round_trip_without_changing_existing_cast_or_owner_settings()
+    {
+        var stock = MovieCastVoices.All.Where(v => v.Provider == "elevenlabs").ToArray();
+        Assert.NotEmpty(stock);
+        Assert.Equal(stock.Length, stock.Select(v => v.PublicId).Distinct().Count());
+        var names = stock.Select(v => v.Label.Split(" · ")[0]).ToArray();
+        Assert.Equal(names.Length, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        foreach (var v in stock)
+        {
+            Assert.StartsWith("cast:", v.PublicId);
+            Assert.DoesNotContain(v.Id.Split(':')[1], names);
+            Assert.Contains(v.Id.Split(':')[1], v.OwnerLabel);
+            var saved = new MovieStudioCharacterRequest { Name = "A", CastVoiceId = v.Id };
+            var json = JsonSerializer.Serialize(saved);
+            Assert.Contains(v.PublicId, json);
+            Assert.DoesNotContain(v.Id, json);
+            Assert.Equal(v.Id, JsonSerializer.Deserialize<MovieStudioCharacterRequest>(json)!.CastVoiceId);
+            Assert.Equal(v.Id, MovieCastVoices.ToStoredId(v.Id));
+        }
+        Assert.Null(MovieCastVoices.Find(MovieCastVoices.ToStoredId("cast:999")));
+        Assert.Equal("private:example", MovieCastVoices.ToPublicId("private:example"));
+    }
+
+    [Fact]
     public async Task Repeated_lines_reuse_the_same_cast_and_conflicting_voices_or_overlaps_are_rejected()
     {
         using var factory = new Fixture();
@@ -41,6 +65,17 @@ public sealed class QuickMovieVoiceIntegrationTests
         public int Calls;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            if (request.Method == HttpMethod.Get)
+            {
+                var voice = MovieCastVoices.Find("eleven:Talia")!.Voice;
+                const string sample = "https://storage.googleapis.com/eleven-public-prod/sample.mp3";
+                if (request.RequestUri!.AbsoluteUri == sample)
+                    return new(HttpStatusCode.OK) { Content = new ByteArrayContent("ID3sample"u8.ToArray()) };
+                if (!request.RequestUri.Query.Contains(voice, StringComparison.Ordinal)) return new(HttpStatusCode.NotFound);
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new {
+                    voices = new[] { new { voice_id = voice, preview_url = sample } }
+                }) };
+            }
             Assert.Equal("api.elevenlabs.io",request.RequestUri!.Host);
             Assert.Equal("/v1/text-to-dialogue",request.RequestUri.AbsolutePath);
             var json = await request.Content!.ReadAsStringAsync(ct);
@@ -68,6 +103,25 @@ public sealed class QuickMovieVoiceIntegrationTests
     }
 
     [Fact]
+    public async Task Customer_catalog_and_samples_use_the_same_public_voice_key()
+    {
+        using var factory = new Fixture();
+        using var client = factory.CreateClient();
+        await MovieOperationalFixtures.RegisterAsync(client, "Local filmmaker");
+        var catalog = await client.GetFromJsonAsync<JsonElement>("/api/movie-studio/dialogue/voices");
+        Assert.True(catalog.GetProperty("scripted").GetBoolean());
+        Assert.DoesNotContain("eleven", catalog.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        var first = catalog.GetProperty("voices")[0];
+        Assert.Equal("Nora · Warm and gentle", first.GetProperty("label").GetString());
+        Assert.Equal("female", first.GetProperty("gender").GetString());
+        var id = first.GetProperty("id").GetString()!;
+        Assert.Equal("cast:01", id);
+        var data = await client.GetByteArrayAsync("/api/movie-studio/dialogue/samples/" + Uri.EscapeDataString(id));
+        Assert.Equal("ID3sample"u8.ToArray(), data);
+        Assert.Equal(0, factory.Fake.Calls);
+    }
+
+    [Fact]
     public async Task RecordApproveSelectAndReview()
     {
         using var factory = new Fixture();
@@ -84,13 +138,16 @@ public sealed class QuickMovieVoiceIntegrationTests
         var line=(await client.GetFromJsonAsync<MovieDialogueLineDto[]>($"/api/movie-studio/shots/{shot.Id}/dialogue"))!.Single();
         var path=$"/api/movie-studio/dialogue/{line.Id}";
         var quote=await client.GetFromJsonAsync<JsonElement>(path+"/quote");
-        Assert.Equal("eleven:Caleb",quote.GetProperty("castVoiceId").GetString());
+        var reopened = await client.GetFromJsonAsync<JsonElement>($"/api/movie-studio/projects/{response.Project.Id}");
+        Assert.Equal("cast:06", reopened.GetProperty("characters")[0].GetProperty("castVoiceId").GetString());
+        Assert.Equal("cast:06", quote.GetProperty("castVoiceId").GetString());
         var queued=await MovieOperationalFixtures.SendWithCsrfAsync(client,HttpMethod.Post,path+"/takes",new {
-          maximumEstimatedUsd=quote.GetProperty("estimatedUsd").GetDecimal(),expectedCastVoiceId="eleven:Caleb"
+          maximumEstimatedUsd=quote.GetProperty("estimatedUsd").GetDecimal(),expectedCastVoiceId=quote.GetProperty("castVoiceId").GetString()
         },idempotencyKey:Guid.NewGuid().ToString());
         Assert.True(queued.IsSuccessStatusCode,await queued.Content.ReadAsStringAsync());
         using var scope=factory.Services.CreateScope();
         var db=scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.Equal("eleven:Caleb", (await db.MovieCharacters.AsNoTracking().SingleAsync()).CastVoiceId);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
         while(true) {
           var job=await db.GenerationJobs.AsNoTracking().SingleAsync(timeout.Token);

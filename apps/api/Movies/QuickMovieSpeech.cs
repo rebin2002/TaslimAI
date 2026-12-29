@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Assets;
@@ -7,7 +8,7 @@ using Taslim.Api.Persistence;
 
 namespace Taslim.Api.Movies;
 
-public sealed record QuickSpeaker(string Name, string Voice, string Language, string? Dialect,
+public sealed record QuickSpeaker(string Name, [property: JsonConverter(typeof(MovieVoiceIdConverter))] string Voice, string Language, string? Dialect,
     string Text, int StartMilliseconds, int EndMilliseconds);
 
 internal static class QuickMovieSpeech

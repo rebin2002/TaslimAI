@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Taslim.Api.Assets;
@@ -303,7 +304,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
             movieShotId = input.MovieShotId,
             movieCharacterId = input.MovieCharacterId,
             speakerName = input.SpeakerName,
-            castVoiceId = input.CastVoiceId,
+            castVoiceId = MovieCastVoices.ToPublicId(input.CastVoiceId),
             dialect = input.Dialect,
             language = input.Language,
             startMilliseconds = input.StartMilliseconds,
@@ -422,10 +423,11 @@ public sealed class MovieDialogueLineRequest
     public int EndMilliseconds { get; set; }
     public string? DeliveryNotes { get; set; }
 }
-public sealed record MovieDialogueQuote(decimal? EstimatedUsd, string? CastVoiceId);
+public sealed record MovieDialogueQuote(decimal? EstimatedUsd, [property: JsonConverter(typeof(MovieVoiceIdConverter))] string? CastVoiceId);
 public sealed class MovieDialogueTakeRequest
 {
     public decimal? MaximumEstimatedUsd { get; set; }
+    [JsonConverter(typeof(MovieVoiceIdConverter))]
     public string? ExpectedCastVoiceId { get; set; }
     public string? Label { get; set; }
 }

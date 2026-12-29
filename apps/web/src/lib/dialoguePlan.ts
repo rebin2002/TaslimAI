@@ -1,6 +1,7 @@
 import type { QuickSpeaker } from "./movieOutput";
 
 export type Excerpt = { speaker: string | null; text: string; language?: string | null; dialect?: string | null };
+export const isScriptedVoice = (id: string) => id.startsWith("cast:");
 export type VoiceMenu = { languages: string[]; dialects?: Record<string,string[]>; voices: { id: string; gender?: string | null }[] };
 
 const spoken = /(?:\b(?:say[s]?|said|asks?|repl(?:y|ies)|whispers?|shouts?|narrates?|voice[ -]?over|dialogue|speaker|narrator)\b|دەڵێت?|وەڵام دەدات|دەپرسی|يقول|تقول|تگول|يگول|قالت?|يرد|ترد|旁白|说道|说)/iu;
@@ -138,7 +139,7 @@ function speechProfile(excerpt:Excerpt, fallback:string, context:string, catalog
 
 export function suggestLines(excerpts:Excerpt[],seconds:number,language:string,context:string,catalog?:VoiceMenu) {
   const actors=new Map<string,Pick<QuickSpeaker,"language"|"dialect"|"voice">>();
-  const choices=catalog?.voices.filter(v=>v.id.startsWith("eleven:"))??[];
+  const choices=catalog?.voices.filter(v=>isScriptedVoice(v.id))??[];
   const voices=choices.map(v=>v.id);
   const lines=excerpts.map((item,i)=>{
     const name=item.speaker?.trim() || "Speaker "+(i+1);
@@ -147,9 +148,7 @@ export function suggestLines(excerpts:Excerpt[],seconds:number,language:string,c
     if (!profile) {
       const used=new Set(Array.from(actors.values(),p=>p.voice));
       const gender=female.test(name)?"female":male.test(name)?"male":null;
-      const preferred=choices.filter(v=>!gender || (v.gender ?? (
-        /Talia|Maisie|Jade/i.test(v.id)?"female":/Warren|Eddie|Caleb/i.test(v.id)?"male":null
-      ))===gender).map(v=>v.id);
+      const preferred=choices.filter(v=>!gender || v.gender===gender).map(v=>v.id);
       const pool=preferred.length?preferred:voices;
       const voice=pool.find(v=>!used.has(v))??pool[0]??"";
       profile={voice,...speechProfile(item,language,context,catalog)};
