@@ -4,7 +4,8 @@ import { useLocale } from "./LocaleProvider";
 import { MovieCastVoicePicker } from "./MovieCastVoicePicker";
 import { inLanguage } from "./retail/copy";
 import { editLine, estimateMs, isScriptedVoice, scheduleWithMarks } from "@/lib/dialoguePlan";
-import { ambienceLabels, soundLabels, soundMode } from "./movieSoundLabels";
+import { MovieSoundLayers } from "./MovieSoundLayers";
+import { soundMode } from "./movieSoundLabels";
 import type { MovieCastVoiceCatalog } from "@/lib/api";
 import type { Output, QuickSpeaker } from "@/lib/movieOutput";
 import s from "./MovieEntry.module.css";
@@ -30,25 +31,12 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
  const {languagePackId}=useLocale();
  const t=inLanguage(languagePackId);
  const mode=soundMode(value);
- const labels=soundLabels(languagePackId);
- const ambient=ambienceLabels(languagePackId);
  return <fieldset className={s.panel} disabled={locked}>
    <legend>{t("Voice & dialogue","الصوت والحوار","دەنگ و دیالۆگ","配音与对白")}</legend>
-   <div className={s.tabs}>{Object.entries(labels).map(([key,label])=><button key={key} type="button" aria-pressed={mode===key}
-    onClick={()=>{
-      if(key==="cast"&&!lines.length)onLines([newSpeaker(language,seconds)]);
-      onChange({...value,audio:false,voiceover:key==="cast"});
-    }}>{label}</button>)}</div>
-   <label className={s.toggle}>
-     <input type="checkbox" checked={!!value.ambience} onChange={e=>onChange({...value,ambience:e.target.checked?"rain":null})}/>
-     {t("Environmental sounds & effects","أصوات البيئة والمؤثرات","دەنگی ژینگە و کاریگەرییە دەنگییەکان","环境音效")}
-   </label>
-   {value.ambience && <label>{t("Background sound","صوت الخلفية","دەنگی پاشبنەما","背景声")}
-     <select value={value.ambience} onChange={e=>onChange({...value,ambience:e.target.value as Output["ambience"]})}>
-       {Object.entries(ambient).map(([key,label])=><option key={key} value={key}>{label}</option>)}
-     </select>
-     <small>{t("A soft sound underneath the entire clip. No added voices.","صوت خفيف طوال الفيديو بدون أصوات بشرية.","دەنگێکی هێواش بۆ تەواوی کلیپەکە، بەبێ قسە.","整个片段使用轻柔的背景声，不添加人声。")}</small>
-   </label>}
+   <MovieSoundLayers value={value} onChange={next=>{
+     if(next.voiceover && !lines.length) onLines([newSpeaker(language,seconds)]);
+     onChange(next);
+   }}/>
    {children}
    {mode==="cast" && <>
      <p>{t("Choose a sample here. Save your brief to review the voice price, record the script and approve the take before video. The final clip uses your recording. Mouth movements may vary.","اختر عينة ثم احفظ الموجز لمراجعة السعر وتسجيل الجملة واعتمادها قبل الفيديو. سيُستخدم التسجيل المعتمد وقد تختلف حركة الشفاه.","نموونەی دەنگ هەڵبژێرە و پوختەکە پاشەکەوت بکە. نرخەکە ببینە و پێش ڤیدیۆ دەنگەکە پەسەند بکە. جوڵەی لێو لەوانەیە جیاواز بێت.","先试听样音。保存后查看录音费用，生成并确认台词，再制作视频。成片使用已确认的录音，口型可能有差异。")}</p>

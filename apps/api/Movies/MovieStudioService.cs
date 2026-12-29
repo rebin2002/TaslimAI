@@ -155,7 +155,7 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
         };
         guide.Revisions.Add(MovieGuideService.CreateInitialRevision(guide, userId, now, request));
         movie.Guide = guide;
-        if (request.OutputSettings?.Voiceover == true)
+        if (movie.Mode == MovieProjectModes.Quick && request.OutputSettings?.Voiceover == true)
             await QuickMovieSpeech.InitializeAsync(db, movie, request.QuickSpeakers, now, cancellationToken);
         db.MovieProjects.Add(movie);
         db.MovieTeamMembers.Add(new MovieTeamMember
@@ -1557,7 +1557,7 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
                 SourceResolution: "1080p", TargetResolution: "1080p",
                 QualityTier: movie.QualityLevel, ProcessingPath: "native",
                 SelectedProviderKey: provider.Key,
-                SelectedProviderModelKey: providerModelKey)),
+                SelectedProviderModelKey: providerModelKey, SoundLayers: MovieLayerMix.ForShot(movie, shot))),
             }, cancellationToken, effectiveIdempotencyKey);
         }
         catch
@@ -1973,13 +1973,14 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
 
         }
         // A replay has already been resolved above. New spoken shots require the reviewed production path.
-        if (shot == null && (!string.IsNullOrWhiteSpace(scene.Dialogue) || !string.IsNullOrWhiteSpace(scene.Narration)))
+        var layers = shot != null ? MovieLayerMix.ForShot(movie, shot) : MovieLayerMix.ForDirections(movie, scene.Summary);
+        if (shot == null && layers?.Voices != false && (!string.IsNullOrWhiteSpace(scene.Dialogue) || !string.IsNullOrWhiteSpace(scene.Narration)))
             throw new MovieStudioValidationException("Review the spoken lines on each shot and render in Production.");
         if (shot != null && (!string.IsNullOrWhiteSpace(shot.Dialogue) || !string.IsNullOrWhiteSpace(shot.Narration)
             || MovieSpeech.EmbeddedSpeech(shot.Description)
             || await MovieSpeech.HasCastAsync(db, shot.Id, movie.Id, cancellationToken)))
         {
-            var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+            var speech = await MovieLayerMix.PerformanceAsync(db, shot, layers, cancellationToken);
             if (speech.Error != null || speech.Revision != null)
                 throw new MovieStudioValidationException(speech.Error ?? "Use Production to render a shot with approved dialogue.");
         }
@@ -2276,7 +2277,7 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
                         SelectedProviderKey: provider.Key,
                         SelectedProviderModelKey: providerModelKey,
                         ExpectedPriceIntent: request.ExpectedPriceIntent,
-                        QuoteFingerprint: quoteFingerprint)),
+                        QuoteFingerprint: quoteFingerprint, SoundLayers: layers)),
                     InternalMovieClipPublicationTarget = new MovieClipPublicationTarget(clip.Id, null),
                 };
                 if (normalizedKey is not null)

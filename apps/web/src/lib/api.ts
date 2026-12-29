@@ -2159,7 +2159,7 @@ export const api = {
   },
   deleteFile: (fileId: string) => request<void>(`/api/files/${fileId}`, { method: "DELETE" }, true),
   // Final assembly and master export.
-  queueMovieFinalAssembly: (projectId: string, input: { resolutionProfile?: string; includeSelectedDialogue?: boolean; includeApprovedSoundtrackCues?: boolean; timeline?: { takeId: string; inPointSeconds?: number; outPointSeconds?: number }[]; captions?: { mode?: string; assetId?: string | null; language?: string } }, idempotencyKey = requestId()) => request<MovieFinalAssembly>(`/api/movie-studio/projects/${projectId}/final-assembly`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
+  queueMovieFinalAssembly: (projectId: string, input: { resolutionProfile?: string; sound?: { actionEffects: boolean; ambience: import("./movieOutput").Output["ambience"] }; includeSelectedDialogue?: boolean; includeApprovedSoundtrackCues?: boolean; timeline?: { takeId: string; inPointSeconds?: number; outPointSeconds?: number }[]; captions?: { mode?: string; assetId?: string | null; language?: string } }, idempotencyKey = requestId()) => request<MovieFinalAssembly>(`/api/movie-studio/projects/${projectId}/final-assembly`, generationInit({ method: "POST", body: JSON.stringify(input) }, idempotencyKey), true),
   getMovieFinalAssembly: (assemblyId: string) => request<MovieFinalAssembly>(`/api/movie-studio/final-assemblies/${assemblyId}`),
   movieFinalAssemblyDownloadUrl: (assemblyId: string) => `${API_URL}/api/movie-studio/final-assemblies/${assemblyId}/download`,
   // Sound library and per-target sound tracks.

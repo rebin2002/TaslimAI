@@ -213,7 +213,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         var maximumUsd = Sale(cost,route.Markup);
         var quote = MovieClipPricedIntent.CreateQuoteFingerprint(provider.Key,model,intent,cost);
         var fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { Actor, id, prompt, movie.AspectRatio, quote, maximumUsd, settings.Ambience, request.ConfirmNoSpeech, route.Revision, voiceRevision = voice?.Revision })));
+            new { Actor, id, prompt, movie.AspectRatio, quote, maximumUsd, settings.Ambience, settings.ActionEffects, request.ConfirmNoSpeech, route.Revision, voiceRevision = voice?.Revision })));
         if (!request.Confirm) return Ok(new { fingerprint,maximumUsd, scene, sync = route.VoiceSync && voice != null });
         if (request.Fingerprint != fingerprint || request.MaximumUsd != maximumUsd)
             return ApiResults.Error(this,409,"QUICK_STALE","The video settings or price changed. Review the cost again.");
@@ -226,7 +226,8 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
             QualityTier:settings.Quality,SelectedProviderKey:provider.Key,SelectedProviderModelKey:model,
             ExpectedPriceIntent:intent,QuoteFingerprint:quote,ConfirmedCustomerMaximumUsd:maximumUsd,
             RoutingMarkup:route.Markup,RoutingRevision:route.Revision,GenerateAudio:false,
-            SpeechRevision:voice?.Revision,QuickDialogue:voice?.Cues, SyncDialogue:route.VoiceSync ? voice?.Cues : null);
+            SpeechRevision:voice?.Revision,QuickDialogue:voice?.Cues, SyncDialogue:route.VoiceSync ? voice?.Cues : null,
+            SoundLayers:MovieLayerMix.From(settings, movie.Description + " " + movie.AdditionalInstructions));
         db.MovieClips.Add(clip);
         try
         {

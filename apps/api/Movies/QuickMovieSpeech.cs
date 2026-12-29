@@ -78,7 +78,8 @@ internal static class QuickMovieSpeech
 
     internal static async Task<MovieVideoProviderOutput> MixAsync(MovieVideoProviderOutput video,
         MovieAssemblyDialogueCue[] cues, MovieProject movie, IAssetService assets, IFileStorageService storage,
-        MovieFinalAssemblyOptions options, long maxBytes, CancellationToken ct)
+        MovieFinalAssemblyOptions options, long maxBytes, CancellationToken ct,
+        MovieLayerMix? layers = null, int? shotSeconds = null, Guid? actor = null)
     {
         var directory = Directory.CreateTempSubdirectory("taslim-quick-");
         try
@@ -90,7 +91,8 @@ internal static class QuickMovieSpeech
             var paths = new Dictionary<Guid, string>();
             foreach (var cue in cues)
             {
-                var file = await assets.GetDownloadAsync(movie.CreatedByUserId, cue.AssetId, cancellationToken: ct);
+                if (paths.ContainsKey(cue.AssetId)) continue;
+                var file = await assets.GetDownloadAsync(actor ?? movie.CreatedByUserId, cue.AssetId, cancellationToken: ct);
                 if (file == null || file.Asset.WorkspaceId != movie.WorkspaceId || file.Asset.ProjectId != movie.ProjectId ||
                     file.Asset.AssetType != AssetTypes.Audio || file.Asset.Status != AssetStatus.Active ||
                     file.StoredFile.SizeBytes is <= 0 or > 10485760)
@@ -101,10 +103,14 @@ internal static class QuickMovieSpeech
                     ?? throw new MovieVideoProviderOutputException();
                 await CopyExactAsync(input, path, file.StoredFile.SizeBytes, ct);
             }
-            var ambient = movie.OutputSettingsJson == null ? null
+            var duration = shotSeconds ?? movie.DurationSeconds;
+            var ambient = layers != null ? layers.Ambience : movie.OutputSettingsJson == null ? null
                 : System.Text.Json.JsonSerializer.Deserialize<MovieOutputSettings>(movie.OutputSettingsJson)?.Ambience;
-            var args = MovieDialogueDub.Build(picture, false, movie.DurationSeconds, cues, paths, output, ambient);
-            await new FfmpegMovieFinalAssemblyExecutor(Options.Create(options)).RunFfmpegAsync(args, ct);
+            var ffmpeg = new FfmpegMovieFinalAssemblyExecutor(Options.Create(options));
+            var actions = layers?.Actions is { } plan
+                ? await MovieActionAudio.RenderAsync(ffmpeg, picture, duration, plan, directory.FullName, ct) : null;
+            var args = MovieDialogueDub.Build(picture, false, duration, cues, paths, output, ambient, actions);
+            await ffmpeg.RunFfmpegAsync(args, ct);
             var length = new FileInfo(output).Length;
             if (length <= 0 || length > maxBytes) throw new MovieVideoProviderOutputException();
             // Retain only a read handle until the private asset publisher consumes it.

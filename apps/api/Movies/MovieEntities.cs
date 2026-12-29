@@ -975,7 +975,11 @@ public sealed record MovieGenerationInput(
     string? SpeechRevision = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     MovieAssemblyDialogueCue[]? QuickDialogue = null,
-    MovieAssemblyDialogueCue[]? SyncDialogue = null);
+    MovieAssemblyDialogueCue[]? SyncDialogue = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    MovieLayerMix? SoundLayers = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    MovieAssemblyDialogueCue[]? ProductionDialogue = null);
 
 public sealed record MovieProviderReadinessDto(bool Ready, IReadOnlyList<string> SupportedOperations);
 
@@ -1178,7 +1182,7 @@ public static class MovieStudioValidation
     {
         if (string.IsNullOrWhiteSpace(request.Title) || request.Title.Trim().Length > 160) return "Add a movie title.";
         if (request.OutputSettings is { Valid: false }) return "Choose a valid video quality and resolution.";
-        if (request.OutputSettings?.Voiceover != true && request.QuickSpeakers is { Length: > 0 })
+        if ((request.Mode != MovieProjectModes.Quick || request.OutputSettings?.Voiceover != true) && request.QuickSpeakers is { Length: > 0 })
             return "Select character voices to include the supplied lines.";
         var descriptionMaxLength = !fullWorkspace && request.Mode == MovieProjectModes.Full && request.ProjectId is null
             ? NewRootProjectDescriptionMaxLength

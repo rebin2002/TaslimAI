@@ -1,5 +1,9 @@
 "use client";
 
+import { MovieEffects, fullSound } from "./MovieSoundLayers";
+import { defaults, type Output } from "@/lib/movieOutput";
+import soundStyles from "./MovieEntry.module.css";
+import { inLanguage } from "./retail/copy";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -46,7 +50,11 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
   ) => movieDeliveryText(locale, key, variables);
   const [assemblies, setAssemblies] = useState<MovieFinalAssembly[]>([]);
   const [profile, setProfile] = useState("hd-1080p");
-  const [includeSelectedDialogue, setIncludeSelectedDialogue] = useState(true);
+  const copy = inLanguage(languagePackId ?? locale);
+  const [override, setOverride] = useState<Output>();
+  const settings = override ?? fullSound(project.outputSettings ?? defaults);
+  const includeSelectedDialogue = !!settings.voiceover;
+  const managedSound = !!override || !!project.outputSettings?.independentSound;
   const [includeApprovedSoundtrackCues, setIncludeApprovedSoundtrackCues] =
     useState(false);
   const [busy, setBusy] = useState(false);
@@ -120,6 +128,7 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
         resolutionProfile: profile,
         includeApprovedSoundtrackCues,
         ...(!includeSelectedDialogue && { includeSelectedDialogue: false }),
+        ...(managedSound && { sound: { actionEffects: !!settings.actionEffects, ambience: settings.ambience ?? null } }),
       });
       setAssemblies((current) => [created, ...current]);
       setMessage(text("assemblyQueued"));
@@ -265,8 +274,17 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
           ))}
         </div>
         <div className="movie-exports-actions">
-          <label className="movie-exports-soundtrack-toggle"><input type="checkbox" checked={includeSelectedDialogue}
-            onChange={e => setIncludeSelectedDialogue(e.target.checked)} /><span>{movieDialogueLabel(languagePackId === "zh-CN" ? "zh-CN" : locale, "export")}</span></label>
+          <fieldset className={soundStyles.panel} disabled={busy}>
+          <legend>{copy("Export sound","صوت التصدير","دەنگی هەناردەکردن","导出声音")}</legend>
+          <label className={soundStyles.toggle}><input type="checkbox" checked={includeSelectedDialogue}
+            onChange={e => setOverride({...settings,voiceover:e.target.checked})} /><span>{movieDialogueLabel(languagePackId === "zh-CN" ? "zh-CN" : locale, "export")}</span></label>
+          <div className={soundStyles.layers}><MovieEffects value={settings} onChange={setOverride}/></div>
+          {managedSound && <small>{copy("These layers replace the original clip audio for this export. Approved soundtrack cues are separate.",
+            "تحل هذه الطبقات محل صوت المقطع في هذا التصدير. مقاطع الصوت المعتمدة منفصلة.",
+            "ئەم چینانە جێی دەنگی ڕەسەنی کلیپ دەگرنەوە بۆ ئەم هەناردەیە. دەنگە پەسەندکراوەکان جیاوازن.",
+            "本次导出将用这些图层替换原声。已批准的音轨单独添加。")}</small>}
+          {override && <button type="button" onClick={()=>setOverride(undefined)}>{copy("Reset to project sound","استعادة صوت المشروع","گەڕانەوە بۆ دەنگی پڕۆژە","还原项目声音")}</button>}
+          </fieldset>
           <label className="movie-exports-soundtrack-toggle">
             <input
               type="checkbox"

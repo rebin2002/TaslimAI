@@ -70,7 +70,7 @@ public sealed partial class MovieStudioService
             ColorAndLighting = request.ColorAndLighting, SoundAndNarration = request.SoundAndNarration, ContinuityRules = request.ContinuityRules,
         }, fullWorkspace: true);
         if (validation is not null) throw new MovieStudioValidationException(validation);
-        if (string.IsNullOrWhiteSpace(request.Style) || request.OutputSettings?.Voiceover == true)
+        if (string.IsNullOrWhiteSpace(request.Style) || request.OutputSettings is { Voiceover: true, IndependentSound: false })
             throw new MovieStudioValidationException("Choose a visual style and valid Full Movie output defaults.");
         if (request.DurationSeconds != movie.DurationSeconds && !await UnplannedAsync(movie, ct))
             throw new MovieStudioValidationException("Change the runtime before planning scenes or generating clips.");

@@ -289,7 +289,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
           </> : <button type="button" className="movie-workspace-button is-secondary" disabled={busy || !canRecord || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
         </div>}
     </section>)}
-    {picture && lines?.some(l => l.selectedTakeId) && <MovieVoicedPreview picture={picture} lines={lines} />}
+    {picture && lines?.some(l => l.selectedTakeId) && <MovieVoicedPreview picture={picture} lines={lines} mixed={movie.outputSettings?.independentSound} />}
   </div>;
 }
 

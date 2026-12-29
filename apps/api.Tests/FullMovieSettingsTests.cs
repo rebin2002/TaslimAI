@@ -57,6 +57,28 @@ public sealed class FullMovieSettingsTests(MovieOperationalNoWorkerFactory facto
     }
 
     [Fact]
+    public async Task EachSoundCombinationRoundTripsWithoutRequiringQuickSpeakersOrCreatingJobs()
+    {
+        using var client = factory.CreateClient();
+        var workspaceId = (await RegisterAsync(client, "Mix editor")).PersonalWorkspace.Id;
+        var film = await PostAsync<MovieStudioProjectResponse>(client, Projects + "/full-draft", new { workspaceId, title = "Layers" });
+        var path = $"{Projects}/{film.Project.Id}/settings";
+        var draft = await GetAsync<FullMovieSettings>(client, path);
+        for (var mask=0; mask<8; mask++)
+        {
+            var output = new MovieOutputSettings("1080p","Standard",false,(mask&1)>0,
+                (mask&4)>0 ? "wind" : null,(mask&2)>0,true);
+            using var saved = await SendWithCsrfAsync(client,HttpMethod.Put,path,draft with { OutputSettings = output });
+            Assert.True(saved.IsSuccessStatusCode,await saved.Content.ReadAsStringAsync());
+            draft = await GetAsync<FullMovieSettings>(client,path);
+            Assert.Equal(output,draft.OutputSettings);
+        }
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+        Assert.False(await db.GenerationJobs.AnyAsync(j=>j.WorkspaceId==workspaceId));
+    }
+
+    [Fact]
     public async Task SavingHonorsAccessGuideLocksRuntimeLocksAndWorkspaceBoundaries()
     {
         using var client = factory.CreateClient();

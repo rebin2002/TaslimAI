@@ -7,7 +7,7 @@ export type QuickSpeaker = {
   name:string; voice:string; language:string; dialect:string; text:string;
   startMilliseconds:number; endMilliseconds:number;
 };
-export type Output = { ambience?: "rain"|"wind"|"room"|"street"|null; voiceover?:boolean; resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
+export type Output = { actionEffects?:boolean; independentSound?:boolean; ambience?: "rain"|"wind"|"room"|"street"|null; voiceover?:boolean; resolution: typeof resolutions[number]; quality: typeof levels[number]; audio: boolean };
 export type Menu = { sceneBased?:boolean; managed: boolean; options: {resolution: string; quality: string; maximum: number; amounts: Record<string,number>}[] };
 export const defaults: Output = {resolution:"720p",quality:"Standard",audio:false};
 // An untouched project in a workspace without tier routing keeps its existing

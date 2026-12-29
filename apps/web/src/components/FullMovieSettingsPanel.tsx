@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { api, type FullMovieSettings, type Project } from "@/lib/api";
+import { MovieSoundLayers, fullSound } from "./MovieSoundLayers";
 import { defaults } from "@/lib/movieOutput";
 import { useLocale } from "./LocaleProvider";
 import { inLanguage } from "./retail/copy";
@@ -127,7 +128,17 @@ export function FullMovieSettingsPanel({ id, workspaceId, onRefresh, close }: {
           </label>
         </fieldset>
       </details>
-      <MovieSettings menu={menu} value={output} ratio={draft.aspectRatio} onChange={outputSettings=>change({outputSettings})}/>
+      <MovieSettings menu={menu} value={fullSound(output)} ratio={draft.aspectRatio}
+        onChange={next=>change({outputSettings:{...output,resolution:next.resolution,quality:next.quality}})}/>
+      <fieldset className={styles.panel}>
+        <legend>{copy("Sound layers","طبقات الصوت","چینەکانی دەنگ","声音图层")}</legend>
+        <MovieSoundLayers value={fullSound(output)}
+          onChange={next=>change({outputSettings:{...next,independentSound:true,audio:false}})}/>
+        <small>{copy("Applies to new shot renders and exports. Set up and approve each speaker in Production → Dialogue & voice. Review lip timing after rendering.",
+          "تُطبّق على اللقطات الجديدة والتصدير. اعتمد كل متحدث في الإنتاج ← الحوار والصوت وراجع حركة الشفاه.",
+          "بۆ گرتە نوێکان و هەناردەکردن. دەنگی قسەکەران لە بەرهەمهێنان ← دیالۆگ و دەنگ پەسەند بکە و جوڵەی لێو بپشکنە.",
+          "用于新镜头和导出。在制作 → 对白与配音中确认每位说话者，生成后检查口型。")}</small>
+      </fieldset>
       {draft.outputSettings ? <button className="movie-workspace-button is-secondary" type="button" onClick={()=>change({outputSettings:null})}>
         {copy("Clear output defaults","مسح إعدادات الإخراج الافتراضية","سڕینەوەی ڕێکخستنی بنەڕەتی","清除输出默认值")}</button> :
         <button className="movie-workspace-button is-secondary" type="button" onClick={()=>change({outputSettings:output})}>
