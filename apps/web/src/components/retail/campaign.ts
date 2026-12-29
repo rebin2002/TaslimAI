@@ -1,7 +1,10 @@
 import { eligible, type Menu } from "@/lib/movieOutput";
 import type { CopyLanguage } from "./copy";
 import type { ProductAdFormat } from "../ProductAdInputWizard";
-import templates from "./templates.json";
+import original from "./templates.json";
+import iraq from "./iraqTemplates.json";
+
+export const templates = [...original, ...iraq];
 
 export function campaignRatio(format?: ProductAdFormat) {
   if (format === "square") return "1:1";

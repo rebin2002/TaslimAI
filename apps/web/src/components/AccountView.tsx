@@ -1,4 +1,5 @@
 "use client";
+import { SupportLink } from "./SupportLink";
 import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -163,6 +164,7 @@ function AccountProfileForm() {
           <p className="section-eyebrow">{t("account.eyebrow")}</p>
           <h1>{t("account.title")}</h1>
           <p>{t("account.subtitle")}</p>
+          <SupportLink />
         </div>
         <div className="account-identity-mark"><span className="account-avatar">{initials}</span><div><strong>{user?.displayName}</strong><span>{user?.email}</span></div></div>
         {user?.isAdmin === true && (
@@ -190,7 +192,7 @@ function AccountProfileForm() {
             <input type="checkbox" checked={draft.allowEconomyRender} onChange={(event) => updateDraft({ allowEconomyRender: event.target.checked })} />
             <span><strong>{t("account.economyRender")}</strong><small>{t("account.economyRenderHint")}</small></span>
           </label>
-          {profileError && <div className="form-error" role="alert">{profileError}</div>}
+          {profileError && <div className="form-error" role="alert">{profileError} <SupportLink /></div>}
           {profileState === "saved" && <div className="form-success"><Check size={15} /> {t("account.saved")}</div>}
           <button className="primary-button" disabled={profileState === "saving"}>{profileState === "saving" ? t("common.saving") : <><Check size={15} /> {t("common.saveChanges")}</>}</button>
         </form>
@@ -217,7 +219,7 @@ function AccountProfileForm() {
           <label><span>{t("account.newPassword")}</span><div className="input-shell"><KeyRound size={16} /><input type="password" required autoComplete="new-password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} /></div></label>
           <label><span>{t("auth.confirmPassword")}</span><div className="input-shell"><KeyRound size={16} /><input type="password" required autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} /></div></label>
           <p className="field-hint">{passwordPolicy ? [passwordPolicy.requiredLength && t("auth.passwordRequirementLength", { count: String(passwordPolicy.requiredLength) }), passwordPolicy.requireUppercase && t("auth.passwordRequirementUppercase"), passwordPolicy.requireLowercase && t("auth.passwordRequirementLowercase"), passwordPolicy.requireDigit && t("auth.passwordRequirementDigit"), passwordPolicy.requireNonAlphanumeric && t("auth.passwordRequirementSymbol")].filter(Boolean).join(" · ") : policyError ? t("account.passwordPolicyUnavailable") : t("account.passwordPolicyLoading")}</p>
-          {passwordError && <div className="form-error" role="alert">{passwordError}</div>}
+          {passwordError && <div className="form-error" role="alert">{passwordError} <SupportLink /></div>}
           {passwordState === "saved" && <div className="form-success"><Check size={15} /> {t("account.passwordSaved")}</div>}
           <button className="primary-button" disabled={passwordState === "saving"}>{passwordState === "saving" ? t("common.saving") : <><KeyRound size={15} /> {t("account.updatePassword")}</>}</button>
         </form>

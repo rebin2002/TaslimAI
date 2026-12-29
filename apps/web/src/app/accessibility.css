@@ -1,0 +1,60 @@
+/* Keep focused controls above the floating navigation and keyboard. */
+:root { scroll-padding-block: 84px 28px; }
+.app-header .language-select:focus-within, .mobile-nav-link:focus-visible,
+.studio-chat-link:focus-visible, .app-header .top-link:focus-visible {
+  outline: 3px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+.mobile-nav-link.mobile-nav-create.is-active .mobile-nav-icon { color: var(--ui-on-accent); }
+.project-card-premium .project-card-copy :is(strong,small) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+}
+.project-card-premium .project-card-copy strong { font-size: 15px; line-height: 1.4; }
+.project-card-premium .project-card-copy small, .studio-card .studio-card-copy small { font-size: 13px; }
+@media (max-width: 1120px) {
+  .app-header .icon-button, .app-header .language-select select,
+  .project-card-premium .project-card-meta button, .activity-tabs button,
+  .app-header .profile-chip, .app-header .top-link {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .activity-tabs { flex-wrap: wrap; overflow: visible; height: auto; }
+  .activity-tabs button { flex: 1 0 auto; font-size: 13px; }
+  .project-card-premium .project-card-meta { flex-wrap: wrap; height: auto; }
+  .app-header .language-select select { font-size: 13px; }
+}
+@media (min-width: 681px) and (max-width: 1050px) {
+  .app-header .topbar-inner { display: grid; grid-template-columns: auto 1fr; height: auto; padding: 6px 18px; gap: 2px 12px; }
+  .app-header .topbar-actions { grid-column: 2; grid-row: 1; justify-self: end; }
+  .app-header .desktop-nav { grid-column: 1/-1; display: flex; flex-wrap: wrap; justify-content: space-between; overflow: visible; }
+  .app-header .top-link { font-size: 12px; padding: 7px; gap: 4px; }
+  :root { scroll-padding-block-start: 115px; }
+}
+@media (min-width: 761px) and (max-width: 1023px) {
+  .page-content .image-studio-page { margin-inline: 0; padding-inline: 0; }
+}
+@media (max-width: 680px) {
+  :root { scroll-padding-bottom: calc(110px + env(safe-area-inset-bottom)); }
+  .app-header .topbar-inner { padding-inline: 10px; gap: 4px; }
+  .app-header .topbar-actions { gap: 1px; }
+  .app-header .profile-chip { margin-inline-start: 1px; padding-inline: 4px; font-size: 12px; }
+  .app-header .language-select { display: inline-flex; margin: 0; border: 0; padding: 0; }
+  .app-header .language-select select { max-width: 94px; padding-inline: 5px 18px; }
+  [dir="rtl"] .app-header .language-select select { padding: 5px 5px 5px 18px; }
+  .mobile-bottom-nav .mobile-nav-link { font-size: 11px; line-height: 1.14; text-align: center; }
+  .studio-card-copy strong { font-size: 14px; }
+  .studio-card { padding-inline: 12px 28px; }
+  .page-content :is(input,textarea,select) { scroll-margin-block: 12px; }
+  .page-content :is(input,textarea,select):focus { font-size: max(16px,1em); }
+}
+@media (max-width: 437px) {
+  .app-header .brand-wordmark { display: none; }
+  .app-header .language-select select { max-width: 83px; }
+  .app-header .topbar-inner { padding-inline: 8px; }
+  .app-header .profile-chip.auth-link { max-width: 79px; white-space: normal; line-height: 1.15; }
+}

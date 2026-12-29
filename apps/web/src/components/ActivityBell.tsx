@@ -1,4 +1,5 @@
 "use client";
+import { inLanguage } from "./retail/copy";
 import { localeTag, type Locale } from "@/lib/i18n";
 
 import Link from "next/link";
@@ -264,7 +265,8 @@ export function NotificationBell({ unreadCount }: Readonly<{ unreadCount: number
 }
 
 function NotificationRow({ item, locale, t, working, onRead, onNavigate }: { item: NotificationItem; locale: "en" | "ar" | "ku"; t: (key: string, variables?: Record<string, string>) => string; working: boolean; onRead: () => void; onNavigate: (event: React.MouseEvent<HTMLAnchorElement>) => void }) {
-  const label = t(notificationLabels[item.type]);
+  const { languagePackId } = useLocale();
+  const label = item.type === "support.request" ? inLanguage(languagePackId)("Support request","طلب دعم","داوای پشتگیری","支持请求") : t(notificationLabels[item.type]);
   const itemLabel = item.resourceTitle ? `${label}: ${item.resourceTitle}` : label;
   return <article className={`notification-row ${item.isRead ? "is-read" : "is-unread"}`} role="listitem" aria-label={itemLabel}>
     <Link href={item.destination} className="notification-row-link" onClick={onNavigate}>

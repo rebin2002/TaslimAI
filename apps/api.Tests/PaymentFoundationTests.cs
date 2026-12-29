@@ -16,6 +16,103 @@ namespace Taslim.Api.Tests;
 public sealed class PaymentFoundationTests
 {
     [Fact]
+    public async Task Sandbox_customer_can_review_plans_check_out_renew_change_and_cancel_with_no_live_provider()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var hidden = NewTestPlan("internal");
+        hidden.IsActive = false;
+        db.Plans.Add(hidden);
+        await db.SaveChangesAsync();
+        var catalog = await new Controllers.PublicPlansController(db).List(default);
+        Assert.DoesNotContain(catalog, plan => plan.Code == hidden.Code);
+        Assert.Empty(db.Subscriptions);
+        var pro = catalog.Single(plan => plan.Code == "pro");
+        var ultra = catalog.Single(plan => plan.Code == "ultra");
+        var workspace = NewWorkspace();
+        var owner = await AddWorkspaceOwnerAsync(db, workspace);
+        var sub = NewSubscription(workspace.Id, DefaultPlanCatalog.FreeId);
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync();
+        var fake = new CountingCheckoutProvider();
+        var checkout = new CheckoutSessionService(db, new WorkspaceAccessService(db),
+            Options.Create(new BillingOptions { CustomerChargingEnabled = true, Provider = "fake" }),
+            [fake], NullLogger<CheckoutSessionService>.Instance);
+        var service = NewLifecycle(db);
+        async Task<PaymentAttempt> Start(string key, Contracts.BillingPlanDto plan)
+        {
+            var result = await checkout.CreateAsync(owner.Id, workspace.Id, plan.Code, key,
+                "https://example.test/return", "https://example.test/cancel");
+            Assert.True(result.Available);
+            Assert.NotNull(result.CheckoutSessionId);
+            return await service.RecordPaymentAttemptAsync(workspace.Id, "fake", $"attempt:{key}", plan.MonthlyPriceUsd,
+                plan.Currency, subscriptionId: sub.Id, checkoutSessionId: result.CheckoutSessionId);
+        }
+        var declined = await Start("decline", pro);
+        await service.MarkPaymentFailedAsync(workspace.Id, declined.Id, "DECLINED", "Synthetic decline");
+        Assert.Empty(db.CreditLedgerEntries);
+        Assert.Equal(DefaultPlanCatalog.FreeId, sub.PlanId);
+
+        var paid = await Start("retry", pro);
+        await service.MarkPaymentSucceededAsync(workspace.Id, paid.Id, "Synthetic payment");
+        var start = DateTime.UtcNow.Date;
+        await service.ActivateSubscriptionAsync(workspace.Id, sub.Id, DefaultPlanCatalog.ProId, "fake",
+            "test-sub", start, start.AddMonths(1), "Confirmed checkout");
+        Assert.Equal(pro.MonthlyCreditAllowance, await db.CreditLedgerEntries.SumAsync(x => x.Amount));
+        for (var i = 0; i < 2; i++)
+            await service.RenewSubscriptionAsync(workspace.Id, sub.Id, start.AddMonths(1), start.AddMonths(2),
+                "test-renewal", "Confirmed renewal");
+        Assert.Equal(2, await db.BillingPeriods.CountAsync());
+        Assert.Equal(2 * pro.MonthlyCreditAllowance, await db.CreditLedgerEntries.SumAsync(x => x.Amount));
+
+        var upgrade = await Start("upgrade", ultra);
+        await service.MarkPaymentSucceededAsync(workspace.Id, upgrade.Id, "Synthetic upgrade");
+        await service.ActivateSubscriptionAsync(workspace.Id, sub.Id, DefaultPlanCatalog.UltraId, "fake",
+            "test-sub", start.AddMonths(2), start.AddMonths(3), "Next cycle upgrade");
+        Assert.Equal(DefaultPlanCatalog.UltraId, sub.PlanId);
+        var grants = 2 * pro.MonthlyCreditAllowance + ultra.MonthlyCreditAllowance;
+        Assert.Equal(grants, await db.CreditLedgerEntries.SumAsync(x => x.Amount));
+        await service.SetCancelAtPeriodEndAsync(workspace.Id, sub.Id, true, "User request");
+        Assert.True(sub.CancelAtPeriodEnd);
+        await service.CancelSubscriptionAsync(workspace.Id, sub.Id, "Confirmed cancellation");
+        Assert.Equal(SubscriptionStatus.Cancelled, sub.Status);
+        var refund = await service.RecordRefundAsync(workspace.Id, upgrade.Id, "fake", ultra.MonthlyPriceUsd,
+            ultra.Currency, "refund:upgrade", "Synthetic refund");
+        var replay = await service.RecordRefundAsync(workspace.Id, upgrade.Id, "fake", ultra.MonthlyPriceUsd,
+            ultra.Currency, "refund:upgrade", "Synthetic refund");
+        Assert.Equal(refund.Id, replay.Id);
+        Assert.Equal(3, fake.CheckoutCallCount);
+        // A cash refund without a linked usage debit must never manufacture extra credits.
+        Assert.Equal(grants, await db.CreditLedgerEntries.SumAsync(x => x.Amount));
+    }
+
+    [Fact]
+    public async Task Support_request_requires_a_configured_inbox_and_deduplicates_without_exposing_account_data_to_peers()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = CreateDb(connection);
+        var sender = await AddWorkspaceOwnerAsync(db, NewWorkspace());
+        var inbox = NewWorkspace();
+        var owner = await AddWorkspaceOwnerAsync(db, inbox);
+        var config = new ConfiguredPlatformOwnerOptions();
+        var controller = new Controllers.SupportController(db, Options.Create(config));
+        controller.ControllerContext.HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        controller.ControllerContext.HttpContext.User = new System.Security.Claims.ClaimsPrincipal(
+            new System.Security.Claims.ClaimsIdentity([new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, sender.Id.ToString())], "test"));
+        Assert.IsType<Microsoft.AspNetCore.Mvc.StatusCodeResult>(await controller.RequestHelp(new("Movie Studio"), default));
+        Assert.Empty(db.Notifications);
+        config.SubjectId = owner.Id.ToString();
+        Assert.IsType<Microsoft.AspNetCore.Mvc.BadRequestResult>(await controller.RequestHelp(new("untrusted"), default));
+        for (var i = 0; i < 2; i++)
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(await controller.RequestHelp(new("Movie Studio"), default));
+        var notification = Assert.Single(db.Notifications);
+        Assert.Equal(inbox.Id, notification.WorkspaceId);
+        Assert.Equal(owner.Id, notification.UserId);
+    }
+
+    [Fact]
     public async Task Checkout_is_unavailable_when_customer_charging_is_disabled()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");

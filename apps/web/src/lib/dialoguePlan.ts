@@ -224,5 +224,32 @@ export function syncDialogue(edits: DialogueEdits | null, script: Excerpt[], sug
     const extra=lines[i];
     if (extra.name || extra.text) updated.push(extra);
   }
-  return schedule(updated,seconds);
+  // An untouched, manually timed line is a fixed interval. Distribute only
+  // the words between these intervals. Leave time conflicts visible for
+  // review instead of moving a user's marks to make the script fit.
+  const baseline = schedule(lines, seconds);
+  const fixed = new Set(lines.filter((line,i) =>
+    line.startMilliseconds !== baseline[i].startMilliseconds ||
+    line.endMilliseconds !== baseline[i].endMilliseconds));
+  if (!updated.some(line => fixed.has(line))) return schedule(updated, seconds);
+
+  const result: QuickSpeaker[] = [];
+  let from = 0;
+  let start = 0;
+  for (let i = 0; i <= updated.length; i++) {
+    const anchor = updated[i];
+    if (anchor && !fixed.has(anchor)) continue;
+    const end = anchor ? anchor.startMilliseconds : seconds * 1000;
+    const span = Math.max(0, end - start);
+    for (const line of schedule(updated.slice(from, i), span / 1000)) {
+      result.push({...line, startMilliseconds:start + line.startMilliseconds,
+        endMilliseconds:start + line.endMilliseconds});
+    }
+    if (anchor) {
+      result.push(anchor);
+      start = anchor.endMilliseconds;
+      from = i + 1;
+    }
+  }
+  return result;
 }

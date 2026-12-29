@@ -1,4 +1,5 @@
 "use client";
+import { inLanguage } from "./retail/copy";
 import { localeTag, type Locale } from "@/lib/i18n";
 
 import Link from "next/link";
@@ -148,7 +149,8 @@ export function NotificationCenterView() {
 }
 
 function NotificationCard({ item, locale, t, working, onRead, onOpen }: { item: NotificationItem; locale: "en" | "ar" | "ku"; t: (key: string, variables?: Record<string, string>) => string; working: boolean; onRead: () => void; onOpen: (event: React.MouseEvent<HTMLAnchorElement>) => void }) {
-  const label = t(notificationLabels[item.type]);
+  const { languagePackId } = useLocale();
+  const label = item.type === "support.request" ? inLanguage(languagePackId)("Support request","طلب دعم","داوای پشتگیری","支持请求") : t(notificationLabels[item.type]);
   const itemLabel = item.resourceTitle ? `${label}: ${item.resourceTitle}` : label;
   return <article className={`notification-card ${item.isRead ? "is-read" : "is-unread"}`} role="listitem" aria-label={itemLabel}>
     <div className="notification-card-mark" aria-hidden="true" />

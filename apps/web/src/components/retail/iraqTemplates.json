@@ -1,0 +1,482 @@
+[
+  {
+    "id": "IQ-001",
+    "title": "Winter mornings · Water heater",
+    "hook": {
+      "en": "Hot water for a winter morning.",
+      "ar": "ماي حار بصبح الشتا.",
+      "ku": "بەیانییە ساردەکانی زستان بە ئاوی گەرم دەست پێ بکە.",
+      "zh": "冬日清晨，热水相伴。"
+    },
+    "cta": {
+      "en": "Ask about installation",
+      "ar": "اسألنا عن التنصيب",
+      "ku": "دەربارەی دامەزراندن بپرسە",
+      "zh": "咨询安装"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: bathroom wall in an Erbil flat, cold morning light from a small window, tap opened, water running, steam slowly fogging the mirror, wall-mounted water heater with its indicator light coming on, a hand wiping one clear line across the mirror. Tiled surfaces, no on-screen text, no temperature or efficiency claims, no brand marks."
+  },
+  {
+    "id": "IQ-002",
+    "title": "Evening water pressure · Booster pump",
+    "hook": {
+      "en": "Does the water pressure drop at night?",
+      "ar": "يضعف دفع الماي بالليل؟",
+      "ku": "شەوان فشاری ئاوتان کەم دەبێتەوە؟",
+      "zh": "晚上水压变低了？"
+    },
+    "cta": {
+      "en": "Ask which pump fits your home",
+      "ar": "اسألنا عن المضخة المناسبة لبيتك",
+      "ku": "بپرسە کام پەمپ بۆ ماڵەکەت دەگونجێت",
+      "zh": "咨询适合您家的水泵"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: dusk on a Baghdad rooftop with a plastic water tank, then the camera follows the pipe line down to a ground-floor shower, thin stream turning steady, steam starting, tiled wall, one hand testing the water. No on-screen text, no flow-rate or pressure claims, no brand marks."
+  },
+  {
+    "id": "IQ-003",
+    "title": "Dinner at home · Rice cooker",
+    "hook": {
+      "en": "Who’s keeping an eye on the rice?",
+      "ar": "بعدك تراقب جدر التمن؟",
+      "ku": "هێشتا چاوت لە مەنجەڵی برنجەکەیە؟",
+      "zh": "谁在照看锅里的米饭？"
+    },
+    "cta": {
+      "en": "Check available sizes",
+      "ar": "اسألنا عن الأحجام",
+      "ku": "دەربارەی قەبارەکان بپرسە",
+      "zh": "查看可选容量"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: Baghdad kitchen counter, rice rinsed in a bowl and tipped into a rice cooker, lid closed, steam venting from the top, hands leaving frame, lid opened at the end with steam rising into side light. Warm kitchen light, no on-screen text, no cooking-result or capacity claims, no brand marks."
+  },
+  {
+    "id": "IQ-004",
+    "title": "At the iftar table · Water filter",
+    "hook": {
+      "en": "The first sip at iftar.",
+      "ar": "أول شربة ماي عالفطور.",
+      "ku": "یەکەم قوم ئاو لە کاتی بەربانگدا.",
+      "zh": "开斋时的第一口水。"
+    },
+    "cta": {
+      "en": "Ask about the filter",
+      "ar": "اسألنا عن الفلتر",
+      "ku": "دەربارەی فلتەرەکە بپرسە",
+      "zh": "咨询滤芯"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: Ramadan dusk in an Erbil kitchen, under-sink water filter tap, glass jug filled, carried to a table set with dates, soup and a brass lantern, jug set down, hand withdrawing. Warm lantern light against blue dusk outside, no on-screen text, no purity, mineral or health claims, no brand marks."
+  },
+  {
+    "id": "IQ-005",
+    "title": "Market day · Chest freezer",
+    "hook": {
+      "en": "Room for the whole shopping trip.",
+      "ar": "وين تخلي كل أغراض السوق؟",
+      "ku": "کڕینی مانگەکەت لە کوێ هەڵدەگری؟",
+      "zh": "一次采购，轻松收纳。"
+    },
+    "cta": {
+      "en": "Ask about delivery",
+      "ar": "اسألنا عن التوصيل",
+      "ku": "دەربارەی گەیاندن بپرسە",
+      "zh": "咨询配送"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 20,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 20s: utility room in a Baghdad house, chest freezer lid lifted, paper bags of frozen meat and vegetables lowered in one by one, lid closed, frost along the rim catching the light, hand resting on the lid at the end. Cool overhead light, no on-screen text, no capacity, energy or freezing-speed claims, no brand marks."
+  },
+  {
+    "id": "IQ-006",
+    "title": "Kitchen steam · Cooker hood",
+    "hook": {
+      "en": "What’s cooking in your kitchen today?",
+      "ar": "شنو طابخين اليوم؟",
+      "ku": "ئەمڕۆ چیتان لێ ناوە؟",
+      "zh": "今天厨房里做什么好菜？"
+    },
+    "cta": {
+      "en": "Send your hob width",
+      "ar": "دزّلنا عرض الطباخ",
+      "ku": "پانی تەباخەکەت بۆ بنێرە",
+      "zh": "告诉我们灶台宽度"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Vertical 9:16, one continuous 15s shot. In a bright Sulaymaniyah kitchen, follow steam from a simmering pot up to the kitchen hood. A hand adjusts the fan. Finish on the actual controls, keeping the lower third clear. Match the provided product. No baked-in text or claims about noise or performance."
+  },
+  {
+    "id": "IQ-007",
+    "title": "Cold start · Car battery",
+    "hook": {
+      "en": "Car slow to start this morning?",
+      "ar": "سيارتك تأخرت بالدوران الصبح؟",
+      "ku": "بەیانی سەیارەکەت بە زەحمەت ئیشی کرد؟",
+      "zh": "早上汽车启动慢？"
+    },
+    "cta": {
+      "en": "Send your car model",
+      "ar": "دزّلنا موديل سيارتك",
+      "ku": "مۆدێلی سەیارەکەت بۆ بنێرە",
+      "zh": "发送您的车型"
+    },
+    "group": "CAR",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: first light on a residential Baghdad street, car bonnet raised, jump cables clipped to a battery, hand turns the key, engine catches, faint exhaust in cold air, neighbour's gate in background. No on-screen text, no lifetime or cranking claims, no logos."
+  },
+  {
+    "id": "IQ-008",
+    "title": "Matching the car · Brake pads",
+    "hook": {
+      "en": "Which brake pads fit your car?",
+      "ar": "شنو الفحمات اللي تناسب سيارتك؟",
+      "ku": "کام جۆری پادی برێک بۆ سەیارەکەت دەگونجێت؟",
+      "zh": "哪款刹车片适合您的车？"
+    },
+    "cta": {
+      "en": "Check the fit before ordering",
+      "ar": "تأكد من المطابقة قبل الطلب",
+      "ku": "پێش داواکردن لە گونجاوی دڵنیابەرەوە",
+      "zh": "下单前确认适配"
+    },
+    "group": "CAR",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Vertical 9:16, one continuous 15s close-up at an Erbil workshop. Glide from an open box to the brake pad set and show a technician checking the fitment catalogue. Keep the vehicle stationary in the background. No repair steps, overlaid text, invented labels or performance claims."
+  },
+  {
+    "id": "IQ-009",
+    "title": "At the workshop · Wheel alignment",
+    "hook": {
+      "en": "Does your car pull to one side?",
+      "ar": "سيارتك تسحب على جهة؟",
+      "ku": "سەیارەکەت بۆ لایەک ڕادەکێشێت؟",
+      "zh": "车子总往一边跑？"
+    },
+    "cta": {
+      "en": "Book an alignment check",
+      "ar": "احجز موعد فحص ميزانية",
+      "ku": "کاتێک بۆ پشکنین دیاری بکە",
+      "zh": "预约车轮定位检查"
+    },
+    "group": "CAR",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: alignment bay in Erbil, car nose in frame, wheel on a turntable, target clamp fixed to the rim, alignment head glowing, technician's hand centring the steering wheel, then stepping back. Cool workshop light, no on-screen text, no handling or fuel claims, no brand marks."
+  },
+  {
+    "id": "IQ-010",
+    "title": "Riverside masgouf",
+    "hook": {
+      "en": "Masgouf by the river tonight?",
+      "ar": "نتعشّى مسگوف عالنهر؟",
+      "ku": "ئەمشەو ماسی مەسگووف لە کەنار ڕووبار؟",
+      "zh": "今晚去河边吃伊拉克烤鱼？"
+    },
+    "cta": {
+      "en": "Book a table",
+      "ar": "احجز طاولتك",
+      "ku": "مێزێک بگرە",
+      "zh": "预订座位"
+    },
+    "group": "REST",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: riverside masgouf fire on the Tigris at dusk, butterflied fish on wooden stakes, embers glowing, hand turns the stake, smoke crossing the water light, plate set down on a nearby table at the end. No on-screen text, no health or freshness claims, no brand marks."
+  },
+  {
+    "id": "IQ-011",
+    "title": "Fresh from the fryer · Falafel",
+    "hook": {
+      "en": "Hear that falafel crunch?",
+      "ar": "تسمع قرمشة الفلافل؟",
+      "ku": "گوێت لە خرپەی فەلافلەکەیە؟",
+      "zh": "听到炸豆丸的酥脆声了吗？"
+    },
+    "cta": {
+      "en": "Place your order",
+      "ar": "دزّلنا طلبك",
+      "ku": "داواکارییەکەت بنێرە",
+      "zh": "立即下单"
+    },
+    "group": "REST",
+    "ratio": "9:16",
+    "seconds": 10,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 10s: falafel counter in Baghdad, brass scoop dropping batter into hot oil, fast bubbles, falafel lifted and drained, sandwich assembled with pickles and bread, wrapped in paper, hand passing it over the counter. Hot overhead light, oil haze, no on-screen text, no health claims, no brand marks."
+  },
+  {
+    "id": "IQ-012",
+    "title": "A winter lunch · Kubba",
+    "hook": {
+      "en": "Cold day? Time for hot kubba.",
+      "ar": "بهالبرد، شكو أحلى من كبّة حامض؟",
+      "ku": "لەم سەرمایەدا چی لە کوبەی گەرم خۆشترە؟",
+      "zh": "天冷了？来一份热腾腾的库巴。"
+    },
+    "cta": {
+      "en": "Ask about today’s menu",
+      "ar": "اسألنا عن طبخة اليوم",
+      "ku": "لە خواردنی ئەمڕۆ بپرسە",
+      "zh": "查看今日菜单"
+    },
+    "group": "REST",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: winter kitchen window in Sulaymaniyah, steam fogging the glass, ladle lifting kubba from a simmering pot into a bowl, lemon wedge and herbs added, hands withdrawing, cold blue light outside against warm interior. No on-screen text, no health claims, no logos."
+  },
+  {
+    "id": "IQ-013",
+    "title": "Study break · Café",
+    "hook": {
+      "en": "A quiet table for your next study session.",
+      "ar": "تدوّر على مكان هادي تقرا بيه؟",
+      "ku": "بەدوای شوێنێکی ئارامدا دەگەڕێیت بۆ خوێندن؟",
+      "zh": "找个安静的角落学习。"
+    },
+    "cta": {
+      "en": "Check available tables",
+      "ar": "اسألنا عن الطاولات الفارغة",
+      "ku": "بپرسە مێزی بەتاڵ هەیە",
+      "zh": "查询空位"
+    },
+    "group": "REST",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: mid-morning in an Erbil study cafe, camera drifting along a long wooden table with open laptops, notebooks, a plug strip and coffee cups, hands typing at the far end, window light from the left, chairs half occupied. Faces out of focus, no on-screen text, no speed or wifi claims, no brand marks."
+  },
+  {
+    "id": "IQ-014",
+    "title": "Your name on the cake",
+    "hook": {
+      "en": "Whose name goes on the cake?",
+      "ar": "اسم مَن نكتب عالكيكة؟",
+      "ku": "ناوی کێ لەسەر کێکەکە بنووسین؟",
+      "zh": "蛋糕上写谁的名字？"
+    },
+    "cta": {
+      "en": "Send us the date",
+      "ar": "دزّلنا تاريخ المناسبة",
+      "ku": "بەرواری بۆنەکەمان بۆ بنێرە",
+      "zh": "告诉我们日期"
+    },
+    "group": "REST",
+    "ratio": "9:16",
+    "seconds": 10,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 10s: cafe cake counter in Baghdad, cardboard box folded open, a small celebration cake lowered in, lid closed, string tied in a bow, candles slipped into the side pocket, box lifted and handed over the counter. Warm pendant light, no on-screen text, no ingredient or allergy claims, no brand marks."
+  },
+  {
+    "id": "IQ-015",
+    "title": "Tea and conversation",
+    "hook": {
+      "en": "One more tea. One more story.",
+      "ar": "استكان چاي بعد، والسوالف بعدها بأولها.",
+      "ku": "پەرداخێکی تری چا، هێشتا قسەمان زۆرە.",
+      "zh": "再来一杯茶，再聊一个故事。"
+    },
+    "cta": {
+      "en": "Get directions",
+      "ar": "اطلب موقعنا",
+      "ku": "ناونیشانمان وەربگرە",
+      "zh": "查看路线"
+    },
+    "group": "REST",
+    "ratio": "1:1",
+    "seconds": 0,
+    "scene": "Photoreal still, 9:16 vertical: marble table in a Sulaymaniyah tea house, two small tea glasses on saucers, brass sugar bowl, edge of a backgammon board, hard window light from the left, steam faintly visible, empty lower third for text. No on-screen text, no logos, no people."
+  },
+  {
+    "id": "IQ-016",
+    "title": "The wedding dress fitting",
+    "hook": {
+      "en": "Try on the dress you’ll remember.",
+      "ar": "جرّبي فستان يوم عرسچ.",
+      "ku": "جلە سپییەکەی ڕۆژی زەماوەندت تاقی بکەرەوە.",
+      "zh": "试穿难忘的婚纱。"
+    },
+    "cta": {
+      "en": "Book your fitting",
+      "ar": "احجزي موعد للقياس",
+      "ku": "کاتێک بۆ پێوانەکردن دیاری بکە",
+      "zh": "预约试穿"
+    },
+    "group": "FASH",
+    "ratio": "9:16",
+    "seconds": 20,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 20s: bridal atelier in Erbil, an occasion dress on a stand, hands pinning along the waist, chalk marking the hem, tulle lifted and released, tall mirror behind catching the window light. Hands and fabric only, no faces, no on-screen text, no body or quality claims, no brand marks."
+  },
+  {
+    "id": "IQ-017",
+    "title": "Made-to-measure jackets",
+    "hook": {
+      "en": "A jacket made to your measurements.",
+      "ar": "جاكيت مفصّل على قياسك.",
+      "ku": "چاکەتێک بە پێی پێوانەی خۆت.",
+      "zh": "为您量身定制的夹克。"
+    },
+    "cta": {
+      "en": "Book a fitting",
+      "ar": "احجز موعد قياس",
+      "ku": "کاتێک بۆ پێوانەکردن دیاری بکە",
+      "zh": "预约量体"
+    },
+    "group": "FASH",
+    "ratio": "9:16",
+    "seconds": 20,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 20s: tailoring workshop in Sulaymaniyah, tape measure across a shoulder, chalk line drawn on a jacket, pins set, the wearer turns to a tall mirror, tailor's hands withdrawing. Daylight from a high window, thread and shears on the bench, no on-screen text, no fit or quality claims, no brand marks."
+  },
+  {
+    "id": "IQ-018",
+    "title": "Eid dress rental",
+    "hook": {
+      "en": "What are you wearing for Eid?",
+      "ar": "شنو راح تلبسين بالعيد؟",
+      "ku": "بۆ جەژن چی لەبەر دەکەیت؟",
+      "zh": "开斋节准备穿什么？"
+    },
+    "cta": {
+      "en": "Check rental dates",
+      "ar": "اسألي عن مواعيد الإيجار",
+      "ku": "لە بەرواری بەکرێگرتن بپرسە",
+      "zh": "查询可租日期"
+    },
+    "group": "FASH",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: rental rail in an Erbil boutique before Eid, garment bag unzipped, an occasion dress lifted out on its hanger, hem and sleeve checked by hand, dress returned to the bag and zipped, hangers settling behind. Soft daylight, no faces, no on-screen text, no fit or quality claims, no brand marks."
+  },
+  {
+    "id": "IQ-019",
+    "title": "Cracked screen · Phone repair",
+    "hook": {
+      "en": "Cracked screen? Tell us the model.",
+      "ar": "شاشة موبايلك مكسورة؟ شنو موديله؟",
+      "ku": "شاشەی مۆبایلەکەت شکاوە؟ مۆدێلەکەی چییە؟",
+      "zh": "屏幕碎了？告诉我们型号。"
+    },
+    "cta": {
+      "en": "Describe the problem",
+      "ar": "احچيلنا عن العطل",
+      "ku": "کێشەکەمان پێ بڵێ",
+      "zh": "描述故障"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: overhead of a phone repair counter in Baghdad, phone set on an anti-static mat, back opened with a suction tool, screen lifted, ribbon cable shown briefly, phone closed again and powered on, technician's hands only. Cool counter light, no on-screen text, no repair-time or warranty claims, no brand marks."
+  },
+  {
+    "id": "IQ-020",
+    "title": "Back to school · Student laptop",
+    "hook": {
+      "en": "New school year. Same laptop?",
+      "ar": "سنة دراسية جديدة، ونفس اللابتوب؟",
+      "ku": "ساڵێکی نوێی خوێندن و هەمان لاپتۆپ؟",
+      "zh": "新学年，还用旧电脑吗？"
+    },
+    "cta": {
+      "en": "Ask for specifications",
+      "ar": "اسألنا عن المواصفات",
+      "ku": "لە تایبەتمەندییەکان بپرسە",
+      "zh": "咨询配置"
+    },
+    "group": "GP",
+    "ratio": "9:16",
+    "seconds": 20,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 20s: student desk in Erbil at the start of term, school bag opened, notebook and pens laid out, laptop opened and lid raised, screen glow lighting the desk surface, hand scrolling once. Morning window light, no on-screen text or spec stickers, no brand marks, no performance claims."
+  },
+  {
+    "id": "IQ-021",
+    "title": "Room for guests · Majlis seating",
+    "hook": {
+      "en": "A seat for everyone who drops by.",
+      "ar": "مكان لكل مَن يطبّ علينا.",
+      "ku": "بۆ هەموو میوانێک جێگە هەیە.",
+      "zh": "每位来客都有座位。"
+    },
+    "cta": {
+      "en": "Ask about the full set",
+      "ar": "اسألنا عن الطقم الكامل",
+      "ku": "لە سێتە تەواوەکە بپرسە",
+      "zh": "咨询整套家具"
+    },
+    "group": "GP",
+    "ratio": "1:1",
+    "seconds": 0,
+    "scene": "Photoreal still, 9:16 vertical: corner of a Baghdad majlis with low seating, stacked cushions and one patterned carpet, hard window light from the left, wall left plain, upper third empty for text. No on-screen text, no logos, no people, no material claims."
+  },
+  {
+    "id": "IQ-022",
+    "title": "A bedroom in Erbil",
+    "hook": {
+      "en": "Make your bedroom your favourite room.",
+      "ar": "خلّي غرفة نومك على ذوقك.",
+      "ku": "ژووری نووستنەکەت بە ئارەزووی خۆت ڕێک بخە.",
+      "zh": "让卧室成为家里最喜欢的地方。"
+    },
+    "cta": {
+      "en": "Plan a showroom visit",
+      "ar": "اسألنا عن أوقات الدوام",
+      "ku": "لە کاتەکانی کردنەوە بپرسە",
+      "zh": "预约参观展厅"
+    },
+    "group": "GP",
+    "ratio": "1:1",
+    "seconds": 0,
+    "scene": "Photoreal still, 9:16 vertical: Erbil bedroom set with a made bed, wardrobe door slightly ajar, bedside lamp lit, curtain half drawn against evening light, right third kept plain for text. No on-screen text, no logos, no people, no material or size claims."
+  },
+  {
+    "id": "IQ-023",
+    "title": "The kitchenware aisle",
+    "hook": {
+      "en": "What’s missing from your kitchen?",
+      "ar": "شنو بعد ناقص مطبخك؟",
+      "ku": "چیت لە چێشتخانەکەت کەمە؟",
+      "zh": "您的厨房还缺什么？"
+    },
+    "cta": {
+      "en": "Check availability",
+      "ar": "اسألنا إذا متوفر",
+      "ku": "بپرسە بەردەستە یان نا",
+      "zh": "查询库存"
+    },
+    "group": "GP",
+    "ratio": "1:1",
+    "seconds": 0,
+    "scene": "Photoreal still, 9:16 vertical: narrow kitchenware aisle in a Sulaymaniyah shop, aluminium pots hanging from hooks, stacked trays and glass tea glasses, one pan in sharp focus, shallow depth of field, left third plain for text, warm tungsten light. No on-screen text, no logos, no price tags readable."
+  },
+  {
+    "id": "IQ-024",
+    "title": "An open chair · Barbershop",
+    "hook": {
+      "en": "Time for a fresh cut?",
+      "ar": "صار وقت الحلاقة؟",
+      "ku": "کاتی قژبڕین نەهاتووە؟",
+      "zh": "该换个新发型了？"
+    },
+    "cta": {
+      "en": "Ask for the next free slot",
+      "ar": "اسألنا عن أقرب موعد",
+      "ku": "لە نزیکترین کاتی بەتاڵ بپرسە",
+      "zh": "查询最近的空档"
+    },
+    "group": "BIZ",
+    "ratio": "9:16",
+    "seconds": 15,
+    "scene": "Photoreal 9:16 vertical, one continuous take, 15s: Erbil barbershop interior, camera slides past empty waiting chairs to the working chair, towel folded over the armrest, clippers lifted from a hook, mirror reflecting the street door, barber's hands only. Warm ceiling light, no on-screen text, no before/after or hygiene claims, no brand marks."
+  }
+]

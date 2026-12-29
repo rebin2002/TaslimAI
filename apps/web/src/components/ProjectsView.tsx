@@ -147,7 +147,7 @@ export function ProjectsView() {
     {loading && projects.length === 0 ? <div className="loading-state"><span className="loading-spinner" /></div> : visibleProjects.length === 0 ? <div className="projects-empty"><span className="empty-icon"><FolderOpen size={24} /></span><h2>{status === "Active" ? t("projects.emptyTitle") : t("projects.emptyArchivedTitle")}</h2><p>{status === "Active" ? t("projects.emptyDescription") : t("projects.emptyArchivedDescription")}</p>{status === "Active" && <button className="primary-button" onClick={() => openForm()}><Plus size={16} /> {t("projects.newProject")}</button>}</div> : <div className="project-list project-list-premium">{visibleProjects.map((project) => <article className={`project-card project-card-premium ${projectAccent(project.type)}`} key={project.id}>
       <Link href={`/projects/${project.id}`} className="project-card-main">
         <span className="project-card-icon"><FolderOpen size={19} /></span>
-        <span className="project-card-copy"><span className="project-card-kicker">{t(typeKey(project.type))}</span><strong>{project.name}</strong><small>{project.description || t("projects.noDescription")}</small></span>
+        <span className="project-card-copy"><span className="project-card-kicker">{t(typeKey(project.type))}</span><strong dir="auto" title={project.name}>{project.name}</strong><small dir="auto">{project.description || t("projects.noDescription")}</small></span>
         <span className="project-card-open"><ArrowUpRight size={17} /></span>
       </Link>
       <div className="project-card-meta">

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { inLanguage, type CopyLanguage } from "./copy";
-import { findAds, type AdTemplate } from "./campaign";
+import { templates, findAds, type AdTemplate } from "./campaign";
 import s from "./Retail.module.css";
 export function Gallery({
   language,
@@ -19,7 +19,10 @@ export function Gallery({
   const [ratio, format] = useState("");
   const [duration, length] = useState("");
   const [count, show] = useState(12);
-  const rows = findAds(language, term, group, ratio, duration);
+  const [iraqOnly, setIraqOnly] = useState(false);
+  const rows = findAds(language, term, group, ratio, duration)
+    .filter((item) => !iraqOnly || item.id.startsWith("IQ-"));
+  const still = t("Still image", "صورة ثابتة", "وێنەی جێگیر", "静态图");
   const categories = {
     GP: t("Products", "منتجات", "بەرهەم", "产品"),
     CAR: t("Cars & dealers", "سيارات ومعارض", "ئۆتۆمبێل", "汽车与经销商"),
@@ -85,13 +88,15 @@ export function Gallery({
             <option value="">{all}</option>
             <option>9:16</option>
             <option>16:9</option>
+            <option>1:1</option>
           </select>
         </label>
         <label>
           {t("Video length", "مدة الفيديو", "ماوەی ڤیدیۆ", "视频时长")}
           <select value={duration} onChange={(e) => length(e.target.value)}>
             <option value="">{all}</option>
-            {[5, 10, 15, 30].map((v) => (
+            <option value="0">{still}</option>
+            {[5, 10, 15, 20, 30].map((v) => (
               <option key={v} value={v}>
                 {v}s
               </option>
@@ -100,11 +105,16 @@ export function Gallery({
         </label>
       </div>
       <div className={s.line}>
-        <strong role="status">{rows.length} / 100</strong>
+        <button type="button" className={s.action} aria-pressed={iraqOnly}
+          onClick={() => { setIraqOnly(!iraqOnly); show(12); }}>
+          {iraqOnly ? "✓ " : ""}{t("Iraqi businesses", "مشاريع عراقية", "کاروباری عێراقی", "伊拉克商家")} · 24
+        </button>
+        <strong role="status">{rows.length} / {templates.length}</strong>
         <button
           className={s.action}
           type="button"
           onClick={() => {
+            setIraqOnly(false);
             search("");
             category("");
             format("");
@@ -131,7 +141,7 @@ export function Gallery({
               {row.hook[language]}
             </b>
             <small dir="ltr">
-              {row.ratio} · {row.seconds}s
+              {row.ratio} · {row.seconds ? row.seconds + "s" : still}
             </small>
           </button>
         ))}

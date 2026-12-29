@@ -70,10 +70,10 @@ export function RetailHome() {
         "推广产品",
       ),
       text: t(
-        "Choose from 100 templates and export a poster.",
-        "اختر من 100 قالب وصدّر ملصقاً.",
-        "لە ١٠٠ قاڵب هەڵبژێرە و پۆستەرەکەت دابگرە.",
-        "从 100 个模板中选择并导出海报。",
+        "Choose from 124 templates and export a poster.",
+        "اختر من 124 قالب وصدّر ملصقاً.",
+        "لە ١٢٤ قاڵب هەڵبژێرە و پۆستەرەکەت دابگرە.",
+        "从 124 个模板中选择并导出海报。",
       ),
       icon: Store,
       href: ad,
@@ -139,15 +139,19 @@ export function RetailHome() {
                 )}{" "}
             <ArrowUpRight size={19} />
           </Link>
+          <div className={s.line} style={{marginTop: 18}}>
+            <Link className={s.action} href="/pricing">{t("Subscription prices", "أسعار الاشتراكات", "نرخی بەشداری", "订阅价格")}</Link>
+            <Link className={s.action} href="/support">{t("Help & support", "المساعدة والدعم", "یارمەتی و پشتگیری", "帮助与支持")}</Link>
+          </div>
         </div>
         <div className={s.sample}>
           <div className={s.line}>
             <b>
               {t(
-                "Try an example",
-                "جرّب مثالاً",
-                "نموونەیەک تاقی بکەرەوە",
-                "体验示例",
+                "Sample product price · IQD",
+                "مثال لسعر منتج بالدينار",
+                "نموونەی نرخی بەرهەم بە دینار",
+                "商品示例价格 · 伊拉克第纳尔",
               )}
             </b>
             <button

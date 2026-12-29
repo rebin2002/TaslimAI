@@ -184,7 +184,7 @@ export function ProjectDetailView() {
       <div className="project-hero-copy">
         <div className="project-hero-label"><span className="detail-icon"><FolderOpen size={22} /></span><span className="project-type-pill">{type}</span></div>
         <p className="section-eyebrow">{t("projects.overviewEyebrow")}</p>
-        <h1>{project.name}</h1>
+        <h1 dir="auto">{project.name}</h1>
         <p>{project.description || t("projects.noDescription")}</p>
       </div>
       <div className="detail-actions">

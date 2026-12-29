@@ -60,6 +60,8 @@ describe("Quick Movie prompt edits",()=>{
     const revised=refresh(prompt.replace("تۆیت؟","ئەوە تۆیت؟"),editLine(lines,0,{endMilliseconds:4000}));
     expect(revised.map(l=>l.text)).toEqual([lines[0].text,lines[1].text,"ئەوە تۆیت؟"]);
     expect(revised[2]).toMatchObject({voice:"eleven:Maisie",language:"ckb",dialect:"Erbil Sorani",endMilliseconds:15000});
+    expect(revised[0].endMilliseconds).toBe(4000);
+    expect(revised[1].startMilliseconds).toBe(4000);
     expect(revised[0].voice).toBe(revised[2].voice);
     expect(revised[1].endMilliseconds).toBe(revised[2].startMilliseconds);
   });
@@ -76,6 +78,11 @@ describe("Quick Movie prompt edits",()=>{
     expect(next.filter(l=>l.name==="Woman").every(l=>l.voice==="eleven:Maisie")).toBe(true);
     expect(refresh("Outside a house.")).toEqual([]);
     expect(refresh('Man: “دەرگاکە بکەرەوە، خۆت دەیبینیت.”')).toHaveLength(1);
+  });
+  it("keeps a middle mark when both neighbouring lines change",()=>{
+    const custom=editLine(lines,1,{startMilliseconds:6500,endMilliseconds:12000});
+    const result=refresh('Woman: “سڵاو”\nMan: “دەرگاکە بکەرەوە، خۆت دەیبینیت.”\nWoman: “ئەوە تۆیت؟”',custom);
+    expect(result.map(x=>[x.startMilliseconds,x.endMilliseconds])).toEqual([[0,6500],[6500,12000],[12000,15000]]);
   });
   it("uses catalog gender for new recurring characters",()=>{
     const expanded={...catalog,voices:[{id:"eleven:Darian",gender:"male"},{id:"eleven:Florence",gender:"female"}]};

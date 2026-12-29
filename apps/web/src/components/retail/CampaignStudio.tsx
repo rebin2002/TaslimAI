@@ -1,4 +1,5 @@
 "use client";
+import { SupportLink } from "../SupportLink";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "@/components/LocaleProvider";
@@ -8,6 +9,7 @@ import {
 } from "@/components/ProductAdInputWizard";
 import { useMovieOptions } from "@/components/MovieOutput";
 import { names, usd } from "@/lib/movieOutput";
+import { readDraft, saveDraft, switchCopy, type Draft, type Presenter } from "./campaignDraft";
 import { Gallery } from "./Gallery";
 import { campaignRatio, choices, type AdTemplate } from "./campaign";
 import {
@@ -20,23 +22,7 @@ import { paint, palettes, saveFile, type Poster } from "./poster";
 import s from "./Retail.module.css";
 
 type Tab = "templates" | "poster" | "cast" | "quick";
-type Presenter = {
-  name: string;
-  dialect: string;
-  voice: string;
-  script: string;
-  look: string;
-};
-type Work = {
-  poster: Poster;
-  photo: File | null;
-  logo: File | null;
-  template?: AdTemplate;
-  seconds: number;
-  option: string;
-  cast: Presenter;
-  by: string;
-};
+type Work = Draft & { photo: File | null; logo: File | null; option: string };
 
 function loadImage(file: File) {
   const url = URL.createObjectURL(file);
@@ -137,7 +123,8 @@ export function CampaignStudio({
   function pick(item: AdTemplate) {
     update({
       template: item,
-      seconds: item.seconds,
+      seconds: item.seconds || work.seconds,
+      translations: undefined,
       option: "",
       poster: {
         ...p,
@@ -148,16 +135,19 @@ export function CampaignStudio({
     });
     choose("poster");
   }
-  function changeLanguage(language: CopyLanguage) {
-    update({
-      poster: {
-        ...p,
-        language,
-        headline: template?.hook[language] ?? p.headline,
-        cta: template?.cta[language] ?? p.cta,
-      },
-      cast: { ...cast, dialect: "", voice: "", script: "" },
-    });
+  const [fileKey, resetFiles] = useState(0);
+  async function openDraft(file: File) {
+    try {
+      if (file.size > 100000) throw new Error();
+      const draft = readDraft(await file.text());
+      if (!window.confirm(t("Replace this draft and reattach your images?", "استبدال المسودة وإرفاق الصور مجدداً؟", "ڕەشنووسەکە بگۆڕیت و وێنەکان دووبارە دابنێیت؟", "替换当前草稿并重新添加图片？"))) return;
+      update({...draft, photo:null, logo:null, option:""});
+      complete(null);
+      setImageError(null);
+      resetFiles((value) => value + 1);
+    } catch {
+      fail(t("Choose a valid Taslim ad draft.", "اختر مسودة إعلان سليمة من تسليم.", "ڕەشنووسێکی دروستی تەسلیم هەڵبژێرە.", "请选择有效的 Taslim 广告草稿。"));
+    }
   }
   function attach(key: "photo" | "logo", file?: File) {
     if (!file) return;
@@ -233,21 +223,7 @@ export function CampaignStudio({
       {t("Ad language", "لغة الإعلان", "زمانی ڕیکلام", "广告语言")}
       <select
         value={p.language}
-        onChange={(e) => {
-          if (
-            (withCast || p.headline || p.cta) &&
-            !window.confirm(
-              t(
-                "Switch language? Template copy will reset and any voice, dialect and script will clear.",
-                "تغيير اللغة يعيد نص القالب ويمسح الصوت واللهجة والنص المنطوق. هل تتابع؟",
-                "گۆڕینی زمان دەقی قاڵب نوێ دەکاتەوە و دەنگ و زار و وتە دەسڕێتەوە. بەردەوام دەبیت؟",
-                "切换语言将重置模板文案、音色、方言和台词。继续吗？",
-              ),
-            )
-          )
-            return;
-          changeLanguage(e.target.value as CopyLanguage);
-        }}
+        onChange={(e) => update(switchCopy(work, e.target.value as CopyLanguage))}
       >
         {Object.entries(languages).map(([id, label]) => (
           <option key={id} value={id}>
@@ -401,6 +377,24 @@ export function CampaignStudio({
                   )}
               </button>
             </div>
+            <div className={s.line}>
+              <button className={s.action} type="button" onClick={() =>
+                saveFile(new Blob([saveDraft(work)], {type:"application/json"}), "Taslim-ad-draft.json")
+              }>{t("Save draft", "حفظ المسودة", "پاشەکەوتکردنی ڕەشنووس", "保存草稿")}</button>
+              <label>{t("Open draft", "فتح مسودة", "کردنەوەی ڕەشنووس", "打开草稿")}
+                <input type="file" accept=".json,application/json" onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = "";
+                  if (file) void openDraft(file);
+                }} />
+              </label>
+            </div>
+            <p className={s.hint}>{t(
+              "Drafts save text and settings on your device. Reattach your images and approve the preview again when you reopen one.",
+              "تُحفَظ النصوص والإعدادات على جهازك. أعد إرفاق الصور واعتماد المعاينة عند فتح المسودة.",
+              "دەق و ڕێکخستنەکان لەسەر ئامێرەکەت پاشەکەوت دەبن. لە کاتی کردنەوەدا وێنەکان دووبارە دابنێ و پێشبینینەکە پەسەند بکە.",
+              "草稿将文字和设置保存到本机。重新打开时，请再次添加图片并确认预览。"
+            )}</p>
             <p className={s.hint}>
               {t(
                 "Files stay in this tab. Download before leaving. Nothing is uploaded or charged.",
@@ -426,6 +420,7 @@ export function CampaignStudio({
                         "标志（可选）",
                       )}
                   <input
+                    key={fileKey}
                     type="file"
                     accept="image/png,image/jpeg,image/webp"
                     onChange={(e) => {
@@ -530,7 +525,7 @@ export function CampaignStudio({
                       update({ seconds: Number(e.target.value), option: "" })
                     }
                   >
-                    {[5, 10, 15, 30].map((n) => (
+                    {[5, 10, 15, 20, 30].map((n) => (
                       <option
                         key={n}
                         disabled={!choices(menu, n, p.ratio).length}
@@ -657,7 +652,7 @@ export function CampaignStudio({
             )}
             {error && (
               <p className={s.error} role="alert">
-                {error}
+                {error} <SupportLink topic="Product Ad" />
               </p>
             )}
             {!validCast && (
