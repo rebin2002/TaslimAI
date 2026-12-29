@@ -19,8 +19,8 @@ export function MovieVoicedPreview({ picture, lines }: { picture: string; lines:
 }
 
 function PreviewPlayer({ picture, cues }: { picture: string; cues: PreviewVoiceCue[] }) {
-  const { locale } = useLocale();
-  const label = (key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(locale, key);
+  const { locale, languagePackId } = useLocale();
+  const label = (key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(languagePackId === "zh-CN" ? "zh-CN" : locale, key);
   const player = useRef<HTMLVideoElement>(null);
   const audio = useRef<MoviePreviewAudio | null>(null);
   // The keyed player lives for this exact picture, selection and cue timing.

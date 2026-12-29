@@ -100,8 +100,8 @@ export function ProjectsView() {
     router.push(`/projects/${project.id}`);
   }
 
-  function openForm(project?: Project) {
-    formOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  function openForm(opener: HTMLButtonElement, project?: Project) {
+    formOpenerRef.current = opener;
     setEditing(project);
     setFormOpen(true);
   }
@@ -129,7 +129,7 @@ export function ProjectsView() {
         <h1>{t("projects.title")}</h1>
         <p>{t("projects.subtitle")}</p>
       </div>
-      <button className="primary-button" onClick={() => openForm()}><Plus size={16} /> {t("projects.newProject")}</button>
+      <button className="primary-button" aria-haspopup="dialog" aria-expanded={formOpen && !editing} onClick={(e) => openForm(e.currentTarget)}><Plus size={16} /> {t("projects.newProject")}</button>
     </div>
 
     <div className="workspace-banner projects-workspace-banner">
@@ -144,15 +144,15 @@ export function ProjectsView() {
     </div>
 
     {error && <div className="inline-error" role="alert"><span>{error}</span> <button type="button" className="text-button" onClick={() => void load()}>{t("error.retry")}</button></div>}
-    {loading && projects.length === 0 ? <div className="loading-state"><span className="loading-spinner" /></div> : visibleProjects.length === 0 ? <div className="projects-empty"><span className="empty-icon"><FolderOpen size={24} /></span><h2>{status === "Active" ? t("projects.emptyTitle") : t("projects.emptyArchivedTitle")}</h2><p>{status === "Active" ? t("projects.emptyDescription") : t("projects.emptyArchivedDescription")}</p>{status === "Active" && <button className="primary-button" onClick={() => openForm()}><Plus size={16} /> {t("projects.newProject")}</button>}</div> : <div className="project-list project-list-premium">{visibleProjects.map((project) => <article className={`project-card project-card-premium ${projectAccent(project.type)}`} key={project.id}>
+    {loading && projects.length === 0 ? <div className="loading-state"><span className="loading-spinner" /></div> : visibleProjects.length === 0 ? <div className="projects-empty"><span className="empty-icon"><FolderOpen size={24} /></span><h2>{status === "Active" ? t("projects.emptyTitle") : t("projects.emptyArchivedTitle")}</h2><p>{status === "Active" ? t("projects.emptyDescription") : t("projects.emptyArchivedDescription")}</p>{status === "Active" && <button className="primary-button" aria-haspopup="dialog" aria-expanded={formOpen && !editing} onClick={(e) => openForm(e.currentTarget)}><Plus size={16} /> {t("projects.newProject")}</button>}</div> : <div className="project-list project-list-premium">{visibleProjects.map((project) => <article className={`project-card project-card-premium ${projectAccent(project.type)}`} key={project.id}>
       <Link href={`/projects/${project.id}`} className="project-card-main">
         <span className="project-card-icon"><FolderOpen size={19} /></span>
-        <span className="project-card-copy"><span className="project-card-kicker">{t(typeKey(project.type))}</span><strong>{project.name}</strong><small>{project.description || t("projects.noDescription")}</small></span>
+        <span className="project-card-copy"><span className="project-card-kicker">{t(typeKey(project.type))}</span><strong dir="auto" title={project.name}>{project.name}</strong><small dir="auto">{project.description || t("projects.noDescription")}</small></span>
         <span className="project-card-open"><ArrowUpRight size={17} /></span>
       </Link>
       <div className="project-card-meta">
         <span><CalendarDays size={13} /> {t("projects.updated")} {formatDate(project.updatedAt, locale)}</span>
-        {status === "Active" ? <div><button onClick={() => openForm(project)} aria-label={t("projects.edit")}><Pencil size={14} /></button><button onClick={() => void archive(project)} aria-label={t("projects.archive")}><Archive size={14} /></button></div> : <button onClick={() => void restore(project)} className="restore-action"><RotateCcw size={14} /> {t("projects.restore")}</button>}
+        {status === "Active" ? <div><button aria-haspopup="dialog" aria-expanded={formOpen && editing?.id === project.id} onClick={(e) => openForm(e.currentTarget, project)} aria-label={t("projects.edit")}><Pencil size={14} /></button><button onClick={() => void archive(project)} aria-label={t("projects.archive")}><Archive size={14} /></button></div> : <button onClick={() => void restore(project)} className="restore-action"><RotateCcw size={14} /> {t("projects.restore")}</button>}
       </div>
     </article>)}</div>}
     {formOpen && workspace && (!editing || editing.workspaceId === workspace.id) && <ProjectForm project={editing} restoreFocusRef={formOpenerRef} onClose={() => { setFormOpen(false); setEditing(undefined); }} onSubmit={create} revision={editRevision} onSaved={(saved) => { setProjects((current) => current.map((project) => project.id === saved.id ? saved : project)); void load({ preserveProjects: true }); }} />}

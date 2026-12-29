@@ -1,4 +1,5 @@
 "use client";
+import { SupportLink } from "./SupportLink";
 
 import { useEffect, useRef, useState } from "react";
 import speech from "./MovieSpeech.module.css";
@@ -12,8 +13,8 @@ import { inLanguage } from "./retail/copy";
 import { savedVoiceLabel } from "./movieSoundLabels";
 
 function useVoiceLabels() {
-  const { locale } = useLocale();
-  return (key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(locale, key);
+  const { locale, languagePackId } = useLocale();
+  return (key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(languagePackId === "zh-CN" ? "zh-CN" : locale, key);
 }
 
 function VoicePreview({ url, name, personal }: { url: string; name: string; personal: boolean }) {
@@ -43,7 +44,7 @@ function VoicePreview({ url, name, personal }: { url: string; name: string; pers
     onError={() => { setPlaying(false); setFailed(true); }} /><button type="button" className="movie-workspace-button" onClick={() => void toggle()}
     aria-label={(playing ? label("stopSample") : label("playSample")) + " · " + name}>
     {playing ? <Square size={14} /> : <Play size={14} />}{playing ? label("stopSample") : label("playSample")}</button>
-    {failed && <small role="alert">{label("sampleFailed")}</small>}</>;
+    {failed && <small role="alert">{label("sampleFailed")} <SupportLink topic="Movie Studio" /></small>}</>;
 }
 
 export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, elevenOnly = false, sharedCatalog }: {

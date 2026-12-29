@@ -44,7 +44,7 @@ function ProductDesk({
   }
   const tabs = {
     quick: t("Quick draft", "مسودة سريعة", "ڕەشنووس", "快速草稿"),
-    templates: t("100 templates", "100 قالب", "١٠٠ قاڵب", "100 个模板"),
+    templates: t("124 templates", "124 قالب", "١٢٤ قاڵب", "124 个模板"),
     poster: t("Campaign", "الحملة", "کەمپین", "广告制作"),
     cast: t("Presenter", "المقدّم", "پێشکەشکار", "出镜人"),
   };

@@ -143,6 +143,7 @@ public sealed class NotificationService(TaslimDbContext db, WorkspaceAccessServi
         NotificationTypes.GenerationCompleted when item.GenerationJobId.HasValue => $"/activity?jobId={item.GenerationJobId.Value:N}",
         NotificationTypes.GenerationAttention or NotificationTypes.GenerationFailed when item.GenerationJobId.HasValue => $"/activity?jobId={item.GenerationJobId.Value:N}",
         NotificationTypes.BillingPaymentFailed => "/account/billing",
+        "support.request" => "/account/admin",
         _ => "/notifications",
     };
 }

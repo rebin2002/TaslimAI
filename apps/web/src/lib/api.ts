@@ -677,7 +677,7 @@ export type NotificationItem = {
   projectId: string | null;
   generationJobId: string | null;
   assetId: string | null;
-  type: "generation.completed" | "generation.failed" | "generation.attention" | "billing.payment_failed";
+  type: "generation.completed" | "generation.failed" | "generation.attention" | "billing.payment_failed" | "support.request";
   resourceTitle: string | null;
   createdAt: string;
   readAt: string | null;

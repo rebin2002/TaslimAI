@@ -1,4 +1,5 @@
 "use client";
+import { SupportLink } from "./SupportLink";
 
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import dynamic from "next/dynamic";
@@ -313,8 +314,9 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
       }
       return;
     }
-    if (!workspace || !shouldSubmitMovieQuickGeneration(working, job)) return;
+    if (!workspace || starting.current || !shouldSubmitMovieQuickGeneration(working, job)) return;
     if(!dialogueReady)return;
+    starting.current = true;
     setWorking(true);
     setError("");
     try {
@@ -343,6 +345,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("movie.error"));
     } finally {
+      starting.current = false;
       setWorking(false);
     }
   }
@@ -457,7 +460,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
             "أضف القصة والإعدادات داخل مساحة العمل. إنشاء المشروع لا يستهلك رصيداً.",
             "چیرۆک و ڕێکخستنەکان لە شوێنی کار زیاد بکە. دروستکردنی پڕۆژە کرێدیت بەکارناهێنێت.",
             "在工作区添加故事和设置。创建项目不消耗点数。")}</small>
-          {fullError && <div className="form-error" role="alert">{fullError}</div>}
+          {fullError && <div className="form-error" role="alert">{fullError} <SupportLink topic="Movie Studio" /></div>}
         </div> : <>
         <div className="movie-section-heading"><span className="movie-step-index">01</span><div><p className="section-eyebrow">{t("movie.briefEyebrow")}</p><h2>{t("movieBody.quick.focused")}</h2></div></div>
         <label className="movie-field"><span>{t("movie.titleLabel")}</span><input id="movie-new-brief" dir="auto" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
@@ -500,7 +503,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
           }}
           apply={(seconds,description)=>{setLength(seconds);setForm(f=>({...f,description}));}}/>}
         {menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
-        {error && <div className="form-error"><XCircle size={15} /> {error}</div>}<div className="movie-submit-row"><span>{menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : voiced ? copyText("Save & review voices","حفظ ومراجعة الأصوات","پاشەکەوتکردن و پێداچوونەوەی دەنگەکان","保存并审核配音") : t("movie.createQuick")}</button></div>
+        {error && <div className="form-error" role="alert"><XCircle size={15} /> {error} <SupportLink topic="Movie Studio" /></div>}<div className="movie-submit-row"><span>{menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : voiced ? copyText("Save & review voices","حفظ ومراجعة الأصوات","پاشەکەوتکردن و پێداچوونەوەی دەنگەکان","保存并审核配音") : t("movie.createQuick")}</button></div>
         </>}
       </section>
       {mode==="Quick" && <aside className="movie-empty-stage"><div className="movie-stage-label"><span>{t("movieBody.quick.preview")}</span><span>00 / 00</span></div><div className="movie-empty-frame"><div className="movie-frame-grid" /><div className="movie-empty-mark"><Film size={30} /><span>{t("movieBody.quick.oneFocused")}</span><small>{t("movieBody.quick.concise")}</small></div></div><div className="movie-stage-footer"><span><span className="movie-status-dot" /> {t("movieBody.quick.ready")}</span><span>{t("movieBody.quick.simple")}</span></div></aside>}

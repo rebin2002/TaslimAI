@@ -1,4 +1,5 @@
 "use client";
+import { SupportLink } from "./SupportLink";
 import { localeTag } from "@/lib/i18n";
 
 import Link from "next/link";
@@ -24,7 +25,8 @@ export function BillingView() {
 
 function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceId: string }) {
   const { revalidatingSession } = useAuth();
-  const { t, locale } = useLocale();
+  const { t, locale, languagePackId } = useLocale();
+  const displayLocale = languagePackId === "zh-CN" ? "zh-CN" : localeTag(locale);
   const [snapshot, setSnapshot] = useState<BillingSnapshot | null>(null);
   const [failedScope, setFailedScope] = useState<{ userId: string; workspaceId: string } | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(true);
@@ -59,8 +61,8 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
   // beside the error, even if the snapshot came from the same identity.
   const account = error ? null : scopedBillingAccount(snapshot, userId, workspaceId);
   const currentSnapshot = snapshot?.userId === userId && snapshot.workspaceId === workspaceId ? snapshot : null;
-  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(localeTag(locale), { dateStyle: "medium" }), [locale]);
-  const numberFormatter = useMemo(() => new Intl.NumberFormat(localeTag(locale)), [locale]);
+  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(displayLocale, { dateStyle: "medium" }), [displayLocale]);
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(displayLocale), [displayLocale]);
   const freshnessFormatter = useMemo(() => new Intl.DateTimeFormat(localeTag(locale), { dateStyle: "medium", timeStyle: "short" }), [locale]);
   const refreshedAt = currentSnapshot ? freshnessFormatter.format(new Date(currentSnapshot.refreshedAt)) : null;
   const refreshStatus = refreshedAt
@@ -87,6 +89,7 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
     <div className="billing-notice"><CheckCircle2 size={16} /><span>{t("billing.transparentNotice")}</span></div>
     {error && <div className="form-error" role="alert" aria-live="assertive">{t("billing.loadError")}</div>}
     <div className="button-row billing-refresh-controls">
+      {error && <SupportLink topic="Billing" />}
       <button className="secondary-button" type="button" onClick={() => { void refresh(); }} disabled={isRefreshing}><RefreshCw size={15} aria-hidden="true" /> {t(error ? "billing.retry" : "billing.refresh")}</button>
       {refreshStatus && <span role="status" aria-live="polite" aria-busy={isRefreshing}>{refreshStatus}</span>}
     </div>

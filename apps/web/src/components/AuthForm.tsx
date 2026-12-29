@@ -1,4 +1,5 @@
 "use client";
+import { SupportLink } from "./SupportLink";
 
 import dynamic from "next/dynamic";
 import type { CountryCode } from "libphonenumber-js/min";
@@ -193,6 +194,7 @@ export function AuthForm({ mode, nextPath = null, initialCountry }: Readonly<{
           {error && <div className="form-error" role="alert">{error}</div>}
           <button type="submit" className="auth-submit" disabled={submitting || sending || (isRegister && !passwordValid) || (needsPhone && (!challenge || code.length !== 6 || !passwordPolicy.phoneAvailable))}>{submitting ? t("auth.working") : isRegister ? t("auth.createAccount") : t("auth.signIn")} {languagePackDirection(languagePackId) === "ltr" ? <ArrowRight size={17} aria-hidden="true" /> : <ArrowLeft size={17} aria-hidden="true" />}</button>
         </form>
+        {error && <SupportLink />}
         <p className="auth-switch">{isRegister ? t("auth.haveAccount") : t("auth.noAccount")} <Link href={isRegister ? "/login" : "/register"}>{isRegister ? t("auth.signIn") : t("auth.createAccount")}</Link></p>
       </div>
     </div>

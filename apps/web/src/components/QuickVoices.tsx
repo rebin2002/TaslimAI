@@ -3,7 +3,7 @@
 import { useLocale } from "./LocaleProvider";
 import { MovieCastVoicePicker } from "./MovieCastVoicePicker";
 import { inLanguage } from "./retail/copy";
-import { editLine, estimateMs, schedule } from "@/lib/dialoguePlan";
+import { editLine, estimateMs, scheduleWithMarks } from "@/lib/dialoguePlan";
 import { ambienceLabels, soundLabels, soundMode } from "./movieSoundLabels";
 import type { MovieCastVoiceCatalog } from "@/lib/api";
 import type { Output, QuickSpeaker } from "@/lib/movieOutput";
@@ -61,7 +61,10 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
        const edit=(patch:Partial<QuickSpeaker>)=>onLines(editLine(lines,i,patch));
        return <section className={s.line} key={i}>
          <div className={s.row}><strong>{t("Line","الجملة","ڕستە","台词")} {i+1}</strong>
-         {lines.length>1&&<button type="button" onClick={()=>onLines(lines.filter((_,j)=>j!==i))}>{t("Remove","إزالة","سڕینەوە","移除")}</button>}</div>
+         <button type="button" onClick={()=>{
+           if (lines.length===1) onChange({...value,audio:false,voiceover:false});
+           onLines(lines.filter((_,j)=>j!==i));
+         }}>{t("Remove","إزالة","سڕینەوە","移除")}</button></div>
          <label>{t("Character or narrator","الشخصية أو الراوي","کەسایەتی یان گێڕەرەوە","角色或旁白")}
           <input required dir="auto" maxLength={120} value={line.name} onChange={e=>edit({name:e.target.value})}/></label>
          <MovieCastVoicePicker movieId="quick" sharedCatalog={catalog} elevenOnly value={line.voice} language={line.language} dialect={line.dialect}
@@ -83,7 +86,7 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
         </section>;
      })}
      {lines.length<12&&<button type="button" onClick={()=>{
-       onLines(schedule([...lines,newSpeaker(language,seconds)],seconds))
+       onLines(scheduleWithMarks(lines,[...lines,newSpeaker(language,seconds)],seconds))
      }}>+ {t("Add line or speaker","إضافة جملة أو متحدث","زیادکردنی ڕستە یان قسەکەر","添加台词或角色")}</button>}
    </>}
  </fieldset>;

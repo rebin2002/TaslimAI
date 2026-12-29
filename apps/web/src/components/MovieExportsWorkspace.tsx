@@ -39,7 +39,7 @@ const profiles = [
  * value shown here comes from the persisted final assembly record.
  */
 export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
-  const { locale, t } = useLocale();
+  const { locale, languagePackId, t } = useLocale();
   const text = (
     key: Parameters<typeof movieDeliveryText>[1],
     variables?: Record<string, string | number>,
@@ -266,7 +266,7 @@ export function MovieExportsWorkspace({ project }: { project: MovieProject }) {
         </div>
         <div className="movie-exports-actions">
           <label className="movie-exports-soundtrack-toggle"><input type="checkbox" checked={includeSelectedDialogue}
-            onChange={e => setIncludeSelectedDialogue(e.target.checked)} /><span>{movieDialogueLabel(locale, "export")}</span></label>
+            onChange={e => setIncludeSelectedDialogue(e.target.checked)} /><span>{movieDialogueLabel(languagePackId === "zh-CN" ? "zh-CN" : locale, "export")}</span></label>
           <label className="movie-exports-soundtrack-toggle">
             <input
               type="checkbox"

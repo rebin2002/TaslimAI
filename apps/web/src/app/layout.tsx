@@ -8,6 +8,7 @@ import "./auth-recovery.css";
 import "./onboarding-first-login.css";
 import "./chat.css";
 import "./design-system.css";
+import "./accessibility.css";
 
 export const metadata: Metadata = {
   title: "Taslim.ai — Make more possible",
