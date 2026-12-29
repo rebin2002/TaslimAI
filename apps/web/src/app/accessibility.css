@@ -6,6 +6,11 @@
   outline-offset: 2px;
 }
 .mobile-nav-link.mobile-nav-create.is-active .mobile-nav-icon { color: var(--ui-on-accent); }
+/* The select keeps dir="ltr" for its options. Reserve space on the header's trailing side. */
+.app-header .language-select svg { inset-inline: auto 2px; }
+.app-header .language-select select { padding: 8px 24px 8px 4px; }
+[dir="rtl"] .app-header .language-select select { padding: 8px 4px 8px 24px; }
+.movie-create-page > .movie-studio-header { margin-bottom: 1.25rem; }
 .project-card-premium .project-card-copy :is(strong,small) {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -44,8 +49,7 @@
   .app-header .topbar-actions { gap: 1px; }
   .app-header .profile-chip { margin-inline-start: 1px; padding-inline: 4px; font-size: 12px; }
   .app-header .language-select { display: inline-flex; margin: 0; border: 0; padding: 0; }
-  .app-header .language-select select { max-width: 94px; padding-inline: 5px 18px; }
-  [dir="rtl"] .app-header .language-select select { padding: 5px 5px 5px 18px; }
+  .app-header .language-select select { max-width: 94px; }
   .mobile-bottom-nav .mobile-nav-link { font-size: 11px; line-height: 1.14; text-align: center; }
   .studio-card-copy strong { font-size: 14px; }
   .studio-card { padding-inline: 12px 28px; }
