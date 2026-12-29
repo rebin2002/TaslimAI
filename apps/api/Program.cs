@@ -703,15 +703,8 @@ builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services =>
     if (string.Equals(options.ProviderKey, "fake", StringComparison.OrdinalIgnoreCase)) return new DeterministicMovieDialogueVoiceProvider();
     return new UnavailableMovieDialogueVoiceProvider();
 });
-builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new MovieDialogueVoiceProviderAdapter(
-    services.GetRequiredService<OpenAiVoiceGenerationProvider>(),
-    services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
-    services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
-builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new MovieDialogueVoiceProviderAdapter(
-    services.GetRequiredService<AzureSpeechVoiceGenerationProvider>(),
-    services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
-    services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
-builder.Services.AddScoped<IMovieDialogueVoiceProvider, RunwayMovieDialogueProvider>();
+// Scripted dialogue uses the cast voice. Never substitute another TTS provider
+// if a character voice or the ElevenLabs connection is unavailable.
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpClient<ElevenMovieVoice>().ConfigurePrimaryHttpMessageHandler(
     () => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });

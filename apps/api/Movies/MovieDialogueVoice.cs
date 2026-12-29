@@ -263,7 +263,7 @@ public sealed class MovieDialogueVoiceGenerationJobHandler(
         Validate(input);
         if (!settings.Enabled) throw new MovieDialogueVoiceProviderUnavailableException();
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, ProviderKeyForAttempt(job), StringComparison.OrdinalIgnoreCase));
-        if (provider is null || (input.MovieShotId.HasValue && provider.Key != "elevenlabs"))
+        if (provider is null || ((input.MovieShotId.HasValue || input.MovieCharacterId.HasValue) && provider.Key != "elevenlabs"))
             throw new MovieDialogueVoiceProviderUnavailableException();
         if (job.EstimatedProviderCostKnown == true)
         {
@@ -536,7 +536,7 @@ public sealed class MovieDialogueProductionService(
             .Include(l => l.MovieClip!).ThenInclude(c => c.MovieProject).SingleOrDefaultAsync(l => l.Id == lineId, cancellationToken);
         if (line is null || !await authorization.CanAsync(userId, line.Project.Id, MovieOperationalActions.Generate, cancellationToken)) return null;
         var castVoice = await GetCastVoiceAsync(line, cancellationToken);
-        if (line.MovieShotId.HasValue && MovieCastVoices.Find(castVoice)?.Provider != "elevenlabs" ||
+        if ((line.MovieShotId.HasValue || line.MovieCharacterId.HasValue) && MovieCastVoices.Find(castVoice)?.Provider != "elevenlabs" ||
             MoviePrivateVoices.IsPrivate(castVoice) && await MoviePrivateVoices.ResolveAsync(db, userId, castVoice, cancellationToken) is null)
             return new MovieDialogueQuote(null, null);
         var dialect = await DialectAsync(line, cancellationToken);
@@ -586,7 +586,7 @@ public sealed class MovieDialogueProductionService(
             }
         }
         var castVoiceId = await GetCastVoiceAsync(line, cancellationToken);
-        if (line.MovieShotId.HasValue && MovieCastVoices.Find(castVoiceId)?.Provider != "elevenlabs")
+        if ((line.MovieShotId.HasValue || line.MovieCharacterId.HasValue) && MovieCastVoices.Find(castVoiceId)?.Provider != "elevenlabs")
             throw new MovieDialogueValidationException("MOVIE_CAST_VOICE_REQUIRED", "Select a supported character voice and preview it before generating.");
         if ((line.MovieShotId.HasValue || options.Value.ProviderKey == "runway")
             && (castVoiceId is null || !request.MaximumEstimatedUsd.HasValue || request.ExpectedCastVoiceId != castVoiceId))

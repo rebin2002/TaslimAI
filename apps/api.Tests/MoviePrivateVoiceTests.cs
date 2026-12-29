@@ -79,7 +79,7 @@ public sealed class MoviePrivateVoiceTests
     }
 
     [Fact]
-    public async Task Owner_can_enroll_once_preview_and_cast_while_a_movie_editor_cannot_use_the_voice()
+    public async Task Private_voice_stays_owner_only_and_cannot_replace_an_approved_scripted_voice()
     {
         using var factory = new Factory();
         using var owner = factory.CreateClient();
@@ -161,18 +161,21 @@ public sealed class MoviePrivateVoiceTests
         var lineId = line.GetProperty("id").GetGuid();
         var endpoint = $"/api/movie-studio/dialogue/{lineId}";
         var ownerQuote = await owner.GetFromJsonAsync<JsonElement>(endpoint + "/quote");
-        Assert.Equal(cast, ownerQuote.GetProperty("castVoiceId").GetString());
+        // An older private cast is still accessible to its owner. It no longer
+        // qualifies for a new scripted take, even with a client-supplied price.
+        Assert.False(ownerQuote.TryGetProperty("estimatedUsd", out var price) && price.ValueKind == JsonValueKind.Number);
+        Assert.False(ownerQuote.TryGetProperty("castVoiceId", out var voice) && voice.ValueKind == JsonValueKind.String);
         var otherQuote = await other.GetFromJsonAsync<JsonElement>(endpoint + "/quote");
         Assert.False(otherQuote.TryGetProperty("castVoiceId", out var foreignVoice) && foreignVoice.ValueKind == JsonValueKind.String);
         var denied = await MovieOperationalFixtures.SendWithCsrfAsync(other, HttpMethod.Post, endpoint + "/takes",
-            new { maximumEstimatedUsd = ownerQuote.GetProperty("estimatedUsd").GetDecimal(), expectedCastVoiceId = cast }, idempotencyKey: Guid.NewGuid().ToString());
+            new { maximumEstimatedUsd = 1m, expectedCastVoiceId = cast }, idempotencyKey: Guid.NewGuid().ToString());
         Assert.False(denied.IsSuccessStatusCode);
-        var queued = await MovieOperationalFixtures.SendWithCsrfAsync(owner, HttpMethod.Post, endpoint + "/takes",
-            new { maximumEstimatedUsd = ownerQuote.GetProperty("estimatedUsd").GetDecimal(), expectedCastVoiceId = cast }, idempotencyKey: Guid.NewGuid().ToString());
-        Assert.True(queued.IsSuccessStatusCode, await queued.Content.ReadAsStringAsync());
-        var speechJob = await db.GenerationJobs.AsNoTracking().SingleAsync(j => j.JobType == GenerationJobTypes.MovieDialogueVoiceGenerate);
-        await WaitForSuccess(speechJob.Id);
-        Assert.Equal(1, factory.Remote.Syntheses);
+        var blocked = await MovieOperationalFixtures.SendWithCsrfAsync(owner, HttpMethod.Post, endpoint + "/takes",
+            new { maximumEstimatedUsd = 1m, expectedCastVoiceId = cast }, idempotencyKey: Guid.NewGuid().ToString());
+        Assert.False(blocked.IsSuccessStatusCode);
+        Assert.Contains("MOVIE_CAST_VOICE_REQUIRED", await blocked.Content.ReadAsStringAsync());
+        Assert.False(await db.GenerationJobs.AsNoTracking().AnyAsync(j => j.JobType == GenerationJobTypes.MovieDialogueVoiceGenerate));
+        Assert.Equal(0, factory.Remote.Syntheses);
         Assert.Null(await MoviePrivateVoices.ResolveAsync(db, second.User.Id, cast, default));
         Assert.Equal(factory.Remote.RemoteId.ToString(), (await MoviePrivateVoices.ResolveAsync(db, movie.Owner.User.Id, cast, default))!.Voice);
     }
