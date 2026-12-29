@@ -23,7 +23,7 @@ public static class MovieEconomyRender
     public static MovieRoute Fallback(IMovieVideoProvider configured, MovieProductionAdaptivePlan plan, bool economy)
     {
         var profile = configured.ForProductionProfile(plan.TargetResolution, plan.QualityTier);
-        return economy || IsBatch(profile.Key) ? new(new UnavailableMovieVideoProvider()) : new(profile);
+        return economy || !MovieOutputProfile.CanSubmit(profile) || IsBatch(profile.Key) ? new(new UnavailableMovieVideoProvider()) : new(profile);
     }
 }
 
@@ -96,7 +96,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
             var provider = registry.Resolve(key).ForProductionProfile(plan.TargetResolution,plan.QualityTier);
             if (MovieEconomyRender.IsBatch(provider.Key) != economyRender
                 || (economyRender && provider.SceneClipPricingModelKey != MovieEconomyRender.Model)) continue;
-            if (MovieOutputProfile.Find(key) != null || !provider.IsAvailable || !provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt
+            if (!MovieOutputProfile.CanSubmit(provider) || MovieOutputProfile.Find(key) != null || !provider.IsAvailable || !provider.SupportsApprovedProductionFrame || !provider.SupportsProductionShotPrompt
                 || string.IsNullOrWhiteSpace(provider.SceneClipPricingModelKey)) continue;
             var id = provider.Key + "/" + provider.SceneClipPricingModelKey;
             if (!state.Rule.Choices.Any(x => x.Enabled && x.Key == id)

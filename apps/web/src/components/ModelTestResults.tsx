@@ -20,6 +20,24 @@ const errors: Record<string,string> = {
   transfer: "Retrying the private download. No new generation will be sent.",
 };
 
+function Remix({ id, reload }: { id: string; reload: () => void }) {
+  const [busy,setBusy]=useState(false);
+  const [failed,setFailed]=useState(false);
+  async function mix() {
+    setBusy(true);
+    setFailed(false);
+    try { await modelTests.remix(id); reload(); }
+    catch { setFailed(true); }
+    finally { setBusy(false); }
+  }
+  return <>
+    <button type="button" className={s.secondary} disabled={busy} onClick={()=>void mix()}>
+      {busy ? "Mixing…" : "Retry local mix · free"}
+    </button>
+    {failed && <small role="alert">Mix unavailable. The original clip is saved.</small>}
+  </>;
+}
+
 function SoraniPlayer({ clip, title, reload }: { clip: Clip; title: string; reload: () => void }) {
   const [original, setOriginal] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -160,13 +178,13 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
           {clip.phase === "ready" && clip.voice && clip.modelKey === "magi-2" && !blind ?
             <SoraniPlayer clip={clip} title={title} reload={reload} /> :
             clip.phase === "ready" ?
-            <video aria-label={title} src={modelTests.video(clip.id)} crossOrigin="use-credentials" controls playsInline preload="metadata" /> :
+            <video key={clip.timing} aria-label={title} src={modelTests.video(clip.id)} crossOrigin="use-credentials" controls playsInline preload="metadata" /> :
             clip.phase === "failed" && !blind ? null : <div className={s.placeholder}><Film size={28} /><strong>{phases[clip.phase]}</strong>
               {clip.error && <small>{errors[clip.error]}</small>}
               {!clip.error && activeClip(clip) && <small>Results update automatically.</small>}
             </div>}
           <div className={s.row}>
-            <small>{!blind && model && model.resolution + " · "}{clip.elapsedMs != null ? (clip.elapsedMs / 1000).toFixed(1) + "s elapsed" : "Waiting for result"}</small>
+            <small>{!blind && model && (run.action ? "1080p" : model.resolution) + " · "}{clip.elapsedMs != null ? (clip.elapsedMs / 1000).toFixed(1) + "s elapsed" : "Waiting for result"}</small>
             {clip.phase === "ready" && <a href={modelTests.video(clip.id, true)} className={s.text} download><Download size={16} /> {clip.voice && !blind ? "Original MP4" : "MP4"}</a>}
           </div>
           {clip.voice && !blind && <div className={s.column}>
@@ -188,7 +206,12 @@ export function ModelTestResults({ run, models, blind, markup, reload, retryDisa
             </dl>}
             {clip.phase !== "failed" && <small>{clip.tokens != null && clip.tokens.toLocaleString() + " tokens · "}Estimate {usd(clip.charge.estimate)} · Pricing simulation only</small>}
           </>}
-          {clip.phase === "ready" && <Scorecard clip={clip} audio={run.audio} blind={blind} reload={reload} />}
+          {run.action && clip.phase === "ready" && <small role="status">
+            {clip.timing === "unavailable" ? "Mix failed. Original picture only. Do not repeat the paid render." :
+              clip.timing === "adjusted" ? "Voice and effects · picture timing adjusted" : "Voice and effects · original picture timing"}
+          </small>}
+          {run.action && clip.phase === "ready" && clip.timing === "unavailable" && <Remix id={clip.id} reload={reload}/>}
+          {clip.phase === "ready" && <Scorecard clip={clip} audio={run.audio || (!!run.action && clip.timing !== "unavailable")} blind={blind} reload={reload} />}
         </article>;
       })}
     </div>

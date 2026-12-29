@@ -359,6 +359,7 @@ builder.Services.AddHttpClient<ModelTestProvider>(client => client.Timeout = Tim
     .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()));
 builder.Services.AddScoped<ModelTestLedger>();
+builder.Services.AddScoped<ActionComparison>();
 if (!builder.Environment.IsEnvironment("Testing"))
     builder.Services.AddHostedService<ModelTestMonitor>();
 builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
@@ -555,7 +556,7 @@ builder.Services.AddHttpClient<ManusMovieVideoProvider>()
 // lifetime of the app (the same pattern the music lane uses with IMusicGenerationProvider).
 builder.Services.AddSingleton<IMovieVideoProviderRegistry>(services => new MovieVideoProviderRegistry(
 [
-    .. MovieOutputProfile.All.Select(services.GetRequiredService<SeedanceMovieVideoProvider>().ForModel),
+    .. MovieOutputProfile.ReceiptProfiles.Select(services.GetRequiredService<SeedanceMovieVideoProvider>().ForModel),
     services.GetRequiredService<RunwayMovieVideoProvider>(),
     services.GetRequiredService<ManusMovieVideoProvider>(),
     .. (services.GetRequiredService<SeedanceMovieVideoProvider>() is { IsAvailable: true } direct
@@ -565,7 +566,8 @@ builder.Services.AddSingleton<IMovieVideoProvider>(services =>
 {
     var options = services.GetRequiredService<Microsoft.Extensions.Options.IOptions<MovieVideoOptions>>().Value;
     if (!options.Enabled) return new UnavailableMovieVideoProvider();
-    return services.GetRequiredService<IMovieVideoProviderRegistry>().Resolve(options.ProviderKey);
+    var selected = services.GetRequiredService<IMovieVideoProviderRegistry>().Resolve(options.ProviderKey);
+    return MovieOutputProfile.CanSubmit(selected) ? selected : new UnavailableMovieVideoProvider();
 });
 builder.Services.AddHttpClient<DirectVideoHttpAdapter>((services, client) =>
 {
@@ -701,15 +703,8 @@ builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services =>
     if (string.Equals(options.ProviderKey, "fake", StringComparison.OrdinalIgnoreCase)) return new DeterministicMovieDialogueVoiceProvider();
     return new UnavailableMovieDialogueVoiceProvider();
 });
-builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new MovieDialogueVoiceProviderAdapter(
-    services.GetRequiredService<OpenAiVoiceGenerationProvider>(),
-    services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
-    services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
-builder.Services.AddSingleton<IMovieDialogueVoiceProvider>(services => new MovieDialogueVoiceProviderAdapter(
-    services.GetRequiredService<AzureSpeechVoiceGenerationProvider>(),
-    services.GetRequiredService<IOptions<MovieDialogueVoiceOptions>>(),
-    services.GetRequiredService<IOptions<VoiceGenerationOptions>>()));
-builder.Services.AddScoped<IMovieDialogueVoiceProvider, RunwayMovieDialogueProvider>();
+// Scripted dialogue uses the cast voice. Never substitute another TTS provider
+// if a character voice or the ElevenLabs connection is unavailable.
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpClient<ElevenMovieVoice>().ConfigurePrimaryHttpMessageHandler(
     () => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });

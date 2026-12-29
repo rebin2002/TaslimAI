@@ -3,21 +3,26 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Taslim.Api.Files;
+using Taslim.Api.Movies;
 
 namespace Taslim.Api.Benchmarking;
 
-public sealed record TestVideoModel(string Id, string Name, decimal Rate)
+public sealed record TestVideoModel(string Id, string Name, decimal Rate, bool FullHd = false)
 {
     public bool Sand => Id == "magi-2";
     public string Provider => Sand ? "Sand AI" : "BytePlus";
-    public string Resolution => Sand ? "1080p" : "720p";
-    public decimal Estimate(int seconds) => Sand ? Rate * seconds : Rate * 21600m * seconds / 1000000m;
+    internal TestVideoModel ForAction() => Sand ? this : this with
+    {
+        FullHd = true, Rate = MovieOutputProfile.All.Single(p => p.Model == Id).FullHd!.Value
+    };
+    public string Resolution => Sand || FullHd ? "1080p" : "720p";
+    public decimal Estimate(int seconds) => Sand ? Rate * seconds : Rate * (FullHd ? 48600m : 21600m) * seconds / 1000000m;
     public decimal? Metered(long? tokens, int? duration) => Sand
         ? duration is > 0 and <= 30 ? Rate * duration : null
         : tokens is > 0 and < 100000000 ? Rate * tokens / 1000000m : null;
 }
 
-public sealed record TestVideoInput(string Prompt, int Seconds, string Ratio, bool Audio, string[] Models, SoraniTrack? Sorani = null);
+public sealed record TestVideoInput(string Prompt, int Seconds, string Ratio, bool Audio, string[] Models, SoraniTrack? Sorani = null, ActionTrack? Action = null);
 public sealed record TestSubmission(string? Ticket, string? Error = null, ModelTestDiagnostic? Diagnostic = null);
 public sealed record TestProgress(string State, string? Url = null, long? Tokens = null, int? Duration = null,
     string? Error = null, long? LatencyMs = null, ModelTestDiagnostic? Diagnostic = null);
@@ -27,7 +32,7 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
 {
     // 2026-12-22. BytePlus USD per million output tokens, without video input.
     // Sand AI real-time USD per generated second. These are list prices, before discounts.
-    public static readonly TestVideoModel[] Catalog = [
+    internal static readonly TestVideoModel[] Receipts = [
         new("dreamina-seedance-2-0-mini-260615", "Seedance 2.0 Mini", 3.50m),
         new("dreamina-seedance-2-0-fast-260128", "Seedance 2.0 Fast", 5.60m),
         new("dreamina-seedance-2-0-260128", "Seedance 2.0", 7.00m),
@@ -37,6 +42,9 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
         new("dreamina-seedance-2-6-261215", "Seedance 2.6", 11.70m),
         new("magi-2", "MAGI-2", .08m)
     ];
+
+    public static readonly TestVideoModel[] Catalog = Receipts
+        .Where(m => MovieOutputProfile.All.Any(p => p.Model == m.Id)).ToArray();
 
     private string? Key(TestVideoModel model) => config[model.Sand ? "SAND_API_KEY" : "ProviderRouting:Seedance:ApiKey"];
     public bool Configured(TestVideoModel model) => !string.IsNullOrWhiteSpace(Key(model));
@@ -72,6 +80,8 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
         input is { Seconds: 5 or 8 or 10, Ratio: "16:9" or "9:16", Models.Length: >= 1,
             Prompt.Length: > 0 and <= MaxPromptUnits } && !string.IsNullOrWhiteSpace(input.Prompt)
         && Characters(input.Prompt) <= MaxPromptCharacters
+        && (input.Action is null || (input.Seconds == 10 && !input.Audio && input.Sorani == null
+            && input.Action.MovieId != Guid.Empty && input.Action.Revision is { Length: 64 }))
         && (input.Sorani is null || (input.Audio && input.Models is ["magi-2"]
             && SoraniTrack.Known(input.Sorani.Voice) && input.Sorani.Proof is { Length: > 0 and <= 2048 }
             && SoraniTrack.Duration(input.Sorani.Wav) is >= 2 and var duration && duration <= input.Seconds))
@@ -109,16 +119,20 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
         return ((int)response.StatusCode, data);
     }
 
-    public async Task<TestSubmission> SubmitAsync(TestVideoModel model, TestVideoInput input, CancellationToken ct)
+    public async Task<TestSubmission> SubmitAsync(TestVideoModel model, TestVideoInput input, CancellationToken ct,
+        byte[]? approvedVoice = null)
     {
+        if (input.Action == null ? approvedVoice != null : approvedVoice is not { Length: > 44 and <= 1500000 })
+            throw new InvalidOperationException();
         if (!Valid(input) || !input.Models.Contains(model.Id) || !Catalog.Contains(model) || !Configured(model)
             || PromptError(input) != null)
             throw new InvalidOperationException();
+        if (input.Action != null) model = model.ForAction();
         var parts = new List<object> { new { type = "text", text = input.Prompt } };
-        if (input.Sorani is { } track)
+        if ((input.Sorani?.Wav ?? (model.Sand ? approvedVoice : null)) is { } reference)
         {
             string? assetId;
-            try { assetId = await UploadTrack(model, track.Wav, ct); }
+            try { assetId = await UploadTrack(model, reference, ct); }
             catch (Exception) { return new(null, "reference"); }
             if (assetId == null) return new(null, "reference");
             parts.Add(new { type = "reference_audio", audio = new { assetId } });
@@ -154,7 +168,7 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
     private async Task<(JsonElement Body, ModelTestDiagnostic Diagnostic)> StatusAsync(
         TestVideoModel model, string ticket, CancellationToken ct)
     {
-        if (!ValidTicket(model, ticket) || !Catalog.Contains(model)) throw new InvalidDataException();
+        if (!ValidTicket(model, ticket) || !Receipts.Contains(model)) throw new InvalidDataException();
         using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint(model) + "/" + ticket);
         var (code, body) = await CallAsync(model, request, ct);
         if (code != 200 || (Field(body, "id") ?? (model.Sand ? Number(body, "id")?.ToString(CultureInfo.InvariantCulture) : null)) != ticket ||
@@ -168,7 +182,7 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
     public async Task<ModelTestDiagnostic> InspectAsync(TestVideoModel model, string ticket, CancellationToken ct) =>
         (await StatusAsync(model, ticket, ct)).Diagnostic;
 
-    public async Task<TestProgress> PollAsync(TestVideoModel model, string ticket, CancellationToken ct)
+    public async Task<TestProgress> PollAsync(TestVideoModel model, string ticket, CancellationToken ct, bool action = false)
     {
         var (body, diagnostic) = await StatusAsync(model, ticket, ct);
         switch (diagnostic.Status)
@@ -180,7 +194,8 @@ public sealed partial class ModelTestProvider(HttpClient client, IConfiguration 
                 if (!body.TryGetProperty(model.Sand ? "output" : "content", out var output)) throw new InvalidDataException();
                 var url = Field(output, model.Sand ? "videoUrl" : "video_url");
                 var spec = model.Sand ? output : body;
-                if (url == null || (Field(spec, "resolution") is { } resolution && resolution != model.Resolution))
+                if (url == null || (Field(spec, "resolution") is { } resolution && resolution != (action ? "1080p" : model.Resolution) ||
+                    (action && Number(spec, "duration") is long seconds && seconds != 10)))
                     throw new InvalidDataException();
                 var tokens = body.TryGetProperty("usage", out var usage) ? Number(usage, "completion_tokens") : null;
                 var latency = (Number(body, "updated_at") - Number(body, "created_at")) * 1000;

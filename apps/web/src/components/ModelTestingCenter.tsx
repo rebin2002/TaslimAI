@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Clapperboard, Eye, EyeOff, LockKeyhole, RefreshCw } from "lucide-react";
 import { ApiError } from "@/lib/api";
-import { activeClip, modelTests, usd, type ModelOverview, type Offer, type VideoInput } from "@/lib/modelTests";
+import { chaseScripts, pursuit } from "@/lib/actionComparison";
+import { type ActionOption, activeClip, modelTests, usd, type ModelOverview, type Offer, type VideoInput } from "@/lib/modelTests";
 import { SoraniTestPanel } from "./SoraniTestPanel";
 import { ModelTestResults } from "./ModelTestResults";
 import s from "./ModelTestingCenter.module.css";
@@ -22,6 +23,9 @@ const denied = (error: unknown) => error instanceof ApiError && [401,403].includ
 export function ModelTestingCenter() {
   const [data, setData] = useState<ModelOverview>();
   const [input, setInput] = useState(initial);
+  const [tracks,setTracks] = useState<ActionOption[]>();
+  const [loadingTracks,setLoadingTracks] = useState(false);
+  const track = tracks?.find(t => t.id === input.action?.movieId && t.revision === input.action?.revision);
   const [retry, setRetry] = useState<{ clipId: string; title: string; promptId: string }>();
   const [offer, setOffer] = useState<Offer>();
   const [busy, setBusy] = useState(false);
@@ -62,6 +66,16 @@ export function ModelTestingCenter() {
     setNotice("");
     setInput(prev => ({ ...prev, ...changes }));
   };
+  async function loadTracks() {
+    setLoadingTracks(true);
+    try {
+      const items = await modelTests.tracks();
+      setTracks(items);
+      if (input.action && !items.some(t => t.id === input.action?.movieId && t.revision === input.action?.revision))
+        edit({action:undefined});
+    } catch (error) { setNotice(message(error)); }
+    finally { setLoadingTracks(false); }
+  }
   async function submit() {
     if (running.current) return;
     running.current = true;
@@ -95,7 +109,8 @@ export function ModelTestingCenter() {
   const back = <Link className={s.back} href="/account/admin"><ArrowLeft size={15} /> Owner Admin Center</Link>;
   if (blocked) return <section className={s.page}>{back}<p role="alert">Only the configured platform owner can view this page.</p></section>;
   if (!data) return <section className={s.page}>{back}<p role="status">{loadError || "Checking owner access…"}</p></section>;
-  const options = data.models.filter(m => m.configured);
+  const models = data.models.map(m => input.action ? {...m, resolution:"1080p", perSecond:m.actionPerSecond ?? m.perSecond} : m);
+  const options = models.filter(m => m.configured);
   const chosen = options.filter(m => input.models.includes(m.id));
   const all = chosen.length === options.length;
   const estimate = chosen.reduce((total, m) => total + m.perSecond * input.seconds, 0);
@@ -103,14 +118,14 @@ export function ModelTestingCenter() {
   const providers = Array.from(new Set(data.models.map(m => m.provider)));
   // Keep the whole draft on paste. HTML maxLength silently clips text and counts UTF-16 units.
   const limit = data.maxPromptCharacters ?? 5000;
-  const count = Array.from(input.prompt).length;
+  const count = Array.from(input.prompt + (track ? "\n" + track.direction : "")).length;
   const over = count - limit;
   const incompatible = chosen.filter(m => m.promptLimit === 0 || count > (m.promptLimit ?? limit));
   const flags = input.prompt.includes("--");
   const invalid = over > 0 || incompatible.length > 0 || flags;
   const advise = !invalid && chosen.some(m => m.provider === "BytePlus") && seedanceGuidance(input.prompt);
   const allow = !data.paused && !!chosen.length && chosen.length === input.models.length && !!input.prompt.trim()
-    && !invalid && !loadError;
+    && !invalid && !loadError && !loadingTracks && (!input.action || !!track);
   const pending = data.runs.filter(r => r.clips.some(activeClip)).length;
 
   return <main lang="en" dir="ltr" className={s.page}>
@@ -145,11 +160,37 @@ export function ModelTestingCenter() {
           Cancel retry
         </button>
       </div>}
+      {!retry && <details className={s.chase}>
+        <summary>Action comparison · approved voices and car chase effects</summary>
+        <p>Open a 10-second Quick Movie script. Use the same voice for Dilan in every test. Preview, approve and select each recording, then return here before rendering any video.</p>
+        <div className={s.actions}>
+          <Link className={s.primary} target="_blank" rel="noopener" href="/create/movie?chase=mixed">All three languages ↗</Link>
+          {chaseScripts.map(script => <Link key={script.code} className={s.secondary} target="_blank" rel="noopener"
+            href={"/create/movie?chase="+script.code}>{script.label} ↗</Link>)}
+          <button type="button" className={s.secondary} onClick={() => void loadTracks()} disabled={loadingTracks || busy || !!offer}>
+            {loadingTracks ? "Loading…" : "Load approved recordings"}</button>
+        </div>
+        {tracks?.length === 0 && <small>No approved recordings found in your last 20 ten-second voice projects.</small>}
+        {!!tracks?.length && <label>Approved Quick Movie
+          <select value={track?.id ?? ""} disabled={busy || !!offer || loadingTracks} onChange={e=>{
+            const choice=tracks.find(t=>t.id===e.target.value);
+            edit(choice ? {prompt:pursuit, seconds:10, audio:false, models:options.map(m=>m.id),
+              action:{movieId:choice.id,revision:choice.revision}} : {action:undefined});
+          }}>
+            <option value="">Text only</option>
+            {tracks.map(t=><option key={t.id} value={t.id}>{t.title} · {t.revision.slice(0,6)}</option>)}
+          </select>
+        </label>}
+        {track && <>
+          <p dir="auto" className={s.script}>{track.direction}</p>
+          <small>Each model receives the visual prompt and timed script. MAGI-2 also receives the approved recording. Taslim checks lip timing and mixes the same voice with footsteps, engine, braking and gate impact on every clip. No new voice charge.</small>
+        </>}
+      </details>}
       <fieldset disabled={busy || !!offer} className={s.setup}>
         <div className={s.column}>
           <div className={s.row}><h2><label htmlFor="video-prompt">Video prompt</label></h2>
             <div className={s.actions}>
-              {!retry && <button className={s.text} type="button" onClick={() => edit({ prompt: example })}>Use action example</button>}
+              {!retry && !track && <button className={s.text} type="button" onClick={() => edit({ prompt: example })}>Use action example</button>}
               <button className={s.text} type="button" aria-expanded={expanded} aria-controls="video-prompt"
                 onClick={() => setExpanded(v => !v)}>{expanded ? "Collapse" : "Expand"}</button>
             </div>
@@ -157,7 +198,7 @@ export function ModelTestingCenter() {
           <textarea id="video-prompt" dir="auto" rows={expanded ? 24 : 10} value={input.prompt}
             aria-invalid={invalid} aria-describedby={invalid ? "prompt-count prompt-error" : "prompt-count"}
             onChange={e => edit({ prompt: e.target.value })} placeholder="Describe the action, camera movement and lighting…" />
-          <div className={s.row}><small>Text only · one clip per model</small>
+          <div className={s.row}><small>{track ? "Voice and effects · 1080p" : "Text only"} · one clip per model</small>
             <small id="prompt-count">{formatCount(count)} / {formatCount(limit)} characters</small></div>
           {invalid && <div id="prompt-error" className={s.alert} role="alert">
             {over > 0 && <span>Full draft kept. Remove {formatCount(over)} {over === 1 ? "character" : "characters"} before reviewing costs.</span>}
@@ -167,12 +208,12 @@ export function ModelTestingCenter() {
             {flags && <span>Remove double hyphen flags. Choose settings below.</span>}
           </div>}
           {advise && <small role="status">Seedance recommends up to 1,000 English words or 500 Chinese characters. Longer prompts may lose detail. You can still continue.</small>}
-          <fieldset disabled={!!retry} className={s.options}>
+          <fieldset disabled={!!retry || !!track} className={s.options}>
             <label>Length<select value={input.seconds} onChange={e => edit({ seconds: Number(e.target.value) })}>
               {[5,8,10].map(x => <option key={x} value={x}>{x} seconds</option>)}</select></label>
             <label>Frame<select value={input.ratio} onChange={e => edit({ ratio: e.target.value })}>
               <option>16:9</option><option>9:16</option></select></label>
-            <label>Audio<select value={input.audio ? "on" : "off"} onChange={e => edit({ audio: e.target.value === "on" })}>
+            <label>{track ? "Provider audio" : "Audio"}<select value={input.audio ? "on" : "off"} onChange={e => edit({ audio: e.target.value === "on" })}>
               <option value="on">On</option><option value="off">Off</option></select></label>
           </fieldset>
           <small>Each selected provider receives this prompt. History keeps a prompt ID, so save the text separately if you want to reuse it.</small>
@@ -185,7 +226,7 @@ export function ModelTestingCenter() {
           {providers.map(provider => <div key={provider}>
             <div className={s.provider}>{provider}{provider === "Sand AI" ? " · Real-time, billed separately" : " · Seedance"}</div>
             <div className={s.grid}>
-              {data.models.filter(m => m.provider === provider).map(model => {
+              {models.filter(m => m.provider === provider).map(model => {
                 const checked = input.models.includes(model.id);
                 return <label key={model.id} className={s.choice} data-checked={checked}>
                   <input type="checkbox" disabled={!model.configured} checked={checked}
@@ -236,7 +277,7 @@ export function ModelTestingCenter() {
         <p>Choose a prompt and models above. Reviewing costs is free.</p></div> :
         <>
           <div className={s.row}>
-            <p>{run.seconds}s · {run.ratio} · Audio {run.audio ? "on" : "off"} · Prompt {run.promptId}</p>
+            <p>{run.seconds}s · {run.ratio} · {run.action ? "Action · voice and effects" : run.audio ? "Audio on" : "Audio off"} · Prompt {run.promptId}</p>
             <div className={s.actions}>
               {!blind && <label>Markup % <input type="number" min={0} max={1000} value={markup}
                 onChange={e => setMarkup(Math.max(0, Math.min(1000, Number(e.target.value) || 0)))} /></label>}
@@ -249,7 +290,7 @@ export function ModelTestingCenter() {
             retryDisabled={busy || !!offer || !!retry || data.paused || !!loadError}
             prepareRetry={(clip, title) => {
               setRetry({ clipId: clip.id, title, promptId: run.promptId });
-              edit({ models: [clip.modelKey], seconds: run.seconds, ratio: run.ratio, audio: run.audio });
+              edit({ action: undefined, models: [clip.modelKey], seconds: run.seconds, ratio: run.ratio, audio: run.audio });
               const prompt = document.getElementById("video-prompt");
               prompt?.focus({ preventScroll: true });
               prompt?.closest("section")?.scrollIntoView?.({ block: "start" });

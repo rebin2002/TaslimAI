@@ -21,7 +21,7 @@ beforeEach(() => {
   root = createRoot(host);
   requests.getMovieCast.mockResolvedValue({ project: { id: "movie", workspaceId: "workspace" }, characters: [] });
   requests.listAssets.mockResolvedValue({ items: [{ id: "frame", name: "Source frame" }] });
-  requests.getMovieCastVoices.mockResolvedValue({ available: true, voices: [{ id: "runway:v4:Miriam", label: "Miriam" }], languages: ["ar"] });
+  requests.getMovieCastVoices.mockResolvedValue({ available: true, eleven: true, voices: [{ id: "eleven:Miriam", label: "Miriam" }], languages: ["ar"] });
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
@@ -41,7 +41,7 @@ it("identifies missing fields, focuses each one, retains the cast choice and rep
   const voice = host.querySelector<HTMLSelectElement>(".movie-cast-voices select")!;
   expect(name.required && description.required).toBe(true);
   await act(async () => {
-    voice.value = "runway:v4:Miriam";
+    voice.value = "eleven:Miriam";
     voice.dispatchEvent(new Event("change", { bubbles: true }));
     host.querySelector<HTMLButtonElement>(".movie-cast-asset")!.click();
   });
@@ -58,14 +58,14 @@ it("identifies missing fields, focuses each one, retains the cast choice and rep
   requests.addMovieCharacter.mockRejectedValueOnce(new Error("Reference is unavailable.")).mockResolvedValueOnce({ id: "mother" });
   await act(async () => save().click());
   expect(row().textContent).toContain("Reference is unavailable.");
-  expect(voice.value).toBe("runway:v4:Miriam");
+  expect(voice.value).toBe("eleven:Miriam");
   requests.getMovieCharacterDetail.mockResolvedValue({ character: {
     id: "mother", name: "Mother", description: "Speaks off camera.", castVoiceId: voice.value,
     referenceAssetIds: ["frame"], states: [], relationships: [], continuityLocks: [],
   } });
   await act(async () => save().click());
   expect(requests.addMovieCharacter).toHaveBeenLastCalledWith("movie", expect.objectContaining({
-    name: "Mother", description: "Speaks off camera.", castVoiceId: "runway:v4:Miriam", referenceAssetIds: ["frame"],
+    name: "Mother", description: "Speaks off camera.", castVoiceId: "eleven:Miriam", referenceAssetIds: ["frame"],
   }));
   expect(row().textContent).toContain("Character card saved.");
 });

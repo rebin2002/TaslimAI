@@ -21,7 +21,7 @@ public sealed record ConfirmVideoTest(TestVideoInput Input, string Token, bool C
 [Authorize(Policy = AdminPolicies.ProviderRouting)]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [EnableRateLimiting(RateLimiting.OwnerModelTests)]
-public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedger ledger, IFileStorageService files) : ControllerBase
+public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedger ledger, IFileStorageService files, ActionComparison action) : ControllerBase
 {
     private Guid Actor => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
 
@@ -49,7 +49,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             && owned.Any(r => r.Id == m.ProviderBenchmarkRunId));
     }
 
-    private static bool RetryAllowed(TestVideoState state) => state.Voice == null && state.Phase == "failed" &&
+    private static bool RetryAllowed(TestVideoState state) => !state.Action && state.Voice == null && state.Phase == "failed" &&
         (state.Diagnostic?.CanRetry ?? state.Error is "generation" or "paused" or "rejected" or "access" or "balance" or "limited");
 
     private static object ResultFor(ProviderBenchmarkMeasurement m)
@@ -59,13 +59,16 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         var statement = m.Evidence.SingleOrDefault(x => x.EvidenceKey == StatementKey)?.PayloadJson;
         return new {
             m.Id, m.ModelKey, data.Phase, data.Voice, data.Timing, data.Error, data.Tokens, data.UsageUsd, data.Diagnostic,
-            canCheck = data.Ticket != null && (data.Phase is "failed" or "ready"), canRetry = RetryAllowed(data),
+            canCheck = data.Ticket != null && (data.Phase is "failed" or "ready"), canRetry = RetryAllowed(data) && ModelTestProvider.Catalog.Any(model => model.Id == m.ModelKey),
             statementUsd = statement == null ? null : JsonSerializer.Deserialize<TestStatement>(statement)?.BilledUsd,
             charge = JsonSerializer.Deserialize<TestVideoCharge>(m.ProvenanceJson!),
             seconds = m.OutputDurationMs / 1000, elapsedMs = m.GenerationLatencyMs ?? m.TotalLatencyMs,
             rating = review?.PayloadJson == null ? null : JsonSerializer.Deserialize<TestVideoRating>(review.PayloadJson)
         };
     }
+
+    [HttpGet("action-tracks")]
+    public async Task<IActionResult> Tracks(CancellationToken ct) => Ok(await action.Options(Actor, ct));
 
     [HttpGet]
     public async Task<IActionResult> Index(CancellationToken ct)
@@ -77,14 +80,14 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             soraniReady = ledger.SoraniReady, paused = ledger.Paused(), budget = ledger.Budget, reserved = await ledger.ReservedToday(ct),
             maxPromptCharacters = ModelTestProvider.MaxPromptCharacters,
             models = ModelTestProvider.Catalog.Select(m => new {
-                m.Id, m.Name, m.Provider, m.Resolution, configured = ledger.Ready(m), perSecond = m.Estimate(1),
+                m.Id, m.Name, m.Provider, m.Resolution, configured = ledger.Ready(m), perSecond = m.Estimate(1), actionPerSecond = m.ForAction().Estimate(1),
                 promptLimit = ledger.PromptLimit(m)
             }),
             runs = runs.Select(r => {
                 var scenario = r.Scenarios.Single();
                 return new {
                     r.Id, r.StartedAt, seconds = scenario.DurationSeconds, ratio = scenario.AspectRatio,
-                    audio = scenario.HasNativeAudio, promptId = scenario.CharacteristicsHash[..10],
+                    audio = scenario.HasNativeAudio, action = scenario.ScenarioKey == ActionComparison.Scenario, promptId = scenario.CharacteristicsHash[..10],
                     clips = scenario.Measurements.OrderBy(m => m.Id).Select(ResultFor)
                 };
             })
@@ -102,7 +105,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
         var m = await Closed(id).SingleOrDefaultAsync(ct);
         if (m == null) return NotFound();
         var state = ModelTestLedger.Read(m);
-        var model = ModelTestProvider.Catalog.SingleOrDefault(x => x.Id == m.ModelKey);
+        var model = ModelTestProvider.Receipts.SingleOrDefault(x => x.Id == m.ModelKey);
         if (state.Ticket == null || model == null || !provider.Configured(model))
             return Reject("The original receipt or provider connection is unavailable.");
         ModelTestDiagnostic latest;
@@ -200,7 +203,8 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
     {
         if (!ModelTestProvider.Valid(input)) return Reject($"Check the models and settings. Enter up to {ModelTestProvider.MaxPromptCharacters} characters without double hyphen flags.");
         if (!ledger.ValidTrack(Actor, input)) return Reject("Sorani preview expired or changed. Prepare a new preview.");
-        if (await ledger.Blocked(input, ct) is { } reason) return Reject(reason);
+        if (await action.Prepare(Actor, input, false, ct) is not { } prepared) return Reject(ActionComparison.ReviewError);
+        if (await ledger.Blocked(prepared.Input, ct) is { } reason) return Reject(reason);
         var offer = ledger.Issue(Actor, input);
         return Ok(new { offer.Quote.Id, offer.Quote.ExpiresUtc, offer.Token, charges = ModelTestLedger.Prices(input) });
     }
@@ -214,6 +218,22 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             return Reject("Review the current prompt and prices, then confirm the paid comparison.");
         if (await ledger.Start(quote, request.Input, ct) is { } reason) return Reject(reason);
         return Ok(new { quote.Id });
+    }
+
+    // Only repeat local work against this owner's existing private files.
+    [HttpPost("{id:guid}/action-mix")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Remix(Guid id, CancellationToken ct)
+    {
+        var row = await Results(id).SingleOrDefaultAsync(ct);
+        if (row == null || ModelTestLedger.Read(row) is not { Action: true, Timing: "unavailable" } || row.OutputBytes is not long bytes)
+            return NotFound();
+        var timing = await action.Mix(id, bytes, ct);
+        if (timing == "unavailable") return Reject("Private media or mixing is unavailable. The original is unchanged.");
+        await db.Entry(row).ReloadAsync(ct);
+        row.MetricsJson = JsonSerializer.Serialize(ModelTestLedger.Read(row) with { Timing = timing });
+        await db.SaveChangesAsync(ct);
+        return Ok(new { timing });
     }
 
     // Applies to earlier saved tests and free local retries. No request body,
@@ -259,8 +279,10 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
     [Produces("video/mp4")]
     public async Task<IActionResult> Video(Guid id, [FromQuery] bool download, CancellationToken ct)
     {
-        if (!await Results(id).AnyAsync(ct)) return NotFound();
-        var stream = await files.OpenReadAsync(ModelTestLedger.PathFor(id), ct);
+        var result = await Results(id).SingleOrDefaultAsync(ct);
+        if (result == null) return NotFound();
+        var mixed = ModelTestLedger.Read(result) is { Action: true, Timing: "adjusted" or "original" };
+        var stream = await files.OpenReadAsync(mixed ? ActionComparison.Output(id) : ModelTestLedger.PathFor(id), ct);
         if (stream == null) return NotFound();
         Response.Headers["X-Content-Type-Options"] = "nosniff";
         return File(stream, "video/mp4", download ? $"test-{id:N}.mp4" : null, enableRangeProcessing: stream.CanSeek);
@@ -274,7 +296,7 @@ public sealed class OwnerModelTestsController(TaslimDbContext db, ModelTestLedge
             input.Audio is < 1 or > 5 || input.BilledUsd is < 0 or > 1000) return Reject("Check the ratings and billed cost.");
         var m = await Results(id).Include(x => x.Scenario).Include(x => x.Evidence).SingleOrDefaultAsync(ct);
         if (m == null) return NotFound();
-        if (input.Audio.HasValue && m.Scenario.HasNativeAudio != true) return Reject("Audio was disabled for this test.");
+        if (input.Audio.HasValue && m.Scenario.HasNativeAudio != true && ModelTestLedger.Read(m) is not { Action: true, Timing: "adjusted" or "original" }) return Reject("Audio was disabled for this test.");
         var evidence = m.Evidence.SingleOrDefault(x => x.EvidenceKey == ModelTestLedger.RatingKey);
         if (evidence == null)
         {

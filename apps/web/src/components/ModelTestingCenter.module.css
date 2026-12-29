@@ -106,3 +106,10 @@
 .versions { display: flex; gap: .25rem; padding: .25rem; border-radius: .7rem; background: var(--ui-raised); }
 .versions button { flex: 1; padding: .55rem .4rem; color: var(--ui-muted); font-size: .87rem; font-weight: 600; border: 1px solid transparent; background: none; border-radius: .55rem; }
 .versions button[aria-pressed=true] { background: var(--ui-selected); color: var(--ui-ink); border-color: #568ec6; }
+
+.chase { padding: 1.15rem clamp(1rem,2.5vw,1.7rem); border-bottom: 1px solid var(--line); }
+.chase summary { font-weight: 650; }
+.chase > :not(summary) { margin-top: .85rem; }
+.chase label, .chase small { display: grid; gap: .4rem; }
+.chase a { text-decoration: none; }
+.chase .script { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ui-selected); padding: .85rem; border-radius: .58rem; }

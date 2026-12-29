@@ -147,7 +147,7 @@ public sealed class MovieOutputTests
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
             ["ProviderRouting:Seedance:ApiKey"]="seed-test",["SAND_API_KEY"]="sand-test" }).Build();
         var adapter = new SeedanceMovieVideoProvider(client,config,Options.Create(new MovieVideoOptions { Enabled=true }),recorder);
-        Assert.Equal(8, MovieOutputProfile.All.Length);
+        Assert.Equal(3, MovieOutputProfile.All.Length);
         foreach (var profile in MovieOutputProfile.All)
         {
             var provider = adapter.ForModel(profile);
@@ -171,7 +171,39 @@ public sealed class MovieOutputTests
             await Assert.ThrowsAsync<MovieVideoProviderException>(() => provider.SubmitAsync(req with {
                 Operation=MovieStudioOperations.SceneClip },default));
         }
-        Assert.Equal(8,recorder.Posts.Count);
+        Assert.Equal(3,recorder.Posts.Count);
+    }
+
+    [Fact]
+    public void Recommended_trio_keeps_retired_receipts_read_only_and_never_splits_long_clips()
+    {
+        using var client = new HttpClient(new Recorder());
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+            ["ProviderRouting:Seedance:ApiKey"]="fixture", ["SAND_API_KEY"]="fixture" }).Build();
+        var adapter = new SeedanceMovieVideoProvider(client, config, Options.Create(new MovieVideoOptions { Enabled=true }), new Recorder());
+        var profiles = MovieOutputProfile.ReceiptProfiles;
+        var registry = new MovieVideoProviderRegistry(profiles.Select(adapter.ForModel));
+        var selector = new MovieRouteSelector(null!,registry,null!);
+        var choices = profiles.Select(p => new RouteChoice(p.Route,true,90,50,30,p.Suggested)).ToArray();
+        var rule = new RoutingRule("Smart",null,100,200,300,60,0,70,choices,
+            new(){["dialogue"]="sand/magi-2", ["action"]=MovieOutputProfile.Find("sd26")!.Route},true);
+        var state = new RoutingSnapshot("movie-video", Guid.NewGuid(),rule,0,0,[],null);
+        foreach (var old in profiles.Except(MovieOutputProfile.All))
+        {
+            Assert.True(registry.Resolve(old.Key).IsAvailable);
+            Assert.False(MovieOutputProfile.CanSubmit(registry.Resolve(old.Key)));
+            Assert.Null(selector.Pick(state with { Rule = rule with { Mode = "Manual", Pinned = old.Route } },
+                5,"16:9","720p","Standard"));
+        }
+        foreach (var duration in new[]{5,10,15,20,30})
+        {
+            Assert.Equal("sd26flash",selector.Pick(state,duration,"16:9","480p","Fast")?.Provider.Key);
+            Assert.Equal("sd26flash",selector.Pick(state,duration,"9:16","720p","Standard")?.Provider.Key);
+            Assert.Equal("sand",selector.Pick(state,duration,"16:9","1080p","Standard")?.Provider.Key);
+            Assert.True(selector.Pick(state,duration,"16:9","1080p","Cinematic","dialogue")?.VoiceSync);
+            Assert.Equal("sd26",selector.Pick(state,duration,"16:9","1080p","Cinematic","action")?.Provider.Key);
+            Assert.Equal("sd26",selector.Pick(state,duration,"16:9","2160p","Cinematic")?.Provider.Key);
+        }
     }
 
     [Fact]
@@ -198,8 +230,8 @@ public sealed class MovieOutputTests
         var adapter = new SeedanceMovieVideoProvider(client,config,Options.Create(new MovieVideoOptions { Enabled=true }),new Recorder());
         var registry = new MovieVideoProviderRegistry(MovieOutputProfile.All.Select(adapter.ForModel));
         var selector = new MovieRouteSelector(null!,registry,null!);
-        var fast = MovieOutputProfile.Find("sd20mini")!;
-        var standard = MovieOutputProfile.Find("sd25flash")!;
+        var fast = MovieOutputProfile.Find("sd26flash")!;
+        var standard = MovieOutputProfile.Find("sd26")!;
         var state = new RoutingSnapshot("movie-video", Guid.NewGuid(),
             new RoutingRule("Economy",null,10,25,100,60,0,70,[
                 new RouteChoice(fast.Route,true,90,50,30,[100,20,0]),
@@ -207,9 +239,9 @@ public sealed class MovieOutputTests
             ]),0,0,[],null);
         Assert.Equal(fast.Key, selector.Pick(state,5,"16:9","720p","Fast")?.Provider.Key);
         Assert.Equal(standard.Key, selector.Pick(state,5,"16:9","720p","Standard")?.Provider.Key);
-        Assert.Equal(standard.Key, selector.Pick(state,30,"9:16","720p","Fast")?.Provider.Key);
+        Assert.Equal(fast.Key, selector.Pick(state,30,"9:16","720p","Fast")?.Provider.Key);
         Assert.Null(selector.Pick(state,5,"16:9","720p","Cinematic"));
-        Assert.Null(selector.Pick(state,5,"16:9","1080p","Standard"));
+        Assert.Null(selector.Pick(state,5,"16:9","480p","Cinematic"));
         Assert.Null(selector.Pick(state with { TodayUsd=25 },5,"16:9","720p","Standard"));
         Assert.Null(selector.Pick(state with { Rule=state.Rule with {Mode="Paused"} },5,"16:9","720p","Standard"));
     }
@@ -217,11 +249,12 @@ public sealed class MovieOutputTests
     [Fact]
     public void Tier_and_cost_checks_do_not_substitute_a_different_resolution()
     {
-        var p = MovieOutputProfile.Find("sd25flash")!;
+        var p = MovieOutputProfile.Find("sd26")!;
         Assert.True(p.Supports(30,"9:16","720p"));
-        Assert.False(p.Supports(30,"9:16","1080p"));
-        Assert.False(MovieOutputProfile.Find("sd20")!.Supports(30,"16:9","720p"));
-        Assert.Equal(4.536m,p.Price(new(30,"720p","720p","Standard","native"),5m).MaximumAmountUsd);
+        Assert.False(p.Supports(30,"9:16","480p"));
+        Assert.Null(MovieOutputProfile.Find("sd20"));
+        Assert.Null(MovieOutputProfile.Find("sd25flash"));
+        Assert.Equal(7.5816m,p.Price(new(30,"720p","720p","Standard","native"),8m).MaximumAmountUsd);
         Assert.False(p.Price(new(30,"720p","720p","Standard","native"),4m).IsEstimated);
         var choice = new RouteChoice(p.Route,true,90,50,30,[0,80,0]);
         Assert.Equal(0,MovieOutputProfile.Priority(choice,"Fast"));

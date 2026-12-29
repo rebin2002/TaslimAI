@@ -3,11 +3,12 @@ import { API_URL } from "./apiBase";
 
 export type VideoModel = {
   id: string; name: string; provider: string; resolution: string; configured: boolean; perSecond: number;
-  promptLimit?: number;
+  promptLimit?: number; actionPerSecond?: number;
 };
 export type SoraniVoice = "Zana" | "Bahar";
 export type SoraniPreview = { track: { voice: SoraniVoice; wav: string; proof: string }; duration: number };
-export type VideoInput = { sorani?: SoraniPreview["track"]; prompt: string; seconds: number; ratio: string; audio: boolean; models: string[] };
+export type ActionOption = {id: string; title: string; revision: string; direction: string};
+export type VideoInput = { action?: {movieId:string; revision:string}; sorani?: SoraniPreview["track"]; prompt: string; seconds: number; ratio: string; audio: boolean; models: string[] };
 export type Charge = { id: string; estimate: number; reserve: number };
 export type Offer = { id: string; token: string; expiresUtc: string; charges: Charge[] };
 export type Review = { realism: number; motion: number; adherence: number; audio: number | null; billedUsd: number | null };
@@ -17,20 +18,24 @@ export type Diagnostic = {
 };
 export type Clip = {
   voice?: SoraniVoice | null;
-  timing?: "ready" | "partial" | "review" | "unavailable" | null;
+  timing?: "adjusted" | "original" | "ready" | "partial" | "review" | "unavailable" | null;
   diagnostic?: Diagnostic | null; canCheck?: boolean; canRetry?: boolean; statementUsd?: number | null;
   id: string; modelKey: string; phase: string; charge: Charge; rating: Review | null;
   elapsedMs: number | null; error: string | null; tokens: number | null; seconds: number | null; usageUsd: number | null;
 };
 export type Comparison = {
+  action?: boolean;
   id: string; startedAt: string; seconds: number; ratio: string; audio: boolean; promptId: string; clips: Clip[];
 };
 export type ModelOverview = { soraniReady?: boolean; paused: boolean; budget: number; reserved: number; models: VideoModel[]; runs: Comparison[]; maxPromptCharacters?: number };
 const base = "/api/admin/owner/model-tests";
 export const modelTests = {
+  tracks: () => request<ActionOption[]>(base + "/action-tracks", { cache: "no-store" }),
   list: (signal?: AbortSignal) => request<ModelOverview>(base, { signal, cache: "no-store" }),
   previewSorani: (voice: SoraniVoice, dialogue: string) => request<SoraniPreview>(base + "/sorani-preview",
     { method: "POST", cache: "no-store", body: JSON.stringify({ voice, dialogue }) }, true, false, false),
+  remix: (id: string) => request<{ timing: string }>(base + "/" + encodeURIComponent(id) + "/action-mix",
+    { method:"POST", cache:"no-store" }, true, false, false),
   prepareTiming: (id: string) => request<{ timing: NonNullable<Clip["timing"]> }>(
     base + "/" + encodeURIComponent(id) + "/method-2", { method: "POST", cache: "no-store" }, true, false, false),
   timed: (id: string, download = false) => API_URL + base + "/" + encodeURIComponent(id) + "/method-2" + (download ? "?download=true" : ""),

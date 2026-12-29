@@ -13,10 +13,10 @@ public sealed record TestVideoRating(int Realism, int Motion, int Adherence, int
 public sealed record TestVideoCharge(string Id, decimal Estimate, decimal Reserve);
 public sealed record TestVideoQuote(Guid Id, Guid Actor, string Fingerprint, DateTime ExpiresUtc);
 public sealed record TestVideoState(string Phase, string? Ticket = null, string? Error = null,
-    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null, string? Voice = null, string? Timing = null);
+    long? Tokens = null, decimal? UsageUsd = null, ModelTestDiagnostic? Diagnostic = null, string? Voice = null, string? Timing = null, bool Action = false);
 
 public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, IDataProtectionProvider protection,
-    ModelTestProvider provider, IFileStorageService storage, IServiceScopeFactory scopes)
+    ModelTestProvider provider, IFileStorageService storage, IServiceScopeFactory scopes, ActionComparison action)
 {
     public const string Definition = "owner-video-test-v1";
     public const string RatingKey = "owner-review";
@@ -40,13 +40,14 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
     }
 
     public static TestVideoCharge[] Prices(TestVideoInput input) => ModelTestProvider.Catalog
-        .Where(m => input.Models.Contains(m.Id)).Select(m => Charge(m, input.Seconds)).ToArray();
+        .Where(m => input.Models.Contains(m.Id)).Select(m => Charge(input.Action == null ? m : m.ForAction(), input.Seconds)).ToArray();
 
     // The protected offer contains no prompt. Its fingerprint binds the exact request,
     // prices and reservation. A consumed comparison ID cannot cause another supplier POST.
     private static string Digest(object value) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
     public static string ScenarioHash(TestVideoInput input) =>
+        input.Action != null ? Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Action }) :
         input.Sorani is { } track
             ? Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio, track.Voice, track.Wav })
             : Digest(new { input.Prompt, input.Seconds, input.Ratio, input.Audio });
@@ -104,9 +105,11 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
     {
         if (!ValidTrack(quote.Actor, input)) return "Preview the Sorani voice again before confirming.";
         var runKey = OwnerKey(quote.Actor) + quote.Id.ToString("N");
+        if (await db.ProviderBenchmarkRuns.AnyAsync(x => x.RunKey == runKey, ct)) return null;
+        if (await action.Prepare(quote.Actor, input, true, ct) is not { } prepared) return ActionComparison.ReviewError;
         var now = DateTime.UtcNow;
         var scenario = new ProviderBenchmarkScenario {
-            Id = Guid.NewGuid(), ScenarioKey = input.Sorani == null ? "text-to-video" : "sorani-audio-reference", FixtureRevision = "1",
+            Id = Guid.NewGuid(), ScenarioKey = input.Action != null ? ActionComparison.Scenario : input.Sorani == null ? "text-to-video" : "sorani-audio-reference", FixtureRevision = "1",
             CharacteristicsHash = ScenarioHash(input),
             ShotType = "text-to-video", DurationSeconds = input.Seconds, AspectRatio = input.Ratio,
             ReferenceFrameCount = 0, HasNativeAudio = input.Audio, CreatedAt = now, UpdatedAt = now
@@ -118,13 +121,13 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         var models = ModelTestProvider.Catalog.Where(m => input.Models.Contains(m.Id)).ToArray();
         foreach (var model in models)
         {
-            var price = Charge(model, input.Seconds);
+            var price = Charge(input.Action == null ? model : model.ForAction(), input.Seconds);
             scenario.Measurements.Add(new ProviderBenchmarkMeasurement {
                 Id = Guid.NewGuid(), Run = run, Scenario = scenario, MeasurementKey = model.Id,
                 ModelKey = model.Id, ProviderKey = model.Provider, StartedAt = now, RecordedAt = now,
                 AttemptNumber = 1, Status = Status.Pending, EstimatedCostUsd = price.Reserve,
                 ProvenanceJson = JsonSerializer.Serialize(price),
-                MetricsJson = JsonSerializer.Serialize(new TestVideoState("submitting", Voice: input.Sorani?.Voice))
+                MetricsJson = JsonSerializer.Serialize(new TestVideoState("submitting", Voice: input.Sorani?.Voice, Action: input.Action != null))
             });
         }
 
@@ -135,7 +138,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
                 await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(54021981)", ct);
             if (await db.ProviderBenchmarkRuns.AnyAsync(x => x.RunKey == runKey, ct)) return null;
             if (quote.ExpiresUtc <= DateTime.UtcNow) return "Quote expired. Review the test again.";
-            if (await Blocked(input, ct) is { } reason) return reason;
+            if (await Blocked(prepared.Input, ct) is { } reason) return reason;
             db.ProviderBenchmarkRuns.Add(run);
             db.AdminOperationAuditEvents.Add(new() {
                 Id = Guid.NewGuid(), ActorUserId = quote.Actor, TargetId = run.Id, TargetType = Definition,
@@ -148,11 +151,11 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
 
         // Only the request that inserted the unique run reaches this point. A browser
         // disconnect must not discard a supplier receipt or cause an automatic retry.
-        await Task.WhenAll(scenario.Measurements.Select(m => Dispatch(m.Id, models.Single(x => x.Id == m.ModelKey), input)));
+        await Task.WhenAll(scenario.Measurements.Select(m => Dispatch(m.Id, models.Single(x => x.Id == m.ModelKey), prepared.Input, prepared.Voice)));
         return null;
     }
 
-    private async Task Dispatch(Guid id, TestVideoModel model, TestVideoInput input)
+    private async Task Dispatch(Guid id, TestVideoModel model, TestVideoInput input, byte[]? voice)
     {
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
@@ -162,17 +165,17 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         TestSubmission receipt;
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(input.Sorani == null ? 25 : 55));
-            if (input.Sorani is { } track)
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(input.Sorani == null && voice == null ? 25 : 55));
+            if ((voice ?? input.Sorani?.Wav) is { } wav)
             {
-                await using var audio = new MemoryStream(track.Wav, writable: false);
+                await using var audio = new MemoryStream(wav, writable: false);
                 await services.GetRequiredService<IFileStorageService>().StoreAsync(VoicePath(id), audio, timeout.Token);
             }
             receipt = Paused(context)
-                ? new(null, "paused") : await channel.SubmitAsync(model, input, timeout.Token);
+                ? new(null, "paused") : await channel.SubmitAsync(model, input, timeout.Token, voice);
         }
         catch (Exception) { receipt = new(null, "unknown"); }
-        var data = new TestVideoState(receipt.Ticket == null ? "failed" : "queued", receipt.Ticket, receipt.Error, Diagnostic: receipt.Diagnostic, Voice: input.Sorani?.Voice);
+        var data = new TestVideoState(receipt.Ticket == null ? "failed" : "queued", receipt.Ticket, receipt.Error, Diagnostic: receipt.Diagnostic, Voice: input.Sorani?.Voice, Action: input.Action != null);
         m.MetricsJson = JsonSerializer.Serialize(data);
         m.RecordedAt = DateTime.UtcNow;
         if (receipt.Ticket == null) Finish(m, data);
@@ -199,9 +202,9 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
         var state = Read(m);
         if (state.Ticket == null && m.StartedAt > now.AddMinutes(-2)) return;
         // Lease the read across replicas. A process restart can only repeat a status GET.
-        var leaseUntil = now.AddMinutes(2);
+        var leaseUntil = now.AddMinutes(state.Action ? 4 : 2);
         if (await row.ExecuteUpdateAsync(s => s.SetProperty(x => x.RecordedAt, leaseUntil), ct) != 1) return;
-        var model = ModelTestProvider.Catalog.Single(x => x.Id == m.ModelKey);
+        var model = ModelTestProvider.Receipts.Single(x => x.Id == m.ModelKey);
         if (state.Ticket == null || m.StartedAt < now.AddHours(-24))
             Finish(m, state with { Phase = "failed", Error = "unknown" });
         else
@@ -210,16 +213,18 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(90));
-                var progress = await provider.PollAsync(model, state.Ticket, timeout.Token);
+                var progress = await provider.PollAsync(model, state.Ticket, timeout.Token, state.Action);
                 state = state with { Phase = progress.State, Error = progress.Error, Diagnostic = progress.Diagnostic };
                 if (progress.State == "failed") Finish(m, state);
                 if (progress.Url != null)
                 {
                     m.GenerationLatencyMs ??= progress.LatencyMs ?? (long)(DateTime.UtcNow - m.StartedAt).TotalMilliseconds;
                     m.OutputDurationMs = progress.Duration * 1000;
-                    state = state with { Tokens = progress.Tokens, UsageUsd = model.Metered(progress.Tokens, progress.Duration) };
+                    state = state with { Tokens = progress.Tokens, UsageUsd = (state.Action ? model.ForAction() : model).Metered(progress.Tokens, progress.Duration) };
                     m.OutputBytes = await provider.SaveAsync(progress.Url, storage, PathFor(m.Id), timeout.Token);
                     // A timing failure must never turn a successful provider render into a failed job.
+                    if (state.Action)
+                        state = state with { Timing = await action.Mix(id, m.OutputBytes.Value, ct) };
                     if (model.Sand && state.Voice is "Zana" or "Bahar")
                         state = state with { Timing = await SoraniTiming.PrepareAsync(storage, id, ct) };
                     Finish(m, state with { Phase = "ready" });
