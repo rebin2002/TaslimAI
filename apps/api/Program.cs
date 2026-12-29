@@ -359,6 +359,8 @@ builder.Services.AddHttpClient<ModelTestProvider>(client => client.Timeout = Tim
     .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()));
 builder.Services.AddScoped<ModelTestLedger>();
+builder.Services.AddScoped<VideoToolLedger>();
+builder.Services.AddScoped<VideoToolReferences>();
 if (!builder.Environment.IsEnvironment("Testing"))
     builder.Services.AddHostedService<ModelTestMonitor>();
 builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));

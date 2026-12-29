@@ -1266,6 +1266,25 @@ async function requestCore<T>(path: string, init: RequestInit = {}, withCsrf = f
   return body as T;
 }
 
+export async function sendVideoTool<T>(action: "quote" | "run" | "export", body: FormData, signal: AbortSignal, refresh = true): Promise<T> {
+  const response = await fetch(`${API_URL}/api/movie-studio/video-tools/${action}`, {
+    credentials: "include", method: "POST", body, signal, headers: { "X-CSRF-TOKEN": await csrf() },
+  });
+  if (!response.ok) {
+    const failure = await parseError(response);
+    if (response.status === 400 && refresh && failure?.error?.code === "CSRF_VALIDATION_FAILED") {
+      csrfToken = null;
+      await csrf(true);
+      return sendVideoTool<T>(action, body, signal, false);
+    }
+    throw new ApiError(response.status, "Video processing failed.");
+  }
+  if (action !== "export") return response.json() as Promise<T>;
+  const result = await response.blob();
+  if (!result.size || !["video/mp4", "video/webm"].includes(result.type)) throw new ApiError(502, "Invalid video.");
+  return result as T;
+}
+
 async function requestForm<T>(path: string, form: FormData, withCsrf = false, retryCsrf = true): Promise<T> {
   const headers = new Headers();
   if (withCsrf) headers.set("X-CSRF-TOKEN", csrfToken ?? await csrf());
