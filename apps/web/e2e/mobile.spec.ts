@@ -41,6 +41,32 @@ test.describe("mobile navigation", () => {
     await expect(page.locator(".notification-center-links > *")).toHaveCount(2);
   });
 
+  test("separates the language arrow and Movie Studio cards across the compact breakpoint", async ({ authenticatedPage: page }) => {
+    await page.goto("/create/movie");
+    const library = page.locator('section[aria-labelledby="saved-movies-heading"]');
+    await expect(library).toBeVisible();
+    const language = page.locator(".app-header .language-select select");
+    for (const [locale, direction] of [["en", "ltr"], ["ku", "rtl"]] as const) {
+      await language.selectOption(locale);
+      await expect(page.locator("html")).toHaveAttribute("dir", direction);
+      for (const width of [390, 402]) {
+        await page.setViewportSize({ width, height: 874 });
+        const gap = await language.evaluate((select, dir) => {
+          const box = select.getBoundingClientRect();
+          const arrow = select.parentElement!.querySelector("svg")!.getBoundingClientRect();
+          const style = getComputedStyle(select);
+          return dir === "ltr"
+            ? arrow.left - (box.right - parseFloat(style.paddingRight))
+            : box.left + parseFloat(style.paddingLeft) - arrow.right;
+        }, direction);
+        expect(gap).toBeGreaterThanOrEqual(5);
+        const hero = await page.locator(".movie-studio-header").boundingBox();
+        const saved = await library.boundingBox();
+        expect(saved!.y - (hero!.y + hero!.height)).toBeGreaterThanOrEqual(12);
+      }
+    }
+  });
+
   test("keeps the Full Movie module bodies usable at 390×844", async ({ authenticatedPage: page }) => {
     test.setTimeout(180_000);
     await page.goto("/create/movie");
