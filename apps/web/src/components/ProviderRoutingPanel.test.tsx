@@ -67,3 +67,18 @@ it("previews trial costs without saving or including them in the policy", async 
   expect(host.textContent).toContain("$0.26");
   expect(save).not.toHaveBeenCalled();
 });
+
+it("distinguishes owner testing from the customer video limits without changing the rule", async () => {
+  const video = { ...chat, state: { ...chat.state, department: "movie-video", ownerTodayUsd: 1.5, ownerMonthUsd: 8,
+    rule: { ...chat.state.rule, mode: "Smart" } } };
+  vi.spyOn(api, "providerRouting").mockResolvedValue({ departments: [chat, video], history: [] });
+  const save = vi.spyOn(api, "updateProviderRouting");
+  await act(async () => root.render(<ProviderRoutingPanel />));
+  expect(host.textContent).not.toContain("Owner testing");
+  const select = host.querySelector("select")!;
+  act(() => { select.value = "movie-video"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(host.textContent).toContain("route checker shows customer availability");
+  expect(host.textContent).toContain("Today $1.50 · Month $8.00");
+  expect(host.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe("1");
+  expect(save).not.toHaveBeenCalled();
+});

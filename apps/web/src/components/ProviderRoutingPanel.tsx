@@ -143,6 +143,11 @@ export function ProviderRoutingPanel() {
           {task === "all" ? <p>Paused blocks new requests across all listed activities. Default restores individual rules. Jobs already at a provider may still incur charges.</p>
             : <p>{modes[rule.mode]} Spending includes outstanding estimates for managed requests.</p>}
           {active && <>
+            {task === "movie-video" && state.ownerMonthUsd != null && <div>
+              <strong>Owner testing · Quick Movie and Full Movie</strong>
+              <p>The spending limits below apply to everyone except your platform owner account. The route checker shows customer availability. Your renders still require price confirmation.</p>
+              <small>Owner spend included in totals · Today {usd(state.ownerTodayUsd ?? 0)} · Month {usd(state.ownerMonthUsd)}</small>
+            </div>}
             <div className={styles.grid}>
               {fields.map(([key,label,max]) => <label key={key}>{label}
                 <input type="number" min={0} max={max} step={key === "minQuality" || key === "minSuccessPercent" ? 1 : "any"}

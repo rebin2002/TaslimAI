@@ -46,9 +46,9 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
 
     // One capability response per screen. No provider keys, internal prices or credentials leave the API.
     [HttpGet]
-    public IActionResult Options()
+    public async Task<IActionResult> Options()
     {
-        var state = ProviderRouting.Read(db,"movie-video");
+        var state = await routes.ReadForActorAsync(Actor);
         var managed = MovieRouteSelector.Managed(state);
         var profiles = MovieOutputProfile.All.Where(p=>registry.Resolve(p.Key).IsAvailable).ToArray();
         var options = new List<object>();
@@ -62,7 +62,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
                 var route = routes.Pick(state!,seconds,"16:9",resolution,quality);
                 if (route == null) continue;
                 var cost = MovieOutputProfile.Find(route.Provider.Key)!.Price(
-                    new(seconds,resolution,resolution,quality,"native"),state!.Rule.MaxRequestUsd).MaximumAmountUsd!.Value;
+                    new(seconds,resolution,resolution,quality,"native"),state!.RequestLimit).MaximumAmountUsd!.Value;
                 amounts[seconds] = Sale(cost,route.Markup);
             }
             // Drafts remain editable when the owner has not opened paid routing.
@@ -184,7 +184,7 @@ public sealed class MovieOutputController(TaslimDbContext db, WorkspaceAccessSer
         if (await db.MovieClips.AnyAsync(c=>c.MovieProjectId == id,ct)) return Conflict();
 
         var settings = JsonSerializer.Deserialize<MovieOutputSettings>(movie.OutputSettingsJson ?? "null");
-        var state = ProviderRouting.Read(db,"movie-video");
+        var state = await routes.ReadForActorAsync(Actor);
         var duration = movie.DurationSeconds;
         var scene = MovieSceneRouting.Classify(movie.Description + " " + movie.AdditionalInstructions, settings?.Voiceover == true);
         if (settings is not { Valid:true } || state == null ||

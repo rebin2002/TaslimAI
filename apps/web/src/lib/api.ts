@@ -1799,6 +1799,7 @@ export type ProviderRule = {
 export type ProviderDepartment = {
   state: {
     department: string; revision: string; rule: ProviderRule; todayUsd: number; monthUsd: number;
+    ownerTodayUsd?: number; ownerMonthUsd?: number;
     health: Record<string, { completed: number; failed: number; pending: number; successPercent: number | null;
       averageMs: number | null; exposureUsd: number; verifiedUsd: number }>;
   };
