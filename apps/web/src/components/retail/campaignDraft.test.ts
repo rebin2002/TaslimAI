@@ -19,6 +19,10 @@ describe("portable campaign drafts", () => {
     expect(resumed.template?.id).toBe("IQ-001");
     for (const key of ["approved","photo","option"]) expect(resumed).not.toHaveProperty(key);
   });
+  it("round trips the full length of the Quick draft benefit", () => {
+    const long = {...draft, poster:{...draft.poster, headline:"ن".repeat(280), product:"A".repeat(120)}};
+    expect(readDraft(saveDraft(long)).poster).toEqual(long.poster);
+  });
   it("rejects arbitrary templates, unsupported durations and oversized fields", () => {
     const raw = JSON.parse(saveDraft(draft));
     for(const bad of [{template:"fake"},{seconds:123},{by:"a".repeat(81)},{poster:{...raw.poster,color:"url(x)"}}])

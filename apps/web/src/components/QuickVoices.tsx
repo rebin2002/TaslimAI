@@ -3,7 +3,7 @@
 import { useLocale } from "./LocaleProvider";
 import { MovieCastVoicePicker } from "./MovieCastVoicePicker";
 import { inLanguage } from "./retail/copy";
-import { editLine, estimateMs, schedule } from "@/lib/dialoguePlan";
+import { editLine, estimateMs, scheduleWithMarks } from "@/lib/dialoguePlan";
 import { ambienceLabels, soundLabels, soundMode } from "./movieSoundLabels";
 import type { MovieCastVoiceCatalog } from "@/lib/api";
 import type { Output, QuickSpeaker } from "@/lib/movieOutput";
@@ -86,7 +86,7 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
         </section>;
      })}
      {lines.length<12&&<button type="button" onClick={()=>{
-       onLines(schedule([...lines,newSpeaker(language,seconds)],seconds))
+       onLines(scheduleWithMarks(lines,[...lines,newSpeaker(language,seconds)],seconds))
      }}>+ {t("Add line or speaker","إضافة جملة أو متحدث","زیادکردنی ڕستە یان قسەکەر","添加台词或角色")}</button>}
    </>}
  </fieldset>;

@@ -58,3 +58,22 @@
   .app-header .topbar-inner { padding-inline: 8px; }
   .app-header .profile-chip.auth-link { max-width: 79px; white-space: normal; line-height: 1.15; }
 }
+@media (max-width: 400px) {
+  /* Save vertical space while keeping studio descriptions and actions available. */
+  .page-content [class*="-studio-page"] .ui-hero {
+    min-height: auto;
+    padding: 14px;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .page-content [class*="-studio-page"] .ui-hero h1 {
+    font-size: clamp(22px, 6vw, 26px);
+    line-height: 1.2;
+    margin-block: 4px;
+  }
+  .page-content [class*="-studio-page"] .ui-hero p {
+    margin-block: 4px;
+    line-height: 1.45;
+  }
+  .page-content .project-form .modal-actions button { min-height: 44px; }
+}

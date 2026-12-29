@@ -40,7 +40,7 @@ function field(v: unknown, limit: number) {
 }
 function text(v: Translation) {
   return {
-    headline:field(v.headline,120), cta:field(v.cta,64), offer:field(v.offer,64), dealer:field(v.dealer,64),
+    headline:field(v.headline,280), cta:field(v.cta,64), offer:field(v.offer,64), dealer:field(v.dealer,64),
     dialect:field(v.dialect,150), voice:field(v.voice,150), script:field(v.script,1000)
   };
 }

@@ -168,6 +168,13 @@ export function ProjectDetailView() {
     router.push(`/chat?projectId=${encodeURIComponent(overview.project.id)}`);
   }
 
+  // Creation opens a new page, so its dialog trigger is no longer mounted.
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!loading && overview && document.activeElement === document.body)
+      heading.current?.focus({ preventScroll: true });
+  }, [loading, overview]);
+
   if (loading) return <div className="loading-state"><span className="loading-spinner" /></div>;
   if (error && !overview) return <div className="inline-error" role="alert"><span>{error || t("projects.notFound")}</span> <button type="button" className="text-button" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>{t("error.retry")}</button></div>;
   if (!overview) return <div className="inline-error">{t("projects.notFound")}</div>;
@@ -184,7 +191,7 @@ export function ProjectDetailView() {
       <div className="project-hero-copy">
         <div className="project-hero-label"><span className="detail-icon"><FolderOpen size={22} /></span><span className="project-type-pill">{type}</span></div>
         <p className="section-eyebrow">{t("projects.overviewEyebrow")}</p>
-        <h1 dir="auto">{project.name}</h1>
+        <h1 ref={heading} tabIndex={-1} dir="auto">{project.name}</h1>
         <p>{project.description || t("projects.noDescription")}</p>
       </div>
       <div className="detail-actions">

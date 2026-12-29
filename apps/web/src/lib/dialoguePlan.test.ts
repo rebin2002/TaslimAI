@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { editLine, extractDialogue, mentionsSpeech, requiredSeconds, schedule, suggestLines, syncDialogue } from "./dialoguePlan";
+import { editLine, extractDialogue, mentionsSpeech, requiredSeconds, schedule, scheduleWithMarks, suggestLines, syncDialogue } from "./dialoguePlan";
 
 const catalog = {
   voices: [{id:"eleven:Talia"},{id:"eleven:Warren"}], languages:["en","ckb","ar"],
@@ -78,6 +78,16 @@ describe("Quick Movie prompt edits",()=>{
     expect(next.filter(l=>l.name==="Woman").every(l=>l.voice==="eleven:Maisie")).toBe(true);
     expect(refresh("Outside a house.")).toEqual([]);
     expect(refresh('Man: “دەرگاکە بکەرەوە، خۆت دەیبینیت.”')).toHaveLength(1);
+  });
+  it("schedules empty time slots around a manual mark when editing or adding",()=>{
+    const unscheduled=lines.map((l,i)=>({...l,startMilliseconds:0,endMilliseconds:i===0?4000:0}));
+    const result=refresh(prompt.replace("تۆیت؟","ئەوە تۆیت؟"),unscheduled);
+    expect(result[0].endMilliseconds).toBe(4000);
+    expect(result[1].startMilliseconds).toBe(4000);
+    expect(result[1].endMilliseconds).toBeGreaterThan(4000);
+    const extra=scheduleWithMarks(unscheduled,[...unscheduled,{...lines[0],text:"Hi"}],15);
+    expect(extra[0].endMilliseconds).toBe(4000);
+    expect(extra[3].endMilliseconds).toBe(15000);
   });
   it("keeps a middle mark when both neighbouring lines change",()=>{
     const custom=editLine(lines,1,{startMilliseconds:6500,endMilliseconds:12000});
