@@ -95,3 +95,8 @@
 .layers svg {flex:none}
 .layers button[aria-pressed=true] svg:last-child:not(:first-child) {margin-inline-start:auto}
 .panel .layers .silence {grid-column:1/-1;justify-self:start;font-size:.86rem;padding:.4rem .8rem}
+.briefSnapshot { min-inline-size:0; margin:0; padding:0; border:0 }
+.briefSnapshot:disabled :is(input, textarea, select) { opacity:1; -webkit-text-fill-color:currentColor }
+.inlineReview { min-width:0; scroll-margin-block-start:6rem; padding-block-end:1rem }
+.inlineReview:focus { outline:none }
+.inlineReview:focus-visible { outline:2px solid var(--movie-teal); outline-offset:3px; border-radius:16px }

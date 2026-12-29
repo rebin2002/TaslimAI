@@ -47,3 +47,15 @@
  .settings button {padding:.45rem .2rem;font-size:.84rem}
  .presets,.buttons {gap:.3rem}
 }
+.recording { border:0; padding:0; margin:0; min-inline-size:0 }
+.recording > div { padding:0; border:0 }
+.checkout { display:grid; grid-template-columns:minmax(0,1fr); gap:.65rem; scroll-margin-block:6rem }
+.checkout small { line-height:1.55 }
+.recording button:global(.is-primary), .review button.generate {
+  width:100%; min-height:50px; gap:.65rem; padding:.8rem 1rem; font-size:1rem;
+  color:light-dark(#fff,#103738); background:light-dark(#08625f,#abe2dc); border-color:transparent
+}
+.recording button:global(.is-primary):enabled:hover, .review button.generate:enabled:hover { background:light-dark(#07504d,#c2f0e9) }
+.review button.generate:disabled { opacity:.7 }
+.advice summary { color:var(--sub); cursor:pointer; font-size:.88rem; padding-block:.5rem }
+.review :is(button,summary):focus-visible { outline:2px solid var(--edge); outline-offset:3px }

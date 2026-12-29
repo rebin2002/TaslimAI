@@ -103,9 +103,9 @@ function shotScript(shot:MovieShot, movie:MovieProject) {
   return suggestLines(lines,shot.durationSeconds||5,movie.language,shot.description??"");
 }
 
-export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }: {
+export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true, offerFirstPrice=false }: {
   movie: MovieProject; shot: MovieShot; picture?: string | null;
-  onReady?:(ready:boolean)=>void; canRecord?:boolean;
+  onReady?:(ready:boolean)=>void; canRecord?:boolean; offerFirstPrice?:boolean;
 }) {
   const quick = movie.mode === "Quick";
   const label = useLabels();
@@ -132,6 +132,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
   const [busy, setBusy] = useState(false);
   const [quote, setQuote] = useState<{ line: string; usd: number; voice: string }>();
   const [revision, setRevision] = useState(0);
+  const [initialPrice, setInitialPrice] = useState(quick && offerFirstPrice);
   const pendingSave = useRef({ signature: "", key: "" });
   const jobKeys = useRef(new Map<string, string>());
   const active = lines?.some(l => l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status)));
@@ -158,9 +159,26 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
     return () => { live = false; clearTimeout(timer); };
   }, [shot.id, shot.dialogue, shot.narration, revision, active, label, catalog, movie.characters]);
 
+  // Only a freshly submitted brief requests its first line price. Loading a
+  // saved movie, retrying a read or cancelling never queues a recording.
+  const firstId=lines?.[0]?.id;
+  const showEstimate=initialPrice && canRecord && catalog?.available && firstId && !lines?.[0]?.takes.length;
   useEffect(()=>{
-    onReady?.(!!speech?.recorded && !speech.error && !busy && !active && !quote && !text.trim() && !archive && !error);
-  }, [speech,busy,active,quote,text,archive,error,onReady]);
+    if (!showEstimate || !firstId) return;
+    let live=true;
+    void api.quoteMovieDialogue(firstId).then(result=>{
+      if (!live) return;
+      if (!result.estimatedUsd || !result.castVoiceId) throw new Error(label("noPrice"));
+      setQuote({line:firstId,usd:result.estimatedUsd,voice:result.castVoiceId});
+    }).catch(e=>{if(live)setError(e instanceof Error ? e.message : label("failed"));})
+      .finally(()=>{if(live)setInitialPrice(false);});
+    return ()=>{live=false;};
+  },[showEstimate,firstId,label]);
+
+  const selected=!!lines?.length && lines.every(l=>l.selectedTakeId && l.takes.some(t=>t.id===l.selectedTakeId));
+  useEffect(()=>{
+    onReady?.(selected && !!speech?.recorded && !speech.error && !busy && !active && !quote && !text.trim() && !archive && !error);
+  }, [selected,speech,busy,active,quote,text,archive,error,onReady]);
 
   const inFlight = useRef(false);
   const operate = async (action: () => Promise<void>) => {
@@ -196,7 +214,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
   };
   return <div className={picker.editor}>
     {!quick && <p className={picker.instructions}>{label("instructions")}</p>}
-    {speech && <div className={style.review}>
+    {speech && (!quick || speech.recorded || speech.error) && <div className={style.review}>
       <strong>{speech.recorded ? copy("Approved voice takes selected","تم اختيار التسجيلات المعتمدة","تۆمارە پەسەندکراوەکان هەڵبژێردران","已选用批准的录音") : copy("Review before rendering","راجع قبل الإنتاج","پێش بەرهەمهێنان بپشکنە","生成前复核")}</strong>
       <p>{speech.error ?? (quick && speech.recorded ? copy("Your approved audio will be added to the final clip.","سيُضاف الصوت المعتمد إلى المقطع النهائي.","دەنگی پەسەندکراو زیاد دەکرێت بۆ کلیپی کۆتایی.","最终视频将加入已批准的录音。") : speech.recorded ? copy("Hear your approved recordings in the voiced preview and final export.","استمع إلى تسجيلاتك المعتمدة في المعاينة والتصدير النهائي.","لە پێشبینین و دەرکردنی کۆتاییدا گوێ لە تۆمارە پەسەندکراوەکانت بگرە.","可在有声预览和最终导出时听到已批准的录音。")
         : copy("Save a line, review the price and listen before approving it.","احفظ الجملة وراجع السعر واستمع إليها قبل اعتمادها.","دێڕەکە پاشەکەوت بکە، نرخ بپشکنە و پێش پەسەندکردن گوێی لێ بگرە.","保存台词，核对价格，听完录音后再批准。"))}</p>
@@ -254,7 +272,7 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
     {text.trim() && <small>Estimated speech · {estimateMs(text)/1000}s. {estimateMs(text)>(end-start)*1000 && "Allow more time or shorten this line."}</small>}
     <button type="button" className="movie-workspace-button is-primary" disabled={busy || !catalog?.languages.includes(lang) || !character || !text.trim() || !(start >= 0 && end > start) || (!!shot.durationSeconds && end > shot.durationSeconds)} onClick={() => void operate(save)}>{label("save")}</button>
     </>}
-    {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(i => i+1)}>{label("retry")}</button> <SupportLink topic="Movie Studio" /></p>}
+    {error && <p role="alert">{error} <button type="button" onClick={() => {setError("");setRevision(i => i+1);}}>{label("retry")}</button> <SupportLink topic="Movie Studio" /></p>}
     {!lines && <p role="status">{label("loading")}</p>}
     {lines?.map(l => <section key={l.id} className={picker.line}>
       <header className={picker.lineMeta}>
@@ -283,11 +301,11 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
       </div>)}
       {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
         <div className={picker.actions}>
-          {quote?.line === l.id ? <>
+          {showEstimate && firstId===l.id ? <small role="status">{copy("Checking voice price…","جارٍ التحقق من سعر الصوت…","نرخی دەنگ دەپشکنرێت…","正在查询配音价格…")}</small> : quote?.line === l.id ? <>
             <small className={picker.confirmNote} role="status">{label("voiceOnly")}</small>
             <button type="button" className="movie-workspace-button is-primary" disabled={busy || !canRecord} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? savedVoiceLabel(languagePackId ?? locale)} · USD {quote.usd}</button>
             <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button>
-          </> : <button type="button" className="movie-workspace-button is-primary" disabled={busy || !canRecord || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
+          </> : <button type="button" className={"movie-workspace-button "+(quick && l.takes.length ? "is-secondary" : "is-primary")} disabled={busy || !canRecord || !!showEstimate || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
         </div>}
     </section>)}
     {picture && lines?.some(l => l.selectedTakeId) && <MovieVoicedPreview picture={picture} lines={lines} mixed={movie.outputSettings?.independentSound} />}

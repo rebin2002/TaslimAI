@@ -6,7 +6,7 @@ import { useLocale } from "@/components/LocaleProvider";
 import { api, type SavedMovie } from "@/lib/api";
 import styles from "./SavedMovies.module.css";
 
-export function SavedMovies({ workspaceId }: { workspaceId: string }) {
+export function SavedMovies({ workspaceId, onNew }: { workspaceId: string; onNew?: () => void }) {
   const { t } = useLocale();
   const [movies, setMovies] = useState<SavedMovie[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -26,7 +26,7 @@ export function SavedMovies({ workspaceId }: { workspaceId: string }) {
   return <section className={styles.library} aria-labelledby="saved-movies-heading">
     <div className={styles.header}>
       <h2 id="saved-movies-heading">{t("movieLibrary.saved")}</h2>
-      <a className="primary-button" href="#movie-new-brief">{t("movieLibrary.new")}</a>
+      <a className="primary-button" href="#movie-new-brief" onClick={onNew}>{t("movieLibrary.new")}</a>
     </div>
     {failed ? <div role="alert">
       {t("movieLibrary.error")} <button type="button" className="secondary-button" onClick={() => {
