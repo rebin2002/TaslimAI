@@ -219,7 +219,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     found.some((l,i)=>l.text!==speakers[i]?.text));
   const needsDecision=scriptDiffers || (!voiced && speechHint);
   const dialogueReady=(!needsDecision || confirmed===decision) &&
-    (!voiced || (!copying && catalog?.scripted && speakersReady(speakers,duration) &&
+    (!voiced || (!copying && catalog && (catalog.scripted ?? catalog.eleven) && speakersReady(speakers,duration) &&
       speakers.every(l=>catalog.languages.includes(l.language) && catalog.voices.some(v=>v.id===l.voice) &&
         (!l.dialect || catalog.dialects?.[l.language]?.includes(l.dialect)))));
   const quickLimit = Math.min(30,Math.max(0,...(menu?.options.map(item=>item.maximum)??[])));

@@ -111,7 +111,7 @@ it("labels each voice and filters without silently recasting the character", asy
     {id:"cast:06",label:"Omar · Steady",locale:null,gender:"male"},
     {id:"cast:09",label:"Finn · Calm",locale:null,gender:"male"},
   ] };
-  await act(async () => root.render(<MovieCastVoicePicker movieId="quick" scriptedOnly sharedCatalog={catalog}
+  await act(async () => root.render(<MovieCastVoicePicker movieId="quick" elevenOnly sharedCatalog={catalog}
     value="cast:01" onChange={change} />));
   const select = host.querySelector("select")!;
   expect(select.selectedOptions[0].textContent).toBe("Nora · Female · Warm");

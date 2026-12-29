@@ -48,10 +48,10 @@ function VoicePreview({ url, name, personal }: { url: string; name: string; pers
     {failed && <small role="alert">{label("sampleFailed")} <SupportLink topic="Movie Studio" /></small>}</>;
 }
 
-export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, scriptedOnly = false, sharedCatalog }: {
+export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, elevenOnly: scriptedOnly = false, sharedCatalog }: {
   movieId: string; value: string; onChange: (value: string) => void;
   sharedCatalog?: MovieCastVoiceCatalog | null;
-  scriptedOnly?: boolean; language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
+  elevenOnly?: boolean; language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
 }) {
   const { locale, languagePackId } = useLocale();
   const t = inLanguage(languagePackId ?? locale);
@@ -92,7 +92,7 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
     return [name, genders[v.gender], ...style].join(" · ");
   };
   const matches = (v: Choice) => (gender === "all" || v.gender === gender) && v.label.toLowerCase().includes(term);
-  const recommended = catalog?.scripted ? catalog.voices.filter(v => isScriptedVoice(v.id)) : [];
+  const recommended = catalog && (catalog.scripted ?? catalog.eleven) ? catalog.voices.filter(v => isScriptedVoice(v.id)) : [];
   const filtered = recommended.filter(matches);
   const stock = scriptedOnly ? [] : catalog?.voices.filter(v => !isScriptedVoice(v.id) && matches(v)) ?? [];
   const personalChoices = scriptedOnly ? [] : catalog?.privateVoices?.filter(matches) ?? [];
@@ -149,7 +149,7 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
         <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
     </select></label>
     {url && <VoicePreview key={url} url={url} name={personal?.label ?? voiceLabel(preset!)} personal={!!personal || scripted} />}
-    <small>{failed ? label("catalogDown") : scriptedOnly ? (catalog && !catalog.scripted ? t(
+    <small>{failed ? label("catalogDown") : scriptedOnly ? (catalog && !recommended.length ? t(
       "Character voices are currently unavailable. Choose another sound option.",
       "أصوات الشخصيات غير متاحة حالياً. اختر خيار صوت آخر.",
       "دەنگی کەسایەتییەکان لە ئێستادا بەردەست نییە. بژاردەیەکی تری دەنگ هەڵبژێرە.",

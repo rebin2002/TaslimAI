@@ -67,7 +67,7 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
          }}>{t("Remove","إزالة","سڕینەوە","移除")}</button></div>
          <label>{t("Character or narrator","الشخصية أو الراوي","کەسایەتی یان گێڕەرەوە","角色或旁白")}
           <input required dir="auto" maxLength={120} value={line.name} onChange={e=>edit({name:e.target.value})}/></label>
-         <MovieCastVoicePicker movieId="quick" sharedCatalog={catalog} scriptedOnly value={line.voice} language={line.language} dialect={line.dialect}
+         <MovieCastVoicePicker movieId="quick" sharedCatalog={catalog} elevenOnly value={line.voice} language={line.language} dialect={line.dialect}
            onSpeech={(language,dialect)=>edit({language,dialect})} onChange={voice=>edit({voice})}/>
          {catalog && !catalog.languages.includes(line.language) && <small role="alert">{t("Choose an available spoken language.","اختر لغة متاحة.","زمانێکی بەردەست هەڵبژێرە.","请选择可用语言。")}</small>}
          <label>{t("Exact spoken words","النص المنطوق حرفياً","دەقی قسەکە","台词原文")}

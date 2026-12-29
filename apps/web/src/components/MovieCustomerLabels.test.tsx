@@ -65,7 +65,7 @@ it("keeps a missing saved voice ID internal and explains unavailable and incompa
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
-    await act(async () => root.render(<MovieCastVoicePicker movieId="quick" scriptedOnly value="cast:missing" onChange={vi.fn()} />));
+    await act(async () => root.render(<MovieCastVoicePicker movieId="quick" elevenOnly value="cast:missing" onChange={vi.fn()} />));
     expect(host.querySelector("select")?.value).toBe("cast:missing");
     expect(host.textContent).toContain("Saved voice");
     expect(host.textContent).toContain("currently unavailable");

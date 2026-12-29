@@ -41,6 +41,25 @@ public sealed class QuickMovieVoiceIntegrationTests
     }
 
     [Fact]
+    public async Task Customer_catalog_and_samples_use_the_same_public_voice_key()
+    {
+        using var factory = new Fixture();
+        using var client = factory.CreateClient();
+        await MovieOperationalFixtures.RegisterAsync(client, "Local filmmaker");
+        var catalog = await client.GetFromJsonAsync<JsonElement>("/api/movie-studio/dialogue/voices");
+        Assert.True(catalog.GetProperty("scripted").GetBoolean());
+        Assert.DoesNotContain("eleven", catalog.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        var first = catalog.GetProperty("voices")[0];
+        Assert.Equal("Nora · Warm and gentle", first.GetProperty("label").GetString());
+        Assert.Equal("female", first.GetProperty("gender").GetString());
+        var id = first.GetProperty("id").GetString()!;
+        Assert.Equal("cast:01", id);
+        var data = await client.GetByteArrayAsync("/api/movie-studio/dialogue/samples/" + Uri.EscapeDataString(id));
+        Assert.Equal("ID3sample"u8.ToArray(), data);
+        Assert.Equal(0, factory.Fake.Calls);
+    }
+
+    [Fact]
     public async Task Repeated_lines_reuse_the_same_cast_and_conflicting_voices_or_overlaps_are_rejected()
     {
         using var factory = new Fixture();
@@ -100,25 +119,6 @@ public sealed class QuickMovieVoiceIntegrationTests
                 services.AddHttpClient<ElevenMovieVoice>().ConfigurePrimaryHttpMessageHandler(()=>Fake);
             });
         }
-    }
-
-    [Fact]
-    public async Task Customer_catalog_and_samples_use_the_same_public_voice_key()
-    {
-        using var factory = new Fixture();
-        using var client = factory.CreateClient();
-        await MovieOperationalFixtures.RegisterAsync(client, "Local filmmaker");
-        var catalog = await client.GetFromJsonAsync<JsonElement>("/api/movie-studio/dialogue/voices");
-        Assert.True(catalog.GetProperty("scripted").GetBoolean());
-        Assert.DoesNotContain("eleven", catalog.GetRawText(), StringComparison.OrdinalIgnoreCase);
-        var first = catalog.GetProperty("voices")[0];
-        Assert.Equal("Nora · Warm and gentle", first.GetProperty("label").GetString());
-        Assert.Equal("female", first.GetProperty("gender").GetString());
-        var id = first.GetProperty("id").GetString()!;
-        Assert.Equal("cast:01", id);
-        var data = await client.GetByteArrayAsync("/api/movie-studio/dialogue/samples/" + Uri.EscapeDataString(id));
-        Assert.Equal("ID3sample"u8.ToArray(), data);
-        Assert.Equal(0, factory.Fake.Calls);
     }
 
     [Fact]

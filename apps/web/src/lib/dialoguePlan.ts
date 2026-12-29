@@ -1,7 +1,8 @@
 import type { QuickSpeaker } from "./movieOutput";
 
 export type Excerpt = { speaker: string | null; text: string; language?: string | null; dialect?: string | null };
-export const isScriptedVoice = (id: string) => id.startsWith("cast:");
+// An already-open project can still hold a pre-alias cast key during a rolling deployment.
+export const isScriptedVoice = (id: string) => id.startsWith("cast:") || id.startsWith("eleven:");
 export type VoiceMenu = { languages: string[]; dialects?: Record<string,string[]>; voices: { id: string; gender?: string | null }[] };
 
 const spoken = /(?:\b(?:say[s]?|said|asks?|repl(?:y|ies)|whispers?|shouts?|narrates?|voice[ -]?over|dialogue|speaker|narrator)\b|دەڵێت?|وەڵام دەدات|دەپرسی|يقول|تقول|تگول|يگول|قالت?|يرد|ترد|旁白|说道|说)/iu;
