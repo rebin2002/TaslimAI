@@ -284,9 +284,10 @@ export function DialogueEditor({ movie, shot, picture, onReady, canRecord=true }
       {!assigned(l.movieCharacterId) ? <p>{label("missing")}</p> : !catalog?.available ? <p>{label("down")}</p> :
         <div className={picker.actions}>
           {quote?.line === l.id ? <>
+            <small className={picker.confirmNote} role="status">{label("voiceOnly")}</small>
             <button type="button" className="movie-workspace-button is-primary" disabled={busy || !canRecord} onClick={() => void operate(() => generate(l.id, quote.usd, quote.voice))}>{label("confirm")} · {catalog.voices.find(v => v.id === quote.voice)?.label ?? catalog.privateVoices?.find(v => v.id === quote.voice)?.label ?? savedVoiceLabel(languagePackId ?? locale)} · USD {quote.usd}</button>
             <button type="button" className="movie-workspace-button is-secondary" disabled={busy} onClick={() => setQuote(undefined)}>{label("cancel")}</button>
-          </> : <button type="button" className="movie-workspace-button is-secondary" disabled={busy || !canRecord || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
+          </> : <button type="button" className="movie-workspace-button is-primary" disabled={busy || !canRecord || l.takes.some(t => ["Queued", "Running", "Planned"].includes(t.status))} onClick={() => void operate(() => price(l.id))}>{label("price")}</button>}
         </div>}
     </section>)}
     {picture && lines?.some(l => l.selectedTakeId) && <MovieVoicedPreview picture={picture} lines={lines} mixed={movie.outputSettings?.independentSound} />}
