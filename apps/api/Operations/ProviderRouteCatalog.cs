@@ -24,7 +24,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
     IOptions<MovieVideoOptions> movie, IOptions<MovieDialogueVoiceOptions> dialogue,
     IOptions<MovieSoundOptions> sound, IOptions<ImageGenerationOptions> image,
     IOptions<ResearchGenerationOptions> research, IGenerationCostEstimator estimator, IMovieVideoProviderRegistry registry,
-    IImagePromptBuilder imagePrompts, TaslimDbContext policyDb)
+    IImagePromptBuilder imagePrompts, TaslimDbContext policyDb, MovieRoutingAccess movieAccess)
 {
     public static readonly string[] TextTasks = ["chat", "documents", "presentations", "research", "academy", "social", "movie-writing"];
     private string SearchModel => string.IsNullOrWhiteSpace(research.Value.SearchModel) ? "gpt-5.5" : research.Value.SearchModel.Trim();
@@ -268,6 +268,7 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
         {
             if (await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.MovieVideoProviderExecutions,
                 x => x.GenerationJobId == job.Id && x.ProviderJobId != null && x.ProviderJobId != "", ct)) return null;
+            state = await movieAccess.ForActorAsync(state, job.CreatedByUserId);
             var input = JsonSerializer.Deserialize<MovieGenerationInput>(job.InputJson) ?? throw new RouteBlockedException();
             // Re-check consent before any new submission. Already-submitted
             // jobs above must still be recoverable if the user later opts out.

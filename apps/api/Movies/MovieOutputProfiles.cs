@@ -46,14 +46,14 @@ public sealed record MovieOutputProfile(string Key, string Model, string Name, i
     public bool Supports(int seconds, string ratio, string resolution) =>
         seconds >= 4 && seconds <= MaximumSeconds && ratio is "16:9" or "9:16" && PerSecond(resolution) > 0;
 
-    public MovieGenerationCostEstimate Price(MovieGenerationCostRequest intent, decimal cap)
+    public MovieGenerationCostEstimate Price(MovieGenerationCostRequest intent, decimal? cap)
     {
         if (!Supports(intent.DurationSeconds,"16:9",intent.TargetResolution) ||
             !Levels.Contains(intent.QualityTier) || intent.SourceResolution != intent.TargetResolution ||
             intent.ProcessingPath != "native" || intent.RetryAttempts != 0 || intent.UpscalePasses != 0 || intent.UpscalingRequested)
             return MovieGenerationCostEstimate.Unknown(MovieGenerationCostEstimateReasons.RequestInvalid);
         var cost = decimal.Ceiling(PerSecond(intent.TargetResolution)!.Value * intent.DurationSeconds * 1000000m) / 1000000m;
-        if (cost > cap) return MovieGenerationCostEstimate.Unknown(MovieGenerationCostEstimateReasons.EstimateCapExceeded);
+        if (cap.HasValue && cost > cap.Value) return MovieGenerationCostEstimate.Unknown(MovieGenerationCostEstimateReasons.EstimateCapExceeded);
         return new(MovieGenerationCostEstimateStates.Estimated,cost,cost,UsageCurrencies.Usd,"movie-native-20261222",
             new DateTime(2026,12,22,0,0,0,DateTimeKind.Utc),"online-list",
             [new("generation",intent.DurationSeconds,"seconds",cost,cost)]);

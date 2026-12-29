@@ -624,6 +624,7 @@ builder.Services.AddHttpClient<OpenAiResearchSearchProvider>(client => client.Ti
 builder.Services.AddHttpClient<AzureSpeechVoiceGenerationProvider>();
 builder.Services.AddSingleton<ProviderRouting>();
 builder.Services.AddScoped<ProviderRouteCatalog>();
+builder.Services.AddScoped<MovieRoutingAccess>();
 builder.Services.AddScoped<MovieRouteSelector>();
 builder.Services.AddHttpClient("routed-text", client =>
 {

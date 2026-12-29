@@ -19,6 +19,14 @@ public sealed record RoutingSnapshot(string Department, Guid Revision, RoutingRu
     decimal MonthUsd, Dictionary<string, RouteHealth> Health, DateTime? UpdatedUtc)
 {
     public bool Managed => Rule.Mode != "Default";
+    public decimal OwnerTodayUsd { get; init; }
+    public decimal OwnerMonthUsd { get; init; }
+    internal bool OwnerMovieTest { get; init; }
+    internal bool ExemptFromMovieLimits => Department == MovieRoutingAccess.Department && OwnerMovieTest;
+    internal decimal? RequestLimit => ExemptFromMovieLimits ? null : Rule.MaxRequestUsd;
+    internal bool WithinBudget(decimal cost) => ExemptFromMovieLimits ||
+        (cost <= Rule.MaxRequestUsd && TodayUsd - OwnerTodayUsd + cost <= Rule.DayUsd
+            && MonthUsd - OwnerMonthUsd + cost <= Rule.MonthUsd);
 }
 public sealed class RouteBlockedException() : Exception("No approved provider is available within the current limits.");
 
@@ -50,8 +58,7 @@ public static class RouteRanking
             if (choice is not { Enabled: true } || choice.Quality < rule.MinQuality
                 || (rule.Mode == "Manual" && option.Key != rule.Pinned)) continue;
             var cost = option.CostUsd;
-            if (cost <= 0 || cost > rule.MaxRequestUsd || state.TodayUsd + cost > rule.DayUsd
-                || state.MonthUsd + cost > rule.MonthUsd) continue;
+            if (cost <= 0 || !state.WithinBudget(cost)) continue;
             var history = state.Health.GetValueOrDefault(option.Key);
             if (history is { Samples: >= 5 } && history.SuccessPercent < rule.MinSuccessPercent) continue;
             var price = decimal.Round(cost * (1m + choice.MarkupPercent / 100m), 8, MidpointRounding.AwayFromZero);
@@ -102,7 +109,11 @@ public sealed class ProviderRouting(IServiceScopeFactory scopes, ILogger<Provide
     public static RoutingSnapshot Inspect(TaslimDbContext db, ProviderRoutePolicy row, DateTime now)
     {
         var first = now.Date.AddDays(1 - now.Day);
-        var attempts = db.ProviderRouteAttempts.AsNoTracking().Where(x => x.Department == row.Department && x.StartedUtc >= first);
+        // Include owner tests in the reported totals and provider health, but
+        // keep their reservations and actual costs out of the customer allowance.
+        var movie = row.Department == MovieRoutingAccess.Department;
+        var attempts = db.ProviderRouteAttempts.AsNoTracking().Where(x => x.StartedUtc >= first &&
+            (x.Department == row.Department || (movie && x.Department == MovieRoutingAccess.OwnerLedger)));
         if (db.Database.IsNpgsql())
         {
             var day = now.Date;
@@ -111,10 +122,16 @@ public sealed class ProviderRouting(IServiceScopeFactory scopes, ILogger<Provide
                 Key = g.Key, Completed = g.Count(x => x.Succeeded == true), Failed = g.Count(x => x.Succeeded == false),
                 Pending = g.Count(x => x.Succeeded == null), Total = g.Sum(x => x.ActualUsd ?? x.ReservedUsd),
                 Actual = g.Sum(x => x.ActualUsd ?? 0m), Today = g.Sum(x => x.StartedUtc >= day ? x.ActualUsd ?? x.ReservedUsd : 0m),
+                OwnerTotal = g.Sum(x => x.Department == MovieRoutingAccess.OwnerLedger ? x.ActualUsd ?? x.ReservedUsd : 0m),
+                OwnerToday = g.Sum(x => x.Department == MovieRoutingAccess.OwnerLedger && x.StartedUtc >= day ? x.ActualUsd ?? x.ReservedUsd : 0m),
                 Ms = g.Average(x => x.FinishedUtc.HasValue ? (double?)(x.FinishedUtc.Value - x.StartedUtc).TotalMilliseconds : null)
             }).ToList();
             return new(row.Department, row.Revision, Decode(row), summaries.Sum(x => x.Today), summaries.Sum(x => x.Total),
-                summaries.ToDictionary(x => x.Key, x => new RouteHealth(x.Completed,x.Failed,x.Pending,x.Ms,x.Total,x.Actual)),row.UpdatedUtc);
+                summaries.ToDictionary(x => x.Key, x => new RouteHealth(x.Completed,x.Failed,x.Pending,x.Ms,x.Total,x.Actual)),row.UpdatedUtc)
+            {
+                OwnerTodayUsd = summaries.Sum(x => x.OwnerToday),
+                OwnerMonthUsd = summaries.Sum(x => x.OwnerTotal)
+            };
         }
         // SQLite fixtures cannot aggregate decimal money fields in SQL.
         var records = attempts.ToArray();
@@ -124,7 +141,11 @@ public sealed class ProviderRouting(IServiceScopeFactory scopes, ILogger<Provide
             g.Where(x => x.FinishedUtc != null).Select(x => (x.FinishedUtc - x.StartedUtc)?.TotalMilliseconds).Average(),
             g.Sum(Exposure), g.Sum(x => x.ActualUsd ?? 0)));
         return new(row.Department, row.Revision, Decode(row), records.Where(x => x.StartedUtc >= now.Date).Sum(Exposure),
-            records.Sum(Exposure), health, row.UpdatedUtc);
+            records.Sum(Exposure), health, row.UpdatedUtc)
+        {
+            OwnerTodayUsd = records.Where(x => x.Department == MovieRoutingAccess.OwnerLedger && x.StartedUtc >= now.Date).Sum(Exposure),
+            OwnerMonthUsd = records.Where(x => x.Department == MovieRoutingAccess.OwnerLedger).Sum(Exposure)
+        };
     }
 
     public async Task<DispatchLease> ReserveAsync(RouteDecision decision, CancellationToken ct, Guid? operationId = null)
@@ -139,11 +160,15 @@ public sealed class ProviderRouting(IServiceScopeFactory scopes, ILogger<Provide
         var global = await db.ProviderRoutePolicies.AsNoTracking().SingleOrDefaultAsync(x => x.Department == "all",ct);
         if (global != null && Decode(global).Mode == "Paused") throw new RouteBlockedException();
         var now = DateTime.UtcNow;
-        var refreshed = RouteRanking.Choose(Inspect(db, current, now), [new(decision.Key, decision.CostUsd)]);
+        var state = Inspect(db, current, now);
+        if (current.Department == MovieRoutingAccess.Department && operationId is Guid jobId)
+            state = await scope.ServiceProvider.GetRequiredService<MovieRoutingAccess>().ForReservationAsync(db, state, jobId, ct);
+        var refreshed = RouteRanking.Choose(state, [new(decision.Key, decision.CostUsd)]);
         if (decision != refreshed) throw new RouteBlockedException();
         var id = operationId ?? Guid.NewGuid();
         if (await db.ProviderRouteAttempts.AnyAsync(x => x.Id == id, ct)) throw new RouteBlockedException();
-        db.ProviderRouteAttempts.Add(new ProviderRouteAttempt { Id = id, Department = decision.Department,
+        db.ProviderRouteAttempts.Add(new ProviderRouteAttempt { Id = id,
+            Department = state.ExemptFromMovieLimits ? MovieRoutingAccess.OwnerLedger : decision.Department,
             Revision = decision.Revision, Route = decision.Key, StartedUtc = now,
             ReservedUsd = decision.CostUsd, QuotedUsd = decision.QuotedUsd });
         await db.SaveChangesAsync(ct);

@@ -30,8 +30,14 @@ public static class MovieEconomyRender
 // Preflight and queue admission use the same pricing metadata and capability checks.
 // Once approved, use only the pinned identifier for execution and recovery.
 public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRegistry registry,
-    IMovieGenerationCostEstimator pricing)
+    IMovieGenerationCostEstimator pricing, MovieRoutingAccess? access = null)
 {
+    internal async Task<RoutingSnapshot?> ReadForActorAsync(Guid? actor)
+    {
+        var state = ProviderRouting.Read(db, MovieRoutingAccess.Department);
+        return access == null ? state : await access.ForActorAsync(state, actor);
+    }
+
     public IMovieVideoProvider Resolve(string? key) => registry.Resolve(key);
 
     internal static bool Managed(RoutingSnapshot? state) => state?.Rule.Choices.Any(c =>
@@ -54,7 +60,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
             if (rank <= 0 || p == null || !p.Supports(duration,ratio,resolution)) continue;
             var provider = registry.Resolve(p.Key);
             if (MovieEconomyRender.IsBatch(provider.Key) || !provider.IsAvailable || provider.SceneClipPricingModelKey != p.Model) continue;
-            var estimate = p.Price(new(duration,resolution,resolution,tier,"native"),state.Rule.MaxRequestUsd);
+            var estimate = p.Price(new(duration,resolution,resolution,tier,"native"),state.RequestLimit);
             if (estimate.MaximumAmountUsd is not > 0) continue;
             qualified.Add((preferred == c.Key ? 101 : rank,new(c.Key,estimate.MaximumAmountUsd.Value),provider));
         }
@@ -79,7 +85,7 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
     public async Task<MovieRoute> SelectAsync(IMovieVideoProvider fallback, MovieProductionAdaptivePlan plan,
         int duration, string ratio, CancellationToken ct, Guid? userId = null, bool economyRender = false, string? scene = null)
     {
-        var state = ProviderRouting.Read(db, "movie-video");
+        var state = await ReadForActorAsync(userId);
         if (state == null) return MovieEconomyRender.Fallback(fallback, plan, economyRender);
         if (economyRender && (!HasEconomyAdapter || userId == null || plan.TargetResolution != MovieResolutionTiers.P1080
             || !await MovieEconomyRender.AllowedAsync(db, userId.Value, ct)))
