@@ -382,7 +382,7 @@ function FullMovieProjectWorkspace({ projectId, module }: { projectId: string; m
           {activeModule === "overview" && overview && <OverviewModule overview={overview} budgetEstimate={budgetEstimate} outputAssetId={outputAssetId} onRefresh={() => api.getMovieOverview(projectId).then(setOverview)} />}
           {activeModule === "production-kit" && <ProductionKitWorkspace projectId={fullProject.id} />}
           {activeModule === "story" && <StoryModule projectId={workspace.id} guideLocked={projectShell?.lockedGuideRevisionNumber != null} />}
-          {activeModule === "cast" && <CastModule projectId={workspace.id} />}
+          {activeModule === "cast" && <CastModule key={workspace.id} projectId={workspace.id} />}
           {activeModule === "world" && <WorldModule projectId={fullProject.id} />}
           {activeModule === "scenes" && <ScenesModule projectId={fullProject.id} project={fullProject} presets={presets} savingShot={savingShot} onAddShot={addShot} selectedSceneId={selectedSceneId} selectedShotId={selectedShotId} storageKey={movieNavigationKey(user?.id, fullProject)} onSelectScene={selectScenesTarget} onSelectShot={(shotId) => { if (selectedSceneId) selectScenesTarget(selectedSceneId, shotId); }} onGenerate={generateScene} onPlanChange={applyShotPlan} onProjectRefresh={refreshProject}
             director={<details className={layout.drawer}><summary><Sparkles size={16} />{t("movieDeep.directorAssistance")}{selectedShot ? ` · ${movieShotLabel(selectedShot, t("movieBody.shotLabel"))}` : selectedScene ? ` · ${selectedScene.title}` : ""}</summary>
@@ -837,10 +837,16 @@ const emptyStateDraft: StateDraft = { key: "", label: "", wardrobe: "", ageOrTim
 const emptyProductionSheetDraft: ProductionSheetDraft = { canonicalIdentityFaceAssetId: null, bodyReferenceAssetId: null, frontReferenceAssetId: null, sideReferenceAssetId: null, backReferenceAssetId: null, looks: [], provenanceNote: "" };
 
 export function CastModule({ projectId }: { projectId: string }) {
-  const { t } = useLocale();
+  const { t, languagePackId } = useLocale();
+  const copy = inLanguage(languagePackId);
   const [cast, setCast] = useState<MovieCast | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<MovieCharacter | null>(null);
+  const [character, setCharacter] = useState<MovieCharacter | null>(null);
+  // Keep the original draft for Cancel. A new card has no active identity or update target.
+  const [returnDraft, setReturnDraft] = useState<CharacterDraft | null>(null);
+  const detail = returnDraft ? null : character;
+  const selectedId = detail?.id ?? null;
+  const [selecting, setSelecting] = useState(false);
+  const editor = useRef<HTMLElement>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [draft, setDraft] = useState<CharacterDraft>(emptyCharacterDraft);
   const [productionSheetDraft, setProductionSheetDraft] = useState<ProductionSheetDraft>(emptyProductionSheetDraft);
@@ -854,21 +860,35 @@ export function CastModule({ projectId }: { projectId: string }) {
   const [error, setError] = useState("");
   const [cardMessage, setCardMessage] = useState("");
 
-  async function loadCast(nextSelectedId?: string | null) {
-    const result = await api.getMovieCast(projectId);
-    setCast(result);
-    const nextId = nextSelectedId === undefined ? (selectedId ?? result.characters[0]?.id ?? null) : nextSelectedId;
-    setSelectedId(nextId);
-    if (nextId) {
-      const loaded = await api.getMovieCharacterDetail(nextId);
-      setDetail(loaded.character);
-      setDraft(draftFromCharacter(loaded.character));
-      setProductionSheetDraft(draftFromProductionSheet(loaded.character));
-    } else {
-      setDetail(null);
-      setDraft(emptyCharacterDraft);
-      setProductionSheetDraft(emptyProductionSheetDraft);
-    }
+  const busy = selecting || saving || productionSheetSaving;
+
+  function showCharacter(next: MovieCharacter) {
+    setCharacter(next);
+    setDraft(draftFromCharacter(next));
+    setProductionSheetDraft(draftFromProductionSheet(next));
+  }
+
+  function resetSecondaryEditors() {
+    setStateDraft(emptyStateDraft);
+    setEditingStateId(null);
+    setRelationship({ relatedCharacterId: "", relationshipType: "", notes: "" });
+    setLock({ fieldKey: "appearance", lockedValue: "", characterStateId: "" });
+  }
+
+  function toggleNewCharacter() {
+    setError("");
+    setCardMessage("");
+    setReturnDraft(returnDraft ? null : draft);
+    setDraft(returnDraft ?? emptyCharacterDraft);
+  }
+
+  useEffect(() => {
+    if (returnDraft) editor.current?.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
+  }, [returnDraft]);
+
+  async function loadCast(id: string) {
+    setCast(await api.getMovieCast(projectId));
+    showCharacter((await api.getMovieCharacterDetail(id)).character);
   }
 
   useEffect(() => {
@@ -876,8 +896,9 @@ export function CastModule({ projectId }: { projectId: string }) {
     void api.getMovieCast(projectId).then((result) => {
       if (!mounted) return;
       setCast(result);
-      setSelectedId(result.characters[0]?.id ?? null);
-      if (result.characters[0]) return api.getMovieCharacterDetail(result.characters[0].id).then((loaded) => { if (mounted) { setDetail(loaded.character); setDraft(draftFromCharacter(loaded.character)); setProductionSheetDraft(draftFromProductionSheet(loaded.character)); } });
+      if (result.characters[0]) return api.getMovieCharacterDetail(result.characters[0].id).then((loaded) => {
+        if (mounted) showCharacter(loaded.character);
+      });
       setProductionSheetDraft(emptyProductionSheetDraft);
       return undefined;
     }).catch((cause) => { if (mounted) setError(cause instanceof Error ? cause.message : "The cast room could not be loaded."); }).finally(() => { if (mounted) setLoading(false); });
@@ -889,23 +910,32 @@ export function CastModule({ projectId }: { projectId: string }) {
     void api.listAssets(cast.project.workspaceId, { assetType: "image", status: "Active", pageSize: 24 }).then((result) => setAssets(result.items)).catch(() => setAssets([]));
   }, [cast]);
   async function selectCharacter(id: string) {
+    setSelecting(true);
     setCardMessage("");
     setError("");
-    try { const loaded = await api.getMovieCharacterDetail(id); setSelectedId(id); setDetail(loaded.character); setDraft(draftFromCharacter(loaded.character)); setProductionSheetDraft(draftFromProductionSheet(loaded.character)); setStateDraft(emptyStateDraft); setEditingStateId(null); } catch (cause) { setError(cause instanceof Error ? cause.message : "The character could not be loaded."); }
+    try {
+      showCharacter((await api.getMovieCharacterDetail(id)).character);
+      resetSecondaryEditors();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The character could not be loaded.");
+    } finally { setSelecting(false); }
   }
   async function saveCharacter() {
-    if (!draft.name.trim() || !draft.description.trim()) return;
+    if (busy || !draft.name.trim() || !draft.description.trim()) return;
     setSaving(true); setCardMessage(""); setError("");
     try {
       const payload = { ...draft, name: draft.name.trim(), description: draft.description.trim(), referenceAssetIds: draft.referenceAssetIds };
       const saved = selectedId ? await api.updateMovieCharacter(selectedId, payload) : await api.addMovieCharacter(projectId, payload);
-      setSelectedId(saved.id);
+      if (!selectedId) resetSecondaryEditors();
       try {
         await loadCast(saved.id);
         setCardMessage(t("movieCastCard.saved"));
       } catch {
+        // The write succeeded. Retain its ID so a retry can never create a duplicate.
+        showCharacter(saved);
         setCardMessage(t("movieCastCard.savedRefresh"));
       }
+      setReturnDraft(null);
     } catch (cause) {
       setCardMessage(cause instanceof Error ? cause.message : t("movieCastCard.saveError"));
     } finally { setSaving(false); }
@@ -916,18 +946,18 @@ export function CastModule({ projectId }: { projectId: string }) {
     try {
       const saved = editingStateId ? await api.updateMovieCharacterState(editingStateId, stateDraft) : await api.addMovieCharacterState(detail.id, stateDraft);
       const next = { ...detail, states: editingStateId ? detail.states.map((item) => item.id === saved.id ? saved : item) : [...detail.states, saved] };
-      setDetail(next); setStateDraft(emptyStateDraft); setEditingStateId(null); await loadCast(detail.id);
+      setCharacter(next); setStateDraft(emptyStateDraft); setEditingStateId(null); await loadCast(detail.id);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "The character state could not be saved."); } finally { setSaving(false); }
   }
   async function saveRelationship() {
     if (!detail || !relationship.relatedCharacterId || !relationship.relationshipType.trim()) return;
     setSaving(true); setError("");
-    try { await api.addMovieCharacterRelationship(detail.id, relationship); setRelationship({ relatedCharacterId: "", relationshipType: "", notes: "" }); const loaded = await api.getMovieCharacterDetail(detail.id); setDetail(loaded.character); await loadCast(detail.id); } catch (cause) { setError(cause instanceof Error ? cause.message : "The relationship could not be saved."); } finally { setSaving(false); }
+    try { await api.addMovieCharacterRelationship(detail.id, relationship); setRelationship({ relatedCharacterId: "", relationshipType: "", notes: "" }); const loaded = await api.getMovieCharacterDetail(detail.id); setCharacter(loaded.character); await loadCast(detail.id); } catch (cause) { setError(cause instanceof Error ? cause.message : "The relationship could not be saved."); } finally { setSaving(false); }
   }
   async function saveLock() {
     if (!detail || !lock.lockedValue.trim()) return;
     setSaving(true); setError("");
-    try { await api.lockMovieCharacterFact(detail.id, { fieldKey: lock.fieldKey, lockedValue: lock.lockedValue, characterStateId: lock.characterStateId || null }); setLock({ ...lock, lockedValue: "" }); const loaded = await api.getMovieCharacterDetail(detail.id); setDetail(loaded.character); await loadCast(detail.id); } catch (cause) { setError(cause instanceof Error ? cause.message : "The continuity fact could not be locked."); } finally { setSaving(false); }
+    try { await api.lockMovieCharacterFact(detail.id, { fieldKey: lock.fieldKey, lockedValue: lock.lockedValue, characterStateId: lock.characterStateId || null }); setLock({ ...lock, lockedValue: "" }); const loaded = await api.getMovieCharacterDetail(detail.id); setCharacter(loaded.character); await loadCast(detail.id); } catch (cause) { setError(cause instanceof Error ? cause.message : "The continuity fact could not be locked."); } finally { setSaving(false); }
   }
   async function saveProductionSheet() {
     if (!detail) return;
@@ -947,8 +977,28 @@ export function CastModule({ projectId }: { projectId: string }) {
   const lockedStateFields = new Set((detail?.continuityLocks ?? []).filter((item) => item.characterStateId === (editingStateId ?? lock.characterStateId)).map((item) => item.fieldKey));
   return <div className="movie-module-stack movie-cast-room">
     <section className="movie-cast-hero"><div><span className="movie-workspace-kicker">{t("movieModule.cast.eyebrow")} · {cast.characters.length} records</span><h3>{t("movieModule.cast.title")}</h3><p>{t("movieModule.cast.description")}</p></div><div className="movie-cast-hero-stat"><strong>{cast.characters.filter((item) => item.referenceAssetCount > 0).length}</strong><span>{t("movieDeep.withReferences")}</span></div></section>
-    <div className="movie-cast-layout"><section className="movie-cast-index movie-workspace-section"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieModule.cast.label")}</span><h3>{cast.characters.length ? t("movieBody.kit.chooseRecord") : t("movieBody.noRecords")}</h3></div><span className="movie-section-count">{cast.characters.length} total</span></div>{cast.characters.length ? <div className="movie-cast-card-grid" role="group" aria-label={t("movieModule.cast.label")}>{cast.characters.map((item) => <button key={item.id} type="button" aria-pressed={selectedId === item.id} className={`movie-cast-card ${selectedId === item.id ? "is-selected" : ""}`} onClick={() => void selectCharacter(item.id)}><CharacterAssetPreview assetId={item.referenceAssetId} name={item.name} /><span className="movie-record-index">{item.role || t("movieDeep.roleNotSet")}</span><strong>{item.name}</strong><small>{item.description}</small><div className="movie-cast-card-meta"><span>{item.stateCount} state{item.stateCount === 1 ? "" : "s"}</span><span>{item.lockedFactCount ? <><LockKeyhole size={11} /> {item.lockedFactCount} locked</> : t("movieDeep.noLocks")}</span></div><div className="movie-cast-current-state"><span>{t("movieDeep.currentState")}</span><strong>{item.latestState?.label || item.latestState?.key || t("movieDeep.noStateSet")}</strong></div>{item.relationshipTypes.length > 0 && <em>{item.relationshipTypes.join(" · ")}</em>}</button>)}</div> : <EmptyModule title={t("movieDeep.noCastRecords")} text={t("movieDeep.createCharacter")} />}</section>
-      <section className="movie-cast-editor movie-workspace-section"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieDeep.characterCard")}</span><h3>{detail?.name || t("movieDeep.createCharacter")}</h3></div>{detail && <span className="movie-section-count">{detail.continuityLocks.length} locked facts</span>}</div><CharacterEditor key={selectedId ?? "new"} movieId={projectId} draft={draft} lockedFields={lockedCardFields} message={cardMessage} onChange={(next) => { setCardMessage(""); setDraft(next); }} onSave={() => void saveCharacter()} saving={saving} assets={assets} onToggleAsset={toggleAsset} />{detail && <ProductionSheetEditor detail={detail} draft={productionSheetDraft} onChange={setProductionSheetDraft} assets={assets} saving={productionSheetSaving} onSave={() => void saveProductionSheet()} onStatusChange={(action) => void updateProductionSheetStatus(action)} />}<StateEditor detail={detail} draft={stateDraft} lockedFields={lockedStateFields} editingStateId={editingStateId} onChange={setStateDraft} onEdit={(state) => { setEditingStateId(state.id); setStateDraft(state); }} onSave={() => void saveState()} saving={saving} /><CastSecondaryEditors detail={detail} cast={cast} relationship={relationship} onRelationshipChange={setRelationship} onSaveRelationship={() => void saveRelationship()} lock={lock} onLockChange={setLock} onSaveLock={() => void saveLock()} saving={saving} /></section></div>
+    <div className="movie-cast-layout"><section className="movie-cast-index movie-workspace-section"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieModule.cast.label")}</span><h3>{cast.characters.length ? t("movieBody.kit.chooseRecord") : t("movieBody.noRecords")}</h3></div><span className="movie-section-count">{cast.characters.length} total</span></div>{cast.characters.length ? <div className="movie-cast-card-grid" role="group" aria-label={t("movieModule.cast.label")}>{cast.characters.map((item) => <button key={item.id} type="button" disabled={busy || !!returnDraft} aria-pressed={selectedId === item.id} className={`movie-cast-card ${selectedId === item.id ? "is-selected" : ""}`} onClick={() => void selectCharacter(item.id)}><CharacterAssetPreview assetId={item.referenceAssetId} name={item.name} /><span className="movie-record-index">{item.role || t("movieDeep.roleNotSet")}</span><strong>{item.name}</strong><small>{item.description}</small><div className="movie-cast-card-meta"><span>{item.stateCount} state{item.stateCount === 1 ? "" : "s"}</span><span>{item.lockedFactCount ? <><LockKeyhole size={11} /> {item.lockedFactCount} locked</> : t("movieDeep.noLocks")}</span></div><div className="movie-cast-current-state"><span>{t("movieDeep.currentState")}</span><strong>{item.latestState?.label || item.latestState?.key || t("movieDeep.noStateSet")}</strong></div>{item.relationshipTypes.length > 0 && <em>{item.relationshipTypes.join(" · ")}</em>}</button>)}</div> : <EmptyModule title={t("movieDeep.noCastRecords")} text={t("movieDeep.createCharacter")} />}</section>
+      <section className="movie-cast-editor movie-workspace-section" ref={editor}>
+        <div className="movie-section-head">
+          <div>
+            <span className="movie-workspace-kicker">{t("movieDeep.characterCard")}</span>
+            <h3>{detail?.name || t("movieDeep.createCharacter")}</h3>
+            {detail && <span className="movie-section-count">{detail.continuityLocks.length} locked facts</span>}
+          </div>
+          {character && <button type="button" className={returnDraft ? "movie-workspace-button" : "movie-workspace-button is-primary"}
+            disabled={busy} onClick={toggleNewCharacter}>
+            {returnDraft ? t("common.cancel") : <><Plus size={14} aria-hidden="true" />
+              {copy("Add character", "إضافة شخصية", "زیادکردنی کارەکتەر", "添加角色")}</>}
+          </button>}
+        </div>
+        <CharacterEditor key={selectedId ?? "new"} movieId={projectId} draft={draft} lockedFields={lockedCardFields} message={cardMessage} onChange={(next) => { setCardMessage(""); setDraft(next); }} onSave={() => void saveCharacter()} saving={busy} assets={assets} onToggleAsset={toggleAsset} />
+        {detail && <>
+          <ProductionSheetEditor detail={detail} draft={productionSheetDraft} onChange={setProductionSheetDraft} assets={assets} saving={busy} onSave={() => void saveProductionSheet()} onStatusChange={(action) => void updateProductionSheetStatus(action)} />
+          <StateEditor detail={detail} draft={stateDraft} lockedFields={lockedStateFields} editingStateId={editingStateId} onChange={setStateDraft} onEdit={(state) => { setEditingStateId(state.id); setStateDraft(state); }} onSave={() => void saveState()} saving={busy} />
+          <CastSecondaryEditors detail={detail} cast={cast} relationship={relationship} onRelationshipChange={setRelationship} onSaveRelationship={() => void saveRelationship()} lock={lock} onLockChange={setLock} onSaveLock={() => void saveLock()} saving={busy} />
+        </>}
+      </section>
+    </div>
     {error && <div className="movie-workspace-error-inline" role="alert"><XCircleIcon /> {error} <SupportLink topic="Movie Studio" /></div>}
   </div>;
 }
