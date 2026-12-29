@@ -223,7 +223,9 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     (!voiced || (!copying && catalog && (catalog.scripted ?? catalog.eleven) && speakersReady(speakers,duration) &&
       speakers.every(l=>catalog.languages.includes(l.language) && catalog.voices.some(v=>v.id===l.voice) &&
         (!l.dialect || catalog.dialects?.[l.language]?.includes(l.dialect)))));
-  const quickLimit = Math.min(30,Math.max(0,...(menu?.options.map(item=>item.maximum)??[])));
+  // Voice takes use the 4–30 second dialogue timeline even if the current
+  // video budget or model only supports a shorter clip.
+  const quickLimit = voiced ? 30 : Math.min(30,Math.max(0,...(menu?.options.map(item=>item.maximum)??[])));
   function chooseOutput(next:Output) {
     if(next.voiceover!==output.voiceover || (!next.voiceover && next.actionEffects===false && next.ambience===null)){
       setMutedVoices(!next.voiceover);
@@ -471,7 +473,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
           max={mode==="Quick" && quickLimit ? quickLimit : movieModeDurationLimit(mode)} value={duration||""} onChange={(event) => {
             if(voiced) setLength(Number(event.target.value));
             else setDuration(Number(event.target.value));
-          }} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item} disabled={mode==="Quick" && !!quickLimit && !eligible(menu,{},undefined,item).length}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
+          }} /><em>{t("movie.seconds")}</em></div></label><label className="movie-field"><span>{t("movie.aspect")}</span><select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value })}>{aspects.map((item) => <option key={item} disabled={mode==="Quick" && !voiced && !!quickLimit && !eligible(menu,{},undefined,item).length}>{item}</option>)}</select></label><label className="movie-field"><span>{t("movie.style")}</span><select value={form.style} onChange={(event) => setForm({ ...form, style: event.target.value })}>{styles.map((item) => <option key={item} value={item}>{t(`movie.style.${item}`)}</option>)}</select></label><label className="movie-field"><span>{t("movie.language")}</span><select value={form.language} onChange={(event) => setForm({ ...form, language: event.target.value })}><option value="en">English</option><option value="ar">العربية</option><option value="ku">کوردی</option></select></label></div>
         <MovieSettings menu={menu} value={output} ratio={form.aspectRatio} locked={working}
           seconds={duration} onSeconds={setLength} onChange={o=>setOutput({...options,quality:o.quality,resolution:o.resolution})}/>
         <CameraMovement value={quickCamera} onChange={setQuickCamera} disabled={working}/>
@@ -504,7 +506,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
               setDirector({source,lines:[...answer.dialogue,...extractDialogue(form.additionalInstructions)]});
           }}
           apply={(seconds,description)=>{setLength(seconds);setForm(f=>({...f,description}));}}/>}
-        {menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
+        {!voiced && menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
         {error && <div className="form-error" role="alert"><XCircle size={15} /> {error} <SupportLink topic="Movie Studio" /></div>}<div className="movie-submit-row"><span>{menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : voiced ? copyText("Save & review voices","حفظ ومراجعة الأصوات","پاشەکەوتکردن و پێداچوونەوەی دەنگەکان","保存并审核配音") : t("movie.createQuick")}</button></div>
         </>}
       </section>

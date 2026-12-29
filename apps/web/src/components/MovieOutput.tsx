@@ -41,7 +41,7 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
     <div className={s.heading}><strong>{seconds===undefined?"Applies to new shots":seconds+" seconds"}</strong>
       {!onSeconds && <small>Review voices in Dialogue and add effects in Sound.</small>}</div>
     {onSeconds && <div className={s.presets} role="group" aria-label="Duration presets">{[5,10,15,20,30].map(n=>
-      <button key={n} type="button" disabled={!eligible(menu,{},n,ratio).length} aria-pressed={seconds===n} onClick={()=>onSeconds(n)}>{n}s</button>)}</div>}
+      <button key={n} type="button" disabled={!value.voiceover && !eligible(menu,{},n,ratio).length} aria-pressed={seconds===n} onClick={()=>onSeconds(n)}>{n}s</button>)}</div>}
     <div className={s.heading}><strong>Native resolution</strong><small>{limit>0 && "Up to "+limit+"s per clip"}</small></div>
     <div className={s.buttons} role="group" aria-label="Native resolution">{resolutions.map((resolution,i)=>
       <button type="button" key={resolution} disabled={!allowed.some(o=>o.resolution===resolution)} aria-pressed={value.resolution===resolution}
@@ -64,7 +64,12 @@ export function MovieSettings({menu,value,onChange,seconds,ratio,onSeconds,locke
           {seconds===undefined?"Project default":"One "+seconds+"-second video"} · {names[value.quality]} · {value.resolution==="2160p"?"4K":value.resolution}
           <small>{ratio} · {soundSummary(pack,value)}{menu?.sceneBased?" · Price confirmed after scene review":sale?" · Estimated "+usd(sale):""}</small>
         </div></div>}
-      {menu && !menu.managed && limit>0 && <small>{inLanguage(pack)(
+      {menu && onSeconds && value.voiceover && (!menu.managed || !match) ? <small>{inLanguage(pack)(
+        "Save the brief to test the dialogue. Video rendering is unavailable with these settings.",
+        "احفظ الموجز لتجربة الحوار. إنشاء الفيديو غير متاح بهذه الإعدادات.",
+        "پوختەکە پاشەکەوت بکە بۆ تاقیکردنەوەی دیالۆگ. بەم ڕێکخستنانە دروستکردنی ڤیدیۆ بەردەست نییە.",
+        "保存简介后即可试录对白。当前设置暂不支持生成视频。"
+      )}</small> : menu && !menu.managed && limit>0 && <small>{inLanguage(pack)(
         "You can save these settings for planning only.",
         "يمكنك حفظ هذه الإعدادات للتخطيط فقط.",
         "دەتوانیت ئەم ڕێکخستنانە تەنیا بۆ پلاندانان پاشەکەوت بکەیت.",
@@ -141,6 +146,7 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     setVoiceReady(ready);
     if(!ready)setQuote(undefined);
   },[]);
+  // The output menu controls video checkout only. Dialogue has its own quote and confirmation.
   const routable=menu?.managed && output && eligible(menu,output,project.durationSeconds,project.aspectRatio).length>0;
   const available=routable && (output?.voiceover ? voiceReady : silent);
   const {languagePackId:pack}=useLocale();
@@ -171,11 +177,14 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     {output?.voiceover && <>
       <strong>{inLanguage(pack)("Review your dialogue","راجع الحوار","دیالۆگەکەت بپشکنەوە","检查对白")}</strong>
       <small>{t("Recordings are priced separately. Listen to each full take, approve it and select it for the video. Editing a copy requires new recordings.","للتسجيلات تكلفة منفصلة. استمع إلى كل تسجيل كاملاً واعتمده واختره للفيديو. تعديل نسخة يتطلب تسجيلات جديدة.","تۆمارکردنی دەنگ نرخی جیاوازی هەیە. بە تەواوی گوێ لە هەر دەنگێک بگرە و پەسەندی بکە و بۆ ڤیدیۆکە هەڵیبژێرە. دەستکاری کۆپی پێویستی بە تۆمارکردنی نوێ هەیە.","录音单独计费。请听完每段录音并批准，再选入视频。编辑副本后需重新录音。")}</small>
-      {track ? <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!!routable&&!busy}/>
+      {track ? <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!busy}/>
         : <p role="alert">{t("Reopen your saved brief to load the dialogue.","أعد فتح مشروعك لتحميل الحوار.","پڕۆژەکەت دووبارە بکەرەوە بۆ بارکردنی دیالۆگ.","请重新打开项目加载对白。")}</p>}
     </>}
     {!routable && <small>{!menu?"Checking settings…":output?.voiceover?
-      "Draft saved. Voice recording is paused until this video format is available. You can still listen to voice samples in the brief.":
+      t("Video rendering is unavailable with these settings. You can still test and approve dialogue. Voice recordings are charged separately.",
+        "إنشاء الفيديو غير متاح بهذه الإعدادات. يمكنك تجربة الحوار واعتماده. تُحسب تكلفة التسجيلات الصوتية بشكل منفصل.",
+        "بەم ڕێکخستنانە دروستکردنی ڤیدیۆ بەردەست نییە. دەتوانیت دیالۆگ تاقی بکەیتەوە و پەسەندی بکەیت. تێچووی تۆمارکردنی دەنگ بە جیا هەژمار دەکرێت.",
+        "当前设置暂不支持生成视频。你仍可试录并批准对白。录音单独计费。"):
       "Draft saved. This exact output is not available for rendering."}</small>}
     {available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
       seconds:project.durationSeconds,language:project.language,context:cameraContext(camera,project.additionalInstructions)}} output={output} menu={menu} ratio={project.aspectRatio}

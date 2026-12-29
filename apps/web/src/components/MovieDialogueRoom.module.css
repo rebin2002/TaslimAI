@@ -131,6 +131,8 @@
   background: #0a1925;
 }
 .lineMeta, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.actions > button { min-block-size: 44px; max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
+.actions > .confirmNote { flex-basis: 100%; line-height: 1.5; }
 .lineMeta > bdi { color: #adbfca; font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .spokenText { white-space: pre-wrap; text-align: start; }
 .line p { margin: 0; overflow-wrap: anywhere; }
