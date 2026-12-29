@@ -51,11 +51,14 @@ describe("ProjectsView opener contract", () => {
   const file = source("../components/ProjectsView.tsx");
   it("records the opening control on every path that mounts the form", () => {
     expect(file).toContain("const formOpenerRef = useRef<HTMLElement | null>(null);");
-    expect(file).toContain("function openForm(project?: Project)");
-    expect(file).toContain("formOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;");
+    expect(file).toContain("function openForm(opener: HTMLButtonElement, project?: Project)");
+    expect(file).toContain("formOpenerRef.current = opener;");
     expect(file).toContain("restoreFocusRef={formOpenerRef}");
-    expect(file).toContain("onClick={() => openForm()}");
-    expect(file).toContain("onClick={() => openForm(project)}");
+    // Both creation triggers and the edit action work even when tapping a
+    // button did not move document.activeElement to it.
+    expect(file.match(/onClick=\{\(e\) => openForm\(e.currentTarget\)\}/g)).toHaveLength(2);
+    expect(file).toContain("aria-expanded={formOpen && !editing}");
+    expect(file).toContain("onClick={(e) => openForm(e.currentTarget, project)}");
   });
 });
 
