@@ -122,6 +122,8 @@
 }
 .editor > button, .take > button { justify-self: start; }
 .line {
+  color-scheme: dark;
+  color: #e5f0f2;
   display: grid;
   min-inline-size: 0;
   gap: .75rem;

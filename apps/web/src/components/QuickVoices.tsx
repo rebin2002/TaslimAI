@@ -39,7 +39,10 @@ export function QuickVoices({value,seconds,language,lines,onLines,onChange,locke
    }}/>
    {children}
    {mode==="cast" && <>
-     <p>{t("Choose a sample here. Save your brief to review the voice price, record the script and approve the take before video. The final clip uses your recording. Mouth movements may vary.","اختر عينة ثم احفظ الموجز لمراجعة السعر وتسجيل الجملة واعتمادها قبل الفيديو. سيُستخدم التسجيل المعتمد وقد تختلف حركة الشفاه.","نموونەی دەنگ هەڵبژێرە و پوختەکە پاشەکەوت بکە. نرخەکە ببینە و پێش ڤیدیۆ دەنگەکە پەسەند بکە. جوڵەی لێو لەوانەیە جیاواز بێت.","先试听样音。保存后查看录音费用，生成并确认台词，再制作视频。成片使用已确认的录音，口型可能有差异。")}</p>
+     <p>{t("Preview a sample or choose Generate Voice below to hear your words. Listen to each take, approve it and select it for the video. Mouth movements may vary.",
+       "استمع إلى عينة أو اختر إنشاء الصوت أدناه لسماع كلماتك. استمع إلى كل تسجيل واعتمده واختره للفيديو. قد تختلف حركة الشفاه.",
+       "گوێ لە نموونەیەک بگرە یان لە خوارەوە دروستکردنی دەنگ هەڵبژێرە بۆ بیستنی وشەکانت. گوێ لە هەر تۆمارێک بگرە، پەسەندی بکە و بۆ ڤیدیۆ هەڵیبژێرە. جوڵەی لێو لەوانەیە جیاواز بێت.",
+       "试听样音，或点击下方生成配音，听到自己的台词。逐条听完、批准并选用于视频。口型可能有差异。")}</p>
      {lines.length>12 && <small role="alert">{t(
        "Only the first 12 lines are shown. Shorten the prompt or continue in Full Movie to keep them all.",
        "تظهر أول ١٢ جملة فقط. اختصر الوصف أو تابع في الفيلم الكامل للاحتفاظ بجميع الجمل.",

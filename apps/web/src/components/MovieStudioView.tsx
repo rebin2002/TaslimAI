@@ -167,6 +167,14 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const [provider, setProvider] = useState<MovieProviderReadiness | null>(null);
   const [saved, setSaved] = useState<MovieProject | null>(null);
   const [job, setJob] = useState<GenerationJob | null>(null);
+  const reviewPanel = useRef<HTMLDivElement>(null);
+  const inline = saved?.outputSettings?.voiceover ? saved : null;
+  useEffect(() => {
+    if (inline?.id && mode === "Quick") {
+      reviewPanel.current?.focus({preventScroll:true});
+      reviewPanel.current?.scrollIntoView?.({block:"start",behavior:"instant"});
+    }
+  }, [inline?.id, mode, job?.id]);
   const [error, setError] = useState("");
   const sourceShot=initial?.outputSettings?.voiceover ? initial.scenes[0]?.shots[0]?.id : undefined;
   const [copying,setCopying]=useState(!!sourceShot);
@@ -317,7 +325,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
       }
       return;
     }
-    if (!workspace || starting.current || !shouldSubmitMovieQuickGeneration(working, job)) return;
+    if (saved || !workspace || starting.current || !shouldSubmitMovieQuickGeneration(working, job)) return;
     if(!dialogueReady)return;
     starting.current = true;
     setWorking(true);
@@ -343,7 +351,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
         continuityRules: null,
       });
       setSaved(result.project);
-      window.scrollTo(0,0);
+      if (!result.project.outputSettings?.voiceover) window.scrollTo(0,0);
       setJob(result.job);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("movie.error"));
@@ -364,7 +372,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
 
   // Derived from the same guard createMovie applies, so the control and the handler can never
   // disagree about whether a brief is already generating.
-  const canSubmit = shouldSubmitMovieQuickGeneration(working, job) && dialogueReady;
+  const canSubmit = !saved && shouldSubmitMovieQuickGeneration(working, job) && dialogueReady;
 
   // The quick-result poll reads one frame at a time and every scheduling choice comes from
   // nextMovieQuickPoll, so the loop terminates on a terminal frame, on a detail read that reports
@@ -442,12 +450,18 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job?.id, saved?.id]);
 
-  if (saved) return <QuickMovieResult project={saved} job={job} started={setJob} checked={scopeKey===checked} edit={()=>setSaved(null)} provider={provider} onReset={reset} t={t} />;
+  function editCopy() {
+    setJob(null);
+    setSaved(null);
+    requestAnimationFrame(()=>document.getElementById("quick-line-0")?.focus());
+  }
+
+  if (saved && !inline) return <QuickMovieResult project={saved} job={job} started={setJob} checked={scopeKey===checked} edit={editCopy} provider={provider} onReset={reset} t={t} />;
 
   return <div className="movie-studio-page movie-create-page">
     {mode==="Quick" && <header className="movie-studio-header ui-hero"><div className="movie-studio-header-copy"><div className="movie-breadcrumb"><span>01</span><span className="movie-breadcrumb-line" />{t("movie.eyebrow")}</div><h1>{t("movie.title")}</h1><p>{t("movie.subtitle")}</p></div><div className="movie-header-emblem" aria-hidden="true"><Film size={23} /><span>STORY / MOTION</span></div></header>}
     {mode==="Quick" && workspace && <VideoEditor workspaceId={workspace.id} />}
-    {mode==="Quick" && workspace && <SavedMovies workspaceId={workspace.id} />}
+    {mode==="Quick" && workspace && <SavedMovies key={inline?.id} workspaceId={workspace.id} onNew={inline ? reset : undefined} />}
     <form className={mode==="Full" ? entry.start : "movie-creation-layout"} onSubmit={createMovie}>
       <section className={"movie-brief-card "+entry.briefFields} id="movie-brief-panel" role="tabpanel" aria-labelledby={`movie-mode-tab-${mode.toLowerCase()}`}><div className="movie-card-topline"><span>{t("movie.workspaceEyebrow")}</span><a href="#saved-movies-heading">{t("movieLibrary.saved")}</a></div><div className="movie-mode-switch" role="tablist" aria-label={t("movie.workflowLabel")}><button id="movie-mode-tab-quick" type="button" role="tab" aria-selected={mode === "Quick"} aria-controls="movie-brief-panel" tabIndex={mode === "Quick" ? 0 : -1} ref={(element) => { modeTabRefs.current.Quick = element; }} className={mode === "Quick" ? "is-active" : ""} disabled={working} onClick={() => showWorkspace("Quick",false)} onKeyDown={(event) => handleModeKeyDown(event, "Quick")}><WandSparkles size={17} /><span><strong>{t("movie.quick")}</strong><small>{t("movieBody.quick.oneBrief")}</small></span><Check size={14} className="movie-mode-check" /></button><button id="movie-mode-tab-full" type="button" role="tab" aria-selected={mode === "Full"} aria-controls="movie-brief-panel" tabIndex={mode === "Full" ? 0 : -1} ref={(element) => { modeTabRefs.current.Full = element; }} className={mode === "Full" ? "is-active" : ""} disabled={working} onClick={() => showWorkspace("Full")} onKeyDown={(event) => handleModeKeyDown(event, "Full")}><Clapperboard size={17} /><span><strong>{t("movie.full")}</strong><small>{t("movieBody.quick.planProduction")}</small></span><Check size={14} className="movie-mode-check" /></button></div>
         {mode === "Full" ? <div className={entry.titleOnly}>
@@ -466,6 +480,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
             "在工作区添加故事和设置。创建项目不消耗点数。")}</small>
           {fullError && <div className="form-error" role="alert">{fullError} <SupportLink topic="Movie Studio" /></div>}
         </div> : <>
+        <fieldset className={entry.briefSnapshot} disabled={working || !!inline} aria-label={t("movieBody.quick.brief")}>
         <div className="movie-section-heading"><span className="movie-step-index">01</span><div><p className="section-eyebrow">{t("movie.briefEyebrow")}</p><h2>{t("movieBody.quick.focused")}</h2></div></div>
         <label className="movie-field"><span>{t("movie.titleLabel")}</span><input id="movie-new-brief" dir="auto" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder={t("movie.titlePlaceholder")} maxLength={160} required /></label>
         <label className="movie-field movie-field-large"><span>{t("movie.descriptionLabel")}</span><textarea dir="auto" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder={t("movie.descriptionPlaceholder")} rows={6} maxLength={8000} required /><small>{form.description.length}/8000</small></label>
@@ -477,6 +492,8 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
         <MovieSettings menu={menu} value={output} ratio={form.aspectRatio} locked={working}
           seconds={duration} onSeconds={setLength} onChange={o=>setOutput({...options,quality:o.quality,resolution:o.resolution})}/>
         <CameraMovement value={quickCamera} onChange={setQuickCamera} disabled={working}/>
+        <label className="movie-field"><span>{t("movie.project")}</span><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}><option value="">{t("movie.noProject")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><small>{t("movie.projectHint")}</small></label>
+        <label className="movie-field"><span>{t("movie.instructions")}</span><textarea dir="auto" value={form.additionalInstructions} onChange={(event) => setForm({ ...form, additionalInstructions: event.target.value })} placeholder={t("movie.instructionsPlaceholder")} rows={3} maxLength={8000} /></label>
         <QuickVoices value={output} seconds={duration} language={form.language}
           lines={speakers} onLines={setManual} catalog={catalog??null} locked={working||copying} onChange={chooseOutput}>
           {voiced && catalogDown && <button type="button" onClick={()=>setCatalogDown(false)}>{copyText("Retry loading voices","أعد تحميل الأصوات","دەنگەکان دووبارە باربکەوە","重新加载声音")}</button>}
@@ -496,9 +513,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
           {voiced && <DialogueTiming lines={speakers} seconds={duration} workspace={workspace?.id}
             limit={quickLimit||30} edit={setManual} extend={setLength} full={()=>void continueFull()}/>}
         </QuickVoices>
-        <label className="movie-field"><span>{t("movie.project")}</span><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}><option value="">{t("movie.noProject")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><small>{t("movie.projectHint")}</small></label>
-        <label className="movie-field"><span>{t("movie.instructions")}</span><textarea dir="auto" value={form.additionalInstructions} onChange={(event) => setForm({ ...form, additionalInstructions: event.target.value })} placeholder={t("movie.instructionsPlaceholder")} rows={3} maxLength={8000} /></label>
-        {workspace && <DirectorCheck input={{scope:mode,workspaceId:workspace.id,seconds:duration,prompt:form.description,
+        {workspace && !inline && <DirectorCheck input={{scope:mode,workspaceId:workspace.id,seconds:duration,prompt:form.description,
           context:cameraContext(camera,form.additionalInstructions,...(voiced ? speakers.map(l=>l.name+" ("+l.startMilliseconds+"–"+l.endMilliseconds+" ms) "+l.text) : [])),language:form.language}} menu={menu} output={output} ratio={form.aspectRatio}
           disabled={working} accept={()=>setChecked(scopeKey)}
           onAdvice={answer=>{
@@ -507,7 +522,22 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
           }}
           apply={(seconds,description)=>{setLength(seconds);setForm(f=>({...f,description}));}}/>}
         {!voiced && menu?.managed && selection.length===0 && <small className="movie-field-note">Draft only. Select compatible video settings to render.</small>}
-        {error && <div className="form-error" role="alert"><XCircle size={15} /> {error} <SupportLink topic="Movie Studio" /></div>}<div className="movie-submit-row"><span>{menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")}</span><button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}><Sparkles size={16} /> {working ? t("movie.saving") : voiced ? copyText("Save & review voices","حفظ ومراجعة الأصوات","پاشەکەوتکردن و پێداچوونەوەی دەنگەکان","保存并审核配音") : t("movie.createQuick")}</button></div>
+        </fieldset>
+        {error && <div className="form-error" role="alert"><XCircle size={15} /> {error} <SupportLink topic="Movie Studio" /></div>}
+        {inline ? <div className={entry.inlineReview} ref={reviewPanel} tabIndex={-1}>
+          {!job && !inline.clips.length
+            ? <QuickReview key={inline.id} project={inline} started={setJob} checked={scopeKey===checked} edit={editCopy} inline/>
+            : <QuickPlayback project={inline} job={job} edit={editCopy} reset={reset}/>}
+        </div> : <div className="movie-submit-row">
+          <span>{voiced ? copyText("Saves your brief and shows the voice price here. You pay only after confirmation.",
+            "سيُحفظ الموجز ويظهر سعر الصوت هنا. لا تدفع إلا بعد التأكيد.",
+            "پوختەکەت پاشەکەوت دەکرێت و نرخی دەنگ لێرە دەردەکەوێت. تەنیا دوای پشتڕاستکردنەوە پارە دەدەیت.",
+            "保存简介并在此显示录音价格。确认后才收费。")
+            : menu?.managed ? "Save the brief, then review the price before rendering." : t("movieBody.quick.quickNote")}</span>
+          <button className="primary-button movie-submit" type="submit" disabled={!canSubmit || form.description.trim().length < 3}>
+            <Sparkles size={16} /> {working ? t("movie.saving") : voiced ? copyText("Generate Voice","إنشاء الصوت","دروستکردنی دەنگ","生成配音") : t("movie.createQuick")}
+          </button>
+        </div>}
         </>}
       </section>
       {mode==="Quick" && <aside className="movie-empty-stage"><div className="movie-stage-label"><span>{t("movieBody.quick.preview")}</span><span>00 / 00</span></div><div className="movie-empty-frame"><div className="movie-frame-grid" /><div className="movie-empty-mark"><Film size={30} /><span>{t("movieBody.quick.oneFocused")}</span><small>{t("movieBody.quick.concise")}</small></div></div><div className="movie-stage-footer"><span><span className="movie-status-dot" /> {t("movieBody.quick.ready")}</span><span>{t("movieBody.quick.simple")}</span></div></aside>}
@@ -528,7 +558,24 @@ function QuickMovieResult({ project, job, provider, onReset, t, started,edit,che
   return <div className="movie-studio-page movie-quick-result"><div className="movie-quick-toolbar"><Link href="/create" className="movie-back-link">← {t("movie.backToStudios")}</Link><div><span>{t("movieBody.quick.brief")}</span><strong>{project.title}</strong></div><button type="button" className="movie-refine-button" onClick={onReset}>{t("movieBody.quick.createAnother")}</button></div><div className="movie-quick-layout"><div className="movie-quick-main"><span className="movie-workspace-kicker">{label}</span><h1>{project.title}</h1><p>{project.description}</p>
     {!outputAssetId && !job && !project.clips.length && project.outputSettings && <QuickReview project={project} started={started} edit={edit} checked={checked}/>}
     {edit && !outputAssetId && (status==="failed" || (!job && !project.outputSettings)) && <button type="button" className="movie-workspace-button is-secondary" onClick={edit}>Edit a copy</button>}
+    <QuickPlayback project={project} job={job}/>
+    </div><aside className="movie-quick-inspector"><span className="movie-workspace-kicker">{t("movieBody.quick.brief")}</span><div><span>{t("movie.aspect")}</span><strong>{project.aspectRatio}</strong></div><div><span>{t("movie.duration")}</span><strong>{project.durationSeconds}s</strong></div><div><span>{t("movie.style")}</span><strong>{project.style}</strong></div>{!project.outputSettings && <div className="movie-quick-note"><span className="movie-live-dot" />{isQuickMovieProviderReady(provider) ? t("movieBody.quick.available") : t("movieBody.quick.unavailable")}</div>}</aside></div></div>;
+}
+
+function QuickPlayback({project,job,edit,reset}:{
+  project:MovieProject; job:GenerationJob|null; edit?:()=>void; reset?:()=>void;
+}) {
+  const {t}=useLocale();
+  const status=quickStatus(job);
+  const outputAssetId=readyAsset(project);
+  const label=status==="empty" ? t("movie.briefSaved") : t(`movie.state.${status}`);
+  return <>
     {job && !outputAssetId && <p role="status">{label} · {job.progressPercent ?? 0}%</p>}
     {outputAssetId && <VideoEditor key={outputAssetId} workspaceId={project.workspaceId} assetId={outputAssetId}/>}
-    {outputAssetId ? <div className="movie-quick-video"><video src={assetFileUrl(outputAssetId, true)} controls preload="metadata" aria-label={project.title} /><a href={assetFileUrl(outputAssetId)} className="movie-workspace-button is-primary"><Download size={14} /> {t("movieBody.quick.download")}</a></div> : <div className="movie-quick-empty"><Film size={24} /><strong>{status === "failed" ? t("movieBody.quick.noOutput") : t("movieBody.quick.willAppear")}</strong><p>{status === "failed" ? t("movieBody.quick.failedHint") : t("movieBody.quick.savedHint")}</p></div>}</div><aside className="movie-quick-inspector"><span className="movie-workspace-kicker">{t("movieBody.quick.brief")}</span><div><span>{t("movie.aspect")}</span><strong>{project.aspectRatio}</strong></div><div><span>{t("movie.duration")}</span><strong>{project.durationSeconds}s</strong></div><div><span>{t("movie.style")}</span><strong>{project.style}</strong></div>{!project.outputSettings && <div className="movie-quick-note"><span className="movie-live-dot" />{isQuickMovieProviderReady(provider) ? t("movieBody.quick.available") : t("movieBody.quick.unavailable")}</div>}</aside></div></div>;
+    {outputAssetId ? <div className="movie-quick-video"><video src={assetFileUrl(outputAssetId, true)} controls preload="metadata" aria-label={project.title} /><a href={assetFileUrl(outputAssetId)} className="movie-workspace-button is-primary"><Download size={14} /> {t("movieBody.quick.download")}</a></div> : <div className="movie-quick-empty"><Film size={24} /><strong>{status === "failed" ? t("movieBody.quick.noOutput") : t("movieBody.quick.willAppear")}</strong><p>{status === "failed" ? t("movieBody.quick.failedHint") : t("movieBody.quick.savedHint")}</p></div>}
+    {reset && <div className={entry.row}>
+      {edit && status==="failed" && !outputAssetId && <button type="button" className="movie-workspace-button is-secondary" onClick={edit}>Edit a copy</button>}
+      <button type="button" className="movie-refine-button" onClick={reset}>{t("movieBody.quick.createAnother")}</button>
+    </div>}
+  </>;
 }

@@ -44,7 +44,7 @@ it.each(["planning", "unavailable format", "failed video menu", "pending video m
     if(scenario==="pending video menu") vi.mocked(request).mockReturnValueOnce(new Promise<never>(()=>{}));
     try {
       await act(async()=>root.render(<QuickReview project={movie} checked started={startVideo}/>));
-      expect(button("Review cost")).toBeUndefined();
+      expect(button("Generate Video")).toBeUndefined();
       expect(button("Test dialogue")?.disabled).toBe(false);
       expect(host.textContent).not.toContain("recording is paused");
       await act(async()=>button("Test dialogue")!.click());
@@ -58,7 +58,7 @@ it.each(["planning", "unavailable format", "failed video menu", "pending video m
       expect(api.queueMovieDialogueTake).toHaveBeenCalledTimes(1);
       expect(api.queueMovieDialogueTake).toHaveBeenCalledWith("l",
         {maximumEstimatedUsd:0.004,expectedCastVoiceId:"cast:06"},expect.any(String));
-      expect(button("Review cost")).toBeUndefined();
+      expect(button("Generate Video")).toBeUndefined();
       expect(button("Confirm paid render")).toBeUndefined();
       expect(startVideo).not.toHaveBeenCalled();
       expect(request).toHaveBeenCalledTimes(1);
@@ -91,31 +91,31 @@ it("validates the full timing window and voice of every speaker",()=>{
 });
 
 it("keeps the video quote locked until listening, approval and selection are complete",async()=>{
-  const movie={id:"m",durationSeconds:10,language:"en",mode:"Quick",aspectRatio:"16:9",
+  const movie={id:"m",description:"A pilot speaks.",durationSeconds:10,language:"en",mode:"Quick",aspectRatio:"16:9",
     outputSettings:{voiceover:true,quality:"Standard",audio:false,resolution:"720p"},
     characters:[{id:"actor",castVoiceId:"cast:06"}],scenes:[{shots:[{id:"clip",durationSeconds:10}]}]} as unknown as MovieProject;
   const host=document.createElement("div");
   const root=createRoot(host);
   const button=(label:string)=>Array.from(host.querySelectorAll("button")).find(b=>b.textContent?.includes(label));
   try {
-    await act(async()=>root.render(<QuickReview project={movie} checked started={vi.fn()}/>));
+    await act(async()=>root.render(<QuickReview project={movie} started={vi.fn()}/>));
     expect(host.textContent).toContain("Character voices");
     expect(host.textContent).toContain("Review your dialogue");
     expect(host.textContent).not.toMatch(/eleven|magi[- ]?2|runway/i);
-    expect(button("Review cost")).toBeUndefined();
+    expect(button("Generate Video")).toBeUndefined();
     expect(button("Approve voice take")?.disabled).toBe(true);
     await act(async()=>{host.querySelector("audio")!.dispatchEvent(new Event("ended"));});
     await act(async()=>button("Approve voice take")!.click());
     expect(api.approveMovieDialogueTake).toHaveBeenCalledOnce();
-    expect(button("Review cost")).toBeUndefined();
+    expect(button("Generate Video")).toBeUndefined();
     await act(async()=>button("Select for movie")!.click());
-    expect(button("Review cost")?.disabled).toBe(false);
+    expect(button("Generate Video")?.disabled).toBe(false);
     expect(button("Confirm paid render")).toBeUndefined();
   } finally {await act(async()=>root.unmount());}
 });
 
 it("requires explicit silence even on older automatic-audio drafts before asking for a video quote",async()=>{
-  const movie={id:"m",durationSeconds:10,language:"en",mode:"Quick",aspectRatio:"16:9",
+  const movie={id:"m",description:"A pilot speaks.",durationSeconds:10,language:"en",mode:"Quick",aspectRatio:"16:9",
     outputSettings:{voiceover:false,quality:"Standard",audio:true,resolution:"720p"}} as unknown as MovieProject;
   const host=document.createElement("div");
   const root=createRoot(host);

@@ -132,7 +132,7 @@ export function DirectorCheck({input,menu,output,ratio,apply,accept,onAdvice,dis
   </fieldset>;
 }
 
-export function QuickReview({project,started,edit,checked}:{checked?:boolean;project:MovieProject;started:(job:GenerationJob)=>void;edit?:()=>void}) {
+export function QuickReview({project,started,edit,checked,inline=false}:{inline?:boolean;checked?:boolean;project:MovieProject;started:(job:GenerationJob)=>void;edit?:()=>void}) {
   const output=project.outputSettings;
   const [quote,setQuote]=useState<Quote>();
   const [busy,setBusy]=useState(false);
@@ -149,11 +149,17 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
   // The output menu controls video checkout only. Dialogue has its own quote and confirmation.
   const routable=menu?.managed && output && eligible(menu,output,project.durationSeconds,project.aspectRatio).length>0;
   const available=routable && (output?.voiceover ? voiceReady : silent);
+  // Spoken lines have already passed timing validation. Director advice is optional.
+  const canQuote=available && (output?.voiceover || reviewed);
+  const checkout=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if (canQuote && output?.voiceover) checkout.current?.scrollIntoView?.({block:"center",behavior:"instant"});
+  },[canQuote,output?.voiceover,quote]);
   const {languagePackId:pack}=useLocale();
   const submitting = useRef(false);
   const t = inLanguage(pack);
   async function review(approved?:Quote) {
-    if (busy || submitting.current || !available || !reviewed) return;
+    if (busy || submitting.current || !canQuote) return;
     submitting.current = true;
     setBusy(true);setError("");
     try {
@@ -164,6 +170,9 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     finally {submitting.current = false;setBusy(false);}
   }
   const camera=project.guide?.cameraLanguage;
+  const director=available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
+    seconds:project.durationSeconds,language:project.language,context:cameraContext(camera,project.additionalInstructions)}} output={output} menu={menu} ratio={project.aspectRatio}
+    disabled={busy} accept={()=>setReviewed(true)}/>;
   return <div className={s.review}>
     {camera && <small>{inLanguage(pack)("Camera movement","حركة الكاميرا","جوڵەی کامێرا","镜头运动")} · {cameraSelection(camera,pack).name} · <bdi>{camera}</bdi></small>}
     {output && <strong>{project.durationSeconds}s · {names[output.quality]} · {output.resolution==="2160p"?"4K":output.resolution} · {soundSummary(pack,output)}</strong>}
@@ -176,8 +185,15 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
     </label>}
     {output?.voiceover && <>
       <strong>{inLanguage(pack)("Review your dialogue","راجع الحوار","دیالۆگەکەت بپشکنەوە","检查对白")}</strong>
-      <small>{t("Recordings are priced separately. Listen to each full take, approve it and select it for the video. Editing a copy requires new recordings.","للتسجيلات تكلفة منفصلة. استمع إلى كل تسجيل كاملاً واعتمده واختره للفيديو. تعديل نسخة يتطلب تسجيلات جديدة.","تۆمارکردنی دەنگ نرخی جیاوازی هەیە. بە تەواوی گوێ لە هەر دەنگێک بگرە و پەسەندی بکە و بۆ ڤیدیۆکە هەڵیبژێرە. دەستکاری کۆپی پێویستی بە تۆمارکردنی نوێ هەیە.","录音单独计费。请听完每段录音并批准，再选入视频。编辑副本后需重新录音。")}</small>
-      {track ? <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!busy}/>
+      <small>{inline
+        ? t("Brief saved. Listen to each recording, then approve and select it. Editing a copy requires new recordings.",
+            "حُفظ الموجز. استمع إلى كل تسجيل ثم اعتمده واختره. يتطلب تعديل نسخة تسجيلات جديدة.",
+            "پوختەکە پاشەکەوت کرا. گوێ لە هەر تۆمارێک بگرە، پەسەندی بکە و هەڵیبژێرە. دەستکاری کۆپی پێویستی بە تۆمارکردنی نوێ هەیە.",
+            "简介已保存。逐条听完、批准并选用录音。编辑副本需要重新录音。")
+        : t("Recordings are priced separately. Listen to each full take, approve it and select it for the video. Editing a copy requires new recordings.","للتسجيلات تكلفة منفصلة. استمع إلى كل تسجيل كاملاً واعتمده واختره للفيديو. تعديل نسخة يتطلب تسجيلات جديدة.","تۆمارکردنی دەنگ نرخی جیاوازی هەیە. بە تەواوی گوێ لە هەر دەنگێک بگرە و پەسەندی بکە و بۆ ڤیدیۆکە هەڵیبژێرە. دەستکاری کۆپی پێویستی بە تۆمارکردنی نوێ هەیە.","录音单独计费。请听完每段录音并批准，再选入视频。编辑副本后需重新录音。")}</small>
+      {track ? <fieldset className={s.recording} disabled={busy || !!quote}>
+        <DialogueEditor key={track.id} movie={project} shot={track} onReady={onReady} canRecord={!busy && !quote} offerFirstPrice={inline}/>
+      </fieldset>
         : <p role="alert">{t("Reopen your saved brief to load the dialogue.","أعد فتح مشروعك لتحميل الحوار.","پڕۆژەکەت دووبارە بکەرەوە بۆ بارکردنی دیالۆگ.","请重新打开项目加载对白。")}</p>}
     </>}
     {!routable && <small>{!menu?"Checking settings…":output?.voiceover?
@@ -186,10 +202,8 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
         "بەم ڕێکخستنانە دروستکردنی ڤیدیۆ بەردەست نییە. دەتوانیت دیالۆگ تاقی بکەیتەوە و پەسەندی بکەیت. تێچووی تۆمارکردنی دەنگ بە جیا هەژمار دەکرێت.",
         "当前设置暂不支持生成视频。你仍可试录并批准对白。录音单独计费。"):
       "Draft saved. This exact output is not available for rendering."}</small>}
-    {available && !reviewed && <DirectorCheck input={{workspaceId:project.workspaceId,prompt:project.description,scope:"Quick",
-      seconds:project.durationSeconds,language:project.language,context:cameraContext(camera,project.additionalInstructions)}} output={output} menu={menu} ratio={project.aspectRatio}
-      accept={()=>setReviewed(true)}/>}
-    {reviewed && available && <div className={s.row}>
+    {!output?.voiceover && director}
+    {canQuote && <div ref={checkout} className={output?.voiceover ? s.checkout : s.row} aria-live="polite" aria-busy={busy}>
       {quote?<><div><strong>{t("One video · maximum","فيديو واحد · الحد الأقصى","یەک ڤیدیۆ · زۆرترین تێچوو","一个视频 · 费用上限")} <bdi dir="ltr">{usd(quote.maximumUsd)}</bdi></strong>
           <small>{t("Maximum charge for this clip in USD. Voice takes are priced separately.","الحد الأعلى لتكلفة هذا المقطع بالدولار. التسجيلات الصوتية تُحسب بشكل منفصل.","زۆرترین تێچووی ئەم کلیپە بە دۆلار. تۆماری دەنگ بە جیا هەژمار دەکرێت.","此片段的最高费用以美元计。录音单独计费。")} <a href="/account/billing" target="_blank" rel="noreferrer">{t("View balance","عرض الرصيد","بینینی باڵانس","查看余额")}</a></small>
           {quote.scene && <small>{t("Detected scene","المشهد المكتشف","دیمەنی دۆزراوە","识别的场景")} · {quote.scene}</small>}
@@ -199,10 +213,23 @@ export function QuickReview({project,started,edit,checked}:{checked?:boolean;pro
             "تۆمارە پەسەندکراوەکەت بۆ هاوکاتکردنی جوڵەی لێو دەنێردرێت بۆ خزمەتگوزاریی ڤیدیۆ. دوای ڕێندەرکردن کاتەکە بپشکنەوە.",
             "已确认的录音将发送至视频服务以同步口型。渲染后请检查同步效果。"
           )}</small>}</div>
-        <button type="button" className={s.action} disabled={busy} onClick={()=>void review(quote)}>{t("Confirm paid render","تأكيد إنتاج الفيديو المدفوع","پشتڕاستکردنەوەی ڕێندەری بەرامبەر پارە","确认付费生成")}</button>
+        <button type="button" className={s.generate} disabled={busy} onClick={()=>void review(quote)}>{t("Confirm paid render","تأكيد إنتاج الفيديو المدفوع","پشتڕاستکردنەوەی ڕێندەری بەرامبەر پارە","确认付费生成")}</button>
         <button type="button" disabled={busy} onClick={()=>setQuote(undefined)}>{t("Cancel","إلغاء","هەڵوەشاندنەوە","取消")}</button></>
-        :<button type="button" className={s.action} disabled={busy} onClick={()=>void review()}><Clapperboard size={16}/>{t("Review cost","مراجعة التكلفة","پێداچوونەوە بە تێچوو","查看费用")}</button>}
+        :output?.voiceover ? <>
+          <button type="button" className={s.generate} disabled={busy} onClick={()=>void review()}>
+            {busy ? <LoaderCircle size={18}/> : <Clapperboard size={18}/>}
+            {t("Generate Video","إنشاء الفيديو","دروستکردنی ڤیدیۆ","生成视频")}
+          </button>
+          <small>{t("Review the price here before you pay. Your selected voices will be used.",
+            "راجع السعر هنا قبل الدفع. سنستخدم الأصوات التي اخترتها.",
+            "پێش پارەدان لێرە نرخەکە بپشکنە. دەنگە هەڵبژێردراوەکانت بەکاردێن.",
+            "付款前在此查看价格。视频将使用所选的配音。")}</small>
+        </> :<button type="button" className={s.action} disabled={busy} onClick={()=>void review()}><Clapperboard size={16}/>{t("Review cost","مراجعة التكلفة","پێداچوونەوە بە تێچوو","查看费用")}</button>}
     </div>}
+    {output?.voiceover && director && !quote && <details className={s.advice}>
+      <summary>{t("AI Director Check (optional)","فحص المخرج الذكي (اختياري)","پشکنینی دەرهێنەری زیرەک (ئارەزوومەندانە)","AI 导演检查（可选）")}</summary>
+      {director}
+    </details>}
     {edit && <button type="button" disabled={busy} onClick={edit}>{t("Edit a copy","تعديل نسخة","دەستکاری کۆپییەک","编辑副本")}</button>}
     {error && <p role="alert" className={s.warn}>{error} <SupportLink topic="Movie Studio" /></p>}
   </div>;
