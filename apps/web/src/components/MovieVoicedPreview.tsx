@@ -9,16 +9,16 @@ import { loadPreviewVoices, MoviePreviewAudio, type PreviewVoiceCue } from "@/li
 import { useLocale } from "./LocaleProvider";
 import styles from "./MovieDialogueRoom.module.css";
 
-export function MovieVoicedPreview({ picture, lines }: { picture: string; lines: MovieDialogueLine[] }) {
+export function MovieVoicedPreview({ picture, lines, mixed }: { picture: string; lines: MovieDialogueLine[]; mixed?:boolean }) {
   const cues = lines.filter(line => line.selectedTakeId).map(line => ({
     asset: line.takes.find(take => take.id === line.selectedTakeId)?.assetId ?? null,
     start: line.startMilliseconds / 1000,
     end: line.endMilliseconds / 1000,
   }));
-  return <PreviewPlayer key={JSON.stringify([picture, cues])} picture={picture} cues={cues} />;
+  return <PreviewPlayer key={JSON.stringify([picture, cues, mixed])} picture={picture} cues={cues} mixed={mixed} />;
 }
 
-function PreviewPlayer({ picture, cues }: { picture: string; cues: PreviewVoiceCue[] }) {
+function PreviewPlayer({ picture, cues, mixed }: { picture: string; cues: PreviewVoiceCue[]; mixed?:boolean }) {
   const { locale, languagePackId } = useLocale();
   const label = (key: Parameters<typeof movieDialogueLabel>[1]) => movieDialogueLabel(languagePackId === "zh-CN" ? "zh-CN" : locale, key);
   const player = useRef<HTMLVideoElement>(null);
@@ -67,7 +67,14 @@ function PreviewPlayer({ picture, cues }: { picture: string; cues: PreviewVoiceC
     setPlayFailed(false);
     try {
       // Start both clocks in this click. Native video controls alone may only unlock the picture.
-      const track = (audio.current ??= new MoviePreviewAudio(new AudioContext(), score, buffers));
+      if (!audio.current) {
+        const context = new AudioContext();
+        // This player auditions editable takes. The separate shot player plays
+        // the baked mix. Never play the previously rendered dialogue twice.
+        if (mixed) context.createMediaElementSource(video);
+        audio.current = new MoviePreviewAudio(context, score, buffers);
+      }
+      const track = audio.current;
       track.context.onstatechange = () => {
         if (audio.current === track && track.context.state !== "running" && !video.paused) failPlayback(video);
       };

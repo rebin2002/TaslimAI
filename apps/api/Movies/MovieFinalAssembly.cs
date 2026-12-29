@@ -50,12 +50,15 @@ public static class MovieFinalAssemblyQcStatuses
     public const string ReviewRequired = "ReviewRequired";
 }
 
+public sealed record MovieExportSound(bool ActionEffects, string? Ambience);
+
 public sealed class MovieFinalAssemblyRequest
 {
     public string ResolutionProfile { get; set; } = MovieFinalAssemblyProfiles.Uhd4K;
     public IReadOnlyList<MovieAssemblyTimelineItemRequest> Timeline { get; set; } = [];
     public IReadOnlyList<MovieAssemblyAudioMixInputRequest> AudioMixInputs { get; set; } = [];
     public bool IncludeSelectedDialogue { get; set; } = true;
+    public MovieExportSound? Sound { get; set; }
     public bool IncludeApprovedSoundtrackCues { get; set; }
     public MovieAssemblyCaptionsRequest Captions { get; set; } = new();
 }
@@ -94,6 +97,8 @@ public sealed record MovieAssemblyTimelineItem(
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<MovieAssemblyDialogueCue>? Dialogue { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public MovieLayerMix? Sound { get; init; }
 }
 
 public sealed record MovieAssemblyDialogueCue(Guid TakeId, Guid AssetId, int StartMilliseconds, int EndMilliseconds);
@@ -211,6 +216,9 @@ public sealed class MovieFinalAssemblyService(
             .Include(item => item.MovieClip).ThenInclude(item => item!.Asset).ThenInclude(item => item!.StoredFile)
             .Where(item => timelineTakeIds.Contains(item.Id) && item.MovieShot.Scene.MovieProjectId == movieProjectId)
             .ToDictionaryAsync(item => item.Id, cancellationToken);
+        if (request.Sound != null && (movie.Mode != MovieProjectModes.Full ||
+            request.Sound.Ambience is not (null or "room" or "street" or "wind" or "rain")))
+            throw new MovieFinalAssemblyValidationException("ASSEMBLY_SOUND_INVALID", "Choose a valid background sound.");
         var canonicalTimeline = new List<MovieAssemblyTimelineItem>(timelineTakeIds.Length);
         for (var index = 0; index < timelineTakeIds.Length; index++)
         {
@@ -227,17 +235,24 @@ public sealed class MovieFinalAssemblyService(
                 throw new MovieFinalAssemblyValidationException("ASSEMBLY_TIMELINE_SOURCE_UNAVAILABLE", "Every selected take must have a ready video asset.");
             var supplied = requestedTimeline.Count == 0 ? null : requestedTimeline[index];
             ValidateTrim(supplied?.InPointSeconds ?? 0m, supplied?.OutPointSeconds);
+            var mix = MovieLayerMix.ForShot(movie, shot);
+            if (request.Sound is { } sound)
+                mix = new(request.IncludeSelectedDialogue, sound.Ambience,
+                    sound.ActionEffects ? MovieActionAudio.Classify(MovieLayerMix.Directions(shot)) : null);
+            else if (mix == null && movie.Mode == MovieProjectModes.Full)
+                mix = MovieLayerMix.Rendered(sourceAsset.MetadataJson);
+            if (mix != null && !request.IncludeSelectedDialogue) mix = mix with { Voices = false };
             canonicalTimeline.Add(new(
                 take.Id,
                 sourceAsset.Id,
                 index,
                 supplied?.InPointSeconds ?? 0m,
                 supplied?.OutPointSeconds,
-                take.MovieClip?.ContinuitySnapshotHash));
+                take.MovieClip?.ContinuitySnapshotHash) { Sound = mix });
         }
 
         var requestedAudioInputs = request.AudioMixInputs ?? [];
-        if (request.IncludeSelectedDialogue)
+        if (request.IncludeSelectedDialogue && canonicalTimeline.Any(i => i.Sound?.Voices != false))
         {
             var explicitDialogue = requestedAudioInputs.Select(i => i.AssetId).ToHashSet();
             await AttachSelectedDialogueAsync(movie, takes, canonicalTimeline, explicitDialogue, cancellationToken);
@@ -960,9 +975,10 @@ public sealed class MovieFinalAssemblyService(
         var byClip = rows.Where(r => r.MovieClipId.HasValue).ToLookup(r => r.MovieClipId!.Value);
         for (var i = 0; i < timeline.Count; i++)
         {
+            if (timeline[i].Sound is { Voices: false }) continue;
             var picture = pictures[timeline[i].TakeId];
             var cues = byShot[picture.MovieShotId].Concat(byClip[picture.MovieClipId.GetValueOrDefault()])
-                .Where(r => !explicitAudio.Contains(r.Take!.AssetId!.Value))
+                .Where(r => !explicitAudio.Contains(r.Take!.AssetId!.Value)).DistinctBy(r => r.Take!.Id)
                 .Select(r => new MovieAssemblyDialogueCue(r.Take!.Id, r.Take.AssetId!.Value, r.StartMilliseconds, r.EndMilliseconds)).ToArray();
             if (cues.Length > 0) timeline[i] = timeline[i] with { Dialogue = cues };
         }
@@ -1185,7 +1201,7 @@ public static class FfmpegMovieFinalAssemblyCommandBuilder
         foreach (var item in request.Contract.Timeline)
         {
             if (!request.SourcePaths.TryGetValue(item.AssetId, out var path)) throw new MovieFinalAssemblyExecutionException("ASSEMBLY_SOURCE_PATH_MISSING");
-            if (item.Dialogue is { Count: > 0 } && (request.VoicedTakePaths == null || !request.VoicedTakePaths.TryGetValue(item.TakeId, out path)))
+            if ((item.Dialogue is { Count: > 0 } || item.Sound != null) && (request.VoicedTakePaths == null || !request.VoicedTakePaths.TryGetValue(item.TakeId, out path)))
                 throw new MovieFinalAssemblyExecutionException("ASSEMBLY_DIALOGUE_MISSING");
             args.Add("-i"); args.Add(path);
         }
@@ -1229,7 +1245,8 @@ public static class FfmpegMovieFinalAssemblyCommandBuilder
             // Some generated MP4s have only a video stream. Never address a
             // nonexistent [i:a] pad: synthesize *bounded* timeline-length
             // silence only for those clips, preserving audio from other clips.
-            if (!probe.HasAudio && item.Dialogue is not { Count: > 0 })
+            if (item.Dialogue is not { Count: > 0 } && (item.Sound is { } layers
+                ? layers.Ambience == null && layers.Actions == null : !probe.HasAudio))
             {
                 var clipDuration = (item.OutPointSeconds ?? probe.DurationSeconds) - item.InPointSeconds;
                 if (clipDuration <= 0m || clipDuration > 86_400m)
@@ -1384,18 +1401,26 @@ public sealed class FfmpegMovieFinalAssemblyExecutor(IOptions<MovieFinalAssembly
             // audio presence from a file extension or an assumed provider.
             var videoProbes = await ProbeVideoSourcesAsync(request, cancellationToken);
             var voiced = new Dictionary<Guid, string>();
-            foreach (var item in request.Contract.Timeline.Where(i => i.Dialogue is { Count: > 0 }))
+            foreach (var item in request.Contract.Timeline.Where(i => i.Sound != null || i.Dialogue is { Count: > 0 }))
             {
                 var probe = videoProbes[item.AssetId];
                 var path = request.SourcePaths[item.AssetId];
-                var hasAudio = probe.HasAudio;
-                // Bound the number of open audio inputs even for densely scripted shots.
-                foreach (var group in item.Dialogue!.Chunk(24))
+                // A managed shot may already contain all three layers. Rebuild once
+                // from its picture, so changed voices and export mutes never double.
+                var hasAudio = item.Sound == null && probe.HasAudio;
+                var ambient = item.Sound?.Ambience;
+                var actions = item.Sound?.Actions is { } plan
+                    ? await MovieActionAudio.RenderAsync(this, path, probe.DurationSeconds, plan, directory, cancellationToken)
+                    : null;
+                // Bound open inputs. Add ambience and action audio only on pass one.
+                foreach (var group in (item.Dialogue ?? []).Chunk(24).DefaultIfEmpty([]))
                 {
                     var output = Path.Combine(directory, $"{Guid.NewGuid():N}.mp4");
-                    var arguments = MovieDialogueDub.Build(path, hasAudio, probe.DurationSeconds, group, request.SourcePaths, output);
+                    var arguments = MovieDialogueDub.Build(path, hasAudio, probe.DurationSeconds, group, request.SourcePaths, output, ambient, actions);
                     await RunFfmpegAsync(arguments, cancellationToken);
-                    if (hasAudio && path != request.SourcePaths[item.AssetId]) File.Delete(path);
+                    if (actions != null) File.Delete(actions);
+                    actions = ambient = null;
+                    if (path != request.SourcePaths[item.AssetId]) File.Delete(path);
                     path = output;
                     hasAudio = true;
                 }

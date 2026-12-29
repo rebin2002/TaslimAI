@@ -159,7 +159,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const [catalogDown,setCatalogDown]=useState(false);
   const [director,setDirector]=useState<{source:string;lines:Excerpt[]}>();
   const [confirmed,setConfirmed]=useState("");
-  const [silentSource,setSilentSource]=useState("");
+  const [mutedVoices,setMutedVoices]=useState(initial?.outputSettings?.voiceover===false);
   const fullTransfer=useRef<string | null>(null);
   const modeTabRefs = useRef<Record<MovieMode, HTMLButtonElement | null>>({ Quick: null, Full: null });
   const [projects, setProjects] = useState<Project[]>([]);
@@ -204,7 +204,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
     setConfirmed("");
   }
   const hasVoice=!!found.length || !!speakers.length;
-  const voiced=mode==="Quick" && silentSource!==source && (!!options.voiceover || hasVoice);
+  const voiced=mode==="Quick" && !mutedVoices && (!!options.voiceover || hasVoice);
   const output={...options,voiceover:voiced,audio:false};
   const needsVoiceList=!!found.length || voiced;
   useEffect(()=>{
@@ -224,8 +224,8 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
         (!l.dialect || catalog.dialects?.[l.language]?.includes(l.dialect)))));
   const quickLimit = Math.min(30,Math.max(0,...(menu?.options.map(item=>item.maximum)??[])));
   function chooseOutput(next:Output) {
-    if(next.voiceover!==output.voiceover){
-      setSilentSource(next.voiceover?"":source);
+    if(next.voiceover!==output.voiceover || (!next.voiceover && next.actionEffects===false && next.ambience===null)){
+      setMutedVoices(!next.voiceover);
       setConfirmed("");
     }
     setOutput({...next,audio:false});
@@ -253,7 +253,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
       await api.saveFullMovieSettings(id,{...current,description:form.description,style:form.style,
         language:form.language,aspectRatio:form.aspectRatio,projectId:form.projectId||null,
         durationSeconds:Math.max(duration,requiredSeconds(speakers)),additionalInstructions:extra||null,
-        soundAndNarration:notes,cameraLanguage:camera,outputSettings:null});
+        soundAndNarration:notes,cameraLanguage:camera,outputSettings:{...output,independentSound:true}});
       router.push('/create/movie/'+id+'/overview');
     } catch(cause) {
       setError(cause instanceof Error?cause.message:t("movie.error"));
@@ -352,7 +352,7 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
 
   function reset() {
     setQuickCamera(""); setManual(null); setChecked(""); setOutput(defaults);
-    setConfirmed("");setSilentSource("");setDirector(undefined);fullTransfer.current=null;
+    setConfirmed("");setMutedVoices(false);setDirector(undefined);fullTransfer.current=null;
     setSaved(null);
     setJob(null);
     setError("");

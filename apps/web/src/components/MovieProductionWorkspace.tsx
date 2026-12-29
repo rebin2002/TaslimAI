@@ -1,5 +1,7 @@
 "use client";
 
+import { soundSummary } from "./movieSoundLabels";
+import { fullSound } from "./MovieSoundLayers";
 import { DirectorCheck, MovieSettings, useMovieOptions } from "./MovieOutput";
 import { defaults, eligible, type Menu, type Output } from "@/lib/movieOutput";
 import { MovieShotDirections } from "./MovieShotDirections";
@@ -96,7 +98,7 @@ function confirmationCopy(key: string, t: (key: string) => string) {
 }
 
 export function MovieProductionWorkspace({ project, accountId, completionPercent, onRefresh, onTarget, cost = null, adapter = createApiAdapter() }: { onTarget?: (sceneId: string | null, shotId: string | null) => void; accountId?: string; project: MovieProject; completionPercent: number; onRefresh: () => Promise<MovieProject | void>; cost?: MovieOverviewCost | null; adapter?: MovieProductionWorkspaceAdapter }) {
-  const { locale, t } = useLocale();
+  const { locale, t, languagePackId } = useLocale();
   const menu = useMovieOptions();
   const [overrides, setOverrides] = useState<Record<string,Output>>({});
   const submitRender = useMovieRenderOperation(accountId, project);
@@ -264,7 +266,7 @@ export function MovieProductionWorkspace({ project, accountId, completionPercent
           afterRefresh: (receipt, refreshed) => { submitRender.reconcile(target, receipt, refreshed); },
           title: t(retry ? "movieBody.production.confirmRetry" : "movieBody.production.confirmPass"),
           detail: t("movieBody.production.renderQuoteDetail", { resolution: intent.targetResolution, quality: menu?.managed ? (intent.qualityTier==="Fast"?"Preview":intent.qualityTier==="Cinematic"?"Pro":"Standard") : intent.qualityTier })
-            + (approvedAudio ? " · Silent picture with approved voices in preview and export" : menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + (!renderQuote.economyRender && preview.checks?.find(c => c.key === "scene_route")?.detail
+            + (project.outputSettings?.independentSound ? " · " + soundSummary(languagePackId, {...project.outputSettings,voiceover:!!approvedAudio}) : approvedAudio ? " · Silent picture with approved voices in preview and export" : menu?.managed ? (intent.generateAudio ? " · With audio" : " · Silent") : "") + (!renderQuote.economyRender && preview.checks?.find(c => c.key === "scene_route")?.detail
               ? " · " + preview.checks.find(c => c.key === "scene_route")?.detail : "") + legacyNotice,
         });
       };
@@ -446,7 +448,7 @@ function ProductionShotCard({ menu, settings, change, movie, item, busyKey, subm
     {sourceStoryboard && <MovieSourceFrameControls movie={movie} item={item} disabled={Boolean(busyKey)}
       onAction={onAction} adapter={adapter} />}
     {useProfiles && !pendingSubmission && (!item.render || renderFailed || recoveredTake || renderCancelled) && <>
-      <MovieSettings menu={menu} value={settings} onChange={change} seconds={seconds} ratio={movie.aspectRatio} locked={Boolean(busyKey)}/>
+      <MovieSettings menu={menu} value={fullSound(settings)} onChange={change} seconds={seconds} ratio={movie.aspectRatio} locked={Boolean(busyKey)}/>
       <DirectorCheck input={timingInput} menu={menu} output={settings} ratio={movie.aspectRatio}
         disabled={Boolean(busyKey)} accept={()=>setChecked(checkKey)}/>
     </>}

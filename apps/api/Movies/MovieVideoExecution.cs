@@ -883,12 +883,15 @@ public sealed class MovieVideoGenerationJobHandler(
                     request = request with { SourceImageUri = image };
                 }
                 // A legacy draft must never send an automatic speech request.
-                if (input.GenerateAudio)
+                if (input.GenerateAudio || (input.ProductionDialogue != null && !approvedProduction) ||
+                    (input.SoundLayers != null && (assembly == null || frameAssets == null || frameStorage == null)))
                     throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
                 if (input.Operation == MovieStudioOperations.QuickMovie && clip.MovieProject.OutputSettingsJson != null)
                 {
                     var plan = JsonSerializer.Deserialize<MovieOutputSettings>(clip.MovieProject.OutputSettingsJson);
-                    if (plan is not { Valid: true } || plan.Voiceover != (input.QuickDialogue is { Length: > 0 })
+                    if (plan is not { Valid: true } || (input.SoundLayers != null && input.SoundLayers !=
+                        MovieLayerMix.From(plan, clip.MovieProject.Description + " " + clip.MovieProject.AdditionalInstructions))
+                        || plan.Voiceover != (input.QuickDialogue is { Length: > 0 })
                         || frameAssets == null || frameStorage == null || assembly == null)
                         throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
                 }
@@ -904,13 +907,18 @@ public sealed class MovieVideoGenerationJobHandler(
                     approvedCues = speech.Cues;
                 }
                 // Legacy picture-only jobs can precede audio editing. Recheck all production renders and cast-bound jobs.
-                if (input.MovieShotId is Guid spokenShot && (approvedProduction || input.GenerateAudio ||
+                if (input.MovieShotId is Guid spokenShot && (approvedProduction || input.SoundLayers != null || input.GenerateAudio ||
                     input.SpeechRevision != null || await MovieSpeech.HasCastAsync(db, spokenShot, input.MovieProjectId, cancellationToken)))
                 {
                     var spoken = await db.MovieShots.AsNoTracking().Include(s => s.Scene).ThenInclude(s => s.MovieProject)
                         .SingleOrDefaultAsync(s => s.Id == spokenShot && s.Scene.MovieProjectId == input.MovieProjectId, cancellationToken);
                     if (spoken == null) throw MovieApprovedRenderFrame.Missing();
-                    var speech = await MovieSpeech.ReviewAsync(db, spoken, cancellationToken);
+                    var layers = approvedProduction || input.SoundLayers != null
+                        ? MovieLayerMix.ForShot(spoken.Scene.MovieProject, spoken) : null;
+                    var speech = await MovieLayerMix.PerformanceAsync(db, spoken, layers, cancellationToken);
+                    if (layers != input.SoundLayers || (layers != null &&
+                        !(speech.Cues ?? []).SequenceEqual(input.ProductionDialogue ?? [])))
+                        throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
                     if (speech.Error != null || speech.Revision != input.SpeechRevision || (speech.NativeApproved && !input.GenerateAudio))
                         throw new MovieVideoProviderException("DIALOGUE_APPROVAL_REQUIRED", false);
                     // Avoid a second voice in the bed when preview and assembly mix in the selected assets.
@@ -1013,10 +1021,13 @@ public sealed class MovieVideoGenerationJobHandler(
                 throw new MovieVideoProviderOutputException(usage, exception);
             }
             var timing = "off";
-            if (input.SyncDialogue is { } synced && executionProvider.Key == "sand" && assembly != null &&
+            // Only an owner-authorized reference is sent off-site. Other routes
+            // compare the finished picture to the approved take on this worker.
+            var dialogue = input.QuickDialogue ?? input.ProductionDialogue;
+            if ((input.SyncDialogue ?? dialogue) is { Length: > 0 and <= 24 } synced && assembly != null &&
                 frameAssets != null && frameStorage != null)
             {
-                timing = "reference";
+                timing = input.SyncDialogue != null ? "reference" : "script";
                 try
                 {
                     referenceAudio ??= await MovieVoiceTiming.ReferenceAsync(job.CreatedByUserId, clip.MovieProject,
@@ -1030,16 +1041,17 @@ public sealed class MovieVideoGenerationJobHandler(
                     logger.LogWarning("Picture timing skipped for job {JobId} ({Reason})", job.Id, ex.GetType().Name);
                 }
             }
-            if (input.Operation == MovieStudioOperations.QuickMovie &&
-                (input.QuickDialogue != null || clip.MovieProject.OutputSettingsJson != null))
+            if (input.SoundLayers != null || (input.Operation == MovieStudioOperations.QuickMovie &&
+                (input.QuickDialogue != null || clip.MovieProject.OutputSettingsJson != null)))
             {
                 try
                 {
-                    var cues = input.QuickDialogue ?? [];
+                    var cues = dialogue ?? [];
                     if (cues.Length > 24 || frameAssets == null || frameStorage == null || assembly == null)
                         throw new MovieVideoProviderOutputException();
                     output = await QuickMovieSpeech.MixAsync(output, cues, clip.MovieProject, frameAssets,
-                        frameStorage, assembly.Value, settings.MaxOutputBytes, cancellationToken);
+                        frameStorage, assembly.Value, settings.MaxOutputBytes, cancellationToken,
+                        input.SoundLayers, input.DurationSeconds, job.CreatedByUserId);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -1053,6 +1065,7 @@ public sealed class MovieVideoGenerationJobHandler(
                 contentType = output.ContentType,
                 durationSeconds = output.DurationSeconds,
                 voiceTiming = timing,
+                movieSoundLayers = input.SoundLayers,
                 referenceImageApplied = input.ApprovedFrameAssetId.HasValue || !string.IsNullOrWhiteSpace(input.SourceImageUri),
                 unsupportedFeatures = new[] { "continuation" },
             });

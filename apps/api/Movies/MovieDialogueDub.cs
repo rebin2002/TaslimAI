@@ -5,7 +5,7 @@ namespace Taslim.Api.Movies;
 public static class MovieDialogueDub
 {
     public static IReadOnlyList<string> Build(string picture, bool hasAudio, decimal duration, IReadOnlyList<MovieAssemblyDialogueCue> cues,
-        IReadOnlyDictionary<Guid, string> paths, string output, string? ambience = null)
+        IReadOnlyDictionary<Guid, string> paths, string output, string? ambience = null, string? actionPcm = null)
     {
         var args = new List<string> { "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", picture };
         var seconds = duration.ToString(CultureInfo.InvariantCulture);
@@ -21,7 +21,7 @@ public static class MovieDialogueDub
             _ => throw new MovieFinalAssemblyExecutionException("ASSEMBLY_DIALOGUE_INVALID")
         };
         if (ambience != null) bed += ",aformat=channel_layouts=stereo,afade=t=in:d=0.15";
-        if (!hasAudio && cues.Count == 0 && ambience == null)
+        if (!hasAudio && cues.Count == 0 && ambience == null && actionPcm == null)
         {
             args.AddRange(["-map", "0:v:0", "-c:v", "copy", "-an", "-t", seconds, output]);
             return args;
@@ -40,7 +40,14 @@ public static class MovieDialogueDub
             filters.Add($"[{i + 1}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={window},asetpts=PTS-STARTPTS,adelay={delay}:all=1{label}");
             labels.Add(label);
         }
-        filters.Add($"{string.Concat(labels)}amix=inputs={labels.Count}:duration=first:normalize=0[mix]");
+        if (actionPcm != null)
+        {
+            args.AddRange(["-f","s16le","-ar","24000","-ac","1","-i",actionPcm]);
+            filters.Add($"[{cues.Count+1}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[actions]");
+            labels.Add("[actions]");
+        }
+        var limiter = labels.Count > 1 ? ",alimiter=limit=0.96:level=false:latency=true" : "";
+        filters.Add($"{string.Concat(labels)}amix=inputs={labels.Count}:duration=first:normalize=0{limiter}[mix]");
         args.AddRange(["-filter_complex", string.Join(';', filters), "-map", "0:v:0", "-map", "[mix]", "-c:v", "copy", "-c:a", "aac", "-t", seconds, output]);
         return args;
     }

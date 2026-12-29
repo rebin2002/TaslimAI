@@ -150,7 +150,7 @@ public static class MovieProductionQuoteFingerprint
         MovieProductionAdaptivePlan plan,
         MovieGenerationCostEstimate estimate,
         bool legacyProviderQuote = false, Guid? approvedFrameId = null, string? shotPrompt = null,
-        decimal markupPercent = 30m, Guid? routingRevision = null, bool generateAudio = false, string? speechRevision = null)
+        decimal markupPercent = 30m, Guid? routingRevision = null, bool generateAudio = false, string? speechRevision = null, MovieLayerMix? soundLayers = null)
     {
         if (string.IsNullOrWhiteSpace(providerKey)
             || string.IsNullOrWhiteSpace(modelKey)
@@ -202,6 +202,9 @@ public static class MovieProductionQuoteFingerprint
         if (speechRevision != null)
             providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
                 new { providerFingerprint, speechRevision }))).ToLowerInvariant();
+        if (soundLayers != null)
+            providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { providerFingerprint, soundLayers }))).ToLowerInvariant();
         if (generateAudio)
             providerFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
                 new { providerFingerprint, generateAudio }))).ToLowerInvariant();
@@ -330,7 +333,8 @@ public sealed class MovieProductionPreflightService(
         var plan = MovieProductionAdaptivePlanBuilder.Build(shot, request.TargetResolution, request.QualityTier);
         var selectedDuration = shot.DurationSeconds ?? shot.Scene.DurationSeconds
             ?? Math.Min(shot.Scene.MovieProject.DurationSeconds, 60);
-        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        var layers = MovieLayerMix.ForShot(shot.Scene.MovieProject, shot);
+        var speech = await MovieLayerMix.PerformanceAsync(db, shot, layers, cancellationToken);
         var sceneKind = MovieSceneRouting.Shot(shot, speech);
         var route = routes == null ? MovieEconomyRender.Fallback(configuredProvider, plan, request.EconomyRender)
             : await routes.SelectAsync(configuredProvider, plan, selectedDuration, shot.Scene.MovieProject.AspectRatio,
@@ -455,7 +459,7 @@ public sealed class MovieProductionPreflightService(
             ? MovieProductionQuoteFingerprint.Create(
                 shot.Id, request.SourceProductionVersionId, shot.Scene.MovieProject.AspectRatio,
                 selectedDuration, provider.Key, providerModelKey, plan, estimate, approvedFrameId: approvedFrameId, shotPrompt: providerText,
-                markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio, speechRevision: speech.Revision)
+                markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio, speechRevision: speech.Revision, soundLayers: layers)
             : null;
         var quoteWasProvided = request.ExpectedMaximumAmountUsd.HasValue
             || !string.IsNullOrWhiteSpace(request.ExpectedQuoteFingerprint);

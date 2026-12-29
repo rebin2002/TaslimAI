@@ -183,7 +183,8 @@ public sealed class MovieProductionGenerationOrchestrator(
         // not the total movie duration. Fail before cost preflight, continuity
         // persistence, clip/job creation or any usage reservation.
         var plan = BuildPlan(shot, request);
-        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        var layers = MovieLayerMix.ForShot(shot.Scene.MovieProject, shot);
+        var speech = await MovieLayerMix.PerformanceAsync(db, shot, layers, cancellationToken);
         var sceneKind = MovieSceneRouting.Shot(shot, speech);
         var route = routes == null ? MovieEconomyRender.Fallback(configuredProvider, plan, request.EconomyRender)
             : await routes.SelectAsync(configuredProvider, plan, durationSeconds, shot.Scene.MovieProject.AspectRatio,
@@ -300,7 +301,7 @@ public sealed class MovieProductionGenerationOrchestrator(
             providerModelKey,
             plan,
             estimate, approvedFrameId: approvedFrameId, shotPrompt: quotedPrompt,
-            markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio, speechRevision: speech.Revision);
+            markupPercent: route.Markup, routingRevision: route.Revision, generateAudio: request.GenerateAudio, speechRevision: speech.Revision, soundLayers: layers);
         if (priceIntent is null || !MovieProductionQuoteFingerprint.Matches(
                 priceIntent, request.ExpectedMaximumAmountUsd, request.ExpectedQuoteFingerprint))
             throw new MovieProductionValidationException(
@@ -413,7 +414,8 @@ public sealed class MovieProductionGenerationOrchestrator(
             ApprovedFrameAssetId: approvedFrameId,
             ProductionShotPrompt: providerPrompt.Text,
             ConfirmedCustomerMaximumUsd: priceIntent.ExpectedMaximumAmountUsd,
-            RoutingMarkup: route.Markup, RoutingRevision: route.Revision, GenerateAudio: request.GenerateAudio, SpeechRevision: speech.Revision, SyncDialogue: route.VoiceSync && speech.Recorded ? speech.Cues : null);
+            RoutingMarkup: route.Markup, RoutingRevision: route.Revision, GenerateAudio: request.GenerateAudio, SpeechRevision: speech.Revision, SyncDialogue: route.VoiceSync && speech.Recorded ? speech.Cues : null,
+            SoundLayers: layers, ProductionDialogue: layers?.Voices == true ? speech.Cues : null);
 
         // Preallocate the canonical job ID so every durable link can be staged in
         // the same transaction that creates the unpublished, not-yet-queued job.
@@ -855,8 +857,10 @@ public sealed class MovieProductionGenerationOrchestrator(
         {
             var currentContinuity = await continuity.BuildSnapshotForTargetAsync(
                 shot.Scene.MovieProjectId, shot.Scene.Id, shot.Id, persist: false, cancellationToken);
-            var currentSpeech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
-            if (input.SpeechRevision != currentSpeech.Revision || currentSpeech.Error != null
+            var layers = MovieLayerMix.ForShot(shot.Scene.MovieProject, shot);
+            var currentSpeech = await MovieLayerMix.PerformanceAsync(db, shot, layers, cancellationToken);
+            if (input.SyncDialogue != null && currentSpeech.Recorded) currentSpeech = currentSpeech.WithReference(true);
+            if (input.SoundLayers != layers || input.SpeechRevision != currentSpeech.Revision || currentSpeech.Error != null
                 || !string.Equals(input.CharacterContinuityJson, currentContinuity.SnapshotJson, StringComparison.Ordinal)
                 || (input.ApprovedFrameAssetId.HasValue && input.ProductionShotPrompt is not null && !string.Equals(input.ProductionShotPrompt,
                     MovieProductionPrompt.Prepare(provider, shot, input.Description,

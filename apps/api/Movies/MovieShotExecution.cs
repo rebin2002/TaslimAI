@@ -114,7 +114,8 @@ public sealed class MovieShotExecutionService(
             .FirstOrDefaultAsync(item => item.Id == shotId, cancellationToken);
         if (shot is null || !await collaboration.HasPermissionAsync(userId, shot.Scene.MovieProjectId, MoviePermissions.Generate, cancellationToken)) return null;
 
-        var speech = await MovieSpeech.ReviewAsync(db, shot, cancellationToken);
+        var layers = MovieLayerMix.ForShot(shot.Scene.MovieProject, shot);
+        var speech = await MovieLayerMix.PerformanceAsync(db, shot, layers, cancellationToken);
         if (speech.Error != null || speech.Revision != null)
             throw new MovieShotExecutionValidationException("DIALOGUE_APPROVAL_REQUIRED",
                 speech.Error ?? "Use Production to render this shot with approved dialogue.");
@@ -512,7 +513,7 @@ public sealed class MovieShotExecutionService(
                     TakeNumber: index,
                     TakeCount: takeCount,
                     SelectedProviderKey: provider.Key,
-                    SelectedProviderModelKey: providerModelKey);
+                    SelectedProviderModelKey: providerModelKey, SoundLayers: layers);
                 inputJson = JsonSerializer.Serialize(input);
                 var versionNumber = (await db.MovieTakes.Where(item => item.MovieShotId == shot.Id).MaxAsync(item => (int?)item.VersionNumber, cancellationToken) ?? 0) + 1;
                 take.VersionNumber = versionNumber;

@@ -27,7 +27,12 @@ export function ambienceLabels(pack: string) {
   };
 }
 
+export function actionLabel(pack:string) {
+  return inLanguage(pack)("Action sound effects","مؤثرات الحركة","کاریگەرییە دەنگییەکانی جوڵە","动作音效");
+}
+
 export function soundSummary(pack:string, output:Output) {
   const ambient=output.ambience && ambienceLabels(pack)[output.ambience];
-  return [output.voiceover || !ambient ? soundLabels(pack)[soundMode(output)] : "", ambient].filter(Boolean).join(" · ");
+  return [output.voiceover && soundLabels(pack).cast, output.actionEffects && actionLabel(pack), ambient]
+    .filter(Boolean).join(" · ") || soundLabels(pack).silent;
 }

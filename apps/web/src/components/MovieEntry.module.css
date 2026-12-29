@@ -88,3 +88,10 @@
 .timing {display:grid;gap:.65rem;border-radius:12px;padding:.85rem;background:light-dark(#e6f4f4,#132d3e);overflow-wrap:anywhere}
 .timing[data-warning=true] {border-inline-start:3px solid light-dark(#aa6115,#ffc379)}
 .panel .timing button {font-size:.9rem;min-height:40px}
+
+.layers {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.7rem;align-items:stretch}
+.layers > :is(label,small) {grid-column:1/-1}
+.panel .layers button {justify-content:flex-start;text-align:start;line-height:1.35;white-space:normal;overflow-wrap:anywhere}
+.layers svg {flex:none}
+.layers button[aria-pressed=true] svg:last-child:not(:first-child) {margin-inline-start:auto}
+.panel .layers .silence {grid-column:1/-1;justify-self:start;font-size:.86rem;padding:.4rem .8rem}
