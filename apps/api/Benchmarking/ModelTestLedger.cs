@@ -83,7 +83,7 @@ public sealed class ModelTestLedger(TaslimDbContext db, IConfiguration config, I
     {
         var day = DateTime.UtcNow.Date;
         var holds = await db.ProviderBenchmarkMeasurements.AsNoTracking()
-            .Where(m => m.Run.BenchmarkDefinition == Definition && m.StartedAt >= day)
+            .Where(m => (m.Run.BenchmarkDefinition == Definition || m.Run.BenchmarkDefinition == VideoToolLedger.Definition) && m.StartedAt >= day)
             .Select(m => m.EstimatedCostUsd).ToListAsync(ct);
         // Keep uncertain and failed submissions reserved for this UTC day.
         return holds.Sum(v => v ?? 0m);
@@ -258,6 +258,9 @@ public sealed class ModelTestMonitor(IServiceScopeFactory scopes, ILogger<ModelT
         var due = DateTime.UtcNow.AddSeconds(-11);
         var runs = db.ProviderBenchmarkRuns.Where(r => r.BenchmarkDefinition == ModelTestLedger.Definition &&
             r.Status == ProviderBenchmarkRunStatus.Running);
+        var edits = await db.ProviderBenchmarkMeasurements.AsNoTracking().Where(m => m.Status == Status.Pending &&
+            m.RecordedAt <= due && m.Run.BenchmarkDefinition == VideoToolLedger.Definition)
+            .OrderBy(m => m.RecordedAt).Select(m => m.Id).Take(2).ToListAsync(ct);
         var ids = await db.ProviderBenchmarkMeasurements.Where(m => m.Status == Status.Pending &&
             m.RecordedAt <= due && runs.Any(r => r.Id == m.ProviderBenchmarkRunId))
             .OrderBy(m => m.RecordedAt).Select(m => m.Id).Take(16).ToListAsync(ct);
@@ -275,5 +278,11 @@ public sealed class ModelTestMonitor(IServiceScopeFactory scopes, ILogger<ModelT
                 ? ProviderBenchmarkRunStatus.Completed : ProviderBenchmarkRunStatus.Failed;
         }
         if (finished.Count > 0) await db.SaveChangesAsync(ct);
+        foreach (var edit in edits)
+        {
+            await using var child = scopes.CreateAsyncScope();
+            await child.ServiceProvider.GetRequiredService<VideoToolLedger>().Refresh(edit, ct);
+        }
+        await scope.ServiceProvider.GetRequiredService<VideoToolLedger>().Clean(ct);
     }
 }
