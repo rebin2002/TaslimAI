@@ -7,6 +7,7 @@ import { Play, Square } from "lucide-react";
 import { api, type MovieCastVoiceCatalog } from "@/lib/api";
 import { API_URL } from "@/lib/apiBase";
 import { prepareVoiceRecording } from "@/lib/movieVoiceRecording";
+import { isScriptedVoice } from "@/lib/dialoguePlan";
 import { movieDialogueLabel } from "@/lib/movieDialogueLabels";
 import { useLocale } from "./LocaleProvider";
 import { inLanguage } from "./retail/copy";
@@ -47,7 +48,7 @@ function VoicePreview({ url, name, personal }: { url: string; name: string; pers
     {failed && <small role="alert">{label("sampleFailed")} <SupportLink topic="Movie Studio" /></small>}</>;
 }
 
-export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, elevenOnly = false, sharedCatalog }: {
+export function MovieCastVoicePicker({ movieId, value, onChange, language = "", dialect = "", onSpeech, elevenOnly: scriptedOnly = false, sharedCatalog }: {
   movieId: string; value: string; onChange: (value: string) => void;
   sharedCatalog?: MovieCastVoiceCatalog | null;
   elevenOnly?: boolean; language?: string; dialect?: string; onSpeech?: (language: string, dialect: string) => void;
@@ -91,17 +92,17 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
     return [name, genders[v.gender], ...style].join(" · ");
   };
   const matches = (v: Choice) => (gender === "all" || v.gender === gender) && v.label.toLowerCase().includes(term);
-  const recommended = catalog?.eleven ? catalog.voices.filter(v => v.id.startsWith("eleven:")) : [];
+  const recommended = catalog && (catalog.scripted ?? catalog.eleven) ? catalog.voices.filter(v => isScriptedVoice(v.id)) : [];
   const filtered = recommended.filter(matches);
-  const stock = elevenOnly ? [] : catalog?.voices.filter(v => !v.id.startsWith("eleven:") && matches(v)) ?? [];
-  const personalChoices = elevenOnly ? [] : catalog?.privateVoices?.filter(matches) ?? [];
+  const stock = scriptedOnly ? [] : catalog?.voices.filter(v => !isScriptedVoice(v.id) && matches(v)) ?? [];
+  const personalChoices = scriptedOnly ? [] : catalog?.privateVoices?.filter(matches) ?? [];
   const current = personal ?? preset;
   const accents = catalog?.dialects?.[language] ?? [];
   const codes = catalog?.languages.filter(code => code === language ||
     (code + " " + catalog.languageNames?.[code]).toLowerCase().includes(query.trim().toLowerCase())) ?? [];
-  const eleven = value.startsWith("eleven:");
-  const incompatible = value && language && !eleven && catalog?.legacyLanguages && !catalog.legacyLanguages.includes(language);
-  const url = eleven && preset ? API_URL + "/api/movie-studio/dialogue/samples/" + encodeURIComponent(value) : personal ? API_URL + "/api/movie-studio/private-voices/" + encodeURIComponent(personal.id.slice(8)) + "/sample"
+  const scripted = isScriptedVoice(value);
+  const incompatible = value && language && !scripted && catalog?.legacyLanguages && !catalog.legacyLanguages.includes(language);
+  const url = scripted && preset ? API_URL + "/api/movie-studio/dialogue/samples/" + encodeURIComponent(value) : personal ? API_URL + "/api/movie-studio/private-voices/" + encodeURIComponent(personal.id.slice(8)) + "/sample"
     : preset?.id.startsWith("runway:v4:") ? "https://d3phaj0sisr2ct.cloudfront.net/app/magic-tools/text-to-speech-voice-samples/" + encodeURIComponent(preset.id.slice(10)) + ".mp3" : null;
   return <div className="movie-cast-field is-wide">
     {onSpeech && <div className={speech.fields}>
@@ -110,7 +111,7 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
           onChange={e => setQuery(e.target.value)} aria-label={searchLabel} />
         <select aria-label={label("language")} disabled={!catalog} value={language}
           onChange={e => { setQuery(""); onSpeech(e.target.value, ""); }}>
-          {!elevenOnly && <option value="">Use movie language</option>}
+          {!scriptedOnly && <option value="">Use movie language</option>}
           {language && !codes.includes(language) && <option value={language} disabled>{language} · unavailable</option>}
           {codes.map(code => <option key={code} value={code}>{catalog?.languageNames?.[code] ?? code}</option>)}
         </select>
@@ -147,8 +148,8 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
       {!!personalChoices.length && <optgroup label={label("myVoices")}>{personalChoices.map(v =>
         <option key={v.id} value={v.id} disabled={v.status !== "ready"}>{v.label}{v.status !== "ready" ? " · " + label(v.status === "failed" ? "voiceFailed" : "processingVoice") : ""}</option>)}</optgroup>}
     </select></label>
-    {url && <VoicePreview key={url} url={url} name={personal?.label ?? voiceLabel(preset!)} personal={!!personal || eleven} />}
-    <small>{failed ? label("catalogDown") : elevenOnly ? (catalog && !catalog.eleven ? t(
+    {url && <VoicePreview key={url} url={url} name={personal?.label ?? voiceLabel(preset!)} personal={!!personal || scripted} />}
+    <small>{failed ? label("catalogDown") : scriptedOnly ? (catalog && !recommended.length ? t(
       "Character voices are currently unavailable. Choose another sound option.",
       "أصوات الشخصيات غير متاحة حالياً. اختر خيار صوت آخر.",
       "دەنگی کەسایەتییەکان لە ئێستادا بەردەست نییە. بژاردەیەکی تری دەنگ هەڵبژێرە.",
@@ -157,8 +158,8 @@ export function MovieCastVoicePicker({ movieId, value, onChange, language = "", 
       "Choose a recommended voice for this language.", "اختر صوتاً موصى به لهذه اللغة.",
       "دەنگێکی پێشنیارکراو بۆ ئەم زمانە هەڵبژێرە.", "请为此语言选择推荐的声音。"
     ) :
-      eleven ? "This voice follows the character across scenes. Preview and approve each line in Production → Dialogue & voice. Changing the voice requires new approval." : label("castHelp")}</small>
-    {!elevenOnly && catalog?.canCreatePrivateVoice && <button type="button" className="movie-workspace-button is-secondary" aria-expanded={adding}
+      scripted ? "This voice follows the character across scenes. Preview and approve each line in Production → Dialogue & voice. Changing the voice requires new approval." : label("castHelp")}</small>
+    {!scriptedOnly && catalog?.canCreatePrivateVoice && <button type="button" className="movie-workspace-button is-secondary" aria-expanded={adding}
       onClick={() => setAdding(!adding)}>{label("addVoice")}</button>}
     {adding && <Enrollment movieId={movieId} onDone={() => { setRevision(n => n + 1); setAdding(false); }} />}
     {pending && <small role="status">{label("processingHint")}</small>}</div>

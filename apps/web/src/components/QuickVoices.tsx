@@ -3,7 +3,7 @@
 import { useLocale } from "./LocaleProvider";
 import { MovieCastVoicePicker } from "./MovieCastVoicePicker";
 import { inLanguage } from "./retail/copy";
-import { editLine, estimateMs, scheduleWithMarks } from "@/lib/dialoguePlan";
+import { editLine, estimateMs, isScriptedVoice, scheduleWithMarks } from "@/lib/dialoguePlan";
 import { ambienceLabels, soundLabels, soundMode } from "./movieSoundLabels";
 import type { MovieCastVoiceCatalog } from "@/lib/api";
 import type { Output, QuickSpeaker } from "@/lib/movieOutput";
@@ -17,7 +17,7 @@ export function newSpeaker(language: string, seconds: number): QuickSpeaker {
 
 export function speakersReady(lines:QuickSpeaker[],seconds:number) {
   return seconds>=4 && seconds<=30 && lines.length>0 && lines.length<=12 && lines.every((l,i)=>
-    l.name.trim() && l.text.trim() && l.voice.startsWith("eleven:") && l.language &&
+    l.name.trim() && l.text.trim() && isScriptedVoice(l.voice) && l.language &&
     Number.isInteger(l.startMilliseconds) && Number.isInteger(l.endMilliseconds) &&
     l.text.length<=1960 && l.startMilliseconds>=(lines[i-1]?.endMilliseconds??0) &&
     l.endMilliseconds-l.startMilliseconds>=estimateMs(l.text) && l.endMilliseconds<=seconds*1000);

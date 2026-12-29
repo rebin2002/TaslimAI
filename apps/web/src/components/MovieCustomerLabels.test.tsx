@@ -11,8 +11,8 @@ const state = vi.hoisted(() => ({ pack: "en", available: true }));
 vi.mock("./LocaleProvider", () => ({ useLocale: () => ({ locale: state.pack, languagePackId: state.pack }) }));
 vi.mock("@/lib/api", () => ({ api: {
   getMovieCastVoices: async () => ({
-    available: true, eleven: state.available, languages: ["en", "ckb"], legacyLanguages: ["en"],
-    voices: state.available ? [{ id: "eleven:Caleb", label: "Caleb" }] : [],
+    available: true, scripted: state.available, languages: ["en", "ckb"], legacyLanguages: ["en"],
+    voices: state.available ? [{ id: "cast:06", label: "Omar" }] : [],
   }),
 } }));
 
@@ -40,7 +40,7 @@ it.each([
       <MovieSettings value={value} onChange={onChange} seconds={10} ratio="16:9"
         menu={{ managed: false, options: [{ resolution: "720p", quality: "Standard", maximum: 30, amounts: {} }] }} />
       <QuickVoices value={value} onChange={onChange} seconds={10} language="en" locked={false}
-        lines={[{ ...newSpeaker("en", 10), voice: "eleven:Caleb" }]} onLines={vi.fn()} />
+        lines={[{ ...newSpeaker("en", 10), voice: "cast:06" }]} onLines={vi.fn()} />
     </>));
   };
   try {
@@ -53,8 +53,8 @@ it.each([
     expect(onChange).toHaveBeenCalledWith({ ...defaults, audio: false, voiceover: true });
     await render(true);
     expect(host.querySelector("[aria-live]")?.textContent).toContain(cast);
-    expect(host.querySelector("optgroup option")?.textContent).toBe("Caleb");
-    expect(host.querySelector<HTMLOptionElement>("optgroup option")?.value).toBe("eleven:Caleb");
+    expect(host.querySelector("optgroup option")?.textContent).toBe("Omar");
+    expect(host.querySelector<HTMLOptionElement>("optgroup option")?.value).toBe("cast:06");
     checkVisibleCopy(host);
   } finally { await act(async () => root.unmount()); pause.mockRestore(); }
 });
@@ -65,8 +65,8 @@ it("keeps a missing saved voice ID internal and explains unavailable and incompa
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
-    await act(async () => root.render(<MovieCastVoicePicker movieId="quick" elevenOnly value="eleven:missing" onChange={vi.fn()} />));
-    expect(host.querySelector("select")?.value).toBe("eleven:missing");
+    await act(async () => root.render(<MovieCastVoicePicker movieId="quick" elevenOnly value="cast:missing" onChange={vi.fn()} />));
+    expect(host.querySelector("select")?.value).toBe("cast:missing");
     expect(host.textContent).toContain("Saved voice");
     expect(host.textContent).toContain("currently unavailable");
     checkVisibleCopy(host);

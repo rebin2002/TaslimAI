@@ -37,7 +37,7 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
             ? await stockProvider.CheckListingsAsync(candidates, token) : null;
         var voices = candidates.Where(v => !v.CheckPreview || live?.Contains(v.Id) == true)
             .OrderByDescending(v => v.Provider == "elevenlabs")
-            .Select(v => new { v.Id, v.Label, v.Provider, v.Locale, v.Gender });
+            .Select(v => new { id = v.PublicId, v.Label, v.Locale, v.Gender });
         var personal = await db.Set<MovieAccountVoice>().AsNoTracking().Where(v => v.UserId == userId)
             .OrderBy(v => v.Name).Select(v => new { v.Id, v.Name, v.Ready, Status = v.Job == null ? (GenerationJobStatus?)null : v.Job.Status }).ToListAsync(token);
         var library = personal.Select(v => new { id = MoviePrivateVoices.Prefix + v.Id, label = v.Name,
@@ -48,7 +48,7 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
             canCreatePrivateVoice = available && catalogProvider == "runway", languages = enabled,
             languageNames = MovieSpeech.Languages, dialects = MovieSpeech.Dialects.ToDictionary(
                 x => x.Key, x => x.Value.Where(d => policy.Allows(x.Key, d)).ToArray()),
-            nativeLanguages = policy.NativeLanguages.Intersect(enabled), eleven, legacyLanguages =
+            nativeLanguages = policy.NativeLanguages.Intersect(enabled), scripted = eleven, legacyLanguages =
                 catalogProvider == "runway" ? RunwayMovieDialogueProvider.Languages : voiceOptions.Value.SupportedLanguages });
     }
 
@@ -58,7 +58,7 @@ public sealed class MovieDialogueController(IMovieDialogueProductionService dial
     public async Task<IActionResult> Sample(string id, [FromServices] ElevenMovieVoice provider, CancellationToken ct)
     {
         if (!TryGetUserId(out _)) return Unauthorized();
-        var bytes = await provider.SampleAsync(id, ct);
+        var bytes = await provider.SampleAsync(MovieCastVoices.ToStoredId(id), ct);
         return bytes is not null && ElevenMovieVoice.SampleType(bytes) is { } contentType
             ? File(bytes, contentType, enableRangeProcessing: true) : NotFound();
     }
