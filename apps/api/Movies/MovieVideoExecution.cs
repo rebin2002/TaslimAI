@@ -682,7 +682,7 @@ public sealed class MovieVideoGenerationJobHandler(
         // Provider availability is an independent service condition, not a price
         // intent failure. Preserve the stable provider-disabled error before
         // requiring trusted quote fields for fresh submissions.
-        if (!executionProvider.IsAvailable
+        if ((!hasSubmittedProviderJob && !MovieOutputProfile.CanSubmit(executionProvider)) || !executionProvider.IsAvailable
             || !executionProvider.SupportedOperations.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
             throw new MovieProviderUnavailableException(wasDispatched: hasSubmittedProviderJob || hasPriorSubmissionMarker);
         // Shot-execution persists the canonical take before queueing the job.
@@ -1013,17 +1013,31 @@ public sealed class MovieVideoGenerationJobHandler(
                 throw new MovieVideoProviderOutputException(usage, exception);
             }
             var timing = "off";
-            if (input.SyncDialogue is { } synced && executionProvider.Key == "sand" && assembly != null &&
-                frameAssets != null && frameStorage != null)
+            // Only MAGI receives a reference at submission. Both Seedance profiles
+            // can use the same approved recording locally after the picture arrives.
+            var referenceSync = executionProvider.Key == "sand" && input.SyncDialogue != null;
+            var localSync = executionProvider.Key is "sd26" or "sd26flash" && input.SpeechRevision != null;
+            if ((referenceSync || localSync) && assembly != null && frameAssets != null && frameStorage != null)
             {
-                timing = "reference";
+                timing = referenceSync ? "reference" : "original";
                 try
                 {
-                    referenceAudio ??= await MovieVoiceTiming.ReferenceAsync(job.CreatedByUserId, clip.MovieProject,
-                        input.DurationSeconds, synced, frameAssets, frameStorage, assembly.Value, cancellationToken);
-                    var aligned = await MovieVoiceTiming.AlignAsync(output, referenceAudio, input.DurationSeconds,
-                        assembly.Value, settings.MaxOutputBytes, cancellationToken);
-                    if (aligned != null) { output = aligned; timing = "picture-adjusted"; }
+                    var synced = referenceSync ? input.SyncDialogue : input.QuickDialogue;
+                    if (localSync && input.MovieShotId is Guid localShot)
+                    {
+                        var spoken = await db.MovieShots.AsNoTracking().Include(s => s.Scene).ThenInclude(s => s.MovieProject)
+                            .SingleOrDefaultAsync(s => s.Id == localShot && s.Scene.MovieProjectId == input.MovieProjectId, cancellationToken);
+                        var speech = spoken == null ? null : await MovieSpeech.ReviewAsync(db, spoken, cancellationToken);
+                        synced = speech?.Revision == input.SpeechRevision ? speech?.Cues : null;
+                    }
+                    if (synced is { Length: > 0 })
+                    {
+                        referenceAudio ??= await MovieVoiceTiming.ReferenceAsync(job.CreatedByUserId, clip.MovieProject,
+                            input.DurationSeconds, synced, frameAssets, frameStorage, assembly.Value, cancellationToken);
+                        var aligned = await MovieVoiceTiming.AlignAsync(output, referenceAudio, input.DurationSeconds,
+                            assembly.Value, settings.MaxOutputBytes, cancellationToken);
+                        if (aligned != null) { output = aligned; timing = "picture-adjusted"; }
+                    }
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {

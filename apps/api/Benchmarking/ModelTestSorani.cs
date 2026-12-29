@@ -93,7 +93,7 @@ public sealed partial class ModelTestProvider
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.sand.ai/v1/assets");
         var audio = new ByteArrayContent(wav);
         audio.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-        request.Content = new MultipartFormDataContent { { audio, "file", "sorani.wav" } };
+        request.Content = new MultipartFormDataContent { { audio, "file", "voice.wav" } };
         var (code, body) = await CallAsync(model, request, ct);
         if (code is < 200 or >= 300) return null;
         var id = Number(body, "id")?.ToString(CultureInfo.InvariantCulture) ?? Field(body, "id");

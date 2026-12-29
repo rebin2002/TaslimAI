@@ -277,3 +277,23 @@ it("defaults to Method 2, keeps the two downloads distinct and can switch back w
   expect(send).not.toHaveBeenCalled();
   expect(preview).not.toHaveBeenCalled();
 });
+
+it("binds an approved script to a 10-second action comparison before paid confirmation", async () => {
+  vi.spyOn(modelTests, "list").mockResolvedValue({ ...data, models: data.models.map(m=>({...m,actionPerSecond:.20})) });
+  const revision = "A".repeat(64);
+  vi.spyOn(modelTests, "tracks").mockResolvedValue([{id:"movie", revision, title:"Gate", direction:"Dilan · خێرا"}]);
+  const quote=vi.spyOn(modelTests, "quote").mockResolvedValue({id:"q",token:"offer",expiresUtc:"2027-01-01",charges:[]});
+  const confirm=vi.spyOn(modelTests,"confirm");
+  await act(async()=>root.render(<ModelTestingCenter/>));
+  await click("Load approved recordings");
+  const select=host.querySelector<HTMLSelectElement>("details select")!;
+  await act(async()=>{select.value="movie";select.dispatchEvent(new Event("change",{bubbles:true}));});
+  expect(host.textContent).toContain("Dilan · خێرا");
+  expect(host.textContent).toContain("$4.00");
+  await click("Review costs");
+  expect(quote).toHaveBeenCalledWith(expect.objectContaining({
+    action:{movieId:"movie",revision}, seconds:10, audio:false, models:["a","b"],
+  }));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(select.disabled).toBe(true);
+});

@@ -71,6 +71,20 @@ public sealed class QuickMovieSpeechTests
             Assert.DoesNotContain(bytes[0..14000], b => b != 0);
             Assert.Contains(bytes[18000..30000], b => b != 0);
             Assert.DoesNotContain(bytes[36000..60000], b => b != 0);
+            var chase = Path.Combine(dir.FullName, "chase.mp4");
+            await ff.RunFfmpegAsync(MovieDialogueDub.Build(picture, true, 4, [new(Guid.NewGuid(),asset,1000,2000)],
+                new Dictionary<Guid,string>{{asset,sound}}, chase, "action"), default);
+            await ff.RunFfmpegAsync(["-y","-loglevel","error","-i",chase,"-map","0:a:0","-ar","8000","-ac","1","-f","s16le",pcm],default);
+            bytes = await File.ReadAllBytesAsync(pcm);
+            Assert.InRange(bytes.Length, 63800, 65000);
+            // Verify the approved 600 Hz signal stays inside the cue, above the ducked bed.
+            double Level(int start) => Math.Abs(Enumerable.Range(start,4000).Average(i =>
+                BitConverter.ToInt16(bytes, i * 2) * Math.Sin(2 * Math.PI * 600 * i / 8000)));
+            Assert.True(Level(9000) > 500);
+            Assert.True(Level(9000) > 10 * Level(2000));
+            Assert.True(Level(9000) > 10 * Level(22000));
+            Assert.Contains(bytes[2000..14000], b => b != 0);
+            Assert.Contains(bytes[46000..60000], b => b != 0);
         }
         finally { dir.Delete(true); }
     }

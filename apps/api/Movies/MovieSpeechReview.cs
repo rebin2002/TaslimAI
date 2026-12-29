@@ -105,10 +105,10 @@ public static partial class MovieSpeech
             var actor = line.MovieCharacter;
             var language = Code(line.Language);
             var dialect = actor?.SpeechLanguage == language ? actor?.SpeechDialect : null;
-            if (movie.Mode == MovieProjectModes.Quick && (!policy.ElevenEnabled ||
+            if (!policy.ElevenEnabled ||
                 MovieCastVoices.Find(actor?.CastVoiceId)?.Provider != "elevenlabs" ||
                 actor?.MovieProjectId != movie.Id || actor.SpeechLanguage != language ||
-                take?.DurationMilliseconds is not > 0))
+                take?.DurationMilliseconds is not > 0)
                 return new(Error: "Choose an available character voice and approve a timed take for each line.");
             if (take is not { Status: MovieDialogueTakeStatuses.Selected, ApprovedAt: not null, SelectedAt: not null,
                     Asset: { Status: AssetStatus.Active, AssetType: AssetTypes.Audio, StoredFile.Status: StoredFileStatus.Ready } asset }

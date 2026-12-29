@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Taslim.Api.Domain;
+using Taslim.Api.Benchmarking;
 using Taslim.Api.Assets;
 using Taslim.Api.Files;
 using Microsoft.Extensions.Options;
@@ -67,15 +68,17 @@ public sealed class QuickMovieVoiceIntegrationTests
         }
     }
 
-    [Fact]
-    public async Task RecordApproveSelectAndReview()
+    [Theory]
+    [InlineData(5)]
+    [InlineData(10)]
+    public async Task RecordApproveSelectAndReview(int seconds)
     {
         using var factory = new Fixture();
         using var client = factory.CreateClient();
         var owner=await MovieOperationalFixtures.RegisterAsync(client, "Local filmmaker");
         var response=await MovieOperationalFixtures.PostAsync<MovieStudioProjectResponse>(client,"/api/movie-studio/projects",new {
             workspaceId=owner.PersonalWorkspace.Id, mode="Quick", title="A test",description="A person stands by a sign.",cameraLanguage="Slow dolly in.",
-            durationSeconds=5,aspectRatio="16:9",style="cinematic",language="en",
+            durationSeconds=seconds,aspectRatio="16:9",style="cinematic",language="en",
             outputSettings=new {quality="Standard",resolution="720p",audio=false,voiceover=true},
             quickSpeakers=new[]{new QuickSpeaker("Narrator","eleven:Caleb","en",null,"Welcome back.",0,4900)}
         });
@@ -113,7 +116,7 @@ public sealed class QuickMovieVoiceIntegrationTests
         Assert.True(approved.IsSuccessStatusCode,await approved.Content.ReadAsStringAsync());
         var selected=await MovieOperationalFixtures.SendWithCsrfAsync(client,HttpMethod.Post,takePath+"/select",null);
         Assert.True(selected.IsSuccessStatusCode,await selected.Content.ReadAsStringAsync());
-        var review=await QuickMovieSpeech.ReviewAsync(db,response.Project.Id,5,default);
+        var review=await QuickMovieSpeech.ReviewAsync(db,response.Project.Id,seconds,default);
         Assert.True(review.Recorded,review.Error);
         Assert.Single(review.Cues!);
         if (!File.Exists("/usr/bin/ffmpeg")) return;
@@ -123,10 +126,35 @@ public sealed class QuickMovieVoiceIntegrationTests
             var picture = Path.Combine(dir.FullName, "silent.mp4");
             var config = Options.Create(new MovieFinalAssemblyOptions());
             var ff = new FfmpegMovieFinalAssemblyExecutor(config);
-            await ff.RunFfmpegAsync(["-loglevel","error","-f","lavfi","-i","color=size=128x96:duration=5","-c:v","mpeg4",picture],default);
+            await ff.RunFfmpegAsync(["-loglevel","error","-f","lavfi","-i",$"color=size=128x96:duration={seconds}","-c:v","mpeg4",picture],default);
+            if (seconds == 10)
+            {
+                var comparison = scope.ServiceProvider.GetRequiredService<ActionComparison>();
+                var actor = (await db.MovieProjects.SingleAsync(x => x.Id == response.Project.Id)).CreatedByUserId;
+                Assert.Empty(await comparison.Options(Guid.NewGuid(),default));
+                Assert.Single(await comparison.Options(actor,default));
+                var input = new TestVideoInput("Running",10,"16:9",false,["magi-2"],Action:new(response.Project.Id,review.Revision!));
+                Assert.Null(await comparison.Prepare(Guid.NewGuid(),input,true,default));
+                Assert.Null(await comparison.Prepare(actor,input with { Action = new(response.Project.Id,new string('A',64)) },true,default));
+                var prepared = await comparison.Prepare(actor,input,true,default);
+                Assert.NotNull(prepared);
+                Assert.Contains("Welcome back.",prepared.Value.Input.Prompt);
+                Assert.InRange(prepared.Value.Voice!.Length,480044,480128);
+                var files = scope.ServiceProvider.GetRequiredService<IFileStorageService>();
+                var id = Guid.NewGuid();
+                await using var wav = new MemoryStream(prepared.Value.Voice);
+                await using var source = File.OpenRead(picture);
+                await files.StoreAsync(ModelTestLedger.VoicePath(id),wav,default);
+                await files.StoreAsync(ModelTestLedger.PathFor(id),source,default);
+                Assert.Equal("original",await comparison.Mix(id,new FileInfo(picture).Length,default));
+                Assert.True(await files.ExistsAsync(ActionComparison.Output(id),default));
+                Assert.True(await files.ExistsAsync(ModelTestLedger.PathFor(id),default));
+                Assert.Equal(1,factory.Fake.Calls);
+                return;
+            }
             var video = new MovieVideoProviderOutput("video/mp4", "silent.mp4", new FileInfo(picture).Length,
                 _ => Task.FromResult<Stream>(File.OpenRead(picture)), 5, null, null, null, null, null, null);
-            foreach (var sound in new[] { "room", "wind", "rain", "street" })
+            foreach (var sound in new[] { "room", "wind", "rain", "street", "action" })
             {
                 var output = Path.Combine(dir.FullName, sound + ".mp4");
                 await ff.RunFfmpegAsync(MovieDialogueDub.Build(picture, false, 5, [], new Dictionary<Guid,string>(),

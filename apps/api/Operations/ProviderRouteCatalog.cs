@@ -129,11 +129,8 @@ public sealed class ProviderRouteCatalog(ProviderRouting routing, IConfiguration
             new(Key(MovieEconomyRender.ProviderKey, MovieEconomyRender.Model),
                 registry.Resolve(MovieEconomyRender.ProviderKey) is
                     { IsAvailable: true, SupportsApprovedProductionFrame: true, SupportsProductionShotPrompt: true },
-                0, "job", null),
-            new(Key("byteplus", SeedanceMovieVideoProvider.Model), registry.Resolve("byteplus").IsAvailable, 90, "job", null),
-            new(Key("runway", video.Model), runway && registry.Resolve("runway").IsAvailable, 90, "job", null),
-            .. (video.Model == "gen4.5" ? new [] { new RouteCandidate("runway/wan3", runway, 65, "job", null) } : Array.Empty<RouteCandidate>())]);
-        yield return new("movie-dialogue", [new(Key(dialogue.Value.ProviderKey,"dialogue"), dialogue.Value.Enabled, 80, "job", null),
+                0, "job", null)]);
+        yield return new("movie-dialogue", [
             new("elevenlabs/eleven_v4", dialogue.Value.Enabled && !string.IsNullOrWhiteSpace(config["ELEVENLABS_API_KEY"]), 95, "characters", .00008m)]);
         yield return new("movie-sound", [new(Key(sound.Value.ProviderKey,sound.Value.Model), sound.Value.Enabled, 80, "job", null)]);
         yield return new("voice-enrollment", [new("runway/voice-clone", runway, 80, "job", null)]);

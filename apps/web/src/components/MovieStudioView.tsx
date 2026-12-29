@@ -16,6 +16,7 @@ import { useAuth } from "@/components/AuthProvider";
 import { CameraMovement } from "./MovieCameraMovement";
 import { cameraContext } from "@/lib/cameraMoves";
 import { DirectorCheck, MovieSettings, QuickReview, useMovieOptions } from "./MovieOutput";
+import { actionBrief } from "@/lib/actionComparison";
 import { briefOutput, defaults, eligible, type Output } from "@/lib/movieOutput";
 import { SavedMovies } from "@/components/SavedMovies";
 import { useLocale } from "@/components/LocaleProvider";
@@ -151,9 +152,11 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   const [fullTitle, setFullTitle] = useState("");
   const [fullError, setFullError] = useState("");
   const starting = useRef(false);
-  const [options,setOutput]=useState<Output>({...initial?.outputSettings??defaults,audio:false});
+  const [chase]=useState(()=>initial ? null : actionBrief(searchParams.get("chase")));
+  const [options,setOutput]=useState<Output>(chase ? {...defaults, resolution:"1080p", voiceover:true, ambience:"action"}
+    : {...initial?.outputSettings??defaults,audio:false});
   const copyText=inLanguage(useLocale().languagePackId);
-  const [edits,setEdits]=useState<DialogueEdits|null>(initial?.outputSettings?.voiceover ?
+  const [edits,setEdits]=useState<DialogueEdits|null>(chase ? {script:[],lines:chase.speakers} : initial?.outputSettings?.voiceover ?
     {script:[],lines:[newSpeaker(initial.language,initial.durationSeconds)]} : null);
   const [catalog,setCatalog]=useState<MovieCastVoiceCatalog>();
   const [catalogDown,setCatalogDown]=useState(false);
@@ -185,9 +188,9 @@ function MovieBriefForm({initial}:{initial?:MovieProject}) {
   },[initial,sourceShot]);
   const [working, setWorking] = useState(false);
   // Preserve the Quick brief when the user explores Full Movie. The new film receives only its own title.
-  const [duration, setDuration] = useState(initial?.durationSeconds ?? 30);
-  const [form, setForm] = useState({ title: initial?.title??"", description: initial?.description??"", aspectRatio: initial?.aspectRatio??"16:9",
-    style: initial?.style??"cinematic", language: initial?.language??"en", projectId: initial?.projectId??searchParams.get("projectId")??"",
+  const [duration, setDuration] = useState(initial?.durationSeconds ?? (chase ? 10 : 30));
+  const [form, setForm] = useState({ title: initial?.title??chase?.title??"", description: initial?.description??chase?.description??"", aspectRatio: initial?.aspectRatio??"16:9",
+    style: initial?.style??"cinematic", language: initial?.language??chase?.language??"en", projectId: initial?.projectId??searchParams.get("projectId")??"",
     additionalInstructions: initial?.additionalInstructions??"" });
 
   const [quickCamera,setQuickCamera]=useState(initial?.guide?.cameraLanguage??"");

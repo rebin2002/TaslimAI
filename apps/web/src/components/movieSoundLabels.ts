@@ -22,6 +22,7 @@ export function ambienceLabels(pack: string) {
   return {
     rain:t("Rain","مطر","باران","雨声"),
     wind:t("Wind","رياح","با","风声"),
+    action:t("Action · car chase","أكشن · مطاردة سيارات","ئاکشن · ڕاوەدوونانی ئۆتۆمبێل","动作 · 飞车追逐"),
     street:t("Street hum","ضجيج الشارع","دەنگی شەقام","街道声"),
     room:t("Room tone","صوت الغرفة","دەنگی ژوور","室内底噪"),
   };

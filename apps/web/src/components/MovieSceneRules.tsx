@@ -10,19 +10,18 @@ export const sceneLabels: Record<string, string> = {
 
 // A draft only. Keep the owner's budget, markup and thresholds. Never opt into batch processing.
 const preset: Record<string, number[]> = {
-  sd20mini: [90,0,0], sd20fast: [80,0,0], sd26flash: [70,65,0],
-  sd20: [0,70,0], sd25flash: [0,90,0], sand: [0,80,70],
-  sd25: [0,55,80], sd26: [0,50,90],
+  sd26flash: [90,90,0], sand: [0,100,70], sd26: [0,0,90],
 };
 
 export function sceneDraft(rule:ProviderRule, ready:(key:string)=>boolean | undefined): ProviderRule {
   const choices=rule.choices.map(c=>{
     const priorities=preset[c.key.split("/")[0]];
-    return priorities ? {...c,enabled:!!ready(c.key),moviePriorities:priorities} : c;
+    return priorities ? {...c,enabled:!!ready(c.key),moviePriorities:priorities} : c.key.startsWith("sandbatch/") ? c : {...c,enabled:false};
   });
   const preferred: Record<string,string> = {};
   for(const kind of Object.keys(sceneLabels)){
-    const id = ["performance","dialogue"].includes(kind) ? "sand" : kind === "general" ? "sd25flash" : "sd26";
+    if (kind === "general") continue;
+    const id = ["performance","dialogue"].includes(kind) ? "sand" : "sd26";
     const model=choices.find(c=>c.enabled && c.key.startsWith(id+"/"));
     if(model) preferred[kind]=model.key;
   }

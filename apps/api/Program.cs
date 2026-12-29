@@ -359,6 +359,7 @@ builder.Services.AddHttpClient<ModelTestProvider>(client => client.Timeout = Tim
     .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(services => ProviderPinnedConnections.CreatePinnedHandler(services.GetRequiredService<IProviderHostResolver>()));
 builder.Services.AddScoped<ModelTestLedger>();
+builder.Services.AddScoped<ActionComparison>();
 if (!builder.Environment.IsEnvironment("Testing"))
     builder.Services.AddHostedService<ModelTestMonitor>();
 builder.Services.Configure<PublicFreeTierPolicyOptions>(builder.Configuration.GetSection("PublicFreeTier"));
@@ -555,7 +556,7 @@ builder.Services.AddHttpClient<ManusMovieVideoProvider>()
 // lifetime of the app (the same pattern the music lane uses with IMusicGenerationProvider).
 builder.Services.AddSingleton<IMovieVideoProviderRegistry>(services => new MovieVideoProviderRegistry(
 [
-    .. MovieOutputProfile.All.Select(services.GetRequiredService<SeedanceMovieVideoProvider>().ForModel),
+    .. MovieOutputProfile.ReceiptProfiles.Select(services.GetRequiredService<SeedanceMovieVideoProvider>().ForModel),
     services.GetRequiredService<RunwayMovieVideoProvider>(),
     services.GetRequiredService<ManusMovieVideoProvider>(),
     .. (services.GetRequiredService<SeedanceMovieVideoProvider>() is { IsAvailable: true } direct
@@ -565,7 +566,8 @@ builder.Services.AddSingleton<IMovieVideoProvider>(services =>
 {
     var options = services.GetRequiredService<Microsoft.Extensions.Options.IOptions<MovieVideoOptions>>().Value;
     if (!options.Enabled) return new UnavailableMovieVideoProvider();
-    return services.GetRequiredService<IMovieVideoProviderRegistry>().Resolve(options.ProviderKey);
+    var selected = services.GetRequiredService<IMovieVideoProviderRegistry>().Resolve(options.ProviderKey);
+    return MovieOutputProfile.CanSubmit(selected) ? selected : new UnavailableMovieVideoProvider();
 });
 builder.Services.AddHttpClient<DirectVideoHttpAdapter>((services, client) =>
 {

@@ -32,7 +32,17 @@ public sealed class OwnerRoutingController(TaslimDbContext db, ProviderRouteCata
             new("Default",null,1,10,100,60,0,70,defaults),0,0,[],null),candidates);
         var state = ProviderRouting.Inspect(db,row,DateTime.UtcNow);
         var choices = defaults.Select(item => state.Rule.Choices.FirstOrDefault(c => c.Key == item.Key) ?? item).ToArray();
-        return new(state with { Rule = state.Rule with { Choices = choices } }, candidates);
+        var rule = state.Rule with { Choices = choices };
+        if (department.Name is "movie-video" or "movie-dialogue")
+        {
+            // A retired manual pin must never silently become automatic spending.
+            if (rule.Pinned != null && !choices.Any(c => c.Key == rule.Pinned))
+                rule = rule with { Pinned = null, Mode = "Paused" };
+            if (rule.MovieSceneModels is { } scenes)
+                rule = rule with { MovieSceneModels = scenes.Where(pair => MovieOutputProfile.ByRoute(pair.Value) != null)
+                    .ToDictionary(pair => pair.Key, pair => pair.Value) };
+        }
+        return new(state with { Rule = rule }, candidates);
     }
 
     [HttpGet]

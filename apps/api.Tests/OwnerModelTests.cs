@@ -69,7 +69,44 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
     }
 
     [Fact]
-    public async Task All_eight_models_have_explicit_audio_duration_price_and_provider_contracts()
+    public async Task Action_comparison_pins_the_script_and_uses_native_1080p_and_one_shared_voice()
+    {
+        using var net = new Simulated();
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["ProviderRouting:Seedance:ApiKey"] = "fixture-ark";
+        config["SAND_API_KEY"] = "fixture-sand";
+        using var http = new HttpClient(net);
+        var provider = new ModelTestProvider(http, config, net);
+        var selection = new ActionTrack(Guid.NewGuid(), new string('A',64));
+        var input = new TestVideoInput("Chase. افتح الباب! Open the gate! دەرگاکە بکەرەوە!", 10, "16:9", false,
+            ModelTestProvider.Catalog.Select(m => m.Id).ToArray(), Action: selection);
+        Assert.True(ModelTestProvider.Valid(input));
+        Assert.False(ModelTestProvider.Valid(input with { Audio = true }));
+        Assert.False(ModelTestProvider.Valid(input with { Seconds = 5 }));
+        Assert.False(ModelTestProvider.Valid(input with { Models = ["dreamina-seedance-2-0-260128"] }));
+        Assert.False(ModelTestProvider.Valid(input with { Models = ["dreamina-seedance-2-5-260628"] }));
+        Assert.NotEqual(ModelTestLedger.ScenarioHash(input),
+            ModelTestLedger.ScenarioHash(input with { Action = selection with { Revision = new string('B',64) } }));
+        Assert.Equal(9.062m, ModelTestLedger.Prices(input).Sum(c => c.Estimate));
+        foreach (var model in ModelTestProvider.Catalog)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => provider.SubmitAsync(model, input, default));
+            var receipt = await provider.SubmitAsync(model, input, default, new byte[480044]);
+            Assert.NotNull(receipt.Ticket);
+            using var body = JsonDocument.Parse(net.Bodies.Last());
+            var json = body.RootElement;
+            Assert.Equal("1080p",json.GetProperty("resolution").GetString());
+            Assert.False(json.GetProperty(model.Sand ? "generateAudio" : "generate_audio").GetBoolean());
+            var parts = json.GetProperty(model.Sand ? "parts" : "content");
+            Assert.Equal(model.Sand ? 2 : 1, parts.GetArrayLength());
+            Assert.Equal(input.Prompt,parts[0].GetProperty("text").GetString());
+            if (model.Sand) Assert.Equal("reference_audio",parts[1].GetProperty("type").GetString());
+        }
+        Assert.Equal(4,net.Posts);
+    }
+
+    [Fact]
+    public async Task All_three_models_have_explicit_audio_duration_price_and_provider_contracts()
     {
         using var net = new Simulated();
         var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
@@ -82,9 +119,9 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         Assert.False(ModelTestProvider.Valid(input with { Prompt = input.Prompt + "!" }));
         Assert.False(ModelTestProvider.Valid(input with { Prompt = new string(' ', 5000) }));
         Assert.True(ModelTestProvider.Valid(input with { Prompt = new string('ب', 1426) }));
-        Assert.Equal(8, input.Models.Distinct().Count());
+        Assert.Equal(3, input.Models.Distinct().Count());
         var charges = ModelTestLedger.Prices(input);
-        Assert.Equal(5.8216m, charges.Sum(c => c.Estimate));
+        Assert.Equal(2.1712m, charges.Sum(c => c.Estimate));
         var flash = charges.Single(c => c.Id == "dreamina-seedance-2-6-flash-261215");
         Assert.Equal(.5076m, flash.Estimate);
         Assert.Equal(.56m, flash.Reserve);
@@ -106,7 +143,7 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
             var result = await provider.PollAsync(model, receipt.Ticket!, default);
             Assert.Equal(model.Estimate(5), model.Metered(result.Tokens, result.Duration));
         }
-        Assert.Equal(8, net.Posts);
+        Assert.Equal(3, net.Posts);
     }
 
     [Fact]
@@ -221,7 +258,10 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         Assert.Equal(5000, overview.GetProperty("maxPromptCharacters").GetInt32());
         Assert.All(overview.GetProperty("models").EnumerateArray(), item => Assert.Equal(5000, item.GetProperty("promptLimit").GetInt32()));
         var models = overview.GetProperty("models").EnumerateArray().Select(m => m.GetProperty("id").GetString()!).ToArray();
-        Assert.Equal(8, models.Length);
+        Assert.Equal(3, models.Length);
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>(Root + "/action-tracks"))!);
+        var stale = new TestVideoInput("Chase", 10, "16:9", false, models, Action: new(Guid.NewGuid(), new string('C', 64)));
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", stale)).StatusCode);
         var all = new TestVideoInput(new string('ب', 5000), 5, "16:9", true, models);
         Assert.Equal(HttpStatusCode.BadRequest, (await SendWithCsrfAsync(client, HttpMethod.Post,
             Root + "/quote", all with { Prompt = all.Prompt + "!" })).StatusCode);
@@ -231,8 +271,8 @@ public sealed class OwnerModelTests : IClassFixture<MusicOwnerMarginApiFactory>
         var review = await SendWithCsrfAsync(client, HttpMethod.Post, Root + "/quote", all);
         review.EnsureSuccessStatusCode();
         var prices = (await review.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("charges");
-        Assert.Equal(8, prices.GetArrayLength());
-        Assert.Equal(5.8216m, prices.EnumerateArray().Sum(c => c.GetProperty("estimate").GetDecimal()));
+        Assert.Equal(3, prices.GetArrayLength());
+        Assert.Equal(2.1712m, prices.EnumerateArray().Sum(c => c.GetProperty("estimate").GetDecimal()));
         Assert.Equal(0, net.Posts);
         var input = new TestVideoInput("a runner vaults a car", 5, "16:9", true, ["magi-2"]);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(Root + "/quote",input)).StatusCode);
