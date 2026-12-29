@@ -191,9 +191,10 @@ export function AuthForm({ mode, nextPath = null, initialCountry }: Readonly<{
             )}
           </div>
           {isRegister && <label><span>{t("auth.confirmPassword")}</span><div className="input-shell"><LockKeyhole size={17} aria-hidden="true" /><input required type={showPassword ? "text" : "password"} value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} autoComplete="new-password" dir="ltr" /></div></label>}
-          {error && <div className="form-error" role="alert">{error} <SupportLink /></div>}
+          {error && <div className="form-error" role="alert">{error}</div>}
           <button type="submit" className="auth-submit" disabled={submitting || sending || (isRegister && !passwordValid) || (needsPhone && (!challenge || code.length !== 6 || !passwordPolicy.phoneAvailable))}>{submitting ? t("auth.working") : isRegister ? t("auth.createAccount") : t("auth.signIn")} {languagePackDirection(languagePackId) === "ltr" ? <ArrowRight size={17} aria-hidden="true" /> : <ArrowLeft size={17} aria-hidden="true" />}</button>
         </form>
+        {error && <SupportLink />}
         <p className="auth-switch">{isRegister ? t("auth.haveAccount") : t("auth.noAccount")} <Link href={isRegister ? "/login" : "/register"}>{isRegister ? t("auth.signIn") : t("auth.createAccount")}</Link></p>
       </div>
     </div>

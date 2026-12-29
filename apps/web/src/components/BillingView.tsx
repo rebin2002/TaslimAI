@@ -89,7 +89,7 @@ function ScopedBillingView({ userId, workspaceId }: { userId: string; workspaceI
     <div className="billing-notice"><CheckCircle2 size={16} /><span>{t("billing.transparentNotice")}</span></div>
     {error && <div className="form-error" role="alert" aria-live="assertive">{t("billing.loadError")}</div>}
     <div className="button-row billing-refresh-controls">
-      <SupportLink topic="Billing" />
+      {error && <SupportLink topic="Billing" />}
       <button className="secondary-button" type="button" onClick={() => { void refresh(); }} disabled={isRefreshing}><RefreshCw size={15} aria-hidden="true" /> {t(error ? "billing.retry" : "billing.refresh")}</button>
       {refreshStatus && <span role="status" aria-live="polite" aria-busy={isRefreshing}>{refreshStatus}</span>}
     </div>
