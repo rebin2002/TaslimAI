@@ -1,0 +1,76 @@
+button.browse {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  width: 100%;
+  min-height: 44px;
+  padding: .6rem .75rem;
+  border: 1px solid #438981;
+  border-radius: 10px;
+  color: #a9e8de;
+  background: #173d46;
+  font: inherit;
+  font-weight: 650;
+  font-size: .86rem;
+  cursor: pointer;
+  white-space: normal;
+}
+.browse svg { flex-shrink: 0; }
+.preview {
+  display: block;
+  width: 100%;
+  height: 140px;
+  object-fit: contain;
+  border-radius: 10px;
+  background: #091722;
+}
+.dialog {
+  width: min(44rem, 94vw);
+  max-width: none;
+  height: min(42rem, 85dvh);
+  max-height: 90dvh;
+  margin: auto;
+  padding: 1rem;
+  border: 1px solid #496479;
+  border-radius: 18px;
+  color: #eaf5fa;
+  background: #132637;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.dialog[open] { display: grid; gap: .8rem; grid-template-rows: auto auto minmax(0, 1fr); }
+.dialog::backdrop { background: rgb(3 12 21 / 75%); }
+.header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.header button, .grid button {
+  color: inherit;
+  background: #0b1c2c;
+  border: 1px solid #40576a;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.header button { display: grid; place-items: center; flex: 0 0 44px; height: 44px; }
+.dialog input {
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  padding: 0 .8rem;
+  border: 1px solid #577188;
+  border-radius: 10px;
+  font-size: 16px;
+  color: inherit;
+  background: #0b1c2c;
+}
+.dialog input::placeholder { color: #a6becf; }
+.results { overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
+.results [role="status"]:not(:empty) { margin: 1rem 0; color: #b6cddc; }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7rem; margin-bottom: .8rem; }
+.grid button { display: grid; align-content: start; gap: 8px; padding: 6px; text-align: start; }
+.grid button[aria-pressed="true"], .grid button:hover, button.browse:hover { background: #20434a; border-color: #77ddcc; }
+.grid img { width: 100%; height: auto; aspect-ratio: 3 / 2; object-fit: contain; border-radius: 6px; background: #071420; }
+.grid span { padding: 0 3px 4px; font-size: .85rem; overflow-wrap: anywhere; }
+.dialog :focus-visible, button.browse:focus-visible { outline: 2px solid #84ecdb; outline-offset: 2px; }
+@media (max-width: 540px) {
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
+  .dialog { padding: .75rem; }
+}
