@@ -317,8 +317,52 @@ public sealed class MovieDirectorTests
         Assert.Contains("Create proposal", error.Message);
     }
 
+    [Fact]
+    public async Task Screenplay_request_uses_typed_elements_and_preserves_existing_story()
+    {
+        var source = new DirectorStoryRevisionContext(Guid.NewGuid(), 1, "Draft", "Human",
+            "Mara protects the lighthouse.", "Mara protects a lighthouse in a storm.",
+            "Mara keeps the lantern burning.", "Mara guards the lighthouse lantern through the storm.", []);
+        var context = CreateContext() with { CurrentRevision = source, MovieBrief = source.Logline };
+        var completion = new RecordingDirectorCompletion
+        {
+            Response = """
+                {"proposedScene":{"sceneIdentifier":"2","slugline":"INT. LIGHTHOUSE - NIGHT",
+                "synopsis":"Mara checks the lantern during the storm.",
+                "elements":[{"elementType":"Action","content":"Mara shields the lighthouse lantern from the wind.","characterName":null,"parenthetical":null}]}}
+                """
+        };
+        var result = await CreateStoryAiService(completion).BuildAsync(
+            new DirectorProposalRequest { StoryAction = DirectorStoryActionTypes.ProposeScreenplayScene }, context);
+        var spec = completion.LastRequest!.StructuredOutput!;
+        Assert.True(spec.Strict);
+        Assert.Equal("proposedScene", spec.Schema.GetProperty("required")[0].GetString());
+        var item = spec.Schema.GetProperty("properties").GetProperty("proposedScene")
+            .GetProperty("properties").GetProperty("elements").GetProperty("items");
+        Assert.False(item.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(4, item.GetProperty("required").GetArrayLength());
+        Assert.Equal(source.Treatment, result.Plan.Payload.Treatment);
+        Assert.Equal("Action", Assert.Single(result.Plan.Payload.ProposedScene!.Elements).ElementType);
+        Assert.Equal(1, completion.Calls);
+    }
+
+    [Theory]
+    [InlineData(DirectorStoryActionTypes.DevelopPremise, "premise")]
+    [InlineData(DirectorStoryActionTypes.CreateOrRefineTreatment, "treatment")]
+    [InlineData(DirectorStoryActionTypes.ImproveLogline, "logline")]
+    public void Revision_only_requests_the_changed_section(string action, string field)
+    {
+        var source = new DirectorStoryRevisionContext(Guid.NewGuid(), 1, "Draft", "Human", "P", "L", "S", "T", []);
+        var spec = DirectorStoryAiSchema.ForRevision(action, source);
+        Assert.True(spec.Strict);
+        Assert.Equal(field, spec.Schema.GetProperty("required")[0].GetString());
+        Assert.Equal(field, Assert.Single(spec.Schema.GetProperty("properties").EnumerateObject()).Name);
+        Assert.Same(DirectorStoryAiSchema.Spec, DirectorStoryAiSchema.ForRevision(action, source with { Treatment = "" }));
+    }
+
     private sealed class RecordingDirectorCompletion : IChatCompletionService
     {
+        public string? Response { get; init; }
         public int IncompleteCount { get; init; }
         public int Calls { get; private set; }
         public AiChatRequest? LastRequest { get; private set; }
@@ -334,7 +378,7 @@ public sealed class MovieDirectorTests
             LastRequest = request;
             if (++Calls <= IncompleteCount)
                 return Task.FromResult(new AiGenerationResult("{\"premise\":\"AI premise\"}", new AiUsageMetadata("internal-test", "internal-test", 20, null, 10, 0m, 0m, 1, "completed", true)));
-            return Task.FromResult(new AiGenerationResult("{\"premise\":\"AI premise\",\"logline\":\"AI logline\",\"synopsis\":\"AI synopsis\",\"treatment\":\"AI treatment\",\"findings\":[]}", new AiUsageMetadata("internal-test", "internal-test", 20, null, 10, 0m, 0m, 1, "completed", true)));
+            return Task.FromResult(new AiGenerationResult(Response ?? "{\"premise\":\"AI premise\",\"logline\":\"AI logline\",\"synopsis\":\"AI synopsis\",\"treatment\":\"AI treatment\",\"findings\":[]}", new AiUsageMetadata("internal-test", "internal-test", 20, null, 10, 0m, 0m, 1, "completed", true)));
         }
     }
 
