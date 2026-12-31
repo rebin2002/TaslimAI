@@ -273,6 +273,8 @@ public sealed class MovieDirectorStoryAiService(
             return new(synopsisPlan, null);
         }
         var profile = DirectorCreativeRoutingProfiles.For(taskType);
+        var firstStory = taskType == DirectorStoryActionTypes.DevelopPremise && context.CurrentRevision is null && context.ApprovedRevision is null;
+        var outputTokens = firstStory ? 3_200 : profile.OutputTokens;
         var serializedContext = JsonSerializer.Serialize(context, DirectorJson.Options);
         var routing = qualityPlanner.Recommend(new DirectorCreativeRoutingRequest(
             taskType,
@@ -282,7 +284,7 @@ public sealed class MovieDirectorStoryAiService(
             request.RequestedQuality,
             request.BudgetLimitUsd,
             Math.Clamp((serializedContext.Length + 3) / 4, 256, 64_000),
-            profile.OutputTokens));
+            outputTokens));
         var aiRequest = new AiChatRequest(
             [new AiChatMessage("user", JsonSerializer.Serialize(new
             {
@@ -293,30 +295,56 @@ public sealed class MovieDirectorStoryAiService(
                 targetElementId = request.TargetElementId,
                 selectedPassage = BoundInput(request.SelectedPassage, 20_000),
             }, DirectorJson.Options))],
-            "You are Taslim Movie Director. Return only the bounded JSON schema. Generate the requested Story work from the supplied context, preserve locked guide constraints, and do not invent provider or model metadata. A response is rejected unless it contains the complete required Story fields for the requested operation.",
+            firstStory
+                ? "You are Taslim Movie Director. Develop a complete first story from the supplied brief and locked guide. Return one JSON object with four distinct, nonempty strings: premise (goal, obstacle and stakes), logline (one sentence), synopsis (the complete arc including the ending), treatment (a concise, chronological visual narrative). Respect runtime, language, characters and continuity. No metadata or markdown."
+                : "You are Taslim Movie Director. Return only the bounded JSON schema. Generate the requested Story work from the supplied context, preserve locked guide constraints, and do not invent provider or model metadata. A response is rejected unless it contains the complete required Story fields for the requested operation.",
             routing.AiCoreTier,
-            MaxOutputTokens: profile.OutputTokens,
+            MaxOutputTokens: outputTokens,
             JsonMode: true,
-            StructuredOutput: DirectorStoryAiSchema.Spec) { Department = "movie-writing" };
+            StructuredOutput: firstStory ? DirectorStoryAiSchema.FirstStory : DirectorStoryAiSchema.Spec) { Department = "movie-writing" };
 
-        try
+        AiUsageMetadata? previous = null;
+        for (var attempt = 0; ; attempt++)
         {
-            var generation = await completion.CompleteAsync(aiRequest, cancellationToken);
-            if (!DirectorStoryAiDraft.TryParse(generation.Content, out var draft) || draft is null)
-                throw new DirectorStoryCreativeException(DirectorStoryCreativeFailureCodes.Invalid, "The Story AI response was invalid or incomplete. Please try again.");
-            return new(proposalPlanner.BuildFromAiDraft(request, context, routing, draft), generation.Usage);
-        }
-        catch (DirectorStoryCreativeException)
-        {
-            throw;
-        }
-        catch (AiProviderException exception) when (exception.FailureCategory == AiProviderFailureCategories.MalformedResponse)
-        {
-            throw new DirectorStoryCreativeException(DirectorStoryCreativeFailureCodes.Invalid, "The Story AI response was invalid or incomplete. Please try again.");
-        }
-        catch (Exception exception) when (exception is AiProviderUnavailableException or AiProviderTimeoutException or AiGenerationException or MockAiProviderException)
-        {
-            throw new DirectorStoryCreativeException(DirectorStoryCreativeFailureCodes.Unavailable, "Story creative generation is currently unavailable. Please try again later.");
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var generation = await completion.CompleteAsync(aiRequest, cancellationToken);
+                var usage = generation.Usage;
+                if (previous is not null)
+                    usage = usage with
+                    {
+                        InputTokens = previous.InputTokens + usage.InputTokens,
+                        CachedInputTokens = (previous.CachedInputTokens ?? 0) + (usage.CachedInputTokens ?? 0),
+                        OutputTokens = previous.OutputTokens + usage.OutputTokens,
+                        EstimatedCost = previous.EstimatedCost + usage.EstimatedCost,
+                        ActualCost = previous.ActualCost + usage.ActualCost,
+                        LatencyMs = previous.LatencyMs + usage.LatencyMs,
+                    };
+                previous = usage;
+                if (!DirectorStoryAiDraft.TryParse(generation.Content, out var draft) || draft is null)
+                    throw new DirectorStoryCreativeException(DirectorStoryCreativeFailureCodes.Invalid, "The Director could not read the response. Select Create proposal to try again.");
+                return new(proposalPlanner.BuildFromAiDraft(request, context, routing, draft), usage);
+            }
+            catch (Exception error) when (
+                error is DirectorStoryCreativeException { Code: DirectorStoryCreativeFailureCodes.Invalid }
+                || error is AiProviderException provider && provider.FailureCategory == AiProviderFailureCategories.MalformedResponse)
+            {
+                if (attempt > 0 || request.BudgetLimitUsd is decimal limit &&
+                    (routing.EstimatedCostUsd is not decimal cost || (previous?.ActualCost ?? cost) + cost > limit))
+                {
+                    if (error is DirectorStoryCreativeException) throw;
+                    throw new DirectorStoryCreativeException(DirectorStoryCreativeFailureCodes.Invalid, "The Director could not read the response. Select Create proposal to try again.");
+                }
+                aiRequest = aiRequest with
+                {
+                    SystemInstruction = aiRequest.SystemInstruction + " The last response was incomplete. Regenerate the entire JSON object with all requested fields populated."
+                };
+            }
+            catch (Exception exception) when (exception is AiProviderUnavailableException or AiProviderTimeoutException or AiGenerationException or MockAiProviderException)
+            {
+                throw new DirectorStoryCreativeException(DirectorStoryCreativeFailureCodes.Unavailable, "Story creative generation is currently unavailable. Please try again later.");
+            }
         }
     }
 
@@ -374,6 +402,22 @@ public sealed class DirectorStoryAiElementDraft
 
 public static class DirectorStoryAiSchema
 {
+    public static readonly AiStructuredOutputSpec FirstStory = new(
+        "taslim_first_story",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            additionalProperties = false,
+            required = new[] { "premise", "logline", "synopsis", "treatment" },
+            properties = new
+            {
+                premise = new { type = "string" },
+                logline = new { type = "string" },
+                synopsis = new { type = "string" },
+                treatment = new { type = "string" },
+            },
+        }));
+
     public static readonly AiStructuredOutputSpec Spec = new(
         "taslim_movie_director_story",
         JsonSerializer.SerializeToElement(new

@@ -340,7 +340,13 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await expect(page).toHaveURL(new RegExp(`/create/movie/${projectId}/story$`));
     await expect(page.getByRole("button", { name: "Create proposal", exact: true })).toBeEnabled();
     await page.getByRole("button", { name: "Create proposal", exact: true }).click();
-    await expect(page.getByText("Existing content")).toBeVisible({ timeout: 20_000 });
+    const reviewRows = page.locator(".movie-story-proposal-review .movie-story-diff");
+    await expect(reviewRows).toHaveCount(4, { timeout: 20_000 });
+    await expect(reviewRows.locator(".movie-inspector-label")).toHaveText(["premise", "logline", "synopsis", "treatment"]);
+    for (const row of await reviewRows.all()) {
+      await expect(row.getByText("Existing content", { exact: true })).toBeVisible();
+      await expect(row.locator(".is-proposed p")).toHaveText(/\S/);
+    }
     await expect(page.getByText(/movie project not found/i)).toHaveCount(0);
     await expect(page).toHaveURL(new RegExp(`/create/movie/${projectId}/story$`));
   });
