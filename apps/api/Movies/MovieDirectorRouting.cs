@@ -274,6 +274,8 @@ public sealed class MovieDirectorStoryAiService(
         }
         var profile = DirectorCreativeRoutingProfiles.For(taskType);
         var firstStory = taskType == DirectorStoryActionTypes.DevelopPremise && context.CurrentRevision is null && context.ApprovedRevision is null;
+        var source = context.CurrentRevision ?? context.ApprovedRevision;
+        var output = firstStory ? DirectorStoryAiSchema.FirstStory : DirectorStoryAiSchema.ForRevision(taskType, source);
         var outputTokens = firstStory ? 3_200 : profile.OutputTokens;
         var serializedContext = JsonSerializer.Serialize(context, DirectorJson.Options);
         var routing = qualityPlanner.Recommend(new DirectorCreativeRoutingRequest(
@@ -297,11 +299,15 @@ public sealed class MovieDirectorStoryAiService(
             }, DirectorJson.Options))],
             firstStory
                 ? "You are Taslim Movie Director. Develop a complete first story from the supplied brief and locked guide. Return one JSON object with four distinct, nonempty strings: premise (goal, obstacle and stakes), logline (one sentence), synopsis (the complete arc including the ending), treatment (a concise, chronological visual narrative). Respect runtime, language, characters and continuity. No metadata or markdown."
+                : output == DirectorStoryAiSchema.Scene
+                    ? "You are Taslim Movie Director. Return JSON containing only proposedScene. Write one concise scene consistent with the locked guide and existing story. Use a unique sceneIdentifier, slugline, brief synopsis and at most 16 short elements. Use Action for visible action and Dialogue for spoken lines in the requested language with the exact characterName. Use null for unused characterName or parenthetical. Do not repeat the treatment or include other sections."
+                : output != DirectorStoryAiSchema.Spec
+                    ? "You are Taslim Movie Director. Respect the locked guide and requested language. Return only JSON with the requested field: " + output.Schema.GetProperty("required")[0].GetString() + ". Keep it concise. Do not repeat other sections."
                 : "You are Taslim Movie Director. Return only the bounded JSON schema. Generate the requested Story work from the supplied context, preserve locked guide constraints, and do not invent provider or model metadata. A response is rejected unless it contains the complete required Story fields for the requested operation.",
             routing.AiCoreTier,
             MaxOutputTokens: outputTokens,
             JsonMode: true,
-            StructuredOutput: firstStory ? DirectorStoryAiSchema.FirstStory : DirectorStoryAiSchema.Spec) { Department = "movie-writing" };
+            StructuredOutput: output) { Department = "movie-writing" };
 
         AiUsageMetadata? previous = null;
         for (var attempt = 0; ; attempt++)
@@ -338,7 +344,7 @@ public sealed class MovieDirectorStoryAiService(
                 }
                 aiRequest = aiRequest with
                 {
-                    SystemInstruction = aiRequest.SystemInstruction + " The last response was incomplete. Regenerate the entire JSON object with all requested fields populated."
+                    SystemInstruction = aiRequest.SystemInstruction + " The last response was incomplete. Return a shorter complete JSON object. Follow the schema exactly and omit all commentary."
                 };
             }
             catch (Exception exception) when (exception is AiProviderUnavailableException or AiProviderTimeoutException or AiGenerationException or MockAiProviderException)
@@ -402,6 +408,74 @@ public sealed class DirectorStoryAiElementDraft
 
 public static class DirectorStoryAiSchema
 {
+    public static AiStructuredOutputSpec ForRevision(string action, DirectorStoryRevisionContext? source)
+    {
+        // The planner fills unchanged sections from the source. A partial source still
+        // needs the general schema so the model can supply missing sections.
+        if (source is null || string.IsNullOrWhiteSpace(source.Premise) || string.IsNullOrWhiteSpace(source.Logline)
+            || string.IsNullOrWhiteSpace(source.Synopsis) || string.IsNullOrWhiteSpace(source.Treatment))
+            return Spec;
+        if (action == DirectorStoryActionTypes.ProposeScreenplayScene) return Scene;
+        var field = action switch
+        {
+            DirectorStoryActionTypes.DevelopPremise => "premise",
+            DirectorStoryActionTypes.ImproveLogline => "logline",
+            DirectorStoryActionTypes.CreateOrRefineTreatment => "treatment",
+            DirectorStoryActionTypes.TightenPacing => "synopsis",
+            DirectorStoryActionTypes.RewriteSelectedPassage or DirectorStoryActionTypes.ImproveDialogue => "replacementContent",
+            _ => null,
+        };
+        if (field is null) return Spec;
+        return new("taslim_movie_director_story", JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            additionalProperties = false,
+            required = new[] { field },
+            properties = new Dictionary<string, object> { [field] = new { type = "string" } },
+        }));
+    }
+
+    public static readonly AiStructuredOutputSpec Scene = new(
+        "taslim_movie_director_story",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            additionalProperties = false,
+            required = new[] { "proposedScene" },
+            properties = new
+            {
+                proposedScene = new
+                {
+                    type = "object",
+                    additionalProperties = false,
+                    required = new[] { "sceneIdentifier", "slugline", "synopsis", "elements" },
+                    properties = new
+                    {
+                        sceneIdentifier = new { type = "string" },
+                        slugline = new { type = "string" },
+                        synopsis = new { type = "string" },
+                        elements = new
+                        {
+                            type = "array",
+                            items = new
+                            {
+                                type = "object",
+                                additionalProperties = false,
+                                required = new[] { "elementType", "content", "characterName", "parenthetical" },
+                                properties = new
+                                {
+                                    elementType = new { type = "string", @enum = new[] { "Action", "Dialogue", "Parenthetical", "Transition", "Note" } },
+                                    content = new { type = "string" },
+                                    characterName = new { type = new[] { "string", "null" } },
+                                    parenthetical = new { type = new[] { "string", "null" } },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }));
+
     public static readonly AiStructuredOutputSpec FirstStory = new(
         "taslim_first_story",
         JsonSerializer.SerializeToElement(new
