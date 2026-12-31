@@ -238,6 +238,27 @@ test.describe("Final integrated Last Seed acceptance", () => {
     expect(scene?.elements.some((element) => element.characterName === "YOUNG FARMER")).toBeTruthy();
     expect(scene?.elements.some((element) => element.characterName === "GRANDFATHER")).toBeTruthy();
 
+
+    const originalViewport = page.viewportSize();
+    await page.goto(`/create/movie/${projectId}/story`);
+    await page.locator('button[aria-controls="story-editor-screenplay"]').click();
+    for (const width of [1366, 1024, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const kind of ["action", "dialogue"]) {
+        const field = page.locator(`.movie-screenplay-element.is-${kind} textarea`).first();
+        await expect(field).toBeVisible();
+        const size = await field.evaluate((el) => ({
+          width: el.clientWidth, height: el.clientHeight,
+          available: el.parentElement!.clientWidth,
+          font: parseFloat(getComputedStyle(el).fontSize),
+        }));
+        expect(size.width).toBeGreaterThan(size.available * 0.85);
+        expect(size.height).toBeGreaterThanOrEqual(110);
+        expect(size.font).toBeGreaterThanOrEqual(16);
+      }
+    }
+    if (originalViewport) await page.setViewportSize(originalViewport);
+
     const castFromStory = await apiJson<CastSuggestions>(page.request, "GET", `/api/movie-studio/projects/${projectId}/cast/from-story`);
     expect(castFromStory.storyRevisionStatus).toBe("Draft");
     expect(castFromStory.suggestions.map((item) => item.name)).toEqual(expect.arrayContaining(["YOUNG FARMER", "GRANDFATHER"]));
