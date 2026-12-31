@@ -182,7 +182,13 @@ test.describe("Final integrated Last Seed acceptance", () => {
     expect(proposal.proposal.storyReview?.changes[0].field).toBe("premise");
     expect(proposal.storyContext?.movieBrief).toBe(BRIEF);
     expect(proposal.storyContext?.durationSeconds).toBe(30);
-    await expect(page.getByText("Existing content")).toBeVisible({ timeout: 20_000 });
+    const reviewRows = page.locator(".movie-story-proposal-review .movie-story-diff");
+    await expect(reviewRows).toHaveCount(4, { timeout: 20_000 });
+    await expect(reviewRows.locator(".movie-inspector-label")).toHaveText(["premise", "logline", "synopsis", "treatment"]);
+    for (const row of await reviewRows.all()) {
+      await expect(row.getByText("Existing content", { exact: true })).toBeVisible();
+      await expect(row.locator(".is-proposed p")).toHaveText(/\S/);
+    }
     await expect(page.getByRole("button", { name: "Accept proposal" })).toBeVisible();
 
     const storyBeforeApply = await page.request.get(`${E2E_API_URL}/api/movie-studio/projects/${projectId}/story`);

@@ -28,7 +28,7 @@ public sealed class MockAiProvider(ILogger<MockAiProvider> logger) : IAiProvider
             || latestUserMessage.Contains("dry village", StringComparison.OrdinalIgnoreCase);
         var isConsistency = latestUserMessage.Contains("identify_story_inconsistencies", StringComparison.OrdinalIgnoreCase)
             || latestUserMessage.Contains("identify story inconsistencies", StringComparison.OrdinalIgnoreCase);
-        var content = request.StructuredOutput?.Name == "taslim_movie_director_story"
+        var content = request.StructuredOutput?.Name is "taslim_movie_director_story" or "taslim_first_story"
             ? JsonSerializer.Serialize<object>(isLastSeed
                 ? new
                 {
