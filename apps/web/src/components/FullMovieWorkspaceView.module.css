@@ -1,0 +1,77 @@
+.element:global(.movie-screenplay-element) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: .65rem;
+  margin-block-start: .75rem;
+  padding: .75rem;
+  min-width: 0;
+  border-radius: .5rem;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+
+.controls select {
+  padding: .4rem .6rem;
+  min-height: 2.5rem;
+  font-size: .9375rem;
+}
+
+.element .controls button {
+  width: 2.75rem;
+  height: 2.75rem;
+}
+
+.speaker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: .5rem .75rem;
+}
+
+.speaker label {
+  display: grid;
+  gap: .25rem;
+  min-width: 0;
+  font-size: .8125rem;
+  font-weight: 600;
+  color: #abc2ce;
+}
+
+.element:global(.movie-screenplay-element) input,
+.element:global(.movie-screenplay-element) textarea,
+.synopsis:global(.movie-screenplay-scene-note) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: .6rem .75rem;
+  color: #e5eff4;
+  background: #0b1d2a;
+  border: 1px solid #456171;
+  border-radius: .375rem;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.55;
+  text-align: start;
+  text-transform: none;
+}
+
+.element:global(.movie-screenplay-element) textarea,
+.synopsis:global(.movie-screenplay-scene-note) {
+  field-sizing: content;
+  min-height: 7.75rem;
+  resize: vertical;
+}
+
+.synopsis:global(.movie-screenplay-scene-note) {
+  min-height: 5.75rem;
+}
+
+.element :is(input, select, textarea, button):focus-visible,
+.synopsis:global(.movie-screenplay-scene-note):focus-visible {
+  outline: 2px solid var(--movie-teal, #55d1c1);
+  outline-offset: 2px;
+}
