@@ -1487,13 +1487,13 @@ function ShotPlanBoard({ project, scene, designerRevision, selectedShotId, onSel
           {!photos.length && referenceBoard?.canEditProductReferences && <Link href={`/create/movie/${project.id}/world`}>Add a photo to a prop in World</Link>}
           <div className="movie-shot-advanced-sections">
             <details><summary>Story and setting</summary><div className="movie-shot-form-grid">
-              <label><span>What must this shot communicate?</span><input aria-label="Shot purpose" placeholder="Purpose or story beat" value={draft.purpose ?? ""} onChange={(event) => setDraft({ ...draft, purpose: event.target.value })} /></label>
-              <label><span>Who / what appears</span><input aria-label="Subjects / characters" placeholder="Characters, props, or subject" value={draft.subjects ?? ""} onChange={(event) => setDraft({ ...draft, subjects: event.target.value })} /></label>
-              <label><span>Location / set</span><input aria-label="Location / set" placeholder="Where the shot takes place" value={draft.locationSet ?? ""} onChange={(event) => setDraft({ ...draft, locationSet: event.target.value })} /></label>
+              <label><span>What must this shot communicate?</span><textarea rows={3} aria-label="Shot purpose" placeholder="Purpose or story beat" value={draft.purpose ?? ""} onChange={(event) => setDraft({ ...draft, purpose: event.target.value })} /></label>
+              <label><span>Who / what appears</span><textarea rows={3} aria-label="Subjects / characters" placeholder="Characters, props, or subject" value={draft.subjects ?? ""} onChange={(event) => setDraft({ ...draft, subjects: event.target.value })} /></label>
+              <label><span>Location / set</span><textarea rows={3} aria-label="Location / set" placeholder="Where the shot takes place" value={draft.locationSet ?? ""} onChange={(event) => setDraft({ ...draft, locationSet: event.target.value })} /></label>
             </div></details>
             <details><summary>Cinematography</summary><div className="movie-shot-form-grid">
-              <label><span>Camera intention</span><input aria-label="Camera / framing" placeholder="For example: medium-wide, eye level" value={draft.cameraAndFraming ?? ""} onChange={(event) => setDraft({ ...draft, cameraAndFraming: event.target.value })} /></label>
-              <label><span>Camera movement</span><input aria-label="Camera movement" placeholder="For example: locked, slow push" value={draft.cameraMotion ?? ""} onChange={(event) => setDraft({ ...draft, cameraMotion: event.target.value })} /></label>
+              <label><span>Camera intention</span><textarea rows={3} aria-label="Camera / framing" placeholder="For example: medium-wide, eye level" value={draft.cameraAndFraming ?? ""} onChange={(event) => setDraft({ ...draft, cameraAndFraming: event.target.value })} /></label>
+              <label><span>Camera movement</span><textarea rows={3} aria-label="Camera movement" placeholder="For example: locked, slow push" value={draft.cameraMotion ?? ""} onChange={(event) => setDraft({ ...draft, cameraMotion: event.target.value })} /></label>
             </div></details>
             <details><summary>Continuity</summary><div className="movie-shot-form-grid">
               <label><span>Continuity references</span><textarea aria-label="Continuity references" rows={2} value={draft.continuityReferences ?? ""} onChange={(event) => setDraft({ ...draft, continuityReferences: event.target.value })} /></label>

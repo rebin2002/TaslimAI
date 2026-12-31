@@ -64,12 +64,47 @@
 .editor legend { padding: 0; font-size: clamp(1.35rem, 2.6vw, 1.85rem); font-weight: 700; }
 .editor fieldset > p { margin: 0; color: var(--movie-muted, #b4c9d4); }
 .editor :global(.movie-shot-core-grid) { grid-template-columns: minmax(7rem, .4fr) minmax(0, 1fr); }
-.editor :global(.movie-shot-advanced-sections) summary { font-size: .95rem; list-style: disclosure-closed; display: list-item; }
-.editor :global(.movie-shot-advanced-sections) details[open] > summary { list-style-type: disclosure-open; }
-.editor label > span, .editor :global(.movie-shot-form-grid) label > span, .editor :global(.movie-shot-core-grid) label > span { font-size: .85rem; letter-spacing: normal; text-transform: none; color: var(--movie-ink, #e8f2f5); }
+.editor :global(.movie-shot-advanced-sections) details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: .65rem;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 48px;
+  padding: .75rem 1rem;
+  border-radius: inherit;
+  list-style: none;
+  cursor: pointer;
+  touch-action: manipulation;
+  font-size: .95rem;
+}
+.editor :global(.movie-shot-advanced-sections) summary::-webkit-details-marker { display: none; }
+.editor :global(.movie-shot-advanced-sections) summary::before {
+  content: "";
+  width: .5rem;
+  height: .5rem;
+  flex: none;
+  border-inline-end: 2px solid currentColor;
+  border-block-end: 2px solid currentColor;
+  transform: rotate(-45deg);
+}
+:global([dir="rtl"]) .editor :global(.movie-shot-advanced-sections) summary::before { transform: rotate(45deg); }
+.editor :global(.movie-shot-advanced-sections) details[open] > summary::before { transform: rotate(45deg); }
+:global([dir="rtl"]) .editor :global(.movie-shot-advanced-sections) details[open] > summary::before { transform: rotate(-45deg); }
+.editor :global(.movie-shot-advanced-sections) summary:focus-visible { outline: 2px solid var(--movie-teal); outline-offset: -3px; }
+.editor label > span, .editor :global(.movie-shot-form-grid) label > span, .editor :global(.movie-shot-core-grid) label > span { font-size: 1rem; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; letter-spacing: normal; text-transform: none; color: var(--movie-ink, #e8f2f5); }
 .editor :global(.movie-shot-core-grid) :is(input, textarea, select), .editor :global(.movie-shot-form-grid) :is(input, textarea) {
   min-width: 0; max-width: 100%; width: 100%; padding: .65rem .8rem; border: 1px solid var(--movie-line); border-radius: .5rem;
   background: var(--movie-panel, #152935); color: inherit; font-size: 1rem; line-height: 1.5;
+}
+.editor :global(.movie-shot-advanced-sections) textarea {
+  box-sizing: border-box;
+  min-height: 5.5rem;
+  resize: vertical;
+}
+.editor :global(.movie-shot-advanced-sections) :global(.movie-shot-form-grid) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
 }
 .thumbnail, .sceneRefs img { width: 4rem; height: 3rem; border-radius: .35rem; object-fit: contain; background: #0c1e2b; }
 .sceneRefs, .sceneRefs span { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
