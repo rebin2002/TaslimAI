@@ -572,6 +572,7 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
   // live editor, and draftRef lets a save confirm only the snapshot it sent.
   const editorEpoch = useRef(0);
   const draftRef = useRef(draft);
+  const failedSaveSnapshot = useRef<MovieStoryRevisionInput | null>(null);
   useEffect(() => { draftRef.current = draft; }, [draft]);
   useEffect(() => { editorEpoch.current += 1; }, [projectId]);
 
@@ -596,7 +597,7 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
   }, [projectId]);
 
   async function saveDraft() {
-    if (!story?.canEdit || saving) return;
+    if (!story?.canEdit || saving) return false;
     const snapshot = draft;
     const epoch = editorEpoch.current;
     const superseded = () => epoch !== editorEpoch.current;
@@ -606,12 +607,12 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
       if (draftRevisionId) {
         const saved = await api.updateMovieStoryDraft(projectId, draftRevisionId, snapshot);
         const latest = await api.getMovieStory(projectId);
-        if (superseded()) return;
+        if (superseded()) return false;
         setStory(latest);
         setSelectedRevision(saved);
       } else {
         const next = await api.createMovieStoryRevision(projectId, { ...snapshot, parentRevisionId: story.currentRevisionId });
-        if (superseded()) return;
+        if (superseded()) return false;
         setStory(next);
         setSelectedRevision(next.currentRevision);
         setDraftRevisionId(next.currentRevisionId);
@@ -620,17 +621,21 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
       // request sent; edits typed during a slow save keep the flag raised so the
       // debounce effect re-arms and a follow-up save carries them to the server.
       if (draftRef.current === snapshot) setDirty(false);
+      failedSaveSnapshot.current = null;
       setSavedAt(new Date());
+      return draftRef.current === snapshot;
     } catch (cause) {
-      if (superseded()) return;
-      setError(cause instanceof Error ? cause.message : "The draft could not be saved.");
+      if (superseded()) return false;
+      failedSaveSnapshot.current = snapshot;
+      setError(`${cause instanceof Error ? cause.message : "The draft could not be saved."} Your edits are still on this page. Select Save draft to retry.`);
+      return false;
     } finally {
       setSaving(false);
     }
   }
 
   useEffect(() => {
-    if (revalidatingSession || !dirty || saving || !story?.canEdit || !draft.premise.trim() || !draft.logline.trim() || !draft.synopsis.trim() || !draft.treatment.trim()) return;
+    if (failedSaveSnapshot.current === draft || revalidatingSession || !dirty || saving || !story?.canEdit || !draft.premise.trim() || !draft.logline.trim() || !draft.synopsis.trim() || !draft.treatment.trim()) return;
     const timer = window.setTimeout(() => { void saveDraft(); }, 1800);
     return () => window.clearTimeout(timer);
     // The draft object is intentionally observed through the dirty flag to debounce editor input.
@@ -665,7 +670,7 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
 
   async function submit() {
     try {
-      if (dirty) await saveDraft();
+      if (dirty && !(await saveDraft())) return;
       const latest = await api.getMovieStory(projectId);
       const revisionId = latest.currentRevisionId ?? draftRevisionId;
       if (!revisionId) return;
@@ -680,7 +685,7 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
   async function approve() {
     if (!story?.canApprove) return;
     try {
-      if (dirty) await saveDraft();
+      if (dirty && !(await saveDraft())) return;
       const latest = await api.getMovieStory(projectId);
       const revisionId = latest.currentRevisionId ?? draftRevisionId;
       if (!revisionId) return;

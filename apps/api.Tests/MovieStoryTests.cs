@@ -23,6 +23,33 @@ public sealed class MovieStoryTests : IClassFixture<TaslimApiFactory>
     }
 
     [Fact]
+    public async Task Repeated_screenplay_draft_updates_persist_the_latest_scene_and_dialogue()
+    {
+        using var client = factory.CreateClient();
+        var auth = await Register(client, $"story-edit-{Guid.NewGuid():N}@example.com");
+        var movie = await CreateMovie(client, auth.PersonalWorkspace.Id, "Screenplay edits");
+        var story = await CreateRevision(client, movie.Project.Id, MovieStoryAuthorship.Human);
+        var path = $"/api/movie-studio/projects/{movie.Project.Id}/story";
+        foreach (var line in new[] { "First line.", "Edited line." })
+        {
+            var response = await SendWithCsrf(client, HttpMethod.Patch, $"{path}/revisions/{story.CurrentRevisionId}", new
+            {
+                story.Premise, story.Logline, story.Synopsis, story.Treatment,
+                authorship = MovieStoryAuthorship.HumanEdited,
+                scenes = new[] { new {
+                    sceneIdentifier = "SC-1", slugline = "INT. GARAGE - NIGHT", synopsis = "Friends meet.",
+                    elements = new[] { new { elementType = "Dialogue", content = line, characterName = "ARAM" } },
+                } },
+            });
+            response.EnsureSuccessStatusCode();
+            var latest = await client.GetFromJsonAsync<MovieStoryDto>(path);
+            Assert.Equal(story.CurrentRevisionId, latest!.CurrentRevisionId);
+            var scene = Assert.Single(latest.CurrentRevision!.Scenes);
+            Assert.Equal(line, Assert.Single(scene.Elements).Content);
+        }
+    }
+
+    [Fact]
     public async Task Story_revision_persists_structured_screenplay_and_approval_pointer()
     {
         using var client = factory.CreateClient();

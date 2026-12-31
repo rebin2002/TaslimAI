@@ -204,6 +204,7 @@ public sealed class MovieStoryService(TaslimDbContext db, MovieCollaborationAcce
         db.MovieScreenplayScenes.RemoveRange(revision.Scenes);
         revision.Scenes = [];
         AddScenes(revision, request.Scenes, now);
+        db.MovieScreenplayScenes.AddRange(revision.Scenes);
         revision.MovieStory.Premise = revision.Premise;
         revision.MovieStory.Logline = revision.Logline;
         revision.MovieStory.Synopsis = revision.Synopsis;
