@@ -30,6 +30,20 @@ env:
   DOTNET_VERSION: "8.0.x"
 
 jobs:
+  release-scope:
+    name: Select release checks
+    runs-on: ubuntu-latest
+    outputs:
+      lane: ${{ steps.scope.outputs.lane }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: node --test scripts/web-release-scope.test.mjs
+      - id: scope
+        run: node scripts/web-release-scope.mjs
+
   smoke-contracts:
     name: Deployment smoke helper contracts
     runs-on: ubuntu-latest
@@ -93,6 +107,8 @@ jobs:
         run: npm run build --workspace @taslim/web
 
   api:
+    needs: [release-scope]
+    if: needs.release-scope.outputs.lane != 'web'
     name: API integration tests
     runs-on: ubuntu-latest
     services:
@@ -253,7 +269,7 @@ jobs:
   e2e:
     name: Browser E2E
     runs-on: ubuntu-latest
-    needs: [frontend]
+    needs: [frontend, release-scope]
     services:
       postgres:
         image: postgres:15@sha256:e27d24a29acce1b554771ba68c43afa55446069d228310451bb8c96c1531d2cb # postgres:15 linux/amd64
@@ -328,8 +344,19 @@ jobs:
           E2E_TEST_PASSWORD: E2eStrongPassword!123
           E2E_SERVER_MODE: development
           CI: "true"
-        run: npm run test:e2e --workspace @taslim/web
+          RELEASE_LANE: ${{ needs.release-scope.outputs.lane }}
+        run: |
+          if [[ "$RELEASE_LANE" == web ]]; then
+            npm run test:e2e --workspace @taslim/web -- \
+              e2e/movie e2e/rtl-movie.spec.ts e2e/last-seed-acceptance.spec.ts \
+              e2e/mobile.spec.ts e2e/navigation.spec.ts e2e/home-studios.spec.ts \
+              e2e/assets.spec.ts e2e/generation.spec.ts e2e/rtl.spec.ts \
+              e2e/accessibility.spec.ts e2e/image-route-auth.spec.ts e2e/image-revoked-session.spec.ts
+          else
+            npm run test:e2e --workspace @taslim/web
+          fi
       - name: Run private-cache browser tests against production Next server
+        if: needs.release-scope.outputs.lane != 'web'
         env:
           E2E_API_URL: http://localhost:5000
           NEXT_PUBLIC_API_URL: https://127.0.0.1:1
@@ -343,6 +370,7 @@ jobs:
           e2e/private-route-final-response-cache.spec.ts
           --grep-invert 'second session|synthetic signed-in session|protected pages keep their private policy'
       - name: Check signed-in routes against production Next and the local HTTPS API
+        if: needs.release-scope.outputs.lane != 'web'
         env:
           E2E_API_URL: http://localhost:5000
           NEXT_PUBLIC_API_URL: https://127.0.0.1:5443
@@ -367,6 +395,8 @@ jobs:
           if-no-files-found: ignore
 
   pdf-signed-in-acceptance:
+    needs: [release-scope]
+    if: needs.release-scope.outputs.lane != 'web'
     name: Signed-in isolated PDF acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 30
