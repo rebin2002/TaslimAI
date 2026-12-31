@@ -379,6 +379,21 @@ describe("Movie Studio script autosave under slow networks", () => {
     expect(harness.api.updateMovieStoryDraft.mock.calls[0][2].scenes).toHaveLength(2);
   });
 
+  it("pauses autosave for a failed snapshot and resumes after another edit", async () => {
+    const current = story("project-a", [revision("project-a", "rev-a1", 1, [scene("SC-1", "First line.")])]);
+    harness.api.getMovieStory.mockResolvedValue(current);
+    harness.api.updateMovieStoryDraft.mockRejectedValueOnce(new Error("Save failed")).mockResolvedValue(current.currentRevision);
+    mount(<StoryModule projectId="project-a" guideLocked />);
+    await drain();
+    await click(addSceneButton());
+    await advance(1800);
+    await advance(5400);
+    expect(harness.api.updateMovieStoryDraft).toHaveBeenCalledTimes(1);
+    await click(addSceneButton());
+    await advance(1800);
+    expect(harness.api.updateMovieStoryDraft).toHaveBeenCalledTimes(2);
+  });
+
   it("carries edits typed while a save is in flight into a follow-up autosave", async () => {
     const storyA = story("project-a", [revision("project-a", "rev-a1", 1, [scene("SC-OLD", "The frame is held.")])]);
     harness.api.getMovieStory.mockResolvedValue(storyA);
