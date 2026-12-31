@@ -289,9 +289,10 @@ public sealed class DirectorStoryProposalPlanner(IMovieSynopsisDevelopmentServic
         var source = context.CurrentRevision ?? context.ApprovedRevision;
         var baseRevisionId = source?.RevisionId;
         var premise = Resolve(draft.Premise, source?.Premise);
-        var logline = Resolve(draft.Logline, source?.Logline);
-        var synopsis = Resolve(draft.Synopsis, source?.Synopsis);
-        var treatment = Resolve(draft.Treatment, source?.Treatment);
+        var premiseOnly = action == DirectorStoryActionTypes.DevelopPremise && source is not null;
+        var logline = Resolve(premiseOnly ? null : draft.Logline, source?.Logline);
+        var synopsis = Resolve(premiseOnly ? null : draft.Synopsis, source?.Synopsis);
+        var treatment = Resolve(premiseOnly ? null : draft.Treatment, source?.Treatment);
         Guid? targetSceneId = request.TargetSceneId;
         Guid? targetElementId = request.TargetElementId;
         MovieStorySceneRequest? proposedScene = null;
@@ -396,6 +397,13 @@ public sealed class DirectorStoryProposalPlanner(IMovieSynopsisDevelopmentServic
     {
         return action switch
         {
+            DirectorStoryActionTypes.DevelopPremise when source is null =>
+            [
+                new("premise", null, string.Empty, premise!),
+                new("logline", null, string.Empty, logline!),
+                new("synopsis", null, string.Empty, synopsis!),
+                new("treatment", null, string.Empty, treatment!),
+            ],
             DirectorStoryActionTypes.DevelopPremise => [new("premise", null, Bound(source?.Premise), premise!)],
             DirectorStoryActionTypes.ImproveLogline => [new("logline", null, Bound(source?.Logline), logline!)],
             DirectorStoryActionTypes.ExpandSynopsis or DirectorStoryActionTypes.TightenPacing => [new("synopsis", null, Bound(source?.Synopsis), synopsis!)],
@@ -455,7 +463,7 @@ public sealed class DirectorStoryProposalPlanner(IMovieSynopsisDevelopmentServic
     private static string ExistingDialogue(DirectorStoryRevisionContext? source, Guid? sceneId, Guid? elementId) => Bound(source?.Scenes.FirstOrDefault(item => item.Id == sceneId)?.Elements.FirstOrDefault(item => item.Id == elementId)?.Content);
     private static string? Resolve(string? generated, string? existing) => string.IsNullOrWhiteSpace(generated) ? existing : Bound(generated, 40_000);
     private static string Require(string? value, string field) => string.IsNullOrWhiteSpace(value) ? throw Invalid(field) : Bound(value, 40_000);
-    private static DirectorStoryCreativeException Invalid(string field) => new(DirectorStoryCreativeFailureCodes.Invalid, $"The Story AI response was invalid or incomplete ({field}). Please try again.");
+    private static DirectorStoryCreativeException Invalid(string field) => new(DirectorStoryCreativeFailureCodes.Invalid, $"The Director could not complete {field}. Select Create proposal to try again or edit the draft manually.");
 
     private static DirectorStoryProposalPlan BuildSynopsisPlan(string action, DirectorStoryRevisionContext? source, MovieSynopsisDevelopmentDraft draft, int durationSeconds)
     {

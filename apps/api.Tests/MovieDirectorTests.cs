@@ -289,8 +289,38 @@ public sealed class MovieDirectorTests
             null);
     }
 
+    [Fact]
+    public async Task Empty_story_retries_missing_logline_and_reviews_all_sections()
+    {
+        var completion = new RecordingDirectorCompletion { IncompleteCount = 1 };
+        var result = await CreateStoryAiService(completion).BuildAsync(
+            new DirectorProposalRequest { StoryAction = DirectorStoryActionTypes.DevelopPremise }, CreateContext());
+
+        Assert.Equal(2, completion.Calls);
+        Assert.Equal(40, result.Usage!.InputTokens);
+        Assert.Equal(4, completion.LastRequest!.StructuredOutput!.Schema.GetProperty("required").GetArrayLength());
+        Assert.Equal(new[] { "premise", "logline", "synopsis", "treatment" },
+            result.Plan.Review.Changes.Select(change => change.Field).ToArray());
+        Assert.Equal("AI logline", result.Plan.Payload.Logline);
+    }
+
+    [Fact]
+    public async Task Incomplete_first_story_stops_after_one_retry_and_identifies_missing_field()
+    {
+        var completion = new RecordingDirectorCompletion { IncompleteCount = 3 };
+        var error = await Assert.ThrowsAsync<DirectorStoryCreativeException>(() =>
+            CreateStoryAiService(completion).BuildAsync(
+                new DirectorProposalRequest { StoryAction = DirectorStoryActionTypes.DevelopPremise }, CreateContext()));
+
+        Assert.Equal(2, completion.Calls);
+        Assert.Contains("logline", error.Message);
+        Assert.Contains("Create proposal", error.Message);
+    }
+
     private sealed class RecordingDirectorCompletion : IChatCompletionService
     {
+        public int IncompleteCount { get; init; }
+        public int Calls { get; private set; }
         public AiChatRequest? LastRequest { get; private set; }
 
         public async IAsyncEnumerable<AiStreamEvent> StreamAsync(AiChatRequest request, [EnumeratorCancellation] CancellationToken cancellationToken = default)
@@ -302,6 +332,8 @@ public sealed class MovieDirectorTests
         public Task<AiGenerationResult> CompleteAsync(AiChatRequest request, CancellationToken cancellationToken = default)
         {
             LastRequest = request;
+            if (++Calls <= IncompleteCount)
+                return Task.FromResult(new AiGenerationResult("{\"premise\":\"AI premise\"}", new AiUsageMetadata("internal-test", "internal-test", 20, null, 10, 0m, 0m, 1, "completed", true)));
             return Task.FromResult(new AiGenerationResult("{\"premise\":\"AI premise\",\"logline\":\"AI logline\",\"synopsis\":\"AI synopsis\",\"treatment\":\"AI treatment\",\"findings\":[]}", new AiUsageMetadata("internal-test", "internal-test", 20, null, 10, 0m, 0m, 1, "completed", true)));
         }
     }
