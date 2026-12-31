@@ -1,4 +1,5 @@
 "use client";
+import { DirectorProposalProgress, RetryProposalLabel } from "./DirectorProposalProgress";
 
 import { movieShotName } from "@/lib/movieShotTitle";
 import { useEffect, useMemo, useState } from "react";
@@ -157,6 +158,7 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
   const [history, setHistory] = useState<DirectorHistoryEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [retryAction, setRetryAction] = useState<"proposal" | "regenerate" | null>(null);
   const [working, setWorking] = useState<"proposal" | "regenerate" | "approve" | "reject" | "execute" | "lock" | null>(null);
   const [error, setError] = useState("");
   const [goal, setGoal] = useState(() => movieDirectorText(locale, "defaultGoal"));
@@ -209,6 +211,8 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
       setError(roomPlan.prerequisites.find((item) => !item.satisfied) ? movieDirectorPrerequisite(locale, roomPlan.prerequisites.find((item) => !item.satisfied)?.key ?? "", false).detail : t("errorNoValidAction"));
       return;
     }
+    setRetryAction(null);
+    let received = false;
     setWorking("proposal");
     setError("");
     try {
@@ -217,10 +221,12 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
         : roomPlanning
           ? { contextRoom: room, roomAction: activeRoomAction, contextTargetType: roomPlan.targetType, contextTargetId: roomPlan.targetType === "shot" ? selectedShot?.id : roomPlan.targetType === "scene" ? selectedScene?.id : project.id, selectedSceneId: selectedScene?.id ?? null, selectedShotId: selectedShot?.id ?? null, goal: goal.trim() || null }
         : { contextRoom: room, shotId: selectedShot?.id, selectedSceneId: selectedScene?.id ?? null, selectedShotId: selectedShot?.id ?? null, goal: goal.trim() || null, requestedQuality: autoDirector ? "Auto" : quality, budgetLimitUsd: null, importance, complexity, budgetSensitivity });
+      received = true;
       setProposal(next);
       if (typeof window !== "undefined") window.sessionStorage.setItem(`taslim:movie-director:proposal:${project.id}`, next.proposal.id);
       setHistory(await api.getMovieDirectorHistory(project.id));
     } catch (cause) {
+      if (!received) setRetryAction("proposal");
       setError(cause instanceof Error ? cause.message : t("errorProposalCreate"));
     } finally {
       setWorking(null);
@@ -275,14 +281,18 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
 
   async function regenerateProposal() {
     if (!selectedShot || working) return;
+    setRetryAction(null);
+    let received = false;
     setWorking("regenerate");
     setError("");
     try {
       const next = await api.createMovieDirectorProposal(project.id, { shotId: selectedShot.id, goal: goal.trim() || null, requestedQuality: autoDirector ? "Auto" : quality, budgetLimitUsd: null, importance, complexity, budgetSensitivity });
+      received = true;
       setProposal(next);
       if (typeof window !== "undefined") window.sessionStorage.setItem(`taslim:movie-director:proposal:${project.id}`, next.proposal.id);
       setHistory(await api.getMovieDirectorHistory(project.id));
     } catch (cause) {
+      if (!received) setRetryAction("regenerate");
       setError(cause instanceof Error ? cause.message : t("errorProposalRegenerate"));
     } finally {
       setWorking(null);
@@ -318,7 +328,7 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
           <div className="movie-director-boundary"><Check size={13} /><span>{t("boundary")}</span></div>
           {proposal.proposal.status === "PendingApproval" && <div className="movie-director-actions"><button type="button" className="movie-workspace-button is-primary" onClick={() => void approveProposal()} disabled={working !== null}><Check size={13} /> {working === "approve" ? t("approving") : t("approveProposal")}</button><button type="button" className="movie-workspace-button is-quiet" onClick={() => void rejectProposal()} disabled={working !== null}><X size={13} /> {t("reject")}</button></div>}
           {proposal.proposal.status === "Approved" && proposalAction?.status === "Ready" && <div className="movie-director-actions"><button type="button" className="movie-workspace-button is-primary" onClick={() => void executeAction()} disabled={working !== null}><Play size={13} /> {working === "execute" ? t("applying") : proposal.proposal.shotPlan?.length ? t("applyShotPlan") : t("executeReadyAction")}</button></div>}
-          {selectedShot && <button type="button" className="movie-text-action movie-director-regenerate" onClick={() => void regenerateProposal()} disabled={working !== null}><RotateCcw size={12} /> {working === "regenerate" ? t("regenerating") : t("regenerateProposal")}</button>}
+          {selectedShot && <button type="button" className="movie-text-action movie-director-regenerate" onClick={() => void regenerateProposal()} disabled={working !== null}>{working === "regenerate" ? <DirectorProposalProgress /> : retryAction === "regenerate" ? <RetryProposalLabel /> : <><RotateCcw size={12} /> {t("regenerateProposal")}</>}</button>}
           {proposalAction?.results.at(-1) && <div className={`movie-director-result is-${proposalAction.results.at(-1)?.status.toLowerCase()}`}><span>{proposalAction.results.at(-1)?.status === "Succeeded" ? <Check size={13} /> : <AlertTriangle size={13} />}</span><p>{proposalAction.results.at(-1)?.safeMessage}</p></div>}
         </> : <>
           <p className="movie-director-summary">{castRoomStoryAssistance ? t("summaryCast") : roomPlanning ? t("summaryPlanning") : t("summaryShot")}</p>
@@ -328,7 +338,7 @@ export function MovieDirectorPanel({ project, activeModule, selectedScene, selec
           <div className="movie-director-mode"><div><span className="movie-inspector-label">{t("intelligentMode")}</span><strong>{t("autoDirector")}</strong><small>{t("autoDirectorHint")}</small></div><button type="button" className={`movie-director-toggle ${autoDirector ? "is-on" : ""}`} aria-pressed={autoDirector} onClick={() => setAutoDirector((current) => !current)}><span /></button></div>
           <div className="movie-director-quality"><span className="movie-inspector-label">{t("quality")}</span><div>{qualityLevels.map((level) => <button type="button" key={level} className={!autoDirector && quality === level ? "is-selected" : ""} onClick={() => { setQuality(level); setAutoDirector(false); }}>{movieDirectorQualityLabel(locale, level)}</button>)}</div><small>{autoDirector ? t("qualityAutoActive") : t("chooseQuality")}</small></div>
           <div className="movie-director-sliders"><Slider locale={locale} label={t("importance")} value={importance} onChange={setImportance} /><Slider locale={locale} label={t("complexity")} value={complexity} onChange={setComplexity} /><Slider locale={locale} label={t("budgetSensitivity")} value={budgetSensitivity} onChange={setBudgetSensitivity} /></div>
-          <button type="button" className="movie-workspace-button is-primary movie-director-propose" onClick={() => void createProposal()} disabled={!canPropose}>{working === "proposal" ? <><RotateCcw size={13} className="movie-director-spin" /> {t("preparing")}</> : <><Send size={13} /> {t("createTypedProposal")}</>}</button>
+          <button type="button" className="movie-workspace-button is-primary movie-director-propose" onClick={() => void createProposal()} disabled={!canPropose}>{working === "proposal" ? <DirectorProposalProgress /> : retryAction === "proposal" ? <RetryProposalLabel /> : <><Send size={13} /> {t("createTypedProposal")}</>}</button>
           {!roomPlan.validActions.length && !castRoomStoryAssistance && <small className="movie-director-help">{roomPlan.prerequisites.find((item) => !item.satisfied) ? movieDirectorPrerequisite(locale, roomPlan.prerequisites.find((item) => !item.satisfied)?.key ?? "", false).detail : t("noValidRoomHelp")}</small>}
         </>}
       </section>
