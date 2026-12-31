@@ -6,6 +6,7 @@ if (process.env.NODE_ENV === "production" && (!configuredApiUrl || !configuredAp
 const apiOrigin = (configuredApiUrl ?? "http://localhost:5000").replace(/\/$/, "");
 const MAX_PROXY_BODY_BYTES = MAX_USER_UPLOAD_FILE_BYTES;
 const UPSTREAM_TIMEOUT_MS = 30_000;
+const DIRECTOR_PROPOSAL_TIMEOUT_MS = 180_000;
 // Every extra percent-encoding round is another spelling of the same relative
 // segment (%2e%2e, %252e%252e, ...), so decoding is iterated a bounded number of
 // times instead of assumed to stop after one pass.
@@ -206,13 +207,15 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
 
   let upstream: Response;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  const directorProposal = request.method === "POST" && path.length === 4 &&
+    path[0] === "movie-director" && path[1] === "projects" && !!path[2] && path[3] === "proposals";
+  const timeout = setTimeout(() => controller.abort(), directorProposal ? DIRECTOR_PROPOSAL_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS);
   const upstreamSignal = AbortSignal.any([request.signal, controller.signal]);
   try {
     upstream = await fetch(target, { ...init, signal: upstreamSignal });
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError")
-      return Response.json({ error: { code: "API_TIMEOUT", message: "The service took too long to respond. Please try again." } }, { status: 504 });
+      return Response.json({ error: { code: "API_TIMEOUT", message: directorProposal ? "The Director took too long to respond. Your draft is still here. Retry the proposal." : "The service took too long to respond. Please try again." } }, { status: 504 });
     return Response.json(
       { error: { code: "API_UNAVAILABLE", message: "The service is temporarily unavailable. Please try again." } },
       { status: 503 },

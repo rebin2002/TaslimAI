@@ -209,6 +209,32 @@ describe("same-origin API proxy response boundary", () => {
     vi.unstubAllGlobals();
   });
 
+  it("allows three minutes only for Director proposal creation and never replays it", async () => {
+    const path = ["movie-director", "projects", "project-id", "proposals"];
+    const url = "http://localhost:3000/api/" + path.join("/");
+    const mock = stalledFetch();
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", mock);
+      const creating = POST(new Request(url, { method: "POST" }), context(path));
+      const listing = GET(new Request(url), context(path));
+      const approving = POST(new Request(url + "/approve", { method: "POST" }), context([...path, "approve"]));
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect((await listing).status).toBe(504);
+      expect((await approving).status).toBe(504);
+      await vi.advanceTimersByTimeAsync(149_998);
+      expect(mock.mock.calls.filter(([, init]) => !init.signal?.aborted)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const response = await creating;
+      expect(response.status).toBe(504);
+      expect((await response.json()).error.message).toContain("Retry the proposal");
+      expect(mock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps a stalled upstream bounded to one attempt per request", async () => {
     // Large-batch deployment invariant: a stalled API must not fan one client
     // request out into extra upstream attempts, and a side-effecting POST must

@@ -339,7 +339,26 @@ test.describe("Movie Studio V2 browser smoke", () => {
     await page.getByRole("link", { name: "Story", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/create/movie/${projectId}/story$`));
     await expect(page.getByRole("button", { name: "Create proposal", exact: true })).toBeEnabled();
-    await page.getByRole("button", { name: "Create proposal", exact: true }).click();
+    const create = page.getByRole("button", { name: "Create proposal", exact: true });
+    const failed = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith(`/movie-director/projects/${projectId}/proposals`));
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    await page.route(`**/movie-director/projects/${projectId}/proposals`, async route => {
+      await pending;
+      await route.fulfill({ status: 504, json: { error: { code: "API_TIMEOUT", message: "The Director took too long to respond." } } });
+    }, { times: 1 });
+    await create.click();
+    await failed;
+    const progress = page.locator(".movie-story-assist-controls");
+    try {
+      await expect(progress.getByRole("timer")).toHaveText(/0:0[1-9]/);
+      await expect(progress.getByRole("button")).toBeDisabled();
+    } finally {
+      release();
+    }
+    await expect(page.getByRole("button", { name: "Retry proposal" })).toBeEnabled();
+    await expect(progress.getByLabel("Action")).toHaveValue("develop_premise");
+    await page.getByRole("button", { name: "Retry proposal" }).click();
     const reviewRows = page.locator(".movie-story-proposal-review .movie-story-diff");
     await expect(reviewRows).toHaveCount(4, { timeout: 20_000 });
     await expect(reviewRows.locator(".movie-inspector-label")).toHaveText(["premise", "logline", "synopsis", "treatment"]);

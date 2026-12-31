@@ -1,4 +1,5 @@
 "use client";
+import { DirectorProposalProgress, RetryProposalLabel } from "./DirectorProposalProgress";
 import { SupportLink } from "./SupportLink";
 /* eslint-disable @next/next/no-img-element -- storyboard previews use authenticated Asset URLs. */
 /* eslint-disable react-hooks/exhaustive-deps -- loader callbacks intentionally follow module/project identity. */
@@ -561,6 +562,7 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
   const [storyProposal, setStoryProposal] = useState<DirectorProposal | null>(null);
   const [storyAction, setStoryAction] = useState<DirectorStoryAction>("develop_premise");
   const [storySceneId, setStorySceneId] = useState<string | null>(null);
+  const [proposalState, setProposalState] = useState<"idle" | "pending" | "retry">("idle");
   const [storyBusy, setStoryBusy] = useState(false);
   const [focusAfterDirectorApply, setFocusAfterDirectorApply] = useState<StorySection | null>(null);
   // Slow networks can leave a save or a revision read in flight while the editor
@@ -709,12 +711,16 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
   }
 
   async function createStoryProposal() {
+    if (storyBusy || !guideLocked) return;
+    setProposalState("pending");
     setStoryBusy(true);
     setError("");
     try {
       const result = await api.createMovieDirectorProposal(projectId, { storyAction, targetSceneId: storySceneId });
       setStoryProposal(result.proposal);
+      setProposalState("idle");
     } catch (cause) {
+      setProposalState("retry");
       setError(cause instanceof Error ? cause.message : "The Director proposal could not be created.");
     } finally { setStoryBusy(false); }
   }
@@ -785,7 +791,7 @@ export function StoryModule({ projectId, guideLocked }: { projectId: string; gui
     {error && <div className="movie-workspace-error-inline" role="alert"><span>{error}</span><SupportLink topic="Movie Studio" /></div>}
     {approved && <div className="movie-story-approval-banner"><LockKeyhole size={15} /><div><strong>Approved screenplay · Revision {approved.revisionNumber}</strong><span>Downstream Director and scene breakdown should use this revision. Your current draft remains separate.</span></div></div>}
     {!approved && <div className="movie-story-approval-banner is-muted"><BookOpen size={15} /><div><strong>No approved screenplay yet</strong><span>Finish a human review before production decisions treat this story as authoritative.</span></div></div>}
-    <section className="movie-workspace-section movie-director-story-assist"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieDeep.directorAssistance")}</span><h3>Propose, review, then apply</h3></div><Sparkles size={17} /></div><p className="movie-story-safety-note">The Director uses the locked guide, current or approved Story, selected scene, and bounded Cast / World references. It never silently rewrites an approved revision.</p>{!guideLocked && <div className="movie-workspace-error-inline" role="alert"><LockKeyhole size={15} /><span>Lock the Movie Guide before creating a Story Director proposal.</span><Link href={`/create/movie/${projectId}/cast`}>Open Cast to lock it</Link></div>}<div className="movie-story-assist-controls"><label><span>Action</span><select style={{ colorScheme: "dark", backgroundColor: "#152735", color: "#f1f7fa", WebkitTextFillColor: "#f1f7fa", border: "1px solid #587181", borderRadius: 10, minHeight: 44, width: "100%", padding: "8px 12px", fontSize: 16 }} value={storyAction} onChange={(event) => setStoryAction(event.target.value as DirectorStoryAction)}><option value="develop_premise">Develop my story</option><option value="improve_logline">Improve logline</option><option value="expand_synopsis">Expand synopsis</option><option value="create_refine_treatment">Create / refine treatment</option><option value="propose_screenplay_scene">Propose screenplay scene</option><option value="rewrite_selected_passage">Rewrite selected passage</option><option value="improve_dialogue">Improve dialogue</option><option value="tighten_pacing">Tighten pacing</option><option value="identify_story_inconsistencies">Identify story inconsistencies</option></select></label>{(current?.scenes.length ?? approved?.scenes.length ?? 0) > 0 && <label><span>Target scene</span><select value={storySceneId ?? ""} onChange={(event) => setStorySceneId(event.target.value || null)}><option value="">Choose a scene</option>{(current?.scenes ?? approved?.scenes ?? []).map((scene) => <option key={scene.id} value={scene.id}>{scene.sceneIdentifier} · {scene.slugline}</option>)}</select></label>}<button className="movie-workspace-button is-primary" type="button" onClick={() => void createStoryProposal()} disabled={storyBusy || !guideLocked}>{storyBusy ? "Working…" : "Create proposal"}</button></div></section>
+    <section className="movie-workspace-section movie-director-story-assist"><div className="movie-section-head"><div><span className="movie-workspace-kicker">{t("movieDeep.directorAssistance")}</span><h3>Propose, review, then apply</h3></div><Sparkles size={17} /></div><p className="movie-story-safety-note">The Director uses the locked guide, current or approved Story, selected scene, and bounded Cast / World references. It never silently rewrites an approved revision.</p>{!guideLocked && <div className="movie-workspace-error-inline" role="alert"><LockKeyhole size={15} /><span>Lock the Movie Guide before creating a Story Director proposal.</span><Link href={`/create/movie/${projectId}/cast`}>Open Cast to lock it</Link></div>}<div className="movie-story-assist-controls"><label><span>Action</span><select style={{ colorScheme: "dark", backgroundColor: "#152735", color: "#f1f7fa", WebkitTextFillColor: "#f1f7fa", border: "1px solid #587181", borderRadius: 10, minHeight: 44, width: "100%", padding: "8px 12px", fontSize: 16 }} disabled={storyBusy} value={storyAction} onChange={(event) => { setProposalState("idle"); setStoryAction(event.target.value as DirectorStoryAction); }}><option value="develop_premise">Develop my story</option><option value="improve_logline">Improve logline</option><option value="expand_synopsis">Expand synopsis</option><option value="create_refine_treatment">Create / refine treatment</option><option value="propose_screenplay_scene">Propose screenplay scene</option><option value="rewrite_selected_passage">Rewrite selected passage</option><option value="improve_dialogue">Improve dialogue</option><option value="tighten_pacing">Tighten pacing</option><option value="identify_story_inconsistencies">Identify story inconsistencies</option></select></label>{(current?.scenes.length ?? approved?.scenes.length ?? 0) > 0 && <label><span>Target scene</span><select disabled={storyBusy} value={storySceneId ?? ""} onChange={(event) => { setProposalState("idle"); setStorySceneId(event.target.value || null); }}><option value="">Choose a scene</option>{(current?.scenes ?? approved?.scenes ?? []).map((scene) => <option key={scene.id} value={scene.id}>{scene.sceneIdentifier} · {scene.slugline}</option>)}</select></label>}<button className="movie-workspace-button is-primary" type="button" onClick={() => void createStoryProposal()} disabled={storyBusy || !guideLocked}>{proposalState === "pending" ? <DirectorProposalProgress /> : storyBusy ? "Working…" : proposalState === "retry" ? <RetryProposalLabel /> : "Create proposal"}</button></div></section>
     {storyProposal?.storyReview && <StoryProposalReview proposal={storyProposal} busy={storyBusy} onReview={(approveProposal) => void reviewStoryProposal(approveProposal)} onApply={() => void applyStoryProposal()} />}
     <div className="movie-story-editor-layout">
       <nav className="movie-story-sections" aria-label={t("movieDeep.storySections")}>
