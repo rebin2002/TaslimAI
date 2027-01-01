@@ -30,7 +30,7 @@ public static class MovieEconomyRender
 // Preflight and queue admission use the same pricing metadata and capability checks.
 // Once approved, use only the pinned identifier for execution and recovery.
 public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRegistry registry,
-    IMovieGenerationCostEstimator pricing, MovieRoutingAccess? access = null)
+    IMovieGenerationCostEstimator pricing, MovieRoutingAccess? access = null, IHostEnvironment? environment = null)
 {
     internal async Task<RoutingSnapshot?> ReadForActorAsync(Guid? actor)
     {
@@ -86,7 +86,14 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
         int duration, string ratio, CancellationToken ct, Guid? userId = null, bool economyRender = false, string? scene = null)
     {
         var state = await ReadForActorAsync(userId);
-        if (state == null) return MovieEconomyRender.Fallback(fallback, plan, economyRender);
+        if (state == null)
+        {
+            var route = MovieEconomyRender.Fallback(fallback, plan, economyRender);
+            if (environment?.IsProduction() == true &&
+                !MovieRoutingAccess.AllowedModel(route.Provider.Key + "/" + route.Provider.SceneClipPricingModelKey))
+                return new(new UnavailableMovieVideoProvider());
+            return route;
+        }
         if (economyRender && (!HasEconomyAdapter || userId == null || plan.TargetResolution != MovieResolutionTiers.P1080
             || !await MovieEconomyRender.AllowedAsync(db, userId.Value, ct)))
             return new(new UnavailableMovieVideoProvider());
