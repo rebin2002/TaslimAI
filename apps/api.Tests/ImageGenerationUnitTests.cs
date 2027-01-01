@@ -296,18 +296,43 @@ public sealed class ImageGenerationUnitTests
         Assert.DoesNotContain(Convert.ToBase64String(Png), System.Text.Json.JsonSerializer.Serialize(input));
     }
 
-    private sealed class PhotoEditHandler : HttpMessageHandler
+    [Fact]
+    public async Task Movie_source_frame_posts_both_cast_photos_in_prompt_order()
+    {
+        using var http = new HttpClient(new PhotoEditHandler(expectCast: true));
+        var input = new ImageGenerationInput("Image 1 is Aram. Image 2 is Shilan. Show both entering the garage.", "product", "landscape", "standard",
+            null, null, null, null, Guid.NewGuid(), null, Guid.NewGuid())
+        {
+            MovieCastAssetIds = [Guid.NewGuid(), Guid.NewGuid()],
+            CastImages = [new(Png, "image/png", "png"), new([1, 2, 3], "image/jpeg", "jpeg")],
+        };
+        await CreateProvider(http).GenerateAsync(input, new TaslimImagePromptBuilder().Build(input));
+    }
+
+    private sealed class PhotoEditHandler(bool expectCast = false) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Assert.Equal(HttpMethod.Post, request.Method);
             Assert.Equal("/v1/images/edits", request.RequestUri!.AbsolutePath);
-            var parts = Assert.IsType<MultipartFormDataContent>(request.Content)
-                .ToDictionary(part => part.Headers.ContentDisposition!.Name!.Trim('"'));
-            Assert.Equal(Png, await parts["image"].ReadAsByteArrayAsync(token));
-            Assert.Equal("image/png", parts["image"].Headers.ContentType!.MediaType);
-            Assert.Contains("refrigerator beside the kitchen island", await parts["prompt"].ReadAsStringAsync(token));
-            Assert.Equal("1536x1024", await parts["size"].ReadAsStringAsync(token));
+            var form = Assert.IsType<MultipartFormDataContent>(request.Content);
+            if (expectCast)
+            {
+                var photos = form.Where(part => part.Headers.ContentDisposition!.Name!.Trim('"') == "image[]").ToArray();
+                Assert.Equal(2, photos.Length);
+                Assert.Equal(Png, await photos[0].ReadAsByteArrayAsync(token));
+                Assert.Equal(new byte[] { 1, 2, 3 }, await photos[1].ReadAsByteArrayAsync(token));
+                var directions = form.Single(part => part.Headers.ContentDisposition!.Name!.Trim('"') == "prompt");
+                Assert.Contains("Image 1 is Aram. Image 2 is Shilan.", await directions.ReadAsStringAsync(token));
+            }
+            else
+            {
+                var parts = form.ToDictionary(part => part.Headers.ContentDisposition!.Name!.Trim('"'));
+                Assert.Equal(Png, await parts["image"].ReadAsByteArrayAsync(token));
+                Assert.Equal("image/png", parts["image"].Headers.ContentType!.MediaType);
+                Assert.Contains("refrigerator beside the kitchen island", await parts["prompt"].ReadAsStringAsync(token));
+                Assert.Equal("1536x1024", await parts["size"].ReadAsStringAsync(token));
+            }
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = JsonContent.Create(new { data = new[] { new { b64_json = Convert.ToBase64String(Png) } } }),
