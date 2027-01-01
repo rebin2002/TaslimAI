@@ -89,6 +89,10 @@ public sealed class MovieOutputTests
         Assert.Equal("sd26",selector.Pick(state,5,"16:9","1080p","Standard","action")?.Provider.Key);
         Assert.Equal("sd26",selector.Pick(state,5,"16:9","720p","Standard","dialogue")?.Provider.Key);
         Assert.Equal("sd26",selector.Pick(state,5,"16:9","1080p","Fast","dialogue")?.Provider.Key);
+        // A cheaper provider can still have the higher retail quote after markup.
+        var markedUp = rule with { Choices = [rule.Choices[0] with { MarkupPercent = 1000 },
+            rule.Choices[1] with { MarkupPercent = 0 }] };
+        Assert.Equal("sd26", selector.Pick(state with { Rule = markedUp }, 7, "16:9", "1080p", "Standard", "dialogue")?.Provider.Key);
         Assert.Null(selector.Pick(state with {TodayUsd=25},5,"16:9","1080p","Standard","dialogue"));
         Assert.Equal("sd26",selector.Pick(state with {Rule=rule with {Mode="Manual",Pinned=seed}},5,"16:9","1080p","Standard","dialogue")?.Provider.Key);
         var history = new Dictionary<string,RouteHealth> { [sand] = new(0,6,0,null,0,0) };
