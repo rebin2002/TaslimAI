@@ -32,7 +32,9 @@ public sealed class SeedanceMovieVideoProvider(HttpClient http, IConfiguration c
     public bool SupportsProductionShotPrompt => true;
     public bool SupportsApprovedProductionFrame => true;
     public bool SupportsSceneClipCostIntent(string source, string target, string quality, string path, string ratio) =>
-        Profile != null ? source == target && path == "native" && MovieOutputProfile.Levels.Contains(quality) &&
+        // The worker normalizes the priced intent to lowercase before dispatch.
+        Profile != null ? source == target && path == "native" &&
+            MovieOutputProfile.Levels.Contains(quality, StringComparer.OrdinalIgnoreCase) &&
             Profile.Supports(4,ratio,source) :
         source == "720p" && target == "720p" && string.Equals(quality, DirectorQualityLevels.Standard, StringComparison.OrdinalIgnoreCase)
         && string.Equals(path, "native", StringComparison.OrdinalIgnoreCase) && ratio is "16:9" or "9:16";
