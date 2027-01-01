@@ -62,21 +62,38 @@ public sealed class MovieRouteSelector(TaslimDbContext db, IMovieVideoProviderRe
             if (MovieEconomyRender.IsBatch(provider.Key) || !provider.IsAvailable || provider.SceneClipPricingModelKey != p.Model) continue;
             var estimate = p.Price(new(duration,resolution,resolution,tier,"native"),state.RequestLimit);
             if (estimate.MaximumAmountUsd is not > 0) continue;
-            qualified.Add((preferred == c.Key ? 101 : rank,new(c.Key,estimate.MaximumAmountUsd.Value),provider));
+            qualified.Add((rank,new(c.Key,estimate.MaximumAmountUsd.Value),provider));
         }
-        // An owner's priority is per tier. Ranking breaks ties after price, health,
-        // manual pins, margin and spending limits have been applied.
+        // Resolve the same tier and price as the settings card before considering
+        // the detected scene. Run both choices through the same admission gates.
+        RouteDecision? decision = null;
         foreach (var group in qualified.GroupBy(x => x.Priority).OrderByDescending(g=>g.Key))
         {
             try
             {
-                var decision = RouteRanking.Choose(state,group.Select(x=>x.Option));
-                return new(group.Single(x=>x.Option.Key == decision.Key).Provider,
-                    state.Rule.Choices.Single(c => c.Key == decision.Key).MarkupPercent,state.Revision, state.Rule.MovieVoiceSync && MovieOutputProfile.ByRoute(decision.Key)?.Sand == true);
+                decision = RouteRanking.Choose(state, group.Select(x => x.Option));
+                break;
             }
             catch (RouteBlockedException) { }
         }
-        return null;
+        if (decision == null) return null;
+
+        // Scene preferences may save money, but never raise the customer price
+        // (including the route's markup) for this resolution, duration and tier.
+        if (preferred != null && preferred != decision.Key &&
+            qualified.FirstOrDefault(x => x.Option.Key == preferred).Option is { } option)
+        {
+            try
+            {
+                var alternative = RouteRanking.Choose(state, [option]);
+                if (alternative.QuotedUsd <= decision.QuotedUsd) decision = alternative;
+            }
+            catch (RouteBlockedException) { } // Keep the eligible tier choice.
+        }
+
+        return new(qualified.Single(x => x.Option.Key == decision.Key).Provider,
+            state.Rule.Choices.Single(c => c.Key == decision.Key).MarkupPercent, state.Revision,
+            state.Rule.MovieVoiceSync && MovieOutputProfile.ByRoute(decision.Key)?.Sand == true);
     }
 
     public bool HasEconomyAdapter => registry.Resolve(MovieEconomyRender.ProviderKey) is
