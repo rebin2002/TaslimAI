@@ -97,6 +97,10 @@ public sealed record ImageGenerationInput(
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Guid? MovieReferenceFrameVersionId { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid[]? MovieCastAssetIds { get; init; }
+    internal ImageReferenceContent[] CastImages { get; init; } = [];
+
     // Worker-only input. Reference bytes never enter job JSON or job polling responses.
     internal ImageReferenceContent? ReferenceImage { get; init; }
 }
