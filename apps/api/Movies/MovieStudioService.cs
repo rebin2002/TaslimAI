@@ -1170,10 +1170,11 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
             var index = referenceFileId.HasValue ? 2 : 1;
             foreach (var character in cast)
                 directions.Append($"Image {index++} is {character.Name}. ");
+            directions.Append(description);
             foreach (var character in cast)
                 if (!string.IsNullOrWhiteSpace(character.Wardrobe))
-                    directions.Append($"{character.Name} wears {CleanBounded(character.Wardrobe, 160)}. ");
-            description = directions.ToString() + description;
+                    directions.Append($" {character.Name} wears {character.Wardrobe.Trim()}.");
+            description = directions.ToString();
         }
         if (description.Length > 4_000) description = description[..4_000];
         var imageInput = new ImageGenerationInput(
