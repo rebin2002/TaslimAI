@@ -139,7 +139,7 @@ public sealed class OpenAiImageGenerationProvider(
                 var body = await ReadResponseBodyAsync(response.Content, timeout.Token);
                 if (response.IsSuccessStatusCode)
                 {
-                    var result = ParseSuccessfulResponse(body, prompt, stopwatch.ElapsedMilliseconds, request.ReferenceFileId.HasValue);
+                    var result = ParseSuccessfulResponse(body, prompt, stopwatch.ElapsedMilliseconds, request.CastImages.Length + (request.ReferenceImage == null ? 0 : 1));
                     logger.LogInformation("Image provider completed. ProviderKey={ProviderKey}; DurationMs={DurationMs}; RequestId={RequestId}; Attempt={Attempt}", Key, stopwatch.ElapsedMilliseconds, requestId ?? "none", attempt);
                     return result;
                 }
@@ -206,24 +206,34 @@ public sealed class OpenAiImageGenerationProvider(
     {
         if (request.ReferenceFileId.HasValue && request.ReferenceImage is null)
             throw new ImageProviderUnsupportedRequestException();
-        var operation = request.ReferenceImage is null ? "generations" : "edits";
+        if ((request.MovieCastAssetIds?.Length ?? 0) != request.CastImages.Length)
+            throw new ImageProviderUnsupportedRequestException();
+        var images = new List<ImageReferenceContent>();
+        if (request.ReferenceImage is { } prop) images.Add(prop);
+        images.AddRange(request.CastImages);
+        var operation = images.Count == 0 ? "generations" : "edits";
         var message = new HttpRequestMessage(HttpMethod.Post, BuildImagesUrl(aiSettings.OpenAI.BaseUrl, operation));
         message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", aiSettings.OpenAI.ApiKey);
         if (request.GenerationJobId.HasValue)
             message.Headers.TryAddWithoutValidation("Idempotency-Key", $"taslim-image-{request.GenerationJobId.Value:N}");
-        if (request.ReferenceImage is { } reference)
+        if (images.Count > 0)
         {
-            var photo = new ByteArrayContent(reference.Bytes);
-            photo.Headers.ContentType = new MediaTypeHeaderValue(reference.ContentType);
-            message.Content = new MultipartFormDataContent
+            var form = new MultipartFormDataContent
             {
                 { new StringContent(settings.Model), "model" },
                 { new StringContent(prompt.Prompt), "prompt" },
                 { new StringContent(ToProviderSize(prompt.NormalizedAspectRatio)), "size" },
                 { new StringContent(ToProviderQuality(prompt.NormalizedQuality)), "quality" },
                 { new StringContent("png"), "output_format" },
-                { photo, "image", $"reference.{reference.Extension}" },
             };
+            for (var i = 0; i < images.Count; i++)
+            {
+                var image = images[i];
+                var photo = new ByteArrayContent(image.Bytes);
+                photo.Headers.ContentType = new MediaTypeHeaderValue(image.ContentType);
+                form.Add(photo, images.Count == 1 ? "image" : "image[]", $"reference-{i+1}.{image.Extension}");
+            }
+            message.Content = form;
             return message;
         }
         message.Content = JsonContent.Create(new
@@ -260,7 +270,7 @@ public sealed class OpenAiImageGenerationProvider(
         return Encoding.UTF8.GetString(output.GetBuffer(), 0, checked((int)output.Length));
     }
 
-    private ImageProviderResult ParseSuccessfulResponse(string body, ImagePromptBuildResult prompt, long latencyMs, bool usedReference)
+    private ImageProviderResult ParseSuccessfulResponse(string body, ImagePromptBuildResult prompt, long latencyMs, int referenceCount)
     {
         try
         {
@@ -278,7 +288,7 @@ public sealed class OpenAiImageGenerationProvider(
             if (info is null || !ProviderCapabilities.OutputContentTypes.Contains(info.ContentType)
                 || info.Width is <= 0 || info.Height is <= 0)
                 throw new ImageOutputInvalidException();
-            var usage = ReadUsage(root, prompt, latencyMs, usedReference);
+            var usage = ReadUsage(root, prompt, latencyMs, referenceCount);
             return new ImageProviderResult(bytes, info.ContentType, info.Format, info.Width, info.Height, usage);
         }
         catch (FormatException) { throw new ImageOutputInvalidException(); }
@@ -294,7 +304,7 @@ public sealed class OpenAiImageGenerationProvider(
         }
     }
 
-    private ImageProviderUsage ReadUsage(JsonElement root, ImagePromptBuildResult prompt, long latencyMs, bool usedReference)
+    private ImageProviderUsage ReadUsage(JsonElement root, ImagePromptBuildResult prompt, long latencyMs, int referenceCount)
     {
         var usageElement = root.TryGetProperty("usage", out var value) ? value : default;
         var input = ReadInt(usageElement, "input_tokens");
@@ -304,9 +314,9 @@ public sealed class OpenAiImageGenerationProvider(
         var textInput = ReadInt(details, "text_tokens");
         var imageInput = ReadInt(details, "image_tokens");
         var imageOutput = ReadInt(outputDetails, "image_tokens");
-        var actualCost = CalculateCost(usedReference ? null : input, textInput,
-            imageInput ?? (usedReference ? Math.Max(1, settings.EstimatedReferenceImageTokens) : 0), output, imageOutput, prompt);
-        var hasReceipt = input.HasValue && output.HasValue && (!usedReference || (textInput.HasValue && imageInput.HasValue));
+        var actualCost = CalculateCost(referenceCount > 0 ? null : input, textInput,
+            imageInput ?? (referenceCount * Math.Max(1, settings.EstimatedReferenceImageTokens)), output, imageOutput, prompt);
+        var hasReceipt = input.HasValue && output.HasValue && (referenceCount == 0 || (textInput.HasValue && imageInput.HasValue));
         var costBasis = hasReceipt ? UsageCostBasis.Actual : UsageCostBasis.Estimated;
         return new ImageProviderUsage(input, textInput, imageInput, output, actualCost, "completed", Math.Max(1, (int)Math.Min(int.MaxValue, latencyMs)), imageOutput, costBasis);
     }
