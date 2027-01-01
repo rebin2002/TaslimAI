@@ -4,6 +4,8 @@ using Taslim.Api.Domain;
 using Taslim.Api.Files;
 using Taslim.Api.Generation;
 using Taslim.Api.Persistence;
+using Taslim.Api.Images;
+using Runner = Taslim.Api.Music.FfmpegMusicReferenceVideoAudioProcessor;
 
 namespace Taslim.Api.Movies;
 
@@ -34,7 +36,8 @@ internal static class MovieApprovedRenderFrame
     }
 
     public static async Task<string> ReadAsync(IAssetService assets, IFileStorageService storage, Guid userId,
-        Guid assetId, MovieProject movie, CancellationToken token)
+        Guid assetId, MovieProject movie, CancellationToken token,
+        MovieFinalAssemblyOptions? video = null)
     {
         var file = await assets.GetDownloadAsync(userId, assetId, cancellationToken: token);
         if (file is null || file.Asset.WorkspaceId != movie.WorkspaceId || file.Asset.ProjectId != movie.ProjectId
@@ -45,7 +48,53 @@ internal static class MovieApprovedRenderFrame
         var bytes = new byte[(int)file.StoredFile.SizeBytes];
         await stream.ReadExactlyAsync(bytes, token);
         if (await stream.ReadAsync(new byte[1], token) != 0) throw Missing();
+        // Image Studio produces 3:2 or 2:3 stills. Only adapt those known sizes
+        // for a matching video orientation, after checking the approved asset.
+        if (video != null && ImageBinaryInspector.Read(bytes) is { } info && info.ContentType == file.ContentType)
+        {
+            var crop = (movie.AspectRatio, info.Width, info.Height) switch
+            {
+                ("16:9", 1536, 1024) => "1536:864",
+                ("9:16", 1024, 1536) => "864:1536",
+                _ => null
+            };
+            if (crop != null)
+                return await PrepareFrameAsync(bytes, info.ContentType, crop, video, token);
+        }
         return $"data:{file.ContentType};base64,{Convert.ToBase64String(bytes)}";
+    }
+
+    private static async Task<string> PrepareFrameAsync(byte[] bytes, string contentType, string crop,
+        MovieFinalAssemblyOptions video, CancellationToken token)
+    {
+        var decoder = contentType switch
+        {
+            "image/png" => "png",
+            "image/jpeg" => "mjpeg",
+            "image/webp" => "webp",
+            _ => throw Missing()
+        };
+        var directory = Directory.CreateTempSubdirectory("taslim-frame-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.bin");
+            var output = Path.Combine(directory.FullName, "frame.jpg");
+            await File.WriteAllBytesAsync(source, bytes, token);
+            var (code, _) = await Runner.RunAsync(video.FfmpegPath,
+                ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
+                 "-f", "image2pipe", "-c:v", decoder, "-threads", "1", "-i", source,
+                 "-vf", $"crop={crop},setsar=1", "-frames:v", "1", "-threads", "1",
+                 "-map_metadata", "-1", "-q:v", "2", output],
+                Runner.StandardOutputMode.Discard, null, 65536, TimeSpan.FromSeconds(15), token);
+            if (code != 0 || !File.Exists(output) || new FileInfo(output).Length is <= 0 or > MaximumBytes)
+                throw Missing();
+            var frame = await File.ReadAllBytesAsync(output, token);
+            return $"data:image/jpeg;base64,{Convert.ToBase64String(frame)}";
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
     }
 
     public static MovieVideoProviderException Missing() => new(GenerationJobErrorCodes.MovieProviderUnsupportedRequest,

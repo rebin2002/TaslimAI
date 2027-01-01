@@ -879,7 +879,8 @@ public sealed class MovieVideoGenerationJobHandler(
                         || frameAssets is null || frameStorage is null
                         || await MovieApprovedRenderFrame.ResolveAsync(db, clip.MovieProject, shotId, input.SourceProductionVersionId, cancellationToken) != approvedId)
                         throw MovieApprovedRenderFrame.Missing();
-                    var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken);
+                    var image = await MovieApprovedRenderFrame.ReadAsync(frameAssets, frameStorage, job.CreatedByUserId, approvedId, clip.MovieProject, cancellationToken,
+                        executionProvider is SeedanceMovieVideoProvider ? assembly?.Value : null);
                     request = request with { SourceImageUri = image };
                 }
                 // A legacy draft must never send an automatic speech request.
