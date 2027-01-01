@@ -36,6 +36,70 @@ internal static class MovieSourcePhoto
         return query.SingleOrDefaultAsync(cancellationToken);
     }
 
+    internal sealed record CastPhoto(string Name, string? Wardrobe, Guid AssetId, StoredFile File);
+
+    internal static async Task<List<CastPhoto>> ResolveCastAsync(TaslimDbContext db, MovieShot shot, CancellationToken token)
+    {
+        var movie = shot.Scene.MovieProject;
+        var ids = MovieShotReadiness.ParseSubjectCharacterIds(shot.SubjectCharacterIdsJson).ToHashSet();
+        var candidates = await db.MovieCharacters.AsNoTracking().Where(c => c.MovieProjectId == movie.Id)
+            .OrderBy(c => c.Id).Select(c => new { c.Id, c.Name, c.Wardrobe,
+                AssetId = (c.ProductionSheet == null ? null : c.ProductionSheet.Versions.Where(v => v.VersionNumber == c.ProductionSheet.CurrentVersionNumber)
+                    .Select(v => v.CanonicalIdentityFaceAssetId).FirstOrDefault()) ?? c.ReferenceAssetId })
+            .ToListAsync(token);
+        var subjects = string.IsNullOrWhiteSpace(shot.Subjects) ? shot.Description : shot.Subjects;
+        var photos = new List<CastPhoto>();
+        foreach (var c in candidates)
+        {
+            if (ids.Count > 0 ? !ids.Contains(c.Id) : !MentionsCharacter(subjects, c.Name)) continue;
+            var file = await (from asset in db.Assets.AsNoTracking()
+                              join f in db.StoredFiles.AsNoTracking() on asset.StoredFileId equals (Guid?)f.Id
+                              where asset.Id == c.AssetId && asset.WorkspaceId == movie.WorkspaceId
+                                  && (asset.ProjectId == null || asset.ProjectId == movie.ProjectId)
+                                  && asset.Status == AssetStatus.Active && asset.AssetType == AssetTypes.Image
+                                  && f.WorkspaceId == movie.WorkspaceId && (f.ProjectId == null || f.ProjectId == movie.ProjectId)
+                                  && f.ConversationId == null && f.DeletedAt == null && f.Status == StoredFileStatus.Ready
+                                  && f.SizeBytes > 0 && f.SizeBytes < MaxReferenceBytes
+                                  && (f.ContentType == "image/jpeg" || f.ContentType == "image/png" || f.ContentType == "image/webp")
+                              select f).SingleOrDefaultAsync(token);
+            if (file == null)
+                throw new MovieProductionValidationException("CAST_REFERENCE_UNAVAILABLE",
+                    $"Select a ready character image for {c.Name} in Cast before generating this shot.");
+            photos.Add(new(c.Name, c.Wardrobe, c.AssetId!.Value, file));
+        }
+        return photos;
+    }
+
+    internal static bool MentionsCharacter(string? subjects, string name) =>
+        !string.IsNullOrWhiteSpace(name) && System.Text.RegularExpressions.Regex.IsMatch(subjects ?? "",
+            @"(?<!\w)" + System.Text.RegularExpressions.Regex.Escape(name.Trim()) + @"(?!\w)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal static async Task<ImageReferenceContent[]> ReadCastForJobAsync(IServiceProvider services,
+        GenerationJob job, ImageGenerationInput input, CancellationToken token)
+    {
+        var db = services.GetRequiredService<TaslimDbContext>();
+        var shot = await db.MovieProductionVersions.AsNoTracking()
+            .Where(v => v.Id == input.ProductionVersionId && v.GenerationJobId == job.Id
+                && v.CreatedByUserId == job.CreatedByUserId && v.Stage == MovieProductionStages.ProductionKeyframe
+                && v.MovieShot.Scene.MovieProject.WorkspaceId == job.WorkspaceId
+                && v.MovieShot.Scene.MovieProject.ProjectId == job.ProjectId)
+            .Select(v => v.MovieShotId).SingleOrDefaultAsync(token);
+        var subject = await db.MovieShots.AsNoTracking().Include(s => s.Scene).ThenInclude(s => s.MovieProject)
+            .SingleOrDefaultAsync(s => s.Id == shot, token);
+        if (subject == null || input.ProjectId != job.ProjectId || !await services.GetRequiredService<MovieCollaborationAccess>()
+                .HasPermissionAsync(job.CreatedByUserId, subject.Scene.MovieProjectId, MoviePermissions.Generate, token))
+            throw Unavailable();
+        var photos = await ResolveCastAsync(db, subject, token);
+        if (!photos.Select(p => p.AssetId).SequenceEqual(input.MovieCastAssetIds!))
+            throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageRequestInvalid,
+                "The cast references changed. Generate a new source image with the current cast.");
+        var images = new List<ImageReferenceContent>();
+        foreach (var photo in photos)
+            images.Add(await ReadFileAsync(services, photo.File, token));
+        return images.ToArray();
+    }
+
     public static async Task<ImageReferenceContent> ReadForJobAsync(IServiceProvider services, GenerationJob job,
         ImageGenerationInput input, CancellationToken cancellationToken)
     {
@@ -53,6 +117,11 @@ internal static class MovieSourcePhoto
             throw Unavailable();
         var file = await FindAsync(db, job.WorkspaceId, job.ProjectId, version.MovieShotId, storyboard, frameId, cancellationToken);
         if (file == null || file.Id != input.ReferenceFileId) throw Unavailable();
+        return await ReadFileAsync(services, file, cancellationToken);
+    }
+
+    private static async Task<ImageReferenceContent> ReadFileAsync(IServiceProvider services, StoredFile file, CancellationToken cancellationToken)
+    {
         var storage = services.GetRequiredService<IFileStorageService>();
         await using var stream = await storage.OpenReadAsync(file.StorageKey, cancellationToken) ?? throw Unavailable();
         var bytes = new byte[(int)file.SizeBytes];
