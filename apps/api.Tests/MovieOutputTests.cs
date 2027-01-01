@@ -119,7 +119,7 @@ public sealed class MovieOutputTests
         await sand.SubmitAsync(req,default);
         await sand.SubmitAsync(req with {Operation=MovieStudioOperations.SceneClip,MovieShotId=Guid.NewGuid(),
             ApprovedFrameAssetId=Guid.NewGuid(),ProductionShotPrompt="A speaking actor.",
-            SourceImageUri="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAIAAACwpMoFAAAAQElEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8GOpGgABimw4TgAAAABJRU5ErkJggg=="},default);
+            SourceImageUri=ApprovedFrame},default);
         Assert.Equal("reference_audio",recorder.Posts[0].GetProperty("content")[1].GetProperty("role").GetString());
         Assert.Equal("reference_image",recorder.Posts[1].GetProperty("content")[1].GetProperty("role").GetString());
         Assert.Equal("reference_audio",recorder.Posts[1].GetProperty("content")[2].GetProperty("role").GetString());
@@ -128,6 +128,51 @@ public sealed class MovieOutputTests
         await Assert.ThrowsAsync<MovieVideoProviderException>(() => adapter.ForModel(seed).SubmitAsync(
             req with {SelectedProviderKey=seed.Key,SelectedProviderModelKey=seed.Model}, default));
         Assert.Equal(2,recorder.Posts.Count);
+    }
+
+    private const string ApprovedFrame = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAIAAACwpMoFAAAAQElEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8GOpGgABimw4TgAAAABJRU5ErkJggg==";
+
+    [Theory]
+    [InlineData("sd26flash", "720p", "Fast")]
+    [InlineData("sd26", "720p", "Standard")]
+    [InlineData("sd26", "1080p", "Cinematic")]
+    [InlineData("sand", "1080p", "Standard")]
+    public async Task Worker_accepts_normalized_quality_and_submits_the_exact_approved_shot(
+        string key, string resolution, string quality)
+    {
+        var recorder = new Recorder();
+        using var client = new HttpClient(recorder);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+            ["ProviderRouting:Seedance:ApiKey"]="seed-test", ["SAND_API_KEY"]="sand-test" }).Build();
+        var profile = MovieOutputProfile.Find(key)!;
+        var provider = new SeedanceMovieVideoProvider(client, config,
+            Options.Create(new MovieVideoOptions { Enabled = true }), recorder).ForModel(profile);
+        var price = new MovieGenerationCostRequest(7, resolution, resolution, quality, "native");
+        var input = new MovieGenerationInput(MovieStudioOperations.SceneClip, Guid.NewGuid(), Guid.NewGuid(),
+            Guid.NewGuid(), Guid.NewGuid(), "A wide shot.", 7, "16:9", "film", "en", null, null, null, null,
+            SourceProductionVersionId: Guid.NewGuid(), SourceResolution: resolution, TargetResolution: resolution,
+            ProcessingPath: "native", QualityTier: quality, SelectedProviderKey: key, SelectedProviderModelKey: profile.Model,
+            ExpectedPriceIntent: price, QuoteFingerprint: "approved", ApprovedFrameAssetId: Guid.NewGuid(),
+            ProductionShotPrompt: "Two friends enter the garage.");
+
+        var intent = MovieClipPricedIntent.FromInput(input, "Standard");
+        Assert.True(provider.SupportsSceneClipCostIntent(intent.SourceResolution, intent.TargetResolution,
+            intent.QualityTier, intent.ProcessingPath, input.DurationSeconds, input.AspectRatio));
+        Assert.False(provider.SupportsSceneClipCostIntent(resolution, resolution, "unknown", "native", 7, "16:9"));
+        var request = new MovieVideoGenerationRequest(input.Operation, Guid.NewGuid(), input.MovieProjectId,
+            input.MovieClipId, input.MovieSceneId, input.MovieShotId, input.Description, input.DurationSeconds,
+            input.AspectRatio, input.Style, input.Language, null, null, null, null, SourceImageUri: ApprovedFrame,
+            SourceResolution: input.SourceResolution, TargetResolution: input.TargetResolution, QualityTier: input.QualityTier,
+            ProcessingPath: input.ProcessingPath, SelectedProviderKey: input.SelectedProviderKey,
+            SelectedProviderModelKey: input.SelectedProviderModelKey, ExpectedPriceIntent: input.ExpectedPriceIntent,
+            QuoteFingerprint: input.QuoteFingerprint, ApprovedFrameAssetId: input.ApprovedFrameAssetId,
+            ProductionShotPrompt: input.ProductionShotPrompt);
+        await provider.SubmitAsync(request, default);
+        var post = Assert.Single(recorder.Posts);
+        Assert.Equal(profile.Model, post.GetProperty("model").GetString());
+        Assert.Equal(7, post.GetProperty("duration").GetInt32());
+        Assert.Equal(resolution, post.GetProperty("resolution").GetString());
+        Assert.Equal("first_frame", post.GetProperty("content")[1].GetProperty("role").GetString());
     }
 
     private sealed class Recorder : HttpMessageHandler, IProviderUrlPolicy
