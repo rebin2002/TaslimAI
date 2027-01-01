@@ -13,7 +13,7 @@ public static class ImageGenerationRequestValidator
         var maxPromptCharacters = Math.Clamp(options.MaxPromptCharacters, 3, 100_000);
         if (string.IsNullOrWhiteSpace(request.Description) || request.Description.Trim().Length < 3 || request.Description.Length > maxPromptCharacters)
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageRequestInvalid, $"Describe the image in 3 to {maxPromptCharacters:N0} characters.");
-        if (request.ReferenceFileId.HasValue && (capabilities is null || !capabilities.SupportsReferenceImages))
+        if ((request.ReferenceFileId.HasValue || request.MovieCastAssetIds is { Length: > 0 }) && (capabilities is null || !capabilities.SupportsReferenceImages))
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageReferenceNotSupported, "Reference images are not available for this image request.");
         if (request.ProjectId.HasValue && request.ProjectId == Guid.Empty)
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageRequestInvalid, "The project selection is invalid.");
