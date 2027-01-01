@@ -22,6 +22,10 @@ namespace Taslim.Api.Tests;
 /// </summary>
 public sealed class MovieWave4ApiFactory : GenerationJobsApiFactory
 {
+    // Worker and HTTP connections share a file, not SQLite table locks.
+    // WAL lets the replay and project reads see the last committed snapshot.
+    protected override Microsoft.Data.Sqlite.SqliteCacheMode TestCacheMode => Microsoft.Data.Sqlite.SqliteCacheMode.Private;
+
     public FakeProviderScenarioCatalog Scenarios { get; } = new();
     public FakeProviderCallLog Calls { get; } = new();
 

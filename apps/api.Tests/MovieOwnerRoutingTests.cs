@@ -69,14 +69,59 @@ public sealed class MovieOwnerRoutingTests
             .Select(o => o.GetProperty("maximum").GetInt32()).SingleOrDefault();
     }
 
-    private static async Task<string> DraftAsync(HttpClient client, AuthResponse actor)
+    private static async Task<string> DraftAsync(HttpClient client, AuthResponse actor,
+        int seconds = 30, string description = "A valley at sunrise.")
     {
         var draft = await PostAsync<MovieStudioProjectResponse>(client, "/api/movie-studio/projects", new {
-            workspaceId = actor.PersonalWorkspace.Id, mode = "Quick", title = "Owner test", description = "A valley at sunrise.",
-            durationSeconds = 30, aspectRatio = "16:9", style = "cinematic", language = "en",
+            workspaceId = actor.PersonalWorkspace.Id, mode = "Quick", title = "Owner test", description,
+            durationSeconds = seconds, aspectRatio = "16:9", style = "cinematic", language = "en",
             outputSettings = new { quality = "Standard", resolution = "1080p", audio = false }
         });
         return $"{Output}/{draft.Project.Id}/quick";
+    }
+
+    [Fact]
+    public async Task Landscape_preference_cannot_raise_standard_card_price_for_quick_or_production_retry()
+    {
+        using var factory = new Fixture();
+        using var client = factory.CreateClient();
+        var owner = await RegisterAsync(client, "Owner");
+        using var scope = factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var row = await ConfigureAsync(services, owner);
+        await AdminTestUsers.GrantConfirmedRoleAsync(services, owner.User.Email);
+        var db = services.GetRequiredService<TaslimDbContext>();
+        row.SettingsJson = JsonSerializer.Serialize(Rule with { MovieSceneModels = new() { ["landscape"] = Seed.Route } });
+        await db.SaveChangesAsync();
+
+        var menu = await client.GetFromJsonAsync<JsonElement>(Output);
+        decimal Card(string tier) => menu.GetProperty("options").EnumerateArray().Single(o =>
+            o.GetProperty("resolution").GetString() == "1080p" && o.GetProperty("quality").GetString() == tier)
+            .GetProperty("amounts").GetProperty("7").GetDecimal();
+        var standard = Card("Standard");
+        Assert.Equal(.728m, standard);
+        Assert.Equal(5.660928m, Card("Cinematic"));
+
+        var path = await DraftAsync(client, owner, 7, "A wide shot of a valley at sunrise.");
+        var quick = await PostAsync<JsonElement>(client, path, new { confirm = false, confirmNoSpeech = true });
+        Assert.Equal("landscape", quick.GetProperty("scene").GetString());
+        Assert.Equal(standard, quick.GetProperty("maximumUsd").GetDecimal());
+
+        var routes = services.GetRequiredService<MovieRouteSelector>();
+        var plan = new MovieProductionAdaptivePlan("1080p", "1080p", "native", "Standard", null!);
+        var route = await routes.SelectAsync(services.GetRequiredService<IMovieVideoProvider>(), plan,
+            7, "16:9", default, owner.User.Id, scene: "landscape");
+        Assert.Equal(Sand.Key, route.Provider.Key);
+        var estimate = await services.GetRequiredService<IMovieGenerationCostEstimator>().EstimateAsync(
+            new MovieGenerationCostRequest(7, "1080p", "1080p", "Standard", "native"),
+            route.Provider.Key, route.Provider.SceneClipPricingModelKey!, default);
+        var retry = MovieProductionQuoteFingerprint.Create(Guid.NewGuid(), Guid.NewGuid(), "16:9", 7,
+            route.Provider.Key, route.Provider.SceneClipPricingModelKey, plan, estimate,
+            markupPercent: route.Markup, routingRevision: route.Revision);
+        Assert.NotNull(retry);
+        Assert.Equal(standard, retry.ExpectedMaximumAmountUsd);
+        Assert.False(MovieProductionQuoteFingerprint.Matches(retry, Card("Cinematic"), retry.QuoteFingerprint));
+        Assert.False(await db.GenerationJobs.AnyAsync());
     }
 
     [Fact]
