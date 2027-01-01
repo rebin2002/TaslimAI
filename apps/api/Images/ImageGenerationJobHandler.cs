@@ -42,6 +42,9 @@ public sealed class ImageGenerationJobHandler(
         if (request.ReferenceFileId.HasValue && (scopeFactory is null || request.ProductionVersionId is null || request.MovieReferenceFrameVersionId is null))
             throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageReferenceNotSupported, "Reference images are not available for this image request.");
 
+        if (request.MovieCastAssetIds is { Length: > 0 } && (scopeFactory is null || request.ProductionVersionId is null))
+            throw new ImageRequestValidationException(GenerationJobErrorCodes.ImageReferenceNotSupported, "Cast references require a movie source-frame request.");
+
         var settings = job.ProviderRoutingRevision.HasValue
             ? routes?.Image(request,job) ?? throw new ImageProviderUnavailableException() : options.Value;
         var provider = providers.FirstOrDefault(item => string.Equals(item.Key, settings.ProviderKey, StringComparison.OrdinalIgnoreCase));
@@ -62,6 +65,12 @@ public sealed class ImageGenerationJobHandler(
             await using var scope = scopeFactory!.CreateAsyncScope();
             var photo = await MovieSourcePhoto.ReadForJobAsync(scope.ServiceProvider, job, request, cancellationToken);
             requestWithJob = requestWithJob with { ReferenceImage = photo };
+        }
+        if (request.MovieCastAssetIds is { Length: > 0 })
+        {
+            await using var scope = scopeFactory!.CreateAsyncScope();
+            var cast = await MovieSourcePhoto.ReadCastForJobAsync(scope.ServiceProvider, job, request, cancellationToken);
+            requestWithJob = requestWithJob with { CastImages = cast };
         }
         var prompt = promptBuilder.Build(requestWithJob);
         progress.Report(25);

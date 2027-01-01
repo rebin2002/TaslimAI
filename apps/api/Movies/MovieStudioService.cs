@@ -1159,6 +1159,22 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
                 + $"Shot: {shot.Description}. Framing: {shot.CameraAndFraming}. Setting: {shot.LocationSet}. "
                 + $"Scene: {shot.Scene.Summary}. Visual style: {shot.Scene.MovieProject.Style}. Composition: {composition}";
         }
+        var cast = await MovieSourcePhoto.ResolveCastAsync(db, shot, cancellationToken);
+        var referenceCount = cast.Count + (referenceFileId.HasValue ? 1 : 0);
+        if (referenceCount > 16 || cast.Sum(c => c.File.SizeBytes) >= 50_000_000)
+            throw new MovieProductionValidationException("CAST_REFERENCE_LIMIT", "Reduce the number or size of the shot's reference images.");
+        if (cast.Count > 0)
+        {
+            var directions = new StringBuilder("Use the supplied cast photos to preserve each character's face, hair, build and wardrobe. ");
+            if (referenceFileId.HasValue) directions.Append("Image 1 is the prop reference. ");
+            var index = referenceFileId.HasValue ? 2 : 1;
+            foreach (var character in cast)
+                directions.Append($"Image {index++} is {character.Name}. ");
+            foreach (var character in cast)
+                if (!string.IsNullOrWhiteSpace(character.Wardrobe))
+                    directions.Append($"{character.Name} wears {CleanBounded(character.Wardrobe, 160)}. ");
+            description = directions.ToString() + description;
+        }
         if (description.Length > 4_000) description = description[..4_000];
         var imageInput = new ImageGenerationInput(
             description,
@@ -1166,7 +1182,7 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
             shot.Scene.MovieProject.AspectRatio.Contains("9:16", StringComparison.OrdinalIgnoreCase) ? ImageGenerationValues.Portrait : shot.Scene.MovieProject.AspectRatio.Contains("1:1", StringComparison.OrdinalIgnoreCase) ? ImageGenerationValues.Square : ImageGenerationValues.Landscape,
             ImageGenerationValues.Standard,
             CleanBounded(request.Label, 120), null, null, null, shot.Scene.MovieProject.ProjectId, referenceFileId, null, versionId)
-        { MovieReferenceFrameVersionId = request.ReferenceFrameVersionId };
+        { MovieReferenceFrameVersionId = request.ReferenceFrameVersionId, MovieCastAssetIds = cast.Count == 0 ? null : cast.Select(c => c.AssetId).ToArray() };
         ImageGenerationOptions settings;
         try { settings = routes?.Image(imageInput) ?? imageOptions.Value; }
         catch (Taslim.Api.Operations.RouteBlockedException)
@@ -1174,7 +1190,7 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
             throw new GenerationJobValidationException("ROUTE_UNAVAILABLE", "Image routing is unavailable.");
         }
         var estimate = ImageGenerationCostEstimator.Estimate(imagePromptBuilder.Build(imageInput), settings.Pricing,
-            referenceFileId.HasValue ? Math.Max(1, settings.EstimatedReferenceImageTokens) : 0);
+            referenceCount * Math.Max(1, settings.EstimatedReferenceImageTokens));
         if (!string.Equals(settings.Currency, UsageCurrencies.Usd, StringComparison.OrdinalIgnoreCase) || !estimate.HasValue)
             throw new MovieProductionValidationException("SOURCE_IMAGE_PRICING_UNAVAILABLE", "Source image generation needs a configured USD price. You can choose an image from project files.");
         var job = await jobs.CreateAsync(userId, new CreateGenerationJobRequest
