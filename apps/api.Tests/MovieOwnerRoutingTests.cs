@@ -19,6 +19,19 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieOwnerRoutingTests
 {
+    [Fact]
+    public async Task Movie_quotes_exclude_older_models_even_when_saved_with_highest_priority()
+    {
+        var choices = MovieOutputProfile.All.Select(p =>
+            new RouteChoice(p.Route, true, 90, 50, 30, [100, 100, 100])).ToArray();
+        var state = new RoutingSnapshot("movie-video", Guid.NewGuid(), Rule with { Choices = choices }, 0, 0, [], null);
+        var access = new MovieRoutingAccess(Options.Create(new ConfiguredPlatformOwnerOptions()), null!);
+        var filtered = await access.ForActorAsync(state, null);
+        Assert.Equal(new[] { "sand", "sd26", "sd26flash" }, filtered!.Rule.Choices
+            .Where(c => c.Enabled).Select(c => MovieOutputProfile.ByRoute(c.Key)!.Key).OrderBy(k => k).ToArray());
+        Assert.All(choices, c => Assert.True(c.Enabled));
+    }
+
     private sealed class Fixture : MovieOperationalApiFactory
     {
         protected override bool WorkerEnabled => false;
