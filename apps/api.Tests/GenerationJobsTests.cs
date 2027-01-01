@@ -22,6 +22,7 @@ public class GenerationJobsApiFactory : WebApplicationFactory<Program>
     private readonly string? postgresAdminConnectionString;
     private readonly string? postgresSchema;
     protected virtual bool WorkerEnabled => true;
+    protected virtual SqliteCacheMode TestCacheMode => SqliteCacheMode.Shared;
     // Mirrors the shipped appsettings default, where Document Studio is off until
     // a deployment opts in. Tests that need to queue a document job through the
     // generic Generation Job route override this, so the kill-switch gate on that
@@ -84,7 +85,7 @@ public class GenerationJobsApiFactory : WebApplicationFactory<Program>
             services.AddDbContext<TaslimDbContext>(options =>
             {
                 if (postgresConnectionString is not null) options.UseNpgsql(postgresConnectionString);
-                else options.UseSqlite($"Data Source={databasePath};Cache=Shared;Default Timeout=30");
+                else options.UseSqlite($"Data Source={databasePath};Cache={TestCacheMode};Default Timeout=30");
             });
         });
     }
