@@ -183,6 +183,7 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
   headers.delete("host");
   headers.delete("content-length");
   headers.delete("accept-encoding");
+  if (headers.has("range")) headers.set("accept-encoding", "identity");
   // The API trusts one hosting-proxy hop for the original HTTPS scheme so it
   // can issue Secure cookies. Never let a browser manufacture that metadata
   // through this same-origin proxy.
@@ -228,7 +229,10 @@ async function forward(request: Request, context: RouteContext): Promise<Respons
   // metadata must map to the existing safe 503 contract, not escape as a framework error.
   try {
     const responseHeaders = new Headers(upstream.headers);
-    responseHeaders.delete("content-length");
+    // A partial media response carries the exact number of bytes the player requested.
+    // Fetch decodes encoded bodies, so only forward a length for unencoded ranges.
+    if (upstream.status !== 206 || responseHeaders.has("content-encoding") || !responseHeaders.has("content-range"))
+      responseHeaders.delete("content-length");
     responseHeaders.delete("content-encoding");
     stripHopByHopHeaders(responseHeaders);
     // A personalized API response must never be stored by a shared cache.
