@@ -122,6 +122,32 @@ public sealed class AssetsController(
         AssetDownloadResponsePolicy.ApplyPrivateNoStore(Response);
         try
         {
+            if (inline && storage is S3CompatibleFileStorageService { SupportsByteRanges: true } objects
+                && (download.ContentType.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
+                    || download.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)))
+            {
+                var length = download.StoredFile.SizeBytes;
+                Response.Headers.AcceptRanges = "bytes";
+                if (!Request.Headers.ContainsKey("If-Range")
+                    && System.Net.Http.Headers.RangeHeaderValue.TryParse(Request.Headers.Range.ToString(), out var range)
+                    && string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) && range.Ranges.Count == 1)
+                {
+                    var part = range.Ranges.Single();
+                    long start = part.From ?? Math.Max(0, length - part.To.GetValueOrDefault());
+                    long end = part.From.HasValue ? Math.Min(part.To ?? length - 1, length - 1) : length - 1;
+                    if (start >= length || end < start)
+                    {
+                        Response.Headers.ContentRange = $"bytes */{length}";
+                        return StatusCode(StatusCodes.Status416RangeNotSatisfiable);
+                    }
+                    var slice = await objects.OpenRangeAsync(download.StoredFile.StorageKey, start, end, cancellationToken);
+                    if (slice is null) return ApiResults.Error(this, StatusCodes.Status404NotFound, "ASSET_FILE_NOT_FOUND", "The asset file could not be found.");
+                    Response.StatusCode = StatusCodes.Status206PartialContent;
+                    Response.Headers.ContentRange = $"bytes {start}-{end}/{length}";
+                    Response.ContentLength = end - start + 1;
+                    return File(slice, download.ContentType);
+                }
+            }
             var stream = await storage.OpenReadAsync(download.StoredFile.StorageKey, cancellationToken);
             if (stream is null) return ApiResults.Error(this, StatusCodes.Status404NotFound, "ASSET_FILE_NOT_FOUND", "The asset file could not be found.");
             if (inline && (download.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
