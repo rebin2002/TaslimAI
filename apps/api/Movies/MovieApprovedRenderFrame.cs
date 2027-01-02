@@ -48,20 +48,31 @@ internal static class MovieApprovedRenderFrame
         var bytes = new byte[(int)file.StoredFile.SizeBytes];
         await stream.ReadExactlyAsync(bytes, token);
         if (await stream.ReadAsync(new byte[1], token) != 0) throw Missing();
-        // Image Studio produces 3:2 or 2:3 stills. Only adapt those known sizes
-        // for a matching video orientation, after checking the approved asset.
+        // The video adapter requires an exact aspect ratio. Prepare a temporary
+        // centered crop for generated stills and uploads of any valid dimensions;
+        // the approved asset and its original stored bytes remain unchanged.
         if (video != null && ImageBinaryInspector.Read(bytes) is { } info && info.ContentType == file.ContentType)
         {
-            var crop = (movie.AspectRatio, info.Width, info.Height) switch
-            {
-                ("16:9", 1536, 1024) => "1536:864",
-                ("9:16", 1024, 1536) => "864:1536",
-                _ => null
-            };
+            var crop = CropForAspectRatio(movie.AspectRatio, info.Width, info.Height);
             if (crop != null)
                 return await PrepareFrameAsync(bytes, info.ContentType, crop, video, token);
         }
         return $"data:{file.ContentType};base64,{Convert.ToBase64String(bytes)}";
+    }
+
+    internal static string? CropForAspectRatio(string ratio, int? width, int? height)
+    {
+        var (horizontal, vertical) = ratio switch
+        {
+            "16:9" => (16, 9),
+            "9:16" => (9, 16),
+            _ => (0, 0)
+        };
+        if (horizontal == 0 || width is not > 0 || height is not > 0) return null;
+        if ((long)width.Value * vertical == (long)height.Value * horizontal) return null;
+        var units = Math.Min(width.Value / horizontal, height.Value / vertical);
+        if (units == 0) throw Missing();
+        return $"{units * horizontal}:{units * vertical}";
     }
 
     private static async Task<string> PrepareFrameAsync(byte[] bytes, string contentType, string crop,
@@ -83,7 +94,7 @@ internal static class MovieApprovedRenderFrame
             var (code, _) = await Runner.RunAsync(video.FfmpegPath,
                 ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
                  "-f", "image2pipe", "-c:v", decoder, "-threads", "1", "-i", source,
-                 "-vf", $"crop={crop},setsar=1", "-frames:v", "1", "-threads", "1",
+                 "-vf", $"crop={crop}:exact=1,setsar=1", "-frames:v", "1", "-threads", "1",
                  "-map_metadata", "-1", "-q:v", "2", output],
                 Runner.StandardOutputMode.Discard, null, 65536, TimeSpan.FromSeconds(15), token);
             if (code != 0 || !File.Exists(output) || new FileInfo(output).Length is <= 0 or > MaximumBytes)
