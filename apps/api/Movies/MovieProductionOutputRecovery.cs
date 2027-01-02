@@ -1,4 +1,6 @@
 using System.Text.Json;
+using Microsoft.Extensions.Options;
+using Taslim.Api.Files;
 using Microsoft.EntityFrameworkCore;
 using Taslim.Api.Assets;
 using Taslim.Api.Domain;
@@ -9,7 +11,9 @@ using Taslim.Api.Usage;
 namespace Taslim.Api.Movies;
 
 public sealed class MovieProductionOutputRecovery(TaslimDbContext db, MovieCollaborationAccess access,
-    IMovieVideoProviderRegistry registry, IGeneratedAssetPublisher publisher, IGenerationBudgetService budget)
+    IMovieVideoProviderRegistry registry, IGeneratedAssetPublisher publisher, IGenerationBudgetService budget,
+    IAssetService? assets = null, IFileStorageService? storage = null, IOptions<MovieFinalAssemblyOptions>? assembly = null,
+    IOptions<MovieVideoOptions>? settings = null, ILogger<MovieProductionOutputRecovery>? logger = null)
 {
     public async Task<Guid?> RecoverAsync(Guid userId, Guid versionId, CancellationToken token)
     {
@@ -21,7 +25,7 @@ public sealed class MovieProductionOutputRecovery(TaslimDbContext db, MovieColla
         var job = version.GenerationJob;
         if (version.Stage != MovieProductionStages.ProductionRender || job is null
             || job.WorkspaceId != movie.WorkspaceId || job.ProjectId != movie.ProjectId || job.JobType != GenerationJobTypes.MovieClipGenerate
-            || job.Status != GenerationJobStatus.Failed || job.ErrorCode != GenerationJobErrorCodes.MovieOutputInvalid)
+            || job.Status != GenerationJobStatus.Failed || (job.ErrorCode != GenerationJobErrorCodes.MovieOutputInvalid && job.ErrorCode != GenerationJobErrorCodes.MovieGenerationFailed))
             throw Unavailable();
 
         await using var transaction = await db.Database.BeginTransactionAsync(token);
@@ -58,7 +62,12 @@ public sealed class MovieProductionOutputRecovery(TaslimDbContext db, MovieColla
         var video = await provider.RetrieveAsync(task, status, token);
         if (video.DurationSeconds is null or <= 0 or > 3600 || video.SizeBytes <= 0 || video.ContentType != "video/mp4")
             throw Unavailable();
-        var metadata = JsonSerializer.Serialize(new { assetType = AssetTypes.Video, contentType = video.ContentType, durationSeconds = video.DurationSeconds });
+        var maxBytes = settings?.Value.MaxOutputBytes ?? new MovieVideoOptions().MaxOutputBytes;
+        if (video.SizeBytes > maxBytes) throw Unavailable();
+        var (finished, timing) = await MovieVideoGenerationJobHandler.FinishPictureAsync(video, input, movie,
+            job.CreatedByUserId, job.Id, assets, storage, assembly?.Value, maxBytes, null, logger, null, token);
+        video = finished;
+        var metadata = JsonSerializer.Serialize(new { voiceTiming = timing, movieSoundLayers = input.SoundLayers, assetType = AssetTypes.Video, contentType = video.ContentType, durationSeconds = video.DurationSeconds });
         var output = new GenerationHandlerOutput(GenerationJobOutputTypes.StoredFile, null, metadata,
             Asset: new GeneratedAssetDescriptor("Recovered master pass", null, AssetTypes.Video, metadata),
             StreamArtifact: new GeneratedStreamFileArtifact(video.FileName, video.ContentType, video.SizeBytes, video.OpenReadAsync, metadata));
@@ -106,4 +115,30 @@ public sealed class MovieProductionOutputRecovery(TaslimDbContext db, MovieColla
 
     private static MovieProductionValidationException Unavailable() =>
         new("MOVIE_OUTPUT_RECOVERY_UNAVAILABLE", "This pass has no completed video available to recover.");
+}
+
+internal sealed class ConfiguredMovieRecovery(IServiceScopeFactory scopes, IConfiguration config,
+    ILogger<ConfiguredMovieRecovery> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken token)
+    {
+        if (!Guid.TryParse(config["MovieVideo:RecoverPublicationJobId"], out var jobId)) return;
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<TaslimDbContext>();
+            var pass = await db.MovieProductionVersions.AsNoTracking()
+                .Where(v => v.GenerationJobId == jobId)
+                .Select(v => new { v.Id, v.GenerationJob!.CreatedByUserId }).SingleAsync(token);
+            var recovery = scope.ServiceProvider.GetRequiredService<MovieProductionOutputRecovery>();
+            var take = await recovery.RecoverAsync(pass.CreatedByUserId, pass.Id, token);
+            if (take.HasValue) logger.LogInformation("Recovered movie take {TakeId} for job {JobId}", take, jobId);
+            else logger.LogWarning("Movie recovery access unavailable for job {JobId}", jobId);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            logger.LogError("Movie recovery for job {JobId} stopped with {Reason}: {Message}", jobId,
+                ex.GetType().Name, ex is MovieProductionValidationException ? ex.Message : "See production diagnostics.");
+        }
+    }
 }

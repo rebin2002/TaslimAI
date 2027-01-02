@@ -113,11 +113,10 @@ internal static class QuickMovieSpeech
             await ffmpeg.RunFfmpegAsync(args, ct);
             var length = new FileInfo(output).Length;
             if (length <= 0 || length > maxBytes) throw new MovieVideoProviderOutputException();
-            // Retain only a read handle until the private asset publisher consumes it.
-            var fileStream = new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
-                65536, System.IO.FileOptions.Asynchronous | System.IO.FileOptions.DeleteOnClose);
-            return video with { FileName = "movie.mp4", ContentType = "video/mp4", SizeBytes = length,
-                OpenReadAsync = _ => Task.FromResult<Stream>(fileStream) };
+            // Validation and storage each own their reader after the temporary directory is removed.
+            var bytes = await File.ReadAllBytesAsync(output, ct);
+            return video with { FileName = "movie.mp4", ContentType = "video/mp4", SizeBytes = bytes.LongLength,
+                OpenReadAsync = _ => Task.FromResult<Stream>(new MemoryStream(bytes, writable: false)) };
         }
         finally
         {

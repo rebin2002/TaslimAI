@@ -199,9 +199,19 @@ public sealed class QuickMovieVoiceIntegrationTests
             var final = await QuickMovieSpeech.MixAsync(video, review.Cues!, movie,
                 scope.ServiceProvider.GetRequiredService<IAssetService>(),
                 scope.ServiceProvider.GetRequiredService<IFileStorageService>(), config.Value, 10485760, default);
-            await using var stream = await final.OpenReadAsync(default);
-            Assert.Equal(final.SizeBytes, stream.Length);
-            Assert.True(stream.Length > 0);
+            byte[] expected;
+            await using (var validation = await final.OpenReadAsync(default))
+            {
+                using var copy = new MemoryStream();
+                await validation.CopyToAsync(copy);
+                expected = copy.ToArray();
+            }
+            await using var upload = await final.OpenReadAsync(default);
+            Assert.Equal(final.SizeBytes, expected.LongLength);
+            Assert.NotEmpty(expected);
+            using var uploaded = new MemoryStream();
+            await upload.CopyToAsync(uploaded);
+            Assert.Equal(expected, uploaded.ToArray());
         }
         finally { dir.Delete(true); }
     }

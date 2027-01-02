@@ -1021,44 +1021,10 @@ public sealed class MovieVideoGenerationJobHandler(
             {
                 throw new MovieVideoProviderOutputException(usage, exception);
             }
-            var timing = "off";
-            // Only an owner-authorized reference is sent off-site. Other routes
-            // compare the finished picture to the approved take on this worker.
-            var dialogue = input.QuickDialogue ?? input.ProductionDialogue;
-            if ((input.SyncDialogue ?? dialogue) is { Length: > 0 and <= 24 } synced && assembly != null &&
-                frameAssets != null && frameStorage != null)
-            {
-                timing = input.SyncDialogue != null ? "reference" : "script";
-                try
-                {
-                    referenceAudio ??= await MovieVoiceTiming.ReferenceAsync(job.CreatedByUserId, clip.MovieProject,
-                        input.DurationSeconds, synced, frameAssets, frameStorage, assembly.Value, cancellationToken);
-                    var aligned = await MovieVoiceTiming.AlignAsync(output, referenceAudio, input.DurationSeconds,
-                        assembly.Value, settings.MaxOutputBytes, cancellationToken);
-                    if (aligned != null) { output = aligned; timing = "picture-adjusted"; }
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    logger.LogWarning("Picture timing skipped for job {JobId} ({Reason})", job.Id, ex.GetType().Name);
-                }
-            }
-            if (input.SoundLayers != null || (input.Operation == MovieStudioOperations.QuickMovie &&
-                (input.QuickDialogue != null || clip.MovieProject.OutputSettingsJson != null)))
-            {
-                try
-                {
-                    var cues = dialogue ?? [];
-                    if (cues.Length > 24 || frameAssets == null || frameStorage == null || assembly == null)
-                        throw new MovieVideoProviderOutputException();
-                    output = await QuickMovieSpeech.MixAsync(output, cues, clip.MovieProject, frameAssets,
-                        frameStorage, assembly.Value, settings.MaxOutputBytes, cancellationToken,
-                        input.SoundLayers, input.DurationSeconds, job.CreatedByUserId);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    throw new MovieVideoProviderOutputException(usage, ex);
-                }
-            }
+            string timing;
+            (output, timing) = await FinishPictureAsync(output, input, clip.MovieProject, job.CreatedByUserId,
+                job.Id, frameAssets, frameStorage, assembly?.Value, settings.MaxOutputBytes, referenceAudio,
+                logger, usage, cancellationToken);
             progress.Report(92);
             var metadata = JsonSerializer.Serialize(new
             {
@@ -1258,6 +1224,53 @@ public sealed class MovieVideoGenerationJobHandler(
         {
             throw new MovieVideoProviderException(GenerationJobErrorCodes.MovieGenerationFailed, false);
         }
+    }
+
+    internal static async Task<(MovieVideoProviderOutput Output, string Timing)> FinishPictureAsync(
+        MovieVideoProviderOutput output, MovieGenerationInput input, MovieProject movie, Guid actor, Guid jobId,
+        IAssetService? frameAssets, Taslim.Api.Files.IFileStorageService? frameStorage, MovieFinalAssemblyOptions? assembly,
+        long maxBytes, byte[]? referenceAudio, ILogger? logger, AiUsageMetadata? usage, CancellationToken cancellationToken)
+    {
+        var timing = "off";
+        // Only an owner-authorized reference is sent off-site. Other routes
+        // compare the finished picture to the approved take on this worker.
+        var dialogue = input.QuickDialogue ?? input.ProductionDialogue;
+        if ((input.SyncDialogue ?? dialogue) is { Length: > 0 and <= 24 } synced && assembly != null &&
+            frameAssets != null && frameStorage != null)
+        {
+            timing = input.SyncDialogue != null ? "reference" : "script";
+            try
+            {
+                referenceAudio ??= await MovieVoiceTiming.ReferenceAsync(actor, movie,
+                    input.DurationSeconds, synced, frameAssets, frameStorage, assembly, cancellationToken);
+                var aligned = await MovieVoiceTiming.AlignAsync(output, referenceAudio, input.DurationSeconds,
+                    assembly, maxBytes, cancellationToken);
+                if (aligned != null) { output = aligned; timing = "picture-adjusted"; }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger?.LogWarning("Picture timing skipped for job {JobId} ({Reason})", jobId, ex.GetType().Name);
+            }
+        }
+        if (input.SoundLayers != null || (input.Operation == MovieStudioOperations.QuickMovie &&
+            (input.QuickDialogue != null || movie.OutputSettingsJson != null)))
+        {
+            try
+            {
+                var cues = dialogue ?? [];
+                if (cues.Length > 24 || frameAssets == null || frameStorage == null || assembly == null)
+                    throw new MovieVideoProviderOutputException();
+                output = await QuickMovieSpeech.MixAsync(output, cues, movie, frameAssets,
+                    frameStorage, assembly, maxBytes, cancellationToken,
+                    input.SoundLayers, input.DurationSeconds, actor);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (usage != null) throw new MovieVideoProviderOutputException(usage, ex);
+                throw;
+            }
+        }
+        return (output, timing);
     }
 
     private void ValidateOutput(MovieVideoProviderOutput output)
