@@ -42,7 +42,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     coverage: [
       { namespace: "boardNav", translated: 13, total: 13 },
       { namespace: "movieNav", translated: 19, total: 19 },
-      { namespace: "movieFrame", translated: 17, total: 17 },
+      { namespace: "movieFrame", translated: 18, total: 18 },
       { namespace: "movieRender", translated: 9, total: 9 },
       { namespace: "movieLibrary", translated: 9, total: 9 },
       { namespace: "admin", translated: 63, total: 123 },
