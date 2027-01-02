@@ -28,6 +28,26 @@ namespace Taslim.Api.Tests;
 public sealed class S3CompatibleStorageTests
 {
     [Fact]
+    public async Task Inline_media_reads_only_the_two_bytes_requested_by_the_player()
+    {
+        var client = new AwsS3CompatibleObjectClient((request, _) =>
+        {
+            Assert.Equal("bytes=0-1", request.ByteRange.FormattedByteRange);
+            return Task.FromResult(new GetObjectResponse
+            {
+                HttpStatusCode = HttpStatusCode.PartialContent,
+                ResponseStream = new NonSeekableReadStream(new byte[] { 10, 11 }),
+            });
+        });
+        using var service = CreateService(client);
+        await using var result = await service.OpenRangeAsync("private/take.mp4", 0, 1, default);
+        Assert.NotNull(result);
+        using var received = new MemoryStream();
+        await result!.CopyToAsync(received);
+        Assert.Equal(new byte[] { 10, 11 }, received.ToArray());
+    }
+
+    [Fact]
     public async Task GetObject_non_seekable_response_is_streamed_without_full_buffering()
     {
         var expected = Encoding.UTF8.GetBytes("r2-non-seekable-content");
