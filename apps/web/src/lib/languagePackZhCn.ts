@@ -88,6 +88,7 @@ export const simplifiedChineseLanguagePack: LanguagePackResource = {
     "movieFrame.generate": "生成源图像",
     "movieFrame.generateFromPhoto": "用已批准的照片生成场景",
     "movieFrame.choose": "从项目文件中选择",
+    "movieFrame.upload": "上传起始图像",
     "movieFrame.approve": "批准源帧",
     "movieFrame.generating": "正在生成源图像…",
     "movieFrame.failed": "图像生成失败",

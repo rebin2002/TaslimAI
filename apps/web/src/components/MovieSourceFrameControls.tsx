@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { FolderOpen, WandSparkles } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { FolderOpen, Upload, WandSparkles } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
 import { api, type MovieProject, type MovieProjectPhoto } from "@/lib/api";
 import { assetFileUrl } from "@/lib/apiBase";
@@ -21,6 +21,7 @@ export function MovieSourceFrameControls({ movie, item, disabled, onAction, adap
   const [photos, setPhotos] = useState<MovieProjectPhoto[] | null>(null);
   const [fileId, setFileId] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
+  const uploadInput = useRef<HTMLInputElement>(null);
   const storyboard = item.storyboard;
   const frame = item.pendingKeyframe ?? item.keyframe;
   const assetId = frame?.assetId ?? frame?.firstFrameAssetId ?? frame?.lastFrameAssetId ?? frame?.execution?.assetId;
@@ -56,6 +57,19 @@ export function MovieSourceFrameControls({ movie, item, disabled, onAction, adap
       frame.execution?.errorCode === "GENERATION_RESERVATION_REQUIRED" ? "movieFrame.reservationFailed" : "movieFrame.missing",
     )}</p>}
     <div className="movie-source-frame-actions">
+      <input ref={uploadInput} type="file" hidden accept="image/png,image/jpeg,image/webp"
+        aria-label={t("movieFrame.upload")} onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (!file) return;
+          void onAction(item.shot.id + ":attach-image", async () => {
+            const stored = await api.uploadFile(movie.workspaceId, file, { projectId: movie.projectId ?? undefined });
+            await api.createMovieProductionVersion(item.shot.id, { stage: "ProductionKeyframe", label: file.name.slice(0, 120),
+              projectPhotoFileId: stored.id, sourceVersionId: storyboard.id, compositionJson: storyboard.compositionJson });
+          });
+        }} />
+      <button type="button" className="movie-workspace-button is-secondary" disabled={disabled || generating}
+        onClick={() => uploadInput.current?.click()}><Upload size={14} /> {t("movieFrame.upload")}</button>
       {approvedPhoto && (!item.pendingKeyframe || status === "Failed" || status === "Cancelled") &&
         <button type="button" className="movie-workspace-button is-primary" disabled={disabled || generating}
           onClick={() => void onAction(item.shot.id + ":keyframe-reference", () => adapter.createKeyframe(

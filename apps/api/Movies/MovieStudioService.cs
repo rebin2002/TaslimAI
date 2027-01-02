@@ -643,17 +643,17 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
         return ToDto(prop);
     }
 
-    private async Task<Guid> ResolveProjectPhotoAsync(MovieProject movie, Guid fileId, CancellationToken cancellationToken)
+    private async Task<Guid> ResolveProjectPhotoAsync(MovieProject movie, Guid fileId, CancellationToken cancellationToken, Guid? uploadOwner = null)
     {
         // Serialize first-time links from two props to the same upload. The asset and prop
         // are committed together. A refused edit cannot leave an orphan in the library.
         if (db.Database.IsNpgsql())
         {
             await db.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT 1 FROM \"StoredFiles\" WHERE \"Id\" = {fileId} AND \"WorkspaceId\" = {movie.WorkspaceId} AND \"ProjectId\" = {movie.ProjectId} FOR UPDATE",
+                $"SELECT 1 FROM \"StoredFiles\" WHERE \"Id\" = {fileId} AND \"WorkspaceId\" = {movie.WorkspaceId} AND \"ProjectId\" IS NOT DISTINCT FROM {movie.ProjectId} FOR UPDATE",
                 cancellationToken);
         }
-        var file = await EligibleProjectPhotos(movie).AsNoTracking().SingleOrDefaultAsync(file => file.Id == fileId, cancellationToken);
+        var file = await MovieSourcePhoto.EligibleFiles(db, movie.WorkspaceId, movie.ProjectId, uploadOwner).AsNoTracking().SingleOrDefaultAsync(file => file.Id == fileId, cancellationToken);
         if (file is null) throw new MovieStudioValidationException("Choose a ready photo from this movie’s linked project.");
         var existing = await db.Assets.Where(asset => asset.StoredFileId == fileId && asset.WorkspaceId == movie.WorkspaceId
                 && asset.ProjectId == movie.ProjectId && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active)
@@ -1006,7 +1006,7 @@ public sealed partial class MovieStudioService(TaslimDbContext db, WorkspaceAcce
             await MovieShotPlanningWriteCoordination.LockAsync(db, [shotId], cancellationToken);
             try
             {
-                request.AssetId = await ResolveProjectPhotoAsync(shot.Scene.MovieProject, projectPhotoId, cancellationToken);
+                request.AssetId = await ResolveProjectPhotoAsync(shot.Scene.MovieProject, projectPhotoId, cancellationToken, userId);
             }
             catch (MovieStudioValidationException exception)
             {
