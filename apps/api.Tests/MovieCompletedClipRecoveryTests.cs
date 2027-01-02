@@ -16,8 +16,10 @@ namespace Taslim.Api.Tests;
 
 public sealed class MovieCompletedClipRecoveryTests
 {
-    [Fact]
-    public async Task Recovering_the_original_job_creates_one_private_playable_take_without_another_submission()
+    [Theory]
+    [InlineData(GenerationJobErrorCodes.MovieOutputInvalid)]
+    [InlineData(GenerationJobErrorCodes.MovieGenerationFailed)]
+    public async Task Recovering_the_original_job_creates_one_private_playable_take_without_another_submission(string errorCode)
     {
         using var factory = new MovieOperationalNoWorkerFactory();
         using var host = factory.WithWebHostBuilder(b => b.ConfigureServices(services =>
@@ -39,7 +41,7 @@ public sealed class MovieCompletedClipRecoveryTests
             SelectedProviderKey: provider.Key, SelectedProviderModelKey: provider.SceneClipPricingModelKey);
         var job = new GenerationJob { Id = Guid.NewGuid(), WorkspaceId = project.WorkspaceId, ProjectId = project.ProjectId,
             CreatedByUserId = movie.Owner.User.Id, JobType = GenerationJobTypes.MovieClipGenerate, Status = GenerationJobStatus.Failed,
-            ErrorCode = GenerationJobErrorCodes.MovieOutputInvalid, InputJson = JsonSerializer.Serialize(input) };
+            ErrorCode = errorCode, InputJson = JsonSerializer.Serialize(input) };
         clip.GenerationJobId = job.Id;
         var version = new MovieProductionVersion { Id = Guid.NewGuid(), MovieShotId = movie.Shot.Id, Stage = MovieProductionStages.ProductionRender,
             CreatedByUserId = movie.Owner.User.Id, GenerationJobId = job.Id, VersionNumber = 1, Status = MovieProductionVersionStatuses.PendingApproval };
