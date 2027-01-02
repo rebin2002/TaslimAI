@@ -71,10 +71,20 @@ public sealed class S3CompatibleFileStorageService : IFileStorageService, IDispo
         }
     }
 
-    public async Task<Stream?> OpenReadAsync(string storageKey, CancellationToken cancellationToken = default)
+    internal bool SupportsByteRanges => client is IS3RangeReader;
+
+    public Task<Stream?> OpenReadAsync(string storageKey, CancellationToken cancellationToken = default) =>
+        ReadAsync(storageKey, null, cancellationToken);
+
+    internal Task<Stream?> OpenRangeAsync(string key, long start, long end, CancellationToken token) =>
+        ReadAsync(key, (start, end), token);
+
+    private async Task<Stream?> ReadAsync(string storageKey, (long Start, long End)? range, CancellationToken cancellationToken)
     {
         try
         {
+            if (range is { } bytes && client is IS3RangeReader reader)
+                return await reader.GetRangeAsync(settings.S3Bucket, storageKey, bytes.Start, bytes.End, cancellationToken);
             return await client.GetAsync(settings.S3Bucket, storageKey, cancellationToken);
         }
         // Preserve a real caller abort; an SDK-initiated timeout with an active
@@ -229,7 +239,12 @@ public sealed class S3CompatibleFileStorageService : IFileStorageService, IDispo
     };
 }
 
-internal sealed class AwsS3CompatibleObjectClient : IS3CompatibleObjectClient
+internal interface IS3RangeReader
+{
+    Task<Stream?> GetRangeAsync(string bucket, string key, long start, long end, CancellationToken token);
+}
+
+internal sealed class AwsS3CompatibleObjectClient : IS3CompatibleObjectClient, IS3RangeReader
 {
     private readonly IAmazonS3? client;
     private readonly Func<GetObjectRequest, CancellationToken, Task<GetObjectResponse>> getObject;
@@ -279,16 +294,20 @@ internal sealed class AwsS3CompatibleObjectClient : IS3CompatibleObjectClient
         return request;
     }
 
-    public async Task<Stream?> GetAsync(string bucket, string key, CancellationToken cancellationToken = default)
+    public Task<Stream?> GetAsync(string bucket, string key, CancellationToken cancellationToken = default) =>
+        ReadObjectAsync(new GetObjectRequest { BucketName = bucket, Key = key }, cancellationToken);
+
+    public Task<Stream?> GetRangeAsync(string bucket, string key, long start, long end, CancellationToken token) =>
+        ReadObjectAsync(new GetObjectRequest { BucketName = bucket, Key = key, ByteRange = new ByteRange(start, end) }, token);
+
+    private async Task<Stream?> ReadObjectAsync(GetObjectRequest request, CancellationToken cancellationToken)
     {
         GetObjectResponse? response = null;
         try
         {
-            response = await getObject(new GetObjectRequest
-            {
-                BucketName = bucket,
-                Key = key,
-            }, cancellationToken);
+            response = await getObject(request, cancellationToken);
+            if (request.ByteRange != null && response.HttpStatusCode != System.Net.HttpStatusCode.PartialContent)
+                throw new InvalidDataException("Object store did not honor the requested media range.");
 
             // A successful GET without a response body is a malformed upstream
             // response, not proof that a private object is missing. Only a
