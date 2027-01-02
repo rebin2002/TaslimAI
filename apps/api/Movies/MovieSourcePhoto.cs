@@ -12,28 +12,32 @@ internal static class MovieSourcePhoto
 {
     private const int MaxReferenceBytes = 50_000_000;
 
-    public static IQueryable<StoredFile> EligibleFiles(TaslimDbContext db, Guid workspaceId, Guid? projectId) =>
-        db.StoredFiles.Where(file => projectId != null && file.ProjectId == projectId
-            && file.WorkspaceId == workspaceId && file.Project != null && file.Project.WorkspaceId == workspaceId
+    public static IQueryable<StoredFile> EligibleFiles(TaslimDbContext db, Guid workspaceId, Guid? projectId, Guid? uploadOwner = null) =>
+        db.StoredFiles.Where(file => file.ProjectId == projectId
+            && file.WorkspaceId == workspaceId
+            && ((projectId != null && file.Project != null && file.Project.WorkspaceId == workspaceId)
+                || (projectId == null && uploadOwner != null && file.UserId == uploadOwner && !file.GenerationJobOutputs.Any()))
             && file.ConversationId == null && file.DeletedAt == null && file.Status == StoredFileStatus.Ready
             && (file.ContentType.ToLower() == "image/jpeg" || file.ContentType.ToLower() == "image/png" || file.ContentType.ToLower() == "image/webp")
             && !file.GenerationJobOutputs.Any(output => output.GenerationJob.JobType == GenerationJobTypes.ResearchGenerate)
             && (!file.Assets.Any() || file.Assets.Any(asset => asset.ProjectId == file.ProjectId
                 && asset.WorkspaceId == file.WorkspaceId && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active)));
 
-    public static Task<StoredFile?> FindAsync(TaslimDbContext db, Guid workspaceId, Guid? projectId, Guid shotId,
+    public static async Task<StoredFile?> FindAsync(TaslimDbContext db, Guid workspaceId, Guid? projectId, Guid shotId,
         Guid storyboardId, Guid frameId, CancellationToken cancellationToken)
     {
+        var frameOwner = await db.MovieProductionVersions.Where(v => v.Id == frameId && v.MovieShotId == shotId)
+            .Select(v => (Guid?)v.CreatedByUserId).SingleOrDefaultAsync(cancellationToken);
         var query = from frame in db.MovieProductionVersions.AsNoTracking()
                     join asset in db.Assets on frame.AssetId equals asset.Id
-                    join file in EligibleFiles(db, workspaceId, projectId).AsNoTracking() on asset.StoredFileId equals file.Id
+                    join file in EligibleFiles(db, workspaceId, projectId, frameOwner).AsNoTracking() on asset.StoredFileId equals file.Id
                     where frame.Id == frameId && frame.MovieShotId == shotId && frame.SourceVersionId == storyboardId
                         && frame.Stage == MovieProductionStages.ApprovedKeyframe && frame.Status == MovieProductionVersionStatuses.Approved
                         && frame.GenerationJobId == null && asset.WorkspaceId == workspaceId && asset.ProjectId == projectId
                         && asset.AssetType == AssetTypes.Image && asset.Status == AssetStatus.Active
                         && file.SizeBytes > 0 && file.SizeBytes < MaxReferenceBytes
                     select file;
-        return query.SingleOrDefaultAsync(cancellationToken);
+        return await query.SingleOrDefaultAsync(cancellationToken);
     }
 
     internal sealed record CastPhoto(string Name, string? Wardrobe, Guid AssetId, StoredFile File);
@@ -110,7 +114,7 @@ internal static class MovieSourcePhoto
                 && v.MovieShot.Scene.MovieProject.ProjectId == job.ProjectId && v.Stage == MovieProductionStages.ProductionKeyframe)
             .Select(v => new { v.MovieShotId, v.SourceVersionId, v.MovieShot.Scene.MovieProjectId })
             .SingleOrDefaultAsync(cancellationToken);
-        if (version?.SourceVersionId is not Guid storyboard || job.ProjectId == null || input.ProjectId != job.ProjectId
+        if (version?.SourceVersionId is not Guid storyboard || input.ProjectId != job.ProjectId
             || input.MovieReferenceFrameVersionId is not Guid frameId
             || !await services.GetRequiredService<MovieCollaborationAccess>().HasPermissionAsync(
                 job.CreatedByUserId, version.MovieProjectId, MoviePermissions.Generate, cancellationToken))
