@@ -454,6 +454,8 @@ builder.Services.AddScoped<IMovieCinematographyPlanningService, MovieCinematogra
 builder.Services.AddScoped<IMovieProductionGenerationOrchestrator, MovieProductionGenerationOrchestrator>();
 builder.Services.AddScoped<IMovieSoundService, MovieSoundService>();
 builder.Services.AddScoped<MovieProductionOutputRecovery>();
+if (Guid.TryParse(builder.Configuration["MovieVideo:RecoverPublicationJobId"], out _))
+    builder.Services.AddHostedService<ConfiguredMovieRecovery>();
 builder.Services.AddScoped<IMovieProductionCheckpointService, MovieProductionCheckpointService>();
 builder.Services.AddScoped<IMovieStoryCastService, MovieStoryCastService>();
     builder.Services.AddScoped<IMovieCharacterContinuityService, MovieCharacterContinuityService>();
